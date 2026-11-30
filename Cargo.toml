@@ -55,8 +55,9 @@ hex = "0.4"
 iroh = "1.5"
 iroh-relay = { version = "1.5", features = ["server"] }
 
-# SIMD Forward Error Correction & Ultra-Fast Lossless Fallback
+# SIMD Forward Error Correction, Real-Time H.264 & Lossless Fallback
 reed-solomon-simd = "3.0"
+openh264 = "0.9"
 lz4_flex = "0.11"
 
 # Native DX12 / Vulkan / GL / WARP GPU Rendering & Windowing

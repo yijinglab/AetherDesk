@@ -35,6 +35,13 @@ fn settings_file_path() -> PathBuf {
     base.join("AetherDesk").join("signal_url.txt")
 }
 
+fn relay_settings_file_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("AetherDesk").join("relay_url.txt")
+}
+
 fn load_saved_signal_url() -> Option<String> {
     std::fs::read_to_string(settings_file_path())
         .ok()
@@ -44,6 +51,27 @@ fn load_saved_signal_url() -> Option<String> {
 
 fn save_signal_url_locally(url: &str) {
     let path = settings_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, url.trim());
+}
+
+fn load_saved_relay_url() -> Option<String> {
+    std::fs::read_to_string(relay_settings_file_path())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("AETHER_RELAY_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn save_relay_url_locally(url: &str) {
+    let path = relay_settings_file_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -84,6 +112,9 @@ fn main() -> anyhow::Result<()> {
     ui.set_local_passcode(active_passcode.read().as_str().into());
     if let Some(saved_url) = load_saved_signal_url() {
         ui.set_signal_url_input(saved_url.into());
+    }
+    if let Some(saved_relay) = load_saved_relay_url() {
+        ui.set_relay_url_input(saved_relay.into());
     }
 
     // 0. Optional one-click UAC elevation so Host can inject input into Administrator windows
@@ -167,39 +198,51 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    // 4. Re-publish lease to configured Signal URL
+    // 4. Re-publish lease to configured Signal URL (updates active node in-place without breaking accept loop)
     {
         let rt_handle = rt.handle().clone();
-        let id_clone = identity.clone();
         let node_holder = shared_node.clone();
         let ui_weak = ui.as_weak();
-        ui.on_apply_signal_url(move |new_url| {
-            let url_str = new_url.to_string();
+        ui.on_apply_signal_url(move |new_url, new_relay| {
+            let url_str = new_url.to_string().trim().to_string();
+            let relay_str = new_relay.to_string().trim().to_string();
             save_signal_url_locally(&url_str);
-            let id_inner = id_clone.clone();
+            save_relay_url_locally(&relay_str);
             let holder_inner = node_holder.clone();
             let ui_inner = ui_weak.clone();
             rt_handle.spawn(async move {
-                match AetherNode::bind(id_inner, Some(url_str.clone()), None).await {
-                    Ok(new_node) => {
-                        let _ = new_node.publish_lease_once().await;
-                        let ticket = new_node.export_direct_ticket();
-                        *holder_inner.write() = Some(new_node);
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = ui_inner.upgrade() {
-                                w.set_direct_ticket(ticket.into());
-                                w.set_status_text(format!("Lease published to {url_str}").into());
-                            }
-                        });
+                let maybe_node = holder_inner.read().clone();
+                if let Some(node) = maybe_node {
+                    match node.set_signal_server_url(Some(url_str.clone())) {
+                        Ok(()) => {
+                            let res = node.publish_lease_once().await;
+                            let ticket = node.export_direct_ticket();
+                            let msg = match res {
+                                Ok(()) => format!("Lease published to {url_str}"),
+                                Err(err) => format!("Signal publish failed: {err}"),
+                            };
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = ui_inner.upgrade() {
+                                    w.set_direct_ticket(ticket.into());
+                                    w.set_status_text(msg.into());
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            let msg = format!("Invalid signal URL: {err}");
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = ui_inner.upgrade() {
+                                    w.set_status_text(msg.into());
+                                }
+                            });
+                        }
                     }
-                    Err(err) => {
-                        let msg = format!("Signal update failed: {err}");
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = ui_inner.upgrade() {
-                                w.set_status_text(msg.into());
-                            }
-                        });
-                    }
+                } else {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = ui_inner.upgrade() {
+                            w.set_status_text("P2P node is still initializing...".into());
+                        }
+                    });
                 }
             });
         });
@@ -209,10 +252,18 @@ fn main() -> anyhow::Result<()> {
     {
         let ui_weak = ui.as_weak();
         ui.on_connect_remote(move |target, passcode, yuv444| {
-            let sig_url = ui_weak
+            let (sig_url, relay_url) = ui_weak
                 .upgrade()
-                .map(|w| w.get_signal_url_input().to_string())
-                .unwrap_or_else(|| "http://127.0.0.1:8440".into());
+                .map(|w| {
+                    let sig = w.get_signal_url_input().to_string();
+                    let rel = w.get_relay_url_input().to_string().trim().to_string();
+                    save_relay_url_locally(&rel);
+                    (
+                        sig,
+                        if rel.is_empty() { None } else { Some(rel) },
+                    )
+                })
+                .unwrap_or_else(|| ("http://127.0.0.1:8440".into(), None));
 
             let ui_status = ui_weak.clone();
             viewer_worker::spawn_remote_viewer_process(
@@ -220,6 +271,7 @@ fn main() -> anyhow::Result<()> {
                     target: target.to_string(),
                     passcode: passcode.to_string(),
                     signal_url: sig_url,
+                    relay_url,
                     yuv444,
                 },
                 move |status_msg| {
@@ -242,9 +294,13 @@ fn main() -> anyhow::Result<()> {
         let node_holder = shared_node.clone();
         let ui_weak = ui.as_weak();
         let default_sig = ui.get_signal_url_input().to_string();
+        let default_relay = {
+            let r = ui.get_relay_url_input().to_string().trim().to_string();
+            if r.is_empty() { None } else { Some(r) }
+        };
 
         rt.spawn(async move {
-            let node = match AetherNode::bind(id_boot, Some(default_sig), None).await {
+            let node = match AetherNode::bind(id_boot, Some(default_sig), default_relay).await {
                 Ok(n) => n,
                 Err(err) => {
                     let msg = format!("Failed to bind QUIC P2P endpoint: {err}");

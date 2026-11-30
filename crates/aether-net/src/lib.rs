@@ -32,7 +32,7 @@ pub enum IncomingDatagram {
 pub struct AetherNode {
     identity: Arc<DeviceIdentity>,
     endpoint: Endpoint,
-    signal_client: Option<SignalClient>,
+    signal_client: Arc<RwLock<Option<SignalClient>>>,
 }
 
 impl AetherNode {
@@ -55,7 +55,7 @@ impl AetherNode {
 
         let endpoint = builder.bind().await.context("failed to bind iroh QUIC endpoint")?;
 
-        let signal_client = match signal_server_url {
+        let initial_signal = match signal_server_url {
             Some(url) if !url.trim().is_empty() => Some(SignalClient::new(url)?),
             _ => None,
         };
@@ -63,14 +63,21 @@ impl AetherNode {
         let node = Self {
             identity,
             endpoint,
-            signal_client,
+            signal_client: Arc::new(RwLock::new(initial_signal)),
         };
 
-        if node.signal_client.is_some() {
-            node.spawn_lease_heartbeat_loop();
-        }
+        node.spawn_lease_heartbeat_loop();
 
         Ok(node)
+    }
+
+    pub fn set_signal_server_url(&self, signal_server_url: Option<String>) -> anyhow::Result<()> {
+        let next = match signal_server_url {
+            Some(url) if !url.trim().is_empty() => Some(SignalClient::new(url)?),
+            _ => None,
+        };
+        *self.signal_client.write() = next;
+        Ok(())
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -160,7 +167,8 @@ impl AetherNode {
     }
 
     pub async fn publish_lease_once(&self) -> anyhow::Result<()> {
-        let Some(sig_client) = &self.signal_client else {
+        let sig_client = { self.signal_client.read().clone() };
+        let Some(sig_client) = sig_client else {
             return Ok(());
         };
         let addr = self.endpoint.addr();
@@ -201,7 +209,8 @@ impl AetherNode {
         } else {
             let sig_client = self
                 .signal_client
-                .as_ref()
+                .read()
+                .clone()
                 .context("no signal server configured to resolve 9-digit short code; use an aether:// ticket or configure --signal-url")?;
             let lease = sig_client.resolve(trimmed).await?;
             let pk_bytes: [u8; 32] = hex::decode(&lease.node_id_hex)?

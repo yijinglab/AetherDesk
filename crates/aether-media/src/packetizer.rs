@@ -29,7 +29,13 @@ pub fn packetize_frame_with_fec(
 ) -> Result<Vec<Bytes>, MediaError> {
     let clamped_mtu = max_datagram_size.clamp(256, 1400);
     // Reed-Solomon SIMD requires shard byte length to be a non-zero multiple of 2.
-    let shard_size = ((clamped_mtu - VIDEO_HEADER_LEN) & !1).max(64);
+    // Shrink shard_size for compact H.264 P-frames (< MTU) so a 200-byte delta isn't padded to 1200 bytes.
+    let max_shard_size = ((clamped_mtu - VIDEO_HEADER_LEN) & !1).max(64);
+    let shard_size = if bitstream.len() + 2 < max_shard_size {
+        ((bitstream.len() + 3) & !1).max(64)
+    } else {
+        max_shard_size
+    };
 
     let data_shards = if bitstream.is_empty() {
         1

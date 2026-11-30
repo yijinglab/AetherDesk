@@ -4,7 +4,7 @@ export component MainWindow inherits Window {
     title: "AetherDesk - Decentralized Low-Latency Remote Desktop";
     min-width: 760px;
     preferred-width: 780px;
-    preferred-height: 540px;
+    preferred-height: 585px;
     background: #0d1117;
 
     init => {
@@ -20,12 +20,13 @@ export component MainWindow inherits Window {
     in-out property <string> remote-target-input: "";
     in-out property <string> remote-passcode-input: "";
     in-out property <string> signal-url-input: "http://127.0.0.1:8440";
+    in-out property <string> relay-url-input: "";
     in-out property <bool> yuv444-enabled: false;
     in property <bool> local-signal-running: false;
 
     callback refresh-passcode();
     callback connect-remote(string, string, bool);
-    callback apply-signal-url(string);
+    callback apply-signal-url(string, string);
     callback start-embedded-signal();
     callback disconnect-active-sharing();
     callback elevate-host();
@@ -148,7 +149,7 @@ export component MainWindow inherits Window {
 
                     Button {
                         text: "Re-Publish Lease to Signal";
-                        clicked => { root.apply-signal-url(root.signal-url-input); }
+                        clicked => { root.apply-signal-url(root.signal-url-input, root.relay-url-input); }
                     }
                 }
             }
@@ -216,33 +217,56 @@ export component MainWindow inherits Window {
             }
         }
 
-        // Signal Server Federation Bar
+        // Signal & Relay Federation Bar
         Rectangle {
             background: #161b22;
             border-color: #30363d;
             border-width: 1px;
             border-radius: 8px;
 
-            HorizontalBox {
+            VerticalBox {
                 padding: 10px;
-                spacing: 10px;
+                spacing: 8px;
 
-                Text {
-                    text: "Signal Server:";
-                    color: #8b949e;
-                    font-size: 12px;
-                    vertical-alignment: center;
+                HorizontalBox {
+                    spacing: 10px;
+
+                    Text {
+                        text: "Signal Server:";
+                        color: #8b949e;
+                        font-size: 12px;
+                        min-width: 84px;
+                        vertical-alignment: center;
+                    }
+
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        text <=> root.signal-url-input;
+                    }
+
+                    Button {
+                        text: root.local-signal-running ? "Local Signal :8440 Active" : "Start Local Signal :8440";
+                        enabled: !root.local-signal-running;
+                        clicked => { root.start-embedded-signal(); }
+                    }
                 }
 
-                LineEdit {
-                    horizontal-stretch: 1;
-                    text <=> root.signal-url-input;
-                }
+                HorizontalBox {
+                    spacing: 10px;
 
-                Button {
-                    text: root.local-signal-running ? "Local Signal :8440 Active" : "Start Local Signal :8440";
-                    enabled: !root.local-signal-running;
-                    clicked => { root.start-embedded-signal(); }
+                    Text {
+                        text: "Relay Server:";
+                        color: #8b949e;
+                        font-size: 12px;
+                        min-width: 84px;
+                        vertical-alignment: center;
+                    }
+
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        placeholder-text: "Optional custom aether-relay URL (leave empty for default iroh relay)";
+                        text <=> root.relay-url-input;
+                    }
                 }
             }
         }

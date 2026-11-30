@@ -1,4 +1,4 @@
-use aether_codec::DecodedYuvPlanes;
+use aether_codec::{ChromaMode, DecodedYuvPlanes};
 use aether_proto::{InputEvent, MouseButtonKind};
 use anyhow::Context;
 use bytemuck::{Pod, Zeroable};
@@ -257,23 +257,13 @@ impl GpuVideoState {
         is_yuv444: bool,
     ) -> (wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::BindGroup) {
         let tex_y = create_plane_2d(device, width, height, wgpu::TextureFormat::R8Unorm, "Plane Y");
-        let (tex_uv_or_u, tex_v) = if is_yuv444 {
-            (
-                create_plane_2d(device, width, height, wgpu::TextureFormat::R8Unorm, "Plane U"),
-                create_plane_2d(device, width, height, wgpu::TextureFormat::R8Unorm, "Plane V"),
-            )
+        let (cw, ch) = if is_yuv444 {
+            (width, height)
         } else {
-            (
-                create_plane_2d(
-                    device,
-                    (width / 2).max(1),
-                    (height / 2).max(1),
-                    wgpu::TextureFormat::Rg8Unorm,
-                    "Plane NV12 UV",
-                ),
-                create_plane_2d(device, 2, 2, wgpu::TextureFormat::R8Unorm, "Dummy Plane V"),
-            )
+            ((width / 2).max(1), (height / 2).max(1))
         };
+        let tex_uv_or_u = create_plane_2d(device, cw, ch, wgpu::TextureFormat::R8Unorm, "Plane U");
+        let tex_v = create_plane_2d(device, cw, ch, wgpu::TextureFormat::R8Unorm, "Plane V");
 
         let view_y = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
         let view_uv = tex_uv_or_u.create_view(&wgpu::TextureViewDescriptor::default());
@@ -332,13 +322,14 @@ impl GpuVideoState {
     }
 
     fn upload_and_present(&mut self, frame: &DecodedYuvPlanes) {
+        let frame_is_444 = frame.chroma == ChromaMode::Yuv444;
         if frame.width != self.video_width
             || frame.height != self.video_height
-            || frame.is_yuv444 != self.is_yuv444
+            || frame_is_444 != self.is_yuv444
         {
             self.video_width = frame.width;
             self.video_height = frame.height;
-            self.is_yuv444 = frame.is_yuv444;
+            self.is_yuv444 = frame_is_444;
             let (ty, tuv, tv, bg) = Self::allocate_planes(
                 &self.device,
                 &self.bind_group_layout,
@@ -346,7 +337,7 @@ impl GpuVideoState {
                 &self.uniform_buf,
                 frame.width,
                 frame.height,
-                frame.is_yuv444,
+                frame_is_444,
             );
             self.tex_y = ty;
             self.tex_uv_or_u = tuv;
@@ -356,33 +347,13 @@ impl GpuVideoState {
         }
 
         write_plane(&self.queue, &self.tex_y, frame.width, frame.height, 1, &frame.y_plane);
-        if frame.is_yuv444 {
-            write_plane(
-                &self.queue,
-                &self.tex_uv_or_u,
-                frame.width,
-                frame.height,
-                1,
-                &frame.uv_or_u_plane,
-            );
-            write_plane(
-                &self.queue,
-                &self.tex_v,
-                frame.width,
-                frame.height,
-                1,
-                &frame.v_plane,
-            );
+        let (cw, ch) = if frame_is_444 {
+            (frame.width, frame.height)
         } else {
-            write_plane(
-                &self.queue,
-                &self.tex_uv_or_u,
-                frame.width / 2,
-                frame.height / 2,
-                2,
-                &frame.uv_or_u_plane,
-            );
-        }
+            (frame.width / 2, frame.height / 2)
+        };
+        write_plane(&self.queue, &self.tex_uv_or_u, cw, ch, 1, &frame.u_plane);
+        write_plane(&self.queue, &self.tex_v, cw, ch, 1, &frame.v_plane);
 
         self.has_first_frame = true;
         self.render_current();
@@ -550,7 +521,7 @@ fn compute_letterbox_uniforms(
     };
 
     PresentUniforms {
-        color_mode: if is_yuv444 { 2 } else { 1 },
+        color_mode: if is_yuv444 { 2 } else { 0 },
         scale_x,
         scale_y,
         _pad: 0,
@@ -650,12 +621,16 @@ impl ViewportApp {
         let (Some(gpu), Some(cur)) = (&self.gpu, &self.cached_cursor) else {
             return;
         };
+        // Use the host's physical desktop dimensions (`initial_w`/`initial_h`) as denominator
+        // so 2x downsampled H.264 streams on 2K/4K hosts still scale high-DPI cursors accurately.
+        let ref_w = self.initial_w.max(gpu.video_width);
+        let ref_h = self.initial_h.max(gpu.video_height);
         let (rgba, w, h, hx, hy) = scale_cursor_proportional(
             cur,
             gpu.surface_config.width,
             gpu.surface_config.height,
-            gpu.video_width,
-            gpu.video_height,
+            ref_w,
+            ref_h,
             gpu.is_yuv444,
         );
         if let Ok(src) = CustomCursor::from_rgba(rgba, w, h, hx, hy) {

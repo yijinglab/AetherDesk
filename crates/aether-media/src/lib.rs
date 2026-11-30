@@ -63,4 +63,20 @@ mod tests {
         assert!(congested.target_bitrate_kbps < 8_000);
         assert!(congested.fec_redundancy_ratio >= 0.18);
     }
+
+    #[test]
+    fn test_compact_single_shard_pframe_fec_recovery() {
+        let tiny_pframe: Vec<u8> = (0..241usize).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+        let datagrams = packetize_frame_with_fec(&tiny_pframe, 1, 9, 12_345, false, false, 1200, 0.20).unwrap();
+        assert_eq!(datagrams.len(), 2, "1 original + 1 parity shard");
+        assert!(datagrams[0].len() < 300, "compact shard was {}", datagrams[0].len());
+
+        let mut reassembler = FrameReassembler::new(4);
+        // Drop original shard [0], feed only parity shard [1]
+        let recovered = reassembler
+            .push_datagram(datagrams[1].clone())
+            .unwrap()
+            .expect("single-shard P-frame should recover from parity shard alone");
+        assert_eq!(recovered.bitstream.as_ref(), tiny_pframe.as_slice());
+    }
 }

@@ -1,4 +1,4 @@
-use aether_codec::ScreenDecoder;
+use aether_codec::{is_keyframe_packet, ScreenDecoder};
 use aether_crypto::DeviceIdentity;
 use aether_media::FrameReassembler;
 use aether_net::{AetherNode, IncomingDatagram, ViewerSession};
@@ -7,21 +7,24 @@ use aether_render::{build_viewport_loop, run_viewport_blocking, ViewportEvent, V
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     io::{Read, Write},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
     },
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::{mpsc::UnboundedReceiver, Notify};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ViewerLaunchSpec {
     pub target: String,
     pub passcode: String,
     pub signal_url: String,
+    #[serde(default)]
+    pub relay_url: Option<String>,
     pub yuv444: bool,
 }
 
@@ -97,13 +100,19 @@ pub fn run_isolated_viewer_from_stdin() -> anyhow::Result<()> {
         .build()?;
 
     let ephemeral_id = Arc::new(DeviceIdentity::generate_ephemeral());
+    let relay_clean = spec
+        .relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     let session = rt.block_on(async {
-        let node = AetherNode::bind(ephemeral_id, Some(spec.signal_url.clone()), None).await?;
+        let node = AetherNode::bind(ephemeral_id, Some(spec.signal_url.clone()), relay_clean).await?;
         let mut s = node.connect_viewer(&spec.target, &spec.passcode).await?;
         s.send_control(&ControlMessage::ConfigureStream {
             max_fps: 60,
-            target_bitrate_kbps: if spec.yuv444 { 18_000 } else { 12_000 },
+            target_bitrate_kbps: if spec.yuv444 { 18_000 } else { 8_000 },
             yuv444: spec.yuv444,
         })
         .await?;
@@ -126,86 +135,218 @@ async fn run_viewer_streams(
     proxy: ViewportProxy,
     mut input_rx: UnboundedReceiver<InputEvent>,
 ) {
+    let epoch = Instant::now();
     let conn_dgram = session.conn.clone();
     let proxy_decode = proxy.clone();
     let proxy_stats = proxy.clone();
     let mut ctrl_tx = session.ctrl_tx;
 
-    // Unified single-decoder channel receiving both reliable keyframes and RS-FEC datagram deltas
-    let (decode_tx, mut decode_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, bool, Bytes)>();
+    let (decode_tx, mut decode_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, Bytes)>();
     let fps_counter = Arc::new(AtomicU32::new(0));
-    let fps_for_decode = fps_counter.clone();
+    let highest_acked_seq = Arc::new(AtomicU32::new(0));
+    let loss_permille_shared = Arc::new(AtomicU32::new(0));
+    let queue_delay_shared = Arc::new(AtomicU32::new(0));
+    let latest_rtt_us = Arc::new(AtomicU32::new(0));
+    let need_pli_keyframe = Arc::new(AtomicBool::new(false));
+    let ack_notify = Arc::new(Notify::new());
 
+    // 1. Gap-aware H.264 / YUV444 decoder with bounded BiStream/Datagram reorder buffer,
+    //    instant PLI keyframe recovery & credit ACKs
+    let fps_for_decode = fps_counter.clone();
+    let ack_seq_decode = highest_acked_seq.clone();
+    let pli_decode = need_pli_keyframe.clone();
+    let notify_decode = ack_notify.clone();
     let decode_task = tokio::spawn(async move {
         let mut decoder = ScreenDecoder::new();
-        let mut highest_seq = 0u32;
-        while let Some((seq, is_reliable, payload)) = decode_rx.recv().await {
-            if !is_reliable && seq <= highest_seq {
-                continue;
-            }
-            highest_seq = highest_seq.max(seq);
-            if let Ok(planes) = decoder.decode_packet(&payload) {
-                fps_for_decode.fetch_add(1, Ordering::Relaxed);
-                let _ = proxy_decode.send_event(ViewportEvent::PresentFrame(planes));
+        let mut last_decoded_seq = 0u32;
+        let mut last_pli_at = Instant::now() - Duration::from_secs(1);
+        let mut pending: BTreeMap<u32, (Bytes, Instant)> = BTreeMap::new();
+        let mut flush_interval = tokio::time::interval(Duration::from_millis(20));
+
+        loop {
+            tokio::select! {
+                maybe_item = decode_rx.recv() => {
+                    let Some((seq, payload)) = maybe_item else {
+                        break;
+                    };
+                    let is_kf = is_keyframe_packet(&payload);
+
+                    if is_kf {
+                        if last_decoded_seq != 0 && seq <= last_decoded_seq {
+                            continue;
+                        }
+                        if let Ok(Some(planes)) = decoder.decode_packet(&payload) {
+                            last_decoded_seq = seq;
+                            ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
+                            fps_for_decode.fetch_add(1, Ordering::Relaxed);
+                            let _ = proxy_decode.send_event(ViewportEvent::PresentFrame(planes));
+                            notify_decode.notify_one();
+                            pending.retain(|&s, _| s > last_decoded_seq);
+                        }
+                    } else if seq <= last_decoded_seq {
+                        continue;
+                    } else if last_decoded_seq == 0 || seq > last_decoded_seq + 1 {
+                        if pending.len() < 8 {
+                            pending.entry(seq).or_insert_with(|| (payload, Instant::now()));
+                        } else {
+                            // Too many frames queued behind a genuine loss: advance credit window and request IDR
+                            ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
+                            pending.clear();
+                            if last_pli_at.elapsed() >= Duration::from_millis(120) {
+                                last_pli_at = Instant::now();
+                                pli_decode.store(true, Ordering::Relaxed);
+                                notify_decode.notify_one();
+                            }
+                        }
+                        continue;
+                    } else if let Ok(Some(planes)) = decoder.decode_packet(&payload) {
+                        last_decoded_seq = seq;
+                        ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
+                        fps_for_decode.fetch_add(1, Ordering::Relaxed);
+                        let _ = proxy_decode.send_event(ViewportEvent::PresentFrame(planes));
+                        if seq % 2 == 0 {
+                            notify_decode.notify_one();
+                        }
+                    }
+
+                    while let Some((next_payload, _)) = pending.remove(&(last_decoded_seq + 1)) {
+                        let next_seq = last_decoded_seq + 1;
+                        if let Ok(Some(planes)) = decoder.decode_packet(&next_payload) {
+                            last_decoded_seq = next_seq;
+                            ack_seq_decode.fetch_max(next_seq, Ordering::Relaxed);
+                            fps_for_decode.fetch_add(1, Ordering::Relaxed);
+                            let _ = proxy_decode.send_event(ViewportEvent::PresentFrame(planes));
+                            if next_seq % 2 == 0 {
+                                notify_decode.notify_one();
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                _ = flush_interval.tick() => {
+                    if let Some((&oldest_seq, (_, queued_at))) = pending.iter().next() {
+                        if queued_at.elapsed() >= Duration::from_millis(65) {
+                            let max_pending = pending.keys().next_back().copied().unwrap_or(oldest_seq);
+                            ack_seq_decode.fetch_max(max_pending, Ordering::Relaxed);
+                            pending.clear();
+                            if last_pli_at.elapsed() >= Duration::from_millis(120) {
+                                last_pli_at = Instant::now();
+                                pli_decode.store(true, Ordering::Relaxed);
+                                notify_decode.notify_one();
+                            }
+                        }
+                    }
+                }
             }
         }
     });
 
+    // 2. Unreliable RS-FEC datagram reassembler
     let decode_tx_dgram = decode_tx.clone();
-    let fps_for_stats = fps_counter.clone();
+    let loss_dgram = loss_permille_shared.clone();
+    let qdelay_dgram = queue_delay_shared.clone();
+    let proxy_dgram_close = proxy.clone();
     let dgram_task = tokio::spawn(async move {
         let mut reassembler = FrameReassembler::new(4);
-        let epoch = Instant::now();
-        let mut last_report = Instant::now();
+        let mut decay_interval = tokio::time::interval(Duration::from_secs(1));
+        decay_interval.tick().await;
 
         loop {
             tokio::select! {
                 dgram_res = ViewerSession::next_datagram(&conn_dgram) => {
-                    let Ok(dgram) = dgram_res else { break; };
+                    let Ok(dgram) = dgram_res else {
+                        break;
+                    };
                     if let IncomingDatagram::VideoShard(raw) = dgram {
                         let now_us = epoch.elapsed().as_micros() as u32;
                         if let Ok(Some(assembled)) = reassembler.push_datagram(raw) {
                             reassembler.update_arrival_clock(now_us, assembled.capture_ts_us);
-                            let _ = decode_tx_dgram.send((
-                                assembled.frame_seq,
-                                false,
-                                assembled.bitstream,
-                            ));
+                            let _ = decode_tx_dgram.send((assembled.frame_seq, assembled.bitstream));
                         }
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-            }
-
-            if last_report.elapsed() >= Duration::from_secs(1) {
-                let stats = reassembler.snapshot_and_decay_stats();
-                let _ = aether_net::write_control_msg(
-                    &mut ctrl_tx,
-                    &ControlMessage::ReceiverFeedback {
-                        highest_frame_seq: stats.highest_frame_seq,
-                        loss_rate_permille: stats.loss_rate_permille,
-                        queuing_delay_us: stats.estimated_queuing_delay_us,
-                        request_keyframe: false,
-                    },
-                )
-                .await;
-
-                let fps = fps_for_stats.swap(0, Ordering::Relaxed);
-                let loss_pct = f32::from(stats.loss_rate_permille) / 10.0;
-                let q_ms = (stats.estimated_queuing_delay_us as f32) / 1000.0;
-                let _ = proxy_stats.send_event(ViewportEvent::UpdateTitleStats(format!(
-                    "{fps} FPS | Loss {loss_pct:.1}% | Queue {q_ms:.1}ms"
-                )));
-                last_report = Instant::now();
+                _ = decay_interval.tick() => {
+                    let stats = reassembler.snapshot_and_decay_stats();
+                    loss_dgram.store(u32::from(stats.loss_rate_permille), Ordering::Relaxed);
+                    qdelay_dgram.store(stats.estimated_queuing_delay_us, Ordering::Relaxed);
+                }
             }
         }
-        let _ = proxy_stats.send_event(ViewportEvent::CloseSession);
+        let _ = proxy_dgram_close.send_event(ViewportEvent::CloseSession);
     });
 
-    // Pure async input sender (immediately opens QUIC UniStream on first event and coalesces 1000Hz moves)
+    // 3. Fast credit-ACK sender + 1Hz Ping/Pong RTT & HUD telemetry updater
+    let ack_seq_fb = highest_acked_seq.clone();
+    let loss_fb = loss_permille_shared.clone();
+    let qdelay_fb = queue_delay_shared.clone();
+    let pli_fb = need_pli_keyframe.clone();
+    let notify_fb = ack_notify.clone();
+    let fps_fb = fps_counter.clone();
+    let rtt_fb = latest_rtt_us.clone();
+    let feedback_task = tokio::spawn(async move {
+        // Send initial Ping immediately so first HUD tick already has real RTT
+        let _ = aether_net::write_control_msg(
+            &mut ctrl_tx,
+            &ControlMessage::Ping {
+                sent_ts_us: epoch.elapsed().as_micros() as u64,
+            },
+        )
+        .await;
+
+        let mut hud_interval = tokio::time::interval(Duration::from_secs(1));
+        hud_interval.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = notify_fb.notified() => {
+                    let req_kf = pli_fb.swap(false, Ordering::Relaxed);
+                    let fb = ControlMessage::ReceiverFeedback {
+                        highest_frame_seq: ack_seq_fb.load(Ordering::Relaxed),
+                        loss_rate_permille: loss_fb.load(Ordering::Relaxed) as u16,
+                        queuing_delay_us: qdelay_fb.load(Ordering::Relaxed),
+                        request_keyframe: req_kf,
+                    };
+                    if aether_net::write_control_msg(&mut ctrl_tx, &fb).await.is_err() {
+                        break;
+                    }
+                }
+                _ = hud_interval.tick() => {
+                    let now_us = epoch.elapsed().as_micros() as u64;
+                    let _ = aether_net::write_control_msg(
+                        &mut ctrl_tx,
+                        &ControlMessage::Ping { sent_ts_us: now_us },
+                    )
+                    .await;
+
+                    let req_kf = pli_fb.swap(false, Ordering::Relaxed);
+                    let fb = ControlMessage::ReceiverFeedback {
+                        highest_frame_seq: ack_seq_fb.load(Ordering::Relaxed),
+                        loss_rate_permille: loss_fb.load(Ordering::Relaxed) as u16,
+                        queuing_delay_us: qdelay_fb.load(Ordering::Relaxed),
+                        request_keyframe: req_kf,
+                    };
+                    if aether_net::write_control_msg(&mut ctrl_tx, &fb).await.is_err() {
+                        break;
+                    }
+
+                    let fps = fps_fb.swap(0, Ordering::Relaxed);
+                    let loss_pct = (loss_fb.load(Ordering::Relaxed) as f32) / 10.0;
+                    let rtt_ms = (rtt_fb.load(Ordering::Relaxed) as f32) / 1000.0;
+                    let hud = if rtt_ms > 0.05 {
+                        format!("{fps} FPS | RTT {rtt_ms:.1}ms | Loss {loss_pct:.1}%")
+                    } else {
+                        format!("{fps} FPS | Loss {loss_pct:.1}%")
+                    };
+                    let _ = proxy_stats.send_event(ViewportEvent::UpdateTitleStats(hud));
+                }
+            }
+        }
+    });
+
+    // 4. Pure async input sender (immediately opens QUIC UniStream and coalesces 1000Hz moves)
     let mut input_tx_stream = session.input_tx;
     let input_send_task = tokio::spawn(async move {
-        // Send initial center hover to open QUIC unidirectional stream immediately on the wire
         if let Ok(init_bytes) = (InputEvent::MouseMove {
             norm_x: 32768,
             norm_y: 32768,
@@ -240,13 +381,19 @@ async fn run_viewer_streams(
         }
     });
 
+    // 5. Reliable control stream receiver (IDR keyframes, CursorShape, Pong RTT)
     let mut ctrl_rx = session.ctrl_rx;
     while let Ok(msg) = aether_net::read_control_msg(&mut ctrl_rx).await {
         match msg {
             ControlMessage::VideoFrameReliable {
                 frame_seq, payload, ..
             } => {
-                let _ = decode_tx.send((frame_seq, true, Bytes::from(payload)));
+                let _ = decode_tx.send((frame_seq, Bytes::from(payload)));
+            }
+            ControlMessage::Pong { echo_ts_us } => {
+                let now_us = epoch.elapsed().as_micros() as u64;
+                let rtt = now_us.saturating_sub(echo_ts_us) as u32;
+                latest_rtt_us.store(rtt, Ordering::Relaxed);
             }
             ControlMessage::CursorShape {
                 hotspot_x,
@@ -269,6 +416,7 @@ async fn run_viewer_streams(
     }
 
     input_send_task.abort();
+    feedback_task.abort();
     dgram_task.abort();
     decode_task.abort();
 }
