@@ -273,9 +273,7 @@ fn main() -> anyhow::Result<()> {
 
             // Accept incoming remote assistance sessions
             loop {
-                let (dw, dh) = DesktopCapturer::open_monitor(0)
-                    .map(|c| c.dimensions())
-                    .unwrap_or((1920, 1080));
+                let (dw, dh) = DesktopCapturer::primary_screen_dimensions();
                 let mon_cnt = DesktopCapturer::monitor_count();
 
                 match node
@@ -283,6 +281,17 @@ fn main() -> anyhow::Result<()> {
                     .await
                 {
                     Ok(Some(host_session)) => {
+                        // Gracefully stop any prior sharing session first so DXGI DuplicateOutput is released
+                        let had_prior = if let Some(prev_flag) = stop_holder.lock().take() {
+                            prev_flag.store(true, Ordering::Relaxed);
+                            true
+                        } else {
+                            false
+                        };
+                        if had_prior {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        }
+
                         let peer_short = format!("{:.10}", host_session.viewer_id.to_string());
                         let stop_flag = Arc::new(AtomicBool::new(false));
                         *stop_holder.lock() = Some(stop_flag.clone());

@@ -53,6 +53,7 @@ struct GpuVideoState {
     video_width: u32,
     video_height: u32,
     is_yuv444: bool,
+    has_first_frame: bool,
 }
 
 impl GpuVideoState {
@@ -242,6 +243,7 @@ impl GpuVideoState {
             video_width: vw,
             video_height: vh,
             is_yuv444: false,
+            has_first_frame: false,
         })
     }
 
@@ -382,6 +384,7 @@ impl GpuVideoState {
             );
         }
 
+        self.has_first_frame = true;
         self.render_current();
     }
 
@@ -411,7 +414,12 @@ impl GpuVideoState {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.051,
+                            g: 0.067,
+                            b: 0.090,
+                            a: 1.0,
+                        }),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -419,9 +427,11 @@ impl GpuVideoState {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            rpass.set_pipeline(&self.pipeline);
-            rpass.set_bind_group(0, &self.bind_group, &[]);
-            rpass.draw(0..3, 0..1);
+            if self.has_first_frame {
+                rpass.set_pipeline(&self.pipeline);
+                rpass.set_bind_group(0, &self.bind_group, &[]);
+                rpass.draw(0..3, 0..1);
+            }
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));

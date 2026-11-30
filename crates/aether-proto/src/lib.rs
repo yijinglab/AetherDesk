@@ -184,6 +184,13 @@ pub enum ControlMessage {
         height: u16,
         rgba_pixels: Vec<u8>,
     },
+    /// Flow-controlled reliable delivery for initial IDR keyframes and large full-screen transitions
+    /// so initial high-DPI 2K/4K frames never drop due to cold QUIC UDP datagram congestion windows.
+    VideoFrameReliable {
+        frame_seq: u32,
+        capture_ts_us: u32,
+        payload: Vec<u8>,
+    },
     ClipboardText {
         text: String,
     },

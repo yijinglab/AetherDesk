@@ -144,23 +144,31 @@ async fn drive_viewer_network(
     });
 
     let mut ctrl_rx = session.ctrl_rx;
+    let mut fallback_decoder = ScreenDecoder::new();
     while let Ok(msg) = aether_net::read_control_msg(&mut ctrl_rx).await {
-        if let ControlMessage::CursorShape {
-            hotspot_x,
-            hotspot_y,
-            width,
-            height,
-            rgba_pixels,
-            ..
-        } = msg
-        {
-            let _ = proxy.send_event(ViewportEvent::UpdateCursorShape {
-                rgba: rgba_pixels,
-                width,
-                height,
+        match msg {
+            ControlMessage::VideoFrameReliable { payload, .. } => {
+                if let Ok(planes) = fallback_decoder.decode_packet(&payload) {
+                    let _ = proxy.send_event(ViewportEvent::PresentFrame(planes));
+                }
+            }
+            ControlMessage::CursorShape {
                 hotspot_x,
                 hotspot_y,
-            });
+                width,
+                height,
+                rgba_pixels,
+                ..
+            } => {
+                let _ = proxy.send_event(ViewportEvent::UpdateCursorShape {
+                    rgba: rgba_pixels,
+                    width,
+                    height,
+                    hotspot_x,
+                    hotspot_y,
+                });
+            }
+            _ => {}
         }
     }
 

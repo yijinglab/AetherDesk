@@ -83,6 +83,24 @@ impl DesktopCapturer {
         }
     }
 
+    /// Queries primary display pixel resolution without creating an `IDXGIOutputDuplication` handle,
+    /// avoiding single-process DXGI duplication conflicts with active screen-sharing sessions.
+    pub fn primary_screen_dimensions() -> (u32, u32) {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+            };
+            let w = GetSystemMetrics(SM_CXSCREEN).max(2) as u32;
+            let h = GetSystemMetrics(SM_CYSCREEN).max(2) as u32;
+            (w, h)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            (1920, 1080)
+        }
+    }
+
     pub fn poll_next(&mut self, timeout_ms: u32) -> anyhow::Result<CaptureTick> {
         #[cfg(target_os = "windows")]
         {

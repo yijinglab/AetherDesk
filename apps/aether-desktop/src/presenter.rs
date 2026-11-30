@@ -7,11 +7,14 @@ use aether_proto::{ControlMessage, CursorPosDatagram, CAP_INPUT_CONTROL};
 use parking_lot::Mutex;
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
     },
     time::{Duration, Instant},
 };
+
+/// Threshold above which burst frames ride the flow-controlled QUIC stream instead of UDP datagrams.
+const RELIABLE_FRAME_THRESHOLD_BYTES: usize = 36 * 1024;
 
 #[derive(Clone, Copy)]
 struct SharedEncoderState {
@@ -27,15 +30,16 @@ pub async fn serve_authenticated_peer(
 ) -> anyhow::Result<()> {
     let shared_cfg = Arc::new(Mutex::new(SharedEncoderState {
         decision: AbrDecision {
-            target_bitrate_kbps: 10_000,
+            target_bitrate_kbps: 12_000,
             max_fps: 60,
-            fec_redundancy_ratio: 0.08,
+            fec_redundancy_ratio: 0.10,
         },
         yuv444: false,
         force_keyframe: true,
         switch_monitor: None,
     }));
 
+    let active_monitor = Arc::new(AtomicU32::new(0));
     let conn = session.conn.clone();
     let max_dgram = session.max_datagram_size();
     let granted_caps = session.granted_caps;
@@ -43,10 +47,11 @@ pub async fn serve_authenticated_peer(
 
     // 1. Control feedback & stream reconfiguration loop
     let cfg_ctrl = shared_cfg.clone();
+    let mon_ctrl = active_monitor.clone();
     let stop_ctrl = stop_flag.clone();
     let mut ctrl_rx = session.ctrl_rx;
     let ctrl_task = tokio::spawn(async move {
-        let mut abr = AbrController::new(10_000, 60);
+        let mut abr = AbrController::new(12_000, 60);
         while !stop_ctrl.load(Ordering::Relaxed) {
             let Ok(msg) = HostSession::recv_control(&mut ctrl_rx).await else {
                 break;
@@ -78,6 +83,7 @@ pub async fn serve_authenticated_peer(
                     guard.force_keyframe = true;
                 }
                 ControlMessage::SwitchMonitor { monitor_index } => {
+                    mon_ctrl.store(u32::from(monitor_index), Ordering::Relaxed);
                     cfg_ctrl.lock().switch_monitor = Some(monitor_index);
                 }
                 ControlMessage::Disconnect { .. } => break,
@@ -87,35 +93,41 @@ pub async fn serve_authenticated_peer(
         stop_ctrl.store(true, Ordering::Relaxed);
     });
 
-    // 2. Interactive peripheral input dispatch loop (only if CAP_INPUT_CONTROL was granted)
+    // 2. Async unidirectional peripheral input receiver (never blocks initial video keyframe!)
     let stop_input = stop_flag.clone();
-    let mut input_rx = session.input_rx;
+    let conn_input = conn.clone();
+    let mon_input = active_monitor.clone();
     let input_task = tokio::spawn(async move {
         if (granted_caps & CAP_INPUT_CONTROL) == 0 {
             return;
         }
+        let Ok(mut input_rx) = conn_input.accept_uni().await else {
+            return;
+        };
         let Ok(mut injector) = InputInjector::new() else {
             return;
         };
         while !stop_input.load(Ordering::Relaxed) {
             match HostSession::recv_input(&mut input_rx).await {
                 Ok(ev) => {
+                    injector.set_monitor_index(mon_input.load(Ordering::Relaxed));
                     let _ = injector.inject(&ev);
                 }
                 Err(_) => break,
             }
         }
-        stop_input.store(true, Ordering::Relaxed);
     });
 
-    // 3. Screen frame capture, tile-delta encode & RS-FEC datagram sender thread
+    // 3. Screen frame capture, hybrid Reliable-Keyframe + Datagram-FEC-Delta sender thread
     let stop_cap = stop_flag.clone();
-    let ctrl_tx_cursor = ctrl_tx.clone();
+    let ctrl_tx_sender = ctrl_tx.clone();
     let conn_cap = conn.clone();
     let rt_handle = tokio::runtime::Handle::current();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<anyhow::Result<()>>();
 
-    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let mut capturer = DesktopCapturer::open_monitor(0)?;
+    std::thread::spawn(move || {
+        let result = (|| -> anyhow::Result<()> {
+            let mut capturer = DesktopCapturer::open_monitor(0)?;
         let (init_w, init_h) = capturer.dimensions();
         let mut encoder = ScreenEncoder::new(init_w, init_h, false);
         let mut frame_seq = 1u32;
@@ -123,7 +135,7 @@ pub async fn serve_authenticated_peer(
         let mut last_shape_hash = [0u8; 32];
         let mut last_frame_sent = Instant::now();
 
-        while !stop_cap.load(Ordering::Relaxed) {
+        while !stop_cap.load(Ordering::Relaxed) && conn_cap.close_reason().is_none() {
             let state_snap = {
                 let mut g = shared_cfg.lock();
                 let snap = *g;
@@ -143,7 +155,7 @@ pub async fn serve_authenticated_peer(
 
             let min_interval =
                 Duration::from_micros(1_000_000 / u64::from(state_snap.decision.max_fps.max(15)));
-            if last_frame_sent.elapsed() < min_interval {
+            if frame_seq > 1 && last_frame_sent.elapsed() < min_interval {
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
@@ -171,7 +183,7 @@ pub async fn serve_authenticated_peer(
                             height: shape.height,
                             rgba_pixels: shape.rgba_pixels,
                         };
-                        let tx_ref = ctrl_tx_cursor.clone();
+                        let tx_ref = ctrl_tx_sender.clone();
                         rt_handle.spawn(async move {
                             let mut guard = tx_ref.lock().await;
                             let _ = aether_net::write_control_msg(&mut guard, &msg).await;
@@ -183,34 +195,53 @@ pub async fn serve_authenticated_peer(
             if let Some(desktop) = tick.frame {
                 let encoded =
                     encoder.encode_bgra(desktop.width, desktop.height, &desktop.bgra_bytes)?;
-                let datagrams = packetize_frame_with_fec(
-                    &encoded.payload,
-                    1,
-                    frame_seq,
-                    desktop.timestamp_us as u32,
-                    encoded.is_keyframe,
-                    encoded.is_yuv444,
-                    max_dgram,
-                    state_snap.decision.fec_redundancy_ratio,
-                )?;
+                let seq = frame_seq;
                 frame_seq = frame_seq.wrapping_add(1);
                 last_frame_sent = Instant::now();
+                let ts_us = desktop.timestamp_us as u32;
 
-                for (idx, dgram) in datagrams.into_iter().enumerate() {
-                    if conn_cap.send_datagram(dgram).is_err() {
-                        stop_cap.store(true, Ordering::Relaxed);
+                // Keyframes and large full-screen transitions use flow-controlled QUIC reliable delivery
+                // so 2K/4K initial screens NEVER drop to 0 FPS due to cold UDP buffers!
+                if encoded.is_keyframe || encoded.payload.len() > RELIABLE_FRAME_THRESHOLD_BYTES {
+                    let msg = ControlMessage::VideoFrameReliable {
+                        frame_seq: seq,
+                        capture_ts_us: ts_us,
+                        payload: encoded.payload.to_vec(),
+                    };
+                    let tx_ref = ctrl_tx_sender.clone();
+                    let send_ok = rt_handle.block_on(async move {
+                        let mut guard = tx_ref.lock().await;
+                        aether_net::write_control_msg(&mut guard, &msg).await.is_ok()
+                    });
+                    if !send_ok {
                         break;
                     }
-                    // Gentle micro-pacing on large bursts (>24 shards) to avoid router tail drop
-                    if idx > 0 && idx % 24 == 0 {
-                        std::thread::yield_now();
+                } else {
+                    let datagrams = packetize_frame_with_fec(
+                        &encoded.payload,
+                        1,
+                        seq,
+                        ts_us,
+                        false,
+                        encoded.is_yuv444,
+                        max_dgram,
+                        state_snap.decision.fec_redundancy_ratio,
+                    )?;
+                    for dgram in datagrams {
+                        // Transient buffer pressure on unreliable datagrams must not abort session
+                        let _ = conn_cap.send_datagram(dgram);
                     }
                 }
             }
-        }
-        Ok(())
-    })
-    .await??;
+            }
+            Ok(())
+        })();
+        let _ = done_tx.send(result);
+    });
+
+    if let Ok(Err(err)) = done_rx.await {
+        tracing::error!("capture pipeline error: {err:#}");
+    }
 
     stop_flag.store(true, Ordering::Relaxed);
     ctrl_task.abort();
