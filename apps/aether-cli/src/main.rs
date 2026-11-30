@@ -3,7 +3,7 @@ use aether_crypto::{generate_6digit_passcode, DeviceIdentity};
 use aether_input::enable_per_monitor_dpi_awareness;
 use aether_media::FrameReassembler;
 use aether_net::{AetherNode, IncomingDatagram, ViewerSession};
-use aether_proto::{format_short_code_pretty, ControlMessage, InputEvent};
+use aether_proto::{format_short_code_pretty, summarize_target_label, ControlMessage, InputEvent};
 use aether_render::{build_viewport_loop, run_viewport_blocking, ViewportEvent, ViewportProxy};
 use clap::{Parser, Subcommand};
 use std::{
@@ -11,6 +11,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::sync::mpsc::UnboundedReceiver;
 
 #[derive(Debug, Parser)]
 #[command(name = "aether-cli", about = "AetherDesk command-line viewer and diagnostics utility")]
@@ -62,8 +63,9 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Commands::Connect { target, passcode } => {
+            let short_label = summarize_target_label(&target);
             let (event_loop, proxy) = build_viewport_loop()?;
-            let (input_tx, input_rx) = crossbeam_channel::bounded::<InputEvent>(256);
+            let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
 
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -81,7 +83,7 @@ fn main() -> anyhow::Result<()> {
 
             let init_w = session.desktop_width;
             let init_h = session.desktop_height;
-            let title = format!("AetherDesk - Connected to {target}");
+            let title = format!("AetherDesk - {short_label}");
 
             rt.spawn(drive_viewer_network(session, proxy, input_rx));
             run_viewport_blocking(event_loop, title, init_w, init_h, input_tx)?;
@@ -93,7 +95,7 @@ fn main() -> anyhow::Result<()> {
 async fn drive_viewer_network(
     session: ViewerSession,
     proxy: ViewportProxy,
-    input_rx: crossbeam_channel::Receiver<InputEvent>,
+    mut input_rx: UnboundedReceiver<InputEvent>,
 ) {
     let conn_for_dgram = session.conn.clone();
     let proxy_for_dgram = proxy.clone();
@@ -131,11 +133,10 @@ async fn drive_viewer_network(
     });
 
     let mut input_tx_stream = session.input_tx;
-    tokio::task::spawn_blocking(move || {
-        let rt_handle = tokio::runtime::Handle::current();
-        while let Ok(ev) = input_rx.recv() {
+    let input_send_task = tokio::spawn(async move {
+        while let Some(ev) = input_rx.recv().await {
             if let Ok(framed) = ev.encode_framed() {
-                if rt_handle.block_on(input_tx_stream.write_all(&framed)).is_err() {
+                if input_tx_stream.write_all(&framed).await.is_err() {
                     break;
                 }
             }
@@ -163,5 +164,6 @@ async fn drive_viewer_network(
         }
     }
 
+    input_send_task.abort();
     dgram_task.abort();
 }

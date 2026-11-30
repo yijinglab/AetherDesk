@@ -10,7 +10,7 @@ aether-codec = { path = "../aether-codec" }
 wgpu.workspace = true
 winit.workspace = true
 pollster.workspace = true
-crossbeam-channel.workspace = true
+tokio.workspace = true
 bytemuck = { version = "1.19", features = ["derive"] }
 tracing.workspace = true
 anyhow.workspace = true

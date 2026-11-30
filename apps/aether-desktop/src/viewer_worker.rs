@@ -2,7 +2,7 @@ use aether_codec::ScreenDecoder;
 use aether_crypto::DeviceIdentity;
 use aether_media::FrameReassembler;
 use aether_net::{AetherNode, IncomingDatagram, ViewerSession};
-use aether_proto::{ControlMessage, InputEvent};
+use aether_proto::{summarize_target_label, ControlMessage, InputEvent};
 use aether_render::{build_viewport_loop, run_viewport_blocking, ViewportEvent, ViewportProxy};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,6 +11,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::sync::mpsc::UnboundedReceiver;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ViewerLaunchSpec {
@@ -22,14 +23,13 @@ pub struct ViewerLaunchSpec {
 
 /// Spawns a dedicated child OS process (`aether-desktop.exe --internal-viewer`) so each remote
 /// desktop window owns an independent `winit` EventLoop and isolated DX12/GPU swapchain.
-/// Credentials are piped over stdin so they never appear in process command-line arguments.
 pub fn spawn_remote_viewer_process(
     spec: ViewerLaunchSpec,
     on_status: impl Fn(String) + Send + Sync + 'static,
 ) {
     std::thread::spawn(move || {
-        let target_label = spec.target.clone();
-        on_status(format!("Connecting to {target_label}..."));
+        let short_label = summarize_target_label(&spec.target);
+        on_status(format!("Connecting to {short_label}..."));
 
         let exe_path = match std::env::current_exe() {
             Ok(p) => p,
@@ -58,19 +58,21 @@ pub fn spawn_remote_viewer_process(
             }
         }
 
-        on_status(format!("Session active: {target_label}"));
+        on_status(format!("Session active: {short_label}"));
 
         match child.wait_with_output() {
             Ok(out) if out.status.success() => {
-                on_status("Remote session closed.".into());
+                on_status(format!("Session ended ({short_label})"));
             }
             Ok(out) => {
                 let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                let summary = err_txt
+                let summary: String = err_txt
                     .lines()
                     .last()
                     .unwrap_or("viewer exited with error")
-                    .to_string();
+                    .chars()
+                    .take(80)
+                    .collect();
                 on_status(format!("Session error: {summary}"));
             }
             Err(err) => {
@@ -85,15 +87,14 @@ pub fn run_isolated_viewer_from_stdin() -> anyhow::Result<()> {
     let mut raw_stdin = Vec::new();
     std::io::stdin().read_to_end(&mut raw_stdin)?;
     let spec: ViewerLaunchSpec = serde_json::from_slice(&raw_stdin)?;
+    let short_label = summarize_target_label(&spec.target);
 
-    // Build this process's single winit EventLoop cleanly on the main thread!
     let (event_loop, proxy) = build_viewport_loop()?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
 
-    // Ephemeral viewer identity ensures zero EndpointId collision even during same-PC loopback testing!
     let ephemeral_id = Arc::new(DeviceIdentity::generate_ephemeral());
 
     let session = rt.block_on(async {
@@ -108,10 +109,10 @@ pub fn run_isolated_viewer_from_stdin() -> anyhow::Result<()> {
         Ok::<ViewerSession, anyhow::Error>(s)
     })?;
 
-    let (input_tx, input_rx) = crossbeam_channel::bounded::<InputEvent>(256);
+    let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
     let init_w = session.desktop_width;
     let init_h = session.desktop_height;
-    let title = format!("AetherDesk Remote - {}", spec.target);
+    let title = format!("AetherDesk - {short_label}");
 
     let net_handle = rt.spawn(run_viewer_streams(session, proxy, input_rx));
     let res = run_viewport_blocking(event_loop, title, init_w, init_h, input_tx);
@@ -122,7 +123,7 @@ pub fn run_isolated_viewer_from_stdin() -> anyhow::Result<()> {
 async fn run_viewer_streams(
     session: ViewerSession,
     proxy: ViewportProxy,
-    input_rx: crossbeam_channel::Receiver<InputEvent>,
+    mut input_rx: UnboundedReceiver<InputEvent>,
 ) {
     let conn_dgram = session.conn.clone();
     let proxy_dgram = proxy.clone();
@@ -174,12 +175,30 @@ async fn run_viewer_streams(
         let _ = proxy_dgram.send_event(ViewportEvent::CloseSession);
     });
 
+    // Pure async input sender (coalesces bursty 1000Hz MouseMove events while preserving every click/key!)
     let mut input_tx_stream = session.input_tx;
-    tokio::task::spawn_blocking(move || {
-        let handle = tokio::runtime::Handle::current();
-        while let Ok(ev) = input_rx.recv() {
+    let input_send_task = tokio::spawn(async move {
+        while let Some(mut ev) = input_rx.recv().await {
+            if matches!(ev, InputEvent::MouseMove { .. }) {
+                // Coalesce queued back-to-back MouseMove events, stopping immediately before any click/key!
+                while let Ok(peeked) = input_rx.try_recv() {
+                    if matches!(peeked, InputEvent::MouseMove { .. }) {
+                        ev = peeked;
+                    } else {
+                        // Flush latest MouseMove first, then send the non-move event immediately!
+                        if let Ok(move_framed) = ev.encode_framed() {
+                            if input_tx_stream.write_all(&move_framed).await.is_err() {
+                                return;
+                            }
+                        }
+                        ev = peeked;
+                        break;
+                    }
+                }
+            }
+
             if let Ok(framed) = ev.encode_framed() {
-                if handle.block_on(input_tx_stream.write_all(&framed)).is_err() {
+                if input_tx_stream.write_all(&framed).await.is_err() {
                     break;
                 }
             }
@@ -207,5 +226,6 @@ async fn run_viewer_streams(
         }
     }
 
+    input_send_task.abort();
     dgram_task.abort();
 }

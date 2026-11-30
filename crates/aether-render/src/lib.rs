@@ -2,8 +2,8 @@ use aether_codec::DecodedYuvPlanes;
 use aether_proto::{InputEvent, MouseButtonKind};
 use anyhow::Context;
 use bytemuck::{Pod, Zeroable};
-use crossbeam_channel::Sender;
 use std::sync::Arc;
+use tokio::sync::mpsc::UnboundedSender;
 use wgpu::util::DeviceExt;
 use winit::{
     application::ApplicationHandler,
@@ -547,13 +547,112 @@ fn compute_letterbox_uniforms(
     }
 }
 
+#[derive(Clone)]
+struct CachedRemoteCursor {
+    rgba: Vec<u8>,
+    width: u16,
+    height: u16,
+    hotspot_x: u16,
+    hotspot_y: u16,
+}
+
+/// Resamples an RGBA cursor bitmap proportionally to `(rendered_viewport_height / remote_desktop_height)`
+/// using bilinear filtering so high-DPI 4K host cursors never appear oversized on lower-resolution viewers.
+fn scale_cursor_proportional(
+    src: &CachedRemoteCursor,
+    surf_w: u32,
+    surf_h: u32,
+    vid_w: u32,
+    vid_h: u32,
+    is_yuv444: bool,
+) -> (Vec<u8>, u16, u16, u16, u16) {
+    let uniforms = compute_letterbox_uniforms(surf_w, surf_h, vid_w, vid_h, is_yuv444);
+    let rendered_vid_h = (surf_h.max(1) as f32) * uniforms.scale_y;
+    let scale = (rendered_vid_h / (vid_h.max(1) as f32)).clamp(0.20, 2.0);
+
+    if (scale - 1.0).abs() < 0.06 {
+        return (
+            src.rgba.clone(),
+            src.width,
+            src.height,
+            src.hotspot_x.min(src.width.saturating_sub(1)),
+            src.hotspot_y.min(src.height.saturating_sub(1)),
+        );
+    }
+
+    let sw = usize::from(src.width.max(1));
+    let sh = usize::from(src.height.max(1));
+    let dw = ((sw as f32 * scale).round() as usize).clamp(12, 128);
+    let dh = ((sh as f32 * scale).round() as usize).clamp(12, 128);
+
+    let mut dst = vec![0u8; dw * dh * 4];
+    for dy in 0..dh {
+        let fy = ((dy as f32 + 0.5) * (sh as f32) / (dh as f32) - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy - (y0 as f32);
+
+        for dx in 0..dw {
+            let fx =
+                ((dx as f32 + 0.5) * (sw as f32) / (dw as f32) - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = fx - (x0 as f32);
+
+            let idx00 = (y0 * sw + x0) * 4;
+            let idx10 = (y0 * sw + x1) * 4;
+            let idx01 = (y1 * sw + x0) * 4;
+            let idx11 = (y1 * sw + x1) * 4;
+            let out_idx = (dy * dw + dx) * 4;
+
+            for c in 0..4 {
+                let p00 = f32::from(src.rgba.get(idx00 + c).copied().unwrap_or(0));
+                let p10 = f32::from(src.rgba.get(idx10 + c).copied().unwrap_or(0));
+                let p01 = f32::from(src.rgba.get(idx01 + c).copied().unwrap_or(0));
+                let p11 = f32::from(src.rgba.get(idx11 + c).copied().unwrap_or(0));
+                let top = p00 + (p10 - p00) * wx;
+                let bot = p01 + (p11 - p01) * wx;
+                dst[out_idx + c] = (top + (bot - top) * wy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    let hx = ((f32::from(src.hotspot_x) * (dw as f32) / (sw as f32)).round() as u16)
+        .min((dw as u16).saturating_sub(1));
+    let hy = ((f32::from(src.hotspot_y) * (dh as f32) / (sh as f32)).round() as u16)
+        .min((dh as u16).saturating_sub(1));
+
+    (dst, dw as u16, dh as u16, hx, hy)
+}
+
 struct ViewportApp {
     window_title_prefix: String,
     initial_w: u32,
     initial_h: u32,
     gpu: Option<GpuVideoState>,
-    input_tx: Sender<InputEvent>,
+    input_tx: UnboundedSender<InputEvent>,
     last_norm_pos: (u16, u16),
+    cached_cursor: Option<CachedRemoteCursor>,
+}
+
+impl ViewportApp {
+    fn apply_scaled_cursor(&self, event_loop: &ActiveEventLoop) {
+        let (Some(gpu), Some(cur)) = (&self.gpu, &self.cached_cursor) else {
+            return;
+        };
+        let (rgba, w, h, hx, hy) = scale_cursor_proportional(
+            cur,
+            gpu.surface_config.width,
+            gpu.surface_config.height,
+            gpu.video_width,
+            gpu.video_height,
+            gpu.is_yuv444,
+        );
+        if let Ok(src) = CustomCursor::from_rgba(rgba, w, h, hx, hy) {
+            let hw_cursor = event_loop.create_custom_cursor(src);
+            gpu.window.set_cursor(hw_cursor);
+        }
+    }
 }
 
 impl ApplicationHandler<ViewportEvent> for ViewportApp {
@@ -586,8 +685,16 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ViewportEvent) {
         match event {
             ViewportEvent::PresentFrame(planes) => {
+                let dims_changed = self
+                    .gpu
+                    .as_ref()
+                    .map(|g| g.video_width != planes.width || g.video_height != planes.height)
+                    .unwrap_or(false);
                 if let Some(gpu) = &mut self.gpu {
                     gpu.upload_and_present(&planes);
+                }
+                if dims_changed {
+                    self.apply_scaled_cursor(event_loop);
                 }
             }
             ViewportEvent::UpdateCursorShape {
@@ -597,18 +704,14 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 hotspot_x,
                 hotspot_y,
             } => {
-                if let Some(gpu) = &self.gpu {
-                    if let Ok(src) = CustomCursor::from_rgba(
-                        rgba,
-                        width,
-                        height,
-                        hotspot_x.min(width.saturating_sub(1)),
-                        hotspot_y.min(height.saturating_sub(1)),
-                    ) {
-                        let hw_cursor = event_loop.create_custom_cursor(src);
-                        gpu.window.set_cursor(hw_cursor);
-                    }
-                }
+                self.cached_cursor = Some(CachedRemoteCursor {
+                    rgba,
+                    width,
+                    height,
+                    hotspot_x,
+                    hotspot_y,
+                });
+                self.apply_scaled_cursor(event_loop);
             }
             ViewportEvent::UpdateTitleStats(stats) => {
                 if let Some(gpu) = &self.gpu {
@@ -637,6 +740,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     gpu.resize(new_size);
                     gpu.render_current();
                 }
+                self.apply_scaled_cursor(event_loop);
             }
             WindowEvent::RedrawRequested => {
                 if let Some(gpu) = &mut self.gpu {
@@ -649,7 +753,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         self.last_norm_pos = (nx, ny);
                         let _ = self
                             .input_tx
-                            .try_send(InputEvent::MouseMove { norm_x: nx, norm_y: ny });
+                            .send(InputEvent::MouseMove { norm_x: nx, norm_y: ny });
                     }
                 }
             }
@@ -733,7 +837,7 @@ pub fn run_viewport_blocking(
     title_prefix: String,
     initial_w: u32,
     initial_h: u32,
-    input_tx: Sender<InputEvent>,
+    input_tx: UnboundedSender<InputEvent>,
 ) -> anyhow::Result<()> {
     let mut app = ViewportApp {
         window_title_prefix: title_prefix,
@@ -742,6 +846,7 @@ pub fn run_viewport_blocking(
         gpu: None,
         input_tx,
         last_norm_pos: (32768, 32768),
+        cached_cursor: None,
     };
     event_loop.run_app(&mut app)?;
     Ok(())

@@ -1,16 +1,22 @@
-import { Button, LineEdit, CheckBox, AboutSlint, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { Button, LineEdit, CheckBox, AboutSlint, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
 
 export component MainWindow inherits Window {
     title: "AetherDesk - Decentralized Low-Latency Remote Desktop";
+    min-width: 760px;
     preferred-width: 780px;
     preferred-height: 540px;
     background: #0d1117;
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
 
     in property <string> local-short-code: "--- --- ---";
     in property <string> local-passcode: "------";
     in property <string> direct-ticket: "";
     in property <string> status-text: "Initializing P2P QUIC Endpoint...";
     in property <string> active-sharing-banner: "";
+    in property <bool> is-elevated: false;
     in-out property <string> remote-target-input: "";
     in-out property <string> remote-passcode-input: "";
     in-out property <string> signal-url-input: "http://127.0.0.1:8440";
@@ -18,20 +24,21 @@ export component MainWindow inherits Window {
     in property <bool> local-signal-running: false;
 
     callback refresh-passcode();
-    callback copy-ticket();
     callback connect-remote(string, string, bool);
     callback apply-signal-url(string);
     callback start-embedded-signal();
     callback disconnect-active-sharing();
+    callback elevate-host();
 
     VerticalBox {
         padding: 20px;
         spacing: 14px;
 
-        // Top Header Bar
+        // Top Header Bar (Fixed width stability: status text elides cleanly instead of stretching window!)
         HorizontalBox {
-            alignment: space-between;
+            spacing: 12px;
             VerticalBox {
+                horizontal-stretch: 1;
                 spacing: 2px;
                 Text {
                     text: "AetherDesk";
@@ -43,7 +50,13 @@ export component MainWindow inherits Window {
                     text: root.status-text;
                     font-size: 12px;
                     color: #58a6ff;
+                    overflow: elide;
                 }
+            }
+
+            if !root.is-elevated : Button {
+                text: "Run as Admin (Full Control)";
+                clicked => { root.elevate-host(); }
             }
 
             if root.active-sharing-banner != "" : Rectangle {
@@ -58,6 +71,8 @@ export component MainWindow inherits Window {
                         color: #ffffff;
                         font-size: 12px;
                         vertical-alignment: center;
+                        max-width: 220px;
+                        overflow: elide;
                     }
                     Button {
                         text: "Stop Session";
@@ -74,6 +89,7 @@ export component MainWindow inherits Window {
             // Left Card: Allow Remote Assistance (This Desk)
             Rectangle {
                 horizontal-stretch: 1;
+                min-width: 340px;
                 background: #161b22;
                 border-color: #30363d;
                 border-width: 1px;
@@ -140,6 +156,7 @@ export component MainWindow inherits Window {
             // Right Card: Control a Remote Desk
             Rectangle {
                 horizontal-stretch: 1;
+                min-width: 340px;
                 background: #161b22;
                 border-color: #30363d;
                 border-width: 1px;
@@ -239,6 +256,7 @@ export component MainWindow inherits Window {
                 color: #6e7681;
                 font-size: 11px;
                 vertical-alignment: center;
+                overflow: elide;
             }
             AboutSlint {
                 preferred-height: 38px;

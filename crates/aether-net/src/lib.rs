@@ -307,7 +307,9 @@ impl AetherNode {
                     .context("host confirmation MAC verification failed")?;
 
                 // Open dedicated unidirectional stream for low-latency peripheral input
-                let input_tx = conn.open_uni().await?;
+                // and immediately transmit 1-byte stream header so QUIC opens the stream on the wire.
+                let mut input_tx = conn.open_uni().await?;
+                input_tx.write_all(&[0xAE]).await?;
 
                 Ok(ViewerSession {
                     conn,
@@ -422,7 +424,9 @@ impl AetherNode {
                 )
                 .await?;
 
-                let input_rx = conn.accept_uni().await?;
+                let mut input_rx = conn.accept_uni().await?;
+                let mut stream_magic = [0u8; 1];
+                input_rx.read_exact(&mut stream_magic).await?;
                 let viewer_id = conn.remote_id();
                 Ok(Some(HostSession {
                     conn,

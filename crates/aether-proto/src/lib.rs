@@ -394,6 +394,33 @@ pub fn format_short_code_pretty(code: &str) -> String {
     }
 }
 
+/// Converts a raw target string (either a 9-digit code, federated `code@host`, or a long `aether://` URI)
+/// into a concise, UI-safe display label (max ~28 chars) so long tickets never overflow window layouts.
+pub fn summarize_target_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("aether://") {
+        if let Some((_, query)) = rest.split_once('?') {
+            for pair in query.split('&') {
+                if let Some(("code", code_val)) = pair.split_once('=') {
+                    let pretty = format_short_code_pretty(code_val);
+                    return format!("{pretty} (P2P)");
+                }
+            }
+        }
+        let host_part = rest.split('?').next().unwrap_or(rest);
+        let short_id: String = host_part.chars().take(10).collect();
+        return format!("Peer {short_id}...");
+    }
+    let code_only = trimmed.split('@').next().unwrap_or(trimmed);
+    let pretty = format_short_code_pretty(code_only);
+    if pretty.len() > 28 {
+        let truncated: String = pretty.chars().take(25).collect();
+        format!("{truncated}...")
+    } else {
+        pretty
+    }
+}
+
 /// Strips hyphens/spaces and validates Luhn-9 checksum.
 pub fn normalize_short_code(raw: &str) -> Result<String, ProtoError> {
     let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();

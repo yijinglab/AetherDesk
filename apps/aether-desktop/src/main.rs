@@ -5,7 +5,7 @@ mod viewer_worker;
 
 use aether_capture::DesktopCapturer;
 use aether_crypto::{generate_6digit_passcode, DeviceIdentity};
-use aether_input::enable_per_monitor_dpi_awareness;
+use aether_input::{enable_per_monitor_dpi_awareness, is_process_elevated, relaunch_as_admin};
 use aether_net::AetherNode;
 use aether_proto::format_short_code_pretty;
 use aether_signal::{build_signal_router, SignalServerState};
@@ -79,11 +79,19 @@ fn main() -> anyhow::Result<()> {
     let shared_node: Arc<RwLock<Option<AetherNode>>> = Arc::new(RwLock::new(None));
 
     let ui = MainWindow::new()?;
+    ui.set_is_elevated(is_process_elevated());
     ui.set_local_short_code(format_short_code_pretty(identity.short_code()).into());
     ui.set_local_passcode(active_passcode.read().as_str().into());
     if let Some(saved_url) = load_saved_signal_url() {
         ui.set_signal_url_input(saved_url.into());
     }
+
+    // 0. Optional one-click UAC elevation so Host can inject input into Administrator windows
+    ui.on_elevate_host(|| {
+        if let Ok(true) = relaunch_as_admin() {
+            std::process::exit(0);
+        }
+    });
 
     // 1. Rotate 6-digit verification passcode
     {

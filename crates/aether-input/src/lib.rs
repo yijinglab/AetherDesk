@@ -12,20 +12,75 @@ pub fn enable_per_monitor_dpi_awareness() {
     }
 }
 
+/// Checks whether the current process is running with elevated Administrator privileges on Windows.
+pub fn is_process_elevated() -> bool {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        windows::Win32::UI::Shell::IsUserAnAdmin().as_bool()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+/// Relaunches the current executable with the Windows UAC elevation prompt (`runas`) so `SendInput`
+/// can interact with Administrator windows (Task Manager, elevated terminals, installers).
+pub fn relaunch_as_admin() -> anyhow::Result<bool> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let exe = std::env::current_exe()?;
+        let verb_w: Vec<u16> = std::ffi::OsStr::new("runas")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let file_w: Vec<u16> = exe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let hinst = ShellExecuteW(
+            None,
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(file_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        Ok((hinst.0 as isize) > 32)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(false)
+    }
+}
+
 pub struct InputInjector {
-    _private: (),
+    active_monitor_index: u32,
 }
 
 impl InputInjector {
     pub fn new() -> anyhow::Result<Self> {
         enable_per_monitor_dpi_awareness();
-        Ok(Self { _private: () })
+        Ok(Self {
+            active_monitor_index: 0,
+        })
+    }
+
+    pub fn set_monitor_index(&mut self, index: u32) {
+        self.active_monitor_index = index;
     }
 
     pub fn inject(&mut self, event: &InputEvent) -> anyhow::Result<()> {
         #[cfg(target_os = "windows")]
         {
-            win_imp::inject_win32(event)
+            win_imp::inject_win32(self.active_monitor_index, event)
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -39,38 +94,112 @@ impl InputInjector {
 mod win_imp {
     use aether_proto::{InputEvent, MouseButtonKind};
     use std::mem::size_of;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-        MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-        MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
+    use windows::Win32::{
+        Foundation::{BOOL, LPARAM, RECT},
+        Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO},
+        UI::{
+            Input::KeyboardAndMouse::{
+                SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
+                MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+                MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+                MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+                MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
+            },
+            WindowsAndMessaging::{
+                GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+                SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+            },
+        },
     };
 
     const XBUTTON1_DATA: u32 = 0x0001;
     const XBUTTON2_DATA: u32 = 0x0002;
 
-    pub fn inject_win32(event: &InputEvent) -> anyhow::Result<()> {
-        let input = match *event {
-            InputEvent::MouseMove { norm_x, norm_y } => INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: i32::from(norm_x),
-                        dy: i32::from(norm_y),
-                        mouseData: 0,
-                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                        time: 0,
-                        dwExtraInfo: 0,
+    unsafe extern "system" fn enum_mon_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let vec_ptr = lparam.0 as *mut Vec<RECT>;
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            (*vec_ptr).push(info.rcMonitor);
+        }
+        BOOL(1)
+    }
+
+    /// Maps `(norm_x, norm_y)` (`0..=65535`) on `monitor_index` into Win32 Virtual Desktop
+    /// normalized coordinates (`0..=65535` across `SM_*VIRTUALSCREEN`) so High-DPI and multi-monitor
+    /// setups always land on the exact pixel shown in the viewer!
+    fn map_monitor_norm_to_virtual_desk(monitor_index: u32, norm_x: u16, norm_y: u16) -> (i32, i32) {
+        unsafe {
+            let mut monitors: Vec<RECT> = Vec::with_capacity(4);
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(enum_mon_proc),
+                LPARAM((&mut monitors as *mut Vec<RECT>) as isize),
+            );
+
+            let mon_rect = monitors
+                .get(monitor_index as usize)
+                .copied()
+                .or_else(|| monitors.first().copied())
+                .unwrap_or_else(|| RECT {
+                    left: 0,
+                    top: 0,
+                    right: GetSystemMetrics(SM_CXSCREEN).max(1),
+                    bottom: GetSystemMetrics(SM_CYSCREEN).max(1),
+                });
+
+            let mon_w = i64::from((mon_rect.right - mon_rect.left).max(1));
+            let mon_h = i64::from((mon_rect.bottom - mon_rect.top).max(1));
+
+            let target_px_x = i64::from(mon_rect.left) + (i64::from(norm_x) * (mon_w - 1)) / 65535;
+            let target_px_y = i64::from(mon_rect.top) + (i64::from(norm_y) * (mon_h - 1)) / 65535;
+
+            let v_left = i64::from(GetSystemMetrics(SM_XVIRTUALSCREEN));
+            let v_top = i64::from(GetSystemMetrics(SM_YVIRTUALSCREEN));
+            let v_w = i64::from(GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1));
+            let v_h = i64::from(GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1));
+
+            let v_dx = (((target_px_x - v_left) * 65536 + 32768) / v_w).clamp(0, 65535) as i32;
+            let v_dy = (((target_px_y - v_top) * 65536 + 32768) / v_h).clamp(0, 65535) as i32;
+            (v_dx, v_dy)
+        }
+    }
+
+    pub fn inject_win32(monitor_index: u32, event: &InputEvent) -> anyhow::Result<()> {
+        match *event {
+            InputEvent::MouseMove { norm_x, norm_y } => {
+                let (dx, dy) = map_monitor_norm_to_virtual_desk(monitor_index, norm_x, norm_y);
+                let move_in = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx,
+                            dy,
+                            mouseData: 0,
+                            dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
                     },
-                },
-            },
+                };
+                send_inputs(std::slice::from_ref(&move_in))
+            }
             InputEvent::MouseButton {
                 button,
                 pressed,
                 norm_x,
                 norm_y,
             } => {
+                let (dx, dy) = map_monitor_norm_to_virtual_desk(monitor_index, norm_x, norm_y);
                 let (btn_flag, mouse_data) = match (button, pressed) {
                     (MouseButtonKind::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
                     (MouseButtonKind::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -84,26 +213,43 @@ mod win_imp {
                     (MouseButtonKind::Forward, false) => (MOUSEEVENTF_XUP, XBUTTON2_DATA),
                 };
 
-                INPUT {
-                    r#type: INPUT_MOUSE,
-                    Anonymous: INPUT_0 {
-                        mi: MOUSEINPUT {
-                            dx: i32::from(norm_x),
-                            dy: i32::from(norm_y),
-                            mouseData: mouse_data,
-                            dwFlags: MOUSEEVENTF_MOVE
-                                | MOUSEEVENTF_ABSOLUTE
-                                | MOUSEEVENTF_VIRTUALDESK
-                                | btn_flag,
-                            time: 0,
-                            dwExtraInfo: 0,
+                // Dispatch MOVE first, then BUTTON as two distinct INPUT events so Win32 hit-testing
+                // always updates hover target before processing button down/up!
+                let seq = [
+                    INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT {
+                                dx,
+                                dy,
+                                mouseData: 0,
+                                dwFlags: MOUSEEVENTF_MOVE
+                                    | MOUSEEVENTF_ABSOLUTE
+                                    | MOUSEEVENTF_VIRTUALDESK,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
                         },
                     },
-                }
+                    INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT {
+                                dx,
+                                dy,
+                                mouseData: mouse_data,
+                                dwFlags: btn_flag,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    },
+                ];
+                send_inputs(&seq)
             }
             InputEvent::MouseWheel { delta_x, delta_y } => {
                 if delta_y != 0 {
-                    send_single_input(&INPUT {
+                    send_inputs(&[INPUT {
                         r#type: INPUT_MOUSE,
                         Anonymous: INPUT_0 {
                             mi: MOUSEINPUT {
@@ -115,10 +261,10 @@ mod win_imp {
                                 dwExtraInfo: 0,
                             },
                         },
-                    })?;
+                    }])?;
                 }
                 if delta_x != 0 {
-                    send_single_input(&INPUT {
+                    send_inputs(&[INPUT {
                         r#type: INPUT_MOUSE,
                         Anonymous: INPUT_0 {
                             mi: MOUSEINPUT {
@@ -130,9 +276,9 @@ mod win_imp {
                                 dwExtraInfo: 0,
                             },
                         },
-                    })?;
+                    }])?;
                 }
-                return Ok(());
+                Ok(())
             }
             InputEvent::KeyScanCode {
                 scan_code,
@@ -146,7 +292,7 @@ mod win_imp {
                 if !pressed {
                     flags |= KEYEVENTF_KEYUP;
                 }
-                INPUT {
+                send_inputs(&[INPUT {
                     r#type: INPUT_KEYBOARD,
                     Anonymous: INPUT_0 {
                         ki: KEYBDINPUT {
@@ -157,18 +303,19 @@ mod win_imp {
                             dwExtraInfo: 0,
                         },
                     },
-                }
+                }])
             }
-        };
-
-        send_single_input(&input)
+        }
     }
 
-    fn send_single_input(input: &INPUT) -> anyhow::Result<()> {
+    fn send_inputs(inputs: &[INPUT]) -> anyhow::Result<()> {
         unsafe {
-            let sent = SendInput(std::slice::from_ref(input), size_of::<INPUT>() as i32);
+            let sent = SendInput(inputs, size_of::<INPUT>() as i32);
             if sent == 0 {
-                anyhow::bail!("Win32 SendInput returned 0 (blocked by UIPI or inactive desktop)");
+                tracing::debug!(
+                    "SendInput blocked by UIPI (run Host as Administrator to control elevated windows)"
+                );
+                anyhow::bail!("SendInput blocked by UIPI");
             }
         }
         Ok(())

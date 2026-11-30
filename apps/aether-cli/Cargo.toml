@@ -19,7 +19,6 @@ aether-render = { path = "../../crates/aether-render" }
 aether-input = { path = "../../crates/aether-input" }
 tokio.workspace = true
 parking_lot.workspace = true
-crossbeam-channel.workspace = true
 clap.workspace = true
 hex.workspace = true
 tracing.workspace = true
