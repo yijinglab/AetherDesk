@@ -423,12 +423,13 @@ impl AetherNode {
                 .await?;
 
                 let input_rx = conn.accept_uni().await?;
+                let viewer_id = conn.remote_id();
                 Ok(Some(HostSession {
                     conn,
                     ctrl_tx,
                     ctrl_rx,
                     input_rx,
-                    viewer_id: conn.remote_id(),
+                    viewer_id,
                     granted_caps,
                 }))
             }

@@ -55,13 +55,13 @@ jobs:
       - name: Cross-compile Windows x64 Release executables
         run: |
           set -o pipefail
-          if ! cargo xwin build --release \
+          if ! cargo xwin build --color never --release \
             --target x86_64-pc-windows-msvc \
             --bin aether-desktop \
             --bin aether-cli \
             --bin aether-signal \
             --bin aether-relay 2>&1 | tee build_win64.log; then
-            ERR_MSG=$(grep -E -A 8 -B 1 "^error|panicked at|Error:" build_win64.log | tail -n 80 | sed ':a;N;$!ba;s/\r//g;s/%/%25/g;s/\n/%0A/g')
+            ERR_MSG=$(tail -n 65 build_win64.log | sed ':a;N;$!ba;s/\r//g;s/%/%25/g;s/\n/%0A/g')
             echo "::error title=CargoBuildDiagnostic::${ERR_MSG}"
             exit 1
           fi

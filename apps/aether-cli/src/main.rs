@@ -91,7 +91,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn drive_viewer_network(
-    mut session: ViewerSession,
+    session: ViewerSession,
     proxy: winit::event_loop::EventLoopProxy<ViewportEvent>,
     input_rx: crossbeam_channel::Receiver<InputEvent>,
 ) {
