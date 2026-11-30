@@ -1,6 +1,6 @@
 use crate::{CaptureTick, CapturedDesktopFrame, CursorShapeData, CursorUpdate};
 use anyhow::Context;
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use std::time::Instant;
 use windows::{
     core::Interface,
@@ -14,7 +14,7 @@ use windows::{
         Dxgi::{
             CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
             IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND,
-            DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO,
+            DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
             DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
             DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
             DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
@@ -144,8 +144,7 @@ impl DxgiCapturer {
             let dupl = output1
                 .DuplicateOutput(&device)
                 .context("IDXGIOutput1::DuplicateOutput failed")?;
-            let mut dupl_desc = DXGI_OUTDUPL_DESC::default();
-            dupl.GetDesc(&mut dupl_desc);
+            let dupl_desc = dupl.GetDesc();
 
             Ok((
                 device,
@@ -256,7 +255,7 @@ impl DxgiCapturer {
             let mut st_desc = src_desc;
             st_desc.Usage = D3D11_USAGE_STAGING;
             st_desc.BindFlags = 0;
-            st_desc.CpuAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
             st_desc.MiscFlags = 0;
 
             let mut new_staging: Option<ID3D11Texture2D> = None;

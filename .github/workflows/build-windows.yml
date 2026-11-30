@@ -40,6 +40,7 @@ jobs:
       - name: Restore Rust dependencies and Windows SDK cache
         uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: true
           cache-directories: /home/runner/.cache/cargo-xwin
 
       - name: Run headless core unit tests (Proto, Crypto, Signal, Media FEC, Codec)
