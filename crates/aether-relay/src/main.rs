@@ -1,5 +1,5 @@
 use clap::Parser;
-use iroh_relay::server::{AccessConfig, Limits, RelayConfig, Server, ServerConfig};
+use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 use std::net::SocketAddr;
 
 #[derive(Debug, Parser)]
@@ -24,17 +24,11 @@ async fn main() -> anyhow::Result<()> {
 
     let args = Args::parse();
 
-    let config = ServerConfig::<(), ()> {
-        relay: Some(RelayConfig {
-            http_bind_addr: args.http_bind,
-            tls: None,
-            limits: Limits::default(),
-            key_cache_capacity: Some(4096),
-            access: AccessConfig::Everyone,
-        }),
-        quic: None,
-        metrics_addr: None,
-    };
+    let mut relay_cfg = RelayConfig::new(args.http_bind);
+    relay_cfg.key_cache_capacity = Some(4096);
+
+    let mut config = ServerConfig::default();
+    config.relay = Some(relay_cfg);
 
     let server = Server::spawn(config).await?;
     tracing::info!(

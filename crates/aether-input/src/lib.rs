@@ -1,4 +1,4 @@
-use aether_proto::{InputEvent, MouseButtonKind};
+use aether_proto::InputEvent;
 
 /// Enables Per-Monitor V2 DPI awareness on Windows 10/11 so DXGI screen dimensions and
 /// SendInput normalized mouse coordinates map 1:1 without DWM scaling distortion.
@@ -37,7 +37,7 @@ impl InputInjector {
 
 #[cfg(target_os = "windows")]
 mod win_imp {
-    use aether_proto::{InputEvent, MouseButtonKind};
+    use aether_proto::InputEvent;
     use std::mem::size_of;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
