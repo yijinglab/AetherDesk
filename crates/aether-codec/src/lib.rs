@@ -130,8 +130,9 @@ impl ScreenEncoder {
 
         let tiles_x = (even_w as usize).div_ceil(TILE_DIM);
         let tiles_y = (even_h as usize).div_ceil(TILE_DIM);
+        let refresh_cols = (tiles_x / 32).max(1).min(self.intra_refresh_cols);
         let refresh_start_col = if tiles_x > 0 {
-            ((self.frame_counter as usize) * self.intra_refresh_cols) % tiles_x
+            ((self.frame_counter as usize) * refresh_cols) % tiles_x
         } else {
             0
         };
@@ -143,7 +144,7 @@ impl ScreenEncoder {
         for ty in 0..tiles_y {
             for tx in 0..tiles_x {
                 let in_refresh_band = tx >= refresh_start_col
-                    && tx < (refresh_start_col + self.intra_refresh_cols);
+                    && tx < (refresh_start_col + refresh_cols);
 
                 let changed = is_keyframe
                     || in_refresh_band
@@ -604,8 +605,8 @@ mod tests {
 
     #[test]
     fn test_nv12_and_yuv444_delta_roundtrip() {
-        let w = 128u32;
-        let h = 96u32;
+        let w = 256u32;
+        let h = 128u32;
         let mut bgra = vec![0u8; (w * h * 4) as usize];
         for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
             px[0] = (i % 255) as u8;

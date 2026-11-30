@@ -9,7 +9,6 @@ bytes.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
-thiserror.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true

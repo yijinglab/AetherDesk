@@ -13,7 +13,6 @@ rand.workspace = true
 zeroize.workspace = true
 hex.workspace = true
 thiserror.workspace = true
-anyhow.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true
