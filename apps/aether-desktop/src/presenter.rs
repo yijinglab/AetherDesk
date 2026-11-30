@@ -111,6 +111,7 @@ pub async fn serve_authenticated_peer(
     // 3. Screen frame capture, tile-delta encode & RS-FEC datagram sender thread
     let stop_cap = stop_flag.clone();
     let ctrl_tx_cursor = ctrl_tx.clone();
+    let conn_cap = conn.clone();
     let rt_handle = tokio::runtime::Handle::current();
 
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
@@ -157,7 +158,7 @@ pub async fn serve_authenticated_peer(
                     visible: cur.visible,
                 };
                 cursor_seq = cursor_seq.wrapping_add(1);
-                let _ = conn.send_datagram(dgram.to_bytes());
+                let _ = conn_cap.send_datagram(dgram.to_bytes());
 
                 if let Some(shape) = cur.shape {
                     if shape.shape_hash != last_shape_hash {
@@ -196,7 +197,7 @@ pub async fn serve_authenticated_peer(
                 last_frame_sent = Instant::now();
 
                 for (idx, dgram) in datagrams.into_iter().enumerate() {
-                    if conn.send_datagram(dgram).is_err() {
+                    if conn_cap.send_datagram(dgram).is_err() {
                         stop_cap.store(true, Ordering::Relaxed);
                         break;
                     }

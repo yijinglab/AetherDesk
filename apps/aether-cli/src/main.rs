@@ -4,7 +4,7 @@ use aether_input::enable_per_monitor_dpi_awareness;
 use aether_media::FrameReassembler;
 use aether_net::{AetherNode, IncomingDatagram, ViewerSession};
 use aether_proto::{format_short_code_pretty, ControlMessage, InputEvent};
-use aether_render::{build_viewport_loop, run_viewport_blocking, ViewportEvent};
+use aether_render::{build_viewport_loop, run_viewport_blocking, ViewportEvent, ViewportProxy};
 use clap::{Parser, Subcommand};
 use std::{
     path::PathBuf,
@@ -92,7 +92,7 @@ fn main() -> anyhow::Result<()> {
 
 async fn drive_viewer_network(
     session: ViewerSession,
-    proxy: winit::event_loop::EventLoopProxy<ViewportEvent>,
+    proxy: ViewportProxy,
     input_rx: crossbeam_channel::Receiver<InputEvent>,
 ) {
     let conn_for_dgram = session.conn.clone();

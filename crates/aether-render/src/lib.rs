@@ -700,8 +700,10 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
     }
 }
 
+pub type ViewportProxy = EventLoopProxy<ViewportEvent>;
+
 /// Creates an EventLoop + proxy pair for running the hardware-accelerated remote viewport.
-pub fn build_viewport_loop() -> anyhow::Result<(EventLoop<ViewportEvent>, EventLoopProxy<ViewportEvent>)> {
+pub fn build_viewport_loop() -> anyhow::Result<(EventLoop<ViewportEvent>, ViewportProxy)> {
     #[cfg(target_os = "windows")]
     let event_loop = {
         use winit::platform::windows::EventLoopBuilderExtWindows;

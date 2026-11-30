@@ -19,6 +19,7 @@ aether-codec = { path = "../../crates/aether-codec" }
 aether-render = { path = "../../crates/aether-render" }
 aether-input = { path = "../../crates/aether-input" }
 slint.workspace = true
+axum.workspace = true
 tokio.workspace = true
 parking_lot.workspace = true
 crossbeam-channel.workspace = true

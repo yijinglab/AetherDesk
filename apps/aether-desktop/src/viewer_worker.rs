@@ -2,7 +2,7 @@ use aether_codec::ScreenDecoder;
 use aether_media::FrameReassembler;
 use aether_net::{AetherNode, IncomingDatagram, ViewerSession};
 use aether_proto::{ControlMessage, InputEvent};
-use aether_render::{build_viewport_loop, run_viewport_blocking, ViewportEvent};
+use aether_render::{build_viewport_loop, run_viewport_blocking, ViewportEvent, ViewportProxy};
 use std::time::{Duration, Instant};
 
 pub fn spawn_remote_viewer_window(
@@ -56,7 +56,7 @@ pub fn spawn_remote_viewer_window(
 
 async fn run_viewer_streams(
     session: ViewerSession,
-    proxy: winit::event_loop::EventLoopProxy<ViewportEvent>,
+    proxy: ViewportProxy,
     input_rx: crossbeam_channel::Receiver<InputEvent>,
 ) {
     let conn_dgram = session.conn.clone();

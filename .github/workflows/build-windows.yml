@@ -10,6 +10,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: write
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
@@ -73,6 +76,20 @@ jobs:
           retention-days: 14
           if-no-files-found: error
           path: |
+            target/x86_64-pc-windows-msvc/release/aether-desktop.exe
+            target/x86_64-pc-windows-msvc/release/aether-cli.exe
+            target/x86_64-pc-windows-msvc/release/aether-signal.exe
+            target/x86_64-pc-windows-msvc/release/aether-relay.exe
+
+      - name: Publish rolling M1 pre-release binaries
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: m1-latest
+          name: "AetherDesk M1 Rolling Build (${{ github.sha }})"
+          prerelease: true
+          files: |
             target/x86_64-pc-windows-msvc/release/aether-desktop.exe
             target/x86_64-pc-windows-msvc/release/aether-cli.exe
             target/x86_64-pc-windows-msvc/release/aether-signal.exe
