@@ -28,6 +28,28 @@ fn identity_key_path() -> PathBuf {
     base.join("AetherDesk").join("device_identity.dpapi")
 }
 
+fn settings_file_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("AetherDesk").join("signal_url.txt")
+}
+
+fn load_saved_signal_url() -> Option<String> {
+    std::fs::read_to_string(settings_file_path())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn save_signal_url_locally(url: &str) {
+    let path = settings_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, url.trim());
+}
+
 fn main() -> anyhow::Result<()> {
     enable_per_monitor_dpi_awareness();
 
@@ -59,6 +81,9 @@ fn main() -> anyhow::Result<()> {
     let ui = MainWindow::new()?;
     ui.set_local_short_code(format_short_code_pretty(identity.short_code()).into());
     ui.set_local_passcode(active_passcode.read().as_str().into());
+    if let Some(saved_url) = load_saved_signal_url() {
+        ui.set_signal_url_input(saved_url.into());
+    }
 
     // 1. Rotate 6-digit verification passcode
     {
@@ -142,6 +167,7 @@ fn main() -> anyhow::Result<()> {
         let ui_weak = ui.as_weak();
         ui.on_apply_signal_url(move |new_url| {
             let url_str = new_url.to_string();
+            save_signal_url_locally(&url_str);
             let id_inner = id_clone.clone();
             let holder_inner = node_holder.clone();
             let ui_inner = ui_weak.clone();
@@ -178,7 +204,7 @@ fn main() -> anyhow::Result<()> {
             let sig_url = ui_weak
                 .upgrade()
                 .map(|w| w.get_signal_url_input().to_string())
-                .unwrap_or_else(|| "http://119.91.57.197:8440".into());
+                .unwrap_or_else(|| "http://127.0.0.1:8440".into());
 
             let ui_status = ui_weak.clone();
             viewer_worker::spawn_remote_viewer_process(

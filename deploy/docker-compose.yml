@@ -2,10 +2,11 @@ services:
   aether-signal:
     build:
       context: .
-      dockerfile: Dockerfile.signal
+      dockerfile: Dockerfile
+    image: aether-signal:latest
     container_name: aether-signal
     restart: unless-stopped
     ports:
-      - "8440:8440"
+      - "${AETHER_SIGNAL_PORT:-8440}:8440"
     volumes:
       - ./signal-data:/data

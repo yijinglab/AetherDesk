@@ -1,4 +1,0 @@
-FROM scratch
-COPY aether-signal-linux-x64 /aether-signal
-EXPOSE 8440
-ENTRYPOINT ["/aether-signal", "--bind", "0.0.0.0:8440", "--db-path", "/data/leases.redb"]

@@ -1,0 +1,13 @@
+# deploy/Dockerfile.source
+# 可选：从仓库完整 Rust 源码离线编译构建 aether-signal 容器（需在仓库根目录执行 docker build -f deploy/Dockerfile.source .）
+FROM rust:1.85-alpine AS builder
+RUN apk add --no-cache musl-dev pkgconfig
+WORKDIR /src
+COPY . .
+RUN cargo build --release --target x86_64-unknown-linux-musl -p aether-signal --bin aether-signal
+
+FROM scratch
+COPY --from=builder /src/target/x86_64-unknown-linux-musl/release/aether-signal /aether-signal
+EXPOSE 8440
+VOLUME ["/data"]
+ENTRYPOINT ["/aether-signal", "--bind", "0.0.0.0:8440", "--db-path", "/data/leases.redb"]

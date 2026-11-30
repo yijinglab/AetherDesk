@@ -4,25 +4,59 @@
 
 ## 核心架构特性（M1 阶段）
 
-- **公钥即身份 + 9 位友好短码秒连**：底层基于 `Ed25519` 公钥寻址，配套轻量开源无状态短码映射信令 `aether-signal`（支持 `XXX-XXX-XXX` Luhn 校验短码与私有域联邦），并在信令不可用时支持直连票据（Ticket）与本地发现兜底。
+- **公钥即身份 + 9 位友好短码秒连**：底层基于 `Ed25519` 公钥寻址，配套轻量开源无状态短码映射信令 `aether-signal`（支持 `XXX-XXX-XXX` Luhn 校验短码与私有域联邦），并在信令不可用时支持直连票据（`aether://`）兜底。
 - **数学级防中间人零知识鉴权**：将主被控双方 `EndpointId` 与 9 位短码强绑定进 **SPAKE2+** 密码学上下文（Associated Transcript），6 位动态一次性验证码永不上传信令服务器。
 - **QUIC 双通道隔离 + SIMD 纠删码抗丢包**：控制与键鼠走可靠流（`BiStream` / `UniStream`），视频帧走非可靠数据报（`QUIC Datagram`）避免队头阻塞，内置 `reed-solomon-simd` 前向纠错与排队延迟梯度自适应码率控制（ABR）。
-- **Windows 10/11 原生超低延迟管线**：支持 `DXGI Desktop Duplication` 脏矩形桌面捕获、硬件鼠标光标独立分离、MediaFoundation `NV12` 硬编解码与 `wgpu` DX12 原生双平面着色器上屏渲染。
-- **零本地编译负担**：全套 Windows x64 原生二进制由 GitHub Actions `ubuntu-latest + cargo-xwin` 极速交叉编译产出。
+- **Windows 10/11 多进程视口隔离与原生低延迟管线**：支持 `DXGI Desktop Duplication` 脏矩形桌面捕获、硬件鼠标光标独立分离、`NV12 / YUV 4:4:4` 宏块增量编码，以及独立子进程 `wgpu` DX12 低延迟渲染视口（支持无硬件 DX12 的虚拟机自动回退）。
 
-## 快速获取构建产物
+## 快速获取客户端构建产物
 
-推送代码后，GitHub Actions 会自动构建全套 Windows 可执行文件：
+每次推送代码后，GitHub Actions 会自动交叉编译产出全套可执行文件并发布至 `m1-latest`：
 
 - `aether-desktop.exe`：图形化桌面主控与被控一体客户端
-- `aether-cli.exe`：无头被控主机、命令行连接诊断与基准延迟压测工具
-- `aether-signal.exe`：9 位短码映射信令服务端（单二进制 + `redb` 持久化）
+- `aether-cli.exe`：命令行身份诊断与连接工具
+- `aether-signal.exe` / `aether-signal-linux-x64`：9 位短码映射信令服务端（Windows / Linux 静态 musl 版）
 - `aether-relay.exe`：无状态加密盲中继服务端（基于 `iroh-relay`）
 
-在已安装 GitHub CLI 的开发机上可一键拉取最新 `.exe`：
+在 Windows PowerShell 中可一键拉取最新编译好的 `.exe` 到本地 `./dist-local/`：
 
 ```powershell
 .\scripts\pull-latest-exe.ps1
+```
+
+## 使用 Docker 自建短码信令服务（`aether-signal`）
+
+仓库 `deploy/` 目录提供了开箱即用的 `Dockerfile`（基于 `FROM scratch` 构建，最终镜像仅约 **3 MB**，运行时内存占用 **< 10 MB**）与 `docker-compose.yml`。
+
+### 1. 一键部署步骤（适用于任意安装有 Docker 的 Linux 云服务器）
+
+```bash
+git clone https://github.com/yijinglab/AetherDesk.git
+cd AetherDesk/deploy
+docker compose up -d --build
+```
+
+*(如果服务器无需克隆完整仓库，只需将 `deploy/Dockerfile` 和 `deploy/docker-compose.yml` 两个文件放到服务器任意空目录，执行 `docker compose up -d --build` 即可在数秒内完成拉取与启动。)*
+
+### 2. 防火墙与健康检查
+
+在云服务器安全组/防火墙放行 **`TCP 8440`** 端口（可通过环境变量 `AETHER_SIGNAL_PORT` 自定义宿主机映射端口），验证服务运行状态：
+
+```bash
+curl http://127.0.0.1:8440/healthz
+# 预期返回: {"status":"ok","active_leases":0}
+```
+
+### 3. 客户端接入自建信令
+
+打开 `aether-desktop.exe`，在底部 **Signal Server** 输入框填入你的自建信令地址（例如 `http://<你的服务器域名或公网IP>:8440`），点击 **Re-Publish Lease to Signal**。客户端会将该地址自动持久化保存在本机配置中，此后双端只需直接输入 9 位数字设备码与 6 位动态验证码即可跨网秒连。
+
+### 4. 可选：从完整源码离线构建容器
+
+若需在无 GitHub Release 访问条件下从源码完整编译构建容器，可在仓库根目录执行：
+
+```bash
+docker build -f deploy/Dockerfile.source -t aether-signal:latest .
 ```
 
 ## 开源许可
