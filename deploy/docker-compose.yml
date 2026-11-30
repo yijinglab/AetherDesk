@@ -1,0 +1,11 @@
+services:
+  aether-signal:
+    build:
+      context: .
+      dockerfile: Dockerfile.signal
+    container_name: aether-signal
+    restart: unless-stopped
+    ports:
+      - "8440:8440"
+    volumes:
+      - ./signal-data:/data
