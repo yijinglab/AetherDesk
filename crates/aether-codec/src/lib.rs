@@ -111,7 +111,7 @@ impl ScreenEncoder {
             self.yuv444 = yuv444;
             self.force_next_idr = true;
         }
-        self.target_bitrate_kbps = target_bitrate_kbps.clamp(800, 30_000);
+        self.target_bitrate_kbps = target_bitrate_kbps.clamp(500, 30_000);
     }
 
     fn ensure_h264(&mut self, enc_w: u32, enc_h: u32) -> Result<(), CodecError> {

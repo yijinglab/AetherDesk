@@ -6,6 +6,7 @@ use aether_net::HostSession;
 use aether_proto::{ControlMessage, CursorPosDatagram, CAP_INPUT_CONTROL};
 use parking_lot::{Condvar, Mutex};
 use std::{
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
@@ -13,11 +14,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Threshold above which burst frames ride the flow-controlled QUIC stream instead of UDP datagrams.
+/// Threshold above which burst frames ride the flow-controlled QUIC video UniStream instead of UDP datagrams.
 const RELIABLE_FRAME_THRESHOLD_BYTES: usize = 28 * 1024;
 /// Maximum unacknowledged frames allowed in flight before overwriting stale frames at the source,
-/// preventing QUIC's 1.25 MB send buffer from accumulating multi-second relay queues.
-const MAX_IN_FLIGHT_FRAMES: u32 = 4;
+/// preventing QUIC's send buffer from accumulating multi-second relay queues.
+const MAX_IN_FLIGHT_FRAMES: u32 = 6;
+/// Only advance credit window after a genuine 2.5s feedback stall (must exceed overseas relay RTT).
+const STALL_RECOVERY_TIMEOUT: Duration = Duration::from_millis(2_500);
 
 #[derive(Clone, Copy)]
 struct SharedEncoderState {
@@ -64,7 +67,7 @@ pub async fn serve_authenticated_peer(
 ) -> anyhow::Result<()> {
     let shared_cfg = Arc::new(Mutex::new(SharedEncoderState {
         decision: AbrDecision {
-            target_bitrate_kbps: 8_000,
+            target_bitrate_kbps: 3_000,
             max_fps: 60,
             fec_redundancy_ratio: 0.12,
         },
@@ -80,15 +83,18 @@ pub async fn serve_authenticated_peer(
     let max_dgram = session.max_datagram_size();
     let granted_caps = session.granted_caps;
     let ctrl_tx = Arc::new(tokio::sync::Mutex::new(session.ctrl_tx));
+    let video_reliable_tx = Arc::new(tokio::sync::Mutex::new(conn.open_uni().await.ok()));
+    let frame_sent_times = Arc::new(Mutex::new(VecDeque::<(u32, Instant)>::with_capacity(64)));
 
     // 1. Control feedback, Ping/Pong RTT echo & stream reconfiguration loop
     let cfg_ctrl = shared_cfg.clone();
     let mon_ctrl = active_monitor.clone();
     let stop_ctrl = stop_flag.clone();
     let ctrl_tx_pong = ctrl_tx.clone();
+    let sent_times_ctrl = frame_sent_times.clone();
     let mut ctrl_rx = session.ctrl_rx;
     let ctrl_task = tokio::spawn(async move {
-        let mut abr = AbrController::new(8_000, 60);
+        let mut abr = AbrController::new(3_000, 60);
         while !stop_ctrl.load(Ordering::Relaxed) {
             let Ok(msg) = HostSession::recv_control(&mut ctrl_rx).await else {
                 break;
@@ -100,7 +106,26 @@ pub async fn serve_authenticated_peer(
                     queuing_delay_us,
                     request_keyframe,
                 } => {
-                    let decision = abr.on_feedback(loss_rate_permille, queuing_delay_us);
+                    let measured_rtt_us = {
+                        let mut times = sent_times_ctrl.lock();
+                        let mut rtt = 0u32;
+                        while let Some(&(seq, ts)) = times.front() {
+                            if seq <= highest_frame_seq {
+                                if seq == highest_frame_seq {
+                                    rtt = ts.elapsed().as_micros() as u32;
+                                }
+                                times.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                        rtt
+                    };
+                    let decision = abr.on_network_sample(
+                        loss_rate_permille,
+                        queuing_delay_us,
+                        measured_rtt_us,
+                    );
                     let mut guard = cfg_ctrl.lock();
                     guard.decision = decision;
                     if highest_frame_seq >= guard.highest_acked_seq {
@@ -150,21 +175,34 @@ pub async fn serve_authenticated_peer(
     let mon_input = active_monitor.clone();
     let input_task = tokio::spawn(async move {
         if (granted_caps & CAP_INPUT_CONTROL) == 0 {
+            tracing::warn!("input control capability not granted for this session");
             return;
         }
         let Ok(mut input_rx) = conn_input.accept_uni().await else {
+            tracing::warn!("failed to accept viewer unidirectional input stream");
             return;
         };
         let Ok(mut injector) = InputInjector::new() else {
+            tracing::warn!("failed to initialize InputInjector");
             return;
         };
+        tracing::info!("Host input injector ready and listening on viewer UniStream");
+        let mut last_inject_warn = Instant::now() - Duration::from_secs(10);
         while !stop_input.load(Ordering::Relaxed) {
             match HostSession::recv_input(&mut input_rx).await {
                 Ok(ev) => {
                     injector.set_monitor_index(mon_input.load(Ordering::Relaxed));
-                    let _ = injector.inject(&ev);
+                    if let Err(err) = injector.inject(&ev) {
+                        if last_inject_warn.elapsed() >= Duration::from_secs(3) {
+                            last_inject_warn = Instant::now();
+                            tracing::warn!("SendInput failed: {err:#}");
+                        }
+                    }
                 }
-                Err(_) => break,
+                Err(err) => {
+                    tracing::debug!("viewer input stream closed: {err:#}");
+                    break;
+                }
             }
         }
     });
@@ -237,9 +275,11 @@ pub async fn serve_authenticated_peer(
         stop_cap.store(true, Ordering::Relaxed);
     });
 
-    // 3b. H.264 / YUV444 Encoder + Credit-Paced Sender Thread (strictly zero send-queue buildup!)
+    // 3b. H.264 / YUV444 Encoder + Credit-Paced Sender Thread (video never blocks BiStream #0 Pong/Cursor!)
     let stop_enc = stop_flag.clone();
-    let ctrl_tx_sender = ctrl_tx.clone();
+    let ctrl_tx_fallback = ctrl_tx.clone();
+    let rel_tx_sender = video_reliable_tx.clone();
+    let sent_times_enc = frame_sent_times.clone();
     let conn_enc = conn.clone();
     let rt_enc = tokio::runtime::Handle::current();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<anyhow::Result<()>>();
@@ -265,15 +305,14 @@ pub async fn serve_authenticated_peer(
                 let sent_seq = frame_seq.saturating_sub(1);
                 let in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
                 if in_flight >= MAX_IN_FLIGHT_FRAMES {
-                    if state_snap.last_ack_at.elapsed() < Duration::from_millis(350) {
+                    if state_snap.last_ack_at.elapsed() < STALL_RECOVERY_TIMEOUT {
                         std::thread::sleep(Duration::from_millis(2));
                         continue;
                     } else {
-                        // Self-heal after severe packet loss stall: advance window and emit fresh H.264 IDR
+                        // Advance credit window after genuine stall without triggering an IDR storm
                         let mut g = shared_cfg.lock();
                         g.highest_acked_seq = sent_seq;
                         g.last_ack_at = Instant::now();
-                        g.force_keyframe = true;
                     }
                 }
 
@@ -305,16 +344,32 @@ pub async fn serve_authenticated_peer(
                 last_frame_sent = Instant::now();
                 let ts_us = desktop.timestamp_us as u32;
 
+                {
+                    let mut times = sent_times_enc.lock();
+                    if times.len() >= 64 {
+                        times.pop_front();
+                    }
+                    times.push_back((seq, last_frame_sent));
+                }
+
                 if encoded.is_keyframe || encoded.payload.len() > RELIABLE_FRAME_THRESHOLD_BYTES {
                     let msg = ControlMessage::VideoFrameReliable {
                         frame_seq: seq,
                         capture_ts_us: ts_us,
                         payload: encoded.payload.to_vec(),
                     };
-                    let tx_ref = ctrl_tx_sender.clone();
+                    let rel_ref = rel_tx_sender.clone();
+                    let fb_ref = ctrl_tx_fallback.clone();
                     let send_ok = rt_enc.block_on(async move {
-                        let mut guard = tx_ref.lock().await;
-                        aether_net::write_control_msg(&mut guard, &msg).await.is_ok()
+                        let mut rel_guard = rel_ref.lock().await;
+                        if let Some(stream) = rel_guard.as_mut() {
+                            aether_net::write_control_msg(stream, &msg).await.is_ok()
+                        } else {
+                            let mut ctrl_guard = fb_ref.lock().await;
+                            aether_net::write_control_msg(&mut ctrl_guard, &msg)
+                                .await
+                                .is_ok()
+                        }
                     });
                     if !send_ok {
                         break;

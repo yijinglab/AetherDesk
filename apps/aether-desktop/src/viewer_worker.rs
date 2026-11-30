@@ -112,7 +112,7 @@ pub fn run_isolated_viewer_from_stdin() -> anyhow::Result<()> {
         let mut s = node.connect_viewer(&spec.target, &spec.passcode).await?;
         s.send_control(&ControlMessage::ConfigureStream {
             max_fps: 60,
-            target_bitrate_kbps: if spec.yuv444 { 18_000 } else { 8_000 },
+            target_bitrate_kbps: if spec.yuv444 { 12_000 } else { 3_000 },
             yuv444: spec.yuv444,
         })
         .await?;
@@ -137,6 +137,7 @@ async fn run_viewer_streams(
 ) {
     let epoch = Instant::now();
     let conn_dgram = session.conn.clone();
+    let conn_reliable = session.conn.clone();
     let proxy_decode = proxy.clone();
     let proxy_stats = proxy.clone();
     let mut ctrl_tx = session.ctrl_tx;
@@ -204,9 +205,7 @@ async fn run_viewer_streams(
                         ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
                         fps_for_decode.fetch_add(1, Ordering::Relaxed);
                         let _ = proxy_decode.send_event(ViewportEvent::PresentFrame(planes));
-                        if seq % 2 == 0 {
-                            notify_decode.notify_one();
-                        }
+                        notify_decode.notify_one();
                     }
 
                     while let Some((next_payload, _)) = pending.remove(&(last_decoded_seq + 1)) {
@@ -216,9 +215,7 @@ async fn run_viewer_streams(
                             ack_seq_decode.fetch_max(next_seq, Ordering::Relaxed);
                             fps_for_decode.fetch_add(1, Ordering::Relaxed);
                             let _ = proxy_decode.send_event(ViewportEvent::PresentFrame(planes));
-                            if next_seq % 2 == 0 {
-                                notify_decode.notify_one();
-                            }
+                            notify_decode.notify_one();
                         } else {
                             break;
                         }
@@ -226,11 +223,16 @@ async fn run_viewer_streams(
                 }
                 _ = flush_interval.tick() => {
                     if let Some((&oldest_seq, (_, queued_at))) = pending.iter().next() {
-                        if queued_at.elapsed() >= Duration::from_millis(65) {
+                        let timeout = if last_decoded_seq == 0 {
+                            Duration::from_millis(2_000)
+                        } else {
+                            Duration::from_millis(250)
+                        };
+                        if queued_at.elapsed() >= timeout {
                             let max_pending = pending.keys().next_back().copied().unwrap_or(oldest_seq);
                             ack_seq_decode.fetch_max(max_pending, Ordering::Relaxed);
                             pending.clear();
-                            if last_pli_at.elapsed() >= Duration::from_millis(120) {
+                            if last_decoded_seq > 0 && last_pli_at.elapsed() >= Duration::from_millis(400) {
                                 last_pli_at = Instant::now();
                                 pli_decode.store(true, Ordering::Relaxed);
                                 notify_decode.notify_one();
@@ -274,6 +276,21 @@ async fn run_viewer_streams(
             }
         }
         let _ = proxy_dgram_close.send_event(ViewportEvent::CloseSession);
+    });
+
+    // 2b. Dedicated reliable video UniStream receiver (isolated from BiStream #0 Pong/Cursor)
+    let decode_tx_rel = decode_tx.clone();
+    let reliable_video_task = tokio::spawn(async move {
+        while let Ok(mut rel_rx) = conn_reliable.accept_uni().await {
+            while let Ok(msg) = aether_net::read_control_msg(&mut rel_rx).await {
+                if let ControlMessage::VideoFrameReliable {
+                    frame_seq, payload, ..
+                } = msg
+                {
+                    let _ = decode_tx_rel.send((frame_seq, Bytes::from(payload)));
+                }
+            }
+        }
     });
 
     // 3. Fast credit-ACK sender + 1Hz Ping/Pong RTT & HUD telemetry updater
@@ -417,6 +434,7 @@ async fn run_viewer_streams(
 
     input_send_task.abort();
     feedback_task.abort();
+    reliable_video_task.abort();
     dgram_task.abort();
     decode_task.abort();
 }

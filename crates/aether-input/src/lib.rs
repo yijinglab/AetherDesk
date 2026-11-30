@@ -235,8 +235,8 @@ mod win_imp {
                         r#type: INPUT_MOUSE,
                         Anonymous: INPUT_0 {
                             mi: MOUSEINPUT {
-                                dx,
-                                dy,
+                                dx: 0,
+                                dy: 0,
                                 mouseData: mouse_data,
                                 dwFlags: btn_flag,
                                 time: 0,
