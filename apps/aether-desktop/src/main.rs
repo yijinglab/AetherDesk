@@ -178,7 +178,7 @@ fn main() -> anyhow::Result<()> {
             let sig_url = ui_weak
                 .upgrade()
                 .map(|w| w.get_signal_url_input().to_string())
-                .unwrap_or_else(|| "http://127.0.0.1:8440".into());
+                .unwrap_or_else(|| "http://119.91.57.197:8440".into());
 
             let ui_status = ui_weak.clone();
             viewer_worker::spawn_remote_viewer_process(

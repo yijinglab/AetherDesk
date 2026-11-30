@@ -25,15 +25,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust Stable toolchain with Windows MSVC target
+      - name: Install Rust Stable toolchain with Windows MSVC & Linux musl targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc,x86_64-unknown-linux-musl
 
-      - name: Install clang, lld, cmake, ninja and nasm
+      - name: Install clang, lld, cmake, ninja, nasm and musl-tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld llvm cmake ninja-build nasm pkg-config
+          sudo apt-get install -y --no-install-recommends clang lld llvm cmake ninja-build nasm pkg-config musl-tools
 
       - name: Install prebuilt cargo-xwin and cargo-deny
         uses: taiki-e/install-action@v2
@@ -69,7 +69,12 @@ jobs:
             exit 1
           fi
 
-      - name: Upload Windows Release Artifacts
+      - name: Build static Linux x64 signal server (musl)
+        run: |
+          cargo build --release --target x86_64-unknown-linux-musl -p aether-signal --bin aether-signal
+          cp target/x86_64-unknown-linux-musl/release/aether-signal target/aether-signal-linux-x64
+
+      - name: Upload Windows & Linux Server Release Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: aetherdesk-win-x64
@@ -80,6 +85,7 @@ jobs:
             target/x86_64-pc-windows-msvc/release/aether-cli.exe
             target/x86_64-pc-windows-msvc/release/aether-signal.exe
             target/x86_64-pc-windows-msvc/release/aether-relay.exe
+            target/aether-signal-linux-x64
 
       - name: Publish rolling M1 pre-release binaries
         if: github.ref == 'refs/heads/main'
@@ -94,3 +100,4 @@ jobs:
             target/x86_64-pc-windows-msvc/release/aether-cli.exe
             target/x86_64-pc-windows-msvc/release/aether-signal.exe
             target/x86_64-pc-windows-msvc/release/aether-relay.exe
+            target/aether-signal-linux-x64

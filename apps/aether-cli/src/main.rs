@@ -18,7 +18,7 @@ struct Cli {
     #[arg(long, default_value = "aether_identity.key")]
     key_file: PathBuf,
 
-    #[arg(long, env = "AETHER_SIGNAL_URL", default_value = "http://127.0.0.1:8440")]
+    #[arg(long, env = "AETHER_SIGNAL_URL", default_value = "http://119.91.57.197:8440")]
     signal_url: String,
 
     #[arg(long, env = "AETHER_RELAY_URL")]
