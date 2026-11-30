@@ -59,7 +59,7 @@ iroh-relay = { version = "1.5", features = ["server"] }
 reed-solomon-simd = "3.0"
 lz4_flex = "0.11"
 
-# Native DX12 GPU Rendering & Windowing
+# Native DX12 / Vulkan / GL / WARP GPU Rendering & Windowing
 wgpu = "24.0"
 winit = "0.30"
 pollster = "0.4"

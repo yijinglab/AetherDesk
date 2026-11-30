@@ -1,4 +1,4 @@
-﻿# scripts/pull-latest-exe.ps1
+# scripts/pull-latest-exe.ps1
 # 一键从 GitHub m1-latest 滚动预发布版拉取最新云端编译的 Windows x64 可执行文件（无需安装 gh CLI）
 param(
     [string]$Repo = "yijinglab/AetherDesk",

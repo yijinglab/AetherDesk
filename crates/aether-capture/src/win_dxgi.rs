@@ -214,8 +214,12 @@ impl DxgiCapturer {
                 None
             };
 
-            // 2. Only copy desktop texture if desktop pixels actually changed (LastPresentTime != 0)
-            let frame = if frame_info.LastPresentTime != 0 {
+            // 2. Always capture initial desktop frame immediately upon connection, then only when pixels update
+            let is_initial_frame = self.staging_tex.is_none();
+            let frame = if is_initial_frame
+                || frame_info.LastPresentTime != 0
+                || frame_info.AccumulatedFrames > 0
+            {
                 if let Some(res) = resource_opt {
                     let src_tex: ID3D11Texture2D = res.cast()?;
                     Some(self.copy_desktop_texture(&src_tex, captured_at, timestamp_us)?)

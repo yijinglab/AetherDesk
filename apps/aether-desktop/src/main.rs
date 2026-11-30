@@ -30,6 +30,16 @@ fn identity_key_path() -> PathBuf {
 
 fn main() -> anyhow::Result<()> {
     enable_per_monitor_dpi_awareness();
+
+    // Dedicated child process entrypoint for isolated wgpu + winit remote session viewport
+    if std::env::args().any(|a| a == "--internal-viewer") {
+        if let Err(err) = viewer_worker::run_isolated_viewer_from_stdin() {
+            eprintln!("{err:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -161,26 +171,23 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    // 5. Connect to remote peer and open DX12 wgpu viewport
+    // 5. Connect to remote peer and open isolated DX12/GPU wgpu viewport process
     {
-        let rt_handle = rt.handle().clone();
-        let node_holder = shared_node.clone();
         let ui_weak = ui.as_weak();
         ui.on_connect_remote(move |target, passcode, yuv444| {
-            let maybe_node = node_holder.read().clone();
-            let Some(node) = maybe_node else {
-                if let Some(w) = ui_weak.upgrade() {
-                    w.set_status_text("QUIC node is still initializing, please wait...".into());
-                }
-                return;
-            };
+            let sig_url = ui_weak
+                .upgrade()
+                .map(|w| w.get_signal_url_input().to_string())
+                .unwrap_or_else(|| "http://127.0.0.1:8440".into());
+
             let ui_status = ui_weak.clone();
-            viewer_worker::spawn_remote_viewer_window(
-                rt_handle.clone(),
-                node,
-                target.to_string(),
-                passcode.to_string(),
-                yuv444,
+            viewer_worker::spawn_remote_viewer_process(
+                viewer_worker::ViewerLaunchSpec {
+                    target: target.to_string(),
+                    passcode: passcode.to_string(),
+                    signal_url: sig_url,
+                    yuv444,
+                },
                 move |status_msg| {
                     let ui_cb = ui_status.clone();
                     let _ = slint::invoke_from_event_loop(move || {

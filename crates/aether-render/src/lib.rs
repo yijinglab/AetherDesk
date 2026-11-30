@@ -58,7 +58,7 @@ struct GpuVideoState {
 impl GpuVideoState {
     fn new(window: Arc<Window>, initial_w: u32, initial_h: u32) -> anyhow::Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::METAL,
+            backends: wgpu::Backends::all(),
             ..Default::default()
         });
 
@@ -66,12 +66,22 @@ impl GpuVideoState {
             .create_surface(window.clone())
             .context("failed to create wgpu window surface")?;
 
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }))
-        .context("no suitable DX12/Vulkan/Metal GPU adapter found")?;
+        // Try hardware DX12/Vulkan/GL adapter first; fall back to Microsoft WARP / software adapter inside VMs
+        let adapter = match pollster::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            },
+        )) {
+            Some(hw) => hw,
+            None => pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: true,
+            }))
+            .context("no hardware or fallback WARP GPU adapter found")?,
+        };
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
