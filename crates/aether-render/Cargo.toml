@@ -1,0 +1,17 @@
+[package]
+name = "aether-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aether-proto = { path = "../aether-proto" }
+aether-codec = { path = "../aether-codec" }
+wgpu.workspace = true
+winit.workspace = true
+pollster.workspace = true
+parking_lot.workspace = true
+crossbeam-channel.workspace = true
+bytemuck = { version = "1.19", features = ["derive"] }
+tracing.workspace = true
+anyhow.workspace = true

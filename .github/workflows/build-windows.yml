@@ -1,0 +1,73 @@
+name: Cloud Build Windows Binaries
+
+on:
+  push:
+    branches: ["main", "dev/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  cross-build-win64:
+    name: Cross-Compile Windows x64 (cargo-xwin)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust Stable toolchain with Windows MSVC target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install clang, lld, cmake, ninja and nasm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm cmake ninja-build nasm pkg-config
+
+      - name: Install prebuilt cargo-xwin and cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-xwin,cargo-deny
+
+      - name: Restore Rust dependencies and Windows SDK cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: /home/runner/.cache/cargo-xwin
+
+      - name: Run headless core unit tests (Proto, Crypto, Signal, Media FEC, Codec)
+        run: |
+          cargo test \
+            -p aether-proto \
+            -p aether-crypto \
+            -p aether-signal \
+            -p aether-media \
+            -p aether-codec
+
+      - name: Cross-compile Windows x64 Release executables
+        run: |
+          cargo xwin build --release \
+            --target x86_64-pc-windows-msvc \
+            --bin aether-desktop \
+            --bin aether-cli \
+            --bin aether-signal \
+            --bin aether-relay
+
+      - name: Upload Windows Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aetherdesk-win-x64
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            target/x86_64-pc-windows-msvc/release/aether-desktop.exe
+            target/x86_64-pc-windows-msvc/release/aether-cli.exe
+            target/x86_64-pc-windows-msvc/release/aether-signal.exe
+            target/x86_64-pc-windows-msvc/release/aether-relay.exe

@@ -1,0 +1,5 @@
+# .cargo/config.toml - 本地极轻量降载配置（重型 Release 构建卸载至 GitHub Actions）
+[profile.dev]
+debug = 0
+strip = "debuginfo"
+incremental = true

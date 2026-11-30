@@ -1,0 +1,112 @@
+use bytes::Bytes;
+use std::time::Instant;
+
+#[cfg(target_os = "windows")]
+mod win_dxgi;
+
+#[derive(Debug, Clone)]
+pub struct CursorShapeData {
+    pub shape_hash: [u8; 32],
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub rgba_pixels: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CursorUpdate {
+    pub x: i32,
+    pub y: i32,
+    pub visible: bool,
+    pub shape: Option<CursorShapeData>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CapturedDesktopFrame {
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub bgra_bytes: Bytes,
+    pub captured_at: Instant,
+    pub timestamp_us: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptureTick {
+    pub frame: Option<CapturedDesktopFrame>,
+    pub cursor: Option<CursorUpdate>,
+}
+
+pub struct DesktopCapturer {
+    #[cfg(target_os = "windows")]
+    inner: win_dxgi::DxgiCapturer,
+    #[cfg(not(target_os = "windows"))]
+    synthetic_dims: (u32, u32),
+}
+
+impl DesktopCapturer {
+    pub fn open_monitor(monitor_index: u32) -> anyhow::Result<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            let inner = win_dxgi::DxgiCapturer::new(monitor_index)?;
+            Ok(Self { inner })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = monitor_index;
+            Ok(Self {
+                synthetic_dims: (1920, 1080),
+            })
+        }
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.dimensions()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.synthetic_dims
+        }
+    }
+
+    pub fn monitor_count() -> u8 {
+        #[cfg(target_os = "windows")]
+        {
+            win_dxgi::enumerate_monitor_count().max(1)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            1
+        }
+    }
+
+    pub fn poll_next(&mut self, timeout_ms: u32) -> anyhow::Result<CaptureTick> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.poll_next(timeout_ms)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms.min(16))));
+            Ok(CaptureTick {
+                frame: None,
+                cursor: None,
+            })
+        }
+    }
+
+    pub fn switch_monitor(&mut self, monitor_index: u32) -> anyhow::Result<()> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner = win_dxgi::DxgiCapturer::new(monitor_index)?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = monitor_index;
+        }
+        Ok(())
+    }
+}

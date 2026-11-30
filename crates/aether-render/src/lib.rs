@@ -1,0 +1,736 @@
+use aether_codec::DecodedYuvPlanes;
+use aether_proto::{InputEvent, MouseButtonKind};
+use anyhow::Context;
+use bytemuck::{Pod, Zeroable};
+use crossbeam_channel::Sender;
+use std::sync::Arc;
+use wgpu::util::DeviceExt;
+use winit::{
+    application::ApplicationHandler,
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
+    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
+    window::{CustomCursor, Window, WindowId},
+};
+
+#[derive(Debug, Clone)]
+pub enum ViewportEvent {
+    PresentFrame(DecodedYuvPlanes),
+    UpdateCursorShape {
+        rgba: Vec<u8>,
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+    },
+    UpdateTitleStats(String),
+    CloseSession,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PresentUniforms {
+    color_mode: u32,
+    scale_x: f32,
+    scale_y: f32,
+    _pad: u32,
+}
+
+struct GpuVideoState {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    surface_config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    uniform_buf: wgpu::Buffer,
+    tex_y: wgpu::Texture,
+    tex_uv_or_u: wgpu::Texture,
+    tex_v: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    video_width: u32,
+    video_height: u32,
+    is_yuv444: bool,
+}
+
+impl GpuVideoState {
+    fn new(window: Arc<Window>, initial_w: u32, initial_h: u32) -> anyhow::Result<Self> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::METAL,
+            ..Default::default()
+        });
+
+        let surface = instance
+            .create_surface(window.clone())
+            .context("failed to create wgpu window surface")?;
+
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .context("no suitable DX12/Vulkan/Metal GPU adapter found")?;
+
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("AetherDesk Low-Latency Viewport Device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::Performance,
+            },
+            None,
+        ))
+        .context("failed to request logical wgpu device")?;
+
+        let win_size = window.inner_size();
+        let caps = surface.get_capabilities(&adapter);
+        let surface_format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| !f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+
+        // Prefer Mailbox or Immediate if supported to eliminate VSync multi-frame queue delay
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+            wgpu::PresentMode::Immediate
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+
+        let surface_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: surface_format,
+            width: win_size.width.max(1),
+            height: win_size.height.max(1),
+            present_mode,
+            // Critical on Windows DX12: configures Waitable SwapChain with MaxFrameLatency = 1!
+            desired_maximum_frame_latency: 1,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+        };
+        surface.configure(&device, &surface_config);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("YUV BT.709 Presenter Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/yuv_present.wgsl").into()),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("YUV BindGroupLayout"),
+            entries: &[
+                texture_layout_entry(0),
+                texture_layout_entry(1),
+                texture_layout_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("YUV PipelineLayout"),
+            bind_group_layouts: &[&bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("YUV Fullscreen Triangle Pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("YUV Linear Sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+
+        let vw = initial_w.max(2) & !1;
+        let vh = initial_h.max(2) & !1;
+        let uniforms = compute_letterbox_uniforms(
+            surface_config.width,
+            surface_config.height,
+            vw,
+            vh,
+            false,
+        );
+
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("PresentUniforms"),
+            contents: bytemuck::bytes_of(&uniforms),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let (tex_y, tex_uv_or_u, tex_v, bind_group) = Self::allocate_planes(
+            &device,
+            &bind_group_layout,
+            &sampler,
+            &uniform_buf,
+            vw,
+            vh,
+            false,
+        );
+
+        Ok(Self {
+            window,
+            surface,
+            device,
+            queue,
+            surface_config,
+            pipeline,
+            bind_group_layout,
+            sampler,
+            uniform_buf,
+            tex_y,
+            tex_uv_or_u,
+            tex_v,
+            bind_group,
+            video_width: vw,
+            video_height: vh,
+            is_yuv444: false,
+        })
+    }
+
+    fn allocate_planes(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        uniform_buf: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+        is_yuv444: bool,
+    ) -> (wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::BindGroup) {
+        let tex_y = create_plane_2d(device, width, height, wgpu::TextureFormat::R8Unorm, "Plane Y");
+        let (tex_uv_or_u, tex_v) = if is_yuv444 {
+            (
+                create_plane_2d(device, width, height, wgpu::TextureFormat::R8Unorm, "Plane U"),
+                create_plane_2d(device, width, height, wgpu::TextureFormat::R8Unorm, "Plane V"),
+            )
+        } else {
+            (
+                create_plane_2d(
+                    device,
+                    (width / 2).max(1),
+                    (height / 2).max(1),
+                    wgpu::TextureFormat::Rg8Unorm,
+                    "Plane NV12 UV",
+                ),
+                create_plane_2d(device, 2, 2, wgpu::TextureFormat::R8Unorm, "Dummy Plane V"),
+            )
+        };
+
+        let view_y = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_uv = tex_uv_or_u.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_v = tex_v.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("YUV Plane BindGroup"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view_y),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view_uv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&view_v),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        (tex_y, tex_uv_or_u, tex_v, bind_group)
+    }
+
+    fn resize(&mut self, new_size: PhysicalSize<u32>) {
+        if new_size.width == 0 || new_size.height == 0 {
+            return;
+        }
+        self.surface_config.width = new_size.width;
+        self.surface_config.height = new_size.height;
+        self.surface.configure(&self.device, &self.surface_config);
+        self.refresh_uniforms();
+    }
+
+    fn refresh_uniforms(&self) {
+        let uniforms = compute_letterbox_uniforms(
+            self.surface_config.width,
+            self.surface_config.height,
+            self.video_width,
+            self.video_height,
+            self.is_yuv444,
+        );
+        self.queue
+            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+    }
+
+    fn upload_and_present(&mut self, frame: &DecodedYuvPlanes) {
+        if frame.width != self.video_width
+            || frame.height != self.video_height
+            || frame.is_yuv444 != self.is_yuv444
+        {
+            self.video_width = frame.width;
+            self.video_height = frame.height;
+            self.is_yuv444 = frame.is_yuv444;
+            let (ty, tuv, tv, bg) = Self::allocate_planes(
+                &self.device,
+                &self.bind_group_layout,
+                &self.sampler,
+                &self.uniform_buf,
+                frame.width,
+                frame.height,
+                frame.is_yuv444,
+            );
+            self.tex_y = ty;
+            self.tex_uv_or_u = tuv;
+            self.tex_v = tv;
+            self.bind_group = bg;
+            self.refresh_uniforms();
+        }
+
+        write_plane(&self.queue, &self.tex_y, frame.width, frame.height, 1, &frame.y_plane);
+        if frame.is_yuv444 {
+            write_plane(
+                &self.queue,
+                &self.tex_uv_or_u,
+                frame.width,
+                frame.height,
+                1,
+                &frame.uv_or_u_plane,
+            );
+            write_plane(
+                &self.queue,
+                &self.tex_v,
+                frame.width,
+                frame.height,
+                1,
+                &frame.v_plane,
+            );
+        } else {
+            write_plane(
+                &self.queue,
+                &self.tex_uv_or_u,
+                frame.width / 2,
+                frame.height / 2,
+                2,
+                &frame.uv_or_u_plane,
+            );
+        }
+
+        self.render_current();
+    }
+
+    fn render_current(&mut self) {
+        let output = match self.surface.get_current_texture() {
+            Ok(tex) => tex,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(&self.device, &self.surface_config);
+                return;
+            }
+            Err(_) => return,
+        };
+
+        let view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Viewport Present Encoder"),
+            });
+
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("YUV Present Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&self.pipeline);
+            rpass.set_bind_group(0, &self.bind_group, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+        output.present();
+    }
+
+    /// Maps physical cursor coordinates in window space into aspect-corrected 0..=65535 desktop coordinates.
+    fn map_window_pos_to_norm(&self, pos: PhysicalPosition<f64>) -> Option<(u16, u16)> {
+        let sw = self.surface_config.width.max(1) as f64;
+        let sh = self.surface_config.height.max(1) as f64;
+        let uniforms = compute_letterbox_uniforms(
+            self.surface_config.width,
+            self.surface_config.height,
+            self.video_width,
+            self.video_height,
+            self.is_yuv444,
+        );
+        let nx = pos.x / sw;
+        let ny = pos.y / sh;
+        let uv_x = (nx - 0.5) / f64::from(uniforms.scale_x) + 0.5;
+        let uv_y = (ny - 0.5) / f64::from(uniforms.scale_y) + 0.5;
+        if !(0.0..=1.0).contains(&uv_x) || !(0.0..=1.0).contains(&uv_y) {
+            return None;
+        }
+        let norm_x = (uv_x * 65535.0).round().clamp(0.0, 65535.0) as u16;
+        let norm_y = (uv_y * 65535.0).round().clamp(0.0, 65535.0) as u16;
+        Some((norm_x, norm_y))
+    }
+}
+
+fn texture_layout_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn create_plane_2d(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    label: &str,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn write_plane(
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    bytes_per_texel: u32,
+    data: &[u8],
+) {
+    let expected = (width * height * bytes_per_texel) as usize;
+    if data.len() < expected || width == 0 || height == 0 {
+        return;
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &data[..expected],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * bytes_per_texel),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+fn compute_letterbox_uniforms(
+    surf_w: u32,
+    surf_h: u32,
+    vid_w: u32,
+    vid_h: u32,
+    is_yuv444: bool,
+) -> PresentUniforms {
+    let surf_aspect = (surf_w.max(1) as f32) / (surf_h.max(1) as f32);
+    let vid_aspect = (vid_w.max(1) as f32) / (vid_h.max(1) as f32);
+
+    let (scale_x, scale_y) = if surf_aspect > vid_aspect {
+        // Pillarboxed (bars on left & right)
+        (vid_aspect / surf_aspect, 1.0)
+    } else {
+        // Letterboxed (bars on top & bottom)
+        (1.0, surf_aspect / vid_aspect)
+    };
+
+    PresentUniforms {
+        color_mode: if is_yuv444 { 2 } else { 1 },
+        scale_x,
+        scale_y,
+        _pad: 0,
+    }
+}
+
+struct ViewportApp {
+    window_title_prefix: String,
+    initial_w: u32,
+    initial_h: u32,
+    gpu: Option<GpuVideoState>,
+    input_tx: Sender<InputEvent>,
+    last_norm_pos: (u16, u16),
+}
+
+impl ApplicationHandler<ViewportEvent> for ViewportApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gpu.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title(&self.window_title_prefix)
+            .with_inner_size(LogicalSize::new(1280.0, 720.0));
+
+        match event_loop.create_window(attrs) {
+            Ok(win) => {
+                let win_arc = Arc::new(win);
+                match GpuVideoState::new(win_arc, self.initial_w, self.initial_h) {
+                    Ok(state) => self.gpu = Some(state),
+                    Err(err) => {
+                        tracing::error!("failed to initialize wgpu viewport: {err:#}");
+                        event_loop.exit();
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::error!("failed to create viewport window: {err:#}");
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ViewportEvent) {
+        match event {
+            ViewportEvent::PresentFrame(planes) => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.upload_and_present(&planes);
+                }
+            }
+            ViewportEvent::UpdateCursorShape {
+                rgba,
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+            } => {
+                if let Some(gpu) = &self.gpu {
+                    if let Ok(src) = CustomCursor::from_rgba(
+                        rgba,
+                        width,
+                        height,
+                        hotspot_x.min(width.saturating_sub(1)),
+                        hotspot_y.min(height.saturating_sub(1)),
+                    ) {
+                        let hw_cursor = event_loop.create_custom_cursor(src);
+                        gpu.window.set_cursor(hw_cursor);
+                    }
+                }
+            }
+            ViewportEvent::UpdateTitleStats(stats) => {
+                if let Some(gpu) = &self.gpu {
+                    gpu.window
+                        .set_title(&format!("{} | {}", self.window_title_prefix, stats));
+                }
+            }
+            ViewportEvent::CloseSession => {
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => {
+                event_loop.exit();
+            }
+            WindowEvent::Resized(new_size) => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.resize(new_size);
+                    gpu.render_current();
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.render_current();
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(gpu) = &self.gpu {
+                    if let Some((nx, ny)) = gpu.map_window_pos_to_norm(position) {
+                        self.last_norm_pos = (nx, ny);
+                        let _ = self
+                            .input_tx
+                            .try_send(InputEvent::MouseMove { norm_x: nx, norm_y: ny });
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
+                let mapped = match button {
+                    MouseButton::Left => Some(MouseButtonKind::Left),
+                    MouseButton::Right => Some(MouseButtonKind::Right),
+                    MouseButton::Middle => Some(MouseButtonKind::Middle),
+                    MouseButton::Back => Some(MouseButtonKind::Back),
+                    MouseButton::Forward => Some(MouseButtonKind::Forward),
+                    MouseButton::Other(_) => None,
+                };
+                if let Some(kind) = mapped {
+                    let (nx, ny) = self.last_norm_pos;
+                    let _ = self.input_tx.send(InputEvent::MouseButton {
+                        button: kind,
+                        pressed,
+                        norm_x: nx,
+                        norm_y: ny,
+                    });
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(lx, ly) => {
+                        ((lx * 120.0) as i16, (ly * 120.0) as i16)
+                    }
+                    MouseScrollDelta::PixelDelta(px) => (px.x as i16, px.y as i16),
+                };
+                if dx != 0 || dy != 0 {
+                    let _ = self
+                        .input_tx
+                        .send(InputEvent::MouseWheel { delta_x: dx, delta_y: dy });
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.repeat {
+                    return;
+                }
+                #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+                {
+                    use winit::platform::scancode::PhysicalKeyExtScancode;
+                    if let Some(raw_sc) = event.physical_key.to_scancode() {
+                        let extended = (raw_sc & 0xE000) != 0 || raw_sc > 0x7F;
+                        let scan_code = (raw_sc & 0xFF) as u16;
+                        let pressed = event.state == ElementState::Pressed;
+                        let _ = self.input_tx.send(InputEvent::KeyScanCode {
+                            scan_code,
+                            extended,
+                            pressed,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Creates an EventLoop + proxy pair for running the hardware-accelerated remote viewport.
+pub fn build_viewport_loop() -> anyhow::Result<(EventLoop<ViewportEvent>, EventLoopProxy<ViewportEvent>)> {
+    #[cfg(target_os = "windows")]
+    let event_loop = {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        EventLoop::<ViewportEvent>::with_user_event()
+            .with_any_thread(true)
+            .build()?
+    };
+    #[cfg(not(target_os = "windows"))]
+    let event_loop = EventLoop::<ViewportEvent>::with_user_event().build()?;
+
+    let proxy = event_loop.create_proxy();
+    Ok((event_loop, proxy))
+}
+
+pub fn run_viewport_blocking(
+    event_loop: EventLoop<ViewportEvent>,
+    title_prefix: String,
+    initial_w: u32,
+    initial_h: u32,
+    input_tx: Sender<InputEvent>,
+) -> anyhow::Result<()> {
+    let mut app = ViewportApp {
+        window_title_prefix: title_prefix,
+        initial_w,
+        initial_h,
+        gpu: None,
+        input_tx,
+        last_norm_pos: (32768, 32768),
+    };
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}

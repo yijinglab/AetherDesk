@@ -1,0 +1,285 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod presenter;
+mod viewer_worker;
+
+use aether_capture::DesktopCapturer;
+use aether_crypto::{generate_6digit_passcode, DeviceIdentity};
+use aether_input::enable_per_monitor_dpi_awareness;
+use aether_net::AetherNode;
+use aether_proto::format_short_code_pretty;
+use aether_signal::{build_signal_router, SignalServerState};
+use parking_lot::{Mutex, RwLock};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+slint::include_modules!();
+
+fn identity_key_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("AetherDesk").join("device_identity.dpapi")
+}
+
+fn main() -> anyhow::Result<()> {
+    enable_per_monitor_dpi_awareness();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    let identity = Arc::new(DeviceIdentity::load_or_create(&identity_key_path())?);
+    let active_passcode = Arc::new(RwLock::new(generate_6digit_passcode()));
+    let active_stop_flag: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    let shared_node: Arc<RwLock<Option<AetherNode>>> = Arc::new(RwLock::new(None));
+
+    let ui = MainWindow::new()?;
+    ui.set_local_short_code(format_short_code_pretty(identity.short_code()).into());
+    ui.set_local_passcode(active_passcode.read().as_str().into());
+
+    // 1. Rotate 6-digit verification passcode
+    {
+        let pass_ref = active_passcode.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_refresh_passcode(move || {
+            let next = generate_6digit_passcode();
+            *pass_ref.write() = next.clone();
+            if let Some(win) = ui_weak.upgrade() {
+                win.set_local_passcode(next.into());
+            }
+        });
+    }
+
+    // 2. Disconnect active screen-sharing session (Mandatory user stop button)
+    {
+        let stop_holder = active_stop_flag.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_disconnect_active_sharing(move || {
+            if let Some(flag) = stop_holder.lock().take() {
+                flag.store(true, Ordering::Relaxed);
+            }
+            if let Some(win) = ui_weak.upgrade() {
+                win.set_active_sharing_banner("".into());
+            }
+        });
+    }
+
+    // 3. One-click embedded local signal server on 0.0.0.0:8440 for instant LAN/self-test
+    {
+        let rt_handle = rt.handle().clone();
+        let node_holder = shared_node.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_start_embedded_signal(move || {
+            let ui_inner = ui_weak.clone();
+            let node_inner = node_holder.clone();
+            rt_handle.spawn(async move {
+                let state = SignalServerState::new_in_memory();
+                let app = build_signal_router(state);
+                match tokio::net::TcpListener::bind("0.0.0.0:8440").await {
+                    Ok(listener) => {
+                        let _ = slint::invoke_from_event_loop({
+                            let ui_inner = ui_inner.clone();
+                            move || {
+                                if let Some(w) = ui_inner.upgrade() {
+                                    w.set_local_signal_running(true);
+                                    w.set_status_text(
+                                        "Embedded Signal Server running on http://127.0.0.1:8440"
+                                            .into(),
+                                    );
+                                }
+                            }
+                        });
+                        tokio::spawn(async move {
+                            let _ = axum::serve(listener, app).await;
+                        });
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        let maybe_node = node_inner.read().clone();
+                        if let Some(node) = maybe_node {
+                            let _ = node.publish_lease_once().await;
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("Port 8440 bind failed (already running?): {err}");
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_inner.upgrade() {
+                                w.set_status_text(msg.into());
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    // 4. Re-publish lease to configured Signal URL
+    {
+        let rt_handle = rt.handle().clone();
+        let id_clone = identity.clone();
+        let node_holder = shared_node.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_apply_signal_url(move |new_url| {
+            let url_str = new_url.to_string();
+            let id_inner = id_clone.clone();
+            let holder_inner = node_holder.clone();
+            let ui_inner = ui_weak.clone();
+            rt_handle.spawn(async move {
+                match AetherNode::bind(id_inner, Some(url_str.clone()), None).await {
+                    Ok(new_node) => {
+                        let _ = new_node.publish_lease_once().await;
+                        let ticket = new_node.export_direct_ticket();
+                        *holder_inner.write() = Some(new_node);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_inner.upgrade() {
+                                w.set_direct_ticket(ticket.into());
+                                w.set_status_text(format!("Lease published to {url_str}").into());
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        let msg = format!("Signal update failed: {err}");
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_inner.upgrade() {
+                                w.set_status_text(msg.into());
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    // 5. Connect to remote peer and open DX12 wgpu viewport
+    {
+        let rt_handle = rt.handle().clone();
+        let node_holder = shared_node.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_connect_remote(move |target, passcode, yuv444| {
+            let maybe_node = node_holder.read().clone();
+            let Some(node) = maybe_node else {
+                if let Some(w) = ui_weak.upgrade() {
+                    w.set_status_text("QUIC node is still initializing, please wait...".into());
+                }
+                return;
+            };
+            let ui_status = ui_weak.clone();
+            viewer_worker::spawn_remote_viewer_window(
+                rt_handle.clone(),
+                node,
+                target.to_string(),
+                passcode.to_string(),
+                yuv444,
+                move |status_msg| {
+                    let ui_cb = ui_status.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = ui_cb.upgrade() {
+                            w.set_status_text(status_msg.into());
+                        }
+                    });
+                },
+            );
+        });
+    }
+
+    // 6. Boot background QUIC P2P endpoint and incoming interactive session listener
+    {
+        let id_boot = identity.clone();
+        let pass_boot = active_passcode.clone();
+        let stop_holder = active_stop_flag.clone();
+        let node_holder = shared_node.clone();
+        let ui_weak = ui.as_weak();
+        let default_sig = ui.get_signal_url_input().to_string();
+
+        rt.spawn(async move {
+            let node = match AetherNode::bind(id_boot, Some(default_sig), None).await {
+                Ok(n) => n,
+                Err(err) => {
+                    let msg = format!("Failed to bind QUIC P2P endpoint: {err}");
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = ui_weak.upgrade() {
+                            w.set_status_text(msg.into());
+                        }
+                    });
+                    return;
+                }
+            };
+
+            // Give iroh 700ms to discover home relay and local sockets so direct ticket is populated
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let ticket = node.export_direct_ticket();
+            let _ = node.publish_lease_once().await;
+            *node_holder.write() = Some(node.clone());
+
+            let ui_ready = ui_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = ui_ready.upgrade() {
+                    w.set_direct_ticket(ticket.into());
+                    w.set_status_text("QUIC P2P Ready (TLS 1.3 + Hole Punching Active)".into());
+                }
+            });
+
+            // Accept incoming remote assistance sessions
+            loop {
+                let (dw, dh) = DesktopCapturer::open_monitor(0)
+                    .map(|c| c.dimensions())
+                    .unwrap_or((1920, 1080));
+                let mon_cnt = DesktopCapturer::monitor_count();
+
+                match node
+                    .accept_host_session(pass_boot.clone(), dw, dh, mon_cnt)
+                    .await
+                {
+                    Ok(Some(host_session)) => {
+                        let peer_short = format!("{:.10}", host_session.viewer_id.to_string());
+                        let stop_flag = Arc::new(AtomicBool::new(false));
+                        *stop_holder.lock() = Some(stop_flag.clone());
+
+                        let ui_on = ui_weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_on.upgrade() {
+                                w.set_active_sharing_banner(
+                                    format!("Sharing screen with peer {peer_short}...").into(),
+                                );
+                            }
+                        });
+
+                        let ui_off = ui_weak.clone();
+                        let pass_rotate = pass_boot.clone();
+                        tokio::spawn(async move {
+                            let _ = presenter::serve_authenticated_peer(host_session, stop_flag)
+                                .await;
+                            // Rotate one-time 6-digit passcode automatically after session ends!
+                            let next_pass = generate_6digit_passcode();
+                            *pass_rotate.write() = next_pass.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(w) = ui_off.upgrade() {
+                                    w.set_active_sharing_banner("".into());
+                                    w.set_local_passcode(next_pass.into());
+                                }
+                            });
+                        });
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        tracing::warn!("rejected incoming connection: {err:#}");
+                    }
+                }
+            }
+        });
+    }
+
+    ui.run()?;
+    Ok(())
+}

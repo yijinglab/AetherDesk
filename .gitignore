@@ -1,0 +1,8 @@
+/target
+/dist-local
+**/*.rs.bk
+*.pdb
+*.ilk
+*.dSYM
+*.redb
+.env

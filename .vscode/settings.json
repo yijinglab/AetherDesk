@@ -1,0 +1,7 @@
+{
+  "rust-analyzer.check.workspace": false,
+  "rust-analyzer.check.command": "check",
+  "rust-analyzer.cargo.targetDir": true,
+  "rust-analyzer.numThreads": 2,
+  "rust-analyzer.cachePriming.enable": false
+}

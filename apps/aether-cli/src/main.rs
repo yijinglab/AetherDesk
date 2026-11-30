@@ -1,0 +1,167 @@
+use aether_codec::ScreenDecoder;
+use aether_crypto::{generate_6digit_passcode, DeviceIdentity};
+use aether_input::enable_per_monitor_dpi_awareness;
+use aether_media::FrameReassembler;
+use aether_net::{AetherNode, IncomingDatagram, ViewerSession};
+use aether_proto::{format_short_code_pretty, ControlMessage, InputEvent};
+use aether_render::{build_viewport_loop, run_viewport_blocking, ViewportEvent};
+use clap::{Parser, Subcommand};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Parser)]
+#[command(name = "aether-cli", about = "AetherDesk command-line viewer and diagnostics utility")]
+struct Cli {
+    #[arg(long, default_value = "aether_identity.key")]
+    key_file: PathBuf,
+
+    #[arg(long, env = "AETHER_SIGNAL_URL", default_value = "http://127.0.0.1:8440")]
+    signal_url: String,
+
+    #[arg(long, env = "AETHER_RELAY_URL")]
+    relay_url: Option<String>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Display or initialize local cryptographic identity and 9-digit short code
+    Info,
+    /// Connect to a remote desk by 9-digit short code or aether:// ticket
+    Connect {
+        target: String,
+        passcode: String,
+    },
+}
+
+fn main() -> anyhow::Result<()> {
+    enable_per_monitor_dpi_awareness();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let identity = Arc::new(DeviceIdentity::load_or_create(&cli.key_file)?);
+
+    match cli.command {
+        Commands::Info => {
+            println!(
+                "Device Short Code : {}",
+                format_short_code_pretty(identity.short_code())
+            );
+            println!("Public EndpointId : {}", hex::encode(identity.public_bytes()));
+            println!("Sample Passcode   : {}", generate_6digit_passcode());
+            Ok(())
+        }
+        Commands::Connect { target, passcode } => {
+            let (event_loop, proxy) = build_viewport_loop()?;
+            let (input_tx, input_rx) = crossbeam_channel::bounded::<InputEvent>(256);
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+
+            let session = rt.block_on(async {
+                let node = AetherNode::bind(
+                    identity,
+                    Some(cli.signal_url),
+                    cli.relay_url,
+                )
+                .await?;
+                node.connect_viewer(&target, &passcode).await
+            })?;
+
+            let init_w = session.desktop_width;
+            let init_h = session.desktop_height;
+            let title = format!("AetherDesk - Connected to {target}");
+
+            rt.spawn(drive_viewer_network(session, proxy, input_rx));
+            run_viewport_blocking(event_loop, title, init_w, init_h, input_tx)?;
+            Ok(())
+        }
+    }
+}
+
+async fn drive_viewer_network(
+    mut session: ViewerSession,
+    proxy: winit::event_loop::EventLoopProxy<ViewportEvent>,
+    input_rx: crossbeam_channel::Receiver<InputEvent>,
+) {
+    let conn_for_dgram = session.conn.clone();
+    let proxy_for_dgram = proxy.clone();
+
+    let dgram_task = tokio::spawn(async move {
+        let mut reassembler = FrameReassembler::new(4);
+        let mut decoder = ScreenDecoder::new();
+        let start_epoch = Instant::now();
+        let mut fps_counter = 0u32;
+        let mut last_fps_tick = Instant::now();
+
+        while let Ok(dgram) = ViewerSession::next_datagram(&conn_for_dgram).await {
+            if let IncomingDatagram::VideoShard(bytes) = dgram {
+                let now_us = start_epoch.elapsed().as_micros() as u32;
+                if let Ok(Some(frame)) = reassembler.push_datagram(bytes) {
+                    reassembler.update_arrival_clock(now_us, frame.capture_ts_us);
+                    if let Ok(planes) = decoder.decode_packet(&frame.bitstream) {
+                        fps_counter += 1;
+                        let _ = proxy_for_dgram.send_event(ViewportEvent::PresentFrame(planes));
+                    }
+                }
+            }
+            if last_fps_tick.elapsed() >= Duration::from_secs(1) {
+                let stats = reassembler.snapshot_and_decay_stats();
+                let loss_pct = f32::from(stats.loss_rate_permille) / 10.0;
+                let q_ms = (stats.estimated_queuing_delay_us as f32) / 1000.0;
+                let _ = proxy_for_dgram.send_event(ViewportEvent::UpdateTitleStats(format!(
+                    "{fps_counter} FPS | Loss {loss_pct:.1}% | Queue {q_ms:.1}ms"
+                )));
+                fps_counter = 0;
+                last_fps_tick = Instant::now();
+            }
+        }
+        let _ = proxy_for_dgram.send_event(ViewportEvent::CloseSession);
+    });
+
+    let mut input_tx_stream = session.input_tx;
+    tokio::task::spawn_blocking(move || {
+        let rt_handle = tokio::runtime::Handle::current();
+        while let Ok(ev) = input_rx.recv() {
+            if let Ok(framed) = ev.encode_framed() {
+                if rt_handle.block_on(input_tx_stream.write_all(&framed)).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut ctrl_rx = session.ctrl_rx;
+    while let Ok(msg) = aether_net::read_control_msg(&mut ctrl_rx).await {
+        if let ControlMessage::CursorShape {
+            hotspot_x,
+            hotspot_y,
+            width,
+            height,
+            rgba_pixels,
+            ..
+        } = msg
+        {
+            let _ = proxy.send_event(ViewportEvent::UpdateCursorShape {
+                rgba: rgba_pixels,
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+            });
+        }
+    }
+
+    dgram_task.abort();
+}

@@ -1,0 +1,30 @@
+[package]
+name = "aether-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aether-desktop"
+path = "src/main.rs"
+
+[dependencies]
+aether-proto = { path = "../../crates/aether-proto" }
+aether-crypto = { path = "../../crates/aether-crypto" }
+aether-signal = { path = "../../crates/aether-signal" }
+aether-net = { path = "../../crates/aether-net" }
+aether-media = { path = "../../crates/aether-media" }
+aether-capture = { path = "../../crates/aether-capture" }
+aether-codec = { path = "../../crates/aether-codec" }
+aether-render = { path = "../../crates/aether-render" }
+aether-input = { path = "../../crates/aether-input" }
+slint.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+crossbeam-channel.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true

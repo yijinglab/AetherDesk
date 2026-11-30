@@ -1,0 +1,11 @@
+[package]
+name = "aether-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+lz4_flex.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
