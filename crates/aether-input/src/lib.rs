@@ -37,7 +37,7 @@ impl InputInjector {
 
 #[cfg(target_os = "windows")]
 mod win_imp {
-    use aether_proto::InputEvent;
+    use aether_proto::{InputEvent, MouseButtonKind};
     use std::mem::size_of;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
