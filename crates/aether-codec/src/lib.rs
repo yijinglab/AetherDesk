@@ -157,34 +157,50 @@ impl ScreenEncoder {
 
         // In standard low-latency H.264 mode, downsample >2048px 4K/2.5K screens by 2x (even dimensions)
         // so encode time stays <3ms and initial IDR frame stays ~20-35 KB even over public relays!
-        let (enc_w, enc_h, src_slice): (u32, u32, &[u8]) = if even_w > 2048 || even_h > 1200 {
+        let (enc_w, enc_h, use_downsample, use_pack) = if even_w > 2048 || even_h > 1200 {
             let half_w = ((even_w / 2) & !1).max(2);
             let half_h = ((even_h / 2) & !1).max(2);
-            downsample_bgra_2x(
-                bgra,
-                width as usize,
-                half_w as usize,
-                half_h as usize,
-                &mut self.downsample_scratch,
-            );
-            (half_w, half_h, &self.downsample_scratch)
+            (half_w, half_h, true, false)
         } else if width != even_w {
-            pack_even_bgra(bgra, width as usize, even_w as usize, even_h as usize, &mut self.downsample_scratch);
-            (even_w, even_h, &self.downsample_scratch)
+            (even_w, even_h, false, true)
         } else {
-            (even_w, even_h, &bgra[..(even_w as usize) * (even_h as usize) * 4])
+            (even_w, even_h, false, false)
         };
 
         self.ensure_h264(enc_w, enc_h)?;
-        let encoder = self.h264.as_mut().expect("OpenH264 encoder initialized");
-
         if self.force_next_idr {
-            encoder.force_intra_frame();
+            self.h264
+                .as_mut()
+                .expect("OpenH264 encoder initialized")
+                .force_intra_frame();
             self.force_next_idr = false;
         }
 
+        let src_slice: &[u8] = if use_downsample {
+            downsample_bgra_2x(
+                bgra,
+                width as usize,
+                enc_w as usize,
+                enc_h as usize,
+                &mut self.downsample_scratch,
+            );
+            &self.downsample_scratch
+        } else if use_pack {
+            pack_even_bgra(
+                bgra,
+                width as usize,
+                enc_w as usize,
+                enc_h as usize,
+                &mut self.downsample_scratch,
+            );
+            &self.downsample_scratch
+        } else {
+            &bgra[..(enc_w as usize) * (enc_h as usize) * 4]
+        };
+
         let bgra_src = BgraSliceU8::new(src_slice, (enc_w as usize, enc_h as usize));
         let yuv_buf = YUVBuffer::from_rgb_source(bgra_src);
+        let encoder = self.h264.as_mut().expect("OpenH264 encoder initialized");
         let bitstream = encoder.encode(&yuv_buf)?;
         let ft = bitstream.frame_type();
         let is_keyframe = matches!(ft, FrameType::IDR | FrameType::I);
