@@ -22,7 +22,8 @@ use windows::{
         Media::MediaFoundation::{
             eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_LowDelayVBR,
             eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_Base,
-            eAVEncH264VProfile_Main, ICodecAPI, IMF2DBuffer, IMFActivate, IMFAttributes,
+            eAVEncH264VProfile_High, eAVEncH264VProfile_Main, ICodecAPI, IMF2DBuffer, IMFActivate,
+            IMFAttributes,
             IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
             IMFTransform, MFCreateAttributes, MFCreateDXGIDeviceManager,
             MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
@@ -323,9 +324,10 @@ impl MfH264Encoder {
             (None, None, false)
         };
 
-        let bitrate_bps = bitrate_kbps.saturating_mul(1_000);
-        let max_bitrate_bps = bitrate_bps.saturating_mul(5) / 4;
-        let vbv_bytes = (bitrate_bps / 8 / fps.max(1)).saturating_mul(3).max(96 * 1024);
+        let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(u64::from(u32::MAX)) as u32;
+        let max_bitrate_bps = (u64::from(bitrate_kbps) * 1_250).min(u64::from(u32::MAX)) as u32;
+        let vbv_bytes = ((u64::from(bitrate_bps) / 8 / u64::from(fps.max(1))) * 2)
+            .clamp(64 * 1024, 4 * 1024 * 1024) as u32;
         let codec_api: Option<ICodecAPI> = transform.cast().ok();
         if let Some(api) = &codec_api {
             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
@@ -360,8 +362,8 @@ impl MfH264Encoder {
             MFVideoTransferMatrix_BT601.0 as u32
         };
 
-        // Encoders require the output type before the input type. Prefer Main profile (CABAC,
-        // sharper text) with 0 B-frames, falling back to Base if rejected by the driver.
+        // Encoders require the output type before the input type. Prefer High -> Main -> Base profile
+        // (CABAC + 8x8 transform keeps crisp text) with 0 B-frames.
         let out_type = Self::video_type(&MFVideoFormat_H264, width, height, fps)?;
         out_type
             .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)
@@ -371,13 +373,21 @@ impl MfH264Encoder {
             &MF_MT_VIDEO_NOMINAL_RANGE,
             MFNominalRange_16_235.0 as u32,
         );
-        out_type
-            .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)
-            .map_err(|e| hr_err("MF_MT_MPEG2_PROFILE", e))?;
-        if transform.SetOutputType(0, &out_type, 0).is_err() {
+        let mut set_ok = false;
+        for profile in [
+            eAVEncH264VProfile_High,
+            eAVEncH264VProfile_Main,
+            eAVEncH264VProfile_Base,
+        ] {
             out_type
-                .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)
+                .SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)
                 .map_err(|e| hr_err("MF_MT_MPEG2_PROFILE", e))?;
+            if transform.SetOutputType(0, &out_type, 0).is_ok() {
+                set_ok = true;
+                break;
+            }
+        }
+        if !set_ok {
             transform
                 .SetOutputType(0, &out_type, 0)
                 .map_err(|e| hr_err(&format!("{name}: SetOutputType"), e))?;
@@ -510,9 +520,10 @@ impl MfH264Encoder {
         let Some(api) = &self.codec_api else {
             return false;
         };
-        let bitrate_bps = bitrate_kbps.saturating_mul(1_000);
-        let max_bitrate_bps = bitrate_bps.saturating_mul(5) / 4;
-        let vbv_bytes = (bitrate_bps / 8 / self.fps.max(1)).saturating_mul(3).max(96 * 1024);
+        let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(u64::from(u32::MAX)) as u32;
+        let max_bitrate_bps = (u64::from(bitrate_kbps) * 1_250).min(u64::from(u32::MAX)) as u32;
+        let vbv_bytes = ((u64::from(bitrate_bps) / 8 / u64::from(self.fps.max(1))) * 2)
+            .clamp(64 * 1024, 4 * 1024 * 1024) as u32;
         unsafe {
             let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bitrate_bps));
             let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));

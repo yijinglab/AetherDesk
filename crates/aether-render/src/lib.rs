@@ -109,7 +109,12 @@ struct PresentUniforms {
     size_y: f32,
     /// Luma sharpening strength when downscaling (0.0 disables).
     sharpen: f32,
+    /// Source video texels covered by one output physical pixel (`vid_dim / rect_dim`).
+    texels_per_px_x: f32,
+    texels_per_px_y: f32,
     _pad2: f32,
+    _pad3: f32,
+    _pad4: f32,
 }
 
 /// Where the remote picture is drawn inside the window surface, in whole physical pixels.
@@ -750,7 +755,7 @@ fn compute_present_rect_with_scale(
                 w,
                 h,
                 integer_scale,
-                sharpen: if downscaled { 0.35 } else { 0.0 },
+                sharpen: if downscaled { 0.22 } else { 0.0 },
             }
         }
         DisplayScaleMode::Original100 => {
@@ -804,7 +809,7 @@ fn compute_present_rect_with_scale(
                 w: sw,
                 h: sh,
                 integer_scale: exact_1x,
-                sharpen: if downscaled { 0.35 } else { 0.0 },
+                sharpen: if downscaled { 0.22 } else { 0.0 },
             }
         }
     }
@@ -842,7 +847,11 @@ fn compute_present_uniforms(
         size_x: (rect.w / sw) as f32,
         size_y: (rect.h / sh) as f32,
         sharpen: rect.sharpen,
+        texels_per_px_x: (f64::from(vid_w.max(1)) / rect.w.max(1.0)) as f32,
+        texels_per_px_y: (f64::from(vid_h.max(1)) / rect.h.max(1.0)) as f32,
         _pad2: 0.0,
+        _pad3: 0.0,
+        _pad4: 0.0,
     };
     (uniforms, rect)
 }

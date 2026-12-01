@@ -287,9 +287,11 @@ pub fn recommended_bitrate_kbps(width: u32, height: u32, fps: u8) -> u32 {
 pub struct ScreenEncoder {
     h264: Option<Encoder>,
     h264_dims: (u32, u32),
+    h264_fps: u8,
     h264_bitrate_kbps: u32,
     frames_since_reconfig: u32,
     target_bitrate_kbps: u32,
+    target_fps: u8,
     yuv444: bool,
     force_next_idr: bool,
     max_output: (u32, u32),
@@ -330,9 +332,11 @@ impl ScreenEncoder {
         Self {
             h264: None,
             h264_dims: (0, 0),
-            h264_bitrate_kbps: 6_000,
+            h264_fps: 30,
+            h264_bitrate_kbps: 8_000,
             frames_since_reconfig: 0,
-            target_bitrate_kbps: 6_000,
+            target_bitrate_kbps: 8_000,
+            target_fps: 30,
             yuv444,
             force_next_idr: true,
             max_output: DEFAULT_MAX_OUTPUT,
@@ -373,12 +377,16 @@ impl ScreenEncoder {
         self.force_next_idr = true;
     }
 
+    pub fn set_fps(&mut self, fps: u8) {
+        self.target_fps = fps.clamp(15, 144);
+    }
+
     pub fn update_abr(&mut self, target_bitrate_kbps: u32, yuv444: bool) {
         if self.yuv444 != yuv444 {
             self.yuv444 = yuv444;
             self.force_next_idr = true;
         }
-        self.target_bitrate_kbps = target_bitrate_kbps.clamp(500, 80_000);
+        self.target_bitrate_kbps = target_bitrate_kbps.clamp(500, 1_000_000);
     }
 
     /// Name of the active encoder backend, e.g. `"NVIDIA H.264 Encoder MFT (VRAM zero-copy)"`.
@@ -387,8 +395,14 @@ impl ScreenEncoder {
     }
 
     fn significant_bitrate_shift(&self) -> bool {
+        if self.h264_bitrate_kbps == self.target_bitrate_kbps {
+            return false;
+        }
+        if self.force_next_idr {
+            return true;
+        }
         let bitrate_delta = self.h264_bitrate_kbps.abs_diff(self.target_bitrate_kbps);
-        self.frames_since_reconfig >= 90 && bitrate_delta * 5 >= self.h264_bitrate_kbps.max(1)
+        self.frames_since_reconfig >= 15 && bitrate_delta * 10 >= self.h264_bitrate_kbps.max(1)
     }
 
     /// Ensures the GPU `D3D11VideoProcessor` converter and hardware H.264 encoder are ready for
@@ -438,6 +452,7 @@ impl ScreenEncoder {
         let dev_key = input.device.as_raw() as usize;
         if self.hw.is_some()
             && self.h264_dims == (enc_w, enc_h)
+            && self.h264_fps == self.target_fps
             && self.hw_device_key == dev_key
             && self.hw_bt709
         {
@@ -460,7 +475,7 @@ impl ScreenEncoder {
             enc_w,
             enc_h,
             self.target_bitrate_kbps,
-            60,
+            u32::from(self.target_fps),
             Some((&input.device, input.adapter_luid)),
             true,
         ) {
@@ -471,8 +486,9 @@ impl ScreenEncoder {
                     "GPU NV12"
                 };
                 tracing::info!(
-                    "hardware H.264 encoder {} ({mode}) at {enc_w}x{enc_h}",
-                    enc.name()
+                    "hardware H.264 encoder {} ({mode}) at {enc_w}x{enc_h} {}fps",
+                    enc.name(),
+                    self.target_fps,
                 );
                 self.backend = format!("{} ({mode})", enc.name());
                 self.hw = Some(enc);
@@ -480,6 +496,7 @@ impl ScreenEncoder {
                 self.hw_bt709 = true;
                 self.h264 = None;
                 self.h264_dims = (enc_w, enc_h);
+                self.h264_fps = self.target_fps;
                 self.h264_bitrate_kbps = self.target_bitrate_kbps;
                 self.frames_since_reconfig = 0;
                 self.force_next_idr = true;
@@ -501,6 +518,7 @@ impl ScreenEncoder {
         }
         if self.hw.is_some()
             && self.h264_dims == (enc_w, enc_h)
+            && self.h264_fps == self.target_fps
             && self.hw_device_key == 0
             && !self.hw_bt709
         {
@@ -517,15 +535,25 @@ impl ScreenEncoder {
             return true;
         }
         self.hw = None;
-        match mf_h264::MfH264Encoder::new(enc_w, enc_h, self.target_bitrate_kbps, 60) {
+        match mf_h264::MfH264Encoder::new(
+            enc_w,
+            enc_h,
+            self.target_bitrate_kbps,
+            u32::from(self.target_fps),
+        ) {
             Ok(enc) => {
-                tracing::info!("hardware H.264 encoder {} at {enc_w}x{enc_h}", enc.name());
+                tracing::info!(
+                    "hardware H.264 encoder {} at {enc_w}x{enc_h} {}fps",
+                    enc.name(),
+                    self.target_fps,
+                );
                 self.backend = format!("{} (hardware)", enc.name());
                 self.hw = Some(enc);
                 self.hw_device_key = 0;
                 self.hw_bt709 = false;
                 self.h264 = None;
                 self.h264_dims = (enc_w, enc_h);
+                self.h264_fps = self.target_fps;
                 self.h264_bitrate_kbps = self.target_bitrate_kbps;
                 self.frames_since_reconfig = 0;
                 self.force_next_idr = true;
@@ -546,21 +574,27 @@ impl ScreenEncoder {
         }
 
         let significant_bitrate_shift = self.significant_bitrate_shift();
-        if self.h264.is_some() && self.h264_dims == (enc_w, enc_h) && !significant_bitrate_shift {
+        if self.h264.is_some()
+            && self.h264_dims == (enc_w, enc_h)
+            && self.h264_fps == self.target_fps
+            && !significant_bitrate_shift
+        {
             self.frames_since_reconfig = self.frames_since_reconfig.saturating_add(1);
             return Ok(());
         }
+        let openh264_bps = self.target_bitrate_kbps.min(100_000) * 1_000;
         let cfg = EncoderConfig::new()
             .usage_type(UsageType::ScreenContentRealTime)
             .complexity(Complexity::Low)
-            .bitrate(BitRate::from_bps(self.target_bitrate_kbps * 1_000))
-            .max_frame_rate(FrameRate::from_hz(60.0))
+            .bitrate(BitRate::from_bps(openh264_bps))
+            .max_frame_rate(FrameRate::from_hz(f32::from(self.target_fps)))
             .skip_frames(false);
 
         let encoder = Encoder::with_api_config(OpenH264API::from_source(), cfg)?;
         self.h264 = Some(encoder);
         self.backend = "OpenH264 (software)".into();
         self.h264_dims = (enc_w, enc_h);
+        self.h264_fps = self.target_fps;
         self.h264_bitrate_kbps = self.target_bitrate_kbps;
         self.frames_since_reconfig = 0;
         self.force_next_idr = true;
@@ -1502,5 +1536,16 @@ mod tests {
         assert_eq!(d1.y_plane, d2.y_plane);
         assert_eq!(d1.u_plane, d2.u_plane);
         assert_eq!(d1.v_plane, d2.v_plane);
+    }
+
+    #[test]
+    fn test_encoder_accepts_high_fps_and_1000mbps_without_overflow() {
+        let (w, h) = (320u32, 180u32);
+        let bgra = vec![128u8; (w * h * 4) as usize];
+        let mut enc = ScreenEncoder::new(w, h, false);
+        enc.set_fps(120);
+        enc.update_abr(1_000_000, false);
+        let frame = enc.encode_bgra(w, h, &bgra).unwrap().expect("encoded frame");
+        assert!(frame.is_keyframe);
     }
 }

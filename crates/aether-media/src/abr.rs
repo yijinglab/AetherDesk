@@ -26,8 +26,8 @@ pub struct AbrController {
 
 impl AbrController {
     pub fn new(initial_bitrate_kbps: u32, configured_max_fps: u8) -> Self {
-        let clamped_max = (initial_bitrate_kbps * 2).clamp(6_000, 60_000);
-        let min_floor = (initial_bitrate_kbps / 5).clamp(1_500, 6_000);
+        let clamped_max = (initial_bitrate_kbps.saturating_mul(2)).clamp(6_000, 1_000_000);
+        let min_floor = (initial_bitrate_kbps / 5).clamp(1_500, 20_000).min(clamped_max);
         Self {
             min_bitrate_kbps: min_floor,
             max_bitrate_kbps: clamped_max,
@@ -40,13 +40,15 @@ impl AbrController {
     }
 
     pub fn set_user_limits(&mut self, target_bitrate_kbps: u32, max_fps: u8) {
-        // Resolution-aware floor keeps 1080p/2K/4K desktop text readable; under congestion we step
-        // down FPS first rather than crushing 4K to 600 kbps macroblock blur.
-        self.min_bitrate_kbps = (target_bitrate_kbps / 5).clamp(1_500, 6_000);
-        self.max_bitrate_kbps = (target_bitrate_kbps * 3 / 2).clamp(4_000, 60_000);
-        self.current_bitrate_kbps =
-            target_bitrate_kbps.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
+        // Respect the user's explicit bitrate ceiling (8..=1000 Mbps) so ABR never overshoots into
+        // uplink saturation, while keeping a readable floor before stepping down FPS.
+        self.max_bitrate_kbps = target_bitrate_kbps.clamp(1_000, 1_000_000);
+        self.min_bitrate_kbps = (target_bitrate_kbps / 4)
+            .clamp(1_500, 20_000)
+            .min(self.max_bitrate_kbps);
+        self.current_bitrate_kbps = self.max_bitrate_kbps;
         self.configured_max_fps = max_fps.clamp(15, 144);
+        self.baseline_rtt_us = None;
         self.last_backoff_at = None;
         self.last_ramp_at = None;
     }
@@ -91,20 +93,20 @@ impl AbrController {
                 .map_or(true, |t| t.elapsed() >= RAMP_COOLDOWN);
 
         // 1. Cooldown-gated delay-gradient + RTT-inflation + packet-loss AIMD control
-        if queuing_delay_us > 60_000 || loss_rate_permille > 80 || rtt_inflation_us > 120_000 {
+        if queuing_delay_us > 50_000 || loss_rate_permille > 80 || rtt_inflation_us > 90_000 {
             if can_backoff {
                 self.current_bitrate_kbps =
                     ((self.current_bitrate_kbps as f32 * 0.82) as u32).max(self.min_bitrate_kbps);
                 self.last_backoff_at = Some(Instant::now());
             }
-        } else if queuing_delay_us > 25_000 || loss_rate_permille > 25 || rtt_inflation_us > 50_000
+        } else if queuing_delay_us > 20_000 || loss_rate_permille > 25 || rtt_inflation_us > 45_000
         {
             if can_backoff {
                 self.current_bitrate_kbps =
                     ((self.current_bitrate_kbps as f32 * 0.92) as u32).max(self.min_bitrate_kbps);
                 self.last_backoff_at = Some(Instant::now());
             }
-        } else if queuing_delay_us < 12_000 && loss_rate_permille < 5 && rtt_inflation_us < 25_000
+        } else if queuing_delay_us < 12_000 && loss_rate_permille < 5 && rtt_inflation_us < 20_000
         {
             if can_ramp {
                 self.current_bitrate_kbps =
@@ -124,9 +126,9 @@ impl AbrController {
         };
 
         // 3. Under severe congestion or high bufferbloat, step down FPS so per-frame sharpness holds.
-        let max_fps = if loss_rate_permille > 150 || rtt_inflation_us > 220_000 {
+        let max_fps = if loss_rate_permille > 150 || rtt_inflation_us > 180_000 {
             self.configured_max_fps.min(24)
-        } else if loss_rate_permille > 60 || rtt_inflation_us > 100_000 {
+        } else if loss_rate_permille > 60 || rtt_inflation_us > 90_000 {
             self.configured_max_fps.min(30)
         } else {
             self.configured_max_fps
@@ -170,5 +172,25 @@ mod tests {
             last >= 30_000,
             "unthrottled per-frame backoff collapsed bitrate to {last}"
         );
+    }
+
+    #[test]
+    fn test_user_bitrate_ceiling_and_1000mbps_support() {
+        let mut abr = AbrController::new(8_000, 30);
+        abr.set_user_limits(8_000, 30);
+        for _ in 0..5 {
+            let d = abr.on_network_sample(0, 1_000, 20_000);
+            assert!(
+                d.target_bitrate_kbps <= 8_000,
+                "ABR exceeded user ceiling 8_000: {}",
+                d.target_bitrate_kbps
+            );
+            assert_eq!(d.max_fps, 30);
+        }
+
+        abr.set_user_limits(1_000_000, 120);
+        let high = abr.on_network_sample(0, 1_000, 10_000);
+        assert_eq!(high.target_bitrate_kbps, 1_000_000);
+        assert_eq!(high.max_fps, 120);
     }
 }

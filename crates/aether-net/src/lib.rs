@@ -10,7 +10,7 @@ use anyhow::Context;
 use bytes::Bytes;
 use iroh::{
     endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream},
-    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -183,8 +183,10 @@ impl AetherNode {
         let secret_key = SecretKey::from_bytes(&identity.secret_bytes());
         let transport_cfg = QuicTransportConfig::builder()
             .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
-            .datagram_send_buffer_size(2 * 1024 * 1024)
-            .initial_rtt(Duration::from_millis(50))
+            .datagram_send_buffer_size(256 * 1024)
+            .send_window(2 * 1024 * 1024)
+            .initial_rtt(Duration::from_millis(30))
+            .keep_alive_interval(Duration::from_secs(3))
             .build();
         let mut builder = Endpoint::builder(presets::N0)
             .secret_key(secret_key)
@@ -223,6 +225,32 @@ impl AetherNode {
             _ => None,
         };
         *self.signal_client.write() = next;
+        Ok(())
+    }
+
+    /// Switches the active `iroh` custom relay at runtime without tearing down the endpoint.
+    pub async fn set_custom_relay(&self, custom_relay_url: Option<String>) -> anyhow::Result<()> {
+        let Some(url_str) = custom_relay_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        let relay_url = RelayUrl::from_str(url_str)
+            .with_context(|| format!("invalid custom relay URL: {url_str}"))?;
+        let existing: Vec<RelayUrl> = self.endpoint.addr().relay_urls().cloned().collect();
+        self.endpoint
+            .insert_relay(
+                relay_url.clone(),
+                Arc::new(RelayConfig::from(relay_url.clone())),
+            )
+            .await;
+        for old in existing {
+            if old != relay_url {
+                let _ = self.endpoint.remove_relay(&old).await;
+            }
+        }
         Ok(())
     }
 
