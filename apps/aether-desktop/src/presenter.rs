@@ -465,7 +465,7 @@ pub async fn serve_authenticated_peer(
                     }
                 }
 
-                let Some(desktop) = frame_slot.take_wait(Duration::from_millis(16)) else {
+                let Some(mut desktop) = frame_slot.take_wait(Duration::from_millis(16)) else {
                     continue;
                 };
 
@@ -488,6 +488,34 @@ pub async fn serve_authenticated_peer(
                 encoder.update_abr(bitrate_kbps, yuv444);
                 encoder.set_max_output(max_output.0, max_output.1);
 
+                #[cfg(target_os = "windows")]
+                let encoded = if !yuv444 {
+                    if let Some(gpu) = desktop.gpu_texture.clone() {
+                        let input = aether_codec::D3d11FrameInput {
+                            device: gpu.device,
+                            context: gpu.context,
+                            texture: gpu.texture,
+                            adapter_luid: gpu.adapter_luid,
+                            width: desktop.width,
+                            height: desktop.height,
+                        };
+                        encoder.encode_d3d11_or_fallback(&input, || {
+                            desktop
+                                .ensure_bgra_bytes()
+                                .map(|b| &b[..])
+                                .map_err(|e| aether_codec::CodecError::Hardware(e.to_string()))
+                        })?
+                    } else {
+                        let (w, h) = (desktop.width, desktop.height);
+                        let bgra = desktop.ensure_bgra_bytes()?;
+                        encoder.encode_bgra(w, h, bgra)?
+                    }
+                } else {
+                    let (w, h) = (desktop.width, desktop.height);
+                    let bgra = desktop.ensure_bgra_bytes()?;
+                    encoder.encode_bgra(w, h, bgra)?
+                };
+                #[cfg(not(target_os = "windows"))]
                 let encoded =
                     encoder.encode_bgra(desktop.width, desktop.height, &desktop.bgra_bytes)?;
                 if encoder.backend_name() != reported_backend {

@@ -1,40 +1,49 @@
 //! Hardware H.264 encoding through a Media Foundation encoder MFT
 //! (NVIDIA NVENC, Intel Quick Sync, AMD AMF, ...).
 //!
-//! The encoder takes CPU NV12 frames and produces an Annex-B H.264 byte stream in the Constrained
-//! Baseline profile, so the Viewer's existing OpenH264 decoder can decode it unchanged.
-//! Hardware encoder MFTs are asynchronous: input and output are driven by
-//! `METransformNeedInput` / `METransformHaveOutput` events, which are polled here without blocking.
+//! Supports two input paths:
+//! 1. **VRAM Zero-Copy (`encode_dxgi_surface`)**: binds the MFT to the capture adapter's
+//!    `ID3D11Device` via `MFT_ENUM_ADAPTER_LUID` + `IMFDXGIDeviceManager`, and wraps GPU `NV12`
+//!    `ID3D11Texture2D` surfaces directly with `MFCreateDXGISurfaceBuffer`.
+//! 2. **CPU NV12 fallback (`encode_nv12`)**: feeds system-memory `NV12` buffers when no D3D11
+//!    device is supplied or when a hybrid-GPU system encodes on a separate adapter.
 
 use std::{
     collections::VecDeque,
-    mem::ManuallyDrop,
+    mem::{size_of, ManuallyDrop},
     sync::OnceLock,
     time::{Duration, Instant},
 };
 use windows::{
     core::{Interface, GUID, PWSTR, VARIANT},
     Win32::{
+        Foundation::LUID,
+        Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
         Media::MediaFoundation::{
-            eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base, ICodecAPI, IMFActivate,
-            IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType,
-            MFCreateMemoryBuffer, MFCreateSample, MFStartup, MFTEnumEx,
+            eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base, ICodecAPI, IMF2DBuffer,
+            IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer,
+            IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, MFCreateAttributes,
+            MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
+            MFCreateMemoryBuffer, MFCreateSample, MFNominalRange_16_235, MFStartup, MFTEnum2,
+            MFTEnumEx, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
             CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
             CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
             CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, METransformHaveOutput,
             METransformNeedInput, MFMediaType_Video, MFSampleExtension_CleanPoint,
-            MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-            MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
+            MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFSTARTUP_FULL,
+            MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE,
             MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
             MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
             MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-            MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-            MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT,
-            MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
-            MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE,
-            MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-            MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE,
-            MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+            MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+            MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+            MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT, MF_E_NO_EVENTS_AVAILABLE,
+            MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
+            MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+            MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+            MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
+            MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+            MF_VERSION,
         },
         System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED},
     },
@@ -110,6 +119,11 @@ pub struct MfH264Encoder {
     transform: IMFTransform,
     events: IMFMediaEventGenerator,
     codec_api: Option<ICodecAPI>,
+    _d3d_device: Option<ID3D11Device>,
+    _d3d_manager: Option<IMFDXGIDeviceManager>,
+    d3d11_surfaces: bool,
+    width: u32,
+    height: u32,
     name: String,
     fps: u32,
     provides_samples: bool,
@@ -121,60 +135,154 @@ pub struct MfH264Encoder {
 }
 
 impl MfH264Encoder {
-    /// Opens the first hardware H.264 encoder MFT that accepts the requested configuration.
+    /// Opens the first hardware H.264 encoder MFT in CPU NV12 buffer mode.
     pub fn new(width: u32, height: u32, bitrate_kbps: u32, fps: u32) -> Result<Self, String> {
+        Self::new_with_d3d11(width, height, bitrate_kbps, fps, None, false)
+    }
+
+    /// Opens a hardware H.264 encoder MFT, preferring an encoder on `d3d11`'s adapter (`LUID`)
+    /// bound to an `IMFDXGIDeviceManager` for zero-copy `ID3D11Texture2D` input. Automatically
+    /// falls back to system-memory NV12 mode if no same-adapter D3D11 MFT opens.
+    pub fn new_with_d3d11(
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        fps: u32,
+        d3d11: Option<(&ID3D11Device, LUID)>,
+        bt709: bool,
+    ) -> Result<Self, String> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             ensure_media_foundation()?;
 
-            let input = MFT_REGISTER_TYPE_INFO {
-                guidMajorType: MFMediaType_Video,
-                guidSubtype: MFVideoFormat_NV12,
-            };
-            let output = MFT_REGISTER_TYPE_INFO {
-                guidMajorType: MFMediaType_Video,
-                guidSubtype: MFVideoFormat_H264,
-            };
-            let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
-            let mut count = 0u32;
-            MFTEnumEx(
-                MFT_CATEGORY_VIDEO_ENCODER,
-                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-                Some(&input as *const _),
-                Some(&output as *const _),
-                &mut list,
-                &mut count,
-            )
-            .map_err(|e| hr_err("MFTEnumEx", e))?;
-            if list.is_null() || count == 0 {
-                if !list.is_null() {
-                    CoTaskMemFree(Some(list as *const _));
+            let mut errors = Vec::new();
+
+            // 1. Same-adapter D3D11 zero-copy path (preferred).
+            if let Some((device, luid)) = d3d11 {
+                match Self::create_device_manager(device) {
+                    Ok(mgr) => {
+                        let activates = Self::enumerate_activates(Some(luid))?;
+                        for activate in activates {
+                            match Self::open(
+                                activate.clone(),
+                                width,
+                                height,
+                                bitrate_kbps,
+                                fps,
+                                Some((device.clone(), mgr.clone())),
+                                bt709,
+                            ) {
+                                Ok(enc) => return Ok(enc),
+                                Err(err) => {
+                                    let _ = activate.ShutdownObject();
+                                    errors.push(err);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => errors.push(err),
                 }
-                return Err("no hardware H.264 encoder found".into());
             }
 
-            let mut errors = Vec::new();
-            let mut chosen = None;
-            let slots = std::slice::from_raw_parts_mut(list, count as usize);
-            for slot in slots.iter_mut() {
-                let Some(activate) = slot.take() else {
-                    continue;
-                };
-                if chosen.is_some() {
-                    continue;
-                }
-                match Self::open(activate.clone(), width, height, bitrate_kbps, fps) {
-                    Ok(enc) => chosen = Some(enc),
+            // 2. Fallback: any hardware H.264 encoder MFT in system-memory NV12 mode.
+            let activates = Self::enumerate_activates(None)?;
+            if activates.is_empty() {
+                return Err(if errors.is_empty() {
+                    "no hardware H.264 encoder found".into()
+                } else {
+                    format!("no usable hardware H.264 encoder: {}", errors.join("; "))
+                });
+            }
+            for activate in activates {
+                match Self::open(activate.clone(), width, height, bitrate_kbps, fps, None, bt709) {
+                    Ok(enc) => return Ok(enc),
                     Err(err) => {
                         let _ = activate.ShutdownObject();
                         errors.push(err);
                     }
                 }
             }
-            CoTaskMemFree(Some(list as *const _));
 
-            chosen.ok_or_else(|| format!("no usable hardware H.264 encoder: {}", errors.join("; ")))
+            Err(format!("no usable hardware H.264 encoder: {}", errors.join("; ")))
         }
+    }
+
+    unsafe fn create_device_manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManager, String> {
+        let mut token = 0u32;
+        let mut manager: Option<IMFDXGIDeviceManager> = None;
+        MFCreateDXGIDeviceManager(&mut token, &mut manager)
+            .map_err(|e| hr_err("MFCreateDXGIDeviceManager", e))?;
+        let manager = manager.ok_or("DXGI device manager is None")?;
+        manager
+            .ResetDevice(device, token)
+            .map_err(|e| hr_err("IMFDXGIDeviceManager::ResetDevice", e))?;
+        Ok(manager)
+    }
+
+    unsafe fn enumerate_activates(adapter_luid: Option<LUID>) -> Result<Vec<IMFActivate>, String> {
+        let input = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_NV12,
+        };
+        let output = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_H264,
+        };
+        let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+        let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count = 0u32;
+
+        if let Some(luid) = adapter_luid {
+            let mut attrs_opt: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs_opt, 1)
+                .map_err(|e| hr_err("MFCreateAttributes", e))?;
+            let attrs = attrs_opt.ok_or("IMFAttributes is None")?;
+            let luid_bytes =
+                std::slice::from_raw_parts(&luid as *const LUID as *const u8, size_of::<LUID>());
+            attrs
+                .SetBlob(&MFT_ENUM_ADAPTER_LUID, luid_bytes)
+                .map_err(|e| hr_err("SetBlob(MFT_ENUM_ADAPTER_LUID)", e))?;
+            if MFTEnum2(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                flags,
+                Some(&input as *const _),
+                Some(&output as *const _),
+                Some(&attrs),
+                &mut list,
+                &mut count,
+            )
+            .is_err()
+            {
+                return Ok(Vec::new());
+            }
+        } else {
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                flags,
+                Some(&input as *const _),
+                Some(&output as *const _),
+                &mut list,
+                &mut count,
+            )
+            .map_err(|e| hr_err("MFTEnumEx", e))?;
+        }
+
+        if list.is_null() || count == 0 {
+            if !list.is_null() {
+                CoTaskMemFree(Some(list as *const _));
+            }
+            return Ok(Vec::new());
+        }
+
+        let slots = std::slice::from_raw_parts_mut(list, count as usize);
+        let mut out = Vec::with_capacity(count as usize);
+        for slot in slots.iter_mut() {
+            if let Some(act) = slot.take() {
+                out.push(act);
+            }
+        }
+        CoTaskMemFree(Some(list as *const _));
+        Ok(out)
     }
 
     unsafe fn open(
@@ -183,6 +291,8 @@ impl MfH264Encoder {
         height: u32,
         bitrate_kbps: u32,
         fps: u32,
+        d3d11: Option<(ID3D11Device, IMFDXGIDeviceManager)>,
+        bt709: bool,
     ) -> Result<Self, String> {
         let name = Self::friendly_name(&activate);
         let transform: IMFTransform = activate
@@ -199,10 +309,21 @@ impl MfH264Encoder {
             .map_err(|e| hr_err("MF_TRANSFORM_ASYNC_UNLOCK", e))?;
         let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
 
+        let (d3d_device, d3d_manager, d3d11_surfaces) = if let Some((dev, mgr)) = d3d11 {
+            if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
+                return Err(format!("{name}: MFT is not D3D11-aware"));
+            }
+            transform
+                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)
+                .map_err(|e| hr_err(&format!("{name}: SET_D3D_MANAGER"), e))?;
+            (Some(dev), Some(mgr), true)
+        } else {
+            (None, None, false)
+        };
+
         let bitrate_bps = bitrate_kbps.saturating_mul(1_000);
         let codec_api: Option<ICodecAPI> = transform.cast().ok();
         if let Some(api) = &codec_api {
-            // Best effort: not every vendor implements every property.
             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
             let _ = api.SetValue(
                 &CODECAPI_AVEncCommonRateControlMode,
@@ -210,9 +331,14 @@ impl MfH264Encoder {
             );
             let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate_bps));
             let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
-            // Keyframes are requested explicitly on loss; avoid periodic IDR bursts.
             let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps * 60));
         }
+
+        let matrix = if bt709 {
+            MFVideoTransferMatrix_BT709.0 as u32
+        } else {
+            MFVideoTransferMatrix_BT601.0 as u32
+        };
 
         // Encoders require the output type before the input type.
         let out_type = Self::video_type(&MFVideoFormat_H264, width, height, fps)?;
@@ -222,12 +348,22 @@ impl MfH264Encoder {
         out_type
             .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)
             .map_err(|e| hr_err("MF_MT_MPEG2_PROFILE", e))?;
+        let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, matrix);
+        let _ = out_type.SetUINT32(
+            &MF_MT_VIDEO_NOMINAL_RANGE,
+            MFNominalRange_16_235.0 as u32,
+        );
         transform
             .SetOutputType(0, &out_type, 0)
             .map_err(|e| hr_err(&format!("{name}: SetOutputType"), e))?;
 
         let in_type = Self::video_type(&MFVideoFormat_NV12, width, height, fps)?;
         let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, width);
+        let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, matrix);
+        let _ = in_type.SetUINT32(
+            &MF_MT_VIDEO_NOMINAL_RANGE,
+            MFNominalRange_16_235.0 as u32,
+        );
         transform
             .SetInputType(0, &in_type, 0)
             .map_err(|e| hr_err(&format!("{name}: SetInputType"), e))?;
@@ -255,6 +391,11 @@ impl MfH264Encoder {
             transform,
             events,
             codec_api,
+            _d3d_device: d3d_device,
+            _d3d_manager: d3d_manager,
+            d3d11_surfaces,
+            width,
+            height,
             name,
             fps: fps.max(1),
             provides_samples,
@@ -332,6 +473,12 @@ impl MfH264Encoder {
         &self.name
     }
 
+    /// Whether this encoder is bound to the capture adapter's D3D11 device and accepts
+    /// VRAM `ID3D11Texture2D` surfaces directly via [`Self::encode_dxgi_surface`].
+    pub fn uses_d3d11_surfaces(&self) -> bool {
+        self.d3d11_surfaces
+    }
+
     /// Changes the target bitrate without re-creating the encoder (where the driver supports it).
     pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> bool {
         let Some(api) = &self.codec_api else {
@@ -346,36 +493,80 @@ impl MfH264Encoder {
         }
     }
 
-    /// Encodes one tightly packed NV12 frame (`width * height * 3 / 2` bytes).
-    ///
-    /// Returns the Annex-B bytes of every output produced since the last call (normally exactly
-    /// this frame) and whether they contain a keyframe, or `None` if the encoder had nothing ready.
+    /// Encodes one VRAM-resident `NV12` `ID3D11Texture2D` without copying pixels through CPU RAM.
+    pub fn encode_dxgi_surface(
+        &mut self,
+        nv12_tex: &ID3D11Texture2D,
+        force_keyframe: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        unsafe {
+            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, nv12_tex, 0, false)
+                .map_err(|e| hr_err("MFCreateDXGISurfaceBuffer", e))?;
+            let fallback_len = self.width * self.height * 3 / 2;
+            let len = buffer
+                .cast::<IMF2DBuffer>()
+                .ok()
+                .and_then(|b2d| b2d.GetContiguousLength().ok())
+                .unwrap_or(fallback_len);
+            let _ = buffer.SetCurrentLength(len);
+            self.submit_buffer(buffer, force_keyframe)
+        }
+    }
+
+    /// Encodes one tightly packed CPU NV12 frame (`width * height * 3 / 2` bytes).
     pub fn encode_nv12(
         &mut self,
         nv12: &[u8],
         force_keyframe: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
         unsafe {
-            if force_keyframe {
-                if let Some(api) = &self.codec_api {
-                    let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
-                }
-            }
-
-            if !self.pump_events(|enc| enc.need_input > 0, NEED_INPUT_TIMEOUT)? {
-                return Ok(self.take_ready());
-            }
-
-            let sample = self.make_input_sample(nv12)?;
-            self.transform
-                .ProcessInput(0, &sample, 0)
-                .map_err(|e| hr_err("ProcessInput", e))?;
-            self.need_input -= 1;
-            self.frame_index += 1;
-
-            self.pump_events(|enc| !enc.ready.is_empty(), OUTPUT_TIMEOUT)?;
-            Ok(self.take_ready())
+            let len = u32::try_from(nv12.len()).map_err(|_| "frame too large".to_string())?;
+            let buffer =
+                MFCreateMemoryBuffer(len).map_err(|e| hr_err("MFCreateMemoryBuffer", e))?;
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            buffer
+                .Lock(&mut ptr, None, None)
+                .map_err(|e| hr_err("input Lock", e))?;
+            std::ptr::copy_nonoverlapping(nv12.as_ptr(), ptr, nv12.len());
+            let _ = buffer.Unlock();
+            buffer
+                .SetCurrentLength(len)
+                .map_err(|e| hr_err("SetCurrentLength", e))?;
+            self.submit_buffer(buffer, force_keyframe)
         }
+    }
+
+    unsafe fn submit_buffer(
+        &mut self,
+        buffer: IMFMediaBuffer,
+        force_keyframe: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        if force_keyframe {
+            if let Some(api) = &self.codec_api {
+                let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
+            }
+        }
+
+        if !self.pump_events(|enc| enc.need_input > 0, NEED_INPUT_TIMEOUT)? {
+            return Ok(self.take_ready());
+        }
+
+        let sample = MFCreateSample().map_err(|e| hr_err("MFCreateSample", e))?;
+        sample
+            .AddBuffer(&buffer)
+            .map_err(|e| hr_err("AddBuffer", e))?;
+        let duration = 10_000_000i64 / i64::from(self.fps);
+        let _ = sample.SetSampleTime(self.frame_index * duration);
+        let _ = sample.SetSampleDuration(duration);
+
+        self.transform
+            .ProcessInput(0, &sample, 0)
+            .map_err(|e| hr_err("ProcessInput", e))?;
+        self.need_input -= 1;
+        self.frame_index += 1;
+
+        self.pump_events(|enc| !enc.ready.is_empty(), OUTPUT_TIMEOUT)?;
+        Ok(self.take_ready())
     }
 
     fn take_ready(&mut self) -> Option<(Vec<u8>, bool)> {
@@ -389,29 +580,6 @@ impl MfH264Encoder {
             bytes.extend_from_slice(&chunk);
         }
         Some((bytes, keyframe))
-    }
-
-    unsafe fn make_input_sample(&self, nv12: &[u8]) -> Result<IMFSample, String> {
-        let len = u32::try_from(nv12.len()).map_err(|_| "frame too large".to_string())?;
-        let buffer = MFCreateMemoryBuffer(len).map_err(|e| hr_err("MFCreateMemoryBuffer", e))?;
-        let mut ptr: *mut u8 = std::ptr::null_mut();
-        buffer
-            .Lock(&mut ptr, None, None)
-            .map_err(|e| hr_err("input Lock", e))?;
-        std::ptr::copy_nonoverlapping(nv12.as_ptr(), ptr, nv12.len());
-        let _ = buffer.Unlock();
-        buffer
-            .SetCurrentLength(len)
-            .map_err(|e| hr_err("SetCurrentLength", e))?;
-
-        let sample = MFCreateSample().map_err(|e| hr_err("MFCreateSample", e))?;
-        sample
-            .AddBuffer(&buffer)
-            .map_err(|e| hr_err("AddBuffer", e))?;
-        let duration = 10_000_000i64 / i64::from(self.fps);
-        let _ = sample.SetSampleTime(self.frame_index * duration);
-        let _ = sample.SetSampleDuration(duration);
-        Ok(sample)
     }
 
     /// Handles queued MFT events until `done` is true or `timeout` passes. Returns whether `done`.
@@ -515,7 +683,6 @@ impl MfH264Encoder {
                 self.parameter_sets = sets;
             }
         } else if keyframe && !self.parameter_sets.is_empty() {
-            // The Viewer may join at any keyframe, so every keyframe must carry SPS/PPS.
             let mut with_sets = self.parameter_sets.clone();
             with_sets.extend_from_slice(&bytes);
             bytes = with_sets;

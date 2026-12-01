@@ -1,8 +1,10 @@
 //! Hardware H.264 decoding through the Microsoft H.264 decoder MFT with DXVA (D3D11) acceleration.
 //!
-//! The decoder runs on the GPU when a D3D11 video device is available and falls back to the MFT's
-//! own multithreaded software path otherwise. Decoded NV12 surfaces are read back and returned as
-//! I420 planes so the existing `wgpu` presenter can show them unchanged.
+//! Decodes on the GPU when a D3D11 video device is available and falls back to the MFT's own
+//! multithreaded software path otherwise. Output surfaces are locked read-only via `IMF2DBuffer2`
+//! (`MF2DBuffer_LockFlags_Read`, avoiding any writeback copy on unlock) and returned directly as
+//! semi-planar `NV12` (`Y` + interleaved `UV`) so `wgpu` uploads `R8Unorm` + `Rg8Unorm` textures
+//! without per-pixel CPU deinterleaving.
 
 use crate::{mf_h264::ensure_media_foundation, ChromaMode, DecodedYuvPlanes};
 use std::mem::ManuallyDrop;
@@ -19,8 +21,8 @@ use windows::{
             },
         },
         Media::MediaFoundation::{
-            ICodecAPI, IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFSample,
-            IMFTransform,
+            ICodecAPI, IMF2DBuffer, IMF2DBuffer2, IMFDXGIBuffer, IMFDXGIDeviceManager,
+            IMFMediaBuffer, IMFSample, IMFTransform, MF2DBuffer_LockFlags_Read,
             MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
             CLSID_MSH264DecoderMFT, CODECAPI_AVLowLatencyMode, MFMediaType_Video,
             MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
@@ -56,7 +58,6 @@ unsafe fn dxgi_surface_height(buffer: &IMFMediaBuffer) -> Option<u32> {
 
 pub struct MfH264Decoder {
     transform: IMFTransform,
-    // Kept alive for as long as the MFT uses them.
     _device: Option<ID3D11Device>,
     _manager: Option<IMFDXGIDeviceManager>,
     name: String,
@@ -104,9 +105,9 @@ impl MfH264Decoder {
                 }
             }
             let name = if manager.is_some() {
-                "Microsoft H.264 decoder (DXVA hardware)".to_string()
+                "Microsoft H.264 decoder (DXVA NV12)".to_string()
             } else {
-                "Microsoft H.264 decoder (software)".to_string()
+                "Microsoft H.264 decoder (NV12 software)".to_string()
             };
 
             let in_type = MFCreateMediaType().map_err(|e| hr_err("MFCreateMediaType", e))?;
@@ -209,13 +210,13 @@ impl MfH264Decoder {
         Ok(())
     }
 
-    /// Decodes one Annex-B access unit. `width x height` is the real picture size from the packet
-    /// header (the decoder surface may be padded). Returns the newest decoded picture, if any.
+    /// Decodes one Annex-B access unit into dual-plane `NV12` (`y_plane` + interleaved `u_plane`).
     pub fn decode(
         &mut self,
         annexb: &[u8],
         width: u32,
         height: u32,
+        bt709: bool,
     ) -> Result<Option<DecodedYuvPlanes>, String> {
         unsafe {
             let sample = self.make_input_sample(annexb)?;
@@ -223,8 +224,7 @@ impl MfH264Decoder {
             match self.transform.ProcessInput(0, &sample, 0) {
                 Ok(()) => {}
                 Err(err) if err.code() == MF_E_NOTACCEPTING => {
-                    // Output is pending; collect it, then the input is accepted.
-                    if let Some(planes) = self.drain_outputs(width, height)? {
+                    if let Some(planes) = self.drain_outputs(width, height, bt709)? {
                         latest = Some(planes);
                     }
                     self.transform
@@ -234,7 +234,7 @@ impl MfH264Decoder {
                 Err(err) => return Err(hr_err("ProcessInput", err)),
             }
             self.frame_index += 1;
-            if let Some(planes) = self.drain_outputs(width, height)? {
+            if let Some(planes) = self.drain_outputs(width, height, bt709)? {
                 latest = Some(planes);
             }
             Ok(latest)
@@ -257,7 +257,6 @@ impl MfH264Decoder {
         sample
             .AddBuffer(&buffer)
             .map_err(|e| hr_err("AddBuffer", e))?;
-        // 60 fps timeline in 100 ns units; only used for ordering.
         let _ = sample.SetSampleTime(self.frame_index * 166_667);
         let _ = sample.SetSampleDuration(166_667);
         Ok(sample)
@@ -268,9 +267,9 @@ impl MfH264Decoder {
         &mut self,
         width: u32,
         height: u32,
+        bt709: bool,
     ) -> Result<Option<DecodedYuvPlanes>, String> {
         let mut latest = None;
-        // Bounded so a misbehaving MFT cannot spin forever.
         for _ in 0..16 {
             let own_sample = if self.provides_samples {
                 None
@@ -301,7 +300,7 @@ impl MfH264Decoder {
             match result {
                 Ok(()) => {
                     if let Some(sample) = sample {
-                        latest = Some(self.read_picture(&sample, width, height)?);
+                        latest = Some(self.read_nv12_picture(&sample, width, height, bt709)?);
                     }
                 }
                 Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
@@ -314,12 +313,14 @@ impl MfH264Decoder {
         Ok(latest)
     }
 
-    /// Copies a decoded NV12 surface (cropped to `width x height`) into I420 planes.
-    unsafe fn read_picture(
+    /// Copies a decoded NV12 surface (cropped to `width x height`) directly into dual-plane `NV12`
+    /// (`y_plane` + interleaved `UV` in `u_plane`) without CPU chroma deinterleaving.
+    unsafe fn read_nv12_picture(
         &self,
         sample: &IMFSample,
         width: u32,
         height: u32,
+        bt709: bool,
     ) -> Result<DecodedYuvPlanes, String> {
         let buffer = sample
             .GetBufferByIndex(0)
@@ -329,14 +330,29 @@ impl MfH264Decoder {
         let w = (width.min(coded_w) & !1) as usize;
         let h = (height.min(coded_h) & !1) as usize;
 
-        // IMF2DBuffer gives the real row pitch (and reads DXVA surfaces back from the GPU).
+        // Prefer IMF2DBuffer2::Lock2DSize(Read) so Unlock2D never writes CPU memory back to VRAM.
         let mut base: *mut u8 = std::ptr::null_mut();
         let mut pitch = 0i32;
+        let two_d2 = buffer.cast::<IMF2DBuffer2>().ok();
         let two_d = buffer.cast::<IMF2DBuffer>().ok();
-        let locked_2d = match &two_d {
-            Some(b2d) => b2d.Lock2D(&mut base, &mut pitch).is_ok() && pitch > 0,
-            None => false,
+        let locked_2d = if let Some(ref b2d2) = two_d2 {
+            let mut buf_start: *mut u8 = std::ptr::null_mut();
+            let mut buf_len = 0u32;
+            b2d2.Lock2DSize(
+                MF2DBuffer_LockFlags_Read,
+                &mut base,
+                &mut pitch,
+                &mut buf_start,
+                &mut buf_len,
+            )
+            .is_ok()
+                && pitch > 0
+        } else if let Some(ref b2d) = two_d {
+            b2d.Lock2D(&mut base, &mut pitch).is_ok() && pitch > 0
+        } else {
+            false
         };
+
         let mut contiguous_len = 0u32;
         if !locked_2d {
             buffer
@@ -344,6 +360,7 @@ impl MfH264Decoder {
                 .map_err(|e| hr_err("output Lock", e))?;
             pitch = coded_w as i32;
         }
+
         let pitch = pitch as usize;
         let surface_h = if locked_2d {
             dxgi_surface_height(&buffer).unwrap_or(coded_h).max(h as u32)
@@ -360,37 +377,46 @@ impl MfH264Decoder {
 
         let src = std::slice::from_raw_parts(base, total_needed);
         let mut y_plane = vec![0u8; w * h];
-        for row in 0..h {
-            y_plane[row * w..(row + 1) * w].copy_from_slice(&src[row * pitch..row * pitch + w]);
-        }
-        let (cw, ch) = (w / 2, h / 2);
-        let uv_base = pitch * surface_h;
-        let mut u_plane = vec![0u8; cw * ch];
-        let mut v_plane = vec![0u8; cw * ch];
-        for row in 0..ch {
-            let line = &src[uv_base + row * pitch..uv_base + row * pitch + cw * 2];
-            for (col, pair) in line.chunks_exact(2).enumerate() {
-                u_plane[row * cw + col] = pair[0];
-                v_plane[row * cw + col] = pair[1];
+        if pitch == w {
+            y_plane.copy_from_slice(&src[..w * h]);
+        } else {
+            for row in 0..h {
+                y_plane[row * w..(row + 1) * w]
+                    .copy_from_slice(&src[row * pitch..row * pitch + w]);
             }
         }
 
-        match &two_d {
-            Some(b2d) if locked_2d => {
+        // Interleaved UV rows: `(h / 2)` lines, each `w` bytes (`(w / 2)` `[U, V]` pairs).
+        let ch = h / 2;
+        let uv_base = pitch * surface_h;
+        let mut uv_plane = vec![0u8; w * ch];
+        if pitch == w {
+            uv_plane.copy_from_slice(&src[uv_base..uv_base + w * ch]);
+        } else {
+            for row in 0..ch {
+                let row_start = uv_base + row * pitch;
+                uv_plane[row * w..(row + 1) * w].copy_from_slice(&src[row_start..row_start + w]);
+            }
+        }
+
+        if locked_2d {
+            if let Some(ref b2d2) = two_d2 {
+                let _ = b2d2.Unlock2D();
+            } else if let Some(ref b2d) = two_d {
                 let _ = b2d.Unlock2D();
             }
-            _ => {
-                let _ = buffer.Unlock();
-            }
+        } else {
+            let _ = buffer.Unlock();
         }
 
         Ok(DecodedYuvPlanes {
             width: w as u32,
             height: h as u32,
-            chroma: ChromaMode::I420,
+            chroma: ChromaMode::Nv12,
+            bt709,
             y_plane,
-            u_plane,
-            v_plane,
+            u_plane: uv_plane,
+            v_plane: Vec::new(),
         })
     }
 }

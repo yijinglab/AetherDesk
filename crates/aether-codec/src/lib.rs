@@ -8,9 +8,14 @@ use openh264::{
 use thiserror::Error;
 
 #[cfg(target_os = "windows")]
+mod d3d11_csc;
+#[cfg(target_os = "windows")]
 mod mf_h264;
 #[cfg(target_os = "windows")]
 mod mf_h264_dec;
+
+#[cfg(target_os = "windows")]
+pub use d3d11_csc::D3d11FrameInput;
 
 /// Hardware decoding is used when available unless `AETHER_HW_DECODER` is `0`, `off` or `false`.
 #[cfg(target_os = "windows")]
@@ -38,9 +43,24 @@ fn hardware_encoding_allowed() -> bool {
     )
 }
 
+/// GPU `D3D11VideoProcessor` scaling + `BGRA -> NV12` conversion is used unless `AETHER_GPU_CSC=0`.
+#[cfg(target_os = "windows")]
+fn gpu_csc_allowed() -> bool {
+    !matches!(
+        std::env::var("AETHER_GPU_CSC")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "off" | "false" | "no"
+    )
+}
+
 const CODEC_TAG_H264_I420: u8 = 0x26;
 const CODEC_TAG_TILE_YUV444: u8 = 0x44;
 const CODEC_FLAG_KEYFRAME: u8 = 0x01;
+/// Set when 4:2:0 H.264 luma/chroma use BT.709 studio coefficients (`D3D11VideoProcessor`).
+const CODEC_FLAG_BT709: u8 = 0x02;
 const CODEC_HEADER_LEN: usize = 10;
 const TILE_DIM: usize = 32;
 
@@ -68,8 +88,10 @@ pub enum CodecError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChromaMode {
-    /// H.264 planar 4:2:0 (`Y` full-res, `U` half-res, `V` half-res, BT.601 limited range)
+    /// Planar 4:2:0 (`Y` full-res, `U` half-res, `V` half-res)
     I420,
+    /// Semi-planar 4:2:0 (`Y` full-res `R8Unorm`, interleaved `UV` half-res `Rg8Unorm`)
+    Nv12,
     /// True-color planar 4:4:4 (`Y`, `U`, `V` all full-res, BT.709 full range)
     Yuv444,
 }
@@ -88,8 +110,12 @@ pub struct DecodedYuvPlanes {
     pub width: u32,
     pub height: u32,
     pub chroma: ChromaMode,
+    /// `true` for BT.709 coefficients (`D3D11VideoProcessor` / `Yuv444`), `false` for BT.601 (`OpenH264` CPU path).
+    pub bt709: bool,
     pub y_plane: Vec<u8>,
+    /// Planar `U` (`I420`/`Yuv444`) or tightly packed `[U, V]` pairs (`Nv12`, `width * height / 2` bytes).
     pub u_plane: Vec<u8>,
+    /// Planar `V` (`I420`/`Yuv444`), or empty when `chroma == ChromaMode::Nv12`.
     pub v_plane: Vec<u8>,
 }
 
@@ -214,10 +240,11 @@ pub fn recommended_bitrate_kbps(width: u32, height: u32, fps: u8) -> u32 {
 }
 
 /// Real-time low-latency screen encoder:
-/// - Default mode (`yuv444 = false`): Cisco OpenH264 in `ScreenContentRealTime` + `Complexity::Low` mode.
-///   The desktop is area-downscaled to fit the Viewer's requested size (see
-///   [`ScreenEncoder::set_max_output`]) in one multithreaded pass fused with the BGRA to I420
-///   conversion. It is never upscaled.
+/// - Default mode (`yuv444 = false`):
+///   - On Windows with a VRAM desktop texture: `ID3D11VideoProcessor` scales and converts
+///     `BGRA -> NV12` (`BT.709`) in GPU memory and feeds a same-adapter Media Foundation hardware
+///     encoder (`NVENC` / `Quick Sync` / `AMF`) directly via `MFCreateDXGISurfaceBuffer`.
+///   - Fallback: CPU area-scaled `BGRA -> I420/NV12` into Media Foundation or Cisco OpenH264.
 /// - True-Color mode (`yuv444 = true`): Lossless/near-lossless YUV 4:4:4 macro-tile delta encoder.
 pub struct ScreenEncoder {
     h264: Option<Encoder>,
@@ -233,9 +260,19 @@ pub struct ScreenEncoder {
     i420_v: Vec<u8>,
     /// Human-readable name of the H.264 backend in use.
     backend: String,
+    /// GPU `BGRA -> NV12` scaler and color-space converter (`ID3D11VideoProcessor`).
+    #[cfg(target_os = "windows")]
+    gpu_csc: Option<d3d11_csc::D3d11VideoConverter>,
+    #[cfg(target_os = "windows")]
+    gpu_csc_failed: bool,
     /// Media Foundation hardware encoder (NVENC / Quick Sync / AMF), preferred over OpenH264.
     #[cfg(target_os = "windows")]
     hw: Option<mf_h264::MfH264Encoder>,
+    /// Raw pointer key of the `ID3D11Device` `hw` was opened with (`0` when opened in CPU mode).
+    #[cfg(target_os = "windows")]
+    hw_device_key: usize,
+    #[cfg(target_os = "windows")]
+    hw_bt709: bool,
     /// Set after the hardware encoder failed once; the session then stays on OpenH264.
     #[cfg(target_os = "windows")]
     hw_failed: bool,
@@ -251,8 +288,8 @@ pub struct ScreenEncoder {
 }
 
 impl ScreenEncoder {
-    pub fn new(width: u32, height: u32, yuv444: bool) -> Self {
-        let mut enc = Self {
+    pub fn new(_width: u32, _height: u32, yuv444: bool) -> Self {
+        Self {
             h264: None,
             h264_dims: (0, 0),
             h264_bitrate_kbps: 6_000,
@@ -266,7 +303,15 @@ impl ScreenEncoder {
             i420_v: Vec::new(),
             backend: String::new(),
             #[cfg(target_os = "windows")]
+            gpu_csc: None,
+            #[cfg(target_os = "windows")]
+            gpu_csc_failed: false,
+            #[cfg(target_os = "windows")]
             hw: None,
+            #[cfg(target_os = "windows")]
+            hw_device_key: 0,
+            #[cfg(target_os = "windows")]
+            hw_bt709: false,
             #[cfg(target_os = "windows")]
             hw_failed: false,
             #[cfg(target_os = "windows")]
@@ -277,10 +322,7 @@ impl ScreenEncoder {
             ref_y: Vec::new(),
             ref_u: Vec::new(),
             ref_v: Vec::new(),
-        };
-        let (w, h) = fit_within(width, height, enc.max_output.0, enc.max_output.1);
-        let _ = enc.ensure_h264(w, h);
-        enc
+        }
     }
 
     /// Sets the largest H.264 frame size to produce. The desktop is downscaled to fit, keeping its
@@ -301,7 +343,7 @@ impl ScreenEncoder {
         self.target_bitrate_kbps = target_bitrate_kbps.clamp(500, 80_000);
     }
 
-    /// Name of the H.264 backend currently in use, e.g. `"NVIDIA H.264 Encoder MFT (hardware)"`.
+    /// Name of the active encoder backend, e.g. `"NVIDIA H.264 Encoder MFT (VRAM zero-copy)"`.
     pub fn backend_name(&self) -> &str {
         &self.backend
     }
@@ -311,14 +353,56 @@ impl ScreenEncoder {
         self.frames_since_reconfig >= 90 && bitrate_delta * 5 >= self.h264_bitrate_kbps.max(1)
     }
 
-    /// Keeps (or opens) the hardware encoder for `enc_w x enc_h`. Returns `false` when the
-    /// hardware path is unavailable and OpenH264 must be used.
+    /// Ensures the GPU `D3D11VideoProcessor` converter and hardware H.264 encoder are ready for
+    /// `input` -> `enc_w x enc_h`. Returns `false` if either component is unavailable.
     #[cfg(target_os = "windows")]
-    fn ensure_hardware(&mut self, enc_w: u32, enc_h: u32) -> bool {
-        if self.hw_failed || !hardware_encoding_allowed() {
+    fn ensure_gpu_pipeline(
+        &mut self,
+        input: &D3d11FrameInput,
+        enc_w: u32,
+        enc_h: u32,
+    ) -> bool {
+        use windows::core::Interface;
+
+        if self.hw_failed
+            || !hardware_encoding_allowed()
+            || self.gpu_csc_failed
+            || !gpu_csc_allowed()
+        {
             return false;
         }
-        if self.hw.is_some() && self.h264_dims == (enc_w, enc_h) {
+
+        let csc_matches = self
+            .gpu_csc
+            .as_ref()
+            .is_some_and(|c| c.matches(&input.device, input.width, input.height, enc_w, enc_h));
+        if !csc_matches {
+            self.gpu_csc = None;
+            match d3d11_csc::D3d11VideoConverter::new(
+                &input.device,
+                &input.context,
+                input.width,
+                input.height,
+                enc_w,
+                enc_h,
+            ) {
+                Ok(csc) => self.gpu_csc = Some(csc),
+                Err(err) => {
+                    tracing::warn!(
+                        "D3D11VideoProcessor unavailable, falling back to CPU NV12 conversion: {err}"
+                    );
+                    self.gpu_csc_failed = true;
+                    return false;
+                }
+            }
+        }
+
+        let dev_key = input.device.as_raw() as usize;
+        if self.hw.is_some()
+            && self.h264_dims == (enc_w, enc_h)
+            && self.hw_device_key == dev_key
+            && self.hw_bt709
+        {
             if self.significant_bitrate_shift() {
                 let target = self.target_bitrate_kbps;
                 if let Some(hw) = self.hw.as_mut() {
@@ -331,13 +415,31 @@ impl ScreenEncoder {
             }
             return true;
         }
-        // Release the old session before opening a new one: some GPUs limit concurrent sessions.
+
+        // Release any previous session before opening a new one (some GPUs cap concurrent sessions).
         self.hw = None;
-        match mf_h264::MfH264Encoder::new(enc_w, enc_h, self.target_bitrate_kbps, 60) {
+        match mf_h264::MfH264Encoder::new_with_d3d11(
+            enc_w,
+            enc_h,
+            self.target_bitrate_kbps,
+            60,
+            Some((&input.device, input.adapter_luid)),
+            true,
+        ) {
             Ok(enc) => {
-                tracing::info!("hardware H.264 encoder {} at {enc_w}x{enc_h}", enc.name());
-                self.backend = format!("{} (hardware)", enc.name());
+                let mode = if enc.uses_d3d11_surfaces() {
+                    "VRAM zero-copy"
+                } else {
+                    "GPU NV12"
+                };
+                tracing::info!(
+                    "hardware H.264 encoder {} ({mode}) at {enc_w}x{enc_h}",
+                    enc.name()
+                );
+                self.backend = format!("{} ({mode})", enc.name());
                 self.hw = Some(enc);
+                self.hw_device_key = dev_key;
+                self.hw_bt709 = true;
                 self.h264 = None;
                 self.h264_dims = (enc_w, enc_h);
                 self.h264_bitrate_kbps = self.target_bitrate_kbps;
@@ -353,9 +455,55 @@ impl ScreenEncoder {
         }
     }
 
-    fn ensure_h264(&mut self, enc_w: u32, enc_h: u32) -> Result<(), CodecError> {
+    /// Keeps (or opens) the hardware encoder in CPU NV12 mode for `enc_w x enc_h`.
+    #[cfg(target_os = "windows")]
+    fn ensure_hardware_cpu(&mut self, enc_w: u32, enc_h: u32) -> bool {
+        if self.hw_failed || !hardware_encoding_allowed() {
+            return false;
+        }
+        if self.hw.is_some()
+            && self.h264_dims == (enc_w, enc_h)
+            && self.hw_device_key == 0
+            && !self.hw_bt709
+        {
+            if self.significant_bitrate_shift() {
+                let target = self.target_bitrate_kbps;
+                if let Some(hw) = self.hw.as_mut() {
+                    hw.set_bitrate(target);
+                }
+                self.h264_bitrate_kbps = target;
+                self.frames_since_reconfig = 0;
+            } else {
+                self.frames_since_reconfig = self.frames_since_reconfig.saturating_add(1);
+            }
+            return true;
+        }
+        self.hw = None;
+        match mf_h264::MfH264Encoder::new(enc_w, enc_h, self.target_bitrate_kbps, 60) {
+            Ok(enc) => {
+                tracing::info!("hardware H.264 encoder {} at {enc_w}x{enc_h}", enc.name());
+                self.backend = format!("{} (hardware)", enc.name());
+                self.hw = Some(enc);
+                self.hw_device_key = 0;
+                self.hw_bt709 = false;
+                self.h264 = None;
+                self.h264_dims = (enc_w, enc_h);
+                self.h264_bitrate_kbps = self.target_bitrate_kbps;
+                self.frames_since_reconfig = 0;
+                self.force_next_idr = true;
+                true
+            }
+            Err(err) => {
+                tracing::warn!("hardware H.264 encoder unavailable, using OpenH264: {err}");
+                self.hw_failed = true;
+                false
+            }
+        }
+    }
+
+    fn ensure_h264_cpu(&mut self, enc_w: u32, enc_h: u32) -> Result<(), CodecError> {
         #[cfg(target_os = "windows")]
-        if self.ensure_hardware(enc_w, enc_h) {
+        if self.ensure_hardware_cpu(enc_w, enc_h) {
             return Ok(());
         }
 
@@ -381,6 +529,102 @@ impl ScreenEncoder {
         Ok(())
     }
 
+    /// Encodes a VRAM-resident D3D11 desktop texture using `ID3D11VideoProcessor` (`BGRA -> NV12`)
+    /// and a same-adapter Media Foundation hardware encoder without CPU pixel copies.
+    ///
+    /// Automatically invokes `fallback_bgra` if `YUV 4:4:4` mode is enabled, hardware encoding is
+    /// disabled (`AETHER_HW_ENCODER=0`), or the GPU video pipeline is unavailable.
+    #[cfg(target_os = "windows")]
+    pub fn encode_d3d11_or_fallback<'a>(
+        &mut self,
+        input: &D3d11FrameInput,
+        fallback_bgra: impl FnOnce() -> Result<&'a [u8], CodecError>,
+    ) -> Result<Option<EncodedVideoFrame>, CodecError> {
+        let even_w = input.width & !1;
+        let even_h = input.height & !1;
+        if even_w == 0 || even_h == 0 {
+            return Err(CodecError::InvalidDimensions(input.width, input.height));
+        }
+
+        if self.yuv444 {
+            let bgra = fallback_bgra()?;
+            return self
+                .encode_yuv444_tiles(input.width as usize, even_w, even_h, bgra)
+                .map(Some);
+        }
+
+        let (enc_w, enc_h) = fit_within(
+            input.width,
+            input.height,
+            self.max_output.0,
+            self.max_output.1,
+        );
+
+        if self.ensure_gpu_pipeline(input, enc_w, enc_h) {
+            let uses_d3d_surfaces = self
+                .hw
+                .as_ref()
+                .is_some_and(|hw| hw.uses_d3d11_surfaces());
+            let csc_res = match self.gpu_csc.as_mut() {
+                Some(csc) => csc.convert(&input.texture).and_then(|tex| {
+                    if !uses_d3d_surfaces {
+                        csc.read_nv12_to_cpu(&tex, &mut self.nv12)?;
+                    }
+                    Ok(tex)
+                }),
+                None => Err("GPU CSC missing".into()),
+            };
+
+            match csc_res {
+                Ok(nv12_tex) => {
+                    let force_idr = std::mem::take(&mut self.force_next_idr);
+                    let enc_res = match self.hw.as_mut() {
+                        Some(hw) if uses_d3d_surfaces => {
+                            hw.encode_dxgi_surface(&nv12_tex, force_idr)
+                        }
+                        Some(hw) => hw.encode_nv12(&self.nv12, force_idr),
+                        None => Ok(None),
+                    };
+                    match enc_res {
+                        Ok(Some((bitstream, is_keyframe))) => {
+                            return Ok(Some(wrap_h264_packet(
+                                enc_w,
+                                enc_h,
+                                &bitstream,
+                                is_keyframe,
+                                true,
+                            )));
+                        }
+                        Ok(None) => {
+                            self.force_next_idr |= force_idr;
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "GPU H.264 encode failed, falling back to CPU OpenH264: {err}"
+                            );
+                            self.hw = None;
+                            self.hw_failed = true;
+                            self.force_next_idr = true;
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "D3D11VideoProcessor convert failed, falling back to CPU CSC: {err}"
+                    );
+                    self.gpu_csc = None;
+                    self.gpu_csc_failed = true;
+                    self.hw = None;
+                    self.force_next_idr = true;
+                }
+            }
+        }
+
+        let bgra = fallback_bgra()?;
+        self.encode_bgra(input.width, input.height, bgra)
+    }
+
     pub fn encode_bgra(
         &mut self,
         width: u32,
@@ -400,7 +644,7 @@ impl ScreenEncoder {
         }
 
         let (enc_w, enc_h) = fit_within(width, height, self.max_output.0, self.max_output.1);
-        self.ensure_h264(enc_w, enc_h)?;
+        self.ensure_h264_cpu(enc_w, enc_h)?;
 
         let (ew, eh) = (enc_w as usize, enc_h as usize);
         self.i420_y.resize(ew * eh, 0);
@@ -428,10 +672,15 @@ impl ScreenEncoder {
             };
             match result {
                 Ok(Some((bitstream, is_keyframe))) => {
-                    return Ok(Some(wrap_h264_packet(enc_w, enc_h, &bitstream, is_keyframe)));
+                    return Ok(Some(wrap_h264_packet(
+                        enc_w,
+                        enc_h,
+                        &bitstream,
+                        is_keyframe,
+                        false,
+                    )));
                 }
                 Ok(None) => {
-                    // Nothing came out yet (encoder warming up or busy); ask again next frame.
                     self.force_next_idr |= force_idr;
                     return Ok(None);
                 }
@@ -439,7 +688,7 @@ impl ScreenEncoder {
                     tracing::warn!("hardware H.264 encoder failed, switching to OpenH264: {err}");
                     self.hw = None;
                     self.hw_failed = true;
-                    self.ensure_h264(enc_w, enc_h)?;
+                    self.ensure_h264_cpu(enc_w, enc_h)?;
                     force_idr = true;
                 }
             }
@@ -566,10 +815,23 @@ impl ScreenEncoder {
 
 /// Wraps an Annex-B H.264 access unit in the AetherDesk codec packet header.
 #[cfg(target_os = "windows")]
-fn wrap_h264_packet(width: u32, height: u32, bitstream: &[u8], is_keyframe: bool) -> EncodedVideoFrame {
+fn wrap_h264_packet(
+    width: u32,
+    height: u32,
+    bitstream: &[u8],
+    is_keyframe: bool,
+    bt709: bool,
+) -> EncodedVideoFrame {
+    let mut flags = 0u8;
+    if is_keyframe {
+        flags |= CODEC_FLAG_KEYFRAME;
+    }
+    if bt709 {
+        flags |= CODEC_FLAG_BT709;
+    }
     let mut out = Vec::with_capacity(CODEC_HEADER_LEN + bitstream.len());
     out.push(CODEC_TAG_H264_I420);
-    out.push(if is_keyframe { CODEC_FLAG_KEYFRAME } else { 0 });
+    out.push(flags);
     out.extend_from_slice(&width.to_be_bytes());
     out.extend_from_slice(&height.to_be_bytes());
     out.extend_from_slice(bitstream);
@@ -582,8 +844,8 @@ fn wrap_h264_packet(width: u32, height: u32, bitstream: &[u8], is_keyframe: bool
     }
 }
 
-/// Screen decoder: H.264 through the Media Foundation decoder (DXVA hardware when available,
-/// see `AETHER_HW_DECODER`), falling back to OpenH264; plus the YUV 4:4:4 tile codec.
+/// Screen decoder: H.264 through the Media Foundation decoder (`DXVA NV12` dual-plane output when
+/// available, see `AETHER_HW_DECODER`), falling back to OpenH264; plus the YUV 4:4:4 tile codec.
 pub struct ScreenDecoder {
     h264: Option<Decoder>,
     #[cfg(target_os = "windows")]
@@ -633,6 +895,7 @@ impl ScreenDecoder {
         let width = packet.get_u32();
         let height = packet.get_u32();
         let is_keyframe = (flags & CODEC_FLAG_KEYFRAME) != 0;
+        let bt709 = (flags & CODEC_FLAG_BT709) != 0;
 
         match tag {
             CODEC_TAG_H264_I420 => {
@@ -641,7 +904,7 @@ impl ScreenDecoder {
                 }
 
                 #[cfg(target_os = "windows")]
-                if let Some(result) = self.decode_h264_hardware(packet, width, height) {
+                if let Some(result) = self.decode_h264_hardware(packet, width, height, bt709) {
                     return result;
                 }
 
@@ -663,6 +926,7 @@ impl ScreenDecoder {
                             width: dw as u32,
                             height: dh as u32,
                             chroma: ChromaMode::I420,
+                            bt709,
                             y_plane: y_tight,
                             u_plane: u_tight,
                             v_plane: v_tight,
@@ -703,6 +967,7 @@ impl ScreenDecoder {
                     width,
                     height,
                     chroma: ChromaMode::Yuv444,
+                    bt709: true,
                     y_plane: self.canvas_y.clone(),
                     u_plane: self.canvas_u.clone(),
                     v_plane: self.canvas_v.clone(),
@@ -719,15 +984,15 @@ impl ScreenDecoder {
         &self.backend
     }
 
-    /// Decodes with the Media Foundation decoder. Returns `None` when the hardware path is not
-    /// available, so the caller uses OpenH264. A runtime failure permanently switches this
-    /// decoder to OpenH264, which then waits for the next keyframe.
+    /// Decodes with the Media Foundation decoder into semi-planar `NV12`. Returns `None` when the
+    /// hardware path is unavailable so the caller uses OpenH264.
     #[cfg(target_os = "windows")]
     fn decode_h264_hardware(
         &mut self,
         annexb: &[u8],
         width: u32,
         height: u32,
+        bt709: bool,
     ) -> Option<Result<Option<DecodedYuvPlanes>, CodecError>> {
         if self.hw_failed || !hardware_decoding_allowed() {
             return None;
@@ -746,9 +1011,14 @@ impl ScreenDecoder {
                 }
             }
         }
-        let result = self.hw.as_mut()?.decode(annexb, width, height);
+        let result = self.hw.as_mut()?.decode(annexb, width, height, bt709);
         match result {
-            Ok(planes) => Some(Ok(planes)),
+            Ok(planes) => {
+                if planes.is_some() {
+                    self.awaiting_keyframe = false;
+                }
+                Some(Ok(planes))
+            }
             Err(err) => {
                 tracing::warn!("Media Foundation H.264 decoder failed, switching to OpenH264: {err}");
                 self.hw = None;
@@ -1039,7 +1309,6 @@ mod tests {
         let w = 1280u32;
         let h = 720u32;
         let mut bgra = vec![240u8; (w * h * 4) as usize];
-        // Draw simulated window borders and colored text bars
         for y in 100..500 {
             for x in 200..900 {
                 let idx = ((y * w + x) * 4) as usize;
@@ -1054,18 +1323,38 @@ mod tests {
 
         let idr = enc.encode_bgra(w, h, &bgra).unwrap().expect("encoded frame");
         assert!(idr.is_keyframe);
-        // 1280x720 raw BGRA is 3.68 MB; H.264 IDR must be < 80 KB!
         assert!(idr.payload.len() < 80_000, "IDR size was {}", idr.payload.len());
 
-        let decoded = dec.decode_packet(&idr.payload).unwrap().expect("decoded I420 frame");
+        let decoded = dec.decode_packet(&idr.payload).unwrap().expect("decoded frame");
         assert_eq!(decoded.width, w);
         assert_eq!(decoded.height, h);
-        assert_eq!(decoded.chroma, ChromaMode::I420);
+        assert!(matches!(decoded.chroma, ChromaMode::I420 | ChromaMode::Nv12));
+        assert!(!decoded.bt709);
 
-        // Next static/small-delta P-frame should be tiny (< 4 KB!)
         let pframe = enc.encode_bgra(w, h, &bgra).unwrap().expect("encoded frame");
         assert!(!pframe.is_keyframe);
         assert!(pframe.payload.len() < 4_096, "P-frame size was {}", pframe.payload.len());
+    }
+
+    #[test]
+    fn test_bt709_flag_propagates_to_decoded_planes() {
+        let (w, h) = (320u32, 180u32);
+        let bgra = vec![180u8; (w * h * 4) as usize];
+        let mut enc = ScreenEncoder::new(w, h, false);
+        let mut pkt = enc
+            .encode_bgra(w, h, &bgra)
+            .unwrap()
+            .expect("encoded")
+            .payload
+            .to_vec();
+        pkt[1] |= CODEC_FLAG_BT709;
+        assert!(is_keyframe_packet(&pkt));
+
+        let decoded = ScreenDecoder::new()
+            .decode_packet(&pkt)
+            .unwrap()
+            .expect("decoded");
+        assert!(decoded.bt709);
     }
 
     #[test]
@@ -1100,14 +1389,12 @@ mod tests {
 
     #[test]
     fn test_area_scaled_i420_conversion() {
-        // Solid white maps to limited-range Y=235 with neutral chroma.
         let white = vec![255u8; 8 * 4 * 4];
         let (mut y, mut u, mut v) = (vec![0u8; 32], vec![0u8; 8], vec![0u8; 8]);
         bgra_to_i420_area_scaled(&white, 8, 4, 8, 4, &mut y, &mut u, &mut v);
         assert!(y.iter().all(|&p| p == 235), "{y:?}");
         assert!(u.iter().chain(&v).all(|&p| p == 128));
 
-        // 4x4 black/white columns halved to 2x2: every output pixel averages to mid grey.
         let mut cols = vec![0u8; 4 * 4 * 4];
         for (i, px) in cols.chunks_exact_mut(4).enumerate() {
             let val = if i % 2 == 0 { 255 } else { 0 };
@@ -1155,8 +1442,8 @@ mod tests {
         assert_eq!(d1.width, w);
         assert_eq!(d1.height, h);
         assert_eq!(d1.chroma, ChromaMode::Yuv444);
+        assert!(d1.bt709);
 
-        // Second identical frame only refreshes rolling intra-refresh columns
         let f2 = enc.encode_bgra(w, h, &bgra).unwrap().expect("encoded frame");
         assert!(!f2.is_keyframe);
         assert!(f2.payload.len() < f1.payload.len() / 2);
