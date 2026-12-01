@@ -56,7 +56,7 @@ use windows::{
 const NEED_INPUT_TIMEOUT: Duration = Duration::from_millis(100);
 /// How long to wait for the encoded output of a frame just submitted. Later outputs are not
 /// lost: they are returned together with the next frame.
-const OUTPUT_TIMEOUT: Duration = Duration::from_millis(40);
+const OUTPUT_TIMEOUT: Duration = Duration::from_millis(25);
 
 fn hr_err(context: &str, err: windows::core::Error) -> String {
     format!("{context}: {err}")
@@ -326,8 +326,8 @@ impl MfH264Encoder {
 
         let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(u64::from(u32::MAX)) as u32;
         let max_bitrate_bps = (u64::from(bitrate_kbps) * 1_250).min(u64::from(u32::MAX)) as u32;
-        let vbv_bytes = ((u64::from(bitrate_bps) / 8 / u64::from(fps.max(1))) * 2)
-            .clamp(64 * 1024, 4 * 1024 * 1024) as u32;
+        let vbv_bytes = ((u64::from(bitrate_bps) / 8 / u64::from(fps.max(1))) * 3 / 2)
+            .clamp(48 * 1024, 4 * 1024 * 1024) as u32;
         let codec_api: Option<ICodecAPI> = transform.cast().ok();
         if let Some(api) = &codec_api {
             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
@@ -522,8 +522,8 @@ impl MfH264Encoder {
         };
         let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(u64::from(u32::MAX)) as u32;
         let max_bitrate_bps = (u64::from(bitrate_kbps) * 1_250).min(u64::from(u32::MAX)) as u32;
-        let vbv_bytes = ((u64::from(bitrate_bps) / 8 / u64::from(self.fps.max(1))) * 2)
-            .clamp(64 * 1024, 4 * 1024 * 1024) as u32;
+        let vbv_bytes = ((u64::from(bitrate_bps) / 8 / u64::from(self.fps.max(1))) * 3 / 2)
+            .clamp(48 * 1024, 4 * 1024 * 1024) as u32;
         unsafe {
             let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bitrate_bps));
             let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
@@ -623,7 +623,8 @@ impl MfH264Encoder {
 
     /// Handles queued MFT events until `done` is true or `timeout` passes. Returns whether `done`.
     unsafe fn pump_events(&mut self, done: fn(&Self) -> bool, timeout: Duration) -> Result<bool, String> {
-        let deadline = Instant::now() + timeout;
+        let start = Instant::now();
+        let deadline = start + timeout;
         loop {
             if done(self) {
                 return Ok(true);
@@ -641,7 +642,14 @@ impl MfH264Encoder {
                     if Instant::now() >= deadline {
                         return Ok(false);
                     }
-                    std::thread::sleep(Duration::from_micros(250));
+                    // Spin-yield during the first 3ms so GPU NVENC/QSV/AMF completion never stalls
+                    // on OS timer sleep latency; fall back to 1ms sleep only if hardware takes longer.
+                    if start.elapsed() < Duration::from_millis(3) {
+                        std::hint::spin_loop();
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                 }
                 Err(err) => return Err(hr_err("GetEvent", err)),
             }

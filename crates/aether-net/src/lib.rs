@@ -172,6 +172,16 @@ pub struct AetherNode {
     endpoint: Endpoint,
     signal_client: Arc<RwLock<Option<SignalClient>>>,
     peer_store: KnownPeerStore,
+    custom_relays: Arc<RwLock<Vec<RelayUrl>>>,
+}
+
+fn default_prod_relays() -> [RelayConfig; 4] {
+    [
+        iroh::defaults::prod::default_na_east_relay(),
+        iroh::defaults::prod::default_na_west_relay(),
+        iroh::defaults::prod::default_eu_relay(),
+        iroh::defaults::prod::default_ap_relay(),
+    ]
 }
 
 impl AetherNode {
@@ -193,9 +203,15 @@ impl AetherNode {
             .transport_config(transport_cfg)
             .alpns(vec![AETHER_ALPN.to_vec()]);
 
-        if let Some(relay_str) = &custom_relay_url {
+        let mut initial_relays = Vec::new();
+        if let Some(relay_str) = custom_relay_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let relay_url = RelayUrl::from_str(relay_str)
                 .with_context(|| format!("invalid custom relay URL: {relay_str}"))?;
+            initial_relays.push(relay_url.clone());
             let relay_map = RelayMap::from(relay_url);
             builder = builder.relay_mode(RelayMode::Custom(relay_map));
         }
@@ -212,6 +228,7 @@ impl AetherNode {
             endpoint,
             signal_client: Arc::new(RwLock::new(initial_signal)),
             peer_store: KnownPeerStore::default(),
+            custom_relays: Arc::new(RwLock::new(initial_relays)),
         };
 
         node.spawn_lease_heartbeat_loop();
@@ -228,27 +245,49 @@ impl AetherNode {
         Ok(())
     }
 
-    /// Switches the active `iroh` custom relay at runtime without tearing down the endpoint.
+    /// Switches the active `iroh` relay map immediately at runtime (removing default relays when
+    /// a custom relay URL is given, or restoring the default iroh relays when cleared).
     pub async fn set_custom_relay(&self, custom_relay_url: Option<String>) -> anyhow::Result<()> {
-        let Some(url_str) = custom_relay_url
+        let defaults = default_prod_relays();
+        let trimmed = custom_relay_url
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Ok(());
-        };
-        let relay_url = RelayUrl::from_str(url_str)
-            .with_context(|| format!("invalid custom relay URL: {url_str}"))?;
-        let existing: Vec<RelayUrl> = self.endpoint.addr().relay_urls().cloned().collect();
-        self.endpoint
-            .insert_relay(
-                relay_url.clone(),
-                Arc::new(RelayConfig::from(relay_url.clone())),
-            )
-            .await;
-        for old in existing {
-            if old != relay_url {
-                let _ = self.endpoint.remove_relay(&old).await;
+            .filter(|s| !s.is_empty());
+
+        if let Some(url_str) = trimmed {
+            let relay_url = RelayUrl::from_str(url_str)
+                .with_context(|| format!("invalid custom relay URL: {url_str}"))?;
+            self.endpoint
+                .insert_relay(
+                    relay_url.clone(),
+                    Arc::new(RelayConfig::from(relay_url.clone())),
+                )
+                .await;
+
+            let mut to_remove: Vec<RelayUrl> =
+                self.endpoint.addr().relay_urls().cloned().collect();
+            for cfg in defaults {
+                to_remove.push(cfg.url);
+            }
+            to_remove.extend(self.custom_relays.read().iter().cloned());
+            for old in to_remove {
+                if old != relay_url {
+                    let _ = self.endpoint.remove_relay(&old).await;
+                }
+            }
+            *self.custom_relays.write() = vec![relay_url];
+        } else {
+            let default_urls: Vec<RelayUrl> = defaults.iter().map(|c| c.url.clone()).collect();
+            for cfg in defaults {
+                self.endpoint
+                    .insert_relay(cfg.url.clone(), Arc::new(cfg))
+                    .await;
+            }
+            let prev = std::mem::take(&mut *self.custom_relays.write());
+            for old in prev {
+                if !default_urls.contains(&old) {
+                    let _ = self.endpoint.remove_relay(&old).await;
+                }
             }
         }
         Ok(())
@@ -536,9 +575,9 @@ impl AetherNode {
                     self.peer_store.remember(rec);
                 }
 
-                // Open dedicated high-priority unidirectional stream for low-latency peripheral input
+                // Open dedicated highest-priority unidirectional stream for low-latency peripheral input
                 let input_tx = conn.open_uni().await?;
-                let _ = input_tx.set_priority(15);
+                let _ = input_tx.set_priority(30);
 
                 Ok(ViewerSession {
                     conn,

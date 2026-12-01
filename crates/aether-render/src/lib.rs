@@ -76,6 +76,32 @@ impl DisplayScaleMode {
     }
 }
 
+/// Lock-free-style single-slot queue that drops superseded frames so wgpu always renders the latest
+/// decoded picture without accumulating UI-loop backlog (Moonlight/Sunshine pattern).
+#[derive(Clone, Default)]
+pub struct LatestFrameQueue(Arc<std::sync::Mutex<Option<DecodedYuvPlanes>>>);
+
+impl LatestFrameQueue {
+    /// Overwrites any pending unrendered frame and returns `true` only when transitioning from
+    /// empty -> occupied so the decoder wakes the UI thread at most once per present cycle.
+    pub fn push_latest(&self, frame: DecodedYuvPlanes) -> bool {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let was_empty = guard.is_none();
+        *guard = Some(frame);
+        was_empty
+    }
+
+    pub fn take_latest(&self) -> Option<DecodedYuvPlanes> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
 /// Interactive actions triggered inside the viewport window (hotkeys) for the network worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewportAction {
@@ -85,6 +111,7 @@ pub enum ViewportAction {
 
 #[derive(Debug, Clone)]
 pub enum ViewportEvent {
+    FrameAvailable,
     PresentFrame(DecodedYuvPlanes),
     UpdateCursorShape {
         rgba: Vec<u8>,
@@ -935,6 +962,7 @@ struct ViewportApp {
     initial_h: u32,
     scale_mode: DisplayScaleMode,
     gpu: Option<GpuVideoState>,
+    latest_frame: Option<LatestFrameQueue>,
     input_tx: UnboundedSender<InputEvent>,
     file_drop_tx: Option<UnboundedSender<PathBuf>>,
     surface_size_tx: Option<UnboundedSender<(u32, u32)>>,
@@ -1061,6 +1089,20 @@ impl ViewportApp {
             gpu.window.set_cursor(hw_cursor);
         }
     }
+
+    fn present_decoded_frame(&mut self, event_loop: &ActiveEventLoop, planes: DecodedYuvPlanes) {
+        let dims_changed = self
+            .gpu
+            .as_ref()
+            .map(|g| g.video_width != planes.width || g.video_height != planes.height)
+            .unwrap_or(false);
+        if let Some(gpu) = &mut self.gpu {
+            gpu.upload_and_present(&planes);
+        }
+        if dims_changed {
+            self.apply_scaled_cursor(event_loop);
+        }
+    }
 }
 
 impl ApplicationHandler<ViewportEvent> for ViewportApp {
@@ -1096,18 +1138,13 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ViewportEvent) {
         match event {
+            ViewportEvent::FrameAvailable => {
+                while let Some(planes) = self.latest_frame.as_ref().and_then(|q| q.take_latest()) {
+                    self.present_decoded_frame(event_loop, planes);
+                }
+            }
             ViewportEvent::PresentFrame(planes) => {
-                let dims_changed = self
-                    .gpu
-                    .as_ref()
-                    .map(|g| g.video_width != planes.width || g.video_height != planes.height)
-                    .unwrap_or(false);
-                if let Some(gpu) = &mut self.gpu {
-                    gpu.upload_and_present(&planes);
-                }
-                if dims_changed {
-                    self.apply_scaled_cursor(event_loop);
-                }
+                self.present_decoded_frame(event_loop, planes);
             }
             ViewportEvent::UpdateCursorShape {
                 rgba,
@@ -1382,6 +1419,8 @@ pub struct ViewportSinks {
     pub actions: Option<UnboundedSender<ViewportAction>>,
     /// Initial display scaling mode selected in Launcher / CLI.
     pub initial_scale: DisplayScaleMode,
+    /// Optional latest-frame drop-oldest queue used by `ViewportEvent::FrameAvailable`.
+    pub latest_frame: Option<LatestFrameQueue>,
 }
 
 /// Runs the viewport window on the current thread. `initial_w` / `initial_h` are the Host desktop
@@ -1399,6 +1438,7 @@ pub fn run_viewport_blocking(
         initial_h,
         scale_mode: sinks.initial_scale,
         gpu: None,
+        latest_frame: sinks.latest_frame,
         input_tx: sinks.input,
         file_drop_tx: sinks.dropped_files,
         surface_size_tx: sinks.surface_size,

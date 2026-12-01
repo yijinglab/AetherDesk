@@ -212,6 +212,15 @@ pub enum ControlMessage {
         max_width: u32,
         max_height: u32,
     },
+    /// Configures automatic bandwidth & frame-rate negotiation bounds (appended last for wire compatibility).
+    NegotiateStream {
+        auto_fps: bool,
+        auto_bitrate: bool,
+        min_fps: u8,
+        max_fps: u8,
+        min_bitrate_kbps: u32,
+        max_bitrate_kbps: u32,
+    },
 }
 
 impl ControlMessage {

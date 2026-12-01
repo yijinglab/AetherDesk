@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
-/// Adaptive Bitrate (ABR) & dynamic FEC controller tuned for interactive screen-content streaming.
+/// Adaptive Bitrate (ABR) & dynamic FEC controller tuned for interactive screen-content streaming
+/// (Sunshine/Moonlight-style delay-gradient bandwidth & frame-rate negotiation).
 #[derive(Debug, Clone, Copy)]
 pub struct AbrDecision {
     pub target_bitrate_kbps: u32,
@@ -10,52 +11,147 @@ pub struct AbrDecision {
 
 /// Minimum interval between consecutive ABR bitrate reductions so per-frame ACKs cannot trigger
 /// an exponential death spiral on a single transient RTT spike.
-const BACKOFF_COOLDOWN: Duration = Duration::from_millis(450);
+const BACKOFF_COOLDOWN: Duration = Duration::from_millis(350);
 /// Minimum interval between consecutive ABR bitrate ramp-ups.
 const RAMP_COOLDOWN: Duration = Duration::from_millis(850);
+/// Minimum interval between automatic FPS tier increases (avoids encoder reopen thrashing).
+const FPS_RAMP_COOLDOWN: Duration = Duration::from_millis(2_500);
+/// Minimum interval between consecutive automatic FPS tier reductions.
+const FPS_BACKOFF_COOLDOWN: Duration = Duration::from_millis(1_200);
+
+fn next_fps_tier(current: u8, max_fps: u8) -> u8 {
+    let next = if current < 30 {
+        30
+    } else if current < 60 {
+        60
+    } else if current < 90 {
+        90
+    } else {
+        120
+    };
+    next.min(max_fps)
+}
+
+fn prev_fps_tier(current: u8, min_fps: u8) -> u8 {
+    let prev = if current > 90 {
+        90
+    } else if current > 60 {
+        60
+    } else if current > 30 {
+        30
+    } else {
+        24
+    };
+    prev.max(min_fps.min(24))
+}
 
 pub struct AbrController {
     min_bitrate_kbps: u32,
     max_bitrate_kbps: u32,
     current_bitrate_kbps: u32,
     configured_max_fps: u8,
+    auto_bitrate: bool,
+    auto_fps: bool,
+    min_fps: u8,
+    max_fps: u8,
+    current_fps: u8,
     baseline_rtt_us: Option<u32>,
     last_backoff_at: Option<Instant>,
     last_ramp_at: Option<Instant>,
+    last_fps_up_at: Option<Instant>,
+    last_fps_down_at: Option<Instant>,
 }
 
 impl AbrController {
     pub fn new(initial_bitrate_kbps: u32, configured_max_fps: u8) -> Self {
         let clamped_max = (initial_bitrate_kbps.saturating_mul(2)).clamp(6_000, 1_000_000);
-        let min_floor = (initial_bitrate_kbps / 5).clamp(1_500, 20_000).min(clamped_max);
+        let min_floor = (initial_bitrate_kbps / 5)
+            .clamp(1_500, 20_000)
+            .min(clamped_max);
+        let fps = configured_max_fps.clamp(15, 144);
         Self {
             min_bitrate_kbps: min_floor,
             max_bitrate_kbps: clamped_max,
             current_bitrate_kbps: initial_bitrate_kbps.clamp(min_floor, clamped_max),
-            configured_max_fps: configured_max_fps.clamp(15, 144),
+            configured_max_fps: fps,
+            auto_bitrate: false,
+            auto_fps: false,
+            min_fps: 24,
+            max_fps: fps,
+            current_fps: fps,
             baseline_rtt_us: None,
             last_backoff_at: None,
             last_ramp_at: None,
+            last_fps_up_at: None,
+            last_fps_down_at: None,
         }
     }
 
     pub fn set_user_limits(&mut self, target_bitrate_kbps: u32, max_fps: u8) {
-        // Respect the user's explicit bitrate ceiling (8..=1000 Mbps) so ABR never overshoots into
+        // Respect the user's explicit bitrate ceiling (1..=1000 Mbps) so ABR never overshoots into
         // uplink saturation, while keeping a readable floor before stepping down FPS.
+        self.auto_bitrate = false;
+        self.auto_fps = false;
         self.max_bitrate_kbps = target_bitrate_kbps.clamp(1_000, 1_000_000);
         self.min_bitrate_kbps = (target_bitrate_kbps / 4)
             .clamp(1_500, 20_000)
             .min(self.max_bitrate_kbps);
         self.current_bitrate_kbps = self.max_bitrate_kbps;
-        self.configured_max_fps = max_fps.clamp(15, 144);
+        let fps = max_fps.clamp(15, 144);
+        self.configured_max_fps = fps;
+        self.min_fps = 24.min(fps);
+        self.max_fps = fps;
+        self.current_fps = fps;
         self.baseline_rtt_us = None;
         self.last_backoff_at = None;
         self.last_ramp_at = None;
+        self.last_fps_up_at = None;
+        self.last_fps_down_at = None;
+    }
+
+    /// Enables automatic bandwidth and/or frame-rate negotiation while keeping optional manual caps.
+    pub fn set_auto_negotiation(
+        &mut self,
+        auto_fps: bool,
+        auto_bitrate: bool,
+        min_fps: u8,
+        max_fps: u8,
+        min_bitrate_kbps: u32,
+        max_bitrate_kbps: u32,
+    ) {
+        self.auto_fps = auto_fps;
+        self.auto_bitrate = auto_bitrate;
+        let clamped_min_fps = min_fps.clamp(15, 120);
+        let clamped_max_fps = max_fps.clamp(clamped_min_fps, 144);
+        self.min_fps = clamped_min_fps;
+        self.max_fps = clamped_max_fps;
+        self.configured_max_fps = clamped_max_fps;
+        if auto_fps {
+            self.current_fps = 30u8.clamp(clamped_min_fps, clamped_max_fps);
+        } else {
+            self.current_fps = clamped_max_fps;
+        }
+
+        let clamped_min_br = min_bitrate_kbps.clamp(1_500, 1_000_000);
+        let clamped_max_br = max_bitrate_kbps.clamp(clamped_min_br, 1_000_000);
+        self.min_bitrate_kbps = clamped_min_br;
+        self.max_bitrate_kbps = clamped_max_br;
+        if auto_bitrate {
+            // Start safely at 8 Mbps so cold-start uplinks never spike into 800ms+ bufferbloat.
+            self.current_bitrate_kbps = 8_000u32.clamp(clamped_min_br, clamped_max_br);
+        } else {
+            self.current_bitrate_kbps = clamped_max_br;
+        }
+        self.baseline_rtt_us = None;
+        self.last_backoff_at = None;
+        self.last_ramp_at = None;
+        self.last_fps_up_at = None;
+        self.last_fps_down_at = None;
     }
 
     /// Computes updated encoder bitrate, frame rate cap, and RS-FEC parity ratio from receiver telemetry.
     pub fn on_feedback(&mut self, loss_rate_permille: u16, queuing_delay_us: u32) -> AbrDecision {
-        self.on_network_sample(loss_rate_permille, queuing_delay_us, 0)
+        self.on_path_sample(loss_rate_permille, queuing_delay_us, 0, true)
     }
 
     /// Computes updated encoder bitrate, frame rate cap, and RS-FEC parity ratio using loss,
@@ -66,20 +162,51 @@ impl AbrController {
         queuing_delay_us: u32,
         rtt_us: u32,
     ) -> AbrDecision {
+        self.on_path_sample(loss_rate_permille, queuing_delay_us, rtt_us, true)
+    }
+
+    /// Path-aware delay-gradient ABR & auto-FPS negotiator (`is_direct` distinguishes Direct UDP
+    /// from Relay forwarding when computing automatic bandwidth & FPS ceilings).
+    pub fn on_path_sample(
+        &mut self,
+        loss_rate_permille: u16,
+        queuing_delay_us: u32,
+        rtt_us: u32,
+        is_direct: bool,
+    ) -> AbrDecision {
         let loss_ratio = f32::from(loss_rate_permille) / 1000.0;
 
         // Track minimum transport RTT baseline with slow upward drift so fixed propagation or
         // relay latency never triggers false congestion backoff.
-        let rtt_inflation_us = if rtt_us > 0 {
+        let (baseline_rtt_us, rtt_inflation_us) = if rtt_us > 0 {
             let base = match self.baseline_rtt_us {
                 Some(prev) if rtt_us < prev => rtt_us,
                 Some(prev) => prev.saturating_add(((rtt_us - prev) / 128).min(500)),
                 None => rtt_us,
             };
             self.baseline_rtt_us = Some(base);
-            rtt_us.saturating_sub(base)
+            (base, rtt_us.saturating_sub(base))
         } else {
-            0
+            (self.baseline_rtt_us.unwrap_or(0), 0)
+        };
+
+        // Effective ceiling respects user max; in Auto bitrate mode it adapts to link class so
+        // WAN/Relay links stay snappy while LAN/Direct fiber can scale effortlessly up to 150+ Mbps.
+        let effective_max_bitrate = if self.auto_bitrate {
+            let path_cap = if is_direct && baseline_rtt_us > 0 && baseline_rtt_us < 15_000 {
+                150_000
+            } else if is_direct && baseline_rtt_us < 45_000 {
+                40_000
+            } else if baseline_rtt_us < 70_000 {
+                20_000
+            } else {
+                12_000
+            };
+            self.max_bitrate_kbps
+                .min(path_cap)
+                .max(self.min_bitrate_kbps)
+        } else {
+            self.max_bitrate_kbps
         };
 
         let can_backoff = self
@@ -92,28 +219,34 @@ impl AbrController {
                 .last_backoff_at
                 .map_or(true, |t| t.elapsed() >= RAMP_COOLDOWN);
 
+        let severe_congestion =
+            queuing_delay_us > 40_000 || loss_rate_permille > 60 || rtt_inflation_us > 70_000;
+        let moderate_congestion =
+            queuing_delay_us > 15_000 || loss_rate_permille > 20 || rtt_inflation_us > 30_000;
+        let clean_link =
+            queuing_delay_us < 10_000 && loss_rate_permille < 5 && rtt_inflation_us < 15_000;
+
         // 1. Cooldown-gated delay-gradient + RTT-inflation + packet-loss AIMD control
-        if queuing_delay_us > 50_000 || loss_rate_permille > 80 || rtt_inflation_us > 90_000 {
+        if severe_congestion {
             if can_backoff {
                 self.current_bitrate_kbps =
-                    ((self.current_bitrate_kbps as f32 * 0.82) as u32).max(self.min_bitrate_kbps);
+                    ((self.current_bitrate_kbps as f32 * 0.80) as u32).max(self.min_bitrate_kbps);
                 self.last_backoff_at = Some(Instant::now());
             }
-        } else if queuing_delay_us > 20_000 || loss_rate_permille > 25 || rtt_inflation_us > 45_000
-        {
+        } else if moderate_congestion {
             if can_backoff {
                 self.current_bitrate_kbps =
-                    ((self.current_bitrate_kbps as f32 * 0.92) as u32).max(self.min_bitrate_kbps);
+                    ((self.current_bitrate_kbps as f32 * 0.90) as u32).max(self.min_bitrate_kbps);
                 self.last_backoff_at = Some(Instant::now());
             }
-        } else if queuing_delay_us < 12_000 && loss_rate_permille < 5 && rtt_inflation_us < 20_000
-        {
-            if can_ramp {
-                self.current_bitrate_kbps =
-                    ((self.current_bitrate_kbps as f32 * 1.10) as u32 + 300)
-                        .min(self.max_bitrate_kbps);
-                self.last_ramp_at = Some(Instant::now());
-            }
+        } else if clean_link && can_ramp {
+            self.current_bitrate_kbps =
+                ((self.current_bitrate_kbps as f32 * 1.12) as u32 + 400).min(effective_max_bitrate);
+            self.last_ramp_at = Some(Instant::now());
+        }
+
+        if self.current_bitrate_kbps > effective_max_bitrate {
+            self.current_bitrate_kbps = effective_max_bitrate;
         }
 
         // 2. Dynamic FEC redundancy scaling
@@ -125,8 +258,43 @@ impl AbrController {
             0.35
         };
 
-        // 3. Under severe congestion or high bufferbloat, step down FPS so per-frame sharpness holds.
-        let max_fps = if loss_rate_permille > 150 || rtt_inflation_us > 180_000 {
+        // 3. Auto or manual frame rate control
+        let max_fps = if self.auto_fps {
+            let path_fps_cap = if is_direct && baseline_rtt_us > 0 && baseline_rtt_us < 15_000 {
+                self.max_fps
+            } else if baseline_rtt_us > 0 && baseline_rtt_us < 60_000 {
+                self.max_fps.min(60)
+            } else {
+                self.max_fps.min(30)
+            }
+            .max(self.min_fps);
+
+            let fps_congested =
+                rtt_inflation_us > 45_000 || loss_rate_permille > 40 || queuing_delay_us > 30_000;
+            if fps_congested {
+                let can_down = self
+                    .last_fps_down_at
+                    .map_or(true, |t| t.elapsed() >= FPS_BACKOFF_COOLDOWN);
+                if can_down {
+                    self.current_fps = prev_fps_tier(self.current_fps, self.min_fps);
+                    self.last_fps_down_at = Some(Instant::now());
+                }
+            } else if clean_link && self.current_fps < path_fps_cap {
+                let can_up = self
+                    .last_fps_up_at
+                    .map_or(true, |t| t.elapsed() >= FPS_RAMP_COOLDOWN)
+                    && self
+                        .last_fps_down_at
+                        .map_or(true, |t| t.elapsed() >= FPS_RAMP_COOLDOWN);
+                if can_up {
+                    self.current_fps = next_fps_tier(self.current_fps, path_fps_cap);
+                    self.last_fps_up_at = Some(Instant::now());
+                }
+            } else if self.current_fps > path_fps_cap {
+                self.current_fps = path_fps_cap;
+            }
+            self.current_fps
+        } else if loss_rate_permille > 150 || rtt_inflation_us > 180_000 {
             self.configured_max_fps.min(24)
         } else if loss_rate_permille > 60 || rtt_inflation_us > 90_000 {
             self.configured_max_fps.min(30)
@@ -192,5 +360,35 @@ mod tests {
         let high = abr.on_network_sample(0, 1_000, 10_000);
         assert_eq!(high.target_bitrate_kbps, 1_000_000);
         assert_eq!(high.max_fps, 120);
+    }
+
+    #[test]
+    fn test_auto_negotiation_ramps_relay_40ms_and_backs_off_on_inflation() {
+        let mut abr = AbrController::new(8_000, 30);
+        abr.set_auto_negotiation(true, true, 30, 120, 2_000, 1_000_000);
+
+        let clean = abr.on_path_sample(0, 2_000, 40_000, false);
+        assert!(
+            clean.target_bitrate_kbps > 8_000 && clean.target_bitrate_kbps <= 20_000,
+            "expected Relay auto bitrate ramp in (8000..=20000], got {}",
+            clean.target_bitrate_kbps
+        );
+        assert_eq!(clean.max_fps, 60);
+
+        let inflated = abr.on_path_sample(0, 50_000, 140_000, false);
+        assert!(
+            inflated.target_bitrate_kbps < clean.target_bitrate_kbps,
+            "expected backoff on RTT inflation"
+        );
+        assert_eq!(inflated.max_fps, 30);
+    }
+
+    #[test]
+    fn test_auto_negotiation_direct_low_rtt_allows_high_bitrate() {
+        let mut abr = AbrController::new(8_000, 30);
+        abr.set_auto_negotiation(true, true, 30, 120, 2_000, 1_000_000);
+        let d = abr.on_path_sample(0, 1_000, 8_000, true);
+        assert!(d.target_bitrate_kbps > 8_000);
+        assert_eq!(d.max_fps, 60);
     }
 }
