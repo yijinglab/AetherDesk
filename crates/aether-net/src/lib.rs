@@ -1564,7 +1564,7 @@ mod tests {
     fn test_regional_iroh_relays_cover_all_four_regions() {
         let urls: Vec<String> = default_prod_relays()
             .into_iter()
-            .map(|c| c.url.to_string())
+            .map(|c| c.url.as_str().trim_end_matches('/').to_string())
             .collect();
         for expected in [
             "https://use1-1.relay.n0.iroh.link.",
