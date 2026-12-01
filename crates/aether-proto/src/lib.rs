@@ -1,6 +1,7 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use thiserror::Error;
 
@@ -28,8 +29,11 @@ pub const CAP_CLIPBOARD_SYNC: u32 = 1 << 2;
 pub const CAP_FILE_TRANSFER: u32 = 1 << 3;
 pub const CAP_AUDIO_STREAM: u32 = 1 << 4;
 pub const CAP_PRIVACY_SCREEN: u32 = 1 << 5;
-pub const CAP_DEFAULT_INTERACTIVE: u32 =
-    CAP_VIEW_SCREEN | CAP_INPUT_CONTROL | CAP_CLIPBOARD_SYNC | CAP_AUDIO_STREAM;
+pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
+    | CAP_INPUT_CONTROL
+    | CAP_CLIPBOARD_SYNC
+    | CAP_FILE_TRANSFER
+    | CAP_AUDIO_STREAM;
 
 #[derive(Debug, Error)]
 pub enum ProtoError {
@@ -262,6 +266,13 @@ pub enum InputEvent {
 }
 
 impl InputEvent {
+    pub fn is_urgent_edge(&self) -> bool {
+        matches!(
+            self,
+            InputEvent::MouseButton { .. } | InputEvent::KeyScanCode { .. }
+        )
+    }
+
     pub fn encode_framed(&self) -> Result<Bytes, ProtoError> {
         let payload = bincode::serialize(self)?;
         let mut out = BytesMut::with_capacity(2 + payload.len());
@@ -272,6 +283,249 @@ impl InputEvent {
 
     pub fn decode_payload(payload: &[u8]) -> Result<Self, ProtoError> {
         Ok(bincode::deserialize(payload)?)
+    }
+}
+
+/// Magic 2-byte marker distinguishing sequenced UniStream input frames (`0xFFFF`) from legacy `u16` length frames.
+pub const SEQUENCED_INPUT_STREAM_MAGIC: u16 = 0xFFFF;
+
+/// Monotonically numbered peripheral input event supporting zero-duplicate dual-path delivery
+/// (simultaneous QUIC Unreliable Datagram + Reliable UniStream #1 for button/key edges).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SequencedInputFrame {
+    pub seq: u32,
+    pub event: InputEvent,
+}
+
+impl SequencedInputFrame {
+    pub fn encode_stream(&self) -> Result<Bytes, ProtoError> {
+        let payload = bincode::serialize(&self.event)?;
+        let mut out = BytesMut::with_capacity(8 + payload.len());
+        out.put_u16(SEQUENCED_INPUT_STREAM_MAGIC);
+        out.put_u32(self.seq);
+        out.put_u16(payload.len() as u16);
+        out.extend_from_slice(&payload);
+        Ok(out.freeze())
+    }
+
+    pub fn encode_urgent_datagram(&self) -> Result<Bytes, ProtoError> {
+        let payload = bincode::serialize(&self.event)?;
+        let mut out = BytesMut::with_capacity(5 + payload.len());
+        out.put_u8(PACKET_TYPE_URGENT_INPUT);
+        out.put_u32(self.seq);
+        out.extend_from_slice(&payload);
+        Ok(out.freeze())
+    }
+
+    pub fn decode_urgent_datagram(mut src: &[u8]) -> Result<Self, ProtoError> {
+        if src.len() < 6 {
+            return Err(ProtoError::Truncated {
+                expected: 6,
+                actual: src.len(),
+            });
+        }
+        let tag = src.get_u8();
+        if tag != PACKET_TYPE_URGENT_INPUT {
+            return Err(ProtoError::UnexpectedPacketType(tag));
+        }
+        let seq = src.get_u32();
+        let event = InputEvent::decode_payload(src)?;
+        Ok(Self { seq, event })
+    }
+}
+
+/// O(1) 128-slot sliding bitmask deduplicator ensuring dual-sent edge inputs (Datagram + UniStream)
+/// execute on the Host immediately on whichever path arrives first and never fire twice.
+#[derive(Debug, Default)]
+pub struct SlidingInputDeduplicator {
+    initialized: bool,
+    highest_seq: u32,
+    seen_mask: u128,
+}
+
+impl SlidingInputDeduplicator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn accept_once(&mut self, seq: u32) -> bool {
+        if seq == 0 {
+            return true;
+        }
+        if !self.initialized {
+            self.initialized = true;
+            self.highest_seq = seq;
+            self.seen_mask = 1u128;
+            return true;
+        }
+        if seq > self.highest_seq {
+            let shift = seq - self.highest_seq;
+            if shift >= 128 {
+                self.seen_mask = 1u128;
+            } else {
+                self.seen_mask = (self.seen_mask << shift) | 1u128;
+            }
+            self.highest_seq = seq;
+            true
+        } else {
+            let offset = self.highest_seq - seq;
+            if offset >= 128 {
+                return false;
+            }
+            let bit = 1u128 << offset;
+            if (self.seen_mask & bit) != 0 {
+                false
+            } else {
+                self.seen_mask |= bit;
+                true
+            }
+        }
+    }
+}
+
+/// Drops stale button/key edges that arrive after a newer edge for the same button or key has
+/// already executed. This can happen when the datagram copy of a later edge (e.g. key-up) beats the
+/// stream copy of an earlier one (key-down) whose datagram was lost; executing the late key-down
+/// would leave the key stuck on the Host.
+#[derive(Debug, Default)]
+pub struct InputEdgeOrderGuard {
+    last_seq_by_edge: HashMap<u32, u32>,
+}
+
+impl InputEdgeOrderGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn admit(&mut self, frame: &SequencedInputFrame) -> bool {
+        if frame.seq == 0 {
+            return true;
+        }
+        let Some(edge_id) = Self::edge_identity(&frame.event) else {
+            return true;
+        };
+        match self.last_seq_by_edge.get(&edge_id) {
+            Some(&last) if last > frame.seq => false,
+            _ => {
+                self.last_seq_by_edge.insert(edge_id, frame.seq);
+                true
+            }
+        }
+    }
+
+    fn edge_identity(event: &InputEvent) -> Option<u32> {
+        match *event {
+            InputEvent::MouseButton { button, .. } => {
+                let idx = match button {
+                    MouseButtonKind::Left => 0,
+                    MouseButtonKind::Right => 1,
+                    MouseButtonKind::Middle => 2,
+                    MouseButtonKind::Back => 3,
+                    MouseButtonKind::Forward => 4,
+                };
+                // Keyboard identities occupy 0..=0x1_FFFF, so buttons live in a disjoint high range.
+                Some(0xFFFF_0000 | idx)
+            }
+            InputEvent::KeyScanCode {
+                scan_code,
+                extended,
+                ..
+            } => Some((u32::from(extended) << 16) | u32::from(scan_code)),
+            _ => None,
+        }
+    }
+}
+
+/// Size of each `FileTransferFrame::Chunk` payload (well below `FileTransferFrame::MAX_FRAME_LEN`).
+pub const FILE_CHUNK_BYTES: usize = 64 * 1024;
+/// Largest single file the Host accepts over a file-transfer BiStream (8 GiB).
+pub const MAX_FILE_TRANSFER_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Largest clipboard text synchronized in one `ControlMessage::ClipboardText` (1 MiB of UTF-8).
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
+
+/// Framed messages exchanged over dedicated low-priority dynamic QUIC BiStreams for BLAKE3-verified file transfer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FileTransferFrame {
+    Offer {
+        file_name: String,
+        file_size: u64,
+        blake3_hash: [u8; 32],
+    },
+    Accept {
+        accepted: bool,
+        reason: Option<String>,
+    },
+    Chunk {
+        data: Vec<u8>,
+    },
+    Complete {
+        ok: bool,
+        saved_name: String,
+        error: Option<String>,
+    },
+}
+
+impl FileTransferFrame {
+    pub const MAX_FRAME_LEN: usize = 256 * 1024;
+
+    pub fn encode_framed(&self) -> Result<Bytes, ProtoError> {
+        let payload = bincode::serialize(self)?;
+        if payload.len() > Self::MAX_FRAME_LEN {
+            return Err(ProtoError::FrameTooLarge(payload.len()));
+        }
+        let mut out = BytesMut::with_capacity(4 + payload.len());
+        out.put_u32(payload.len() as u32);
+        out.extend_from_slice(&payload);
+        Ok(out.freeze())
+    }
+
+    pub fn decode_payload(payload: &[u8]) -> Result<Self, ProtoError> {
+        if payload.len() > Self::MAX_FRAME_LEN {
+            return Err(ProtoError::FrameTooLarge(payload.len()));
+        }
+        Ok(bincode::deserialize(payload)?)
+    }
+}
+
+/// Sanitizes an untrusted remote filename to prevent directory traversal (`..`, `/`, `\`, drive letters)
+/// and Windows reserved device names (`CON`, `NUL`, `COM1`, etc.).
+pub fn sanitize_filename(raw: &str) -> Option<String> {
+    let leaf = raw
+        .rsplit(['/', '\\', ':'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('.');
+    if leaf.is_empty() {
+        return None;
+    }
+    let cleaned: String = leaf
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(180)
+        .collect();
+    let stem_upper = cleaned
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let reserved = matches!(
+        stem_upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    if reserved {
+        Some(format!("file_{cleaned}"))
+    } else {
+        Some(cleaned)
     }
 }
 
@@ -516,5 +770,87 @@ mod tests {
         .unwrap();
         assert!(lease.verify(1_700_000_030, 120));
         assert!(!lease.verify(1_700_000_500, 120));
+    }
+
+    #[test]
+    fn test_dual_path_input_deduplicator_and_urgent_datagram() {
+        let mut dedup = SlidingInputDeduplicator::new();
+        assert!(dedup.accept_once(10));
+        assert!(!dedup.accept_once(10), "duplicate seq 10 must be rejected");
+        assert!(dedup.accept_once(12), "out-of-order seq 12 accepted");
+        assert!(dedup.accept_once(11), "late seq 11 accepted once");
+        assert!(!dedup.accept_once(11), "second arrival of seq 11 rejected");
+
+        let frame = SequencedInputFrame {
+            seq: 42,
+            event: InputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                pressed: true,
+                norm_x: 12000,
+                norm_y: 34000,
+            },
+        };
+        let bytes = frame.encode_urgent_datagram().unwrap();
+        let decoded = SequencedInputFrame::decode_urgent_datagram(&bytes).unwrap();
+        assert_eq!(decoded.seq, 42);
+        assert!(decoded.event.is_urgent_edge());
+    }
+
+    #[test]
+    fn test_edge_order_guard_drops_late_press_after_release() {
+        let mut guard = InputEdgeOrderGuard::new();
+        let key = |seq, pressed| SequencedInputFrame {
+            seq,
+            event: InputEvent::KeyScanCode {
+                scan_code: 0x1E,
+                extended: false,
+                pressed,
+            },
+        };
+        // Key-up (seq 6) arrives first via datagram, then the stream copy of key-down (seq 5).
+        assert!(guard.admit(&key(6, false)));
+        assert!(!guard.admit(&key(5, true)), "late key-down must not execute");
+        assert!(guard.admit(&key(7, true)));
+
+        // A different key and mouse buttons are tracked independently.
+        let other = SequencedInputFrame {
+            seq: 3,
+            event: InputEvent::KeyScanCode {
+                scan_code: 0x1F,
+                extended: false,
+                pressed: true,
+            },
+        };
+        assert!(guard.admit(&other));
+        let click = SequencedInputFrame {
+            seq: 4,
+            event: InputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                pressed: true,
+                norm_x: 0,
+                norm_y: 0,
+            },
+        };
+        assert!(guard.admit(&click));
+        // Moves and legacy (seq 0) frames always pass.
+        let mv = SequencedInputFrame {
+            seq: 1,
+            event: InputEvent::MouseMove {
+                norm_x: 1,
+                norm_y: 1,
+            },
+        };
+        assert!(guard.admit(&mv));
+        assert!(guard.admit(&key(0, true)));
+    }
+
+    #[test]
+    fn test_sanitize_filename_blocks_traversal_and_reserved_names() {
+        assert_eq!(
+            sanitize_filename(r"..\..\Windows\System32\cmd.exe").as_deref(),
+            Some("cmd.exe")
+        );
+        assert_eq!(sanitize_filename("CON.txt").as_deref(), Some("file_CON.txt"));
+        assert_eq!(sanitize_filename("..."), None);
     }
 }

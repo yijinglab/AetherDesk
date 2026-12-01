@@ -1,12 +1,16 @@
 use aether_capture::{CapturedDesktopFrame, DesktopCapturer};
 use aether_codec::ScreenEncoder;
-use aether_input::InputInjector;
+use aether_input::{ClipboardBridge, InputInjector};
 use aether_media::{packetize_frame_with_fec, AbrController, AbrDecision};
-use aether_net::HostSession;
-use aether_proto::{ControlMessage, CursorPosDatagram, CAP_INPUT_CONTROL};
+use aether_net::{HostSession, IncomingDatagram, ViewerSession};
+use aether_proto::{
+    ControlMessage, CursorPosDatagram, InputEdgeOrderGuard, SequencedInputFrame,
+    SlidingInputDeduplicator, CAP_CLIPBOARD_SYNC, CAP_FILE_TRANSFER, CAP_INPUT_CONTROL,
+};
 use parking_lot::{Condvar, Mutex};
 use std::{
     collections::VecDeque,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
@@ -61,9 +65,25 @@ impl LatestFrameSlot {
     }
 }
 
+/// Folder where files uploaded by a connected Viewer are saved: %USERPROFILE%\Downloads\AetherDesk.
+fn received_files_dir() -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        return PathBuf::from(profile).join("Downloads").join("AetherDesk");
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("AetherDesk")
+        .join("Received")
+}
+
+/// Channel used to surface short host-side notices (e.g. received files) in the launcher UI.
+pub type HostNotice = tokio::sync::mpsc::UnboundedSender<String>;
+
 pub async fn serve_authenticated_peer(
     session: HostSession,
     stop_flag: Arc<AtomicBool>,
+    on_notice: HostNotice,
 ) -> anyhow::Result<()> {
     let shared_cfg = Arc::new(Mutex::new(SharedEncoderState {
         decision: AbrDecision {
@@ -85,6 +105,31 @@ pub async fn serve_authenticated_peer(
     let ctrl_tx = Arc::new(tokio::sync::Mutex::new(session.ctrl_tx));
     let video_reliable_tx = Arc::new(tokio::sync::Mutex::new(conn.open_uni().await.ok()));
     let frame_sent_times = Arc::new(Mutex::new(VecDeque::<(u32, Instant)>::with_capacity(64)));
+
+    // 0. Two-way text clipboard sync. Local changes are forwarded on BiStream #0 by a small task
+    //    because the clipboard thread cannot await the async control-stream lock itself.
+    let (clip_out_tx, mut clip_out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let clipboard = if (granted_caps & CAP_CLIPBOARD_SYNC) != 0 {
+        match ClipboardBridge::spawn(move |text| clip_out_tx.send(text).is_ok()) {
+            Ok(bridge) => Some(bridge),
+            Err(err) => {
+                tracing::warn!("clipboard sync disabled: {err:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let ctrl_tx_clip = ctrl_tx.clone();
+    let clip_fwd_task = tokio::spawn(async move {
+        while let Some(text) = clip_out_rx.recv().await {
+            let msg = ControlMessage::ClipboardText { text };
+            let mut guard = ctrl_tx_clip.lock().await;
+            if aether_net::write_control_msg(&mut guard, &msg).await.is_err() {
+                break;
+            }
+        }
+    });
 
     // 1. Control feedback, Ping/Pong RTT echo & stream reconfiguration loop
     let cfg_ctrl = shared_cfg.clone();
@@ -162,6 +207,11 @@ pub async fn serve_authenticated_peer(
                     mon_ctrl.store(u32::from(monitor_index), Ordering::Relaxed);
                     cfg_ctrl.lock().switch_monitor = Some(monitor_index);
                 }
+                ControlMessage::ClipboardText { text } => {
+                    if let Some(bridge) = &clipboard {
+                        bridge.apply_remote(text);
+                    }
+                }
                 ControlMessage::Disconnect { .. } => break,
                 _ => {}
             }
@@ -169,34 +219,32 @@ pub async fn serve_authenticated_peer(
         stop_ctrl.store(true, Ordering::Relaxed);
     });
 
-    // 2. Async unidirectional peripheral input receiver
-    let stop_input = stop_flag.clone();
+    // 2. Dual-path peripheral input: sequenced frames arrive on the viewer's UniStream and, for
+    //    button/key edges, also as urgent datagrams. Both readers feed one injector, which runs each
+    //    sequence number once and drops stale edges so a late key-down can never stick.
+    let (input_frame_tx, mut input_frame_rx) =
+        tokio::sync::mpsc::unbounded_channel::<SequencedInputFrame>();
+    let input_enabled = (granted_caps & CAP_INPUT_CONTROL) != 0;
+    if !input_enabled {
+        tracing::warn!("input control capability not granted for this session");
+    }
+
+    let stop_input_stream = stop_flag.clone();
     let conn_input = conn.clone();
-    let mon_input = active_monitor.clone();
-    let input_task = tokio::spawn(async move {
-        if (granted_caps & CAP_INPUT_CONTROL) == 0 {
-            tracing::warn!("input control capability not granted for this session");
+    let stream_frame_tx = input_frame_tx.clone();
+    let input_stream_task = tokio::spawn(async move {
+        if !input_enabled {
             return;
         }
         let Ok(mut input_rx) = conn_input.accept_uni().await else {
             tracing::warn!("failed to accept viewer unidirectional input stream");
             return;
         };
-        let Ok(mut injector) = InputInjector::new() else {
-            tracing::warn!("failed to initialize InputInjector");
-            return;
-        };
-        tracing::info!("Host input injector ready and listening on viewer UniStream");
-        let mut last_inject_warn = Instant::now() - Duration::from_secs(10);
-        while !stop_input.load(Ordering::Relaxed) {
-            match HostSession::recv_input(&mut input_rx).await {
-                Ok(ev) => {
-                    injector.set_monitor_index(mon_input.load(Ordering::Relaxed));
-                    if let Err(err) = injector.inject(&ev) {
-                        if last_inject_warn.elapsed() >= Duration::from_secs(3) {
-                            last_inject_warn = Instant::now();
-                            tracing::warn!("SendInput failed: {err:#}");
-                        }
+        while !stop_input_stream.load(Ordering::Relaxed) {
+            match HostSession::recv_sequenced_input(&mut input_rx).await {
+                Ok(frame) => {
+                    if stream_frame_tx.send(frame).is_err() {
+                        break;
                     }
                 }
                 Err(err) => {
@@ -204,6 +252,96 @@ pub async fn serve_authenticated_peer(
                     break;
                 }
             }
+        }
+    });
+
+    let conn_urgent = conn.clone();
+    let urgent_frame_tx = input_frame_tx;
+    let input_dgram_task = tokio::spawn(async move {
+        if !input_enabled {
+            return;
+        }
+        loop {
+            match ViewerSession::next_datagram(&conn_urgent).await {
+                Ok(IncomingDatagram::UrgentInput(frame)) => {
+                    if urgent_frame_tx.send(frame).is_err() {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if conn_urgent.close_reason().is_some() {
+                        break;
+                    }
+                    // A single malformed datagram must not stop the reader.
+                    tracing::debug!("ignored malformed viewer datagram: {err:#}");
+                }
+            }
+        }
+    });
+
+    let stop_input = stop_flag.clone();
+    let mon_input = active_monitor.clone();
+    let input_task = tokio::spawn(async move {
+        if !input_enabled {
+            return;
+        }
+        let Ok(mut injector) = InputInjector::new() else {
+            tracing::warn!("failed to initialize InputInjector");
+            return;
+        };
+        tracing::info!("Host input injector ready (UniStream + urgent datagram paths)");
+        let mut dedup = SlidingInputDeduplicator::new();
+        let mut edge_guard = InputEdgeOrderGuard::new();
+        let mut last_inject_warn = Instant::now() - Duration::from_secs(10);
+        while let Some(frame) = input_frame_rx.recv().await {
+            if stop_input.load(Ordering::Relaxed) {
+                break;
+            }
+            if !dedup.accept_once(frame.seq) || !edge_guard.admit(&frame) {
+                continue;
+            }
+            injector.set_monitor_index(mon_input.load(Ordering::Relaxed));
+            if let Err(err) = injector.inject(&frame.event) {
+                if last_inject_warn.elapsed() >= Duration::from_secs(3) {
+                    last_inject_warn = Instant::now();
+                    tracing::warn!("SendInput failed: {err:#}");
+                }
+            }
+        }
+    });
+
+    // 2b. Incoming file transfers: each file arrives on its own Viewer-opened BiStream and is saved
+    //     under Downloads\AetherDesk after its BLAKE3 hash is verified.
+    let conn_files = conn.clone();
+    let notice_files = on_notice.clone();
+    let files_allowed = (granted_caps & CAP_FILE_TRANSFER) != 0;
+    let file_accept_task = tokio::spawn(async move {
+        let dest_dir = received_files_dir();
+        while let Ok((tx, rx)) = conn_files.accept_bi().await {
+            let dir = dest_dir.clone();
+            let notice = notice_files.clone();
+            tokio::spawn(async move {
+                match aether_net::receive_file(tx, rx, &dir, files_allowed).await {
+                    Ok(received) => {
+                        let name = received
+                            .saved_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        tracing::info!(
+                            "received file {} ({} bytes)",
+                            received.saved_path.display(),
+                            received.bytes
+                        );
+                        let _ = notice.send(format!("Received file {name} (Downloads\\AetherDesk)"));
+                    }
+                    Err(err) => {
+                        tracing::warn!("incoming file transfer failed: {err:#}");
+                        let _ = notice.send(format!("Incoming file transfer failed: {err}"));
+                    }
+                }
+            });
         }
     });
 
@@ -401,7 +539,11 @@ pub async fn serve_authenticated_peer(
 
     stop_flag.store(true, Ordering::Relaxed);
     ctrl_task.abort();
+    clip_fwd_task.abort();
+    input_stream_task.abort();
+    input_dgram_task.abort();
     input_task.abort();
+    file_accept_task.abort();
     conn.close(0u32.into(), b"session ended");
     Ok(())
 }

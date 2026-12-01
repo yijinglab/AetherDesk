@@ -1,3 +1,6 @@
+pub mod clipboard;
+
+pub use clipboard::ClipboardBridge;
 use aether_proto::InputEvent;
 
 /// Enables Per-Monitor V2 DPI awareness on Windows 10/11 so DXGI screen dimensions and

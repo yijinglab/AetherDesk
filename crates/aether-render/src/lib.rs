@@ -2,7 +2,7 @@ use aether_codec::{ChromaMode, DecodedYuvPlanes};
 use aether_proto::{InputEvent, MouseButtonKind};
 use anyhow::Context;
 use bytemuck::{Pod, Zeroable};
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 use tokio::sync::mpsc::UnboundedSender;
 use wgpu::util::DeviceExt;
 use winit::{
@@ -612,6 +612,7 @@ struct ViewportApp {
     initial_h: u32,
     gpu: Option<GpuVideoState>,
     input_tx: UnboundedSender<InputEvent>,
+    file_drop_tx: Option<UnboundedSender<PathBuf>>,
     last_norm_pos: (u16, u16),
     cached_cursor: Option<CachedRemoteCursor>,
 }
@@ -727,6 +728,11 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
                 self.apply_scaled_cursor(event_loop);
             }
+            WindowEvent::DroppedFile(path) => {
+                if let Some(tx) = &self.file_drop_tx {
+                    let _ = tx.send(path);
+                }
+            }
             WindowEvent::RedrawRequested => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.render_current();
@@ -823,6 +829,7 @@ pub fn run_viewport_blocking(
     initial_w: u32,
     initial_h: u32,
     input_tx: UnboundedSender<InputEvent>,
+    file_drop_tx: Option<UnboundedSender<PathBuf>>,
 ) -> anyhow::Result<()> {
     let mut app = ViewportApp {
         window_title_prefix: title_prefix,
@@ -830,6 +837,7 @@ pub fn run_viewport_blocking(
         initial_h,
         gpu: None,
         input_tx,
+        file_drop_tx,
         last_norm_pos: (32768, 32768),
         cached_cursor: None,
     };

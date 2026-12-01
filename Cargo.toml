@@ -65,9 +65,10 @@ wgpu = "24.0"
 winit = "0.30"
 pollster = "0.4"
 
-# Native Declarative Control Shell
+# Native Declarative Control Shell & Cross-Platform Clipboard
 slint = { version = "1.10", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
 slint-build = "1.10"
+arboard = { version = "3.4", default-features = false }
 
 # Windows 10/11 Native Platform Bindings (DXGI / D3D11 / MediaFoundation / SendInput / DPAPI)
 windows = { version = "0.58", features = [
@@ -80,6 +81,7 @@ windows = { version = "0.58", features = [
     "Win32_Media_MediaFoundation",
     "Win32_Security_Cryptography",
     "Win32_System_Com",
+    "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",

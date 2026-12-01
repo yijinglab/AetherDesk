@@ -1,14 +1,19 @@
 use aether_codec::{is_keyframe_packet, ScreenDecoder};
 use aether_crypto::DeviceIdentity;
 use aether_media::FrameReassembler;
-use aether_net::{AetherNode, IncomingDatagram, ViewerSession};
-use aether_proto::{summarize_target_label, ControlMessage, InputEvent};
+use aether_input::ClipboardBridge;
+use aether_net::{AetherNode, DualPathInputSender, IncomingDatagram, ViewerSession};
+use aether_proto::{
+    summarize_target_label, ControlMessage, InputEvent, CAP_CLIPBOARD_SYNC, CAP_FILE_TRANSFER,
+};
 use aether_render::{build_viewport_loop, run_viewport_blocking, ViewportEvent, ViewportProxy};
 use bytes::Bytes;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
+    path::PathBuf,
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -17,6 +22,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc::UnboundedReceiver, Notify};
+
+/// How long a file-transfer status line stays in the viewport title after its last update.
+const TRANSFER_NOTE_TTL: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ViewerLaunchSpec {
@@ -120,12 +128,13 @@ pub fn run_isolated_viewer_from_stdin() -> anyhow::Result<()> {
     })?;
 
     let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
+    let (file_tx, file_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
     let init_w = session.desktop_width;
     let init_h = session.desktop_height;
     let title = format!("AetherDesk - {short_label}");
 
-    let net_handle = rt.spawn(run_viewer_streams(session, proxy, input_rx));
-    let res = run_viewport_blocking(event_loop, title, init_w, init_h, input_tx);
+    let net_handle = rt.spawn(run_viewer_streams(session, proxy, input_rx, file_rx));
+    let res = run_viewport_blocking(event_loop, title, init_w, init_h, input_tx, Some(file_tx));
     net_handle.abort();
     res
 }
@@ -134,13 +143,43 @@ async fn run_viewer_streams(
     session: ViewerSession,
     proxy: ViewportProxy,
     mut input_rx: UnboundedReceiver<InputEvent>,
+    file_rx: UnboundedReceiver<PathBuf>,
 ) {
     let epoch = Instant::now();
+    let granted_caps = session.granted_caps;
     let conn_dgram = session.conn.clone();
     let conn_reliable = session.conn.clone();
+    let conn_files = session.conn.clone();
     let proxy_decode = proxy.clone();
     let proxy_stats = proxy.clone();
     let mut ctrl_tx = session.ctrl_tx;
+    let (ctrl_out_tx, mut ctrl_out_rx) = tokio::sync::mpsc::unbounded_channel::<ControlMessage>();
+    let transfer_note = Arc::new(Mutex::new(None::<(String, Instant)>));
+
+    // Two-way text clipboard sync: local changes go out on BiStream #0, remote text is applied locally.
+    let clipboard = if (granted_caps & CAP_CLIPBOARD_SYNC) != 0 {
+        let out = ctrl_out_tx.clone();
+        match ClipboardBridge::spawn(move |text| {
+            out.send(ControlMessage::ClipboardText { text }).is_ok()
+        }) {
+            Ok(bridge) => Some(bridge),
+            Err(err) => {
+                tracing::warn!("clipboard sync disabled: {err:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Files dropped onto the viewport window are uploaded to the Host one at a time.
+    let note_files = transfer_note.clone();
+    let file_task = tokio::spawn(aether_net::run_file_upload_queue(
+        conn_files,
+        file_rx,
+        (granted_caps & CAP_FILE_TRANSFER) != 0,
+        move |status| *note_files.lock() = Some((status, Instant::now())),
+    ));
 
     let (decode_tx, mut decode_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, Bytes)>();
     let fps_counter = Arc::new(AtomicU32::new(0));
@@ -301,6 +340,7 @@ async fn run_viewer_streams(
     let notify_fb = ack_notify.clone();
     let fps_fb = fps_counter.clone();
     let rtt_fb = latest_rtt_us.clone();
+    let note_fb = transfer_note.clone();
     let feedback_task = tokio::spawn(async move {
         // Send initial Ping immediately so first HUD tick already has real RTT
         let _ = aether_net::write_control_msg(
@@ -316,6 +356,11 @@ async fn run_viewer_streams(
 
         loop {
             tokio::select! {
+                Some(out_msg) = ctrl_out_rx.recv() => {
+                    if aether_net::write_control_msg(&mut ctrl_tx, &out_msg).await.is_err() {
+                        break;
+                    }
+                }
                 _ = notify_fb.notified() => {
                     let req_kf = pli_fb.swap(false, Ordering::Relaxed);
                     let fb = ControlMessage::ReceiverFeedback {
@@ -355,23 +400,28 @@ async fn run_viewer_streams(
                     } else {
                         format!("{fps} FPS | Loss {loss_pct:.1}%")
                     };
+                    let hud = match note_fb.lock().as_ref() {
+                        Some((note, at)) if at.elapsed() < TRANSFER_NOTE_TTL => {
+                            format!("{hud} | {note}")
+                        }
+                        _ => hud,
+                    };
                     let _ = proxy_stats.send_event(ViewportEvent::UpdateTitleStats(hud));
                 }
             }
         }
     });
 
-    // 4. Pure async input sender (immediately opens QUIC UniStream and coalesces 1000Hz moves)
-    let mut input_tx_stream = session.input_tx;
+    // 4. Dual-path input sender: sequenced UniStream frames for everything, plus an unreliable datagram
+    //    copy of button/key edges. 1000Hz mouse moves are coalesced before sending.
+    let mut input_sender = DualPathInputSender::new(session.conn.clone(), session.input_tx);
     let input_send_task = tokio::spawn(async move {
-        if let Ok(init_bytes) = (InputEvent::MouseMove {
-            norm_x: 32768,
-            norm_y: 32768,
-        })
-        .encode_framed()
-        {
-            let _ = input_tx_stream.write_all(&init_bytes).await;
-        }
+        let _ = input_sender
+            .send(InputEvent::MouseMove {
+                norm_x: 32768,
+                norm_y: 32768,
+            })
+            .await;
 
         while let Some(mut ev) = input_rx.recv().await {
             if matches!(ev, InputEvent::MouseMove { .. }) {
@@ -379,10 +429,8 @@ async fn run_viewer_streams(
                     if matches!(peeked, InputEvent::MouseMove { .. }) {
                         ev = peeked;
                     } else {
-                        if let Ok(move_framed) = ev.encode_framed() {
-                            if input_tx_stream.write_all(&move_framed).await.is_err() {
-                                return;
-                            }
+                        if input_sender.send(ev).await.is_err() {
+                            return;
                         }
                         ev = peeked;
                         break;
@@ -390,10 +438,8 @@ async fn run_viewer_streams(
                 }
             }
 
-            if let Ok(framed) = ev.encode_framed() {
-                if input_tx_stream.write_all(&framed).await.is_err() {
-                    break;
-                }
+            if input_sender.send(ev).await.is_err() {
+                break;
             }
         }
     });
@@ -428,10 +474,17 @@ async fn run_viewer_streams(
                     hotspot_y,
                 });
             }
+            ControlMessage::ClipboardText { text } => {
+                if let Some(bridge) = &clipboard {
+                    bridge.apply_remote(text);
+                }
+            }
             _ => {}
         }
     }
 
+    drop(clipboard);
+    file_task.abort();
     input_send_task.abort();
     feedback_task.abort();
     reliable_video_task.abort();

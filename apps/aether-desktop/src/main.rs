@@ -362,10 +362,27 @@ fn main() -> anyhow::Result<()> {
                         });
 
                         let ui_off = ui_weak.clone();
+                        let ui_notice = ui_weak.clone();
+                        let (on_notice, mut notice_rx) =
+                            tokio::sync::mpsc::unbounded_channel::<String>();
+                        tokio::spawn(async move {
+                            while let Some(msg) = notice_rx.recv().await {
+                                let ui_cb = ui_notice.clone();
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(w) = ui_cb.upgrade() {
+                                        w.set_status_text(msg.into());
+                                    }
+                                });
+                            }
+                        });
                         let pass_rotate = pass_boot.clone();
                         tokio::spawn(async move {
-                            let _ = presenter::serve_authenticated_peer(host_session, stop_flag)
-                                .await;
+                            let _ = presenter::serve_authenticated_peer(
+                                host_session,
+                                stop_flag,
+                                on_notice,
+                            )
+                            .await;
                             // Rotate one-time 6-digit passcode automatically after session ends!
                             let next_pass = generate_6digit_passcode();
                             *pass_rotate.write() = next_pass.clone();
