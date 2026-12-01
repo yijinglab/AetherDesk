@@ -9,6 +9,21 @@ use thiserror::Error;
 
 #[cfg(target_os = "windows")]
 mod mf_h264;
+#[cfg(target_os = "windows")]
+mod mf_h264_dec;
+
+/// Hardware decoding is used when available unless `AETHER_HW_DECODER` is `0`, `off` or `false`.
+#[cfg(target_os = "windows")]
+fn hardware_decoding_allowed() -> bool {
+    !matches!(
+        std::env::var("AETHER_HW_DECODER")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "off" | "false" | "no"
+    )
+}
 
 /// Hardware encoding is used when available unless `AETHER_HW_ENCODER` is `0`, `off` or `false`.
 #[cfg(target_os = "windows")]
@@ -45,6 +60,10 @@ pub enum CodecError {
     Lz4(#[from] lz4_flex::block::DecompressError),
     #[error("frame dimensions mismatch: expected non-zero even size, got {0}x{1}")]
     InvalidDimensions(u32, u32),
+    #[error("hardware decoder failure: {0}")]
+    Hardware(String),
+    #[error("decoder needs a keyframe before it can continue")]
+    NeedKeyframe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -563,8 +582,17 @@ fn wrap_h264_packet(width: u32, height: u32, bitstream: &[u8], is_keyframe: bool
     }
 }
 
+/// Screen decoder: H.264 through the Media Foundation decoder (DXVA hardware when available,
+/// see `AETHER_HW_DECODER`), falling back to OpenH264; plus the YUV 4:4:4 tile codec.
 pub struct ScreenDecoder {
     h264: Option<Decoder>,
+    #[cfg(target_os = "windows")]
+    hw: Option<mf_h264_dec::MfH264Decoder>,
+    #[cfg(target_os = "windows")]
+    hw_failed: bool,
+    /// Set after switching decoders mid-stream: P-frames are refused until the next keyframe.
+    awaiting_keyframe: bool,
+    backend: String,
     tile_w: u32,
     tile_h: u32,
     canvas_y: Vec<u8>,
@@ -581,7 +609,13 @@ impl Default for ScreenDecoder {
 impl ScreenDecoder {
     pub fn new() -> Self {
         Self {
-            h264: Decoder::new().ok(),
+            h264: None,
+            #[cfg(target_os = "windows")]
+            hw: None,
+            #[cfg(target_os = "windows")]
+            hw_failed: false,
+            awaiting_keyframe: false,
+            backend: String::new(),
             tile_w: 0,
             tile_h: 0,
             canvas_y: Vec::new(),
@@ -595,19 +629,27 @@ impl ScreenDecoder {
             return Err(CodecError::InvalidHeader);
         }
         let tag = packet.get_u8();
-        let _flags = packet.get_u8();
+        let flags = packet.get_u8();
         let width = packet.get_u32();
         let height = packet.get_u32();
+        let is_keyframe = (flags & CODEC_FLAG_KEYFRAME) != 0;
 
         match tag {
             CODEC_TAG_H264_I420 => {
-                let decoder = match &mut self.h264 {
-                    Some(d) => d,
-                    None => {
-                        self.h264 = Some(Decoder::new()?);
-                        self.h264.as_mut().unwrap()
-                    }
-                };
+                if self.awaiting_keyframe && !is_keyframe {
+                    return Err(CodecError::NeedKeyframe);
+                }
+
+                #[cfg(target_os = "windows")]
+                if let Some(result) = self.decode_h264_hardware(packet, width, height) {
+                    return result;
+                }
+
+                if self.h264.is_none() {
+                    self.h264 = Some(Decoder::new()?);
+                    self.backend = "OpenH264 (software)".into();
+                }
+                let decoder = self.h264.as_mut().expect("OpenH264 decoder initialized");
 
                 let mut last_planes: Option<DecodedYuvPlanes> = None;
                 for nal in nal_units(packet) {
@@ -626,6 +668,9 @@ impl ScreenDecoder {
                             v_plane: v_tight,
                         });
                     }
+                }
+                if last_planes.is_some() {
+                    self.awaiting_keyframe = false;
                 }
                 Ok(last_planes)
             }
@@ -664,6 +709,53 @@ impl ScreenDecoder {
                 }))
             }
             _ => Err(CodecError::InvalidHeader),
+        }
+    }
+}
+
+impl ScreenDecoder {
+    /// Name of the H.264 decoder currently in use (empty until the first H.264 packet).
+    pub fn backend_name(&self) -> &str {
+        &self.backend
+    }
+
+    /// Decodes with the Media Foundation decoder. Returns `None` when the hardware path is not
+    /// available, so the caller uses OpenH264. A runtime failure permanently switches this
+    /// decoder to OpenH264, which then waits for the next keyframe.
+    #[cfg(target_os = "windows")]
+    fn decode_h264_hardware(
+        &mut self,
+        annexb: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Option<Result<Option<DecodedYuvPlanes>, CodecError>> {
+        if self.hw_failed || !hardware_decoding_allowed() {
+            return None;
+        }
+        if self.hw.is_none() {
+            match mf_h264_dec::MfH264Decoder::new() {
+                Ok(dec) => {
+                    tracing::info!("H.264 decoder: {}", dec.name());
+                    self.backend = dec.name().to_string();
+                    self.hw = Some(dec);
+                }
+                Err(err) => {
+                    tracing::warn!("Media Foundation H.264 decoder unavailable, using OpenH264: {err}");
+                    self.hw_failed = true;
+                    return None;
+                }
+            }
+        }
+        let result = self.hw.as_mut()?.decode(annexb, width, height);
+        match result {
+            Ok(planes) => Some(Ok(planes)),
+            Err(err) => {
+                tracing::warn!("Media Foundation H.264 decoder failed, switching to OpenH264: {err}");
+                self.hw = None;
+                self.hw_failed = true;
+                self.awaiting_keyframe = true;
+                Some(Err(CodecError::Hardware(err)))
+            }
         }
     }
 }

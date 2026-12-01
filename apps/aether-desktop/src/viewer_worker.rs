@@ -299,6 +299,8 @@ async fn run_viewer_streams(
     let ack_seq_decode = highest_acked_seq.clone();
     let pli_decode = need_pli_keyframe.clone();
     let notify_decode = ack_notify.clone();
+    let decoder_label = Arc::new(Mutex::new(String::new()));
+    let decoder_label_hud = decoder_label.clone();
     let decode_task = tokio::spawn(async move {
         let mut decoder = ScreenDecoder::new();
         let mut last_decoded_seq = 0u32;
@@ -306,24 +308,53 @@ async fn run_viewer_streams(
         let mut pending: BTreeMap<u32, (Bytes, Instant)> = BTreeMap::new();
         let mut flush_interval = tokio::time::interval(Duration::from_millis(20));
 
+        // Feeds one packet to the decoder and reports whether it was consumed. A packet consumed
+        // without a picture (e.g. a hardware decoder still warming up) counts as decoded so the
+        // reorder logic does not stall; a decode error asks the Host for a keyframe.
+        let ack_one = ack_seq_decode.clone();
+        let fps_one = fps_for_decode.clone();
+        let proxy_one = proxy_decode.clone();
+        let pli_one = pli_decode.clone();
+        let notify_one = notify_decode.clone();
+        let decode_one = move |decoder: &mut ScreenDecoder,
+                               seq: u32,
+                               payload: &[u8],
+                               last_pli_at: &mut Instant|
+              -> bool {
+            match decoder.decode_packet(payload) {
+                Ok(planes) => {
+                    ack_one.fetch_max(seq, Ordering::Relaxed);
+                    if let Some(planes) = planes {
+                        fps_one.fetch_add(1, Ordering::Relaxed);
+                        let _ = proxy_one.send_event(ViewportEvent::PresentFrame(planes));
+                    }
+                    notify_one.notify_one();
+                    true
+                }
+                Err(_) => {
+                    if last_pli_at.elapsed() >= Duration::from_millis(120) {
+                        *last_pli_at = Instant::now();
+                        pli_one.store(true, Ordering::Relaxed);
+                        notify_one.notify_one();
+                    }
+                    false
+                }
+            }
+        };
+
         loop {
             tokio::select! {
                 maybe_item = decode_rx.recv() => {
                     let Some((seq, payload)) = maybe_item else {
                         break;
                     };
-                    let is_kf = is_keyframe_packet(&payload);
 
-                    if is_kf {
+                    if is_keyframe_packet(&payload) {
                         if last_decoded_seq != 0 && seq <= last_decoded_seq {
                             continue;
                         }
-                        if let Ok(Some(planes)) = decoder.decode_packet(&payload) {
+                        if decode_one(&mut decoder, seq, &payload[..], &mut last_pli_at) {
                             last_decoded_seq = seq;
-                            ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
-                            fps_for_decode.fetch_add(1, Ordering::Relaxed);
-                            let _ = proxy_decode.send_event(ViewportEvent::PresentFrame(planes));
-                            notify_decode.notify_one();
                             pending.retain(|&s, _| s > last_decoded_seq);
                         }
                     } else if seq <= last_decoded_seq {
@@ -342,25 +373,22 @@ async fn run_viewer_streams(
                             }
                         }
                         continue;
-                    } else if let Ok(Some(planes)) = decoder.decode_packet(&payload) {
+                    } else if decode_one(&mut decoder, seq, &payload[..], &mut last_pli_at) {
                         last_decoded_seq = seq;
-                        ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
-                        fps_for_decode.fetch_add(1, Ordering::Relaxed);
-                        let _ = proxy_decode.send_event(ViewportEvent::PresentFrame(planes));
-                        notify_decode.notify_one();
                     }
 
                     while let Some((next_payload, _)) = pending.remove(&(last_decoded_seq + 1)) {
                         let next_seq = last_decoded_seq + 1;
-                        if let Ok(Some(planes)) = decoder.decode_packet(&next_payload) {
+                        if decode_one(&mut decoder, next_seq, &next_payload[..], &mut last_pli_at) {
                             last_decoded_seq = next_seq;
-                            ack_seq_decode.fetch_max(next_seq, Ordering::Relaxed);
-                            fps_for_decode.fetch_add(1, Ordering::Relaxed);
-                            let _ = proxy_decode.send_event(ViewportEvent::PresentFrame(planes));
-                            notify_decode.notify_one();
                         } else {
                             break;
                         }
+                    }
+
+                    let mut label = decoder_label.lock();
+                    if label.as_str() != decoder.backend_name() {
+                        *label = decoder.backend_name().to_string();
                     }
                 }
                 _ = flush_interval.tick() => {
@@ -502,6 +530,12 @@ async fn run_viewer_streams(
                         format!("{fps} FPS | RTT {rtt_ms:.1}ms | Loss {loss_pct:.1}%")
                     } else {
                         format!("{fps} FPS | Loss {loss_pct:.1}%")
+                    };
+                    let decoder_name = decoder_label_hud.lock().clone();
+                    let hud = if decoder_name.is_empty() {
+                        hud
+                    } else {
+                        format!("{hud} | {decoder_name}")
                     };
                     let hud = match note_fb.lock().as_ref() {
                         Some((note, at)) if at.elapsed() < TRANSFER_NOTE_TTL => {

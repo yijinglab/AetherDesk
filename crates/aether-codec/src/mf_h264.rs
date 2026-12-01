@@ -50,7 +50,7 @@ fn hr_err(context: &str, err: windows::core::Error) -> String {
     format!("{context}: {err}")
 }
 
-fn ensure_media_foundation() -> Result<(), String> {
+pub(crate) fn ensure_media_foundation() -> Result<(), String> {
     static STARTED: OnceLock<Result<(), String>> = OnceLock::new();
     STARTED
         .get_or_init(|| unsafe {

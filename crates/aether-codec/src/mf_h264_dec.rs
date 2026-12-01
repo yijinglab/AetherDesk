@@ -1,0 +1,409 @@
+//! Hardware H.264 decoding through the Microsoft H.264 decoder MFT with DXVA (D3D11) acceleration.
+//!
+//! The decoder runs on the GPU when a D3D11 video device is available and falls back to the MFT's
+//! own multithreaded software path otherwise. Decoded NV12 surfaces are read back and returned as
+//! I420 planes so the existing `wgpu` presenter can show them unchanged.
+
+use crate::{mf_h264::ensure_media_foundation, ChromaMode, DecodedYuvPlanes};
+use std::mem::ManuallyDrop;
+use windows::{
+    core::{Interface, VARIANT},
+    Win32::{
+        Foundation::BOOL,
+        Graphics::{
+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0},
+            Direct3D11::{
+                D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+            },
+        },
+        Media::MediaFoundation::{
+            ICodecAPI, IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFSample,
+            IMFTransform,
+            MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+            CLSID_MSH264DecoderMFT, CODECAPI_AVLowLatencyMode, MFMediaType_Video,
+            MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+            MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+            MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+            MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+            MFVideoFormat_H264, MFVideoFormat_NV12, MF_E_NOTACCEPTING,
+            MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
+            MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
+        },
+        System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED},
+    },
+};
+
+fn hr_err(context: &str, err: windows::core::Error) -> String {
+    format!("{context}: {err}")
+}
+
+/// Height of the D3D11 surface behind a DXVA output buffer. When such a buffer is locked, the
+/// NV12 chroma plane starts after this many luma rows, which can exceed the picture height.
+unsafe fn dxgi_surface_height(buffer: &IMFMediaBuffer) -> Option<u32> {
+    let dxgi = buffer.cast::<IMFDXGIBuffer>().ok()?;
+    let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+    dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw).ok()?;
+    if raw.is_null() {
+        return None;
+    }
+    let texture = ID3D11Texture2D::from_raw(raw);
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    texture.GetDesc(&mut desc);
+    Some(desc.Height)
+}
+
+pub struct MfH264Decoder {
+    transform: IMFTransform,
+    // Kept alive for as long as the MFT uses them.
+    _device: Option<ID3D11Device>,
+    _manager: Option<IMFDXGIDeviceManager>,
+    name: String,
+    provides_samples: bool,
+    output_buffer_size: u32,
+    /// Decoder output surface size; the height is usually padded to a multiple of 16.
+    coded: (u32, u32),
+    frame_index: i64,
+}
+
+// SAFETY: every object here is created after joining the COM multithreaded apartment and is
+// free-threaded (the Microsoft H.264 MFT is registered `Both`, and the D3D11 device has
+// multithread protection enabled). The decoder is only ever used by one task at a time.
+unsafe impl Send for MfH264Decoder {}
+
+impl MfH264Decoder {
+    pub fn new() -> Result<Self, String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            ensure_media_foundation()?;
+
+            let transform: IMFTransform =
+                CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| hr_err("create Microsoft H.264 decoder", e))?;
+            let attrs = transform
+                .GetAttributes()
+                .map_err(|e| hr_err("GetAttributes", e))?;
+            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            if let Ok(api) = transform.cast::<ICodecAPI>() {
+                let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
+            }
+
+            // DXVA: hand the MFT a D3D11 video device. Without it the MFT decodes in software.
+            let mut device = None;
+            let mut manager = None;
+            if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0 {
+                if let Ok((dev, mgr)) = Self::create_dxva_manager() {
+                    if transform
+                        .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)
+                        .is_ok()
+                    {
+                        device = Some(dev);
+                        manager = Some(mgr);
+                    }
+                }
+            }
+            let name = if manager.is_some() {
+                "Microsoft H.264 decoder (DXVA hardware)".to_string()
+            } else {
+                "Microsoft H.264 decoder (software)".to_string()
+            };
+
+            let in_type = MFCreateMediaType().map_err(|e| hr_err("MFCreateMediaType", e))?;
+            in_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(|e| hr_err("MF_MT_MAJOR_TYPE", e))?;
+            in_type
+                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+                .map_err(|e| hr_err("MF_MT_SUBTYPE", e))?;
+            transform
+                .SetInputType(0, &in_type, 0)
+                .map_err(|e| hr_err("SetInputType", e))?;
+
+            let mut dec = Self {
+                transform,
+                _device: device,
+                _manager: manager,
+                name,
+                provides_samples: false,
+                output_buffer_size: 0,
+                coded: (0, 0),
+                frame_index: 0,
+            };
+            dec.select_nv12_output()?;
+            dec.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+                .map_err(|e| hr_err("BEGIN_STREAMING", e))?;
+            dec.transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+                .map_err(|e| hr_err("START_OF_STREAM", e))?;
+            Ok(dec)
+        }
+    }
+
+    unsafe fn create_dxva_manager() -> Result<(ID3D11Device, IMFDXGIDeviceManager), String> {
+        let mut device: Option<ID3D11Device> = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            None,
+            D3D11_CREATE_DEVICE_FLAG(
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 | D3D11_CREATE_DEVICE_BGRA_SUPPORT.0,
+            ),
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+        .map_err(|e| hr_err("D3D11CreateDevice (video)", e))?;
+        let device = device.ok_or("D3D11 device is None")?;
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            let _ = mt.SetMultithreadProtected(BOOL(1));
+        }
+
+        let mut token = 0u32;
+        let mut manager: Option<IMFDXGIDeviceManager> = None;
+        MFCreateDXGIDeviceManager(&mut token, &mut manager)
+            .map_err(|e| hr_err("MFCreateDXGIDeviceManager", e))?;
+        let manager = manager.ok_or("DXGI device manager is None")?;
+        manager
+            .ResetDevice(&device, token)
+            .map_err(|e| hr_err("ResetDevice", e))?;
+        Ok((device, manager))
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Picks NV12 among the decoder's output types and refreshes the output buffer requirements.
+    unsafe fn select_nv12_output(&mut self) -> Result<(), String> {
+        let mut index = 0u32;
+        loop {
+            let candidate = self
+                .transform
+                .GetOutputAvailableType(0, index)
+                .map_err(|e| hr_err("no NV12 output type", e))?;
+            if candidate.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFVideoFormat_NV12) {
+                self.transform
+                    .SetOutputType(0, &candidate, 0)
+                    .map_err(|e| hr_err("SetOutputType NV12", e))?;
+                break;
+            }
+            index += 1;
+        }
+        if let Ok(current) = self.transform.GetOutputCurrentType(0) {
+            if let Ok(packed) = current.GetUINT64(&MF_MT_FRAME_SIZE) {
+                self.coded = ((packed >> 32) as u32, packed as u32);
+            }
+        }
+        let info = self
+            .transform
+            .GetOutputStreamInfo(0)
+            .map_err(|e| hr_err("GetOutputStreamInfo", e))?;
+        let provides_flags = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+            | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+        self.provides_samples = (info.dwFlags & provides_flags) != 0;
+        self.output_buffer_size = info.cbSize;
+        Ok(())
+    }
+
+    /// Decodes one Annex-B access unit. `width x height` is the real picture size from the packet
+    /// header (the decoder surface may be padded). Returns the newest decoded picture, if any.
+    pub fn decode(
+        &mut self,
+        annexb: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Option<DecodedYuvPlanes>, String> {
+        unsafe {
+            let sample = self.make_input_sample(annexb)?;
+            let mut latest = None;
+            match self.transform.ProcessInput(0, &sample, 0) {
+                Ok(()) => {}
+                Err(err) if err.code() == MF_E_NOTACCEPTING => {
+                    // Output is pending; collect it, then the input is accepted.
+                    if let Some(planes) = self.drain_outputs(width, height)? {
+                        latest = Some(planes);
+                    }
+                    self.transform
+                        .ProcessInput(0, &sample, 0)
+                        .map_err(|e| hr_err("ProcessInput", e))?;
+                }
+                Err(err) => return Err(hr_err("ProcessInput", err)),
+            }
+            self.frame_index += 1;
+            if let Some(planes) = self.drain_outputs(width, height)? {
+                latest = Some(planes);
+            }
+            Ok(latest)
+        }
+    }
+
+    unsafe fn make_input_sample(&self, data: &[u8]) -> Result<IMFSample, String> {
+        let len = u32::try_from(data.len()).map_err(|_| "packet too large".to_string())?;
+        let buffer = MFCreateMemoryBuffer(len.max(1)).map_err(|e| hr_err("MFCreateMemoryBuffer", e))?;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        buffer
+            .Lock(&mut ptr, None, None)
+            .map_err(|e| hr_err("input Lock", e))?;
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+        let _ = buffer.Unlock();
+        buffer
+            .SetCurrentLength(len)
+            .map_err(|e| hr_err("SetCurrentLength", e))?;
+        let sample = MFCreateSample().map_err(|e| hr_err("MFCreateSample", e))?;
+        sample
+            .AddBuffer(&buffer)
+            .map_err(|e| hr_err("AddBuffer", e))?;
+        // 60 fps timeline in 100 ns units; only used for ordering.
+        let _ = sample.SetSampleTime(self.frame_index * 166_667);
+        let _ = sample.SetSampleDuration(166_667);
+        Ok(sample)
+    }
+
+    /// Pulls every ready output picture and returns the newest one.
+    unsafe fn drain_outputs(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<DecodedYuvPlanes>, String> {
+        let mut latest = None;
+        // Bounded so a misbehaving MFT cannot spin forever.
+        for _ in 0..16 {
+            let own_sample = if self.provides_samples {
+                None
+            } else {
+                let size = self
+                    .output_buffer_size
+                    .max(self.coded.0 * self.coded.1 * 3 / 2)
+                    .max(width * height * 3 / 2);
+                let sample = MFCreateSample().map_err(|e| hr_err("MFCreateSample", e))?;
+                let buffer =
+                    MFCreateMemoryBuffer(size).map_err(|e| hr_err("MFCreateMemoryBuffer", e))?;
+                sample
+                    .AddBuffer(&buffer)
+                    .map_err(|e| hr_err("AddBuffer", e))?;
+                Some(sample)
+            };
+            let mut out = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: ManuallyDrop::new(own_sample),
+                dwStatus: 0,
+                pEvents: ManuallyDrop::new(None),
+            }];
+            let mut status = 0u32;
+            let result = self.transform.ProcessOutput(0, &mut out, &mut status);
+            let sample = ManuallyDrop::take(&mut out[0].pSample);
+            drop(ManuallyDrop::take(&mut out[0].pEvents));
+
+            match result {
+                Ok(()) => {
+                    if let Some(sample) = sample {
+                        latest = Some(self.read_picture(&sample, width, height)?);
+                    }
+                }
+                Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    self.select_nv12_output()?;
+                }
+                Err(err) => return Err(hr_err("ProcessOutput", err)),
+            }
+        }
+        Ok(latest)
+    }
+
+    /// Copies a decoded NV12 surface (cropped to `width x height`) into I420 planes.
+    unsafe fn read_picture(
+        &self,
+        sample: &IMFSample,
+        width: u32,
+        height: u32,
+    ) -> Result<DecodedYuvPlanes, String> {
+        let buffer = sample
+            .GetBufferByIndex(0)
+            .map_err(|e| hr_err("GetBufferByIndex", e))?;
+        let coded_w = self.coded.0.max(width);
+        let coded_h = self.coded.1.max(height);
+        let w = (width.min(coded_w) & !1) as usize;
+        let h = (height.min(coded_h) & !1) as usize;
+
+        // IMF2DBuffer gives the real row pitch (and reads DXVA surfaces back from the GPU).
+        let mut base: *mut u8 = std::ptr::null_mut();
+        let mut pitch = 0i32;
+        let two_d = buffer.cast::<IMF2DBuffer>().ok();
+        let locked_2d = match &two_d {
+            Some(b2d) => b2d.Lock2D(&mut base, &mut pitch).is_ok() && pitch > 0,
+            None => false,
+        };
+        let mut contiguous_len = 0u32;
+        if !locked_2d {
+            buffer
+                .Lock(&mut base, None, Some(&mut contiguous_len as *mut u32))
+                .map_err(|e| hr_err("output Lock", e))?;
+            pitch = coded_w as i32;
+        }
+        let pitch = pitch as usize;
+        let surface_h = if locked_2d {
+            dxgi_surface_height(&buffer).unwrap_or(coded_h).max(h as u32)
+        } else {
+            coded_h
+        } as usize;
+        let total_needed = pitch * surface_h + pitch * (surface_h / 2);
+        if !locked_2d && (contiguous_len as usize) < total_needed {
+            let _ = buffer.Unlock();
+            return Err(format!(
+                "decoded buffer too small ({contiguous_len} < {total_needed})"
+            ));
+        }
+
+        let src = std::slice::from_raw_parts(base, total_needed);
+        let mut y_plane = vec![0u8; w * h];
+        for row in 0..h {
+            y_plane[row * w..(row + 1) * w].copy_from_slice(&src[row * pitch..row * pitch + w]);
+        }
+        let (cw, ch) = (w / 2, h / 2);
+        let uv_base = pitch * surface_h;
+        let mut u_plane = vec![0u8; cw * ch];
+        let mut v_plane = vec![0u8; cw * ch];
+        for row in 0..ch {
+            let line = &src[uv_base + row * pitch..uv_base + row * pitch + cw * 2];
+            for (col, pair) in line.chunks_exact(2).enumerate() {
+                u_plane[row * cw + col] = pair[0];
+                v_plane[row * cw + col] = pair[1];
+            }
+        }
+
+        match &two_d {
+            Some(b2d) if locked_2d => {
+                let _ = b2d.Unlock2D();
+            }
+            _ => {
+                let _ = buffer.Unlock();
+            }
+        }
+
+        Ok(DecodedYuvPlanes {
+            width: w as u32,
+            height: h as u32,
+            chroma: ChromaMode::I420,
+            y_plane,
+            u_plane,
+            v_plane,
+        })
+    }
+}
+
+impl Drop for MfH264Decoder {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = self
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        }
+    }
+}
