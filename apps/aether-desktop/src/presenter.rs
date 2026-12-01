@@ -19,7 +19,7 @@ use std::{
 };
 
 /// Threshold above which burst frames ride the flow-controlled QUIC video UniStream instead of UDP datagrams.
-const RELIABLE_FRAME_THRESHOLD_BYTES: usize = 96 * 1024;
+const RELIABLE_FRAME_THRESHOLD_BYTES: usize = 128 * 1024;
 /// Maximum unacknowledged frames allowed in flight on a fast direct UDP link vs a relay/high-RTT link,
 /// preventing QUIC send buffers from building multi-second queues.
 const MAX_IN_FLIGHT_DIRECT: u32 = 3;
@@ -90,8 +90,8 @@ pub async fn serve_authenticated_peer(
 ) -> anyhow::Result<()> {
     let shared_cfg = Arc::new(Mutex::new(SharedEncoderState {
         decision: AbrDecision {
-            target_bitrate_kbps: 12_000,
-            max_fps: 60,
+            target_bitrate_kbps: 8_000,
+            max_fps: 30,
             fec_redundancy_ratio: 0.08,
         },
         yuv444: false,
@@ -152,7 +152,7 @@ pub async fn serve_authenticated_peer(
     let conn_ctrl = conn.clone();
     let mut ctrl_rx = session.ctrl_rx;
     let ctrl_task = tokio::spawn(async move {
-        let mut abr = AbrController::new(12_000, 60);
+        let mut abr = AbrController::new(8_000, 30);
         while !stop_ctrl.load(Ordering::Relaxed) {
             let Ok(msg) = HostSession::recv_control(&mut ctrl_rx).await else {
                 break;
@@ -215,6 +215,9 @@ pub async fn serve_authenticated_peer(
                     target_bitrate_kbps,
                     yuv444,
                 } => {
+                    tracing::info!(
+                        "viewer configured stream: {target_bitrate_kbps} kbps @ {max_fps} fps (yuv444={yuv444})"
+                    );
                     abr.set_user_limits(target_bitrate_kbps, max_fps);
                     let mut guard = cfg_ctrl.lock();
                     guard.decision.target_bitrate_kbps = target_bitrate_kbps;
@@ -397,7 +400,15 @@ pub async fn serve_authenticated_peer(
                 cfg_cap.lock().force_keyframe = true;
             }
 
-            let Ok(tick) = capturer.poll_next(12) else {
+            let target_fps = cfg_cap.lock().decision.max_fps;
+            let poll_ms = if target_fps >= 90 {
+                4
+            } else if target_fps >= 60 {
+                8
+            } else {
+                12
+            };
+            let Ok(tick) = capturer.poll_next(poll_ms) else {
                 break;
             };
 
@@ -461,14 +472,29 @@ pub async fn serve_authenticated_peer(
                 let min_interval = Duration::from_micros(
                     1_000_000 / u64::from(state_snap.decision.max_fps.max(15)),
                 );
-                if frame_seq > 1 && last_frame_sent.elapsed() < min_interval {
-                    std::thread::sleep(Duration::from_millis(1));
-                    continue;
+                if frame_seq > 1 {
+                    let elapsed = last_frame_sent.elapsed();
+                    if elapsed < min_interval {
+                        let rem = min_interval - elapsed;
+                        if rem > Duration::from_millis(2) {
+                            std::thread::sleep(rem.min(Duration::from_millis(2)));
+                        } else {
+                            std::thread::yield_now();
+                        }
+                        continue;
+                    }
                 }
 
                 // Enforce tight in-flight frame cap so slow/relayed links drop intermediate frames in
                 // LatestFrameSlot rather than queueing multi-second buffers inside QUIC.
                 let max_in_flight = match aether_net::active_path_stats(&conn_enc) {
+                    Some(s)
+                        if s.is_direct
+                            && s.rtt < Duration::from_millis(25)
+                            && state_snap.decision.max_fps >= 90 =>
+                    {
+                        4
+                    }
                     Some(s) if s.is_direct && s.rtt < Duration::from_millis(80) => {
                         MAX_IN_FLIGHT_DIRECT
                     }
@@ -508,6 +534,7 @@ pub async fn serve_authenticated_peer(
                 if force_kf {
                     encoder.request_keyframe();
                 }
+                encoder.set_fps(state_snap.decision.max_fps);
                 encoder.update_abr(bitrate_kbps, yuv444);
                 encoder.set_max_output(max_output.0, max_output.1);
 

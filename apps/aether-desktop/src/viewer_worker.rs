@@ -32,6 +32,14 @@ use tokio::sync::{
 /// How long a transient file-transfer or hotkey status line stays in the viewport title.
 const TRANSFER_NOTE_TTL: Duration = Duration::from_secs(6);
 
+fn default_fps() -> u8 {
+    30
+}
+
+fn default_bitrate_mbps() -> u32 {
+    8
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ViewerLaunchSpec {
     pub target: String,
@@ -46,24 +54,33 @@ pub struct ViewerLaunchSpec {
     /// Display scaling mode: `fit`, `100%`, `150%` or `stretch`.
     #[serde(default)]
     pub scale: String,
+    /// Target frame rate: `30` (default), `60`, `90`, or `120`.
+    #[serde(default = "default_fps")]
+    pub fps: u8,
+    /// Target video bitrate in Mbps (`8` default, `10-1000` selectable).
+    #[serde(default = "default_bitrate_mbps")]
+    pub bitrate_mbps: u32,
 }
 
-/// Frame rate requested from the Host.
-const STREAM_FPS: u8 = 60;
-
-/// `StreamViewport` + `ConfigureStream` messages that ask the Host for `plan`.
-fn stream_control_messages(plan: StreamPlan, yuv444: bool) -> [ControlMessage; 2] {
+/// `StreamViewport` + `ConfigureStream` messages that ask the Host for `plan`, `fps`, and `bitrate_mbps`.
+fn stream_control_messages(
+    plan: StreamPlan,
+    fps: u8,
+    bitrate_mbps: u32,
+    yuv444: bool,
+) -> [ControlMessage; 2] {
+    let target_kbps = bitrate_mbps.clamp(1, 1000).saturating_mul(1_000);
     [
         ControlMessage::StreamViewport {
             max_width: plan.max_output.0,
             max_height: plan.max_output.1,
         },
         ControlMessage::ConfigureStream {
-            max_fps: STREAM_FPS,
+            max_fps: fps,
             target_bitrate_kbps: if yuv444 {
-                plan.bitrate_kbps.max(12_000)
+                target_kbps.max(12_000)
             } else {
-                plan.bitrate_kbps
+                target_kbps
             },
             yuv444,
         },
@@ -80,6 +97,8 @@ async fn drive_viewport_controls(
     mut resolution: StreamResolution,
     host: (u32, u32),
     yuv444: bool,
+    fps: u8,
+    bitrate_mbps: u32,
     mut last: StreamPlan,
     scale_label: Arc<Mutex<String>>,
     hud_note: Arc<Mutex<Option<(String, Instant)>>>,
@@ -110,10 +129,10 @@ async fn drive_viewport_controls(
             _ = sleep_fut, if pending_resize.is_some() => {
                 pending_resize = None;
                 if resolution.follows_window() {
-                    let plan = resolution.plan(host, last_window, STREAM_FPS);
+                    let plan = resolution.plan(host, last_window, fps);
                     if plan.output != last.output {
                         last = plan;
-                        for msg in stream_control_messages(plan, yuv444) {
+                        for msg in stream_control_messages(plan, fps, bitrate_mbps, yuv444) {
                             if out.send(msg).is_err() {
                                 return;
                             }
@@ -129,9 +148,9 @@ async fn drive_viewport_controls(
                     ViewportAction::CycleResolution => {
                         resolution = resolution.next();
                         pending_resize = None;
-                        let plan = resolution.plan(host, last_window, STREAM_FPS);
+                        let plan = resolution.plan(host, last_window, fps);
                         last = plan;
-                        for msg in stream_control_messages(plan, yuv444) {
+                        for msg in stream_control_messages(plan, fps, bitrate_mbps, yuv444) {
                             if out.send(msg).is_err() {
                                 return;
                             }
@@ -222,6 +241,15 @@ pub fn run_isolated_viewer_from_stdin() -> anyhow::Result<()> {
     let short_label = summarize_target_label(&spec.target);
     let resolution = StreamResolution::parse(&spec.resolution).unwrap_or_default();
     let initial_scale = DisplayScaleMode::parse(&spec.scale).unwrap_or_default();
+    let fps = match spec.fps {
+        60 | 90 | 120 => spec.fps,
+        _ => 30,
+    };
+    let bitrate_mbps = if spec.bitrate_mbps == 0 {
+        8
+    } else {
+        spec.bitrate_mbps.clamp(1, 1000)
+    };
 
     let (event_loop, proxy) = build_viewport_loop()?;
 
@@ -240,8 +268,8 @@ pub fn run_isolated_viewer_from_stdin() -> anyhow::Result<()> {
     let session = rt.block_on(async {
         let node = AetherNode::bind(ephemeral_id, Some(spec.signal_url.clone()), relay_clean).await?;
         let mut s = node.connect_viewer(&spec.target, &spec.passcode).await?;
-        let plan = resolution.plan((s.desktop_width, s.desktop_height), None, STREAM_FPS);
-        for msg in stream_control_messages(plan, spec.yuv444) {
+        let plan = resolution.plan((s.desktop_width, s.desktop_height), None, fps);
+        for msg in stream_control_messages(plan, fps, bitrate_mbps, spec.yuv444) {
             s.send_control(&msg).await?;
         }
         Ok::<(ViewerSession, StreamPlan), anyhow::Error>((s, plan))
@@ -260,6 +288,8 @@ pub fn run_isolated_viewer_from_stdin() -> anyhow::Result<()> {
         resolution,
         initial_scale,
         yuv444: spec.yuv444,
+        fps,
+        bitrate_mbps,
         initial_plan,
         file_rx,
         size_rx,
@@ -288,6 +318,8 @@ struct ViewerStreamSetup {
     resolution: StreamResolution,
     initial_scale: DisplayScaleMode,
     yuv444: bool,
+    fps: u8,
+    bitrate_mbps: u32,
     initial_plan: StreamPlan,
     file_rx: UnboundedReceiver<PathBuf>,
     size_rx: UnboundedReceiver<(u32, u32)>,
@@ -306,6 +338,7 @@ async fn run_viewer_streams(
     let conn_dgram = session.conn.clone();
     let conn_reliable = session.conn.clone();
     let conn_files = session.conn.clone();
+    let conn_decode = session.conn.clone();
     let conn_hud = session.conn.clone();
     let proxy_decode = proxy.clone();
     let proxy_stats = proxy.clone();
@@ -343,6 +376,8 @@ async fn run_viewer_streams(
         setup.resolution,
         (session.desktop_width, session.desktop_height),
         setup.yuv444,
+        setup.fps,
+        setup.bitrate_mbps,
         setup.initial_plan,
         scale_label.clone(),
         transfer_note.clone(),
@@ -381,7 +416,7 @@ async fn run_viewer_streams(
         let mut last_decoded_seq = 0u32;
         let mut last_pli_at = Instant::now() - Duration::from_secs(1);
         let mut pending: BTreeMap<u32, (Bytes, Instant)> = BTreeMap::new();
-        let mut flush_interval = tokio::time::interval(Duration::from_millis(20));
+        let mut flush_interval = tokio::time::interval(Duration::from_millis(10));
 
         let ack_one = ack_seq_decode.clone();
         let fps_one = fps_for_decode.clone();
@@ -467,10 +502,14 @@ async fn run_viewer_streams(
                 }
                 _ = flush_interval.tick() => {
                     if let Some((&oldest_seq, (_, queued_at))) = pending.iter().next() {
+                        let is_direct = aether_net::active_path_stats(&conn_decode)
+                            .is_some_and(|p| p.is_direct);
                         let timeout = if last_decoded_seq == 0 {
                             Duration::from_millis(2_000)
+                        } else if is_direct {
+                            Duration::from_millis(80)
                         } else {
-                            Duration::from_millis(250)
+                            Duration::from_millis(180)
                         };
                         if queued_at.elapsed() >= timeout {
                             let max_pending = pending.keys().next_back().copied().unwrap_or(oldest_seq);
@@ -537,7 +576,7 @@ async fn run_viewer_streams(
         }
     });
 
-    // 3. Fast credit-ACK sender + 1Hz Direct/Relay RTT & HUD telemetry updater
+    // 3. Fast credit-ACK sender + 500ms RTT probe & 1Hz Direct/Relay HUD telemetry updater
     let ack_seq_fb = highest_acked_seq.clone();
     let loss_fb = loss_permille_shared.clone();
     let qdelay_fb = queue_delay_shared.clone();
@@ -549,6 +588,8 @@ async fn run_viewer_streams(
     let dims_fb = video_dims.clone();
     let scale_fb = scale_label.clone();
     let hud_wake = hud_notify.clone();
+    let target_fps = setup.fps;
+    let bitrate_mbps = setup.bitrate_mbps;
     let feedback_task = tokio::spawn(async move {
         let _ = aether_net::write_control_msg(
             &mut ctrl_tx,
@@ -558,8 +599,9 @@ async fn run_viewer_streams(
         )
         .await;
 
-        let mut hud_interval = tokio::time::interval(Duration::from_secs(1));
-        hud_interval.tick().await;
+        let mut ping_hud_interval = tokio::time::interval(Duration::from_millis(500));
+        ping_hud_interval.tick().await;
+        let mut half_ticks = 0u64;
         let mut last_fps = 0u32;
 
         let emit_hud = |fps: u32| {
@@ -577,8 +619,9 @@ async fn run_viewer_streams(
             };
             let (vw, vh) = *dims_fb.lock();
             let scale_str = scale_fb.lock().clone();
-            let mut hud =
-                format!("{path_str} | {vw}x{vh} [{scale_str}] | {fps} FPS | Loss {loss_pct:.1}%");
+            let mut hud = format!(
+                "{path_str} | {vw}x{vh} [{scale_str}] | {fps}/{target_fps} FPS | {bitrate_mbps}M | Loss {loss_pct:.1}%"
+            );
             let decoder_name = decoder_label_hud.lock().clone();
             if !decoder_name.is_empty() {
                 hud.push_str(" | ");
@@ -615,7 +658,8 @@ async fn run_viewer_streams(
                 _ = hud_wake.notified() => {
                     emit_hud(last_fps);
                 }
-                _ = hud_interval.tick() => {
+                _ = ping_hud_interval.tick() => {
+                    half_ticks = half_ticks.wrapping_add(1);
                     let now_us = epoch.elapsed().as_micros() as u64;
                     let _ = aether_net::write_control_msg(
                         &mut ctrl_tx,
@@ -634,8 +678,10 @@ async fn run_viewer_streams(
                         break;
                     }
 
-                    last_fps = fps_fb.swap(0, Ordering::Relaxed);
-                    emit_hud(last_fps);
+                    if half_ticks % 2 == 0 {
+                        last_fps = fps_fb.swap(0, Ordering::Relaxed);
+                        emit_hud(last_fps);
+                    }
                 }
             }
         }

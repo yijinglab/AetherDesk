@@ -78,6 +78,23 @@ fn save_relay_url_locally(url: &str) {
     let _ = std::fs::write(path, url.trim());
 }
 
+fn fps_from_index(index: i32) -> u8 {
+    match index {
+        1 => 60,
+        2 => 90,
+        3 => 120,
+        _ => 30,
+    }
+}
+
+fn parse_bitrate_mbps(raw: &str) -> u32 {
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .map(|v| v.clamp(1, 1000))
+        .unwrap_or(8)
+}
+
 fn main() -> anyhow::Result<()> {
     enable_per_monitor_dpi_awareness();
 
@@ -213,6 +230,15 @@ fn main() -> anyhow::Result<()> {
             rt_handle.spawn(async move {
                 let maybe_node = holder_inner.read().clone();
                 if let Some(node) = maybe_node {
+                    if let Err(err) = node.set_custom_relay(Some(relay_str.clone())).await {
+                        let msg = format!("Invalid relay URL: {err}");
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_inner.upgrade() {
+                                w.set_status_text(msg.into());
+                            }
+                        });
+                        return;
+                    }
                     match node.set_signal_server_url(Some(url_str.clone())) {
                         Ok(()) => {
                             let res = node.publish_lease_once().await;
@@ -251,45 +277,49 @@ fn main() -> anyhow::Result<()> {
     // 5. Connect to remote peer and open isolated DX12/GPU wgpu viewport process
     {
         let ui_weak = ui.as_weak();
-        ui.on_connect_remote(move |target, passcode, yuv444, resolution_index, scale_index| {
-            let (sig_url, relay_url) = ui_weak
-                .upgrade()
-                .map(|w| {
-                    let sig = w.get_signal_url_input().to_string();
-                    let rel = w.get_relay_url_input().to_string().trim().to_string();
-                    save_relay_url_locally(&rel);
-                    (
-                        sig,
-                        if rel.is_empty() { None } else { Some(rel) },
-                    )
-                })
-                .unwrap_or_else(|| ("http://127.0.0.1:8440".into(), None));
+        ui.on_connect_remote(
+            move |target, passcode, yuv444, resolution_index, scale_index, fps_index, bitrate_str| {
+                let (sig_url, relay_url) = ui_weak
+                    .upgrade()
+                    .map(|w| {
+                        let sig = w.get_signal_url_input().to_string();
+                        let rel = w.get_relay_url_input().to_string().trim().to_string();
+                        save_relay_url_locally(&rel);
+                        (
+                            sig,
+                            if rel.is_empty() { None } else { Some(rel) },
+                        )
+                    })
+                    .unwrap_or_else(|| ("http://127.0.0.1:8440".into(), None));
 
-            let ui_status = ui_weak.clone();
-            viewer_worker::spawn_remote_viewer_process(
-                viewer_worker::ViewerLaunchSpec {
-                    target: target.to_string(),
-                    passcode: passcode.to_string(),
-                    signal_url: sig_url,
-                    relay_url,
-                    yuv444,
-                    resolution: aether_codec::StreamResolution::from_index(resolution_index)
-                        .as_str()
-                        .to_string(),
-                    scale: aether_render::DisplayScaleMode::from_index(scale_index)
-                        .as_str()
-                        .to_string(),
-                },
-                move |status_msg| {
-                    let ui_cb = ui_status.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(w) = ui_cb.upgrade() {
-                            w.set_status_text(status_msg.into());
-                        }
-                    });
-                },
-            );
-        });
+                let ui_status = ui_weak.clone();
+                viewer_worker::spawn_remote_viewer_process(
+                    viewer_worker::ViewerLaunchSpec {
+                        target: target.to_string(),
+                        passcode: passcode.to_string(),
+                        signal_url: sig_url,
+                        relay_url,
+                        yuv444,
+                        resolution: aether_codec::StreamResolution::from_index(resolution_index)
+                            .as_str()
+                            .to_string(),
+                        scale: aether_render::DisplayScaleMode::from_index(scale_index)
+                            .as_str()
+                            .to_string(),
+                        fps: fps_from_index(fps_index),
+                        bitrate_mbps: parse_bitrate_mbps(&bitrate_str),
+                    },
+                    move |status_msg| {
+                        let ui_cb = ui_status.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_cb.upgrade() {
+                                w.set_status_text(status_msg.into());
+                            }
+                        });
+                    },
+                );
+            },
+        );
     }
 
     // 6. Boot background QUIC P2P endpoint and incoming interactive session listener
