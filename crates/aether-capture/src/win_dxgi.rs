@@ -1,26 +1,86 @@
 use crate::{CaptureTick, CapturedDesktopFrame, CursorShapeData, CursorUpdate};
 use anyhow::Context;
-use bytes::BytesMut;
-use std::time::Instant;
+use bytes::{Bytes, BytesMut};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 use windows::{
     core::Interface,
-    Win32::Graphics::{
-        Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
-        Direct3D11::{
-            D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
-            D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
-            D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-        },
-        Dxgi::{
-            CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
-            IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND,
-            DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-            DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
-            DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
-            DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
+    Win32::{
+        Foundation::{BOOL, LUID},
+        Graphics::{
+            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
+            Direct3D11::{
+                D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+                ID3D11Resource, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
+                D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+                D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+            },
+            Dxgi::{
+                CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
+                IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
+                DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND,
+                DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+                DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
+                DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
+                DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
+            },
         },
     },
 };
+
+/// Number of VRAM textures in the capture ring: one in flight in the encoder, one queued in
+/// `LatestFrameSlot`, and one free for the next `AcquireNextFrame` copy.
+const GPU_RING_SLOTS: usize = 3;
+
+struct D3d11LockGuard(Option<ID3D11Multithread>);
+
+impl D3d11LockGuard {
+    fn acquire(device: &ID3D11Device) -> Self {
+        let mt = device.cast::<ID3D11Multithread>().ok();
+        if let Some(ref lock) = mt {
+            unsafe {
+                lock.Enter();
+            }
+        }
+        Self(mt)
+    }
+}
+
+impl Drop for D3d11LockGuard {
+    fn drop(&mut self) {
+        if let Some(ref lock) = self.0 {
+            unsafe {
+                lock.Leave();
+            }
+        }
+    }
+}
+
+/// Handle to a VRAM-resident desktop `BGRA` texture on the display adapter's `ID3D11Device`.
+#[derive(Debug, Clone)]
+pub struct GpuDesktopTexture {
+    pub device: ID3D11Device,
+    pub context: ID3D11DeviceContext,
+    pub texture: ID3D11Texture2D,
+    pub adapter_luid: LUID,
+    staging_cache: Arc<Mutex<Option<ID3D11Texture2D>>>,
+}
+
+impl GpuDesktopTexture {
+    /// Lazily copies the VRAM texture into a reusable staging surface and maps it to CPU memory.
+    pub fn read_bgra_bytes(&self, width: u32, height: u32) -> anyhow::Result<Bytes> {
+        let _lock = D3d11LockGuard::acquire(&self.device);
+        let mut cache = self
+            .staging_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        unsafe { read_texture_to_cpu(&self.device, &self.context, &self.texture, &mut cache, width, height) }
+    }
+}
 
 pub fn enumerate_monitor_count() -> u8 {
     unsafe {
@@ -46,7 +106,12 @@ pub struct DxgiCapturer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     dupl: IDXGIOutputDuplication,
-    staging_tex: Option<ID3D11Texture2D>,
+    adapter_luid: LUID,
+    gpu_ring: [Option<ID3D11Texture2D>; GPU_RING_SLOTS],
+    ring_cursor: usize,
+    ring_dims: (u32, u32),
+    staging_cache: Arc<Mutex<Option<ID3D11Texture2D>>>,
+    has_captured_initial: bool,
     width: u32,
     height: u32,
     epoch: Instant,
@@ -55,13 +120,19 @@ pub struct DxgiCapturer {
 
 impl DxgiCapturer {
     pub fn new(target_monitor_index: u32) -> anyhow::Result<Self> {
-        let (device, context, dupl, width, height) = Self::init_pipeline(target_monitor_index)?;
+        let (device, context, dupl, adapter_luid, width, height) =
+            Self::init_pipeline(target_monitor_index)?;
         Ok(Self {
             monitor_index: target_monitor_index,
             device,
             context,
             dupl,
-            staging_tex: None,
+            adapter_luid,
+            gpu_ring: Default::default(),
+            ring_cursor: 0,
+            ring_dims: (0, 0),
+            staging_cache: Arc::new(Mutex::new(None)),
+            has_captured_initial: false,
             width,
             height,
             epoch: Instant::now(),
@@ -79,6 +150,7 @@ impl DxgiCapturer {
         ID3D11Device,
         ID3D11DeviceContext,
         IDXGIOutputDuplication,
+        LUID,
         u32,
         u32,
     )> {
@@ -120,26 +192,50 @@ impl DxgiCapturer {
 
             let (adapter1, output1) =
                 selected.context("no active display output found on any DXGI adapter")?;
+            let adapter_luid = adapter1
+                .GetDesc1()
+                .map(|d| d.AdapterLuid)
+                .unwrap_or_default();
             let base_adapter: IDXGIAdapter = adapter1.cast()?;
 
-            // Bind D3D11Device to the exact same physical adapter that drives this output!
+            // Bind D3D11Device to the exact physical adapter driving this output, with VIDEO_SUPPORT
+            // so D3D11VideoProcessor and hardware encoder MFTs share VRAM textures without copies.
             let mut device_opt: Option<ID3D11Device> = None;
             let mut context_opt: Option<ID3D11DeviceContext> = None;
-            D3D11CreateDevice(
+            let video_flags = D3D11_CREATE_DEVICE_FLAG(
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0,
+            );
+            let create_res = D3D11CreateDevice(
                 Some(&base_adapter),
                 D3D_DRIVER_TYPE_UNKNOWN,
                 None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                video_flags,
                 Some(&[D3D_FEATURE_LEVEL_11_0]),
                 D3D11_SDK_VERSION,
                 Some(&mut device_opt),
                 None,
                 Some(&mut context_opt),
-            )
-            .context("D3D11CreateDevice on display adapter failed")?;
+            );
+            if create_res.is_err() {
+                D3D11CreateDevice(
+                    Some(&base_adapter),
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&[D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device_opt),
+                    None,
+                    Some(&mut context_opt),
+                )
+                .context("D3D11CreateDevice on display adapter failed")?;
+            }
 
             let device = device_opt.context("D3D11Device is None")?;
             let context = context_opt.context("ID3D11DeviceContext is None")?;
+            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(BOOL(1));
+            }
 
             let dupl = output1
                 .DuplicateOutput(&device)
@@ -150,6 +246,7 @@ impl DxgiCapturer {
                 device,
                 context,
                 dupl,
+                adapter_luid,
                 dupl_desc.ModeDesc.Width,
                 dupl_desc.ModeDesc.Height,
             ))
@@ -157,12 +254,18 @@ impl DxgiCapturer {
     }
 
     fn recover_duplication(&mut self) -> anyhow::Result<()> {
-        tracing::info!("DXGI access lost (mode switch / UAC); re-initializing duplication...");
-        self.staging_tex = None;
-        let (device, context, dupl, width, height) = Self::init_pipeline(self.monitor_index)?;
+        tracing::info!("DXGI duplication lost (mode switch / TDR / UAC); re-initializing...");
+        self.gpu_ring = Default::default();
+        self.ring_cursor = 0;
+        self.ring_dims = (0, 0);
+        self.staging_cache = Arc::new(Mutex::new(None));
+        self.has_captured_initial = false;
+        let (device, context, dupl, adapter_luid, width, height) =
+            Self::init_pipeline(self.monitor_index)?;
         self.device = device;
         self.context = context;
         self.dupl = dupl;
+        self.adapter_luid = adapter_luid;
         self.width = width;
         self.height = height;
         Ok(())
@@ -184,7 +287,11 @@ impl DxgiCapturer {
                         cursor: None,
                     });
                 }
-                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                Err(e)
+                    if e.code() == DXGI_ERROR_ACCESS_LOST
+                        || e.code() == DXGI_ERROR_DEVICE_REMOVED
+                        || e.code() == DXGI_ERROR_DEVICE_RESET =>
+                {
                     self.recover_duplication()?;
                     return Ok(CaptureTick {
                         frame: None,
@@ -215,14 +322,17 @@ impl DxgiCapturer {
             };
 
             // 2. Always capture initial desktop frame immediately upon connection, then only when pixels update
-            let is_initial_frame = self.staging_tex.is_none();
+            let is_initial_frame = !self.has_captured_initial;
             let frame = if is_initial_frame
                 || frame_info.LastPresentTime != 0
                 || frame_info.AccumulatedFrames > 0
             {
                 if let Some(res) = resource_opt {
                     let src_tex: ID3D11Texture2D = res.cast()?;
-                    Some(self.copy_desktop_texture(&src_tex, captured_at, timestamp_us)?)
+                    let captured =
+                        self.capture_desktop_texture(&src_tex, captured_at, timestamp_us)?;
+                    self.has_captured_initial = true;
+                    Some(captured)
                 } else {
                     None
                 }
@@ -235,7 +345,48 @@ impl DxgiCapturer {
         }
     }
 
-    unsafe fn copy_desktop_texture(
+    unsafe fn ensure_gpu_ring_slot(&mut self, src_desc: &D3D11_TEXTURE2D_DESC) -> Option<ID3D11Texture2D> {
+        if self.ring_dims != (src_desc.Width, src_desc.Height) {
+            self.gpu_ring = Default::default();
+            self.ring_cursor = 0;
+            self.ring_dims = (src_desc.Width, src_desc.Height);
+        }
+
+        let slot_idx = self.ring_cursor % GPU_RING_SLOTS;
+        self.ring_cursor = self.ring_cursor.wrapping_add(1);
+
+        if self.gpu_ring[slot_idx].is_none() {
+            let mut desc = *src_desc;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags =
+                (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = 0;
+
+            let mut tex: Option<ID3D11Texture2D> = None;
+            if self
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .is_err()
+            {
+                desc.BindFlags = 0;
+                if self
+                    .device
+                    .CreateTexture2D(&desc, None, Some(&mut tex))
+                    .is_err()
+                {
+                    return None;
+                }
+            }
+            self.gpu_ring[slot_idx] = tex;
+        }
+
+        self.gpu_ring[slot_idx].clone()
+    }
+
+    unsafe fn capture_desktop_texture(
         &mut self,
         src_tex: &ID3D11Texture2D,
         captured_at: Instant,
@@ -246,63 +397,51 @@ impl DxgiCapturer {
         self.width = src_desc.Width;
         self.height = src_desc.Height;
 
-        let recreate_staging = match &self.staging_tex {
-            Some(existing) => {
-                let mut st_desc = D3D11_TEXTURE2D_DESC::default();
-                existing.GetDesc(&mut st_desc);
-                st_desc.Width != src_desc.Width || st_desc.Height != src_desc.Height
+        if let Some(ring_tex) = self.ensure_gpu_ring_slot(&src_desc) {
+            {
+                let _lock = D3d11LockGuard::acquire(&self.device);
+                let dst_res: ID3D11Resource = ring_tex.cast()?;
+                let src_res: ID3D11Resource = src_tex.cast()?;
+                self.context.CopyResource(&dst_res, &src_res);
             }
-            None => true,
-        };
-
-        if recreate_staging {
-            let mut st_desc = src_desc;
-            st_desc.Usage = D3D11_USAGE_STAGING;
-            st_desc.BindFlags = 0;
-            st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            st_desc.MiscFlags = 0;
-
-            let mut new_staging: Option<ID3D11Texture2D> = None;
-            self.device
-                .CreateTexture2D(&st_desc, None, Some(&mut new_staging))
-                .context("failed to allocate reusable D3D11 staging surface")?;
-            self.staging_tex = new_staging;
+            let gpu_handle = GpuDesktopTexture {
+                device: self.device.clone(),
+                context: self.context.clone(),
+                texture: ring_tex,
+                adapter_luid: self.adapter_luid,
+                staging_cache: self.staging_cache.clone(),
+            };
+            return Ok(CapturedDesktopFrame {
+                width: src_desc.Width,
+                height: src_desc.Height,
+                stride: (src_desc.Width as usize) * 4,
+                bgra_bytes: Bytes::new(),
+                gpu_texture: Some(gpu_handle),
+                captured_at,
+                timestamp_us,
+            });
         }
 
-        let staging = self.staging_tex.as_ref().expect("staging texture initialized");
-        let dst_res: ID3D11Resource = staging.cast()?;
-        let src_res: ID3D11Resource = src_tex.cast()?;
-        self.context.CopyResource(&dst_res, &src_res);
-
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        self.context
-            .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            .context("ID3D11DeviceContext::Map failed")?;
-
-        let tight_stride = (src_desc.Width as usize) * 4;
-        let row_pitch = mapped.RowPitch as usize;
-        let height = src_desc.Height as usize;
-        let mut tight_buf = BytesMut::with_capacity(tight_stride * height);
-
-        let base_ptr = mapped.pData as *const u8;
-        if row_pitch == tight_stride {
-            let total_slice = std::slice::from_raw_parts(base_ptr, tight_stride * height);
-            tight_buf.extend_from_slice(total_slice);
-        } else {
-            for row in 0..height {
-                let row_slice =
-                    std::slice::from_raw_parts(base_ptr.add(row * row_pitch), tight_stride);
-                tight_buf.extend_from_slice(row_slice);
-            }
-        }
-
-        self.context.Unmap(&dst_res, 0);
-
+        // Fallback if VRAM ring surface creation was refused by a software adapter.
+        let _lock = D3d11LockGuard::acquire(&self.device);
+        let mut cache = self
+            .staging_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let bgra_bytes = read_texture_to_cpu(
+            &self.device,
+            &self.context,
+            src_tex,
+            &mut cache,
+            src_desc.Width,
+            src_desc.Height,
+        )?;
         Ok(CapturedDesktopFrame {
             width: src_desc.Width,
             height: src_desc.Height,
-            stride: tight_stride,
-            bgra_bytes: tight_buf.freeze(),
+            stride: (src_desc.Width as usize) * 4,
+            bgra_bytes,
+            gpu_texture: None,
             captured_at,
             timestamp_us,
         })
@@ -433,6 +572,76 @@ impl DxgiCapturer {
             rgba_pixels: rgba,
         })
     }
+}
+
+unsafe fn read_texture_to_cpu(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    src_tex: &ID3D11Texture2D,
+    staging_slot: &mut Option<ID3D11Texture2D>,
+    width: u32,
+    height: u32,
+) -> anyhow::Result<Bytes> {
+    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+    src_tex.GetDesc(&mut src_desc);
+
+    let recreate_staging = match staging_slot {
+        Some(existing) => {
+            let mut st_desc = D3D11_TEXTURE2D_DESC::default();
+            existing.GetDesc(&mut st_desc);
+            st_desc.Width != src_desc.Width
+                || st_desc.Height != src_desc.Height
+                || st_desc.Format != src_desc.Format
+        }
+        None => true,
+    };
+
+    if recreate_staging {
+        let mut st_desc = src_desc;
+        st_desc.MipLevels = 1;
+        st_desc.ArraySize = 1;
+        st_desc.Usage = D3D11_USAGE_STAGING;
+        st_desc.BindFlags = 0;
+        st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        st_desc.MiscFlags = 0;
+
+        let mut new_staging: Option<ID3D11Texture2D> = None;
+        device
+            .CreateTexture2D(&st_desc, None, Some(&mut new_staging))
+            .context("failed to allocate reusable D3D11 staging surface")?;
+        *staging_slot = new_staging;
+    }
+
+    let staging = staging_slot.as_ref().expect("staging texture initialized");
+    let dst_res: ID3D11Resource = staging.cast()?;
+    let src_res: ID3D11Resource = src_tex.cast()?;
+    context.CopyResource(&dst_res, &src_res);
+
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    context
+        .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        .context("ID3D11DeviceContext::Map failed")?;
+
+    let w = width.min(src_desc.Width) as usize;
+    let h = height.min(src_desc.Height) as usize;
+    let tight_stride = w * 4;
+    let row_pitch = mapped.RowPitch as usize;
+    let mut tight_buf = BytesMut::with_capacity(tight_stride * h);
+
+    let base_ptr = mapped.pData as *const u8;
+    if row_pitch == tight_stride {
+        let total_slice = std::slice::from_raw_parts(base_ptr, tight_stride * h);
+        tight_buf.extend_from_slice(total_slice);
+    } else {
+        for row in 0..h {
+            let row_slice =
+                std::slice::from_raw_parts(base_ptr.add(row * row_pitch), tight_stride);
+            tight_buf.extend_from_slice(row_slice);
+        }
+    }
+
+    context.Unmap(&dst_res, 0);
+    Ok(tight_buf.freeze())
 }
 
 /// A local hardware cursor cannot invert the screen, so screen-inverting cursor pixels (the text

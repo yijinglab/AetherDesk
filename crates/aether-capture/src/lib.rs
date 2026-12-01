@@ -4,6 +4,9 @@ use std::time::Instant;
 #[cfg(target_os = "windows")]
 mod win_dxgi;
 
+#[cfg(target_os = "windows")]
+pub use win_dxgi::GpuDesktopTexture;
+
 #[derive(Debug, Clone)]
 pub struct CursorShapeData {
     pub shape_hash: [u8; 32],
@@ -28,8 +31,25 @@ pub struct CapturedDesktopFrame {
     pub height: u32,
     pub stride: usize,
     pub bgra_bytes: Bytes,
+    #[cfg(target_os = "windows")]
+    pub gpu_texture: Option<GpuDesktopTexture>,
     pub captured_at: Instant,
     pub timestamp_us: u64,
+}
+
+impl CapturedDesktopFrame {
+    /// Returns tightly packed CPU BGRA bytes (`width * height * 4`), performing a lazy D3D11
+    /// staging readback only when a CPU encoder (`YUV 4:4:4` tiles or `OpenH264`) needs them.
+    pub fn ensure_bgra_bytes(&mut self) -> anyhow::Result<&Bytes> {
+        #[cfg(target_os = "windows")]
+        if self.bgra_bytes.is_empty() {
+            if let Some(gpu) = &self.gpu_texture {
+                self.bgra_bytes = gpu.read_bgra_bytes(self.width, self.height)?;
+                self.stride = (self.width as usize) * 4;
+            }
+        }
+        Ok(&self.bgra_bytes)
+    }
 }
 
 #[derive(Debug, Clone)]
