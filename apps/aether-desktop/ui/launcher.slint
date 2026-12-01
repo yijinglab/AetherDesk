@@ -4,7 +4,7 @@ export component MainWindow inherits Window {
     title: "AetherDesk - Decentralized Low-Latency Remote Desktop";
     min-width: 760px;
     preferred-width: 780px;
-    preferred-height: 585px;
+    preferred-height: 625px;
     background: #0d1117;
 
     init => {
@@ -22,12 +22,14 @@ export component MainWindow inherits Window {
     in-out property <string> signal-url-input: "http://127.0.0.1:8440";
     in-out property <string> relay-url-input: "";
     in-out property <bool> yuv444-enabled: false;
-    // 0 = Auto (follow viewer window), 1 = 1080p, 2 = 1440p, 3 = 2160p
+    // 0 = Native (follow host), 1 = Auto (match window), 2 = 2160p, 3 = 1440p, 4 = 1080p, 5 = 720p
     in-out property <int> stream-resolution-index: 0;
+    // 0 = Fit Window (sharp), 1 = 100% (1:1 pixel), 2 = 150% Zoom, 3 = Stretch Fill
+    in-out property <int> display-scale-index: 0;
     in property <bool> local-signal-running: false;
 
     callback refresh-passcode();
-    callback connect-remote(string, string, bool, int);
+    callback connect-remote(string, string, bool, int, int);
     callback apply-signal-url(string, string);
     callback start-embedded-signal();
     callback disconnect-active-sharing();
@@ -206,12 +208,30 @@ export component MainWindow inherits Window {
                             text: "Stream Resolution";
                             font-size: 12px;
                             color: #8b949e;
+                            min-width: 108px;
                             vertical-alignment: center;
                         }
                         ComboBox {
                             horizontal-stretch: 1;
-                            model: ["Auto (match window)", "1080p (1K) 60fps", "1440p (2K) 60fps", "2160p (4K) 60fps"];
+                            model: ["Native (follow host)", "Auto (match window)", "2160p (4K) 60fps", "1440p (2K) 60fps", "1080p (1K) 60fps", "720p (HD) 60fps"];
                             current-index <=> root.stream-resolution-index;
+                        }
+                    }
+
+                    HorizontalBox {
+                        padding: 0px;
+                        spacing: 10px;
+                        Text {
+                            text: "Display Scaling";
+                            font-size: 12px;
+                            color: #8b949e;
+                            min-width: 108px;
+                            vertical-alignment: center;
+                        }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: ["Fit Window (sharp)", "100% (1:1 pixel)", "150% Zoom", "Stretch Fill"];
+                            current-index <=> root.display-scale-index;
                         }
                     }
 
@@ -228,7 +248,8 @@ export component MainWindow inherits Window {
                                 root.remote-target-input,
                                 root.remote-passcode-input,
                                 root.yuv444-enabled,
-                                root.stream-resolution-index
+                                root.stream-resolution-index,
+                                root.display-scale-index
                             );
                         }
                     }

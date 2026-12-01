@@ -251,7 +251,7 @@ fn main() -> anyhow::Result<()> {
     // 5. Connect to remote peer and open isolated DX12/GPU wgpu viewport process
     {
         let ui_weak = ui.as_weak();
-        ui.on_connect_remote(move |target, passcode, yuv444, resolution_index| {
+        ui.on_connect_remote(move |target, passcode, yuv444, resolution_index, scale_index| {
             let (sig_url, relay_url) = ui_weak
                 .upgrade()
                 .map(|w| {
@@ -274,6 +274,9 @@ fn main() -> anyhow::Result<()> {
                     relay_url,
                     yuv444,
                     resolution: aether_codec::StreamResolution::from_index(resolution_index)
+                        .as_str()
+                        .to_string(),
+                    scale: aether_render::DisplayScaleMode::from_index(scale_index)
                         .as_str()
                         .to_string(),
                 },
@@ -318,15 +321,50 @@ fn main() -> anyhow::Result<()> {
 
             // Give iroh 700ms to discover home relay and local sockets so direct ticket is populated
             tokio::time::sleep(Duration::from_millis(700)).await;
-            let ticket = node.export_direct_ticket();
+            let mut last_ticket = node.export_direct_ticket();
             let _ = node.publish_lease_once().await;
             *node_holder.write() = Some(node.clone());
 
             let ui_ready = ui_weak.clone();
+            let initial_ticket = last_ticket.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(w) = ui_ready.upgrade() {
-                    w.set_direct_ticket(ticket.into());
+                    w.set_direct_ticket(initial_ticket.into());
                     w.set_status_text("QUIC P2P Ready (TLS 1.3 + Hole Punching Active)".into());
+                }
+            });
+
+            // Periodically refresh direct_ticket in the UI as QAD/STUN finishes discovering WAN/relay addrs.
+            let node_ticket = node.clone();
+            let ui_ticket = ui_weak.clone();
+            tokio::spawn(async move {
+                for delay in [2_500u64, 3_500, 30_000] {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let next_ticket = node_ticket.export_direct_ticket();
+                    if next_ticket != last_ticket {
+                        last_ticket = next_ticket.clone();
+                        let ui_cb = ui_ticket.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_cb.upgrade() {
+                                w.set_direct_ticket(next_ticket.into());
+                            }
+                        });
+                    }
+                }
+                let mut interval = tokio::time::interval(Duration::from_secs(30));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let next_ticket = node_ticket.export_direct_ticket();
+                    if next_ticket != last_ticket {
+                        last_ticket = next_ticket.clone();
+                        let ui_cb = ui_ticket.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_cb.upgrade() {
+                                w.set_direct_ticket(next_ticket.into());
+                            }
+                        });
+                    }
                 }
             });
 

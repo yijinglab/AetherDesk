@@ -3,6 +3,7 @@
 // - Dual-plane NV12 (`R8Unorm` Y + `Rg8Unorm` interleaved UV, BT.601 & BT.709 Studio)
 // - Tri-plane I420 (`R8Unorm` Y/U/V, BT.601 & BT.709 Studio)
 // - Tri-plane YUV444 (`R8Unorm` Y/U/V, BT.709 Full)
+// - Optional luma contrast-adaptive sharpening (`params.sharpen > 0.0`) for crisp downscaling
 
 struct VertexOutput {
     @builtin(position) clip_pos: vec4<f32>,
@@ -19,8 +20,8 @@ struct PresentUniforms {
     origin_y: f32,
     size_x: f32,
     size_y: f32,
-    _pad1: u32,
-    _pad2: u32,
+    sharpen: f32,
+    _pad2: f32,
 };
 
 @group(0) @binding(0) var tex_y: texture_2d<f32>;
@@ -53,18 +54,30 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let u_raw = uv_sample.r;
     let v_raw = select(v_planar, uv_sample.g, params.color_mode >= 3u);
 
+    var y_val = y_raw;
+    if (params.sharpen > 0.0) {
+        let step = 1.0 / vec2<f32>(textureDimensions(tex_y));
+        let n = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(0.0, -step.y), 0.0).r;
+        let s = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(0.0, step.y), 0.0).r;
+        let e = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(step.x, 0.0), 0.0).r;
+        let w = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(-step.x, 0.0), 0.0).r;
+        let blur = (n + s + e + w) * 0.25;
+        let delta = clamp(y_raw - blur, -0.15, 0.15);
+        y_val = clamp(y_raw + params.sharpen * delta, 0.0, 1.0);
+    }
+
     if (params.color_mode == 2u) {
         // YUV444 BT.709 Full Range (0..255)
         let cb = u_raw - 0.5;
         let cr = v_raw - 0.5;
-        let r = y_raw + 1.5748 * cr;
-        let g = y_raw - 0.1873 * cb - 0.4681 * cr;
-        let b = y_raw + 1.8556 * cb;
+        let r = y_val + 1.5748 * cr;
+        let g = y_val - 0.1873 * cb - 0.4681 * cr;
+        let b = y_val + 1.8556 * cb;
         return vec4<f32>(clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
 
     // Studio Limited Range (Y: 16..235, UV: 16..240)
-    let y = (y_raw - (16.0 / 255.0)) * (255.0 / 219.0);
+    let y = (y_val - (16.0 / 255.0)) * (255.0 / 219.0);
     let cb = (u_raw - (128.0 / 255.0)) * (255.0 / 224.0);
     let cr = (v_raw - (128.0 / 255.0)) * (255.0 / 224.0);
 

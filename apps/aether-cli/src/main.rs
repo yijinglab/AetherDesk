@@ -8,7 +8,8 @@ use aether_proto::{
     CAP_CLIPBOARD_SYNC, CAP_FILE_TRANSFER,
 };
 use aether_render::{
-    build_viewport_loop, run_viewport_blocking, ViewportEvent, ViewportProxy, ViewportSinks,
+    build_viewport_loop, run_viewport_blocking, DisplayScaleMode, ViewportAction, ViewportEvent,
+    ViewportProxy, ViewportSinks,
 };
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
@@ -27,8 +28,8 @@ use tokio::sync::{
     Notify,
 };
 
-/// How long a file-transfer status line stays in the viewport title after its last update.
-const TRANSFER_NOTE_TTL: Duration = Duration::from_secs(8);
+/// How long a transient file-transfer or hotkey status line stays in the viewport title.
+const TRANSFER_NOTE_TTL: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Parser)]
 #[command(name = "aether-cli", about = "AetherDesk command-line viewer and diagnostics utility")]
@@ -56,15 +57,24 @@ enum Commands {
         passcode: String,
         #[arg(long, default_value_t = false)]
         yuv444: bool,
-        /// Stream resolution: auto (follow the window), 1080p/1k, 1440p/2k or 2160p/4k
-        #[arg(long, default_value = "auto", value_parser = parse_resolution)]
+        /// Stream resolution: native (follow host), auto (match window), 2160p/4k, 1440p/2k, 1080p/1k, or 720p
+        #[arg(long, default_value = "native", value_parser = parse_resolution)]
         resolution: StreamResolution,
+        /// Display scaling mode: fit, 100%, 150%, or stretch
+        #[arg(long, default_value = "fit", value_parser = parse_scale)]
+        scale: DisplayScaleMode,
     },
 }
 
 fn parse_resolution(raw: &str) -> Result<StreamResolution, String> {
-    StreamResolution::parse(raw)
-        .ok_or_else(|| format!("unknown resolution {raw:?}; use auto, 1080p, 1440p or 2160p"))
+    StreamResolution::parse(raw).ok_or_else(|| {
+        format!("unknown resolution {raw:?}; use native, auto, 2160p/4k, 1440p/2k, 1080p, or 720p")
+    })
+}
+
+fn parse_scale(raw: &str) -> Result<DisplayScaleMode, String> {
+    DisplayScaleMode::parse(raw)
+        .ok_or_else(|| format!("unknown scale {raw:?}; use fit, 100%, 150%, or stretch"))
 }
 
 /// Frame rate requested from the Host.
@@ -89,35 +99,86 @@ fn stream_control_messages(plan: StreamPlan, yuv444: bool) -> [ControlMessage; 2
     ]
 }
 
-/// With `auto` resolution, asks the Host for a new stream size whenever the viewport window is
-/// resized (debounced 400 ms), and only when the encoded size would actually change.
-async fn follow_viewport_size(
+/// Handles `Auto` window-resize debouncing (400 ms) and live hotkey actions (`Ctrl+Alt+R` / `Ctrl+Alt+S`).
+#[allow(clippy::too_many_arguments)]
+async fn drive_viewport_controls(
     mut size_rx: UnboundedReceiver<(u32, u32)>,
+    mut action_rx: UnboundedReceiver<ViewportAction>,
     out: UnboundedSender<ControlMessage>,
-    resolution: StreamResolution,
+    mut resolution: StreamResolution,
     host: (u32, u32),
     yuv444: bool,
     mut last: StreamPlan,
+    scale_label: Arc<Mutex<String>>,
+    hud_note: Arc<Mutex<Option<(String, Instant)>>>,
+    hud_notify: Arc<Notify>,
 ) {
-    if !resolution.follows_window() {
-        return;
-    }
-    while let Some(mut size) = size_rx.recv().await {
-        loop {
-            match tokio::time::timeout(Duration::from_millis(400), size_rx.recv()).await {
-                Ok(Some(next)) => size = next,
-                Ok(None) => return,
-                Err(_) => break,
+    let mut last_window: Option<(u32, u32)> = None;
+    let mut pending_resize: Option<tokio::time::Instant> = None;
+
+    loop {
+        let sleep_fut = async {
+            if let Some(deadline) = pending_resize {
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
             }
-        }
-        let plan = resolution.plan(host, Some(size), STREAM_FPS);
-        if plan.output == last.output {
-            continue;
-        }
-        last = plan;
-        for msg in stream_control_messages(plan, yuv444) {
-            if out.send(msg).is_err() {
-                return;
+        };
+
+        tokio::select! {
+            maybe_size = size_rx.recv() => {
+                let Some(size) = maybe_size else {
+                    break;
+                };
+                last_window = Some(size);
+                if resolution.follows_window() {
+                    pending_resize = Some(tokio::time::Instant::now() + Duration::from_millis(400));
+                }
+            }
+            _ = sleep_fut, if pending_resize.is_some() => {
+                pending_resize = None;
+                if resolution.follows_window() {
+                    let plan = resolution.plan(host, last_window, STREAM_FPS);
+                    if plan.output != last.output {
+                        last = plan;
+                        for msg in stream_control_messages(plan, yuv444) {
+                            if out.send(msg).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            maybe_action = action_rx.recv() => {
+                let Some(action) = maybe_action else {
+                    break;
+                };
+                match action {
+                    ViewportAction::CycleResolution => {
+                        resolution = resolution.next();
+                        pending_resize = None;
+                        let plan = resolution.plan(host, last_window, STREAM_FPS);
+                        last = plan;
+                        for msg in stream_control_messages(plan, yuv444) {
+                            if out.send(msg).is_err() {
+                                return;
+                            }
+                        }
+                        *hud_note.lock() = Some((
+                            format!("Res: {} ({}x{})", resolution.label(), plan.output.0, plan.output.1),
+                            Instant::now(),
+                        ));
+                        hud_notify.notify_one();
+                    }
+                    ViewportAction::ScaleChanged(mode) => {
+                        *scale_label.lock() = mode.short_label().to_string();
+                        *hud_note.lock() = Some((
+                            format!("Scale: {}", mode.short_label()),
+                            Instant::now(),
+                        ));
+                        hud_notify.notify_one();
+                    }
+                }
             }
         }
     }
@@ -126,10 +187,12 @@ async fn follow_viewport_size(
 /// Viewer-side inputs for the session's network tasks besides the session itself.
 struct ViewerStreamSetup {
     resolution: StreamResolution,
+    initial_scale: DisplayScaleMode,
     yuv444: bool,
     initial_plan: StreamPlan,
     file_rx: UnboundedReceiver<PathBuf>,
     size_rx: UnboundedReceiver<(u32, u32)>,
+    action_rx: UnboundedReceiver<ViewportAction>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -159,12 +222,14 @@ fn main() -> anyhow::Result<()> {
             passcode,
             yuv444,
             resolution,
+            scale,
         } => {
             let short_label = summarize_target_label(&target);
             let (event_loop, proxy) = build_viewport_loop()?;
             let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
             let (file_tx, file_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
             let (size_tx, size_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
+            let (action_tx, action_rx) = tokio::sync::mpsc::unbounded_channel::<ViewportAction>();
 
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -192,10 +257,12 @@ fn main() -> anyhow::Result<()> {
 
             let setup = ViewerStreamSetup {
                 resolution,
+                initial_scale: scale,
                 yuv444,
                 initial_plan,
                 file_rx,
                 size_rx,
+                action_rx,
             };
             rt.spawn(drive_viewer_network(session, proxy, input_rx, setup));
             run_viewport_blocking(
@@ -207,6 +274,8 @@ fn main() -> anyhow::Result<()> {
                     input: input_tx,
                     dropped_files: Some(file_tx),
                     surface_size: Some(size_tx),
+                    actions: Some(action_tx),
+                    initial_scale: scale,
                 },
             )?;
             Ok(())
@@ -226,11 +295,18 @@ async fn drive_viewer_network(
     let conn_dgram = session.conn.clone();
     let conn_reliable = session.conn.clone();
     let conn_files = session.conn.clone();
+    let conn_hud = session.conn.clone();
     let proxy_decode = proxy.clone();
     let proxy_stats = proxy.clone();
     let mut ctrl_tx = session.ctrl_tx;
     let (ctrl_out_tx, mut ctrl_out_rx) = tokio::sync::mpsc::unbounded_channel::<ControlMessage>();
     let transfer_note = Arc::new(Mutex::new(None::<(String, Instant)>));
+    let scale_label = Arc::new(Mutex::new(setup.initial_scale.short_label().to_string()));
+    let video_dims = Arc::new(Mutex::new((
+        setup.initial_plan.output.0,
+        setup.initial_plan.output.1,
+    )));
+    let hud_notify = Arc::new(Notify::new());
 
     // Two-way text clipboard sync: local changes go out on BiStream #0, remote text is applied locally.
     let clipboard = if (granted_caps & CAP_CLIPBOARD_SYNC) != 0 {
@@ -248,14 +324,18 @@ async fn drive_viewer_network(
         None
     };
 
-    // Auto resolution: keep the stream at the viewport window size.
-    let viewport_task = tokio::spawn(follow_viewport_size(
+    // Window resize tracking (`Auto`) and live viewport hotkeys (`Ctrl+Alt+R` / `Ctrl+Alt+S`).
+    let viewport_task = tokio::spawn(drive_viewport_controls(
         setup.size_rx,
+        setup.action_rx,
         ctrl_out_tx.clone(),
         setup.resolution,
         (session.desktop_width, session.desktop_height),
         setup.yuv444,
         setup.initial_plan,
+        scale_label.clone(),
+        transfer_note.clone(),
+        hud_notify.clone(),
     ));
 
     // Files dropped onto the viewport window are uploaded to the Host one at a time.
@@ -281,6 +361,7 @@ async fn drive_viewer_network(
     let ack_seq_decode = highest_acked_seq.clone();
     let pli_decode = need_pli_keyframe.clone();
     let notify_decode = ack_notify.clone();
+    let dims_decode = video_dims.clone();
     let decoder_label = Arc::new(Mutex::new(String::new()));
     let decoder_label_hud = decoder_label.clone();
     let decode_task = tokio::spawn(async move {
@@ -290,14 +371,12 @@ async fn drive_viewer_network(
         let mut pending: BTreeMap<u32, (Bytes, Instant)> = BTreeMap::new();
         let mut flush_interval = tokio::time::interval(Duration::from_millis(20));
 
-        // Feeds one packet to the decoder and reports whether it was consumed. A packet consumed
-        // without a picture (e.g. a hardware decoder still warming up) counts as decoded so the
-        // reorder logic does not stall; a decode error asks the Host for a keyframe.
         let ack_one = ack_seq_decode.clone();
         let fps_one = fps_for_decode.clone();
         let proxy_one = proxy_decode.clone();
         let pli_one = pli_decode.clone();
         let notify_one = notify_decode.clone();
+        let dims_one = dims_decode.clone();
         let decode_one = move |decoder: &mut ScreenDecoder,
                                seq: u32,
                                payload: &[u8],
@@ -307,6 +386,7 @@ async fn drive_viewer_network(
                 Ok(planes) => {
                     ack_one.fetch_max(seq, Ordering::Relaxed);
                     if let Some(planes) = planes {
+                        *dims_one.lock() = (planes.width, planes.height);
                         fps_one.fetch_add(1, Ordering::Relaxed);
                         let _ = proxy_one.send_event(ViewportEvent::PresentFrame(planes));
                     }
@@ -445,7 +525,7 @@ async fn drive_viewer_network(
         }
     });
 
-    // 3. Fast credit-ACK sender + 1Hz Ping/Pong RTT & HUD telemetry updater
+    // 3. Fast credit-ACK sender + 1Hz Direct/Relay RTT & HUD telemetry updater
     let ack_seq_fb = highest_acked_seq.clone();
     let loss_fb = loss_permille_shared.clone();
     let qdelay_fb = queue_delay_shared.clone();
@@ -454,6 +534,9 @@ async fn drive_viewer_network(
     let fps_fb = fps_counter.clone();
     let rtt_fb = latest_rtt_us.clone();
     let note_fb = transfer_note.clone();
+    let dims_fb = video_dims.clone();
+    let scale_fb = scale_label.clone();
+    let hud_wake = hud_notify.clone();
     let feedback_task = tokio::spawn(async move {
         let _ = aether_net::write_control_msg(
             &mut ctrl_tx,
@@ -465,6 +548,38 @@ async fn drive_viewer_network(
 
         let mut hud_interval = tokio::time::interval(Duration::from_secs(1));
         hud_interval.tick().await;
+        let mut last_fps = 0u32;
+
+        let emit_hud = |fps: u32| {
+            let loss_pct = (loss_fb.load(Ordering::Relaxed) as f32) / 10.0;
+            let path_str = match aether_net::active_path_stats(&conn_hud) {
+                Some(p) => format!("{} {:.1}ms", p.mode_label, p.rtt.as_secs_f32() * 1000.0),
+                None => {
+                    let rtt_ms = (rtt_fb.load(Ordering::Relaxed) as f32) / 1000.0;
+                    if rtt_ms > 0.05 {
+                        format!("RTT {rtt_ms:.1}ms")
+                    } else {
+                        "Connecting".into()
+                    }
+                }
+            };
+            let (vw, vh) = *dims_fb.lock();
+            let scale_str = scale_fb.lock().clone();
+            let mut hud =
+                format!("{path_str} | {vw}x{vh} [{scale_str}] | {fps} FPS | Loss {loss_pct:.1}%");
+            let decoder_name = decoder_label_hud.lock().clone();
+            if !decoder_name.is_empty() {
+                hud.push_str(" | ");
+                hud.push_str(&decoder_name);
+            }
+            if let Some((note, at)) = note_fb.lock().as_ref() {
+                if at.elapsed() < TRANSFER_NOTE_TTL {
+                    hud.push_str(" | ");
+                    hud.push_str(note);
+                }
+            }
+            let _ = proxy_stats.send_event(ViewportEvent::UpdateTitleStats(hud));
+        };
 
         loop {
             tokio::select! {
@@ -485,6 +600,9 @@ async fn drive_viewer_network(
                         break;
                     }
                 }
+                _ = hud_wake.notified() => {
+                    emit_hud(last_fps);
+                }
                 _ = hud_interval.tick() => {
                     let now_us = epoch.elapsed().as_micros() as u64;
                     let _ = aether_net::write_control_msg(
@@ -504,27 +622,8 @@ async fn drive_viewer_network(
                         break;
                     }
 
-                    let fps = fps_fb.swap(0, Ordering::Relaxed);
-                    let loss_pct = (loss_fb.load(Ordering::Relaxed) as f32) / 10.0;
-                    let rtt_ms = (rtt_fb.load(Ordering::Relaxed) as f32) / 1000.0;
-                    let hud = if rtt_ms > 0.05 {
-                        format!("{fps} FPS | RTT {rtt_ms:.1}ms | Loss {loss_pct:.1}%")
-                    } else {
-                        format!("{fps} FPS | Loss {loss_pct:.1}%")
-                    };
-                    let decoder_name = decoder_label_hud.lock().clone();
-                    let hud = if decoder_name.is_empty() {
-                        hud
-                    } else {
-                        format!("{hud} | {decoder_name}")
-                    };
-                    let hud = match note_fb.lock().as_ref() {
-                        Some((note, at)) if at.elapsed() < TRANSFER_NOTE_TTL => {
-                            format!("{hud} | {note}")
-                        }
-                        _ => hud,
-                    };
-                    let _ = proxy_stats.send_event(ViewportEvent::UpdateTitleStats(hud));
+                    last_fps = fps_fb.swap(0, Ordering::Relaxed);
+                    emit_hud(last_fps);
                 }
             }
         }

@@ -10,8 +10,78 @@ use winit::{
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size},
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
-    window::{CursorIcon, CustomCursor, Window, WindowId},
+    keyboard::{KeyCode, ModifiersState, PhysicalKey},
+    window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId},
 };
+
+/// How the remote video picture is scaled and positioned inside the local viewport window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DisplayScaleMode {
+    /// Preserve aspect ratio and fit inside the window (sharpened when downscaled, nearest at integer multiples).
+    #[default]
+    Fit,
+    /// Show at exact 1:1 physical pixel size (`100%`), panning with the cursor when larger than the window.
+    Original100,
+    /// Show at `150%` magnification, panning with the cursor when larger than the window.
+    Zoom150,
+    /// Stretch to fill the entire viewport surface.
+    Stretch,
+}
+
+impl DisplayScaleMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "fit" | "aspect" => Some(Self::Fit),
+            "100" | "100%" | "1:1" | "original" | "1x" => Some(Self::Original100),
+            "150" | "150%" | "1.5x" | "zoom" => Some(Self::Zoom150),
+            "stretch" | "fill" => Some(Self::Stretch),
+            _ => None,
+        }
+    }
+
+    pub fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Original100,
+            2 => Self::Zoom150,
+            3 => Self::Stretch,
+            _ => Self::Fit,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fit => "fit",
+            Self::Original100 => "100%",
+            Self::Zoom150 => "150%",
+            Self::Stretch => "stretch",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Fit => "Fit",
+            Self::Original100 => "100%",
+            Self::Zoom150 => "150%",
+            Self::Stretch => "Stretch",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Fit => Self::Original100,
+            Self::Original100 => Self::Zoom150,
+            Self::Zoom150 => Self::Stretch,
+            Self::Stretch => Self::Fit,
+        }
+    }
+}
+
+/// Interactive actions triggered inside the viewport window (hotkeys) for the network worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewportAction {
+    CycleResolution,
+    ScaleChanged(DisplayScaleMode),
+}
 
 #[derive(Debug, Clone)]
 pub enum ViewportEvent {
@@ -37,8 +107,9 @@ struct PresentUniforms {
     origin_y: f32,
     size_x: f32,
     size_y: f32,
-    _pad1: u32,
-    _pad2: u32,
+    /// Luma sharpening strength when downscaling (0.0 disables).
+    sharpen: f32,
+    _pad2: f32,
 }
 
 /// Where the remote picture is drawn inside the window surface, in whole physical pixels.
@@ -51,6 +122,7 @@ struct PresentRect {
     /// The picture is shown at an exact whole-number scale (1x, 2x, ...), so nearest sampling
     /// gives a pixel-exact, sharp image.
     integer_scale: bool,
+    sharpen: f32,
 }
 
 struct GpuVideoState {
@@ -74,11 +146,19 @@ struct GpuVideoState {
     video_height: u32,
     chroma: ChromaMode,
     bt709: bool,
+    scale_mode: DisplayScaleMode,
+    pan_x: f64,
+    pan_y: f64,
     has_first_frame: bool,
 }
 
 impl GpuVideoState {
-    fn new(window: Arc<Window>, initial_w: u32, initial_h: u32) -> anyhow::Result<Self> {
+    fn new(
+        window: Arc<Window>,
+        initial_w: u32,
+        initial_h: u32,
+        scale_mode: DisplayScaleMode,
+    ) -> anyhow::Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
             ..Default::default()
@@ -239,6 +319,9 @@ impl GpuVideoState {
             vh,
             ChromaMode::Nv12,
             true,
+            scale_mode,
+            0.0,
+            0.0,
         );
 
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -278,6 +361,9 @@ impl GpuVideoState {
             video_height: vh,
             chroma: ChromaMode::Nv12,
             bt709: true,
+            scale_mode,
+            pan_x: 0.0,
+            pan_y: 0.0,
             has_first_frame: false,
         })
     }
@@ -380,12 +466,32 @@ impl GpuVideoState {
     }
 
     fn present_rect(&self) -> PresentRect {
-        compute_present_rect(
+        compute_present_rect_with_scale(
             self.surface_config.width,
             self.surface_config.height,
             self.video_width,
             self.video_height,
+            self.scale_mode,
+            self.pan_x,
+            self.pan_y,
         )
+    }
+
+    fn set_scale_mode(&mut self, mode: DisplayScaleMode) {
+        self.scale_mode = mode;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.refresh_uniforms();
+        self.render_current();
+    }
+
+    fn set_pan(&mut self, pan_x: f64, pan_y: f64) {
+        if (pan_x - self.pan_x).abs() > 0.5 || (pan_y - self.pan_y).abs() > 0.5 {
+            self.pan_x = pan_x;
+            self.pan_y = pan_y;
+            self.refresh_uniforms();
+            self.render_current();
+        }
     }
 
     fn refresh_uniforms(&mut self) {
@@ -396,6 +502,9 @@ impl GpuVideoState {
             self.video_height,
             self.chroma,
             self.bt709,
+            self.scale_mode,
+            self.pan_x,
+            self.pan_y,
         );
         self.use_nearest = rect.integer_scale;
         self.queue
@@ -610,29 +719,98 @@ fn write_plane(
     );
 }
 
-/// Fits the remote picture inside the surface, keeping its aspect ratio, on whole physical pixels.
-/// When the fit scale is within 0.1% of a whole number (1x, 2x, ...) it is snapped to it so the
-/// picture can be drawn pixel-exact with nearest sampling.
-fn compute_present_rect(surf_w: u32, surf_h: u32, vid_w: u32, vid_h: u32) -> PresentRect {
+/// Computes the destination rectangle for the remote picture inside the surface according to
+/// [`DisplayScaleMode`] and optional pan offsets.
+fn compute_present_rect_with_scale(
+    surf_w: u32,
+    surf_h: u32,
+    vid_w: u32,
+    vid_h: u32,
+    scale_mode: DisplayScaleMode,
+    pan_x: f64,
+    pan_y: f64,
+) -> PresentRect {
     let sw = f64::from(surf_w.max(1));
     let sh = f64::from(surf_h.max(1));
     let vw = f64::from(vid_w.max(1));
     let vh = f64::from(vid_h.max(1));
-    let fit = (sw / vw).min(sh / vh);
-    let whole = fit.round();
-    let integer_scale = whole >= 1.0 && (fit - whole).abs() <= whole * 1e-3;
-    let scale = if integer_scale { whole } else { fit };
-    let w = (vw * scale).round().clamp(1.0, sw);
-    let h = (vh * scale).round().clamp(1.0, sh);
-    PresentRect {
-        x: ((sw - w) / 2.0).floor(),
-        y: ((sh - h) / 2.0).floor(),
-        w,
-        h,
-        integer_scale,
+
+    match scale_mode {
+        DisplayScaleMode::Fit => {
+            let fit = (sw / vw).min(sh / vh);
+            let whole = fit.round();
+            let integer_scale = whole >= 1.0 && (fit - whole).abs() <= whole * 1e-3;
+            let scale = if integer_scale { whole } else { fit };
+            let w = (vw * scale).round().clamp(1.0, sw);
+            let h = (vh * scale).round().clamp(1.0, sh);
+            let downscaled = w < vw * 0.99 || h < vh * 0.99;
+            PresentRect {
+                x: ((sw - w) / 2.0).floor(),
+                y: ((sh - h) / 2.0).floor(),
+                w,
+                h,
+                integer_scale,
+                sharpen: if downscaled { 0.35 } else { 0.0 },
+            }
+        }
+        DisplayScaleMode::Original100 => {
+            let x = if vw > sw {
+                -pan_x.clamp(0.0, vw - sw).round()
+            } else {
+                ((sw - vw) / 2.0).floor()
+            };
+            let y = if vh > sh {
+                -pan_y.clamp(0.0, vh - sh).round()
+            } else {
+                ((sh - vh) / 2.0).floor()
+            };
+            PresentRect {
+                x,
+                y,
+                w: vw,
+                h: vh,
+                integer_scale: true,
+                sharpen: 0.0,
+            }
+        }
+        DisplayScaleMode::Zoom150 => {
+            let w = (vw * 1.5).round();
+            let h = (vh * 1.5).round();
+            let x = if w > sw {
+                -pan_x.clamp(0.0, w - sw).round()
+            } else {
+                ((sw - w) / 2.0).floor()
+            };
+            let y = if h > sh {
+                -pan_y.clamp(0.0, h - sh).round()
+            } else {
+                ((sh - h) / 2.0).floor()
+            };
+            PresentRect {
+                x,
+                y,
+                w,
+                h,
+                integer_scale: false,
+                sharpen: 0.0,
+            }
+        }
+        DisplayScaleMode::Stretch => {
+            let exact_1x = (sw - vw).abs() < 0.5 && (sh - vh).abs() < 0.5;
+            let downscaled = sw < vw * 0.99 || sh < vh * 0.99;
+            PresentRect {
+                x: 0.0,
+                y: 0.0,
+                w: sw,
+                h: sh,
+                integer_scale: exact_1x,
+                sharpen: if downscaled { 0.35 } else { 0.0 },
+            }
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_present_uniforms(
     surf_w: u32,
     surf_h: u32,
@@ -640,8 +818,13 @@ fn compute_present_uniforms(
     vid_h: u32,
     chroma: ChromaMode,
     bt709: bool,
+    scale_mode: DisplayScaleMode,
+    pan_x: f64,
+    pan_y: f64,
 ) -> (PresentUniforms, PresentRect) {
-    let rect = compute_present_rect(surf_w, surf_h, vid_w, vid_h);
+    let rect = compute_present_rect_with_scale(
+        surf_w, surf_h, vid_w, vid_h, scale_mode, pan_x, pan_y,
+    );
     let sw = f64::from(surf_w.max(1));
     let sh = f64::from(surf_h.max(1));
     let color_mode = match (chroma, bt709) {
@@ -658,8 +841,8 @@ fn compute_present_uniforms(
         origin_y: (rect.y / sh) as f32,
         size_x: (rect.w / sw) as f32,
         size_y: (rect.h / sh) as f32,
-        _pad1: 0,
-        _pad2: 0,
+        sharpen: rect.sharpen,
+        _pad2: 0.0,
     };
     (uniforms, rect)
 }
@@ -677,13 +860,10 @@ struct CachedRemoteCursor {
 /// using bilinear filtering so high-DPI 4K host cursors never appear oversized on lower-resolution viewers.
 fn scale_cursor_proportional(
     src: &CachedRemoteCursor,
-    surf_w: u32,
-    surf_h: u32,
-    vid_w: u32,
-    vid_h: u32,
+    rendered_vid_h: f32,
+    host_h: u32,
 ) -> (Vec<u8>, u16, u16, u16, u16) {
-    let rendered_vid_h = compute_present_rect(surf_w, surf_h, vid_w, vid_h).h as f32;
-    let scale = (rendered_vid_h / (vid_h.max(1) as f32)).clamp(0.20, 2.0);
+    let scale = (rendered_vid_h / (host_h.max(1) as f32)).clamp(0.20, 2.0);
 
     if (scale - 1.0).abs() < 0.06 {
         return (
@@ -744,10 +924,12 @@ struct ViewportApp {
     window_title_prefix: String,
     initial_w: u32,
     initial_h: u32,
+    scale_mode: DisplayScaleMode,
     gpu: Option<GpuVideoState>,
     input_tx: UnboundedSender<InputEvent>,
     file_drop_tx: Option<UnboundedSender<PathBuf>>,
     surface_size_tx: Option<UnboundedSender<(u32, u32)>>,
+    action_tx: Option<UnboundedSender<ViewportAction>>,
     last_norm_pos: (u16, u16),
     cached_cursor: Option<CachedRemoteCursor>,
     /// Whether the local pointer is over the remote picture (not the letterbox bars or outside).
@@ -756,6 +938,7 @@ struct ViewportApp {
     forwarded_buttons: u8,
     /// Keys `(scan_code, extended)` whose press was forwarded and not yet released.
     held_keys: Vec<(u16, bool)>,
+    modifiers: ModifiersState,
 }
 
 fn button_bit(kind: MouseButtonKind) -> u8 {
@@ -861,17 +1044,9 @@ impl ViewportApp {
         let (Some(gpu), Some(cur)) = (&self.gpu, &self.cached_cursor) else {
             return;
         };
-        // Use the host's physical desktop dimensions (`initial_w`/`initial_h`) as denominator
-        // so 2x downsampled H.264 streams on 2K/4K hosts still scale high-DPI cursors accurately.
-        let ref_w = self.initial_w.max(gpu.video_width);
-        let ref_h = self.initial_h.max(gpu.video_height);
-        let (rgba, w, h, hx, hy) = scale_cursor_proportional(
-            cur,
-            gpu.surface_config.width,
-            gpu.surface_config.height,
-            ref_w,
-            ref_h,
-        );
+        let host_h = self.initial_h.max(gpu.video_height);
+        let rendered_h = gpu.present_rect().h as f32;
+        let (rgba, w, h, hx, hy) = scale_cursor_proportional(cur, rendered_h, host_h);
         if let Ok(src) = CustomCursor::from_rgba(rgba, w, h, hx, hy) {
             let hw_cursor = event_loop.create_custom_cursor(src);
             gpu.window.set_cursor(hw_cursor);
@@ -891,7 +1066,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
         match event_loop.create_window(attrs) {
             Ok(win) => {
                 let win_arc = Arc::new(win);
-                match GpuVideoState::new(win_arc, self.initial_w, self.initial_h) {
+                match GpuVideoState::new(win_arc, self.initial_w, self.initial_h, self.scale_mode) {
                     Ok(state) => {
                         let size = state.window.inner_size();
                         self.gpu = Some(state);
@@ -985,7 +1160,31 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     gpu.render_current();
                 }
             }
+            WindowEvent::ModifiersChanged(new_mods) => {
+                self.modifiers = new_mods.state();
+            }
             WindowEvent::CursorMoved { position, .. } => {
+                if let Some(gpu) = &mut self.gpu {
+                    if matches!(
+                        gpu.scale_mode,
+                        DisplayScaleMode::Original100 | DisplayScaleMode::Zoom150
+                    ) {
+                        let rect = gpu.present_rect();
+                        let sw = f64::from(gpu.surface_config.width.max(1));
+                        let sh = f64::from(gpu.surface_config.height.max(1));
+                        let pan_x = if rect.w > sw {
+                            (position.x / sw).clamp(0.0, 1.0) * (rect.w - sw)
+                        } else {
+                            0.0
+                        };
+                        let pan_y = if rect.h > sh {
+                            (position.y / sh).clamp(0.0, 1.0) * (rect.h - sh)
+                        } else {
+                            0.0
+                        };
+                        gpu.set_pan(pan_x, pan_y);
+                    }
+                }
                 let Some(((nx, ny), inside)) =
                     self.gpu.as_ref().map(|g| g.map_window_pos_to_norm(position))
                 else {
@@ -1071,6 +1270,46 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 if event.repeat {
                     return;
                 }
+                // Local viewport hotkeys: Ctrl+Alt+S (scale), Ctrl+Alt+R (resolution), Ctrl+Alt+F (fullscreen).
+                if event.state == ElementState::Pressed
+                    && self.modifiers.control_key()
+                    && self.modifiers.alt_key()
+                {
+                    match event.physical_key {
+                        PhysicalKey::Code(KeyCode::KeyS) => {
+                            self.release_forwarded_input();
+                            self.scale_mode = self.scale_mode.next();
+                            if let Some(gpu) = &mut self.gpu {
+                                gpu.set_scale_mode(self.scale_mode);
+                            }
+                            self.apply_scaled_cursor(event_loop);
+                            if let Some(tx) = &self.action_tx {
+                                let _ = tx.send(ViewportAction::ScaleChanged(self.scale_mode));
+                            }
+                            return;
+                        }
+                        PhysicalKey::Code(KeyCode::KeyR) => {
+                            self.release_forwarded_input();
+                            if let Some(tx) = &self.action_tx {
+                                let _ = tx.send(ViewportAction::CycleResolution);
+                            }
+                            return;
+                        }
+                        PhysicalKey::Code(KeyCode::KeyF) => {
+                            self.release_forwarded_input();
+                            if let Some(gpu) = &self.gpu {
+                                if gpu.window.fullscreen().is_some() {
+                                    gpu.window.set_fullscreen(None);
+                                } else {
+                                    gpu.window
+                                        .set_fullscreen(Some(Fullscreen::Borderless(None)));
+                                }
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 {
                     use winit::platform::scancode::PhysicalKeyExtScancode;
@@ -1130,6 +1369,10 @@ pub struct ViewportSinks {
     pub dropped_files: Option<UnboundedSender<PathBuf>>,
     /// Window surface size in physical pixels, sent when the window opens and after every resize.
     pub surface_size: Option<UnboundedSender<(u32, u32)>>,
+    /// Live hotkey actions triggered from the viewport (`Ctrl+Alt+R`, `Ctrl+Alt+S`).
+    pub actions: Option<UnboundedSender<ViewportAction>>,
+    /// Initial display scaling mode selected in Launcher / CLI.
+    pub initial_scale: DisplayScaleMode,
 }
 
 /// Runs the viewport window on the current thread. `initial_w` / `initial_h` are the Host desktop
@@ -1145,15 +1388,18 @@ pub fn run_viewport_blocking(
         window_title_prefix: title_prefix,
         initial_w,
         initial_h,
+        scale_mode: sinks.initial_scale,
         gpu: None,
         input_tx: sinks.input,
         file_drop_tx: sinks.dropped_files,
         surface_size_tx: sinks.surface_size,
+        action_tx: sinks.actions,
         last_norm_pos: (32768, 32768),
         cached_cursor: None,
         cursor_in_video: false,
         forwarded_buttons: 0,
         held_keys: Vec::new(),
+        modifiers: ModifiersState::empty(),
     };
     event_loop.run_app(&mut app)?;
     Ok(())

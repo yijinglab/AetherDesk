@@ -119,8 +119,8 @@ pub struct DecodedYuvPlanes {
     pub v_plane: Vec<u8>,
 }
 
-/// Default H.264 output limit used until the Viewer reports its preferred stream size.
-pub const DEFAULT_MAX_OUTPUT: (u32, u32) = (1920, 1080);
+/// Default H.264 output limit: follows the Host's native resolution up to [`MAX_STREAM_DIMS`].
+pub const DEFAULT_MAX_OUTPUT: (u32, u32) = MAX_STREAM_DIMS;
 /// Largest H.264 output the encoder produces (fits H.264 level 5.1).
 pub const MAX_STREAM_DIMS: (u32, u32) = (4096, 2304);
 
@@ -143,45 +143,79 @@ pub fn fit_within(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) 
 /// Viewer-selected stream resolution policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StreamResolution {
-    /// Follow the Viewer window size so the stream is shown 1:1 (capped at [`MAX_STREAM_DIMS`]).
+    /// Follow the Host desktop's native resolution (up to [`MAX_STREAM_DIMS`], never upscales).
     #[default]
+    Native,
+    /// Follow the Viewer window size so the stream is encoded 1:1 to the viewport.
     Auto,
-    /// At most 1920x1080 ("1K").
-    Fixed1080p,
-    /// At most 2560x1440 ("2K").
-    Fixed1440p,
     /// At most 3840x2160 ("4K").
     Fixed2160p,
+    /// At most 2560x1440 ("2K").
+    Fixed1440p,
+    /// At most 1920x1080 ("1K").
+    Fixed1080p,
+    /// At most 1280x720 ("720p").
+    Fixed720p,
 }
 
 impl StreamResolution {
-    /// Parses `auto`, `1080p`/`1k`, `1440p`/`2k`, `2160p`/`4k` (case-insensitive).
+    /// Parses `native`/`host`, `auto`/`window`, `2160p`/`4k`, `1440p`/`2k`, `1080p`/`1k`, `720p`/`hd`.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "auto" => Some(Self::Auto),
-            "1080" | "1080p" | "1k" | "fhd" => Some(Self::Fixed1080p),
-            "1440" | "1440p" | "2k" | "qhd" => Some(Self::Fixed1440p),
+            "" | "native" | "host" | "original" => Some(Self::Native),
+            "auto" | "window" => Some(Self::Auto),
             "2160" | "2160p" | "4k" | "uhd" => Some(Self::Fixed2160p),
+            "1440" | "1440p" | "2k" | "qhd" => Some(Self::Fixed1440p),
+            "1080" | "1080p" | "1k" | "fhd" => Some(Self::Fixed1080p),
+            "720" | "720p" | "hd" => Some(Self::Fixed720p),
             _ => None,
         }
     }
 
-    /// Maps the launcher combo box index (Auto, 1080p, 1440p, 2160p) to a policy.
+    /// Maps the launcher combo box index (Native, Auto, 4K, 2K, 1080p, 720p) to a policy.
     pub fn from_index(index: i32) -> Self {
         match index {
-            1 => Self::Fixed1080p,
-            2 => Self::Fixed1440p,
-            3 => Self::Fixed2160p,
-            _ => Self::Auto,
+            1 => Self::Auto,
+            2 => Self::Fixed2160p,
+            3 => Self::Fixed1440p,
+            4 => Self::Fixed1080p,
+            5 => Self::Fixed720p,
+            _ => Self::Native,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Native => "native",
             Self::Auto => "auto",
-            Self::Fixed1080p => "1080p",
-            Self::Fixed1440p => "1440p",
             Self::Fixed2160p => "2160p",
+            Self::Fixed1440p => "1440p",
+            Self::Fixed1080p => "1080p",
+            Self::Fixed720p => "720p",
+        }
+    }
+
+    /// Concise display label for title-bar HUD and hotkey notices.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native => "Native",
+            Self::Auto => "Auto",
+            Self::Fixed2160p => "4K",
+            Self::Fixed1440p => "2K",
+            Self::Fixed1080p => "1080p",
+            Self::Fixed720p => "720p",
+        }
+    }
+
+    /// Cycles to the next resolution preset (`Ctrl+Alt+R` hotkey).
+    pub fn next(self) -> Self {
+        match self {
+            Self::Native => Self::Auto,
+            Self::Auto => Self::Fixed2160p,
+            Self::Fixed2160p => Self::Fixed1440p,
+            Self::Fixed1440p => Self::Fixed1080p,
+            Self::Fixed1080p => Self::Fixed720p,
+            Self::Fixed720p => Self::Native,
         }
     }
 
@@ -193,23 +227,27 @@ impl StreamResolution {
     /// Stream size limit for a Viewer window of `window` physical pixels.
     pub fn max_output(self, window: (u32, u32)) -> (u32, u32) {
         match self {
+            Self::Native => MAX_STREAM_DIMS,
             Self::Auto => (
                 window.0.clamp(320, MAX_STREAM_DIMS.0),
                 window.1.clamp(180, MAX_STREAM_DIMS.1),
             ),
-            Self::Fixed1080p => (1920, 1080),
-            Self::Fixed1440p => (2560, 1440),
             Self::Fixed2160p => (3840, 2160),
+            Self::Fixed1440p => (2560, 1440),
+            Self::Fixed1080p => (1920, 1080),
+            Self::Fixed720p => (1280, 720),
         }
     }
 
     /// Works out the stream limit, the resulting stream size for a `host` desktop, and a starting
     /// bitrate. `window` is the Viewer surface size if already known (`Auto` uses 1080p until then).
     pub fn plan(self, host: (u32, u32), window: Option<(u32, u32)>, fps: u8) -> StreamPlan {
+        const AUTO_INITIAL_MAX: (u32, u32) = (1920, 1080);
         let max_output = match (self, window) {
-            (Self::Auto, None) => DEFAULT_MAX_OUTPUT,
+            (Self::Native, _) => MAX_STREAM_DIMS,
+            (Self::Auto, None) => AUTO_INITIAL_MAX,
             (_, Some(win)) => self.max_output(win),
-            (_, None) => self.max_output(DEFAULT_MAX_OUTPUT),
+            (_, None) => self.max_output(AUTO_INITIAL_MAX),
         };
         let output = fit_within(host.0, host.1, max_output.0, max_output.1);
         StreamPlan {
@@ -1368,17 +1406,30 @@ mod tests {
 
     #[test]
     fn test_stream_resolution_presets_and_bitrate() {
+        assert_eq!(StreamResolution::default(), StreamResolution::Native);
+        assert_eq!(StreamResolution::parse(""), Some(StreamResolution::Native));
+        assert_eq!(StreamResolution::parse("native"), Some(StreamResolution::Native));
         assert_eq!(StreamResolution::parse("4K"), Some(StreamResolution::Fixed2160p));
         assert_eq!(StreamResolution::parse("2k"), Some(StreamResolution::Fixed1440p));
         assert_eq!(StreamResolution::parse("1080p"), Some(StreamResolution::Fixed1080p));
+        assert_eq!(StreamResolution::parse("720p"), Some(StreamResolution::Fixed720p));
         assert_eq!(StreamResolution::parse("auto"), Some(StreamResolution::Auto));
         assert_eq!(StreamResolution::parse("8k"), None);
+        assert_eq!(StreamResolution::from_index(0), StreamResolution::Native);
+        assert_eq!(StreamResolution::from_index(1), StreamResolution::Auto);
+        assert_eq!(StreamResolution::from_index(2), StreamResolution::Fixed2160p);
+        assert_eq!(StreamResolution::from_index(5), StreamResolution::Fixed720p);
+        assert_eq!(StreamResolution::Native.next(), StreamResolution::Auto);
+        assert_eq!(StreamResolution::Fixed720p.next(), StreamResolution::Native);
+        assert_eq!(StreamResolution::Native.max_output((1600, 900)), MAX_STREAM_DIMS);
         assert_eq!(StreamResolution::Auto.max_output((1600, 900)), (1600, 900));
         assert_eq!(StreamResolution::Fixed1440p.max_output((1600, 900)), (2560, 1440));
         assert_eq!(recommended_bitrate_kbps(1920, 1080, 60), 9_953);
         assert_eq!(recommended_bitrate_kbps(3840, 2160, 60), 39_813);
         assert_eq!(recommended_bitrate_kbps(640, 360, 30), 1_500);
 
+        let native = StreamResolution::Native.plan((3840, 2160), Some((1280, 720)), 60);
+        assert_eq!(native.output, (3840, 2160));
         let auto = StreamResolution::Auto.plan((3840, 2160), Some((1632, 918)), 60);
         assert_eq!(auto.output, (1632, 918));
         let before_window = StreamResolution::Auto.plan((3840, 2160), None, 60);
