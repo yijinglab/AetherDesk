@@ -7,10 +7,10 @@ use tokio::sync::mpsc::UnboundedSender;
 use wgpu::util::DeviceExt;
 use winit::{
     application::ApplicationHandler,
-    dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
+    dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size},
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
-    window::{CustomCursor, Window, WindowId},
+    window::{CursorIcon, CustomCursor, Window, WindowId},
 };
 
 #[derive(Debug, Clone)]
@@ -409,8 +409,10 @@ impl GpuVideoState {
         output.present();
     }
 
-    /// Maps physical cursor coordinates in window space into aspect-corrected 0..=65535 desktop coordinates.
-    fn map_window_pos_to_norm(&self, pos: PhysicalPosition<f64>) -> Option<(u16, u16)> {
+    /// Maps physical cursor coordinates in window space into aspect-corrected 0..=65535 desktop
+    /// coordinates, clamped to the edge of the remote picture. The flag is alse when the pointer is
+    /// over the letterbox/pillarbox bars instead of the remote picture.
+    fn map_window_pos_to_norm(&self, pos: PhysicalPosition<f64>) -> ((u16, u16), bool) {
         let sw = self.surface_config.width.max(1) as f64;
         let sh = self.surface_config.height.max(1) as f64;
         let uniforms = compute_letterbox_uniforms(
@@ -424,12 +426,10 @@ impl GpuVideoState {
         let ny = pos.y / sh;
         let uv_x = (nx - 0.5) / f64::from(uniforms.scale_x) + 0.5;
         let uv_y = (ny - 0.5) / f64::from(uniforms.scale_y) + 0.5;
-        if !(0.0..=1.0).contains(&uv_x) || !(0.0..=1.0).contains(&uv_y) {
-            return None;
-        }
-        let norm_x = (uv_x * 65535.0).round().clamp(0.0, 65535.0) as u16;
-        let norm_y = (uv_y * 65535.0).round().clamp(0.0, 65535.0) as u16;
-        Some((norm_x, norm_y))
+        let inside = (0.0..=1.0).contains(&uv_x) && (0.0..=1.0).contains(&uv_y);
+        let norm_x = (uv_x.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let norm_y = (uv_y.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        ((norm_x, norm_y), inside)
     }
 }
 
@@ -615,10 +615,62 @@ struct ViewportApp {
     file_drop_tx: Option<UnboundedSender<PathBuf>>,
     last_norm_pos: (u16, u16),
     cached_cursor: Option<CachedRemoteCursor>,
+    /// Whether the local pointer is over the remote picture (not the letterbox bars or outside).
+    cursor_in_video: bool,
+    /// Bit per MouseButtonKind for presses that were forwarded to the Host.
+    forwarded_buttons: u8,
+}
+
+fn button_bit(kind: MouseButtonKind) -> u8 {
+    match kind {
+        MouseButtonKind::Left => 1 << 0,
+        MouseButtonKind::Right => 1 << 1,
+        MouseButtonKind::Middle => 1 << 2,
+        MouseButtonKind::Back => 1 << 3,
+        MouseButtonKind::Forward => 1 << 4,
+    }
 }
 
 impl ViewportApp {
+    /// Opens the viewport at the Host's aspect ratio so there are no black bars, at the Host's size in
+    /// local logical pixels, shrunk to fit the local monitor when the Host desktop is larger.
+    fn initial_window_size(&self, event_loop: &ActiveEventLoop) -> Size {
+        let fallback: Size = LogicalSize::new(1280.0, 720.0).into();
+        let Some(monitor) = event_loop
+            .primary_monitor()
+            .or_else(|| event_loop.available_monitors().next())
+        else {
+            return fallback;
+        };
+        let mon = monitor.size();
+        if mon.width == 0 || mon.height == 0 || self.initial_w < 2 || self.initial_h < 2 {
+            return fallback;
+        }
+        let scale = monitor.scale_factor().max(1.0);
+        let want_w = f64::from(self.initial_w) * scale;
+        let want_h = f64::from(self.initial_h) * scale;
+        // Leave room for the title bar and taskbar.
+        let max_w = f64::from(mon.width) * 0.90;
+        let max_h = f64::from(mon.height) * 0.85;
+        let fit = (max_w / want_w).min(max_h / want_h).min(1.0);
+        PhysicalSize::new(
+            (want_w * fit).round().max(320.0) as u32,
+            (want_h * fit).round().max(180.0) as u32,
+        )
+        .into()
+    }
+
+    fn show_local_default_cursor(&self) {
+        if let Some(gpu) = &self.gpu {
+            gpu.window.set_cursor(CursorIcon::Default);
+        }
+    }
+
     fn apply_scaled_cursor(&self, event_loop: &ActiveEventLoop) {
+        // Over the bars the normal local arrow is shown, so it is obvious the pointer left the remote screen.
+        if !self.cursor_in_video {
+            return;
+        }
         let (Some(gpu), Some(cur)) = (&self.gpu, &self.cached_cursor) else {
             return;
         };
@@ -648,7 +700,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
         }
         let attrs = Window::default_attributes()
             .with_title(&self.window_title_prefix)
-            .with_inner_size(LogicalSize::new(1280.0, 720.0));
+            .with_inner_size(self.initial_window_size(event_loop));
 
         match event_loop.create_window(attrs) {
             Ok(win) => {
@@ -739,13 +791,35 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if let Some(gpu) = &self.gpu {
-                    if let Some((nx, ny)) = gpu.map_window_pos_to_norm(position) {
-                        self.last_norm_pos = (nx, ny);
-                        let _ = self
-                            .input_tx
-                            .send(InputEvent::MouseMove { norm_x: nx, norm_y: ny });
+                let Some(((nx, ny), inside)) =
+                    self.gpu.as_ref().map(|g| g.map_window_pos_to_norm(position))
+                else {
+                    return;
+                };
+                let was_inside = self.cursor_in_video;
+                // Inside the picture: normal move. On the way out (or while dragging over the bars):
+                // pin the remote pointer to the picture edge instead of leaving it short of it.
+                if (inside || was_inside || self.forwarded_buttons != 0)
+                    && (nx, ny) != self.last_norm_pos
+                {
+                    self.last_norm_pos = (nx, ny);
+                    let _ = self
+                        .input_tx
+                        .send(InputEvent::MouseMove { norm_x: nx, norm_y: ny });
+                }
+                if inside != was_inside {
+                    self.cursor_in_video = inside;
+                    if inside {
+                        self.apply_scaled_cursor(event_loop);
+                    } else {
+                        self.show_local_default_cursor();
                     }
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if self.cursor_in_video {
+                    self.cursor_in_video = false;
+                    self.show_local_default_cursor();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -759,6 +833,20 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     MouseButton::Other(_) => None,
                 };
                 if let Some(kind) = mapped {
+                    let bit = button_bit(kind);
+                    if pressed {
+                        // Clicks on the bars around the remote picture are not forwarded.
+                        if !self.cursor_in_video {
+                            return;
+                        }
+                        self.forwarded_buttons |= bit;
+                    } else {
+                        // Only release buttons whose press reached the Host (drags may end over the bars).
+                        if self.forwarded_buttons & bit == 0 {
+                            return;
+                        }
+                        self.forwarded_buttons &= !bit;
+                    }
                     let (nx, ny) = self.last_norm_pos;
                     let _ = self.input_tx.send(InputEvent::MouseButton {
                         button: kind,
@@ -769,6 +857,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if !self.cursor_in_video {
+                    return;
+                }
                 let (dx, dy) = match delta {
                     MouseScrollDelta::LineDelta(lx, ly) => {
                         ((lx * 120.0) as i16, (ly * 120.0) as i16)
@@ -840,6 +931,8 @@ pub fn run_viewport_blocking(
         file_drop_tx,
         last_norm_pos: (32768, 32768),
         cached_cursor: None,
+        cursor_in_video: false,
+        forwarded_buttons: 0,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
