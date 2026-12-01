@@ -19,10 +19,11 @@ use std::{
 };
 
 /// Threshold above which burst frames ride the flow-controlled QUIC video UniStream instead of UDP datagrams.
-const RELIABLE_FRAME_THRESHOLD_BYTES: usize = 28 * 1024;
-/// Maximum unacknowledged frames allowed in flight before overwriting stale frames at the source,
-/// preventing QUIC's send buffer from accumulating multi-second relay queues.
-const MAX_IN_FLIGHT_FRAMES: u32 = 6;
+const RELIABLE_FRAME_THRESHOLD_BYTES: usize = 96 * 1024;
+/// Maximum unacknowledged frames allowed in flight on a fast direct UDP link vs a relay/high-RTT link,
+/// preventing QUIC send buffers from building multi-second queues.
+const MAX_IN_FLIGHT_DIRECT: u32 = 3;
+const MAX_IN_FLIGHT_RELAY: u32 = 2;
 /// Only advance credit window after a genuine 2.5s feedback stall (must exceed overseas relay RTT).
 const STALL_RECOVERY_TIMEOUT: Duration = Duration::from_millis(2_500);
 
@@ -89,9 +90,9 @@ pub async fn serve_authenticated_peer(
 ) -> anyhow::Result<()> {
     let shared_cfg = Arc::new(Mutex::new(SharedEncoderState {
         decision: AbrDecision {
-            target_bitrate_kbps: 3_000,
+            target_bitrate_kbps: 12_000,
             max_fps: 60,
-            fec_redundancy_ratio: 0.12,
+            fec_redundancy_ratio: 0.08,
         },
         yuv444: false,
         force_keyframe: true,
@@ -106,7 +107,15 @@ pub async fn serve_authenticated_peer(
     let max_dgram = session.max_datagram_size();
     let granted_caps = session.granted_caps;
     let ctrl_tx = Arc::new(tokio::sync::Mutex::new(session.ctrl_tx));
-    let video_reliable_tx = Arc::new(tokio::sync::Mutex::new(conn.open_uni().await.ok()));
+    let video_reliable_stream = match conn.open_uni().await {
+        Ok(s) => {
+            // Keep reliable IDR/large video frames below control (20) and input (15).
+            let _ = s.set_priority(0);
+            Some(s)
+        }
+        Err(_) => None,
+    };
+    let video_reliable_tx = Arc::new(tokio::sync::Mutex::new(video_reliable_stream));
     let frame_sent_times = Arc::new(Mutex::new(VecDeque::<(u32, Instant)>::with_capacity(64)));
 
     // 0. Two-way text clipboard sync. Local changes are forwarded on BiStream #0 by a small task
@@ -140,9 +149,10 @@ pub async fn serve_authenticated_peer(
     let stop_ctrl = stop_flag.clone();
     let ctrl_tx_pong = ctrl_tx.clone();
     let sent_times_ctrl = frame_sent_times.clone();
+    let conn_ctrl = conn.clone();
     let mut ctrl_rx = session.ctrl_rx;
     let ctrl_task = tokio::spawn(async move {
-        let mut abr = AbrController::new(3_000, 60);
+        let mut abr = AbrController::new(12_000, 60);
         while !stop_ctrl.load(Ordering::Relaxed) {
             let Ok(msg) = HostSession::recv_control(&mut ctrl_rx).await else {
                 break;
@@ -169,10 +179,16 @@ pub async fn serve_authenticated_peer(
                         }
                         rtt
                     };
+                    // Prefer unblocked QUIC path RTT over frame ACK elapsed time so big frames
+                    // do not trick ABR into seeing false latency inflation.
+                    let transport_rtt_us = aether_net::active_path_stats(&conn_ctrl)
+                        .map(|s| s.rtt.as_micros() as u32)
+                        .filter(|&r| r > 0)
+                        .unwrap_or(measured_rtt_us);
                     let decision = abr.on_network_sample(
                         loss_rate_permille,
                         queuing_delay_us,
-                        measured_rtt_us,
+                        transport_rtt_us,
                     );
                     let mut guard = cfg_ctrl.lock();
                     guard.decision = decision;
@@ -450,10 +466,17 @@ pub async fn serve_authenticated_peer(
                     continue;
                 }
 
-                // Enforce strict in-flight frame cap so slow relays drop intermediate frames in LatestFrameSlot
+                // Enforce tight in-flight frame cap so slow/relayed links drop intermediate frames in
+                // LatestFrameSlot rather than queueing multi-second buffers inside QUIC.
+                let max_in_flight = match aether_net::active_path_stats(&conn_enc) {
+                    Some(s) if s.is_direct && s.rtt < Duration::from_millis(80) => {
+                        MAX_IN_FLIGHT_DIRECT
+                    }
+                    _ => MAX_IN_FLIGHT_RELAY,
+                };
                 let sent_seq = frame_seq.saturating_sub(1);
                 let in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
-                if in_flight >= MAX_IN_FLIGHT_FRAMES {
+                if in_flight >= max_in_flight {
                     if state_snap.last_ack_at.elapsed() < STALL_RECOVERY_TIMEOUT {
                         std::thread::sleep(Duration::from_millis(2));
                         continue;

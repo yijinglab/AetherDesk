@@ -9,7 +9,7 @@ use aether_signal::SignalClient;
 use anyhow::Context;
 use bytes::Bytes;
 use iroh::{
-    endpoint::{presets, Connection, RecvStream, SendStream},
+    endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream},
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey,
 };
 use parking_lot::RwLock;
@@ -30,6 +30,30 @@ pub enum IncomingDatagram {
     CursorPos(CursorPosDatagram),
     UrgentInput(SequencedInputFrame),
     Other(Bytes),
+}
+
+/// Live QUIC transport path snapshot reported directly by `iroh` (`Direct` UDP vs `Relay` + path RTT).
+#[derive(Debug, Clone)]
+pub struct ActivePathStats {
+    pub is_direct: bool,
+    pub rtt: Duration,
+    pub mode_label: &'static str,
+}
+
+/// Queries the currently selected `iroh` transport path so the HUD and ABR see true Direct vs Relay
+/// status and unblocked transport RTT rather than static URI hints or stream-queued pings.
+pub fn active_path_stats(conn: &Connection) -> Option<ActivePathStats> {
+    let paths = conn.paths();
+    let selected = paths
+        .iter()
+        .find(|p| p.is_selected())
+        .or_else(|| paths.iter().next())?;
+    let is_direct = selected.is_ip();
+    Some(ActivePathStats {
+        is_direct,
+        rtt: selected.rtt(),
+        mode_label: if is_direct { "Direct" } else { "Relay" },
+    })
 }
 
 /// Filters candidate local SocketAddrs before publishing to `aether-signal` or `aether://` tickets.
@@ -157,8 +181,14 @@ impl AetherNode {
         custom_relay_url: Option<String>,
     ) -> anyhow::Result<Self> {
         let secret_key = SecretKey::from_bytes(&identity.secret_bytes());
+        let transport_cfg = QuicTransportConfig::builder()
+            .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
+            .datagram_send_buffer_size(2 * 1024 * 1024)
+            .initial_rtt(Duration::from_millis(50))
+            .build();
         let mut builder = Endpoint::builder(presets::N0)
             .secret_key(secret_key)
+            .transport_config(transport_cfg)
             .alpns(vec![AETHER_ALPN.to_vec()]);
 
         if let Some(relay_str) = &custom_relay_url {
@@ -402,6 +432,7 @@ impl AetherNode {
         }
 
         let (mut ctrl_tx, mut ctrl_rx) = conn.open_bi().await?;
+        let _ = ctrl_tx.set_priority(20);
         let normalized_code = normalize_short_code(&short_code)?;
 
         // 1. Send Hello
@@ -477,8 +508,9 @@ impl AetherNode {
                     self.peer_store.remember(rec);
                 }
 
-                // Open dedicated unidirectional stream for low-latency peripheral input
+                // Open dedicated high-priority unidirectional stream for low-latency peripheral input
                 let input_tx = conn.open_uni().await?;
+                let _ = input_tx.set_priority(15);
 
                 Ok(ViewerSession {
                     conn,
@@ -520,6 +552,7 @@ impl AetherNode {
         let remote_pubkey: [u8; 32] = *conn.remote_id().as_bytes();
 
         let (mut ctrl_tx, mut ctrl_rx) = conn.accept_bi().await?;
+        let _ = ctrl_tx.set_priority(20);
         let hello = read_control_msg(&mut ctrl_rx).await?;
 
         let (viewer_endpoint_id, short_code, requested_caps) = match hello {

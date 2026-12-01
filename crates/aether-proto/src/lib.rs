@@ -622,8 +622,7 @@ pub fn summarize_target_label(raw: &str) -> String {
         if let Some((_, query)) = rest.split_once('?') {
             for pair in query.split('&') {
                 if let Some(("code", code_val)) = pair.split_once('=') {
-                    let pretty = format_short_code_pretty(code_val);
-                    return format!("{pretty} (P2P)");
+                    return format_short_code_pretty(code_val);
                 }
             }
         }

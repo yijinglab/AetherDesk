@@ -20,30 +20,32 @@ use windows::{
         Foundation::LUID,
         Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
         Media::MediaFoundation::{
-            eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base, ICodecAPI, IMF2DBuffer,
-            IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer,
-            IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, MFCreateAttributes,
-            MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
-            MFCreateMemoryBuffer, MFCreateSample, MFNominalRange_16_235, MFStartup, MFTEnum2,
-            MFTEnumEx, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
-            CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
-            CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-            CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, METransformHaveOutput,
-            METransformNeedInput, MFMediaType_Video, MFSampleExtension_CleanPoint,
-            MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFSTARTUP_FULL,
-            MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE,
-            MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
-            MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-            MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-            MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-            MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-            MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT, MF_E_NO_EVENTS_AVAILABLE,
-            MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
-            MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-            MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-            MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
-            MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-            MF_VERSION,
+            eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_LowDelayVBR,
+            eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_Base,
+            eAVEncH264VProfile_Main, ICodecAPI, IMF2DBuffer, IMFActivate, IMFAttributes,
+            IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
+            IMFTransform, MFCreateAttributes, MFCreateDXGIDeviceManager,
+            MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+            MFNominalRange_16_235, MFStartup, MFTEnum2, MFTEnumEx, MFVideoTransferMatrix_BT601,
+            MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonBufferSize,
+            CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+            CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+            CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+            METransformHaveOutput, METransformNeedInput, MFMediaType_Video,
+            MFSampleExtension_CleanPoint, MFVideoFormat_H264, MFVideoFormat_NV12,
+            MFVideoInterlace_Progressive, MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+            MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+            MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+            MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
+            MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+            MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT,
+            MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
+            MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
+            MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+            MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE,
+            MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
+            MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
         },
         System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED},
     },
@@ -322,14 +324,32 @@ impl MfH264Encoder {
         };
 
         let bitrate_bps = bitrate_kbps.saturating_mul(1_000);
+        let max_bitrate_bps = bitrate_bps.saturating_mul(5) / 4;
+        let vbv_bytes = (bitrate_bps / 8 / fps.max(1)).saturating_mul(3).max(96 * 1024);
         let codec_api: Option<ICodecAPI> = transform.cast().ok();
         if let Some(api) = &codec_api {
             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
-            let _ = api.SetValue(
-                &CODECAPI_AVEncCommonRateControlMode,
-                &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
-            );
+            if api
+                .SetValue(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    &VARIANT::from(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32),
+                )
+                .is_err()
+                && api
+                    .SetValue(
+                        &CODECAPI_AVEncCommonRateControlMode,
+                        &VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32),
+                    )
+                    .is_err()
+            {
+                let _ = api.SetValue(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+                );
+            }
             let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate_bps));
+            let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bitrate_bps));
+            let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
             let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
             let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps * 60));
         }
@@ -340,22 +360,28 @@ impl MfH264Encoder {
             MFVideoTransferMatrix_BT601.0 as u32
         };
 
-        // Encoders require the output type before the input type.
+        // Encoders require the output type before the input type. Prefer Main profile (CABAC,
+        // sharper text) with 0 B-frames, falling back to Base if rejected by the driver.
         let out_type = Self::video_type(&MFVideoFormat_H264, width, height, fps)?;
         out_type
             .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)
             .map_err(|e| hr_err("MF_MT_AVG_BITRATE", e))?;
-        out_type
-            .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)
-            .map_err(|e| hr_err("MF_MT_MPEG2_PROFILE", e))?;
         let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, matrix);
         let _ = out_type.SetUINT32(
             &MF_MT_VIDEO_NOMINAL_RANGE,
             MFNominalRange_16_235.0 as u32,
         );
-        transform
-            .SetOutputType(0, &out_type, 0)
-            .map_err(|e| hr_err(&format!("{name}: SetOutputType"), e))?;
+        out_type
+            .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)
+            .map_err(|e| hr_err("MF_MT_MPEG2_PROFILE", e))?;
+        if transform.SetOutputType(0, &out_type, 0).is_err() {
+            out_type
+                .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)
+                .map_err(|e| hr_err("MF_MT_MPEG2_PROFILE", e))?;
+            transform
+                .SetOutputType(0, &out_type, 0)
+                .map_err(|e| hr_err(&format!("{name}: SetOutputType"), e))?;
+        }
 
         let in_type = Self::video_type(&MFVideoFormat_NV12, width, height, fps)?;
         let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, width);
@@ -484,12 +510,14 @@ impl MfH264Encoder {
         let Some(api) = &self.codec_api else {
             return false;
         };
+        let bitrate_bps = bitrate_kbps.saturating_mul(1_000);
+        let max_bitrate_bps = bitrate_bps.saturating_mul(5) / 4;
+        let vbv_bytes = (bitrate_bps / 8 / self.fps.max(1)).saturating_mul(3).max(96 * 1024);
         unsafe {
-            api.SetValue(
-                &CODECAPI_AVEncCommonMeanBitRate,
-                &VARIANT::from(bitrate_kbps.saturating_mul(1_000)),
-            )
-            .is_ok()
+            let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bitrate_bps));
+            let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
+            api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate_bps))
+                .is_ok()
         }
     }
 
