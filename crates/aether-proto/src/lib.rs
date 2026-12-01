@@ -1,7 +1,6 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use thiserror::Error;
 
@@ -295,11 +294,17 @@ impl InputEvent {
 /// Magic 2-byte marker distinguishing sequenced UniStream input frames (`0xFFFF`) from legacy `u16` length frames.
 pub const SEQUENCED_INPUT_STREAM_MAGIC: u16 = 0xFFFF;
 
-/// Monotonically numbered peripheral input event supporting zero-duplicate dual-path delivery
-/// (simultaneous QUIC Unreliable Datagram + Reliable UniStream #1 for button/key edges).
+/// Monotonically numbered peripheral input event.
+///
+/// Every event is sent in order on the reliable input UniStream. Button and key edges are also
+/// sent as an unreliable datagram that can overtake the stream; [`InputOrderer`] on the Host keeps
+/// the resulting execution order identical to the order the user produced.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SequencedInputFrame {
     pub seq: u32,
+    /// Sequence number of the previous button/key edge (0 if none). Only carried by urgent
+    /// datagrams; the Host may run a datagram edge only right after that edge has run.
+    pub prev_edge_seq: u32,
     pub event: InputEvent,
 }
 
@@ -316,17 +321,18 @@ impl SequencedInputFrame {
 
     pub fn encode_urgent_datagram(&self) -> Result<Bytes, ProtoError> {
         let payload = bincode::serialize(&self.event)?;
-        let mut out = BytesMut::with_capacity(5 + payload.len());
+        let mut out = BytesMut::with_capacity(9 + payload.len());
         out.put_u8(PACKET_TYPE_URGENT_INPUT);
         out.put_u32(self.seq);
+        out.put_u32(self.prev_edge_seq);
         out.extend_from_slice(&payload);
         Ok(out.freeze())
     }
 
     pub fn decode_urgent_datagram(mut src: &[u8]) -> Result<Self, ProtoError> {
-        if src.len() < 6 {
+        if src.len() < 10 {
             return Err(ProtoError::Truncated {
-                expected: 6,
+                expected: 10,
                 actual: src.len(),
             });
         }
@@ -335,110 +341,57 @@ impl SequencedInputFrame {
             return Err(ProtoError::UnexpectedPacketType(tag));
         }
         let seq = src.get_u32();
+        let prev_edge_seq = src.get_u32();
         let event = InputEvent::decode_payload(src)?;
-        Ok(Self { seq, event })
+        Ok(Self {
+            seq,
+            prev_edge_seq,
+            event,
+        })
     }
 }
 
-/// O(1) 128-slot sliding bitmask deduplicator ensuring dual-sent edge inputs (Datagram + UniStream)
-/// execute on the Host immediately on whichever path arrives first and never fire twice.
+/// Host-side ordering for input that arrives over the ordered stream and, for button/key edges,
+/// also over datagrams that may overtake the stream.
+///
+/// Rules:
+/// - Edges run in exactly the order the Viewer produced them, each once. A datagram edge runs early
+///   only if the edge before it (`prev_edge_seq`) has already run; otherwise its stream copy will.
+/// - A mouse move older than an event that already ran is dropped, so an early click is never
+///   followed by stale moves that would drag the pointer back with the button held.
+/// - Wheel events and legacy unsequenced frames (`seq == 0`) always run.
 #[derive(Debug, Default)]
-pub struct SlidingInputDeduplicator {
-    initialized: bool,
-    highest_seq: u32,
-    seen_mask: u128,
+pub struct InputOrderer {
+    last_edge_seq: u32,
+    highest_run_seq: u32,
 }
 
-impl SlidingInputDeduplicator {
+impl InputOrderer {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn accept_once(&mut self, seq: u32) -> bool {
+    /// Returns whether `frame` should be injected now. `via_datagram` tells which path it came on.
+    pub fn admit(&mut self, frame: &SequencedInputFrame, via_datagram: bool) -> bool {
+        let seq = frame.seq;
         if seq == 0 {
             return true;
         }
-        if !self.initialized {
-            self.initialized = true;
-            self.highest_seq = seq;
-            self.seen_mask = 1u128;
-            return true;
-        }
-        if seq > self.highest_seq {
-            let shift = seq - self.highest_seq;
-            if shift >= 128 {
-                self.seen_mask = 1u128;
-            } else {
-                self.seen_mask = (self.seen_mask << shift) | 1u128;
+        if frame.event.is_urgent_edge() {
+            if seq <= self.last_edge_seq {
+                return false; // already ran via the other path
             }
-            self.highest_seq = seq;
-            true
-        } else {
-            let offset = self.highest_seq - seq;
-            if offset >= 128 {
-                return false;
+            if via_datagram && frame.prev_edge_seq != self.last_edge_seq {
+                return false; // an earlier edge is still in flight on the stream
             }
-            let bit = 1u128 << offset;
-            if (self.seen_mask & bit) != 0 {
-                false
-            } else {
-                self.seen_mask |= bit;
-                true
-            }
+            self.last_edge_seq = seq;
+        } else if via_datagram {
+            return false; // only edges are sent as datagrams
+        } else if matches!(frame.event, InputEvent::MouseMove { .. }) && seq < self.highest_run_seq {
+            return false;
         }
-    }
-}
-
-/// Drops stale button/key edges that arrive after a newer edge for the same button or key has
-/// already executed. This can happen when the datagram copy of a later edge (e.g. key-up) beats the
-/// stream copy of an earlier one (key-down) whose datagram was lost; executing the late key-down
-/// would leave the key stuck on the Host.
-#[derive(Debug, Default)]
-pub struct InputEdgeOrderGuard {
-    last_seq_by_edge: HashMap<u32, u32>,
-}
-
-impl InputEdgeOrderGuard {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn admit(&mut self, frame: &SequencedInputFrame) -> bool {
-        if frame.seq == 0 {
-            return true;
-        }
-        let Some(edge_id) = Self::edge_identity(&frame.event) else {
-            return true;
-        };
-        match self.last_seq_by_edge.get(&edge_id) {
-            Some(&last) if last > frame.seq => false,
-            _ => {
-                self.last_seq_by_edge.insert(edge_id, frame.seq);
-                true
-            }
-        }
-    }
-
-    fn edge_identity(event: &InputEvent) -> Option<u32> {
-        match *event {
-            InputEvent::MouseButton { button, .. } => {
-                let idx = match button {
-                    MouseButtonKind::Left => 0,
-                    MouseButtonKind::Right => 1,
-                    MouseButtonKind::Middle => 2,
-                    MouseButtonKind::Back => 3,
-                    MouseButtonKind::Forward => 4,
-                };
-                // Keyboard identities occupy 0..=0x1_FFFF, so buttons live in a disjoint high range.
-                Some(0xFFFF_0000 | idx)
-            }
-            InputEvent::KeyScanCode {
-                scan_code,
-                extended,
-                ..
-            } => Some((u32::from(extended) << 16) | u32::from(scan_code)),
-            _ => None,
-        }
+        self.highest_run_seq = self.highest_run_seq.max(seq);
+        true
     }
 }
 
@@ -778,17 +731,34 @@ mod tests {
         assert!(!lease.verify(1_700_000_500, 120));
     }
 
-    #[test]
-    fn test_dual_path_input_deduplicator_and_urgent_datagram() {
-        let mut dedup = SlidingInputDeduplicator::new();
-        assert!(dedup.accept_once(10));
-        assert!(!dedup.accept_once(10), "duplicate seq 10 must be rejected");
-        assert!(dedup.accept_once(12), "out-of-order seq 12 accepted");
-        assert!(dedup.accept_once(11), "late seq 11 accepted once");
-        assert!(!dedup.accept_once(11), "second arrival of seq 11 rejected");
+    fn key(seq: u32, prev: u32, pressed: bool) -> SequencedInputFrame {
+        SequencedInputFrame {
+            seq,
+            prev_edge_seq: prev,
+            event: InputEvent::KeyScanCode {
+                scan_code: 0x1E,
+                extended: false,
+                pressed,
+            },
+        }
+    }
 
+    fn mv(seq: u32) -> SequencedInputFrame {
+        SequencedInputFrame {
+            seq,
+            prev_edge_seq: 0,
+            event: InputEvent::MouseMove {
+                norm_x: 1,
+                norm_y: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn test_urgent_datagram_roundtrip() {
         let frame = SequencedInputFrame {
             seq: 42,
+            prev_edge_seq: 40,
             event: InputEvent::MouseButton {
                 button: MouseButtonKind::Left,
                 pressed: true,
@@ -798,58 +768,40 @@ mod tests {
         };
         let bytes = frame.encode_urgent_datagram().unwrap();
         let decoded = SequencedInputFrame::decode_urgent_datagram(&bytes).unwrap();
-        assert_eq!(decoded.seq, 42);
+        assert_eq!((decoded.seq, decoded.prev_edge_seq), (42, 40));
         assert!(decoded.event.is_urgent_edge());
     }
 
     #[test]
-    fn test_edge_order_guard_drops_late_press_after_release() {
-        let mut guard = InputEdgeOrderGuard::new();
-        let key = |seq, pressed| SequencedInputFrame {
-            seq,
-            event: InputEvent::KeyScanCode {
-                scan_code: 0x1E,
-                extended: false,
-                pressed,
-            },
-        };
-        // Key-up (seq 6) arrives first via datagram, then the stream copy of key-down (seq 5).
-        assert!(guard.admit(&key(6, false)));
-        assert!(!guard.admit(&key(5, true)), "late key-down must not execute");
-        assert!(guard.admit(&key(7, true)));
-
-        // A different key and mouse buttons are tracked independently.
-        let other = SequencedInputFrame {
-            seq: 3,
-            event: InputEvent::KeyScanCode {
-                scan_code: 0x1F,
-                extended: false,
-                pressed: true,
-            },
-        };
-        assert!(guard.admit(&other));
-        let click = SequencedInputFrame {
-            seq: 4,
-            event: InputEvent::MouseButton {
-                button: MouseButtonKind::Left,
-                pressed: true,
-                norm_x: 0,
-                norm_y: 0,
-            },
-        };
-        assert!(guard.admit(&click));
-        // Moves and legacy (seq 0) frames always pass.
-        let mv = SequencedInputFrame {
-            seq: 1,
-            event: InputEvent::MouseMove {
-                norm_x: 1,
-                norm_y: 1,
-            },
-        };
-        assert!(guard.admit(&mv));
-        assert!(guard.admit(&key(0, true)));
+    fn test_orderer_runs_early_click_once_and_drops_stale_moves() {
+        let mut o = InputOrderer::new();
+        assert!(o.admit(&mv(1), false));
+        // Press (seq 5) overtakes moves 2..4 on the datagram path.
+        assert!(o.admit(&key(5, 0, true), true));
+        // The stale moves must not run after the press, and the stream copy is a duplicate.
+        assert!(!o.admit(&mv(3), false));
+        assert!(!o.admit(&mv(4), false));
+        assert!(!o.admit(&key(5, 0, true), false));
+        // Newer moves and the release run normally.
+        assert!(o.admit(&mv(6), false));
+        assert!(o.admit(&key(7, 5, false), true));
+        assert!(!o.admit(&key(7, 5, false), false));
     }
 
+    #[test]
+    fn test_orderer_keeps_edge_order_when_a_datagram_is_lost() {
+        let mut o = InputOrderer::new();
+        // Datagram of edge 3 was lost; datagram of edge 4 arrives first and must wait.
+        assert!(!o.admit(&key(4, 3, false), true));
+        // The stream then delivers 3 and 4 in order.
+        assert!(o.admit(&key(3, 0, true), false));
+        assert!(o.admit(&key(4, 3, false), false));
+        // Late duplicate datagram of 3 is ignored.
+        assert!(!o.admit(&key(3, 0, true), true));
+        // Legacy frames always run; moves never come as datagrams.
+        assert!(o.admit(&key(0, 0, true), false));
+        assert!(!o.admit(&mv(9), true));
+    }
     #[test]
     fn test_sanitize_filename_blocks_traversal_and_reserved_names() {
         assert_eq!(

@@ -1,7 +1,7 @@
 pub mod clipboard;
 
 pub use clipboard::ClipboardBridge;
-use aether_proto::InputEvent;
+use aether_proto::{InputEvent, MouseButtonKind};
 
 /// Enables Per-Monitor V2 DPI awareness on Windows 10/11 so DXGI screen dimensions and
 /// SendInput normalized mouse coordinates map 1:1 without DWM scaling distortion.
@@ -66,6 +66,12 @@ pub fn relaunch_as_admin() -> anyhow::Result<bool> {
 
 pub struct InputInjector {
     active_monitor_index: u32,
+    /// Buttons whose press was injected and not yet released.
+    held_buttons: Vec<MouseButtonKind>,
+    /// Keys `(scan_code, extended)` whose press was injected and not yet released.
+    held_keys: Vec<(u16, bool)>,
+    /// Last injected pointer position, used when releasing held buttons.
+    last_pos: (u16, u16),
 }
 
 impl InputInjector {
@@ -73,6 +79,9 @@ impl InputInjector {
         enable_per_monitor_dpi_awareness();
         Ok(Self {
             active_monitor_index: 0,
+            held_buttons: Vec::new(),
+            held_keys: Vec::new(),
+            last_pos: (32768, 32768),
         })
     }
 
@@ -81,6 +90,56 @@ impl InputInjector {
     }
 
     pub fn inject(&mut self, event: &InputEvent) -> anyhow::Result<()> {
+        match *event {
+            InputEvent::MouseMove { norm_x, norm_y } => self.last_pos = (norm_x, norm_y),
+            InputEvent::MouseButton {
+                button,
+                pressed,
+                norm_x,
+                norm_y,
+            } => {
+                self.last_pos = (norm_x, norm_y);
+                self.held_buttons.retain(|&b| b != button);
+                if pressed {
+                    self.held_buttons.push(button);
+                }
+            }
+            InputEvent::KeyScanCode {
+                scan_code,
+                extended,
+                pressed,
+            } => {
+                self.held_keys.retain(|&k| k != (scan_code, extended));
+                if pressed {
+                    self.held_keys.push((scan_code, extended));
+                }
+            }
+            _ => {}
+        }
+        self.send(event)
+    }
+
+    /// Releases every button and key that is still held down because of injected input, so an
+    /// interrupted session never leaves a stuck mouse button or modifier key on the Host.
+    pub fn release_all(&mut self) {
+        for button in std::mem::take(&mut self.held_buttons) {
+            let _ = self.send(&InputEvent::MouseButton {
+                button,
+                pressed: false,
+                norm_x: self.last_pos.0,
+                norm_y: self.last_pos.1,
+            });
+        }
+        for (scan_code, extended) in std::mem::take(&mut self.held_keys) {
+            let _ = self.send(&InputEvent::KeyScanCode {
+                scan_code,
+                extended,
+                pressed: false,
+            });
+        }
+    }
+
+    fn send(&mut self, event: &InputEvent) -> anyhow::Result<()> {
         #[cfg(target_os = "windows")]
         {
             win_imp::inject_win32(self.active_monitor_index, event)
@@ -90,6 +149,12 @@ impl InputInjector {
             let _ = event;
             Ok(())
         }
+    }
+}
+
+impl Drop for InputInjector {
+    fn drop(&mut self) {
+        self.release_all();
     }
 }
 

@@ -4,8 +4,8 @@ use aether_input::{ClipboardBridge, InputInjector};
 use aether_media::{packetize_frame_with_fec, AbrController, AbrDecision};
 use aether_net::{HostSession, IncomingDatagram, ViewerSession};
 use aether_proto::{
-    ControlMessage, CursorPosDatagram, InputEdgeOrderGuard, SequencedInputFrame,
-    SlidingInputDeduplicator, CAP_CLIPBOARD_SYNC, CAP_FILE_TRANSFER, CAP_INPUT_CONTROL,
+    ControlMessage, CursorPosDatagram, InputOrderer, SequencedInputFrame, CAP_CLIPBOARD_SYNC,
+    CAP_FILE_TRANSFER, CAP_INPUT_CONTROL,
 };
 use parking_lot::{Condvar, Mutex};
 use std::{
@@ -230,10 +230,10 @@ pub async fn serve_authenticated_peer(
     });
 
     // 2. Dual-path peripheral input: sequenced frames arrive on the viewer's UniStream and, for
-    //    button/key edges, also as urgent datagrams. Both readers feed one injector, which runs each
-    //    sequence number once and drops stale edges so a late key-down can never stick.
+    //    button/key edges, also as urgent datagrams. Both readers feed one injector; `InputOrderer`
+    //    keeps the original order (`bool` = arrived as datagram).
     let (input_frame_tx, mut input_frame_rx) =
-        tokio::sync::mpsc::unbounded_channel::<SequencedInputFrame>();
+        tokio::sync::mpsc::unbounded_channel::<(SequencedInputFrame, bool)>();
     let input_enabled = (granted_caps & CAP_INPUT_CONTROL) != 0;
     if !input_enabled {
         tracing::warn!("input control capability not granted for this session");
@@ -253,7 +253,7 @@ pub async fn serve_authenticated_peer(
         while !stop_input_stream.load(Ordering::Relaxed) {
             match HostSession::recv_sequenced_input(&mut input_rx).await {
                 Ok(frame) => {
-                    if stream_frame_tx.send(frame).is_err() {
+                    if stream_frame_tx.send((frame, false)).is_err() {
                         break;
                     }
                 }
@@ -274,7 +274,7 @@ pub async fn serve_authenticated_peer(
         loop {
             match ViewerSession::next_datagram(&conn_urgent).await {
                 Ok(IncomingDatagram::UrgentInput(frame)) => {
-                    if urgent_frame_tx.send(frame).is_err() {
+                    if urgent_frame_tx.send((frame, true)).is_err() {
                         break;
                     }
                 }
@@ -301,14 +301,13 @@ pub async fn serve_authenticated_peer(
             return;
         };
         tracing::info!("Host input injector ready (UniStream + urgent datagram paths)");
-        let mut dedup = SlidingInputDeduplicator::new();
-        let mut edge_guard = InputEdgeOrderGuard::new();
+        let mut orderer = InputOrderer::new();
         let mut last_inject_warn = Instant::now() - Duration::from_secs(10);
-        while let Some(frame) = input_frame_rx.recv().await {
+        while let Some((frame, via_datagram)) = input_frame_rx.recv().await {
             if stop_input.load(Ordering::Relaxed) {
                 break;
             }
-            if !dedup.accept_once(frame.seq) || !edge_guard.admit(&frame) {
+            if !orderer.admit(&frame, via_datagram) {
                 continue;
             }
             injector.set_monitor_index(mon_input.load(Ordering::Relaxed));

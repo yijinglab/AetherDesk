@@ -351,20 +351,30 @@ impl DxgiCapturer {
                 (pos_h, out)
             }
             t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 => {
+                // Alpha byte is a mask: 0 = draw the colour, 0xFF = XOR the colour with the screen
+                // (XOR with black leaves the screen unchanged, i.e. transparent).
                 let mut out = vec![0u8; w * pos_h * 4];
+                let mut invert = vec![false; w * pos_h];
                 for y in 0..pos_h {
                     for x in 0..w {
                         let s = y * pitch + x * 4;
                         let d = (y * w + x) * 4;
-                        if s + 3 < self.pointer_buf.len() {
-                            let mask = self.pointer_buf[s + 3];
-                            out[d] = self.pointer_buf[s + 2];
-                            out[d + 1] = self.pointer_buf[s + 1];
-                            out[d + 2] = self.pointer_buf[s];
-                            out[d + 3] = if mask == 0 { 255 } else { 180 };
+                        if s + 3 >= self.pointer_buf.len() {
+                            continue;
+                        }
+                        let (b, g, r) = (
+                            self.pointer_buf[s],
+                            self.pointer_buf[s + 1],
+                            self.pointer_buf[s + 2],
+                        );
+                        if self.pointer_buf[s + 3] == 0 {
+                            out[d..d + 4].copy_from_slice(&[r, g, b, 255]);
+                        } else if (r, g, b) != (0, 0, 0) {
+                            invert[y * w + x] = true;
                         }
                     }
                 }
+                draw_inverting_pixels(&mut out, &invert, w, pos_h);
                 (pos_h, out)
             }
             t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 => {
@@ -373,6 +383,7 @@ impl DxgiCapturer {
                     return None;
                 }
                 let mut out = vec![0u8; w * half_h * 4];
+                let mut invert = vec![false; w * half_h];
                 let xor_offset = half_h * pitch;
                 for y in 0..half_h {
                     for x in 0..w {
@@ -398,7 +409,7 @@ impl DxgiCapturer {
                                 out[d..d + 4].copy_from_slice(&[255, 255, 255, 255]);
                             }
                             (true, true) => {
-                                out[d..d + 4].copy_from_slice(&[128, 128, 128, 192]);
+                                invert[y * w + x] = true;
                             }
                             (true, false) => {
                                 out[d..d + 4].copy_from_slice(&[0, 0, 0, 0]);
@@ -406,6 +417,7 @@ impl DxgiCapturer {
                         }
                     }
                 }
+                draw_inverting_pixels(&mut out, &invert, w, half_h);
                 (half_h, out)
             }
             _ => return None,
@@ -420,5 +432,28 @@ impl DxgiCapturer {
             height: real_h as u16,
             rgba_pixels: rgba,
         })
+    }
+}
+
+/// A local hardware cursor cannot invert the screen, so screen-inverting cursor pixels (the text
+/// I-beam, for example) are drawn black with a 1 px white outline, which stays visible on both
+/// light and dark backgrounds.
+fn draw_inverting_pixels(rgba: &mut [u8], invert: &[bool], w: usize, h: usize) {
+    for y in 0..h {
+        for x in 0..w {
+            if !invert[y * w + x] {
+                continue;
+            }
+            let d = (y * w + x) * 4;
+            rgba[d..d + 4].copy_from_slice(&[0, 0, 0, 255]);
+            for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    let n = ny * w + nx;
+                    if !invert[n] && rgba[n * 4 + 3] == 0 {
+                        rgba[n * 4..n * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
+                    }
+                }
+            }
+        }
     }
 }

@@ -686,8 +686,10 @@ struct ViewportApp {
     cached_cursor: Option<CachedRemoteCursor>,
     /// Whether the local pointer is over the remote picture (not the letterbox bars or outside).
     cursor_in_video: bool,
-    /// Bit per MouseButtonKind for presses that were forwarded to the Host.
+    /// Bit per `MouseButtonKind` for presses that were forwarded to the Host.
     forwarded_buttons: u8,
+    /// Keys `(scan_code, extended)` whose press was forwarded and not yet released.
+    held_keys: Vec<(u16, bool)>,
 }
 
 fn button_bit(kind: MouseButtonKind) -> u8 {
@@ -749,6 +751,36 @@ impl ViewportApp {
             let _ = tx.send((size.width, size.height));
         }
     }
+    /// Sends releases for every forwarded button and key, e.g. when the window loses focus
+    /// mid-press, so nothing stays held down on the Host.
+    fn release_forwarded_input(&mut self) {
+        let (nx, ny) = self.last_norm_pos;
+        for kind in [
+            MouseButtonKind::Left,
+            MouseButtonKind::Right,
+            MouseButtonKind::Middle,
+            MouseButtonKind::Back,
+            MouseButtonKind::Forward,
+        ] {
+            if self.forwarded_buttons & button_bit(kind) != 0 {
+                let _ = self.input_tx.send(InputEvent::MouseButton {
+                    button: kind,
+                    pressed: false,
+                    norm_x: nx,
+                    norm_y: ny,
+                });
+            }
+        }
+        self.forwarded_buttons = 0;
+        for (scan_code, extended) in std::mem::take(&mut self.held_keys) {
+            let _ = self.input_tx.send(InputEvent::KeyScanCode {
+                scan_code,
+                extended,
+                pressed: false,
+            });
+        }
+    }
+
     fn show_local_default_cursor(&self) {
         if let Some(gpu) = &self.gpu {
             gpu.window.set_cursor(CursorIcon::Default);
@@ -863,7 +895,11 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
     ) {
         match event {
             WindowEvent::CloseRequested => {
+                self.release_forwarded_input();
                 event_loop.exit();
+            }
+            WindowEvent::Focused(false) => {
+                self.release_forwarded_input();
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = &mut self.gpu {
@@ -976,6 +1012,19 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         let extended = (raw_sc & 0xE000) != 0 || raw_sc > 0x7F;
                         let scan_code = (raw_sc & 0xFF) as u16;
                         let pressed = event.state == ElementState::Pressed;
+                        let key = (scan_code, extended);
+                        let was_held = self.held_keys.contains(&key);
+                        if pressed {
+                            if !was_held {
+                                self.held_keys.push(key);
+                            }
+                        } else if was_held {
+                            self.held_keys.retain(|&k| k != key);
+                        } else {
+                            // Release of a key whose press never reached the Host
+                            // (e.g. already released on focus loss): nothing to undo.
+                            return;
+                        }
                         let _ = self.input_tx.send(InputEvent::KeyScanCode {
                             scan_code,
                             extended,
@@ -1038,6 +1087,7 @@ pub fn run_viewport_blocking(
         cached_cursor: None,
         cursor_in_video: false,
         forwarded_buttons: 0,
+        held_keys: Vec::new(),
     };
     event_loop.run_app(&mut app)?;
     Ok(())

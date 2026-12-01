@@ -715,13 +715,21 @@ impl HostSession {
             let mut payload = vec![0u8; len];
             input_rx.read_exact(&mut payload).await?;
             let event = InputEvent::decode_payload(&payload)?;
-            Ok(SequencedInputFrame { seq, event })
+            Ok(SequencedInputFrame {
+                seq,
+                prev_edge_seq: 0,
+                event,
+            })
         } else {
             let len = usize::from(first_u16);
             let mut payload = vec![0u8; len];
             input_rx.read_exact(&mut payload).await?;
             let event = InputEvent::decode_payload(&payload)?;
-            Ok(SequencedInputFrame { seq: 0, event })
+            Ok(SequencedInputFrame {
+                seq: 0,
+                prev_edge_seq: 0,
+                event,
+            })
         }
     }
 }
@@ -748,12 +756,13 @@ pub async fn read_file_frame(rx: &mut RecvStream) -> anyhow::Result<FileTransfer
 
 /// Sends peripheral input over two paths. Every event goes on the reliable UniStream with a
 /// sequence number; button and key edges are also sent as an unreliable QUIC datagram so they reach
-/// the Host without waiting behind stream retransmissions. The Host executes whichever copy arrives
-/// first and drops the other via `SlidingInputDeduplicator`.
+/// the Host without waiting behind stream retransmissions. The Host's `InputOrderer` runs each
+/// edge once, in the original order, and drops mouse moves the early edge has overtaken.
 pub struct DualPathInputSender {
     conn: Connection,
     stream: SendStream,
     next_seq: u32,
+    last_edge_seq: u32,
 }
 
 impl DualPathInputSender {
@@ -762,17 +771,20 @@ impl DualPathInputSender {
             conn,
             stream,
             next_seq: 1,
+            last_edge_seq: 0,
         }
     }
 
     pub async fn send(&mut self, event: InputEvent) -> anyhow::Result<()> {
         let frame = SequencedInputFrame {
             seq: self.next_seq,
+            prev_edge_seq: self.last_edge_seq,
             event,
         };
         // Sequence 0 is reserved for legacy unsequenced frames.
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
         if frame.event.is_urgent_edge() {
+            self.last_edge_seq = frame.seq;
             if let Ok(dgram) = frame.encode_urgent_datagram() {
                 let _ = self.conn.send_datagram(dgram);
             }
