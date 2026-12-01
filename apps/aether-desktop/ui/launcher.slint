@@ -4,7 +4,7 @@ export component MainWindow inherits Window {
     title: "AetherDesk - Decentralized Low-Latency Remote Desktop";
     min-width: 760px;
     preferred-width: 780px;
-    preferred-height: 695px;
+    preferred-height: 725px;
     background: #0d1117;
 
     init => {
@@ -31,8 +31,10 @@ export component MainWindow inherits Window {
     in-out property <int> stream-bitrate-preset-index: 0;
     in-out property <string> stream-bitrate-input: "auto";
     in property <bool> local-signal-running: false;
+    in-out property <bool> auto-rotate-passcode: false;
 
     callback refresh-passcode();
+    callback toggle-auto-rotate-passcode(bool);
     callback connect-remote(string, string, bool, int, int, int, string);
     callback apply-signal-url(string, string);
     callback settings-edited(string, string);
@@ -130,7 +132,7 @@ export component MainWindow inherits Window {
                     }
 
                     Text {
-                        text: "One-Time 6-Digit Verification Code";
+                        text: root.auto-rotate-passcode ? "One-Time 6-Digit Verification Code" : "6-Digit Verification Code";
                         font-size: 12px;
                         color: #8b949e;
                     }
@@ -148,6 +150,12 @@ export component MainWindow inherits Window {
                             text: "Rotate";
                             clicked => { root.refresh-passcode(); }
                         }
+                    }
+
+                    CheckBox {
+                        text: "Auto-rotate code after session ends";
+                        checked <=> root.auto-rotate-passcode;
+                        toggled => { root.toggle-auto-rotate-passcode(self.checked); }
                     }
 
                     LineEdit {
@@ -371,7 +379,7 @@ export component MainWindow inherits Window {
 
                     LineEdit {
                         horizontal-stretch: 1;
-                        placeholder-text: "Custom aether-relay URL (empty = default iroh relay)";
+                        placeholder-text: "Custom aether-relay URL (empty = Direct P2P first, auto fastest iroh relay)";
                         text <=> root.relay-url-input;
                         accepted => { root.apply-signal-url(root.signal-url-input, root.relay-url-input); }
                         edited => { root.settings-edited(root.signal-url-input, root.relay-url-input); }

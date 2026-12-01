@@ -20,8 +20,9 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::{net::TcpStream, task::JoinSet};
 use url::Url;
 
 /// Parsed incoming unreliable datagram multiplexed over the QUIC connection.
@@ -173,6 +174,17 @@ pub struct AetherNode {
     signal_client: Arc<RwLock<Option<SignalClient>>>,
     peer_store: KnownPeerStore,
     custom_relays: Arc<RwLock<Vec<RelayUrl>>>,
+    auto_relay: Arc<RwLock<Option<RelayUrl>>>,
+}
+
+fn build_quic_transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
+        .datagram_send_buffer_size(256 * 1024)
+        .send_window(2 * 1024 * 1024)
+        .initial_rtt(Duration::from_millis(30))
+        .keep_alive_interval(Duration::from_secs(3))
+        .build()
 }
 
 fn default_prod_relays() -> [RelayConfig; 4] {
@@ -184,26 +196,123 @@ fn default_prod_relays() -> [RelayConfig; 4] {
     ]
 }
 
+fn relay_config_for_url(url: &RelayUrl) -> RelayConfig {
+    default_prod_relays()
+        .into_iter()
+        .find(|cfg| cfg.url == *url)
+        .unwrap_or_else(|| RelayConfig::from(url.clone()))
+}
+
+/// Probes all 4 regional n0 relays (`use1-1`, `usw1-1`, `euc1-1`, `aps1-1`) concurrently over TCP:443
+/// and selects the lowest-latency reachable relay for the current region.
+pub async fn probe_fastest_regional_relay() -> Option<(RelayConfig, Duration)> {
+    let mut set = JoinSet::new();
+    for cfg in default_prod_relays() {
+        set.spawn(async move {
+            let parsed = Url::parse(cfg.url.as_str()).ok()?;
+            let host = parsed.host_str()?.trim_end_matches('.').to_string();
+            let port = parsed.port_or_known_default().unwrap_or(443);
+
+            let addrs_iter = tokio::time::timeout(
+                Duration::from_millis(1200),
+                tokio::net::lookup_host((host.as_str(), port)),
+            )
+            .await
+            .ok()?
+            .ok()?;
+
+            let mut addrs: Vec<SocketAddr> = addrs_iter.collect();
+            addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+
+            for sock in addrs.into_iter().take(2) {
+                let start = Instant::now();
+                if let Ok(Ok(_stream)) =
+                    tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(sock)).await
+                {
+                    return Some((cfg, start.elapsed()));
+                }
+            }
+            None
+        });
+    }
+
+    let overall_deadline = tokio::time::Instant::now() + Duration::from_millis(2200);
+    let mut wait_until = overall_deadline;
+    let mut best: Option<(RelayConfig, Duration)> = None;
+
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= wait_until {
+            break;
+        }
+        match tokio::time::timeout_at(wait_until, set.join_next()).await {
+            Ok(Some(Ok(Some((cfg, rtt))))) => {
+                let replace = match &best {
+                    None => true,
+                    Some((_, best_rtt)) => rtt < *best_rtt,
+                };
+                if replace {
+                    best = Some((cfg, rtt));
+                }
+                // Once one reachable regional relay responds, keep waiting at most 350ms
+                // for closer regions so blocked/far relays never stall startup or fallback.
+                let fast_cutoff = tokio::time::Instant::now() + Duration::from_millis(350);
+                if fast_cutoff < wait_until {
+                    wait_until = fast_cutoff;
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+
+    if let Some((ref cfg, rtt)) = best {
+        tracing::info!(
+            "selected fastest regional iroh relay {} ({:.1}ms TCP RTT)",
+            cfg.url,
+            rtt.as_secs_f64() * 1000.0
+        );
+    } else {
+        tracing::warn!("no regional iroh relay responded; direct P2P only");
+    }
+    best
+}
+
 impl AetherNode {
     pub async fn bind(
         identity: Arc<DeviceIdentity>,
         signal_server_url: Option<String>,
         custom_relay_url: Option<String>,
     ) -> anyhow::Result<Self> {
+        Self::bind_internal(identity, signal_server_url, custom_relay_url, false).await
+    }
+
+    /// Binds a Viewer-side endpoint that dials Direct P2P first without attaching any iroh relay
+    /// unless a custom relay URL was explicitly configured.
+    pub async fn bind_viewer(
+        identity: Arc<DeviceIdentity>,
+        signal_server_url: Option<String>,
+        custom_relay_url: Option<String>,
+    ) -> anyhow::Result<Self> {
+        Self::bind_internal(identity, signal_server_url, custom_relay_url, true).await
+    }
+
+    async fn bind_internal(
+        identity: Arc<DeviceIdentity>,
+        signal_server_url: Option<String>,
+        custom_relay_url: Option<String>,
+        is_viewer: bool,
+    ) -> anyhow::Result<Self> {
         let secret_key = SecretKey::from_bytes(&identity.secret_bytes());
-        let transport_cfg = QuicTransportConfig::builder()
-            .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
-            .datagram_send_buffer_size(256 * 1024)
-            .send_window(2 * 1024 * 1024)
-            .initial_rtt(Duration::from_millis(30))
-            .keep_alive_interval(Duration::from_secs(3))
-            .build();
-        let mut builder = Endpoint::builder(presets::N0)
+        let transport_cfg = build_quic_transport_config();
+        let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(secret_key)
             .transport_config(transport_cfg)
             .alpns(vec![AETHER_ALPN.to_vec()]);
 
         let mut initial_relays = Vec::new();
+        let mut initial_auto_relay = None;
+
         if let Some(relay_str) = custom_relay_url
             .as_deref()
             .map(str::trim)
@@ -211,9 +320,17 @@ impl AetherNode {
         {
             let relay_url = RelayUrl::from_str(relay_str)
                 .with_context(|| format!("invalid custom relay URL: {relay_str}"))?;
-            initial_relays.push(relay_url.clone());
-            let relay_map = RelayMap::from(relay_url);
-            builder = builder.relay_mode(RelayMode::Custom(relay_map));
+            let cfg = relay_config_for_url(&relay_url);
+            initial_relays.push(relay_url);
+            builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter([cfg])));
+        } else if is_viewer {
+            // Viewer starts with zero relays attached so empty relay setting strictly tries Direct P2P first.
+            builder = builder.relay_mode(RelayMode::Disabled);
+        } else if let Some((best_cfg, _rtt)) = probe_fastest_regional_relay().await {
+            initial_auto_relay = Some(best_cfg.url.clone());
+            builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter([best_cfg])));
+        } else {
+            builder = builder.relay_mode(RelayMode::Disabled);
         }
 
         let endpoint = builder.bind().await.context("failed to bind iroh QUIC endpoint")?;
@@ -229,11 +346,46 @@ impl AetherNode {
             signal_client: Arc::new(RwLock::new(initial_signal)),
             peer_store: KnownPeerStore::default(),
             custom_relays: Arc::new(RwLock::new(initial_relays)),
+            auto_relay: Arc::new(RwLock::new(initial_auto_relay)),
         };
 
-        node.spawn_lease_heartbeat_loop();
+        if !is_viewer {
+            node.spawn_lease_heartbeat_loop();
+        }
 
         Ok(node)
+    }
+
+    #[cfg(test)]
+    async fn bind_direct_only_for_test(identity: Arc<DeviceIdentity>) -> anyhow::Result<Self> {
+        let secret_key = SecretKey::from_bytes(&identity.secret_bytes());
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .secret_key(secret_key)
+            .transport_config(build_quic_transport_config())
+            .alpns(vec![AETHER_ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .context("failed to bind direct-only test endpoint")?;
+
+        Ok(Self {
+            identity,
+            endpoint,
+            signal_client: Arc::new(RwLock::new(None)),
+            peer_store: KnownPeerStore::default(),
+            custom_relays: Arc::new(RwLock::new(Vec::new())),
+            auto_relay: Arc::new(RwLock::new(None)),
+        })
+    }
+
+    pub fn active_relay_summary(&self) -> String {
+        if let Some(custom) = self.custom_relays.read().first() {
+            return custom.to_string();
+        }
+        if let Some(auto) = self.auto_relay.read().as_ref() {
+            return format!("P2P first (auto relay: {auto})");
+        }
+        "P2P direct only (offline)".to_string()
     }
 
     pub fn set_signal_server_url(&self, signal_server_url: Option<String>) -> anyhow::Result<()> {
@@ -246,7 +398,7 @@ impl AetherNode {
     }
 
     /// Switches the active `iroh` relay map immediately at runtime (removing default relays when
-    /// a custom relay URL is given, or restoring the default iroh relays when cleared).
+    /// a custom relay URL is given, or selecting the fastest regional iroh relay when cleared).
     pub async fn set_custom_relay(&self, custom_relay_url: Option<String>) -> anyhow::Result<()> {
         let defaults = default_prod_relays();
         let trimmed = custom_relay_url
@@ -254,41 +406,48 @@ impl AetherNode {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        let mut to_remove: Vec<RelayUrl> =
+            self.endpoint.addr().relay_urls().cloned().collect();
+        for cfg in &defaults {
+            to_remove.push(cfg.url.clone());
+        }
+        to_remove.extend(self.custom_relays.read().iter().cloned());
+        if let Some(prev_auto) = self.auto_relay.read().clone() {
+            to_remove.push(prev_auto);
+        }
+
         if let Some(url_str) = trimmed {
             let relay_url = RelayUrl::from_str(url_str)
                 .with_context(|| format!("invalid custom relay URL: {url_str}"))?;
             self.endpoint
                 .insert_relay(
                     relay_url.clone(),
-                    Arc::new(RelayConfig::from(relay_url.clone())),
+                    Arc::new(relay_config_for_url(&relay_url)),
                 )
                 .await;
 
-            let mut to_remove: Vec<RelayUrl> =
-                self.endpoint.addr().relay_urls().cloned().collect();
-            for cfg in defaults {
-                to_remove.push(cfg.url);
-            }
-            to_remove.extend(self.custom_relays.read().iter().cloned());
             for old in to_remove {
                 if old != relay_url {
                     let _ = self.endpoint.remove_relay(&old).await;
                 }
             }
             *self.custom_relays.write() = vec![relay_url];
+            *self.auto_relay.write() = None;
         } else {
-            let default_urls: Vec<RelayUrl> = defaults.iter().map(|c| c.url.clone()).collect();
-            for cfg in defaults {
+            self.custom_relays.write().clear();
+            let chosen = probe_fastest_regional_relay().await;
+            let chosen_url = chosen.as_ref().map(|(c, _)| c.url.clone());
+            if let Some((best_cfg, _rtt)) = chosen {
                 self.endpoint
-                    .insert_relay(cfg.url.clone(), Arc::new(cfg))
+                    .insert_relay(best_cfg.url.clone(), Arc::new(best_cfg))
                     .await;
             }
-            let prev = std::mem::take(&mut *self.custom_relays.write());
-            for old in prev {
-                if !default_urls.contains(&old) {
+            for old in to_remove {
+                if chosen_url.as_ref() != Some(&old) {
                     let _ = self.endpoint.remove_relay(&old).await;
                 }
             }
+            *self.auto_relay.write() = chosen_url;
         }
         Ok(())
     }
@@ -485,11 +644,106 @@ impl AetherNode {
         };
 
         let host_pubkey: [u8; 32] = *endpoint_addr.id.as_bytes();
-        let conn = self
-            .endpoint
-            .connect(endpoint_addr, AETHER_ALPN)
-            .await
-            .context("QUIC connection failed")?;
+        let direct_addrs: Vec<SocketAddr> = endpoint_addr.ip_addrs().copied().collect();
+        let host_relay_url: Option<RelayUrl> = endpoint_addr.relay_urls().next().cloned();
+        let has_custom_relay = !self.custom_relays.read().is_empty();
+
+        let (conn, keepalive_endpoint) = if !has_custom_relay {
+            // Phase 1: Strictly try Direct P2P first without contacting any iroh relay.
+            let direct_res = if !direct_addrs.is_empty() {
+                let mut direct_only = EndpointAddr::new(endpoint_addr.id);
+                for sock in &direct_addrs {
+                    direct_only = direct_only.with_ip_addr(*sock);
+                }
+                match tokio::time::timeout(
+                    Duration::from_millis(2500),
+                    self.endpoint.connect(direct_only, AETHER_ALPN),
+                )
+                .await
+                {
+                    Ok(Ok(conn)) => Ok(conn),
+                    Ok(Err(err)) => Err(err.into()),
+                    Err(_) => Err(anyhow::anyhow!("direct P2P connect timed out after 2.5s")),
+                }
+            } else {
+                Err(anyhow::anyhow!("no direct P2P addresses advertised for peer"))
+            };
+
+            match direct_res {
+                Ok(conn) => (conn, self.endpoint.clone()),
+                Err(direct_err) => {
+                    tracing::info!(
+                        "direct P2P failed ({direct_err:#}); probing fastest regional iroh relay..."
+                    );
+                    let mut fallback_relays = Vec::new();
+                    if let Some((best_cfg, _rtt)) = probe_fastest_regional_relay().await {
+                        fallback_relays.push(best_cfg);
+                    }
+                    if let Some(ref h_url) = host_relay_url {
+                        if !fallback_relays.iter().any(|c| &c.url == h_url) {
+                            fallback_relays.push(relay_config_for_url(h_url));
+                        }
+                    }
+                    if fallback_relays.is_empty() {
+                        return Err(direct_err)
+                            .context("direct P2P failed and no regional iroh relay was reachable");
+                    }
+
+                    let secret_key = SecretKey::from_bytes(&self.identity.secret_bytes());
+                    let fallback_ep = Endpoint::builder(presets::Minimal)
+                        .secret_key(secret_key)
+                        .transport_config(build_quic_transport_config())
+                        .alpns(vec![AETHER_ALPN.to_vec()])
+                        .relay_mode(RelayMode::Custom(RelayMap::from_iter(
+                            fallback_relays.clone(),
+                        )))
+                        .bind()
+                        .await
+                        .context("failed to bind regional relay fallback endpoint")?;
+
+                    for _ in 0..24 {
+                        if fallback_ep.addr().relay_urls().next().is_some() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+
+                    let mut fallback_addr = EndpointAddr::new(endpoint_addr.id);
+                    for sock in &direct_addrs {
+                        fallback_addr = fallback_addr.with_ip_addr(*sock);
+                    }
+                    if let Some(relay_url) =
+                        host_relay_url.or_else(|| fallback_relays.first().map(|c| c.url.clone()))
+                    {
+                        fallback_addr = fallback_addr.with_relay_url(relay_url);
+                    }
+
+                    let conn = tokio::time::timeout(
+                        Duration::from_secs(12),
+                        fallback_ep.connect(fallback_addr, AETHER_ALPN),
+                    )
+                    .await
+                    .context("regional iroh relay fallback timed out")?
+                    .with_context(|| {
+                        format!("QUIC relay fallback failed (direct P2P: {direct_err:#})")
+                    })?;
+                    (conn, fallback_ep)
+                }
+            }
+        } else {
+            let mut dial_addr = endpoint_addr;
+            if dial_addr.relay_urls().next().is_none() {
+                if let Some(custom_url) = self.custom_relays.read().first().cloned() {
+                    dial_addr = dial_addr.with_relay_url(custom_url);
+                }
+            }
+            let conn = self
+                .endpoint
+                .connect(dial_addr, AETHER_ALPN)
+                .await
+                .context("QUIC connection failed")?;
+            (conn, self.endpoint.clone())
+        };
 
         // Verify TLS peer identity matches resolved EndpointId
         let tls_peer_id = conn.remote_id();
@@ -588,6 +842,7 @@ impl AetherNode {
                     desktop_width,
                     desktop_height,
                     monitor_count,
+                    _keepalive_endpoint: keepalive_endpoint,
                 })
             }
             ControlMessage::AuthResult {
@@ -630,17 +885,10 @@ impl AetherNode {
                 requested_caps,
             } => {
                 if protocol_version != PROTOCOL_VERSION || viewer_endpoint_id != remote_pubkey {
-                    let _ = write_control_msg(
+                    send_auth_rejection_and_flush(
+                        &conn,
                         &mut ctrl_tx,
-                        &ControlMessage::AuthResult {
-                            accepted: false,
-                            server_confirm_mac: [0u8; 32],
-                            granted_caps: 0,
-                            desktop_width: 0,
-                            desktop_height: 0,
-                            monitor_count: 0,
-                            reason: Some("protocol version or TLS identity mismatch".into()),
-                        },
+                        "protocol version or TLS identity mismatch",
                     )
                     .await;
                     anyhow::bail!("viewer identity or protocol mismatch");
@@ -703,23 +951,36 @@ impl AetherNode {
                 }))
             }
             Err(err) => {
-                let _ = write_control_msg(
+                send_auth_rejection_and_flush(
+                    &conn,
                     &mut ctrl_tx,
-                    &ControlMessage::AuthResult {
-                        accepted: false,
-                        server_confirm_mac: [0u8; 32],
-                        granted_caps: 0,
-                        desktop_width: 0,
-                        desktop_height: 0,
-                        monitor_count: 0,
-                        reason: Some("invalid 6-digit verification code".into()),
-                    },
+                    "invalid 6-digit verification code",
                 )
                 .await;
                 Err(err.into())
             }
         }
     }
+}
+
+async fn send_auth_rejection_and_flush(conn: &Connection, ctrl_tx: &mut SendStream, reason: &str) {
+    let _ = write_control_msg(
+        ctrl_tx,
+        &ControlMessage::AuthResult {
+            accepted: false,
+            server_confirm_mac: [0u8; 32],
+            granted_caps: 0,
+            desktop_width: 0,
+            desktop_height: 0,
+            monitor_count: 0,
+            reason: Some(reason.to_string()),
+        },
+    )
+    .await;
+    let _ = ctrl_tx.finish();
+    // Wait briefly for the viewer to receive/ack AuthResult so APPLICATION_CLOSE doesn't truncate it.
+    let _ = tokio::time::timeout(Duration::from_millis(500), ctrl_tx.stopped()).await;
+    conn.close(2u32.into(), reason.as_bytes());
 }
 
 pub struct ViewerSession {
@@ -731,6 +992,7 @@ pub struct ViewerSession {
     pub desktop_width: u32,
     pub desktop_height: u32,
     pub monitor_count: u8,
+    _keepalive_endpoint: Endpoint,
 }
 
 impl ViewerSession {
@@ -1296,5 +1558,123 @@ mod tests {
         let formatted_query = aether_proto::format_short_code_pretty(&code);
         assert_eq!(store.lookup(&formatted_query), Some(rec));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_regional_iroh_relays_cover_all_four_regions() {
+        let urls: Vec<String> = default_prod_relays()
+            .into_iter()
+            .map(|c| c.url.to_string())
+            .collect();
+        for expected in [
+            "https://use1-1.relay.n0.iroh.link.",
+            "https://usw1-1.relay.n0.iroh.link.",
+            "https://euc1-1.relay.n0.iroh.link.",
+            "https://aps1-1.relay.n0.iroh.link.",
+        ] {
+            assert!(
+                urls.iter().any(|u| u == expected),
+                "missing regional relay {expected} in {urls:?}"
+            );
+        }
+    }
+
+    async fn wait_for_bound_addrs(node: &AetherNode) {
+        for _ in 0..40 {
+            if !filter_advertisable_addrs(node.endpoint().addr().ip_addrs().copied()).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_direct_p2p_wrong_passcode_surfaces_auth_rejection() {
+        let host_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let viewer_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let host = AetherNode::bind_direct_only_for_test(host_id).await.unwrap();
+        let viewer = AetherNode::bind_direct_only_for_test(viewer_id)
+            .await
+            .unwrap();
+        wait_for_bound_addrs(&host).await;
+
+        let ticket = host.export_direct_ticket();
+        let pass = Arc::new(RwLock::new("123456".to_string()));
+        let host_task = {
+            let host = host.clone();
+            let pass = pass.clone();
+            tokio::spawn(async move { host.accept_host_session(pass, 1920, 1080, 1).await })
+        };
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&ticket, "000000"),
+        )
+        .await
+        .expect("viewer connect timed out")
+        .err()
+        .expect("wrong passcode should be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("invalid 6-digit verification code"),
+            "expected explicit rejection reason, got: {msg}"
+        );
+        let host_res = host_task.await.unwrap();
+        assert!(host_res.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_direct_p2p_reconnect_with_same_passcode_succeeds() {
+        let host_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let viewer_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let host = AetherNode::bind_direct_only_for_test(host_id).await.unwrap();
+        let viewer = AetherNode::bind_direct_only_for_test(viewer_id)
+            .await
+            .unwrap();
+        wait_for_bound_addrs(&host).await;
+
+        let ticket = host.export_direct_ticket();
+        let pass = Arc::new(RwLock::new("654321".to_string()));
+        let host_task = {
+            let host = host.clone();
+            let pass = pass.clone();
+            tokio::spawn(async move {
+                for _ in 0..2 {
+                    let hs = host
+                        .accept_host_session(pass.clone(), 1920, 1080, 1)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let _ = hs.conn.closed().await;
+                }
+            })
+        };
+
+        let s1 = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&ticket, "654321"),
+        )
+        .await
+        .expect("first connect timed out")
+        .expect("first connect should succeed");
+        assert_eq!(s1.desktop_width, 1920);
+        s1.conn.close(0u32.into(), b"bye");
+        drop(s1);
+
+        let s2 = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&ticket, "654321"),
+        )
+        .await
+        .expect("second connect timed out")
+        .expect("immediate reconnect with same passcode should succeed");
+        assert_eq!(s2.desktop_width, 1920);
+        s2.conn.close(0u32.into(), b"bye");
+        drop(s2);
+
+        tokio::time::timeout(Duration::from_secs(5), host_task)
+            .await
+            .expect("host task timed out")
+            .unwrap();
     }
 }

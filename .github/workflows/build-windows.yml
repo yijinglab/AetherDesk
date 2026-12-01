@@ -47,14 +47,15 @@ jobs:
           cache-on-failure: true
           cache-directories: /home/runner/.cache/cargo-xwin
 
-      - name: Run headless core unit tests (Proto, Crypto, Signal, Media FEC, Codec)
+      - name: Run headless core unit tests (Proto, Crypto, Signal, Media FEC, Codec, Net)
         run: |
           cargo test \
             -p aether-proto \
             -p aether-crypto \
             -p aether-signal \
             -p aether-media \
-            -p aether-codec
+            -p aether-codec \
+            -p aether-net
 
       - name: Cross-compile Windows x64 Release executables
         run: |

@@ -118,6 +118,36 @@ fn save_relay_url_locally(url: &str) {
     let _ = std::fs::write(path, url.trim());
 }
 
+fn auto_rotate_settings_file_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("AetherDesk").join("auto_rotate_passcode.txt")
+}
+
+fn load_saved_auto_rotate_passcode() -> bool {
+    std::fs::read_to_string(auto_rotate_settings_file_path())
+        .ok()
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+fn save_auto_rotate_passcode(enabled: bool) {
+    let path = auto_rotate_settings_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, if enabled { "1" } else { "0" });
+}
+
+#[derive(Clone)]
+struct ActiveHostSession {
+    id: u64,
+    stop_flag: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    done_notify: Arc<tokio::sync::Notify>,
+}
+
 fn fps_from_index(index: i32) -> u8 {
     match index {
         1 => 30,
@@ -179,13 +209,11 @@ async fn apply_signal_and_relay_live(
     }
     match node.set_signal_server_url(Some(url_str.clone())) {
         Ok(()) => {
+            // Brief settle wait so net-report populates the switched relay URL & QAD endpoints.
+            tokio::time::sleep(Duration::from_millis(250)).await;
             let res = node.publish_lease_once().await;
             let ticket = node.export_direct_ticket();
-            let relay_desc = if relay_str.is_empty() {
-                "default iroh relay".to_string()
-            } else {
-                relay_str
-            };
+            let relay_desc = node.active_relay_summary();
             let msg = match res {
                 Ok(()) => format!("Active: Signal={url_str} | Relay={relay_desc}"),
                 Err(err) => {
@@ -236,13 +264,17 @@ fn main() -> anyhow::Result<()> {
 
     let identity = Arc::new(DeviceIdentity::load_or_create(&identity_key_path())?);
     let active_passcode = Arc::new(RwLock::new(generate_6digit_passcode()));
-    let active_stop_flag: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    let auto_rotate_initial = load_saved_auto_rotate_passcode();
+    let auto_rotate_passcode = Arc::new(AtomicBool::new(auto_rotate_initial));
+    let active_session: Arc<Mutex<Option<ActiveHostSession>>> = Arc::new(Mutex::new(None));
+    let session_seq = Arc::new(AtomicU64::new(0));
     let shared_node: Arc<RwLock<Option<AetherNode>>> = Arc::new(RwLock::new(None));
 
     let ui = MainWindow::new()?;
     ui.set_is_elevated(is_process_elevated());
     ui.set_local_short_code(format_short_code_pretty(identity.short_code()).into());
     ui.set_local_passcode(active_passcode.read().as_str().into());
+    ui.set_auto_rotate_passcode(auto_rotate_initial);
     if let Some(saved_url) = load_saved_signal_url() {
         ui.set_signal_url_input(saved_url.into());
     }
@@ -257,7 +289,7 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
-    // 1. Rotate 6-digit verification passcode
+    // 1. Rotate 6-digit verification passcode & optional auto-rotate setting
     {
         let pass_ref = active_passcode.clone();
         let ui_weak = ui.as_weak();
@@ -269,14 +301,22 @@ fn main() -> anyhow::Result<()> {
             }
         });
     }
+    {
+        let auto_rot_ref = auto_rotate_passcode.clone();
+        ui.on_toggle_auto_rotate_passcode(move |enabled| {
+            auto_rot_ref.store(enabled, Ordering::Relaxed);
+            save_auto_rotate_passcode(enabled);
+        });
+    }
 
     // 2. Disconnect active screen-sharing session (Mandatory user stop button)
     {
-        let stop_holder = active_stop_flag.clone();
+        let sess_holder = active_session.clone();
         let ui_weak = ui.as_weak();
         ui.on_disconnect_active_sharing(move || {
-            if let Some(flag) = stop_holder.lock().take() {
-                flag.store(true, Ordering::Relaxed);
+            // Leave entry in `active_session` until cleanup finishes so reconnects still await done_notify.
+            if let Some(sess) = sess_holder.lock().as_ref() {
+                sess.stop_flag.store(true, Ordering::Relaxed);
             }
             if let Some(win) = ui_weak.upgrade() {
                 win.set_active_sharing_banner("".into());
@@ -441,7 +481,9 @@ fn main() -> anyhow::Result<()> {
     {
         let id_boot = identity.clone();
         let pass_boot = active_passcode.clone();
-        let stop_holder = active_stop_flag.clone();
+        let sess_holder = active_session.clone();
+        let sess_seq_boot = session_seq.clone();
+        let auto_rot_boot = auto_rotate_passcode.clone();
         let node_holder = shared_node.clone();
         let ui_weak = ui.as_weak();
         let default_sig = ui.get_signal_url_input().to_string();
@@ -472,14 +514,18 @@ fn main() -> anyhow::Result<()> {
 
             let ui_ready = ui_weak.clone();
             let initial_ticket = last_ticket.clone();
+            let relay_summary = node.active_relay_summary();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(w) = ui_ready.upgrade() {
                     w.set_direct_ticket(initial_ticket.into());
-                    w.set_status_text("QUIC P2P Ready (TLS 1.3 + Hole Punching Active)".into());
+                    w.set_status_text(
+                        format!("QUIC Ready ({relay_summary})").into(),
+                    );
                 }
             });
 
-            // Periodically refresh direct_ticket in the UI as QAD/STUN finishes discovering WAN/relay addrs.
+            // Periodically refresh direct_ticket in the UI as QAD/STUN finishes discovering WAN/relay addrs
+            // and immediately republish updated IP/relay lease to Signal so P2P dials don't wait 45s.
             let node_ticket = node.clone();
             let ui_ticket = ui_weak.clone();
             tokio::spawn(async move {
@@ -488,6 +534,7 @@ fn main() -> anyhow::Result<()> {
                     let next_ticket = node_ticket.export_direct_ticket();
                     if next_ticket != last_ticket {
                         last_ticket = next_ticket.clone();
+                        let _ = node_ticket.publish_lease_once().await;
                         let ui_cb = ui_ticket.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(w) = ui_cb.upgrade() {
@@ -503,6 +550,7 @@ fn main() -> anyhow::Result<()> {
                     let next_ticket = node_ticket.export_direct_ticket();
                     if next_ticket != last_ticket {
                         last_ticket = next_ticket.clone();
+                        let _ = node_ticket.publish_lease_once().await;
                         let ui_cb = ui_ticket.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(w) = ui_cb.upgrade() {
@@ -523,20 +571,33 @@ fn main() -> anyhow::Result<()> {
                     .await
                 {
                     Ok(Some(host_session)) => {
-                        // Gracefully stop any prior sharing session first so DXGI DuplicateOutput is released
-                        let had_prior = if let Some(prev_flag) = stop_holder.lock().take() {
-                            prev_flag.store(true, Ordering::Relaxed);
-                            true
-                        } else {
-                            false
-                        };
-                        if had_prior {
-                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        // Deterministically wait for any prior session to exit & release DXGI DuplicateOutput
+                        let prev_sess = { sess_holder.lock().clone() };
+                        if let Some(prev) = prev_sess {
+                            prev.stop_flag.store(true, Ordering::Relaxed);
+                            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                            while !prev.finished.load(Ordering::Acquire) {
+                                let notified = prev.done_notify.notified();
+                                if prev.finished.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
 
+                        let my_id = sess_seq_boot.fetch_add(1, Ordering::AcqRel) + 1;
                         let peer_short = format!("{:.10}", host_session.viewer_id.to_string());
                         let stop_flag = Arc::new(AtomicBool::new(false));
-                        *stop_holder.lock() = Some(stop_flag.clone());
+                        let finished = Arc::new(AtomicBool::new(false));
+                        let done_notify = Arc::new(tokio::sync::Notify::new());
+                        *sess_holder.lock() = Some(ActiveHostSession {
+                            id: my_id,
+                            stop_flag: stop_flag.clone(),
+                            finished: finished.clone(),
+                            done_notify: done_notify.clone(),
+                        });
 
                         let ui_on = ui_weak.clone();
                         let _ = slint::invoke_from_event_loop(move || {
@@ -562,6 +623,9 @@ fn main() -> anyhow::Result<()> {
                             }
                         });
                         let pass_rotate = pass_boot.clone();
+                        let sess_holder_done = sess_holder.clone();
+                        let sess_seq_done = sess_seq_boot.clone();
+                        let auto_rotate_done = auto_rot_boot.clone();
                         tokio::spawn(async move {
                             let _ = presenter::serve_authenticated_peer(
                                 host_session,
@@ -569,15 +633,32 @@ fn main() -> anyhow::Result<()> {
                                 on_notice,
                             )
                             .await;
-                            // Rotate one-time 6-digit passcode automatically after session ends!
-                            let next_pass = generate_6digit_passcode();
-                            *pass_rotate.write() = next_pass.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(w) = ui_off.upgrade() {
-                                    w.set_active_sharing_banner("".into());
-                                    w.set_local_passcode(next_pass.into());
+                            finished.store(true, Ordering::Release);
+                            done_notify.notify_waiters();
+
+                            if sess_seq_done.load(Ordering::Acquire) == my_id {
+                                {
+                                    let mut guard = sess_holder_done.lock();
+                                    if guard.as_ref().is_some_and(|s| s.id == my_id) {
+                                        *guard = None;
+                                    }
                                 }
-                            });
+                                let next_pass = if auto_rotate_done.load(Ordering::Relaxed) {
+                                    let next = generate_6digit_passcode();
+                                    *pass_rotate.write() = next.clone();
+                                    Some(next)
+                                } else {
+                                    None
+                                };
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(w) = ui_off.upgrade() {
+                                        w.set_active_sharing_banner("".into());
+                                        if let Some(next) = next_pass {
+                                            w.set_local_passcode(next.into());
+                                        }
+                                    }
+                                });
+                            }
                         });
                     }
                     Ok(None) => break,

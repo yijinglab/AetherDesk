@@ -333,7 +333,7 @@ fn main() -> anyhow::Result<()> {
 
             let plan_fps = if fps == 0 { 30 } else { fps };
             let session = rt.block_on(async {
-                let node = AetherNode::bind(
+                let node = AetherNode::bind_viewer(
                     identity,
                     Some(cli.signal_url),
                     cli.relay_url,

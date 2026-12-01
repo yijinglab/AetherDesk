@@ -417,8 +417,30 @@ pub async fn serve_authenticated_peer(
     let conn_cap = conn.clone();
     let rt_cap = tokio::runtime::Handle::current();
 
-    std::thread::spawn(move || {
-        let Ok(mut capturer) = DesktopCapturer::open_monitor(0) else {
+    let cap_handle = std::thread::spawn(move || {
+        let mut capturer = None;
+        for attempt in 0..6 {
+            if stop_cap.load(Ordering::Relaxed) {
+                return;
+            }
+            match DesktopCapturer::open_monitor(0) {
+                Ok(cap) => {
+                    capturer = Some(cap);
+                    break;
+                }
+                Err(err) => {
+                    if attempt == 5 {
+                        tracing::error!(
+                            "failed to open DXGI monitor capture after retries: {err:#}"
+                        );
+                        stop_cap.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
+        }
+        let Some(mut capturer) = capturer else {
             stop_cap.store(true, Ordering::Relaxed);
             return;
         };
@@ -494,7 +516,7 @@ pub async fn serve_authenticated_peer(
     let notice_enc = on_notice.clone();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<anyhow::Result<()>>();
 
-    std::thread::spawn(move || {
+    let enc_handle = std::thread::spawn(move || {
         let result = (|| -> anyhow::Result<()> {
             let (init_w, init_h) = DesktopCapturer::primary_screen_dimensions();
             let mut encoder = ScreenEncoder::new(init_w, init_h, false);
@@ -697,5 +719,12 @@ pub async fn serve_authenticated_peer(
     input_task.abort();
     file_accept_task.abort();
     conn.close(0u32.into(), b"session ended");
+    // Wait until DXGI capture and hardware encoder threads fully exit and release resources
+    // before accepting or starting a replacement remote session.
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = cap_handle.join();
+        let _ = enc_handle.join();
+    })
+    .await;
     Ok(())
 }

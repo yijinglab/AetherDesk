@@ -284,7 +284,9 @@ pub fn run_isolated_viewer_from_stdin() -> anyhow::Result<()> {
         .map(ToOwned::to_owned);
 
     let session = rt.block_on(async {
-        let node = AetherNode::bind(ephemeral_id, Some(spec.signal_url.clone()), relay_clean).await?;
+        let node =
+            AetherNode::bind_viewer(ephemeral_id, Some(spec.signal_url.clone()), relay_clean)
+                .await?;
         let mut s = node.connect_viewer(&spec.target, &spec.passcode).await?;
         let plan = resolution.plan((s.desktop_width, s.desktop_height), None, plan_fps);
         for msg in stream_control_messages(plan, fps, bitrate_mbps, spec.yuv444) {
