@@ -1,5 +1,5 @@
 use aether_capture::{CapturedDesktopFrame, DesktopCapturer};
-use aether_codec::ScreenEncoder;
+use aether_codec::{ScreenEncoder, DEFAULT_MAX_OUTPUT};
 use aether_input::{ClipboardBridge, InputInjector};
 use aether_media::{packetize_frame_with_fec, AbrController, AbrDecision};
 use aether_net::{HostSession, IncomingDatagram, ViewerSession};
@@ -34,6 +34,8 @@ struct SharedEncoderState {
     switch_monitor: Option<u8>,
     highest_acked_seq: u32,
     last_ack_at: Instant,
+    /// Largest stream size requested by the Viewer (`ControlMessage::StreamViewport`).
+    max_output: (u32, u32),
 }
 
 /// Capacity-1 overwrite slot decoupling DXGI screen capture from network congestion.
@@ -96,6 +98,7 @@ pub async fn serve_authenticated_peer(
         switch_monitor: None,
         highest_acked_seq: 0,
         last_ack_at: Instant::now(),
+        max_output: DEFAULT_MAX_OUTPUT,
     }));
 
     let active_monitor = Arc::new(AtomicU32::new(0));
@@ -206,6 +209,13 @@ pub async fn serve_authenticated_peer(
                 ControlMessage::SwitchMonitor { monitor_index } => {
                     mon_ctrl.store(u32::from(monitor_index), Ordering::Relaxed);
                     cfg_ctrl.lock().switch_monitor = Some(monitor_index);
+                }
+                ControlMessage::StreamViewport {
+                    max_width,
+                    max_height,
+                } => {
+                    tracing::info!("viewer requested stream size up to {max_width}x{max_height}");
+                    cfg_ctrl.lock().max_output = (max_width.max(2), max_height.max(2));
                 }
                 ControlMessage::ClipboardText { text } => {
                     if let Some(bridge) = &clipboard {
@@ -458,7 +468,7 @@ pub async fn serve_authenticated_peer(
                     continue;
                 };
 
-                let (force_kf, yuv444, bitrate_kbps, fec_ratio) = {
+                let (force_kf, yuv444, bitrate_kbps, fec_ratio, max_output) = {
                     let mut g = shared_cfg.lock();
                     let fk = g.force_keyframe;
                     g.force_keyframe = false;
@@ -467,6 +477,7 @@ pub async fn serve_authenticated_peer(
                         g.yuv444,
                         g.decision.target_bitrate_kbps,
                         g.decision.fec_redundancy_ratio,
+                        g.max_output,
                     )
                 };
 
@@ -474,6 +485,7 @@ pub async fn serve_authenticated_peer(
                     encoder.request_keyframe();
                 }
                 encoder.update_abr(bitrate_kbps, yuv444);
+                encoder.set_max_output(max_output.0, max_output.1);
 
                 let encoded =
                     encoder.encode_bgra(desktop.width, desktop.height, &desktop.bgra_bytes)?;

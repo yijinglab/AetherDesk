@@ -251,7 +251,7 @@ fn main() -> anyhow::Result<()> {
     // 5. Connect to remote peer and open isolated DX12/GPU wgpu viewport process
     {
         let ui_weak = ui.as_weak();
-        ui.on_connect_remote(move |target, passcode, yuv444| {
+        ui.on_connect_remote(move |target, passcode, yuv444, resolution_index| {
             let (sig_url, relay_url) = ui_weak
                 .upgrade()
                 .map(|w| {
@@ -273,6 +273,9 @@ fn main() -> anyhow::Result<()> {
                     signal_url: sig_url,
                     relay_url,
                     yuv444,
+                    resolution: aether_codec::StreamResolution::from_index(resolution_index)
+                        .as_str()
+                        .to_string(),
                 },
                 move |status_msg| {
                     let ui_cb = ui_status.clone();

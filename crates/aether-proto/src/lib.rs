@@ -207,6 +207,12 @@ pub enum ControlMessage {
     Disconnect {
         reason: String,
     },
+    /// Largest stream size the Viewer wants (physical pixels). The Host downscales its desktop to fit,
+    /// keeping the aspect ratio, and never upscales. Appended last to keep earlier variant tags stable.
+    StreamViewport {
+        max_width: u32,
+        max_height: u32,
+    },
 }
 
 impl ControlMessage {

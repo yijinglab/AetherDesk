@@ -1,4 +1,4 @@
-use aether_codec::{is_keyframe_packet, ScreenDecoder};
+use aether_codec::{is_keyframe_packet, ScreenDecoder, StreamPlan, StreamResolution};
 use aether_crypto::DeviceIdentity;
 use aether_media::FrameReassembler;
 use aether_input::ClipboardBridge;
@@ -6,7 +6,9 @@ use aether_net::{AetherNode, DualPathInputSender, IncomingDatagram, ViewerSessio
 use aether_proto::{
     summarize_target_label, ControlMessage, InputEvent, CAP_CLIPBOARD_SYNC, CAP_FILE_TRANSFER,
 };
-use aether_render::{build_viewport_loop, run_viewport_blocking, ViewportEvent, ViewportProxy};
+use aether_render::{
+    build_viewport_loop, run_viewport_blocking, ViewportEvent, ViewportProxy, ViewportSinks,
+};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -21,7 +23,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc::UnboundedReceiver, Notify};
+use tokio::sync::{
+    mpsc::{UnboundedReceiver, UnboundedSender},
+    Notify,
+};
 
 /// How long a file-transfer status line stays in the viewport title after its last update.
 const TRANSFER_NOTE_TTL: Duration = Duration::from_secs(8);
@@ -34,6 +39,66 @@ pub struct ViewerLaunchSpec {
     #[serde(default)]
     pub relay_url: Option<String>,
     pub yuv444: bool,
+    /// Stream resolution policy: `auto` (follow the viewport window), `1080p`, `1440p` or `2160p`.
+    #[serde(default)]
+    pub resolution: String,
+}
+
+/// Frame rate requested from the Host.
+const STREAM_FPS: u8 = 60;
+
+/// `StreamViewport` + `ConfigureStream` messages that ask the Host for `plan`.
+fn stream_control_messages(plan: StreamPlan, yuv444: bool) -> [ControlMessage; 2] {
+    [
+        ControlMessage::StreamViewport {
+            max_width: plan.max_output.0,
+            max_height: plan.max_output.1,
+        },
+        ControlMessage::ConfigureStream {
+            max_fps: STREAM_FPS,
+            target_bitrate_kbps: if yuv444 {
+                plan.bitrate_kbps.max(12_000)
+            } else {
+                plan.bitrate_kbps
+            },
+            yuv444,
+        },
+    ]
+}
+
+/// With `Auto` resolution, asks the Host for a new stream size whenever the viewport window is
+/// resized, so the picture is shown 1:1. Resizes are debounced (400 ms) so dragging the window edge
+/// re-creates the Host encoder once, and nothing is sent if the encoded size would not change.
+async fn follow_viewport_size(
+    mut size_rx: UnboundedReceiver<(u32, u32)>,
+    out: UnboundedSender<ControlMessage>,
+    resolution: StreamResolution,
+    host: (u32, u32),
+    yuv444: bool,
+    mut last: StreamPlan,
+) {
+    if !resolution.follows_window() {
+        return;
+    }
+    while let Some(mut size) = size_rx.recv().await {
+        loop {
+            match tokio::time::timeout(Duration::from_millis(400), size_rx.recv()).await {
+                Ok(Some(next)) => size = next,
+                Ok(None) => return,
+                Err(_) => break,
+            }
+        }
+        let plan = resolution.plan(host, Some(size), STREAM_FPS);
+        if plan.output == last.output {
+            continue;
+        }
+        last = plan;
+        for msg in stream_control_messages(plan, yuv444) {
+            if out.send(msg).is_err() {
+                return;
+            }
+        }
+    }
 }
 
 pub fn spawn_remote_viewer_process(
@@ -100,6 +165,7 @@ pub fn run_isolated_viewer_from_stdin() -> anyhow::Result<()> {
     std::io::stdin().read_to_end(&mut raw_stdin)?;
     let spec: ViewerLaunchSpec = serde_json::from_slice(&raw_stdin)?;
     let short_label = summarize_target_label(&spec.target);
+    let resolution = StreamResolution::parse(&spec.resolution).unwrap_or_default();
 
     let (event_loop, proxy) = build_viewport_loop()?;
 
@@ -118,35 +184,62 @@ pub fn run_isolated_viewer_from_stdin() -> anyhow::Result<()> {
     let session = rt.block_on(async {
         let node = AetherNode::bind(ephemeral_id, Some(spec.signal_url.clone()), relay_clean).await?;
         let mut s = node.connect_viewer(&spec.target, &spec.passcode).await?;
-        s.send_control(&ControlMessage::ConfigureStream {
-            max_fps: 60,
-            target_bitrate_kbps: if spec.yuv444 { 12_000 } else { 3_000 },
-            yuv444: spec.yuv444,
-        })
-        .await?;
-        Ok::<ViewerSession, anyhow::Error>(s)
+        let plan = resolution.plan((s.desktop_width, s.desktop_height), None, STREAM_FPS);
+        for msg in stream_control_messages(plan, spec.yuv444) {
+            s.send_control(&msg).await?;
+        }
+        Ok::<(ViewerSession, StreamPlan), anyhow::Error>((s, plan))
     })?;
+    let (session, initial_plan) = session;
 
     let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
     let (file_tx, file_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (size_tx, size_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
     let init_w = session.desktop_width;
     let init_h = session.desktop_height;
     let title = format!("AetherDesk - {short_label}");
 
-    let net_handle = rt.spawn(run_viewer_streams(session, proxy, input_rx, file_rx));
-    let res = run_viewport_blocking(event_loop, title, init_w, init_h, input_tx, Some(file_tx));
+    let streams = ViewerStreamSetup {
+        resolution,
+        yuv444: spec.yuv444,
+        initial_plan,
+        file_rx,
+        size_rx,
+    };
+    let net_handle = rt.spawn(run_viewer_streams(session, proxy, input_rx, streams));
+    let res = run_viewport_blocking(
+        event_loop,
+        title,
+        init_w,
+        init_h,
+        ViewportSinks {
+            input: input_tx,
+            dropped_files: Some(file_tx),
+            surface_size: Some(size_tx),
+        },
+    );
     net_handle.abort();
     res
+}
+
+/// Viewer-side inputs for the session's network tasks besides the session itself.
+struct ViewerStreamSetup {
+    resolution: StreamResolution,
+    yuv444: bool,
+    initial_plan: StreamPlan,
+    file_rx: UnboundedReceiver<PathBuf>,
+    size_rx: UnboundedReceiver<(u32, u32)>,
 }
 
 async fn run_viewer_streams(
     session: ViewerSession,
     proxy: ViewportProxy,
     mut input_rx: UnboundedReceiver<InputEvent>,
-    file_rx: UnboundedReceiver<PathBuf>,
+    setup: ViewerStreamSetup,
 ) {
     let epoch = Instant::now();
     let granted_caps = session.granted_caps;
+    let file_rx = setup.file_rx;
     let conn_dgram = session.conn.clone();
     let conn_reliable = session.conn.clone();
     let conn_files = session.conn.clone();
@@ -171,6 +264,16 @@ async fn run_viewer_streams(
     } else {
         None
     };
+
+    // Auto resolution: keep the stream at the viewport window size.
+    let viewport_task = tokio::spawn(follow_viewport_size(
+        setup.size_rx,
+        ctrl_out_tx.clone(),
+        setup.resolution,
+        (session.desktop_width, session.desktop_height),
+        setup.yuv444,
+        setup.initial_plan,
+    ));
 
     // Files dropped onto the viewport window are uploaded to the Host one at a time.
     let note_files = transfer_note.clone();
@@ -484,6 +587,7 @@ async fn run_viewer_streams(
     }
 
     drop(clipboard);
+    viewport_task.abort();
     file_task.abort();
     input_send_task.abort();
     feedback_task.abort();

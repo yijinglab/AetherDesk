@@ -31,9 +31,26 @@ pub enum ViewportEvent {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct PresentUniforms {
     color_mode: u32,
-    scale_x: f32,
-    scale_y: f32,
-    _pad: u32,
+    _pad0: u32,
+    /// Top-left corner and size of the remote picture, as fractions of the surface.
+    origin_x: f32,
+    origin_y: f32,
+    size_x: f32,
+    size_y: f32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+/// Where the remote picture is drawn inside the window surface, in whole physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PresentRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    /// The picture is shown at an exact whole-number scale (1x, 2x, ...), so nearest sampling
+    /// gives a pixel-exact, sharp image.
+    integer_scale: bool,
 }
 
 struct GpuVideoState {
@@ -45,11 +62,14 @@ struct GpuVideoState {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    sampler_nearest: wgpu::Sampler,
     uniform_buf: wgpu::Buffer,
     tex_y: wgpu::Texture,
     tex_uv_or_u: wgpu::Texture,
     tex_v: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    bind_group_nearest: wgpu::BindGroup,
+    use_nearest: bool,
     video_width: u32,
     video_height: u32,
     is_yuv444: bool,
@@ -199,10 +219,19 @@ impl GpuVideoState {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
+        // Used when the picture is shown at an exact 1x/2x/3x scale, so text stays pixel-sharp.
+        let sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("YUV Nearest Sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
 
         let vw = initial_w.max(2) & !1;
         let vh = initial_h.max(2) & !1;
-        let uniforms = compute_letterbox_uniforms(
+        let (uniforms, rect) = compute_present_uniforms(
             surface_config.width,
             surface_config.height,
             vw,
@@ -216,10 +245,10 @@ impl GpuVideoState {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let (tex_y, tex_uv_or_u, tex_v, bind_group) = Self::allocate_planes(
+        let (tex_y, tex_uv_or_u, tex_v, bind_group, bind_group_nearest) = Self::allocate_planes(
             &device,
             &bind_group_layout,
-            &sampler,
+            (&sampler, &sampler_nearest),
             &uniform_buf,
             vw,
             vh,
@@ -235,11 +264,14 @@ impl GpuVideoState {
             pipeline,
             bind_group_layout,
             sampler,
+            sampler_nearest,
             uniform_buf,
             tex_y,
             tex_uv_or_u,
             tex_v,
             bind_group,
+            bind_group_nearest,
+            use_nearest: rect.integer_scale,
             video_width: vw,
             video_height: vh,
             is_yuv444: false,
@@ -247,15 +279,23 @@ impl GpuVideoState {
         })
     }
 
+    /// Creates the Y/U/V plane textures plus one bind group per sampler `(linear, nearest)`.
+    #[allow(clippy::type_complexity)]
     fn allocate_planes(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        sampler: &wgpu::Sampler,
+        samplers: (&wgpu::Sampler, &wgpu::Sampler),
         uniform_buf: &wgpu::Buffer,
         width: u32,
         height: u32,
         is_yuv444: bool,
-    ) -> (wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::BindGroup) {
+    ) -> (
+        wgpu::Texture,
+        wgpu::Texture,
+        wgpu::Texture,
+        wgpu::BindGroup,
+        wgpu::BindGroup,
+    ) {
         let tex_y = create_plane_2d(device, width, height, wgpu::TextureFormat::R8Unorm, "Plane Y");
         let (cw, ch) = if is_yuv444 {
             (width, height)
@@ -269,34 +309,38 @@ impl GpuVideoState {
         let view_uv = tex_uv_or_u.create_view(&wgpu::TextureViewDescriptor::default());
         let view_v = tex_v.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("YUV Plane BindGroup"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view_y),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view_uv),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&view_v),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let make_group = |sampler: &wgpu::Sampler, label: &str| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view_y),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view_uv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&view_v),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        let bind_group = make_group(samplers.0, "YUV Plane BindGroup (linear)");
+        let bind_group_nearest = make_group(samplers.1, "YUV Plane BindGroup (nearest)");
 
-        (tex_y, tex_uv_or_u, tex_v, bind_group)
+        (tex_y, tex_uv_or_u, tex_v, bind_group, bind_group_nearest)
     }
 
     fn resize(&mut self, new_size: PhysicalSize<u32>) {
@@ -309,14 +353,24 @@ impl GpuVideoState {
         self.refresh_uniforms();
     }
 
-    fn refresh_uniforms(&self) {
-        let uniforms = compute_letterbox_uniforms(
+    fn present_rect(&self) -> PresentRect {
+        compute_present_rect(
+            self.surface_config.width,
+            self.surface_config.height,
+            self.video_width,
+            self.video_height,
+        )
+    }
+
+    fn refresh_uniforms(&mut self) {
+        let (uniforms, rect) = compute_present_uniforms(
             self.surface_config.width,
             self.surface_config.height,
             self.video_width,
             self.video_height,
             self.is_yuv444,
         );
+        self.use_nearest = rect.integer_scale;
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
@@ -330,10 +384,10 @@ impl GpuVideoState {
             self.video_width = frame.width;
             self.video_height = frame.height;
             self.is_yuv444 = frame_is_444;
-            let (ty, tuv, tv, bg) = Self::allocate_planes(
+            let (ty, tuv, tv, bg, bg_nearest) = Self::allocate_planes(
                 &self.device,
                 &self.bind_group_layout,
-                &self.sampler,
+                (&self.sampler, &self.sampler_nearest),
                 &self.uniform_buf,
                 frame.width,
                 frame.height,
@@ -343,6 +397,7 @@ impl GpuVideoState {
             self.tex_uv_or_u = tuv;
             self.tex_v = tv;
             self.bind_group = bg;
+            self.bind_group_nearest = bg_nearest;
             self.refresh_uniforms();
         }
 
@@ -400,7 +455,12 @@ impl GpuVideoState {
             });
             if self.has_first_frame {
                 rpass.set_pipeline(&self.pipeline);
-                rpass.set_bind_group(0, &self.bind_group, &[]);
+                let group = if self.use_nearest {
+                    &self.bind_group_nearest
+                } else {
+                    &self.bind_group
+                };
+                rpass.set_bind_group(0, group, &[]);
                 rpass.draw(0..3, 0..1);
             }
         }
@@ -410,22 +470,12 @@ impl GpuVideoState {
     }
 
     /// Maps physical cursor coordinates in window space into aspect-corrected 0..=65535 desktop
-    /// coordinates, clamped to the edge of the remote picture. The flag is alse when the pointer is
+    /// coordinates, clamped to the edge of the remote picture. The flag is `false` when the pointer is
     /// over the letterbox/pillarbox bars instead of the remote picture.
     fn map_window_pos_to_norm(&self, pos: PhysicalPosition<f64>) -> ((u16, u16), bool) {
-        let sw = self.surface_config.width.max(1) as f64;
-        let sh = self.surface_config.height.max(1) as f64;
-        let uniforms = compute_letterbox_uniforms(
-            self.surface_config.width,
-            self.surface_config.height,
-            self.video_width,
-            self.video_height,
-            self.is_yuv444,
-        );
-        let nx = pos.x / sw;
-        let ny = pos.y / sh;
-        let uv_x = (nx - 0.5) / f64::from(uniforms.scale_x) + 0.5;
-        let uv_y = (ny - 0.5) / f64::from(uniforms.scale_y) + 0.5;
+        let rect = self.present_rect();
+        let uv_x = (pos.x - rect.x) / rect.w.max(1.0);
+        let uv_y = (pos.y - rect.y) / rect.h.max(1.0);
         let inside = (0.0..=1.0).contains(&uv_x) && (0.0..=1.0).contains(&uv_y);
         let norm_x = (uv_x.clamp(0.0, 1.0) * 65535.0).round() as u16;
         let norm_y = (uv_y.clamp(0.0, 1.0) * 65535.0).round() as u16;
@@ -502,30 +552,50 @@ fn write_plane(
     );
 }
 
-fn compute_letterbox_uniforms(
+/// Fits the remote picture inside the surface, keeping its aspect ratio, on whole physical pixels.
+/// When the fit scale is within 0.1% of a whole number (1x, 2x, ...) it is snapped to it so the
+/// picture can be drawn pixel-exact with nearest sampling.
+fn compute_present_rect(surf_w: u32, surf_h: u32, vid_w: u32, vid_h: u32) -> PresentRect {
+    let sw = f64::from(surf_w.max(1));
+    let sh = f64::from(surf_h.max(1));
+    let vw = f64::from(vid_w.max(1));
+    let vh = f64::from(vid_h.max(1));
+    let fit = (sw / vw).min(sh / vh);
+    let whole = fit.round();
+    let integer_scale = whole >= 1.0 && (fit - whole).abs() <= whole * 1e-3;
+    let scale = if integer_scale { whole } else { fit };
+    let w = (vw * scale).round().clamp(1.0, sw);
+    let h = (vh * scale).round().clamp(1.0, sh);
+    PresentRect {
+        x: ((sw - w) / 2.0).floor(),
+        y: ((sh - h) / 2.0).floor(),
+        w,
+        h,
+        integer_scale,
+    }
+}
+
+fn compute_present_uniforms(
     surf_w: u32,
     surf_h: u32,
     vid_w: u32,
     vid_h: u32,
     is_yuv444: bool,
-) -> PresentUniforms {
-    let surf_aspect = (surf_w.max(1) as f32) / (surf_h.max(1) as f32);
-    let vid_aspect = (vid_w.max(1) as f32) / (vid_h.max(1) as f32);
-
-    let (scale_x, scale_y) = if surf_aspect > vid_aspect {
-        // Pillarboxed (bars on left & right)
-        (vid_aspect / surf_aspect, 1.0)
-    } else {
-        // Letterboxed (bars on top & bottom)
-        (1.0, surf_aspect / vid_aspect)
-    };
-
-    PresentUniforms {
+) -> (PresentUniforms, PresentRect) {
+    let rect = compute_present_rect(surf_w, surf_h, vid_w, vid_h);
+    let sw = f64::from(surf_w.max(1));
+    let sh = f64::from(surf_h.max(1));
+    let uniforms = PresentUniforms {
         color_mode: if is_yuv444 { 2 } else { 0 },
-        scale_x,
-        scale_y,
-        _pad: 0,
-    }
+        _pad0: 0,
+        origin_x: (rect.x / sw) as f32,
+        origin_y: (rect.y / sh) as f32,
+        size_x: (rect.w / sw) as f32,
+        size_y: (rect.h / sh) as f32,
+        _pad1: 0,
+        _pad2: 0,
+    };
+    (uniforms, rect)
 }
 
 #[derive(Clone)]
@@ -545,10 +615,8 @@ fn scale_cursor_proportional(
     surf_h: u32,
     vid_w: u32,
     vid_h: u32,
-    is_yuv444: bool,
 ) -> (Vec<u8>, u16, u16, u16, u16) {
-    let uniforms = compute_letterbox_uniforms(surf_w, surf_h, vid_w, vid_h, is_yuv444);
-    let rendered_vid_h = (surf_h.max(1) as f32) * uniforms.scale_y;
+    let rendered_vid_h = compute_present_rect(surf_w, surf_h, vid_w, vid_h).h as f32;
     let scale = (rendered_vid_h / (vid_h.max(1) as f32)).clamp(0.20, 2.0);
 
     if (scale - 1.0).abs() < 0.06 {
@@ -613,6 +681,7 @@ struct ViewportApp {
     gpu: Option<GpuVideoState>,
     input_tx: UnboundedSender<InputEvent>,
     file_drop_tx: Option<UnboundedSender<PathBuf>>,
+    surface_size_tx: Option<UnboundedSender<(u32, u32)>>,
     last_norm_pos: (u16, u16),
     cached_cursor: Option<CachedRemoteCursor>,
     /// Whether the local pointer is over the remote picture (not the letterbox bars or outside).
@@ -632,8 +701,12 @@ fn button_bit(kind: MouseButtonKind) -> u8 {
 }
 
 impl ViewportApp {
-    /// Opens the viewport at the Host's aspect ratio so there are no black bars, at the Host's size in
-    /// local logical pixels, shrunk to fit the local monitor when the Host desktop is larger.
+    /// Opens the viewport at the Host's aspect ratio so there are no black bars.
+    ///
+    /// The window is a whole-number multiple (1x, 2x, ...) of the Host desktop in physical pixels,
+    /// picking the largest multiple up to the local DPI scale that fits the monitor, so the picture is
+    /// drawn pixel-exact and text stays sharp. A Host desktop larger than the local monitor is shrunk
+    /// to fit; with the `Auto` stream resolution the Host then streams at exactly the window size.
     fn initial_window_size(&self, event_loop: &ActiveEventLoop) -> Size {
         let fallback: Size = LogicalSize::new(1280.0, 720.0).into();
         let Some(monitor) = event_loop
@@ -646,20 +719,36 @@ impl ViewportApp {
         if mon.width == 0 || mon.height == 0 || self.initial_w < 2 || self.initial_h < 2 {
             return fallback;
         }
-        let scale = monitor.scale_factor().max(1.0);
-        let want_w = f64::from(self.initial_w) * scale;
-        let want_h = f64::from(self.initial_h) * scale;
+        let host_w = f64::from(self.initial_w);
+        let host_h = f64::from(self.initial_h);
         // Leave room for the title bar and taskbar.
         let max_w = f64::from(mon.width) * 0.90;
         let max_h = f64::from(mon.height) * 0.85;
-        let fit = (max_w / want_w).min(max_h / want_h).min(1.0);
+
+        let mut k = monitor.scale_factor().max(1.0).floor();
+        while k > 1.0 && (host_w * k > max_w || host_h * k > max_h) {
+            k -= 1.0;
+        }
+        let fit = if host_w * k <= max_w && host_h * k <= max_h {
+            k
+        } else {
+            (max_w / host_w).min(max_h / host_h)
+        };
         PhysicalSize::new(
-            (want_w * fit).round().max(320.0) as u32,
-            (want_h * fit).round().max(180.0) as u32,
+            (host_w * fit).round().max(320.0) as u32,
+            (host_h * fit).round().max(180.0) as u32,
         )
         .into()
     }
 
+    fn report_surface_size(&self, size: PhysicalSize<u32>) {
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        if let Some(tx) = &self.surface_size_tx {
+            let _ = tx.send((size.width, size.height));
+        }
+    }
     fn show_local_default_cursor(&self) {
         if let Some(gpu) = &self.gpu {
             gpu.window.set_cursor(CursorIcon::Default);
@@ -684,7 +773,6 @@ impl ViewportApp {
             gpu.surface_config.height,
             ref_w,
             ref_h,
-            gpu.is_yuv444,
         );
         if let Ok(src) = CustomCursor::from_rgba(rgba, w, h, hx, hy) {
             let hw_cursor = event_loop.create_custom_cursor(src);
@@ -706,7 +794,11 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             Ok(win) => {
                 let win_arc = Arc::new(win);
                 match GpuVideoState::new(win_arc, self.initial_w, self.initial_h) {
-                    Ok(state) => self.gpu = Some(state),
+                    Ok(state) => {
+                        let size = state.window.inner_size();
+                        self.gpu = Some(state);
+                        self.report_surface_size(size);
+                    }
                     Err(err) => {
                         tracing::error!("failed to initialize wgpu viewport: {err:#}");
                         event_loop.exit();
@@ -779,6 +871,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     gpu.render_current();
                 }
                 self.apply_scaled_cursor(event_loop);
+                self.report_surface_size(new_size);
             }
             WindowEvent::DroppedFile(path) => {
                 if let Some(tx) = &self.file_drop_tx {
@@ -914,21 +1007,33 @@ pub fn build_viewport_loop() -> anyhow::Result<(EventLoop<ViewportEvent>, Viewpo
     Ok((event_loop, proxy))
 }
 
+/// Channels the viewport reports user activity on.
+pub struct ViewportSinks {
+    /// Keyboard and mouse input for the Host.
+    pub input: UnboundedSender<InputEvent>,
+    /// Files dropped onto the viewport window.
+    pub dropped_files: Option<UnboundedSender<PathBuf>>,
+    /// Window surface size in physical pixels, sent when the window opens and after every resize.
+    pub surface_size: Option<UnboundedSender<(u32, u32)>>,
+}
+
+/// Runs the viewport window on the current thread. `initial_w` / `initial_h` are the Host desktop
+/// size in physical pixels; they decide the initial window size.
 pub fn run_viewport_blocking(
     event_loop: EventLoop<ViewportEvent>,
     title_prefix: String,
     initial_w: u32,
     initial_h: u32,
-    input_tx: UnboundedSender<InputEvent>,
-    file_drop_tx: Option<UnboundedSender<PathBuf>>,
+    sinks: ViewportSinks,
 ) -> anyhow::Result<()> {
     let mut app = ViewportApp {
         window_title_prefix: title_prefix,
         initial_w,
         initial_h,
         gpu: None,
-        input_tx,
-        file_drop_tx,
+        input_tx: sinks.input,
+        file_drop_tx: sinks.dropped_files,
+        surface_size_tx: sinks.surface_size,
         last_norm_pos: (32768, 32768),
         cached_cursor: None,
         cursor_in_video: false,

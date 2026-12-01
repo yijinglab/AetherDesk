@@ -1,4 +1,4 @@
-import { Button, LineEdit, CheckBox, AboutSlint, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
+import { Button, LineEdit, CheckBox, ComboBox, AboutSlint, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
 
 export component MainWindow inherits Window {
     title: "AetherDesk - Decentralized Low-Latency Remote Desktop";
@@ -22,10 +22,12 @@ export component MainWindow inherits Window {
     in-out property <string> signal-url-input: "http://127.0.0.1:8440";
     in-out property <string> relay-url-input: "";
     in-out property <bool> yuv444-enabled: false;
+    // 0 = Auto (follow viewer window), 1 = 1080p, 2 = 1440p, 3 = 2160p
+    in-out property <int> stream-resolution-index: 0;
     in property <bool> local-signal-running: false;
 
     callback refresh-passcode();
-    callback connect-remote(string, string, bool);
+    callback connect-remote(string, string, bool, int);
     callback apply-signal-url(string, string);
     callback start-embedded-signal();
     callback disconnect-active-sharing();
@@ -197,6 +199,22 @@ export component MainWindow inherits Window {
                         text <=> root.remote-passcode-input;
                     }
 
+                    HorizontalBox {
+                        padding: 0px;
+                        spacing: 10px;
+                        Text {
+                            text: "Stream Resolution";
+                            font-size: 12px;
+                            color: #8b949e;
+                            vertical-alignment: center;
+                        }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: ["Auto (match window)", "1080p (1K) 60fps", "1440p (2K) 60fps", "2160p (4K) 60fps"];
+                            current-index <=> root.stream-resolution-index;
+                        }
+                    }
+
                     CheckBox {
                         text: "Enable YUV 4:4:4 True-Color Mode";
                         checked <=> root.yuv444-enabled;
@@ -209,7 +227,8 @@ export component MainWindow inherits Window {
                             root.connect-remote(
                                 root.remote-target-input,
                                 root.remote-passcode-input,
-                                root.yuv444-enabled
+                                root.yuv444-enabled,
+                                root.stream-resolution-index
                             );
                         }
                     }

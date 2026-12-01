@@ -2,7 +2,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use openh264::{
     decoder::Decoder,
     encoder::{BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, UsageType},
-    formats::{BgraSliceU8, YUVBuffer, YUVSource},
+    formats::{YUVSlices, YUVSource},
     nal_units, OpenH264API,
 };
 use thiserror::Error;
@@ -58,9 +58,131 @@ pub struct DecodedYuvPlanes {
     pub v_plane: Vec<u8>,
 }
 
+/// Default H.264 output limit used until the Viewer reports its preferred stream size.
+pub const DEFAULT_MAX_OUTPUT: (u32, u32) = (1920, 1080);
+/// Largest H.264 output the encoder produces (fits H.264 level 5.1).
+pub const MAX_STREAM_DIMS: (u32, u32) = (4096, 2304);
+
+/// Largest even-sized `(w, h)` with the source aspect ratio that fits inside `max_w x max_h`.
+/// Never upscales: a source smaller than the limit is returned at its own (even) size.
+pub fn fit_within(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let src_w = src_w.max(2);
+    let src_h = src_h.max(2);
+    let max_w = max_w.clamp(2, MAX_STREAM_DIMS.0);
+    let max_h = max_h.clamp(2, MAX_STREAM_DIMS.1);
+    let scale = (f64::from(max_w) / f64::from(src_w))
+        .min(f64::from(max_h) / f64::from(src_h))
+        .min(1.0);
+    // The small epsilon keeps exact ratios (e.g. 7680 -> 4096) from rounding down by one pixel.
+    let w = ((f64::from(src_w) * scale + 1e-6).floor() as u32 & !1).max(2);
+    let h = ((f64::from(src_h) * scale + 1e-6).floor() as u32 & !1).max(2);
+    (w, h)
+}
+
+/// Viewer-selected stream resolution policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamResolution {
+    /// Follow the Viewer window size so the stream is shown 1:1 (capped at [`MAX_STREAM_DIMS`]).
+    #[default]
+    Auto,
+    /// At most 1920x1080 ("1K").
+    Fixed1080p,
+    /// At most 2560x1440 ("2K").
+    Fixed1440p,
+    /// At most 3840x2160 ("4K").
+    Fixed2160p,
+}
+
+impl StreamResolution {
+    /// Parses `auto`, `1080p`/`1k`, `1440p`/`2k`, `2160p`/`4k` (case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Some(Self::Auto),
+            "1080" | "1080p" | "1k" | "fhd" => Some(Self::Fixed1080p),
+            "1440" | "1440p" | "2k" | "qhd" => Some(Self::Fixed1440p),
+            "2160" | "2160p" | "4k" | "uhd" => Some(Self::Fixed2160p),
+            _ => None,
+        }
+    }
+
+    /// Maps the launcher combo box index (Auto, 1080p, 1440p, 2160p) to a policy.
+    pub fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Fixed1080p,
+            2 => Self::Fixed1440p,
+            3 => Self::Fixed2160p,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Fixed1080p => "1080p",
+            Self::Fixed1440p => "1440p",
+            Self::Fixed2160p => "2160p",
+        }
+    }
+
+    /// Whether the stream size should be updated when the Viewer window is resized.
+    pub fn follows_window(self) -> bool {
+        self == Self::Auto
+    }
+
+    /// Stream size limit for a Viewer window of `window` physical pixels.
+    pub fn max_output(self, window: (u32, u32)) -> (u32, u32) {
+        match self {
+            Self::Auto => (
+                window.0.clamp(320, MAX_STREAM_DIMS.0),
+                window.1.clamp(180, MAX_STREAM_DIMS.1),
+            ),
+            Self::Fixed1080p => (1920, 1080),
+            Self::Fixed1440p => (2560, 1440),
+            Self::Fixed2160p => (3840, 2160),
+        }
+    }
+
+    /// Works out the stream limit, the resulting stream size for a `host` desktop, and a starting
+    /// bitrate. `window` is the Viewer surface size if already known (`Auto` uses 1080p until then).
+    pub fn plan(self, host: (u32, u32), window: Option<(u32, u32)>, fps: u8) -> StreamPlan {
+        let max_output = match (self, window) {
+            (Self::Auto, None) => DEFAULT_MAX_OUTPUT,
+            (_, Some(win)) => self.max_output(win),
+            (_, None) => self.max_output(DEFAULT_MAX_OUTPUT),
+        };
+        let output = fit_within(host.0, host.1, max_output.0, max_output.1);
+        StreamPlan {
+            max_output,
+            output,
+            bitrate_kbps: recommended_bitrate_kbps(output.0, output.1, fps),
+        }
+    }
+}
+
+/// Stream settings a Viewer asks the Host for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamPlan {
+    /// Limit sent to the Host in `ControlMessage::StreamViewport`.
+    pub max_output: (u32, u32),
+    /// Size the Host will actually encode (Host desktop fitted inside `max_output`).
+    pub output: (u32, u32),
+    /// Starting bitrate for `output`, sent in `ControlMessage::ConfigureStream`.
+    pub bitrate_kbps: u32,
+}
+
+/// Starting H.264 bitrate for screen content at `width x height` and `fps`
+/// (about 0.08 bits per pixel per frame: ~10 Mbps for 1080p60, ~18 Mbps for 1440p60, ~40 Mbps for 4K60).
+/// The Host's ABR still lowers it when the network cannot keep up.
+pub fn recommended_bitrate_kbps(width: u32, height: u32, fps: u8) -> u32 {
+    let bits_per_sec = u64::from(width) * u64::from(height) * u64::from(fps.max(1)) * 8 / 100;
+    (bits_per_sec / 1000).clamp(1_500, 50_000) as u32
+}
+
 /// Real-time low-latency screen encoder:
-/// - Default mode (`yuv444 = false`): Cisco OpenH264 in `ScreenContentRealTime` + `Complexity::Low` mode
-///   with fast 2x2 box downsampling for >1080p displays (shrinks 4K keyframes from 2.5 MB down to ~22 KB!).
+/// - Default mode (`yuv444 = false`): Cisco OpenH264 in `ScreenContentRealTime` + `Complexity::Low` mode.
+///   The desktop is area-downscaled to fit the Viewer's requested size (see
+///   [`ScreenEncoder::set_max_output`]) in one multithreaded pass fused with the BGRA to I420
+///   conversion. It is never upscaled.
 /// - True-Color mode (`yuv444 = true`): Lossless/near-lossless YUV 4:4:4 macro-tile delta encoder.
 pub struct ScreenEncoder {
     h264: Option<Encoder>,
@@ -70,7 +192,10 @@ pub struct ScreenEncoder {
     target_bitrate_kbps: u32,
     yuv444: bool,
     force_next_idr: bool,
-    downsample_scratch: Vec<u8>,
+    max_output: (u32, u32),
+    i420_y: Vec<u8>,
+    i420_u: Vec<u8>,
+    i420_v: Vec<u8>,
     // YUV444 tile state
     tile_w: u32,
     tile_h: u32,
@@ -90,7 +215,10 @@ impl ScreenEncoder {
             target_bitrate_kbps: 6_000,
             yuv444,
             force_next_idr: true,
-            downsample_scratch: Vec::new(),
+            max_output: DEFAULT_MAX_OUTPUT,
+            i420_y: Vec::new(),
+            i420_u: Vec::new(),
+            i420_v: Vec::new(),
             tile_w: 0,
             tile_h: 0,
             frame_counter: 0,
@@ -98,8 +226,15 @@ impl ScreenEncoder {
             ref_u: Vec::new(),
             ref_v: Vec::new(),
         };
-        let _ = enc.ensure_h264((width & !1).max(2), (height & !1).max(2));
+        let (w, h) = fit_within(width, height, enc.max_output.0, enc.max_output.1);
+        let _ = enc.ensure_h264(w, h);
         enc
+    }
+
+    /// Sets the largest H.264 frame size to produce. The desktop is downscaled to fit, keeping its
+    /// aspect ratio. A change of output size re-creates the encoder and emits a keyframe.
+    pub fn set_max_output(&mut self, max_w: u32, max_h: u32) {
+        self.max_output = (max_w.max(2), max_h.max(2));
     }
 
     pub fn request_keyframe(&mut self) {
@@ -111,7 +246,7 @@ impl ScreenEncoder {
             self.yuv444 = yuv444;
             self.force_next_idr = true;
         }
-        self.target_bitrate_kbps = target_bitrate_kbps.clamp(500, 30_000);
+        self.target_bitrate_kbps = target_bitrate_kbps.clamp(500, 80_000);
     }
 
     fn ensure_h264(&mut self, enc_w: u32, enc_h: u32) -> Result<(), CodecError> {
@@ -155,17 +290,7 @@ impl ScreenEncoder {
             return self.encode_yuv444_tiles(width as usize, even_w, even_h, bgra);
         }
 
-        // In standard low-latency H.264 mode, downsample >2048px 4K/2.5K screens by 2x (even dimensions)
-        // so encode time stays <3ms and initial IDR frame stays ~20-35 KB even over public relays!
-        let (enc_w, enc_h, use_downsample, use_pack) = if even_w > 2048 || even_h > 1200 {
-            let half_w = ((even_w / 2) & !1).max(2);
-            let half_h = ((even_h / 2) & !1).max(2);
-            (half_w, half_h, true, false)
-        } else if width != even_w {
-            (even_w, even_h, false, true)
-        } else {
-            (even_w, even_h, false, false)
-        };
+        let (enc_w, enc_h) = fit_within(width, height, self.max_output.0, self.max_output.1);
 
         self.ensure_h264(enc_w, enc_h)?;
         if self.force_next_idr {
@@ -176,30 +301,26 @@ impl ScreenEncoder {
             self.force_next_idr = false;
         }
 
-        let src_slice: &[u8] = if use_downsample {
-            downsample_bgra_2x(
-                bgra,
-                width as usize,
-                enc_w as usize,
-                enc_h as usize,
-                &mut self.downsample_scratch,
-            );
-            &self.downsample_scratch
-        } else if use_pack {
-            pack_even_bgra(
-                bgra,
-                width as usize,
-                enc_w as usize,
-                enc_h as usize,
-                &mut self.downsample_scratch,
-            );
-            &self.downsample_scratch
-        } else {
-            &bgra[..(enc_w as usize) * (enc_h as usize) * 4]
-        };
+        let (ew, eh) = (enc_w as usize, enc_h as usize);
+        self.i420_y.resize(ew * eh, 0);
+        self.i420_u.resize((ew / 2) * (eh / 2), 0);
+        self.i420_v.resize((ew / 2) * (eh / 2), 0);
+        bgra_to_i420_area_scaled(
+            bgra,
+            width as usize,
+            even_h as usize,
+            ew,
+            eh,
+            &mut self.i420_y,
+            &mut self.i420_u,
+            &mut self.i420_v,
+        );
+        let yuv_buf = YUVSlices::new(
+            (&self.i420_y[..], &self.i420_u[..], &self.i420_v[..]),
+            (ew, eh),
+            (ew, ew / 2, ew / 2),
+        );
 
-        let bgra_src = BgraSliceU8::new(src_slice, (enc_w as usize, enc_h as usize));
-        let yuv_buf = YUVBuffer::from_rgb_source(bgra_src);
         let encoder = self.h264.as_mut().expect("OpenH264 encoder initialized");
         let bitstream = encoder.encode(&yuv_buf)?;
         let ft = bitstream.frame_type();
@@ -417,46 +538,171 @@ fn copy_strided_plane(src: &[u8], stride: usize, width: usize, height: usize) ->
     out
 }
 
-fn downsample_bgra_2x(
-    src: &[u8],
-    src_stride_px: usize,
+/// Source pixel span `[start, end)` covered by each destination pixel when shrinking `src` to `dst`
+/// (area / box filter). Each span is at least one source pixel wide.
+fn area_spans(src: usize, dst: usize) -> Vec<(usize, usize)> {
+    (0..dst)
+        .map(|d| {
+            let start = ((d * src) / dst).min(src - 1);
+            let end = (((d + 1) * src) / dst).clamp(start + 1, src);
+            (start, end)
+        })
+        .collect()
+}
+
+/// Downscales a tightly packed BGRA image (`src_w x src_h`) to `dst_w x dst_h` with an area filter
+/// and converts it to I420 (BT.601 limited range, as expected by the Viewer shader) in one pass.
+/// When the sizes match this is a plain colour conversion. Large frames are split across threads.
+#[allow(clippy::too_many_arguments)]
+pub fn bgra_to_i420_area_scaled(
+    bgra: &[u8],
+    src_w: usize,
+    src_h: usize,
     dst_w: usize,
     dst_h: usize,
-    out: &mut Vec<u8>,
+    y_out: &mut [u8],
+    u_out: &mut [u8],
+    v_out: &mut [u8],
 ) {
-    out.resize(dst_w * dst_h * 4, 0);
-    let src_row_bytes = src_stride_px * 4;
-    for dy in 0..dst_h {
-        let sy0 = (dy * 2) * src_row_bytes;
-        let sy1 = (dy * 2 + 1) * src_row_bytes;
-        let dst_row = dy * dst_w * 4;
-        for dx in 0..dst_w {
-            let p00 = sy0 + (dx * 2) * 4;
-            let p01 = p00 + 4;
-            let p10 = sy1 + (dx * 2) * 4;
-            let p11 = p10 + 4;
-            let d = dst_row + dx * 4;
-            out[d] = ((u16::from(src[p00]) + u16::from(src[p01]) + u16::from(src[p10]) + u16::from(src[p11])) >> 2) as u8;
-            out[d + 1] = ((u16::from(src[p00 + 1]) + u16::from(src[p01 + 1]) + u16::from(src[p10 + 1]) + u16::from(src[p11 + 1])) >> 2) as u8;
-            out[d + 2] = ((u16::from(src[p00 + 2]) + u16::from(src[p01 + 2]) + u16::from(src[p10 + 2]) + u16::from(src[p11 + 2])) >> 2) as u8;
-            out[d + 3] = 255;
+    let dst_w = dst_w & !1;
+    let dst_h = dst_h & !1;
+    let half_w = dst_w / 2;
+    let pairs = dst_h / 2;
+    if dst_w == 0
+        || dst_h == 0
+        || src_w == 0
+        || src_h == 0
+        || bgra.len() < src_w * src_h * 4
+        || y_out.len() < dst_w * dst_h
+        || u_out.len() < half_w * pairs
+        || v_out.len() < half_w * pairs
+    {
+        return;
+    }
+    let x_spans = area_spans(src_w, dst_w);
+    let y_spans = area_spans(src_h, dst_h);
+
+    let threads = if dst_w * dst_h >= 640 * 360 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+    } else {
+        1
+    };
+    let pairs_per_band = pairs.div_ceil(threads).max(1);
+
+    let job = |band_idx: usize, y_band: &mut [u8], u_band: &mut [u8], v_band: &mut [u8]| {
+        let mut row0 = vec![[0u16; 3]; dst_w];
+        let mut row1 = vec![[0u16; 3]; dst_w];
+        let first_pair = band_idx * pairs_per_band;
+        let band_pairs = u_band.len() / half_w;
+        for p in 0..band_pairs {
+            let dy = (first_pair + p) * 2;
+            sample_row(bgra, src_w, &x_spans, y_spans[dy], &mut row0);
+            sample_row(bgra, src_w, &x_spans, y_spans[dy + 1], &mut row1);
+            for (dst, px) in y_band[(p * 2) * dst_w..(p * 2 + 1) * dst_w]
+                .iter_mut()
+                .zip(&row0)
+            {
+                *dst = luma(*px);
+            }
+            for (dst, px) in y_band[(p * 2 + 1) * dst_w..(p * 2 + 2) * dst_w]
+                .iter_mut()
+                .zip(&row1)
+            {
+                *dst = luma(*px);
+            }
+            for cx in 0..half_w {
+                let (a, b) = (row0[cx * 2], row0[cx * 2 + 1]);
+                let (c, d) = (row1[cx * 2], row1[cx * 2 + 1]);
+                let avg = [
+                    (a[0] + b[0] + c[0] + d[0] + 2) / 4,
+                    (a[1] + b[1] + c[1] + d[1] + 2) / 4,
+                    (a[2] + b[2] + c[2] + d[2] + 2) / 4,
+                ];
+                let (u, v) = chroma(avg);
+                u_band[p * half_w + cx] = u;
+                v_band[p * half_w + cx] = v;
+            }
         }
+    };
+
+    let y_chunk = pairs_per_band * 2 * dst_w;
+    let c_chunk = pairs_per_band * half_w;
+    let c_len = half_w * pairs;
+    let bands = y_out[..dst_w * dst_h]
+        .chunks_mut(y_chunk)
+        .zip(u_out[..c_len].chunks_mut(c_chunk))
+        .zip(v_out[..c_len].chunks_mut(c_chunk))
+        .enumerate();
+
+    if threads <= 1 {
+        for (idx, ((yb, ub), vb)) in bands {
+            job(idx, yb, ub, vb);
+        }
+    } else {
+        let job_ref = &job;
+        std::thread::scope(|scope| {
+            for (idx, ((yb, ub), vb)) in bands {
+                scope.spawn(move || job_ref(idx, yb, ub, vb));
+            }
+        });
     }
 }
 
-fn pack_even_bgra(
-    src: &[u8],
-    src_stride_px: usize,
-    even_w: usize,
-    even_h: usize,
-    out: &mut Vec<u8>,
+/// Averages the source rows `ys` into one destination row of `[r, g, b]` values.
+fn sample_row(
+    bgra: &[u8],
+    src_w: usize,
+    x_spans: &[(usize, usize)],
+    ys: (usize, usize),
+    out: &mut [[u16; 3]],
 ) {
-    out.resize(even_w * even_h * 4, 0);
-    for y in 0..even_h {
-        let s = y * src_stride_px * 4;
-        let d = y * even_w * 4;
-        out[d..d + even_w * 4].copy_from_slice(&src[s..s + even_w * 4]);
+    let rows = ys.1 - ys.0;
+    for (dst, &(x0, x1)) in out.iter_mut().zip(x_spans) {
+        let cols = x1 - x0;
+        if rows == 1 && cols == 1 {
+            let p = (ys.0 * src_w + x0) * 4;
+            *dst = [
+                u16::from(bgra[p + 2]),
+                u16::from(bgra[p + 1]),
+                u16::from(bgra[p]),
+            ];
+            continue;
+        }
+        let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+        for sy in ys.0..ys.1 {
+            let row = sy * src_w * 4;
+            for sx in x0..x1 {
+                let p = row + sx * 4;
+                b += u32::from(bgra[p]);
+                g += u32::from(bgra[p + 1]);
+                r += u32::from(bgra[p + 2]);
+            }
+        }
+        let n = (rows * cols) as u32;
+        let half = n / 2;
+        *dst = [
+            ((r + half) / n) as u16,
+            ((g + half) / n) as u16,
+            ((b + half) / n) as u16,
+        ];
     }
+}
+
+#[inline]
+fn luma(rgb: [u16; 3]) -> u8 {
+    let (r, g, b) = (i32::from(rgb[0]), i32::from(rgb[1]), i32::from(rgb[2]));
+    (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8
+}
+
+#[inline]
+fn chroma(rgb: [u16; 3]) -> (u8, u8) {
+    let (r, g, b) = (i32::from(rgb[0]), i32::from(rgb[1]), i32::from(rgb[2]));
+    let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+    let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+    (u, v)
 }
 
 fn bgra_to_yuv444_bt709(
@@ -582,6 +828,71 @@ mod tests {
         let pframe = enc.encode_bgra(w, h, &bgra).unwrap();
         assert!(!pframe.is_keyframe);
         assert!(pframe.payload.len() < 4_096, "P-frame size was {}", pframe.payload.len());
+    }
+
+    #[test]
+    fn test_fit_within_keeps_aspect_and_never_upscales() {
+        assert_eq!(fit_within(3840, 2160, 1920, 1080), (1920, 1080));
+        assert_eq!(fit_within(1366, 768, 1920, 1080), (1366, 768));
+        assert_eq!(fit_within(2560, 1600, 1920, 1080), (1728, 1080));
+        assert_eq!(fit_within(1365, 767, 3840, 2160), (1364, 766));
+        assert_eq!(fit_within(7680, 4320, 9999, 9999), (4096, 2304));
+    }
+
+    #[test]
+    fn test_stream_resolution_presets_and_bitrate() {
+        assert_eq!(StreamResolution::parse("4K"), Some(StreamResolution::Fixed2160p));
+        assert_eq!(StreamResolution::parse("2k"), Some(StreamResolution::Fixed1440p));
+        assert_eq!(StreamResolution::parse("1080p"), Some(StreamResolution::Fixed1080p));
+        assert_eq!(StreamResolution::parse("auto"), Some(StreamResolution::Auto));
+        assert_eq!(StreamResolution::parse("8k"), None);
+        assert_eq!(StreamResolution::Auto.max_output((1600, 900)), (1600, 900));
+        assert_eq!(StreamResolution::Fixed1440p.max_output((1600, 900)), (2560, 1440));
+        assert_eq!(recommended_bitrate_kbps(1920, 1080, 60), 9_953);
+        assert_eq!(recommended_bitrate_kbps(3840, 2160, 60), 39_813);
+        assert_eq!(recommended_bitrate_kbps(640, 360, 30), 1_500);
+
+        let auto = StreamResolution::Auto.plan((3840, 2160), Some((1632, 918)), 60);
+        assert_eq!(auto.output, (1632, 918));
+        let before_window = StreamResolution::Auto.plan((3840, 2160), None, 60);
+        assert_eq!(before_window.output, (1920, 1080));
+        let small_host = StreamResolution::Fixed2160p.plan((1366, 768), None, 60);
+        assert_eq!(small_host.output, (1366, 768));
+    }
+
+    #[test]
+    fn test_area_scaled_i420_conversion() {
+        // Solid white maps to limited-range Y=235 with neutral chroma.
+        let white = vec![255u8; 8 * 4 * 4];
+        let (mut y, mut u, mut v) = (vec![0u8; 32], vec![0u8; 8], vec![0u8; 8]);
+        bgra_to_i420_area_scaled(&white, 8, 4, 8, 4, &mut y, &mut u, &mut v);
+        assert!(y.iter().all(|&p| p == 235), "{y:?}");
+        assert!(u.iter().chain(&v).all(|&p| p == 128));
+
+        // 4x4 black/white columns halved to 2x2: every output pixel averages to mid grey.
+        let mut cols = vec![0u8; 4 * 4 * 4];
+        for (i, px) in cols.chunks_exact_mut(4).enumerate() {
+            let val = if i % 2 == 0 { 255 } else { 0 };
+            px.copy_from_slice(&[val, val, val, 255]);
+        }
+        let (mut y2, mut u2, mut v2) = (vec![0u8; 4], vec![0u8; 1], vec![0u8; 1]);
+        bgra_to_i420_area_scaled(&cols, 4, 4, 2, 2, &mut y2, &mut u2, &mut v2);
+        assert!(y2.iter().all(|&p| (124..=128).contains(&p)), "{y2:?}");
+    }
+
+    #[test]
+    fn test_encoder_downscales_to_requested_output() {
+        let (w, h) = (2560u32, 1440u32);
+        let bgra = vec![200u8; (w * h * 4) as usize];
+        let mut enc = ScreenEncoder::new(w, h, false);
+        enc.set_max_output(1280, 720);
+        let frame = enc.encode_bgra(w, h, &bgra).unwrap();
+        assert_eq!((frame.width, frame.height), (1280, 720));
+        let decoded = ScreenDecoder::new()
+            .decode_packet(&frame.payload)
+            .unwrap()
+            .expect("decoded frame");
+        assert_eq!((decoded.width, decoded.height), (1280, 720));
     }
 
     #[test]
