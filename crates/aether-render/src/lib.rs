@@ -72,7 +72,8 @@ struct GpuVideoState {
     use_nearest: bool,
     video_width: u32,
     video_height: u32,
-    is_yuv444: bool,
+    chroma: ChromaMode,
+    bt709: bool,
     has_first_frame: bool,
 }
 
@@ -236,7 +237,8 @@ impl GpuVideoState {
             surface_config.height,
             vw,
             vh,
-            false,
+            ChromaMode::Nv12,
+            true,
         );
 
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -252,7 +254,7 @@ impl GpuVideoState {
             &uniform_buf,
             vw,
             vh,
-            false,
+            ChromaMode::Nv12,
         );
 
         Ok(Self {
@@ -274,12 +276,13 @@ impl GpuVideoState {
             use_nearest: rect.integer_scale,
             video_width: vw,
             video_height: vh,
-            is_yuv444: false,
+            chroma: ChromaMode::Nv12,
+            bt709: true,
             has_first_frame: false,
         })
     }
 
-    /// Creates the Y/U/V plane textures plus one bind group per sampler `(linear, nearest)`.
+    /// Creates the Y + UV/U/V plane textures plus one bind group per sampler `(linear, nearest)`.
     #[allow(clippy::type_complexity)]
     fn allocate_planes(
         device: &wgpu::Device,
@@ -288,7 +291,7 @@ impl GpuVideoState {
         uniform_buf: &wgpu::Buffer,
         width: u32,
         height: u32,
-        is_yuv444: bool,
+        chroma: ChromaMode,
     ) -> (
         wgpu::Texture,
         wgpu::Texture,
@@ -297,13 +300,36 @@ impl GpuVideoState {
         wgpu::BindGroup,
     ) {
         let tex_y = create_plane_2d(device, width, height, wgpu::TextureFormat::R8Unorm, "Plane Y");
-        let (cw, ch) = if is_yuv444 {
-            (width, height)
-        } else {
-            ((width / 2).max(1), (height / 2).max(1))
+        let (tex_uv_or_u, tex_v) = match chroma {
+            ChromaMode::Nv12 => {
+                let cw = (width / 2).max(1);
+                let ch = (height / 2).max(1);
+                let uv = create_plane_2d(
+                    device,
+                    cw,
+                    ch,
+                    wgpu::TextureFormat::Rg8Unorm,
+                    "Plane UV (NV12)",
+                );
+                let dummy_v =
+                    create_plane_2d(device, 1, 1, wgpu::TextureFormat::R8Unorm, "Unused Plane V");
+                (uv, dummy_v)
+            }
+            ChromaMode::I420 => {
+                let cw = (width / 2).max(1);
+                let ch = (height / 2).max(1);
+                let u = create_plane_2d(device, cw, ch, wgpu::TextureFormat::R8Unorm, "Plane U");
+                let v = create_plane_2d(device, cw, ch, wgpu::TextureFormat::R8Unorm, "Plane V");
+                (u, v)
+            }
+            ChromaMode::Yuv444 => {
+                let u =
+                    create_plane_2d(device, width, height, wgpu::TextureFormat::R8Unorm, "Plane U");
+                let v =
+                    create_plane_2d(device, width, height, wgpu::TextureFormat::R8Unorm, "Plane V");
+                (u, v)
+            }
         };
-        let tex_uv_or_u = create_plane_2d(device, cw, ch, wgpu::TextureFormat::R8Unorm, "Plane U");
-        let tex_v = create_plane_2d(device, cw, ch, wgpu::TextureFormat::R8Unorm, "Plane V");
 
         let view_y = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
         let view_uv = tex_uv_or_u.create_view(&wgpu::TextureViewDescriptor::default());
@@ -368,7 +394,8 @@ impl GpuVideoState {
             self.surface_config.height,
             self.video_width,
             self.video_height,
-            self.is_yuv444,
+            self.chroma,
+            self.bt709,
         );
         self.use_nearest = rect.integer_scale;
         self.queue
@@ -376,14 +403,14 @@ impl GpuVideoState {
     }
 
     fn upload_and_present(&mut self, frame: &DecodedYuvPlanes) {
-        let frame_is_444 = frame.chroma == ChromaMode::Yuv444;
         if frame.width != self.video_width
             || frame.height != self.video_height
-            || frame_is_444 != self.is_yuv444
+            || frame.chroma != self.chroma
         {
             self.video_width = frame.width;
             self.video_height = frame.height;
-            self.is_yuv444 = frame_is_444;
+            self.chroma = frame.chroma;
+            self.bt709 = frame.bt709;
             let (ty, tuv, tv, bg, bg_nearest) = Self::allocate_planes(
                 &self.device,
                 &self.bind_group_layout,
@@ -391,7 +418,7 @@ impl GpuVideoState {
                 &self.uniform_buf,
                 frame.width,
                 frame.height,
-                frame_is_444,
+                frame.chroma,
             );
             self.tex_y = ty;
             self.tex_uv_or_u = tuv;
@@ -399,16 +426,47 @@ impl GpuVideoState {
             self.bind_group = bg;
             self.bind_group_nearest = bg_nearest;
             self.refresh_uniforms();
+        } else if frame.bt709 != self.bt709 {
+            self.bt709 = frame.bt709;
+            self.refresh_uniforms();
         }
 
         write_plane(&self.queue, &self.tex_y, frame.width, frame.height, 1, &frame.y_plane);
-        let (cw, ch) = if frame_is_444 {
-            (frame.width, frame.height)
-        } else {
-            (frame.width / 2, frame.height / 2)
-        };
-        write_plane(&self.queue, &self.tex_uv_or_u, cw, ch, 1, &frame.u_plane);
-        write_plane(&self.queue, &self.tex_v, cw, ch, 1, &frame.v_plane);
+        match frame.chroma {
+            ChromaMode::Nv12 => {
+                write_plane(
+                    &self.queue,
+                    &self.tex_uv_or_u,
+                    frame.width / 2,
+                    frame.height / 2,
+                    2,
+                    &frame.u_plane,
+                );
+            }
+            ChromaMode::I420 => {
+                let (cw, ch) = (frame.width / 2, frame.height / 2);
+                write_plane(&self.queue, &self.tex_uv_or_u, cw, ch, 1, &frame.u_plane);
+                write_plane(&self.queue, &self.tex_v, cw, ch, 1, &frame.v_plane);
+            }
+            ChromaMode::Yuv444 => {
+                write_plane(
+                    &self.queue,
+                    &self.tex_uv_or_u,
+                    frame.width,
+                    frame.height,
+                    1,
+                    &frame.u_plane,
+                );
+                write_plane(
+                    &self.queue,
+                    &self.tex_v,
+                    frame.width,
+                    frame.height,
+                    1,
+                    &frame.v_plane,
+                );
+            }
+        }
 
         self.has_first_frame = true;
         self.render_current();
@@ -580,13 +638,21 @@ fn compute_present_uniforms(
     surf_h: u32,
     vid_w: u32,
     vid_h: u32,
-    is_yuv444: bool,
+    chroma: ChromaMode,
+    bt709: bool,
 ) -> (PresentUniforms, PresentRect) {
     let rect = compute_present_rect(surf_w, surf_h, vid_w, vid_h);
     let sw = f64::from(surf_w.max(1));
     let sh = f64::from(surf_h.max(1));
+    let color_mode = match (chroma, bt709) {
+        (ChromaMode::I420, false) => 0,
+        (ChromaMode::I420, true) => 1,
+        (ChromaMode::Yuv444, _) => 2,
+        (ChromaMode::Nv12, false) => 3,
+        (ChromaMode::Nv12, true) => 4,
+    };
     let uniforms = PresentUniforms {
-        color_mode: if is_yuv444 { 2 } else { 0 },
+        color_mode,
         _pad0: 0,
         origin_x: (rect.x / sw) as f32,
         origin_y: (rect.y / sh) as f32,

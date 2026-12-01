@@ -1,5 +1,8 @@
 // crates/aether-render/shaders/yuv_present.wgsl
-// Full-screen single-triangle tri-plane I420 (BT.601 Limited) & YUV444 (BT.709 Full) presenter.
+// Full-screen single-triangle presenter supporting:
+// - Dual-plane NV12 (`R8Unorm` Y + `Rg8Unorm` interleaved UV, BT.601 & BT.709 Studio)
+// - Tri-plane I420 (`R8Unorm` Y/U/V, BT.601 & BT.709 Studio)
+// - Tri-plane YUV444 (`R8Unorm` Y/U/V, BT.709 Full)
 
 struct VertexOutput {
     @builtin(position) clip_pos: vec4<f32>,
@@ -7,7 +10,8 @@ struct VertexOutput {
 };
 
 struct PresentUniforms {
-    // 0u = I420 Limited Range (OpenH264), 2u = YUV444 Full Range (BT.709)
+    // 0u = I420 BT.601 Studio, 1u = I420 BT.709 Studio, 2u = YUV444 BT.709 Full,
+    // 3u = NV12 BT.601 Studio (`tex_u` is Rg8Unorm UV), 4u = NV12 BT.709 Studio (`tex_u` is Rg8Unorm UV)
     color_mode: u32,
     _pad0: u32,
     // Top-left corner and size of the remote picture as fractions of the surface.
@@ -44,21 +48,34 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     let y_raw = textureSample(tex_y, linear_sampler, in.uv).r;
-    let u_raw = textureSample(tex_u, linear_sampler, in.uv).r;
-    let v_raw = textureSample(tex_v, linear_sampler, in.uv).r;
+    let uv_sample = textureSample(tex_u, linear_sampler, in.uv);
+    let v_planar = textureSample(tex_v, linear_sampler, in.uv).r;
+    let u_raw = uv_sample.r;
+    let v_raw = select(v_planar, uv_sample.g, params.color_mode >= 3u);
 
     if (params.color_mode == 2u) {
+        // YUV444 BT.709 Full Range (0..255)
         let cb = u_raw - 0.5;
         let cr = v_raw - 0.5;
         let r = y_raw + 1.5748 * cr;
         let g = y_raw - 0.1873 * cb - 0.4681 * cr;
         let b = y_raw + 1.8556 * cb;
         return vec4<f32>(clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    }
+
+    // Studio Limited Range (Y: 16..235, UV: 16..240)
+    let y = (y_raw - (16.0 / 255.0)) * (255.0 / 219.0);
+    let cb = (u_raw - (128.0 / 255.0)) * (255.0 / 224.0);
+    let cr = (v_raw - (128.0 / 255.0)) * (255.0 / 224.0);
+
+    if (params.color_mode == 1u || params.color_mode == 4u) {
+        // BT.709 Studio (D3D11VideoProcessor GPU NV12)
+        let r = y + 1.5748 * cr;
+        let g = y - 0.187324 * cb - 0.468124 * cr;
+        let b = y + 1.8556 * cb;
+        return vec4<f32>(clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     } else {
-        // OpenH264 I420 Limited Range (Y: 16..235, UV: 16..240)
-        let y = (y_raw - (16.0 / 255.0)) * (255.0 / 219.0);
-        let cb = (u_raw - (128.0 / 255.0)) * (255.0 / 224.0);
-        let cr = (v_raw - (128.0 / 255.0)) * (255.0 / 224.0);
+        // BT.601 Studio (OpenH264 CPU I420/NV12)
         let r = y + 1.402 * cr;
         let g = y - 0.344136 * cb - 0.714136 * cr;
         let b = y + 1.772 * cb;
