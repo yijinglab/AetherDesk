@@ -19,13 +19,12 @@ use std::{
 };
 
 /// Threshold above which burst frames ride the flow-controlled QUIC video UniStream instead of UDP datagrams.
-const RELIABLE_FRAME_THRESHOLD_BYTES: usize = 128 * 1024;
-/// Maximum unacknowledged frames allowed in flight on a fast direct UDP link vs a relay/high-RTT link,
-/// preventing QUIC send buffers from building multi-second queues.
-const MAX_IN_FLIGHT_DIRECT: u32 = 3;
-const MAX_IN_FLIGHT_RELAY: u32 = 2;
-/// Only advance credit window after a genuine 2.5s feedback stall (must exceed overseas relay RTT).
-const STALL_RECOVERY_TIMEOUT: Duration = Duration::from_millis(2_500);
+const RELIABLE_FRAME_THRESHOLD_BYTES: usize = 256 * 1024;
+/// Minimum and maximum unacknowledged frames in flight when computing Bandwidth-Delay Product (BDP) window.
+const MIN_IN_FLIGHT_FRAMES: u32 = 6;
+const MAX_IN_FLIGHT_FRAMES: u32 = 24;
+/// Only advance credit window after a genuine 800ms feedback stall so momentary drops recover quickly.
+const STALL_RECOVERY_TIMEOUT: Duration = Duration::from_millis(800);
 
 #[derive(Clone, Copy)]
 struct SharedEncoderState {
@@ -179,16 +178,20 @@ pub async fn serve_authenticated_peer(
                         }
                         rtt
                     };
-                    // Prefer unblocked QUIC path RTT over frame ACK elapsed time so big frames
-                    // do not trick ABR into seeing false latency inflation.
-                    let transport_rtt_us = aether_net::active_path_stats(&conn_ctrl)
+                    // Prefer unblocked QUIC path RTT & Direct/Relay flag so fixed propagation or relay
+                    // latency drives path-aware auto-negotiation rather than false congestion backoff.
+                    let path_stats = aether_net::active_path_stats(&conn_ctrl);
+                    let transport_rtt_us = path_stats
+                        .as_ref()
                         .map(|s| s.rtt.as_micros() as u32)
                         .filter(|&r| r > 0)
                         .unwrap_or(measured_rtt_us);
-                    let decision = abr.on_network_sample(
+                    let is_direct = path_stats.as_ref().map(|s| s.is_direct).unwrap_or(true);
+                    let decision = abr.on_path_sample(
                         loss_rate_permille,
                         queuing_delay_us,
                         transport_rtt_us,
+                        is_direct,
                     );
                     let mut guard = cfg_ctrl.lock();
                     guard.decision = decision;
@@ -223,6 +226,38 @@ pub async fn serve_authenticated_peer(
                     guard.decision.target_bitrate_kbps = target_bitrate_kbps;
                     guard.decision.max_fps = max_fps;
                     guard.yuv444 = yuv444;
+                    guard.force_keyframe = true;
+                }
+                ControlMessage::NegotiateStream {
+                    auto_fps,
+                    auto_bitrate,
+                    min_fps,
+                    max_fps,
+                    min_bitrate_kbps,
+                    max_bitrate_kbps,
+                } => {
+                    tracing::info!(
+                        "viewer stream negotiation: auto_fps={auto_fps} ({min_fps}..={max_fps}), auto_bitrate={auto_bitrate} ({min_bitrate_kbps}..={max_bitrate_kbps} kbps)"
+                    );
+                    abr.set_auto_negotiation(
+                        auto_fps,
+                        auto_bitrate,
+                        min_fps,
+                        max_fps,
+                        min_bitrate_kbps,
+                        max_bitrate_kbps,
+                    );
+                    let mut guard = cfg_ctrl.lock();
+                    guard.decision.max_fps = if auto_fps {
+                        30u8.clamp(min_fps, max_fps)
+                    } else {
+                        max_fps
+                    };
+                    guard.decision.target_bitrate_kbps = if auto_bitrate {
+                        8_000u32.clamp(min_bitrate_kbps, max_bitrate_kbps)
+                    } else {
+                        max_bitrate_kbps
+                    };
                     guard.force_keyframe = true;
                 }
                 ControlMessage::SwitchMonitor { monitor_index } => {
@@ -485,21 +520,16 @@ pub async fn serve_authenticated_peer(
                     }
                 }
 
-                // Enforce tight in-flight frame cap so slow/relayed links drop intermediate frames in
-                // LatestFrameSlot rather than queueing multi-second buffers inside QUIC.
-                let max_in_flight = match aether_net::active_path_stats(&conn_enc) {
-                    Some(s)
-                        if s.is_direct
-                            && s.rtt < Duration::from_millis(25)
-                            && state_snap.decision.max_fps >= 90 =>
-                    {
-                        4
-                    }
-                    Some(s) if s.is_direct && s.rtt < Duration::from_millis(80) => {
-                        MAX_IN_FLIGHT_DIRECT
-                    }
-                    _ => MAX_IN_FLIGHT_RELAY,
-                };
+                // BDP-derived in-flight cap (Moonlight/Sunshine style): keeps full frame pipeline
+                // flowing across 40ms+ Relay or high-RTT Direct links while still bounding bufferbloat.
+                let rtt_secs = aether_net::active_path_stats(&conn_enc)
+                    .map(|s| s.rtt.as_secs_f32())
+                    .unwrap_or(0.05)
+                    .clamp(0.01, 0.5);
+                let max_in_flight = ((f32::from(state_snap.decision.max_fps.max(15)) * rtt_secs)
+                    .ceil() as u32
+                    + 4)
+                .clamp(MIN_IN_FLIGHT_FRAMES, MAX_IN_FLIGHT_FRAMES);
                 let sent_seq = frame_seq.saturating_sub(1);
                 let in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
                 if in_flight >= max_in_flight {
@@ -590,7 +620,7 @@ pub async fn serve_authenticated_peer(
                     times.push_back((seq, last_frame_sent));
                 }
 
-                if encoded.is_keyframe || encoded.payload.len() > RELIABLE_FRAME_THRESHOLD_BYTES {
+                if seq == 1 || encoded.payload.len() > RELIABLE_FRAME_THRESHOLD_BYTES {
                     let msg = ControlMessage::VideoFrameReliable {
                         frame_seq: seq,
                         capture_ts_us: ts_us,
@@ -618,13 +648,35 @@ pub async fn serve_authenticated_peer(
                         1,
                         seq,
                         ts_us,
-                        false,
+                        encoded.is_keyframe,
                         encoded.is_yuv444,
                         max_dgram,
                         fec_ratio,
                     )?;
-                    for dgram in datagrams {
-                        let _ = conn_enc.send_datagram(dgram);
+                    // Sunshine-style micro-pacing: spread multi-packet bursts cleanly over a small
+                    // fraction of the frame interval so routers/NATs do not queue-spike or drop.
+                    if datagrams.len() > 6 {
+                        let chunks: Vec<&[bytes::Bytes]> = datagrams.chunks(4).collect();
+                        let num_chunks = chunks.len().max(1) as u32;
+                        let pace_window = (min_interval / 3).min(Duration::from_millis(4));
+                        let step = pace_window / num_chunks;
+                        let burst_start = Instant::now();
+                        for (idx, chunk) in chunks.into_iter().enumerate() {
+                            if idx > 0 && !step.is_zero() {
+                                let target_at = burst_start + step * (idx as u32);
+                                while Instant::now() < target_at {
+                                    std::hint::spin_loop();
+                                    std::thread::yield_now();
+                                }
+                            }
+                            for dgram in chunk {
+                                let _ = conn_enc.send_datagram(dgram.clone());
+                            }
+                        }
+                    } else {
+                        for dgram in datagrams {
+                            let _ = conn_enc.send_datagram(dgram);
+                        }
                     }
                 }
             }

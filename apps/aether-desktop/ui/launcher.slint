@@ -26,15 +26,16 @@ export component MainWindow inherits Window {
     in-out property <int> stream-resolution-index: 0;
     // 0 = Fit Window (sharp), 1 = 100% (1:1 pixel), 2 = 150% Zoom, 3 = Stretch Fill
     in-out property <int> display-scale-index: 0;
-    // 0 = 30 FPS (default), 1 = 60 FPS, 2 = 90 FPS, 3 = 120 FPS
+    // 0 = Auto (30-120 FPS), 1 = 30 FPS, 2 = 60 FPS, 3 = 90 FPS, 4 = 120 FPS
     in-out property <int> stream-fps-index: 0;
     in-out property <int> stream-bitrate-preset-index: 0;
-    in-out property <string> stream-bitrate-input: "8";
+    in-out property <string> stream-bitrate-input: "auto";
     in property <bool> local-signal-running: false;
 
     callback refresh-passcode();
     callback connect-remote(string, string, bool, int, int, int, string);
     callback apply-signal-url(string, string);
+    callback settings-edited(string, string);
     callback start-embedded-signal();
     callback disconnect-active-sharing();
     callback elevate-host();
@@ -251,7 +252,7 @@ export component MainWindow inherits Window {
                         }
                         ComboBox {
                             horizontal-stretch: 1;
-                            model: ["30 FPS (default)", "60 FPS", "90 FPS", "120 FPS"];
+                            model: ["Auto (30-120 FPS)", "30 FPS", "60 FPS", "90 FPS", "120 FPS"];
                             current-index <=> root.stream-fps-index;
                         }
                     }
@@ -268,24 +269,25 @@ export component MainWindow inherits Window {
                         }
                         ComboBox {
                             horizontal-stretch: 1;
-                            model: ["8 Mbps (default)", "10 Mbps", "15 Mbps", "20 Mbps", "30 Mbps", "50 Mbps", "100 Mbps", "200 Mbps", "500 Mbps", "1000 Mbps"];
+                            model: ["Auto (8-1000 Mbps)", "8 Mbps", "10 Mbps", "15 Mbps", "20 Mbps", "30 Mbps", "50 Mbps", "100 Mbps", "200 Mbps", "500 Mbps", "1000 Mbps"];
                             current-index <=> root.stream-bitrate-preset-index;
                             selected => {
-                                if (self.current-index == 0) { root.stream-bitrate-input = "8"; }
-                                else if (self.current-index == 1) { root.stream-bitrate-input = "10"; }
-                                else if (self.current-index == 2) { root.stream-bitrate-input = "15"; }
-                                else if (self.current-index == 3) { root.stream-bitrate-input = "20"; }
-                                else if (self.current-index == 4) { root.stream-bitrate-input = "30"; }
-                                else if (self.current-index == 5) { root.stream-bitrate-input = "50"; }
-                                else if (self.current-index == 6) { root.stream-bitrate-input = "100"; }
-                                else if (self.current-index == 7) { root.stream-bitrate-input = "200"; }
-                                else if (self.current-index == 8) { root.stream-bitrate-input = "500"; }
-                                else if (self.current-index == 9) { root.stream-bitrate-input = "1000"; }
+                                if (self.current-index == 0) { root.stream-bitrate-input = "auto"; }
+                                else if (self.current-index == 1) { root.stream-bitrate-input = "8"; }
+                                else if (self.current-index == 2) { root.stream-bitrate-input = "10"; }
+                                else if (self.current-index == 3) { root.stream-bitrate-input = "15"; }
+                                else if (self.current-index == 4) { root.stream-bitrate-input = "20"; }
+                                else if (self.current-index == 5) { root.stream-bitrate-input = "30"; }
+                                else if (self.current-index == 6) { root.stream-bitrate-input = "50"; }
+                                else if (self.current-index == 7) { root.stream-bitrate-input = "100"; }
+                                else if (self.current-index == 8) { root.stream-bitrate-input = "200"; }
+                                else if (self.current-index == 9) { root.stream-bitrate-input = "500"; }
+                                else if (self.current-index == 10) { root.stream-bitrate-input = "1000"; }
                             }
                         }
                         LineEdit {
-                            width: 72px;
-                            placeholder-text: "10-1000";
+                            width: 78px;
+                            placeholder-text: "auto / 10-1000";
                             text <=> root.stream-bitrate-input;
                         }
                         Text {
@@ -345,6 +347,8 @@ export component MainWindow inherits Window {
                     LineEdit {
                         horizontal-stretch: 1;
                         text <=> root.signal-url-input;
+                        accepted => { root.apply-signal-url(root.signal-url-input, root.relay-url-input); }
+                        edited => { root.settings-edited(root.signal-url-input, root.relay-url-input); }
                     }
 
                     Button {
@@ -367,8 +371,15 @@ export component MainWindow inherits Window {
 
                     LineEdit {
                         horizontal-stretch: 1;
-                        placeholder-text: "Optional custom aether-relay URL (leave empty for default iroh relay)";
+                        placeholder-text: "Custom aether-relay URL (empty = default iroh relay)";
                         text <=> root.relay-url-input;
+                        accepted => { root.apply-signal-url(root.signal-url-input, root.relay-url-input); }
+                        edited => { root.settings-edited(root.signal-url-input, root.relay-url-input); }
+                    }
+
+                    Button {
+                        text: "Apply Now";
+                        clicked => { root.apply-signal-url(root.signal-url-input, root.relay-url-input); }
                     }
                 }
             }

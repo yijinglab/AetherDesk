@@ -8,8 +8,8 @@ use aether_proto::{
     CAP_CLIPBOARD_SYNC, CAP_FILE_TRANSFER,
 };
 use aether_render::{
-    build_viewport_loop, run_viewport_blocking, DisplayScaleMode, ViewportAction, ViewportEvent,
-    ViewportProxy, ViewportSinks,
+    build_viewport_loop, run_viewport_blocking, DisplayScaleMode, LatestFrameQueue, ViewportAction,
+    ViewportEvent, ViewportProxy, ViewportSinks,
 };
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
@@ -63,11 +63,11 @@ enum Commands {
         /// Display scaling mode: fit, 100%, 150%, or stretch
         #[arg(long, default_value = "fit", value_parser = parse_scale)]
         scale: DisplayScaleMode,
-        /// Target frame rate: 30 (default), 60, 90, or 120
-        #[arg(long, default_value_t = 30, value_parser = parse_fps)]
+        /// Target frame rate: auto (negotiate 30-120), 30, 60, 90, or 120
+        #[arg(long, default_value = "auto", value_parser = parse_fps)]
         fps: u8,
-        /// Target video bitrate in Mbps: 8 (default), or 10-1000
-        #[arg(long, default_value_t = 8, value_parser = parse_bitrate_mbps)]
+        /// Target video bitrate in Mbps: auto (negotiate 8-1000), 8, or 10-1000
+        #[arg(long, default_value = "auto", value_parser = parse_bitrate_mbps)]
         bitrate: u32,
     },
 }
@@ -84,42 +84,66 @@ fn parse_scale(raw: &str) -> Result<DisplayScaleMode, String> {
 }
 
 fn parse_fps(raw: &str) -> Result<u8, String> {
-    match raw.trim().parse::<u8>() {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("auto") {
+        return Ok(0);
+    }
+    match s.parse::<u8>() {
         Ok(v @ (30 | 60 | 90 | 120)) => Ok(v),
-        _ => Err(format!("unsupported fps {raw:?}; use 30, 60, 90, or 120")),
+        _ => Err(format!("unsupported fps {raw:?}; use auto, 30, 60, 90, or 120")),
     }
 }
 
 fn parse_bitrate_mbps(raw: &str) -> Result<u32, String> {
-    match raw.trim().parse::<u32>() {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("auto") {
+        return Ok(0);
+    }
+    match s.parse::<u32>() {
         Ok(v) if (1..=1000).contains(&v) => Ok(v),
         _ => Err(format!(
-            "unsupported bitrate {raw:?}; use 8 (default) or 10-1000 Mbps"
+            "unsupported bitrate {raw:?}; use auto, 8, or 10-1000 Mbps"
         )),
     }
 }
 
-/// `StreamViewport` + `ConfigureStream` messages that ask the Host for `plan`, `fps`, and `bitrate_mbps`.
+/// `StreamViewport` + `ConfigureStream` + `NegotiateStream` messages that configure the Host stream.
 fn stream_control_messages(
     plan: StreamPlan,
     fps: u8,
     bitrate_mbps: u32,
     yuv444: bool,
-) -> [ControlMessage; 2] {
-    let target_kbps = bitrate_mbps.clamp(1, 1000).saturating_mul(1_000);
+) -> [ControlMessage; 3] {
+    let auto_fps = fps == 0;
+    let auto_bitrate = bitrate_mbps == 0;
+    let init_fps = if auto_fps { 30 } else { fps };
+    let base_kbps = if auto_bitrate {
+        8_000
+    } else {
+        bitrate_mbps.clamp(1, 1000).saturating_mul(1_000)
+    };
+    let init_kbps = if yuv444 {
+        base_kbps.max(12_000)
+    } else {
+        base_kbps
+    };
     [
         ControlMessage::StreamViewport {
             max_width: plan.max_output.0,
             max_height: plan.max_output.1,
         },
         ControlMessage::ConfigureStream {
-            max_fps: fps,
-            target_bitrate_kbps: if yuv444 {
-                target_kbps.max(12_000)
-            } else {
-                target_kbps
-            },
+            max_fps: init_fps,
+            target_bitrate_kbps: init_kbps,
             yuv444,
+        },
+        ControlMessage::NegotiateStream {
+            auto_fps,
+            auto_bitrate,
+            min_fps: if auto_fps { 30 } else { fps },
+            max_fps: if auto_fps { 120 } else { fps },
+            min_bitrate_kbps: if yuv444 { 8_000 } else { 2_000 },
+            max_bitrate_kbps: if auto_bitrate { 1_000_000 } else { init_kbps },
         },
     ]
 }
@@ -140,6 +164,7 @@ async fn drive_viewport_controls(
     hud_note: Arc<Mutex<Option<(String, Instant)>>>,
     hud_notify: Arc<Notify>,
 ) {
+    let plan_fps = if fps == 0 { 30 } else { fps };
     let mut last_window: Option<(u32, u32)> = None;
     let mut pending_resize: Option<tokio::time::Instant> = None;
 
@@ -165,7 +190,7 @@ async fn drive_viewport_controls(
             _ = sleep_fut, if pending_resize.is_some() => {
                 pending_resize = None;
                 if resolution.follows_window() {
-                    let plan = resolution.plan(host, last_window, fps);
+                    let plan = resolution.plan(host, last_window, plan_fps);
                     if plan.output != last.output {
                         last = plan;
                         for msg in stream_control_messages(plan, fps, bitrate_mbps, yuv444) {
@@ -184,7 +209,7 @@ async fn drive_viewport_controls(
                     ViewportAction::CycleResolution => {
                         resolution = resolution.next();
                         pending_resize = None;
-                        let plan = resolution.plan(host, last_window, fps);
+                        let plan = resolution.plan(host, last_window, plan_fps);
                         last = plan;
                         for msg in stream_control_messages(plan, fps, bitrate_mbps, yuv444) {
                             if out.send(msg).is_err() {
@@ -219,12 +244,52 @@ struct ViewerStreamSetup {
     fps: u8,
     bitrate_mbps: u32,
     initial_plan: StreamPlan,
+    latest_frame: LatestFrameQueue,
     file_rx: UnboundedReceiver<PathBuf>,
     size_rx: UnboundedReceiver<(u32, u32)>,
     action_rx: UnboundedReceiver<ViewportAction>,
 }
 
+#[cfg(target_os = "windows")]
+mod win_timer {
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(uPeriod: u32) -> u32;
+        fn timeEndPeriod(uPeriod: u32) -> u32;
+    }
+
+    pub struct HighResTimerGuard(bool);
+
+    impl HighResTimerGuard {
+        pub fn enable_1ms() -> Self {
+            let ok = unsafe { timeBeginPeriod(1) == 0 };
+            Self(ok)
+        }
+    }
+
+    impl Drop for HighResTimerGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    let _ = timeEndPeriod(1);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod win_timer {
+    pub struct HighResTimerGuard;
+    impl HighResTimerGuard {
+        pub fn enable_1ms() -> Self {
+            Self
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    let _timer_guard = win_timer::HighResTimerGuard::enable_1ms();
     enable_per_monitor_dpi_awareness();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -266,6 +331,7 @@ fn main() -> anyhow::Result<()> {
                 .enable_all()
                 .build()?;
 
+            let plan_fps = if fps == 0 { 30 } else { fps };
             let session = rt.block_on(async {
                 let node = AetherNode::bind(
                     identity,
@@ -274,7 +340,7 @@ fn main() -> anyhow::Result<()> {
                 )
                 .await?;
                 let mut s = node.connect_viewer(&target, &passcode).await?;
-                let plan = resolution.plan((s.desktop_width, s.desktop_height), None, fps);
+                let plan = resolution.plan((s.desktop_width, s.desktop_height), None, plan_fps);
                 for msg in stream_control_messages(plan, fps, bitrate, yuv444) {
                     s.send_control(&msg).await?;
                 }
@@ -282,6 +348,7 @@ fn main() -> anyhow::Result<()> {
             })?;
             let (session, initial_plan) = session;
 
+            let latest_frame = LatestFrameQueue::default();
             let init_w = session.desktop_width;
             let init_h = session.desktop_height;
             let title = format!("AetherDesk - {short_label}");
@@ -293,6 +360,7 @@ fn main() -> anyhow::Result<()> {
                 fps,
                 bitrate_mbps: bitrate,
                 initial_plan,
+                latest_frame: latest_frame.clone(),
                 file_rx,
                 size_rx,
                 action_rx,
@@ -309,6 +377,7 @@ fn main() -> anyhow::Result<()> {
                     surface_size: Some(size_tx),
                     actions: Some(action_tx),
                     initial_scale: scale,
+                    latest_frame: Some(latest_frame),
                 },
             )?;
             Ok(())
@@ -400,6 +469,7 @@ async fn drive_viewer_network(
     let dims_decode = video_dims.clone();
     let decoder_label = Arc::new(Mutex::new(String::new()));
     let decoder_label_hud = decoder_label.clone();
+    let latest_decode = setup.latest_frame.clone();
     let decode_task = tokio::spawn(async move {
         let mut decoder = ScreenDecoder::new();
         let mut last_decoded_seq = 0u32;
@@ -413,6 +483,7 @@ async fn drive_viewer_network(
         let pli_one = pli_decode.clone();
         let notify_one = notify_decode.clone();
         let dims_one = dims_decode.clone();
+        let latest_one = latest_decode.clone();
         let decode_one = move |decoder: &mut ScreenDecoder,
                                seq: u32,
                                payload: &[u8],
@@ -424,7 +495,9 @@ async fn drive_viewer_network(
                     if let Some(planes) = planes {
                         *dims_one.lock() = (planes.width, planes.height);
                         fps_one.fetch_add(1, Ordering::Relaxed);
-                        let _ = proxy_one.send_event(ViewportEvent::PresentFrame(planes));
+                        if latest_one.push_latest(planes) {
+                            let _ = proxy_one.send_event(ViewportEvent::FrameAvailable);
+                        }
                     }
                     notify_one.notify_one();
                     true
@@ -496,9 +569,9 @@ async fn drive_viewer_network(
                         let timeout = if last_decoded_seq == 0 {
                             Duration::from_millis(2_000)
                         } else if is_direct {
-                            Duration::from_millis(80)
+                            Duration::from_millis(60)
                         } else {
-                            Duration::from_millis(180)
+                            Duration::from_millis(150)
                         };
                         if queued_at.elapsed() >= timeout {
                             let max_pending = pending.keys().next_back().copied().unwrap_or(oldest_seq);
@@ -608,8 +681,18 @@ async fn drive_viewer_network(
             };
             let (vw, vh) = *dims_fb.lock();
             let scale_str = scale_fb.lock().clone();
+            let fps_cap_str = if target_fps == 0 {
+                "Auto".to_string()
+            } else {
+                target_fps.to_string()
+            };
+            let br_str = if bitrate_mbps == 0 {
+                "Auto".to_string()
+            } else {
+                format!("{bitrate_mbps}M")
+            };
             let mut hud = format!(
-                "{path_str} | {vw}x{vh} [{scale_str}] | {fps}/{target_fps} FPS | {bitrate_mbps}M | Loss {loss_pct:.1}%"
+                "{path_str} | {vw}x{vh} [{scale_str}] | {fps}/{fps_cap_str} FPS | {br_str} | Loss {loss_pct:.1}%"
             );
             let decoder_name = decoder_label_hud.lock().clone();
             if !decoder_name.is_empty() {

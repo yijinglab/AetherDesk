@@ -13,11 +13,51 @@ use parking_lot::{Mutex, RwLock};
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
 };
+
+#[cfg(target_os = "windows")]
+mod win_timer {
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(uPeriod: u32) -> u32;
+        fn timeEndPeriod(uPeriod: u32) -> u32;
+    }
+
+    pub struct HighResTimerGuard(bool);
+
+    impl HighResTimerGuard {
+        pub fn enable_1ms() -> Self {
+            // Match Sunshine/Moonlight: request 1ms OS scheduler resolution so 1-2ms sleeps do not
+            // quantize to 15.6ms and wreck pacing / input latency.
+            let ok = unsafe { timeBeginPeriod(1) == 0 };
+            Self(ok)
+        }
+    }
+
+    impl Drop for HighResTimerGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    let _ = timeEndPeriod(1);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod win_timer {
+    pub struct HighResTimerGuard;
+    impl HighResTimerGuard {
+        pub fn enable_1ms() -> Self {
+            Self
+        }
+    }
+}
 
 slint::include_modules!();
 
@@ -80,22 +120,98 @@ fn save_relay_url_locally(url: &str) {
 
 fn fps_from_index(index: i32) -> u8 {
     match index {
-        1 => 60,
-        2 => 90,
-        3 => 120,
-        _ => 30,
+        1 => 30,
+        2 => 60,
+        3 => 90,
+        4 => 120,
+        _ => 0,
     }
 }
 
 fn parse_bitrate_mbps(raw: &str) -> u32 {
-    raw.trim()
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return 0;
+    }
+    trimmed
         .parse::<u32>()
         .ok()
         .map(|v| v.clamp(1, 1000))
-        .unwrap_or(8)
+        .unwrap_or(0)
+}
+
+fn is_plausible_http_url(raw: &str) -> bool {
+    let s = raw.trim();
+    let Some(rest) = s.strip_prefix("http://").or_else(|| s.strip_prefix("https://")) else {
+        return false;
+    };
+    if s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.ends_with(':') || authority.ends_with('.') {
+        return false;
+    }
+    if let Some((_, port_str)) = authority.rsplit_once(':') {
+        if !authority.contains(']') && (port_str.is_empty() || port_str.parse::<u16>().is_err()) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn apply_signal_and_relay_live(
+    node: AetherNode,
+    url_str: String,
+    relay_str: String,
+    ui_inner: slint::Weak<MainWindow>,
+) {
+    save_signal_url_locally(&url_str);
+    save_relay_url_locally(&relay_str);
+    if let Err(err) = node.set_custom_relay(Some(relay_str.clone())).await {
+        let msg = format!("Invalid relay URL: {err}");
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = ui_inner.upgrade() {
+                w.set_status_text(msg.into());
+            }
+        });
+        return;
+    }
+    match node.set_signal_server_url(Some(url_str.clone())) {
+        Ok(()) => {
+            let res = node.publish_lease_once().await;
+            let ticket = node.export_direct_ticket();
+            let relay_desc = if relay_str.is_empty() {
+                "default iroh relay".to_string()
+            } else {
+                relay_str
+            };
+            let msg = match res {
+                Ok(()) => format!("Active: Signal={url_str} | Relay={relay_desc}"),
+                Err(err) => {
+                    format!("Relay active ({relay_desc}), Signal publish failed: {err}")
+                }
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = ui_inner.upgrade() {
+                    w.set_direct_ticket(ticket.into());
+                    w.set_status_text(msg.into());
+                }
+            });
+        }
+        Err(err) => {
+            let msg = format!("Invalid signal URL: {err}");
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = ui_inner.upgrade() {
+                    w.set_status_text(msg.into());
+                }
+            });
+        }
+    }
 }
 
 fn main() -> anyhow::Result<()> {
+    let _timer_guard = win_timer::HighResTimerGuard::enable_1ms();
     enable_per_monitor_dpi_awareness();
 
     // Dedicated child process entrypoint for isolated wgpu + winit remote session viewport
@@ -215,60 +331,59 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    // 4. Re-publish lease to configured Signal URL (updates active node in-place without breaking accept loop)
+    // 4. Immediately apply Signal & Relay URL changes (both explicit click/Enter and debounced auto-apply)
     {
         let rt_handle = rt.handle().clone();
         let node_holder = shared_node.clone();
         let ui_weak = ui.as_weak();
+        let edit_gen = Arc::new(AtomicU64::new(0));
+        let edit_gen_click = edit_gen.clone();
+
         ui.on_apply_signal_url(move |new_url, new_relay| {
+            edit_gen_click.fetch_add(1, Ordering::Relaxed);
             let url_str = new_url.to_string().trim().to_string();
             let relay_str = new_relay.to_string().trim().to_string();
-            save_signal_url_locally(&url_str);
-            save_relay_url_locally(&relay_str);
             let holder_inner = node_holder.clone();
             let ui_inner = ui_weak.clone();
             rt_handle.spawn(async move {
                 let maybe_node = holder_inner.read().clone();
                 if let Some(node) = maybe_node {
-                    if let Err(err) = node.set_custom_relay(Some(relay_str.clone())).await {
-                        let msg = format!("Invalid relay URL: {err}");
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = ui_inner.upgrade() {
-                                w.set_status_text(msg.into());
-                            }
-                        });
-                        return;
-                    }
-                    match node.set_signal_server_url(Some(url_str.clone())) {
-                        Ok(()) => {
-                            let res = node.publish_lease_once().await;
-                            let ticket = node.export_direct_ticket();
-                            let msg = match res {
-                                Ok(()) => format!("Lease published to {url_str}"),
-                                Err(err) => format!("Signal publish failed: {err}"),
-                            };
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(w) = ui_inner.upgrade() {
-                                    w.set_direct_ticket(ticket.into());
-                                    w.set_status_text(msg.into());
-                                }
-                            });
-                        }
-                        Err(err) => {
-                            let msg = format!("Invalid signal URL: {err}");
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(w) = ui_inner.upgrade() {
-                                    w.set_status_text(msg.into());
-                                }
-                            });
-                        }
-                    }
+                    apply_signal_and_relay_live(node, url_str, relay_str, ui_inner).await;
                 } else {
+                    save_signal_url_locally(&url_str);
+                    save_relay_url_locally(&relay_str);
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = ui_inner.upgrade() {
                             w.set_status_text("P2P node is still initializing...".into());
                         }
                     });
+                }
+            });
+        });
+
+        let rt_edit = rt.handle().clone();
+        let node_edit = shared_node.clone();
+        let ui_edit = ui.as_weak();
+        ui.on_settings_edited(move |new_url, new_relay| {
+            let gen = edit_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            let url_str = new_url.to_string().trim().to_string();
+            let relay_str = new_relay.to_string().trim().to_string();
+            let signal_valid = url_str.is_empty() || is_plausible_http_url(&url_str);
+            let relay_valid = relay_str.is_empty() || is_plausible_http_url(&relay_str);
+            if !signal_valid || !relay_valid {
+                return;
+            }
+            let gen_ref = edit_gen.clone();
+            let holder_inner = node_edit.clone();
+            let ui_inner = ui_edit.clone();
+            rt_edit.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                if gen_ref.load(Ordering::Relaxed) != gen {
+                    return;
+                }
+                let maybe_node = holder_inner.read().clone();
+                if let Some(node) = maybe_node {
+                    apply_signal_and_relay_live(node, url_str, relay_str, ui_inner).await;
                 }
             });
         });
