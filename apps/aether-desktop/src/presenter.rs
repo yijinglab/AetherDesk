@@ -430,12 +430,14 @@ pub async fn serve_authenticated_peer(
     let sent_times_enc = frame_sent_times.clone();
     let conn_enc = conn.clone();
     let rt_enc = tokio::runtime::Handle::current();
+    let notice_enc = on_notice.clone();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<anyhow::Result<()>>();
 
     std::thread::spawn(move || {
         let result = (|| -> anyhow::Result<()> {
             let (init_w, init_h) = DesktopCapturer::primary_screen_dimensions();
             let mut encoder = ScreenEncoder::new(init_w, init_h, false);
+            let mut reported_backend = String::new();
             let mut frame_seq = 1u32;
             let mut last_frame_sent = Instant::now();
 
@@ -489,6 +491,15 @@ pub async fn serve_authenticated_peer(
 
                 let encoded =
                     encoder.encode_bgra(desktop.width, desktop.height, &desktop.bgra_bytes)?;
+                if encoder.backend_name() != reported_backend {
+                    reported_backend = encoder.backend_name().to_string();
+                    tracing::info!("video encoder: {reported_backend}");
+                    let _ = notice_enc.send(format!("Video encoder: {reported_backend}"));
+                }
+                // The hardware encoder may need a moment before its first output.
+                let Some(encoded) = encoded else {
+                    continue;
+                };
                 let seq = frame_seq;
                 frame_seq = frame_seq.wrapping_add(1);
                 last_frame_sent = Instant::now();

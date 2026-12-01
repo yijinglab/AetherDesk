@@ -9,3 +9,7 @@ bytes.workspace = true
 openh264.workspace = true
 lz4_flex.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true

@@ -7,6 +7,22 @@ use openh264::{
 };
 use thiserror::Error;
 
+#[cfg(target_os = "windows")]
+mod mf_h264;
+
+/// Hardware encoding is used when available unless `AETHER_HW_ENCODER` is `0`, `off` or `false`.
+#[cfg(target_os = "windows")]
+fn hardware_encoding_allowed() -> bool {
+    !matches!(
+        std::env::var("AETHER_HW_ENCODER")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "off" | "false" | "no"
+    )
+}
+
 const CODEC_TAG_H264_I420: u8 = 0x26;
 const CODEC_TAG_TILE_YUV444: u8 = 0x44;
 const CODEC_FLAG_KEYFRAME: u8 = 0x01;
@@ -196,6 +212,16 @@ pub struct ScreenEncoder {
     i420_y: Vec<u8>,
     i420_u: Vec<u8>,
     i420_v: Vec<u8>,
+    /// Human-readable name of the H.264 backend in use.
+    backend: String,
+    /// Media Foundation hardware encoder (NVENC / Quick Sync / AMF), preferred over OpenH264.
+    #[cfg(target_os = "windows")]
+    hw: Option<mf_h264::MfH264Encoder>,
+    /// Set after the hardware encoder failed once; the session then stays on OpenH264.
+    #[cfg(target_os = "windows")]
+    hw_failed: bool,
+    #[cfg(target_os = "windows")]
+    nv12: Vec<u8>,
     // YUV444 tile state
     tile_w: u32,
     tile_h: u32,
@@ -219,6 +245,13 @@ impl ScreenEncoder {
             i420_y: Vec::new(),
             i420_u: Vec::new(),
             i420_v: Vec::new(),
+            backend: String::new(),
+            #[cfg(target_os = "windows")]
+            hw: None,
+            #[cfg(target_os = "windows")]
+            hw_failed: false,
+            #[cfg(target_os = "windows")]
+            nv12: Vec::new(),
             tile_w: 0,
             tile_h: 0,
             frame_counter: 0,
@@ -249,11 +282,65 @@ impl ScreenEncoder {
         self.target_bitrate_kbps = target_bitrate_kbps.clamp(500, 80_000);
     }
 
-    fn ensure_h264(&mut self, enc_w: u32, enc_h: u32) -> Result<(), CodecError> {
-        let bitrate_delta = self.h264_bitrate_kbps.abs_diff(self.target_bitrate_kbps);
-        let significant_bitrate_shift = self.frames_since_reconfig >= 90
-            && bitrate_delta * 5 >= self.h264_bitrate_kbps.max(1);
+    /// Name of the H.264 backend currently in use, e.g. `"NVIDIA H.264 Encoder MFT (hardware)"`.
+    pub fn backend_name(&self) -> &str {
+        &self.backend
+    }
 
+    fn significant_bitrate_shift(&self) -> bool {
+        let bitrate_delta = self.h264_bitrate_kbps.abs_diff(self.target_bitrate_kbps);
+        self.frames_since_reconfig >= 90 && bitrate_delta * 5 >= self.h264_bitrate_kbps.max(1)
+    }
+
+    /// Keeps (or opens) the hardware encoder for `enc_w x enc_h`. Returns `false` when the
+    /// hardware path is unavailable and OpenH264 must be used.
+    #[cfg(target_os = "windows")]
+    fn ensure_hardware(&mut self, enc_w: u32, enc_h: u32) -> bool {
+        if self.hw_failed || !hardware_encoding_allowed() {
+            return false;
+        }
+        if self.hw.is_some() && self.h264_dims == (enc_w, enc_h) {
+            if self.significant_bitrate_shift() {
+                let target = self.target_bitrate_kbps;
+                if let Some(hw) = self.hw.as_mut() {
+                    hw.set_bitrate(target);
+                }
+                self.h264_bitrate_kbps = target;
+                self.frames_since_reconfig = 0;
+            } else {
+                self.frames_since_reconfig = self.frames_since_reconfig.saturating_add(1);
+            }
+            return true;
+        }
+        // Release the old session before opening a new one: some GPUs limit concurrent sessions.
+        self.hw = None;
+        match mf_h264::MfH264Encoder::new(enc_w, enc_h, self.target_bitrate_kbps, 60) {
+            Ok(enc) => {
+                tracing::info!("hardware H.264 encoder {} at {enc_w}x{enc_h}", enc.name());
+                self.backend = format!("{} (hardware)", enc.name());
+                self.hw = Some(enc);
+                self.h264 = None;
+                self.h264_dims = (enc_w, enc_h);
+                self.h264_bitrate_kbps = self.target_bitrate_kbps;
+                self.frames_since_reconfig = 0;
+                self.force_next_idr = true;
+                true
+            }
+            Err(err) => {
+                tracing::warn!("hardware H.264 encoder unavailable, using OpenH264: {err}");
+                self.hw_failed = true;
+                false
+            }
+        }
+    }
+
+    fn ensure_h264(&mut self, enc_w: u32, enc_h: u32) -> Result<(), CodecError> {
+        #[cfg(target_os = "windows")]
+        if self.ensure_hardware(enc_w, enc_h) {
+            return Ok(());
+        }
+
+        let significant_bitrate_shift = self.significant_bitrate_shift();
         if self.h264.is_some() && self.h264_dims == (enc_w, enc_h) && !significant_bitrate_shift {
             self.frames_since_reconfig = self.frames_since_reconfig.saturating_add(1);
             return Ok(());
@@ -267,6 +354,7 @@ impl ScreenEncoder {
 
         let encoder = Encoder::with_api_config(OpenH264API::from_source(), cfg)?;
         self.h264 = Some(encoder);
+        self.backend = "OpenH264 (software)".into();
         self.h264_dims = (enc_w, enc_h);
         self.h264_bitrate_kbps = self.target_bitrate_kbps;
         self.frames_since_reconfig = 0;
@@ -279,7 +367,7 @@ impl ScreenEncoder {
         width: u32,
         height: u32,
         bgra: &[u8],
-    ) -> Result<EncodedVideoFrame, CodecError> {
+    ) -> Result<Option<EncodedVideoFrame>, CodecError> {
         let even_w = width & !1;
         let even_h = height & !1;
         if even_w == 0 || even_h == 0 || bgra.len() < (width as usize) * (even_h as usize) * 4 {
@@ -287,19 +375,13 @@ impl ScreenEncoder {
         }
 
         if self.yuv444 {
-            return self.encode_yuv444_tiles(width as usize, even_w, even_h, bgra);
+            return self
+                .encode_yuv444_tiles(width as usize, even_w, even_h, bgra)
+                .map(Some);
         }
 
         let (enc_w, enc_h) = fit_within(width, height, self.max_output.0, self.max_output.1);
-
         self.ensure_h264(enc_w, enc_h)?;
-        if self.force_next_idr {
-            self.h264
-                .as_mut()
-                .expect("OpenH264 encoder initialized")
-                .force_intra_frame();
-            self.force_next_idr = false;
-        }
 
         let (ew, eh) = (enc_w as usize, enc_h as usize);
         self.i420_y.resize(ew * eh, 0);
@@ -315,13 +397,46 @@ impl ScreenEncoder {
             &mut self.i420_u,
             &mut self.i420_v,
         );
+        #[allow(unused_mut)]
+        let mut force_idr = std::mem::take(&mut self.force_next_idr);
+
+        #[cfg(target_os = "windows")]
+        if self.hw.is_some() {
+            self.fill_nv12(ew, eh);
+            let result = match self.hw.as_mut() {
+                Some(hw) => hw.encode_nv12(&self.nv12, force_idr),
+                None => Ok(None),
+            };
+            match result {
+                Ok(Some((bitstream, is_keyframe))) => {
+                    return Ok(Some(wrap_h264_packet(enc_w, enc_h, &bitstream, is_keyframe)));
+                }
+                Ok(None) => {
+                    // Nothing came out yet (encoder warming up or busy); ask again next frame.
+                    self.force_next_idr |= force_idr;
+                    return Ok(None);
+                }
+                Err(err) => {
+                    tracing::warn!("hardware H.264 encoder failed, switching to OpenH264: {err}");
+                    self.hw = None;
+                    self.hw_failed = true;
+                    self.ensure_h264(enc_w, enc_h)?;
+                    force_idr = true;
+                }
+            }
+        }
+
         let yuv_buf = YUVSlices::new(
             (&self.i420_y[..], &self.i420_u[..], &self.i420_v[..]),
             (ew, eh),
             (ew, ew / 2, ew / 2),
         );
 
+        let force_sw = std::mem::take(&mut self.force_next_idr) || force_idr;
         let encoder = self.h264.as_mut().expect("OpenH264 encoder initialized");
+        if force_sw {
+            encoder.force_intra_frame();
+        }
         let bitstream = encoder.encode(&yuv_buf)?;
         let ft = bitstream.frame_type();
         let is_keyframe = matches!(ft, FrameType::IDR | FrameType::I);
@@ -333,13 +448,26 @@ impl ScreenEncoder {
         out.extend_from_slice(&enc_h.to_be_bytes());
         bitstream.write_vec(&mut out);
 
-        Ok(EncodedVideoFrame {
+        Ok(Some(EncodedVideoFrame {
             is_keyframe,
             is_yuv444: false,
             width: enc_w,
             height: enc_h,
             payload: Bytes::from(out),
-        })
+        }))
+    }
+
+    /// Interleaves the converted I420 chroma planes into the NV12 layout hardware encoders expect.
+    #[cfg(target_os = "windows")]
+    fn fill_nv12(&mut self, w: usize, h: usize) {
+        let y_len = w * h;
+        let c_len = (w / 2) * (h / 2);
+        self.nv12.resize(y_len + 2 * c_len, 0);
+        self.nv12[..y_len].copy_from_slice(&self.i420_y[..y_len]);
+        for (i, pair) in self.nv12[y_len..].chunks_exact_mut(2).enumerate() {
+            pair[0] = self.i420_u[i];
+            pair[1] = self.i420_v[i];
+        }
     }
 
     fn encode_yuv444_tiles(
@@ -414,6 +542,24 @@ impl ScreenEncoder {
             height: even_h,
             payload: packet.freeze(),
         })
+    }
+}
+
+/// Wraps an Annex-B H.264 access unit in the AetherDesk codec packet header.
+#[cfg(target_os = "windows")]
+fn wrap_h264_packet(width: u32, height: u32, bitstream: &[u8], is_keyframe: bool) -> EncodedVideoFrame {
+    let mut out = Vec::with_capacity(CODEC_HEADER_LEN + bitstream.len());
+    out.push(CODEC_TAG_H264_I420);
+    out.push(if is_keyframe { CODEC_FLAG_KEYFRAME } else { 0 });
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(bitstream);
+    EncodedVideoFrame {
+        is_keyframe,
+        is_yuv444: false,
+        width,
+        height,
+        payload: Bytes::from(out),
     }
 }
 
@@ -814,7 +960,7 @@ mod tests {
         let mut enc = ScreenEncoder::new(w, h, false);
         let mut dec = ScreenDecoder::new();
 
-        let idr = enc.encode_bgra(w, h, &bgra).unwrap();
+        let idr = enc.encode_bgra(w, h, &bgra).unwrap().expect("encoded frame");
         assert!(idr.is_keyframe);
         // 1280x720 raw BGRA is 3.68 MB; H.264 IDR must be < 80 KB!
         assert!(idr.payload.len() < 80_000, "IDR size was {}", idr.payload.len());
@@ -825,7 +971,7 @@ mod tests {
         assert_eq!(decoded.chroma, ChromaMode::I420);
 
         // Next static/small-delta P-frame should be tiny (< 4 KB!)
-        let pframe = enc.encode_bgra(w, h, &bgra).unwrap();
+        let pframe = enc.encode_bgra(w, h, &bgra).unwrap().expect("encoded frame");
         assert!(!pframe.is_keyframe);
         assert!(pframe.payload.len() < 4_096, "P-frame size was {}", pframe.payload.len());
     }
@@ -886,7 +1032,7 @@ mod tests {
         let bgra = vec![200u8; (w * h * 4) as usize];
         let mut enc = ScreenEncoder::new(w, h, false);
         enc.set_max_output(1280, 720);
-        let frame = enc.encode_bgra(w, h, &bgra).unwrap();
+        let frame = enc.encode_bgra(w, h, &bgra).unwrap().expect("encoded frame");
         assert_eq!((frame.width, frame.height), (1280, 720));
         let decoded = ScreenDecoder::new()
             .decode_packet(&frame.payload)
@@ -910,7 +1056,7 @@ mod tests {
         let mut enc = ScreenEncoder::new(w, h, true);
         let mut dec = ScreenDecoder::new();
 
-        let f1 = enc.encode_bgra(w, h, &bgra).unwrap();
+        let f1 = enc.encode_bgra(w, h, &bgra).unwrap().expect("encoded frame");
         assert!(f1.is_keyframe);
         assert!(f1.is_yuv444);
         let d1 = dec.decode_packet(&f1.payload).unwrap().expect("decoded YUV444 keyframe");
@@ -919,7 +1065,7 @@ mod tests {
         assert_eq!(d1.chroma, ChromaMode::Yuv444);
 
         // Second identical frame only refreshes rolling intra-refresh columns
-        let f2 = enc.encode_bgra(w, h, &bgra).unwrap();
+        let f2 = enc.encode_bgra(w, h, &bgra).unwrap().expect("encoded frame");
         assert!(!f2.is_keyframe);
         assert!(f2.payload.len() < f1.payload.len() / 2);
         let d2 = dec.decode_packet(&f2.payload).unwrap().expect("decoded YUV444 delta");
