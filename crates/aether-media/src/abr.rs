@@ -20,7 +20,8 @@ pub struct AbrController {
     current_bitrate_kbps: u32,
     configured_max_fps: u8,
     baseline_rtt_us: Option<u32>,
-    last_adjust_at: Instant,
+    last_backoff_at: Option<Instant>,
+    last_ramp_at: Option<Instant>,
 }
 
 impl AbrController {
@@ -33,7 +34,8 @@ impl AbrController {
             current_bitrate_kbps: initial_bitrate_kbps.clamp(min_floor, clamped_max),
             configured_max_fps: configured_max_fps.clamp(15, 144),
             baseline_rtt_us: None,
-            last_adjust_at: Instant::now() - Duration::from_secs(5),
+            last_backoff_at: None,
+            last_ramp_at: None,
         }
     }
 
@@ -45,7 +47,8 @@ impl AbrController {
         self.current_bitrate_kbps =
             target_bitrate_kbps.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
         self.configured_max_fps = max_fps.clamp(15, 144);
-        self.last_adjust_at = Instant::now() - Duration::from_secs(5);
+        self.last_backoff_at = None;
+        self.last_ramp_at = None;
     }
 
     /// Computes updated encoder bitrate, frame rate cap, and RS-FEC parity ratio from receiver telemetry.
@@ -77,29 +80,37 @@ impl AbrController {
             0
         };
 
-        let elapsed = self.last_adjust_at.elapsed();
+        let can_backoff = self
+            .last_backoff_at
+            .map_or(true, |t| t.elapsed() >= BACKOFF_COOLDOWN);
+        let can_ramp = self
+            .last_ramp_at
+            .map_or(true, |t| t.elapsed() >= RAMP_COOLDOWN)
+            && self
+                .last_backoff_at
+                .map_or(true, |t| t.elapsed() >= RAMP_COOLDOWN);
 
         // 1. Cooldown-gated delay-gradient + RTT-inflation + packet-loss AIMD control
         if queuing_delay_us > 60_000 || loss_rate_permille > 80 || rtt_inflation_us > 120_000 {
-            if elapsed >= BACKOFF_COOLDOWN {
+            if can_backoff {
                 self.current_bitrate_kbps =
                     ((self.current_bitrate_kbps as f32 * 0.82) as u32).max(self.min_bitrate_kbps);
-                self.last_adjust_at = Instant::now();
+                self.last_backoff_at = Some(Instant::now());
             }
         } else if queuing_delay_us > 25_000 || loss_rate_permille > 25 || rtt_inflation_us > 50_000
         {
-            if elapsed >= BACKOFF_COOLDOWN {
+            if can_backoff {
                 self.current_bitrate_kbps =
                     ((self.current_bitrate_kbps as f32 * 0.92) as u32).max(self.min_bitrate_kbps);
-                self.last_adjust_at = Instant::now();
+                self.last_backoff_at = Some(Instant::now());
             }
         } else if queuing_delay_us < 12_000 && loss_rate_permille < 5 && rtt_inflation_us < 25_000
         {
-            if elapsed >= RAMP_COOLDOWN {
+            if can_ramp {
                 self.current_bitrate_kbps =
                     ((self.current_bitrate_kbps as f32 * 1.10) as u32 + 300)
                         .min(self.max_bitrate_kbps);
-                self.last_adjust_at = Instant::now();
+                self.last_ramp_at = Some(Instant::now());
             }
         }
 
