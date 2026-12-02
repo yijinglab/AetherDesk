@@ -602,19 +602,42 @@ impl ScreenEncoder {
             return true;
         }
         self.hw = None;
-        match mf_h264::MfH264Encoder::new(
+        let mut used_codec = if self.hevc_requested && !self.hevc_failed {
+            VideoCodec::Hevc
+        } else {
+            VideoCodec::H264
+        };
+        let mut open_result = mf_h264::MfH264Encoder::new(
             enc_w,
             enc_h,
             self.target_bitrate_kbps,
             u32::from(self.target_fps),
-        ) {
+            used_codec,
+        );
+        if open_result.is_err() && used_codec == VideoCodec::Hevc {
+            if let Err(err) = &open_result {
+                tracing::warn!("hardware HEVC encoder unavailable, falling back to H.264: {err}");
+            }
+            self.hevc_failed = true;
+            used_codec = VideoCodec::H264;
+            open_result = mf_h264::MfH264Encoder::new(
+                enc_w,
+                enc_h,
+                self.target_bitrate_kbps,
+                u32::from(self.target_fps),
+                used_codec,
+            );
+        }
+        match open_result {
             Ok(enc) => {
                 tracing::info!(
-                    "hardware H.264 encoder {} at {enc_w}x{enc_h} {}fps",
+                    "hardware {} encoder {} at {enc_w}x{enc_h} {}fps",
+                    used_codec.label(),
                     enc.name(),
                     self.target_fps,
                 );
                 self.backend = format!("{} (hardware)", enc.name());
+                self.active_codec = used_codec;
                 self.hw = Some(enc);
                 self.hw_device_key = 0;
                 self.hw_bt709 = false;

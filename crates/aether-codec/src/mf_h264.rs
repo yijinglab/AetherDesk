@@ -23,7 +23,7 @@ use windows::{
         Media::MediaFoundation::{
             eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_LowDelayVBR,
             eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_Base,
-            eAVEncH264VProfile_High, eAVEncH264VProfile_Main, eAVEncH265VProfile_Main,
+            eAVEncH264VProfile_High, eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
             ICodecAPI, IMF2DBuffer, IMFActivate, IMFAttributes, IMFDXGIDeviceManager,
             IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
             MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
@@ -443,7 +443,7 @@ impl MfH264Encoder {
             }
             VideoCodec::Hevc => {
                 out_type
-                    .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main.0 as u32)
+                    .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32)
                     .map_err(|e| hr_err("MF_MT_MPEG2_PROFILE", e))?;
                 set_ok = transform.SetOutputType(0, &out_type, 0).is_ok();
             }
