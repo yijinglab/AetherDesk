@@ -103,6 +103,53 @@ fn same_lan(local: &SocketAddr, remote: &SocketAddr) -> bool {
     }
 }
 
+/// Summarizes which publicly routable candidates a set of addresses contains, e.g. `IPv4+IPv6`,
+/// `IPv6`, `IPv4(CGNAT)` or `none`. Carrier-grade NAT (`100.64.0.0/10`) addresses are not
+/// reachable from the internet, so they are flagged separately.
+pub fn public_candidate_summary(addrs: impl IntoIterator<Item = SocketAddr>) -> String {
+    let (mut v4, mut cgnat, mut v6) = (false, false, false);
+    for sock in addrs {
+        match sock.ip() {
+            IpAddr::V4(ip) => {
+                let o = ip.octets();
+                if o[0] == 100 && (64..=127).contains(&o[1]) {
+                    cgnat = true;
+                } else if !is_private_v4(&ip)
+                    && !ip.is_loopback()
+                    && !ip.is_link_local()
+                    && !ip.is_unspecified()
+                {
+                    v4 = true;
+                }
+            }
+            IpAddr::V6(ip) => {
+                let seg0 = ip.segments()[0];
+                if !is_ula_v6(&ip)
+                    && !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && (seg0 & 0xffc0) != 0xfe80
+                {
+                    v6 = true;
+                }
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    if v4 {
+        parts.push("IPv4");
+    } else if cgnat {
+        parts.push("IPv4(CGNAT)");
+    }
+    if v6 {
+        parts.push("IPv6");
+    }
+    if parts.is_empty() {
+        "none".into()
+    } else {
+        parts.join("+")
+    }
+}
+
 /// Endpoint with no UDP sockets, only the given relay: every packet must traverse the relay, so
 /// QUIC NAT traversal has no local IP path to promote.
 async fn bind_relay_only_endpoint(
@@ -729,10 +776,8 @@ impl AetherNode {
         Ok(())
     }
 
-    /// Dials only the host candidates that share a link with one of this endpoint's interfaces.
-    /// Returns `None` quickly when no candidate is on the local network or the dial fails within
-    /// 800ms (e.g. both sides use 192.168.1.0/24 but on different physical networks).
-    async fn try_same_lan_direct(&self, target: &EndpointAddr) -> Option<Connection> {
+    /// This endpoint's local interface addresses, waiting up to 500ms right after bind.
+    async fn local_ip_addrs(&self) -> Vec<SocketAddr> {
         let mut local: Vec<SocketAddr> = Vec::new();
         for _ in 0..10 {
             local = self.endpoint.addr().ip_addrs().copied().collect();
@@ -741,6 +786,14 @@ impl AetherNode {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        local
+    }
+
+    /// Dials only the host candidates that share a link with one of this endpoint's interfaces.
+    /// Returns `None` quickly when no candidate is on the local network or the dial fails within
+    /// 800ms (e.g. both sides use 192.168.1.0/24 but on different physical networks).
+    async fn try_same_lan_direct(&self, target: &EndpointAddr) -> Option<Connection> {
+        let local = self.local_ip_addrs().await;
         let lan: Vec<SocketAddr> = target
             .ip_addrs()
             .copied()
@@ -854,7 +907,26 @@ impl AetherNode {
             .is_some_and(|u| !default_prod_relays().iter().any(|c| &c.url == u));
         let relay_forced = has_custom_relay || host_relay_is_custom;
 
+        let local_addrs = self.local_ip_addrs().await;
+        let host_candidates = public_candidate_summary(endpoint_addr.ip_addrs().copied());
+
         let (conn, keepalive_endpoint) = if !relay_forced {
+            let lan_reachable = endpoint_addr
+                .ip_addrs()
+                .any(|remote| local_addrs.iter().any(|l| same_lan(l, remote)));
+            if !lan_reachable {
+                // Hole punching exchanges each side's public (reflexive) address, which the
+                // endpoint learns from its relay's address discovery a moment after bind. Dialing
+                // immediately after bind (as before) raced that discovery, so the candidate
+                // exchange had no public address and the session stayed on the relay. Wait until
+                // online (relay handshake done) first; LAN dials skip this wait.
+                if tokio::time::timeout(Duration::from_millis(2500), self.endpoint.online())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("relay rendezvous not ready after 2.5s; dialing anyway");
+                }
+            }
             // One dial with every candidate. iroh races the LAN / global IPv6 / public IPv4 direct
             // addresses against the host's relay: LAN and open IPv6 paths win within one RTT, and
             // behind NAT the handshake rides the relay while QUIC NAT traversal promotes a
@@ -895,9 +967,15 @@ impl AetherNode {
             .with_context(|| format!("QUIC relay connection via {relay_url} failed"))?;
             (conn, relay_ep)
         };
+        // Public candidates on each side: if neither has a public IPv4/IPv6 address, hole punching
+        // has nothing to punch towards and the session stays on the relay.
+        let nat_summary = format!(
+            "this PC public: {} | host public: {host_candidates}",
+            public_candidate_summary(self.endpoint.addr().ip_addrs().copied())
+        );
         if let Some(path) = active_path_stats(&conn) {
             tracing::info!(
-                "connected via {} {} ({:.1}ms, relay_forced={relay_forced})",
+                "connected via {} {} ({:.1}ms, relay_forced={relay_forced}, {nat_summary})",
                 path.mode_label,
                 path.peer_addr,
                 path.rtt.as_secs_f64() * 1000.0
@@ -1001,6 +1079,8 @@ impl AetherNode {
                     desktop_width,
                     desktop_height,
                     monitor_count,
+                    relay_forced,
+                    nat_summary,
                     _keepalive_endpoint: keepalive_endpoint,
                 })
             }
@@ -1151,6 +1231,10 @@ pub struct ViewerSession {
     pub desktop_width: u32,
     pub desktop_height: u32,
     pub monitor_count: u8,
+    /// Internet traffic is routed through a custom relay by policy (no hole punching attempted).
+    pub relay_forced: bool,
+    /// Public IPv4/IPv6 candidates known for each side, for the "still on relay" HUD hint.
+    pub nat_summary: String,
     _keepalive_endpoint: Endpoint,
 }
 
@@ -1847,6 +1931,21 @@ mod tests {
                 "[fd12:3456::1]:5000".parse().unwrap(),
                 "[2408:8207:100::1]:5000".parse().unwrap(),
             ]
+        );
+    }
+
+    #[test]
+    fn test_public_candidate_summary() {
+        let p = |s: &str| -> SocketAddr { s.parse().unwrap() };
+        assert_eq!(public_candidate_summary([p("192.168.1.2:1")]), "none");
+        assert_eq!(public_candidate_summary([p("100.80.1.2:1")]), "IPv4(CGNAT)");
+        assert_eq!(
+            public_candidate_summary([p("203.0.113.9:1"), p("[2408:8207::1]:1")]),
+            "IPv4+IPv6"
+        );
+        assert_eq!(
+            public_candidate_summary([p("[fd00::1]:1"), p("[2408:8207::1]:1")]),
+            "IPv6"
         );
     }
 

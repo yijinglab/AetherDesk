@@ -486,6 +486,8 @@ async fn run_viewer_streams(
 ) {
     let epoch = Instant::now();
     let granted_caps = session.granted_caps;
+    let relay_forced_fb = session.relay_forced;
+    let nat_summary_fb = session.nat_summary.clone();
     let file_rx = setup.file_rx;
     let conn_dgram = session.conn.clone();
     let conn_reliable = session.conn.clone();
@@ -814,6 +816,9 @@ async fn run_viewer_streams(
         ping_hud_interval.tick().await;
         let mut half_ticks = 0u64;
         let mut last_fps = 0u32;
+        let session_started = Instant::now();
+        let mut p2p_announced = false;
+        let mut relay_explained = false;
 
         let emit_hud = |fps: u32| {
             let loss_pct = (loss_fb.load(Ordering::Relaxed) as f32) / 10.0;
@@ -928,6 +933,33 @@ async fn run_viewer_streams(
                     };
                     if aether_net::write_control_msg(&mut ctrl_tx, &fb).await.is_err() {
                         break;
+                    }
+
+                    // Tell the user when hole punching succeeds, or why it has not after 8s.
+                    if !relay_forced_fb {
+                        if let Some(p) = aether_net::active_path_stats(&conn_hud) {
+                            if p.is_direct && !p2p_announced {
+                                p2p_announced = true;
+                                *note_fb.lock() = Some((
+                                    format!(
+                                        "P2P {} direct after {:.1}s",
+                                        p.mode_label,
+                                        session_started.elapsed().as_secs_f32()
+                                    ),
+                                    Instant::now(),
+                                ));
+                            } else if !p.is_direct
+                                && !p2p_announced
+                                && !relay_explained
+                                && session_started.elapsed() >= Duration::from_secs(8)
+                            {
+                                relay_explained = true;
+                                *note_fb.lock() = Some((
+                                    format!("Hole punching not established yet, on relay ({nat_summary_fb})"),
+                                    Instant::now(),
+                                ));
+                            }
+                        }
                     }
 
                     if half_ticks % 2 == 0 {
