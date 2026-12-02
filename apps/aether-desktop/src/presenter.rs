@@ -21,10 +21,12 @@ use std::{
 /// Threshold above which burst frames ride the flow-controlled QUIC video UniStream instead of UDP datagrams.
 const RELIABLE_FRAME_THRESHOLD_BYTES: usize = 256 * 1024;
 /// Minimum and maximum unacknowledged frames in flight when computing Bandwidth-Delay Product (BDP) window.
-const MIN_IN_FLIGHT_FRAMES: u32 = 2;
-const MAX_IN_FLIGHT_FRAMES: u32 = 12;
-/// Only advance credit window after a genuine 800ms feedback stall so momentary drops recover quickly.
-const STALL_RECOVERY_TIMEOUT: Duration = Duration::from_millis(800);
+/// The floor must stay at 4: on a LAN the QUIC RTT is ~1-2ms, so a 2-frame window leaves no room
+/// for decode jitter and turns any single lost frame into a full pipeline stall.
+const MIN_IN_FLIGHT_FRAMES: u32 = 4;
+const MAX_IN_FLIGHT_FRAMES: u32 = 16;
+/// Stall recovery is derived from the measured send->ACK round trip (3x, clamped 60..400ms) so
+/// low-RTT links recover in ~60ms instead of waiting a fixed 800ms.
 /// Number of skip-MB P-frames emitted after the desktop stops changing to flush 1-2 frame
 /// lookahead/reorder buffers inside hardware H.264 encoders (NVENC/QSV/AMF) and DXVA decoders.
 const IDLE_TAIL_FLUSH_FRAMES: u8 = 3;
@@ -39,6 +41,9 @@ struct SharedEncoderState {
     switch_monitor: Option<u8>,
     highest_acked_seq: u32,
     last_ack_at: Instant,
+    /// EWMA of the measured send->decode-ACK round trip. The QUIC path RTT alone underestimates
+    /// the credit loop because it excludes reassembly and hardware decode time.
+    ack_rtt_us: u32,
     /// Largest stream size requested by the Viewer (`ControlMessage::StreamViewport`).
     max_output: (u32, u32),
 }
@@ -103,12 +108,12 @@ pub async fn serve_authenticated_peer(
         switch_monitor: None,
         highest_acked_seq: 0,
         last_ack_at: Instant::now(),
+        ack_rtt_us: 0,
         max_output: DEFAULT_MAX_OUTPUT,
     }));
 
     let active_monitor = Arc::new(AtomicU32::new(0));
     let conn = session.conn.clone();
-    let max_dgram = session.max_datagram_size();
     let granted_caps = session.granted_caps;
     let ctrl_tx = Arc::new(tokio::sync::Mutex::new(session.ctrl_tx));
     let video_reliable_stream = match conn.open_uni().await {
@@ -200,6 +205,17 @@ pub async fn serve_authenticated_peer(
                     );
                     let mut guard = cfg_ctrl.lock();
                     guard.decision = decision;
+                    if measured_rtt_us > 0 {
+                        guard.ack_rtt_us = if guard.ack_rtt_us == 0 {
+                            measured_rtt_us
+                        } else {
+                            guard
+                                .ack_rtt_us
+                                .saturating_mul(7)
+                                .saturating_add(measured_rtt_us)
+                                / 8
+                        };
+                    }
                     if highest_frame_seq >= guard.highest_acked_seq {
                         guard.highest_acked_seq = highest_frame_seq;
                         guard.last_ack_at = Instant::now();
@@ -579,6 +595,9 @@ pub async fn serve_authenticated_peer(
             let mut tail_flush_remaining: u8 = 0;
             let mut last_flush_at = Instant::now();
             let mut last_ts_us: u32 = 0;
+            let enc_epoch = Instant::now();
+            let mut local_drop_count: u64 = 0;
+            let mut last_drop_warn = Instant::now() - Duration::from_secs(10);
 
             while !stop_enc.load(Ordering::Relaxed) && conn_enc.close_reason().is_none() {
                 let state_snap = *shared_cfg.lock();
@@ -598,33 +617,41 @@ pub async fn serve_authenticated_peer(
                     }
                 }
 
-                // BDP-derived in-flight cap (Moonlight/Sunshine style): keeps full frame pipeline
-                // flowing without accumulating multi-frame bufferbloat.
-                let rtt_secs = aether_net::active_path_stats(&conn_enc)
-                    .map(|s| s.rtt.as_secs_f32())
-                    .unwrap_or(0.02)
-                    .clamp(0.004, 0.5);
+                // BDP-derived in-flight cap. Use the measured send->decode-ACK RTT (which includes
+                // reassembly + hardware decode) rather than the bare QUIC path RTT, and keep a
+                // 4-frame floor so LAN links tolerate decode jitter and single-frame loss.
+                let ack_rtt_us = if state_snap.ack_rtt_us > 0 {
+                    state_snap.ack_rtt_us
+                } else {
+                    aether_net::active_path_stats(&conn_enc)
+                        .map(|s| s.rtt.as_micros() as u32)
+                        .unwrap_or(20_000)
+                };
+                let rtt_secs = (ack_rtt_us as f32 / 1_000_000.0).clamp(0.004, 0.5);
                 let max_in_flight = ((f32::from(state_snap.decision.max_fps.max(15)) * rtt_secs)
                     .ceil() as u32
-                    + 1)
+                    + 2)
                 .clamp(MIN_IN_FLIGHT_FRAMES, MAX_IN_FLIGHT_FRAMES);
+                let stall_timeout = Duration::from_micros(u64::from(ack_rtt_us.max(4_000)) * 3)
+                    .clamp(Duration::from_millis(60), Duration::from_millis(400));
                 let sent_seq = frame_seq.saturating_sub(1);
                 let in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
                 if in_flight >= max_in_flight {
-                    if state_snap.last_ack_at.elapsed() < STALL_RECOVERY_TIMEOUT {
+                    if state_snap.last_ack_at.elapsed() < stall_timeout {
                         std::thread::sleep(Duration::from_millis(2));
                         continue;
-                    } else {
-                        // Advance credit window after genuine stall without triggering an IDR storm
-                        let mut g = shared_cfg.lock();
-                        g.highest_acked_seq = sent_seq;
-                        g.last_ack_at = Instant::now();
                     }
+                    // Genuine feedback stall: skip the unacknowledged frames and force one IDR so
+                    // the receiver resyncs immediately instead of waiting for the next PLI round trip.
+                    let mut g = shared_cfg.lock();
+                    g.highest_acked_seq = sent_seq;
+                    g.last_ack_at = Instant::now();
+                    g.force_keyframe = true;
                 }
 
                 let mut pre_encoded = None;
+                let mut frame_is_synthetic = false;
                 let frame_to_encode = if let Some(desktop) = frame_slot.take_wait(Duration::from_millis(12)) {
-                    last_ts_us = desktop.timestamp_us as u32;
                     last_yuv444_frame = if state_snap.yuv444 {
                         Some(desktop.clone())
                     } else {
@@ -634,12 +661,15 @@ pub async fn serve_authenticated_peer(
                     last_flush_at = Instant::now();
                     Some(desktop)
                 } else if let Ok(Some(pending)) = encoder.poll_pending_encoded() {
+                    // Delayed output of a previously submitted live frame; `last_ts_us` already
+                    // holds that frame's submit timestamp.
                     pre_encoded = Some(pending);
                     None
                 } else if shared_cfg.lock().force_keyframe {
                     if state_snap.yuv444 {
                         if let Some(cached) = last_yuv444_frame.clone() {
                             tail_flush_remaining = 0;
+                            frame_is_synthetic = true;
                             Some(cached)
                         } else {
                             continue;
@@ -651,6 +681,7 @@ pub async fn serve_authenticated_peer(
                             Some(encoded_kf) => {
                                 tail_flush_remaining = 2;
                                 last_flush_at = Instant::now();
+                                frame_is_synthetic = true;
                                 pre_encoded = Some(encoded_kf);
                                 None
                             }
@@ -667,6 +698,7 @@ pub async fn serve_authenticated_peer(
                     tail_flush_remaining -= 1;
                     last_flush_at = Instant::now();
                     if let Ok(Some(flushed)) = encoder.reencode_last_frame() {
+                        frame_is_synthetic = true;
                         pre_encoded = Some(flushed);
                         None
                     } else {
@@ -676,8 +708,13 @@ pub async fn serve_authenticated_peer(
                     continue;
                 };
 
-                let (encoded, fec_ratio, ts_us) = if let Some(pending) = pre_encoded {
-                    (pending, state_snap.decision.fec_redundancy_ratio, last_ts_us)
+                let (encoded, fec_ratio, ts_us, is_synthetic) = if let Some(pending) = pre_encoded {
+                    (
+                        pending,
+                        state_snap.decision.fec_redundancy_ratio,
+                        last_ts_us,
+                        frame_is_synthetic,
+                    )
                 } else {
                     let mut desktop = frame_to_encode.expect("frame_to_encode present");
                     let (force_kf, yuv444, bitrate_kbps, fec_ratio, max_output) = {
@@ -739,7 +776,9 @@ pub async fn serve_authenticated_peer(
                     let Some(encoded) = encoded else {
                         continue;
                     };
-                    (encoded, fec_ratio, desktop.timestamp_us as u32)
+                    let submit_ts_us = enc_epoch.elapsed().as_micros() as u32;
+                    last_ts_us = submit_ts_us;
+                    (encoded, fec_ratio, submit_ts_us, frame_is_synthetic)
                 };
                 let seq = frame_seq;
                 frame_seq = frame_seq.wrapping_add(1);
@@ -776,6 +815,8 @@ pub async fn serve_authenticated_peer(
                         break;
                     }
                 } else {
+                    // Re-read the path MTU every frame: it changes across Direct/Relay migration.
+                    let max_dgram = conn_enc.max_datagram_size().unwrap_or(1200);
                     let datagrams = packetize_frame_with_fec(
                         &encoded.payload,
                         1,
@@ -783,9 +824,26 @@ pub async fn serve_authenticated_peer(
                         ts_us,
                         encoded.is_keyframe,
                         encoded.is_yuv444,
+                        is_synthetic,
                         max_dgram,
                         fec_ratio,
                     )?;
+                    // Never let quinn evict the oldest queued shards: if the send buffer cannot
+                    // hold this whole frame, drop it here (the receiver's loss feedback then drives
+                    // ABR down) instead of losing an arbitrary middle shard.
+                    let send_frame = |dgrams: &[bytes::Bytes]| -> bool {
+                        for dgram in dgrams {
+                            if conn_enc.datagram_send_buffer_space() < dgram.len() {
+                                return false;
+                            }
+                            if let Err(err) = conn_enc.send_datagram(dgram.clone()) {
+                                tracing::debug!("video datagram send failed: {err:#}");
+                                return false;
+                            }
+                        }
+                        true
+                    };
+                    let mut frame_dropped = false;
                     // Sunshine-style micro-pacing: spread multi-packet bursts cleanly over a small
                     // fraction of the frame interval so routers/NATs do not queue-spike or drop.
                     if datagrams.len() > 6 {
@@ -802,13 +860,21 @@ pub async fn serve_authenticated_peer(
                                     std::thread::yield_now();
                                 }
                             }
-                            for dgram in chunk {
-                                let _ = conn_enc.send_datagram(dgram.clone());
+                            if !send_frame(chunk) {
+                                frame_dropped = true;
+                                break;
                             }
                         }
-                    } else {
-                        for dgram in datagrams {
-                            let _ = conn_enc.send_datagram(dgram);
+                    } else if !send_frame(&datagrams) {
+                        frame_dropped = true;
+                    }
+                    if frame_dropped {
+                        local_drop_count += 1;
+                        if last_drop_warn.elapsed() >= Duration::from_secs(2) {
+                            last_drop_warn = Instant::now();
+                            tracing::warn!(
+                                "dropped {local_drop_count} video frame(s): QUIC datagram send buffer full"
+                            );
                         }
                     }
                 }

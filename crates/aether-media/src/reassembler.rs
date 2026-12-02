@@ -1,6 +1,6 @@
 use crate::packetizer::MediaError;
 use aether_proto::{
-    VideoShardHeader, FLAG_KEYFRAME, FLAG_PARITY, FLAG_YUV444, VIDEO_HEADER_LEN,
+    VideoShardHeader, FLAG_KEYFRAME, FLAG_PARITY, FLAG_SYNTHETIC, FLAG_YUV444, VIDEO_HEADER_LEN,
 };
 use bytes::{Bytes, BytesMut};
 use reed_solomon_simd::ReedSolomonDecoder;
@@ -11,6 +11,8 @@ pub struct ReassembledFrame {
     pub frame_seq: u32,
     pub is_keyframe: bool,
     pub is_yuv444: bool,
+    /// Re-encoded from a cached surface (idle flush / PLI); exclude from delay-based ABR.
+    pub is_synthetic: bool,
     pub capture_ts_us: u32,
     pub bitstream: Bytes,
 }
@@ -42,7 +44,10 @@ pub struct FrameReassembler {
     expected_shards_window: u64,
     missing_shards_window: u64,
     min_one_way_delta_us: Option<i64>,
-    latest_queuing_delay_us: u32,
+    /// Minimum queuing delay observed since the last stats snapshot. Using the minimum instead of
+    /// the most recent sample keeps a single stale-timestamp frame (idle flush / re-encode) from
+    /// poisoning a whole second of ABR feedback.
+    min_queuing_delay_us: Option<u32>,
 }
 
 impl FrameReassembler {
@@ -54,7 +59,7 @@ impl FrameReassembler {
             expected_shards_window: 0,
             missing_shards_window: 0,
             min_one_way_delta_us: None,
-            latest_queuing_delay_us: 0,
+            min_queuing_delay_us: None,
         }
     }
 
@@ -72,7 +77,11 @@ impl FrameReassembler {
             None => delta,
         };
         self.min_one_way_delta_us = Some(base);
-        self.latest_queuing_delay_us = (delta - base).max(0) as u32;
+        let queuing = (delta - base).max(0) as u32;
+        self.min_queuing_delay_us = Some(match self.min_queuing_delay_us {
+            Some(prev) => prev.min(queuing),
+            None => queuing,
+        });
     }
 
     pub fn snapshot_and_decay_stats(&mut self) -> ReceiverStatsSnapshot {
@@ -87,7 +96,7 @@ impl FrameReassembler {
         ReceiverStatsSnapshot {
             highest_frame_seq: self.highest_emitted_seq.unwrap_or(0),
             loss_rate_permille: loss_permille,
-            estimated_queuing_delay_us: self.latest_queuing_delay_us,
+            estimated_queuing_delay_us: self.min_queuing_delay_us.take().unwrap_or(0),
         }
     }
 
@@ -223,6 +232,7 @@ impl FrameReassembler {
             frame_seq: seq,
             is_keyframe: (slot.flags & FLAG_KEYFRAME) != 0,
             is_yuv444: (slot.flags & FLAG_YUV444) != 0,
+            is_synthetic: (slot.flags & FLAG_SYNTHETIC) != 0,
             capture_ts_us: slot.capture_ts_us,
             bitstream: out.freeze(),
         })

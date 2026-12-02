@@ -200,9 +200,13 @@ fn build_quic_transport_config() -> QuicTransportConfig {
     // Keep connection `send_window` at 2 MiB (above `MAX_CLIPBOARD_TEXT_BYTES` = 1 MiB) so clipboard
     // sync or reliable IDR keyframes never starve stream flow-control credit, while video latency
     // stays tightly bounded by the BDP frame credit window (`2..=12` frames).
+    //
+    // The datagram send buffer must hold at least one worst-case frame plus FEC, otherwise
+    // `send_datagram` silently evicts the OLDEST queued shards (quinn semantics) and the receiver
+    // loses a whole frame. 4 MiB covers a 4K IDR at the 1 Gbps ceiling without local drops.
     QuicTransportConfig::builder()
-        .datagram_receive_buffer_size(Some(512 * 1024))
-        .datagram_send_buffer_size(256 * 1024)
+        .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
+        .datagram_send_buffer_size(4 * 1024 * 1024)
         .send_window(2 * 1024 * 1024)
         .initial_rtt(Duration::from_millis(8))
         .keep_alive_interval(Duration::from_secs(3))

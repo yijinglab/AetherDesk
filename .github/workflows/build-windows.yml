@@ -47,6 +47,9 @@ jobs:
           cache-on-failure: true
           cache-directories: /home/runner/.cache/cargo-xwin
 
+      - name: Enforce MIT license purity gate
+        run: cargo deny check licenses
+
       - name: Run headless core unit tests (Proto, Crypto, Signal, Media FEC, Codec, Net)
         run: |
           cargo test \

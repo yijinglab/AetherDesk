@@ -136,6 +136,11 @@ pub struct MfH264Encoder {
     frame_index: i64,
     ready: VecDeque<(Vec<u8>, bool)>,
     parameter_sets: Vec<u8>,
+    /// Normal-rate VBV/peak budget, restored after a boosted IDR frame.
+    bitrate_bps: u32,
+    max_bitrate_bps: u32,
+    vbv_bytes: u32,
+    rate_boost_active: bool,
 }
 
 impl MfH264Encoder {
@@ -355,7 +360,7 @@ impl MfH264Encoder {
             let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
             let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
             let _ = api.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &VARIANT::from(1u32));
-            let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps * 60));
+            let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps * 2));
         }
 
         let matrix = if bt709 {
@@ -442,6 +447,10 @@ impl MfH264Encoder {
             frame_index: 0,
             ready: VecDeque::new(),
             parameter_sets: Vec::new(),
+            bitrate_bps,
+            max_bitrate_bps,
+            vbv_bytes,
+            rate_boost_active: false,
         };
         enc.load_sequence_header();
         Ok(enc)
@@ -519,18 +528,42 @@ impl MfH264Encoder {
 
     /// Changes the target bitrate without re-creating the encoder (where the driver supports it).
     pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> bool {
-        let Some(api) = &self.codec_api else {
-            return false;
-        };
         let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(u64::from(u32::MAX)) as u32;
         let max_bitrate_bps = (u64::from(bitrate_kbps) * 1_250).min(u64::from(u32::MAX)) as u32;
         let vbv_bytes = ((u64::from(bitrate_bps) / 8 / u64::from(self.fps.max(1))) * 3 / 2)
             .clamp(48 * 1024, 4 * 1024 * 1024) as u32;
+        self.bitrate_bps = bitrate_bps;
+        self.max_bitrate_bps = max_bitrate_bps;
+        self.vbv_bytes = vbv_bytes;
+        self.rate_boost_active = false;
+        let Some(api) = &self.codec_api else {
+            return false;
+        };
         unsafe {
             let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bitrate_bps));
             let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
             api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate_bps))
                 .is_ok()
+        }
+    }
+
+    /// Restores the normal VBV/peak budget after a boosted IDR frame.
+    fn restore_rate_limits(&mut self) {
+        if !self.rate_boost_active {
+            return;
+        }
+        self.rate_boost_active = false;
+        if let Some(api) = &self.codec_api {
+            unsafe {
+                let _ = api.SetValue(
+                    &CODECAPI_AVEncCommonMaxBitRate,
+                    &VARIANT::from(self.max_bitrate_bps),
+                );
+                let _ = api.SetValue(
+                    &CODECAPI_AVEncCommonBufferSize,
+                    &VARIANT::from(self.vbv_bytes),
+                );
+            }
         }
     }
 
@@ -583,9 +616,18 @@ impl MfH264Encoder {
         force_keyframe: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
         if force_keyframe {
+            // A normal VBV budget (1.5x average frame) crushes a full IDR into a mosaic. Give this
+            // one frame 6x VBV / 4x peak, then restore on the next submit.
+            let boosted_vbv = self.vbv_bytes.saturating_mul(6).min(16 * 1024 * 1024);
+            let boosted_max = self.max_bitrate_bps.saturating_mul(4);
+            self.rate_boost_active = true;
             if let Some(api) = &self.codec_api {
                 let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
+                let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(boosted_max));
+                let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(boosted_vbv));
             }
+        } else {
+            self.restore_rate_limits();
         }
 
         if !self.pump_events(|enc| enc.need_input > 0, NEED_INPUT_TIMEOUT)? {

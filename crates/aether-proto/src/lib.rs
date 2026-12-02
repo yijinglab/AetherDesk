@@ -22,6 +22,10 @@ pub const PACKET_TYPE_URGENT_INPUT: u8 = 0x04;
 pub const FLAG_KEYFRAME: u8 = 0b0000_0001;
 pub const FLAG_PARITY: u8 = 0b0000_0010;
 pub const FLAG_YUV444: u8 = 0b0000_0100;
+/// Frame was re-encoded from a cached surface (idle tail flush / PLI re-encode), not a fresh
+/// DXGI capture. Its capture timestamp is stale, so receivers must not feed it into the
+/// queuing-delay estimator that drives ABR.
+pub const FLAG_SYNTHETIC: u8 = 0b0000_1000;
 pub const VIDEO_HEADER_LEN: usize = 20;
 pub const CURSOR_POS_DATAGRAM_LEN: usize = 14;
 

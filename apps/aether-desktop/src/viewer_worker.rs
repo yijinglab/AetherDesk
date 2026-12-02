@@ -340,6 +340,9 @@ pub fn run_isolated_viewer_from_stdin() -> anyhow::Result<()> {
 struct DecodeQueueState {
     items: VecDeque<(u32, Bytes)>,
     closed: bool,
+    /// Set when the queue overflowed and dropped a broken P-frame chain; the decode thread turns
+    /// this into a PLI so the next frame is a clean keyframe.
+    overflowed: bool,
 }
 
 #[derive(Clone)]
@@ -351,6 +354,7 @@ impl BoundedDecodeQueue {
             Mutex::new(DecodeQueueState {
                 items: VecDeque::with_capacity(8),
                 closed: false,
+                overflowed: false,
             }),
             Condvar::new(),
         )))
@@ -362,14 +366,22 @@ impl BoundedDecodeQueue {
             return;
         }
         if g.items.len() >= 8 {
-            if let Some(pos) = g.items.iter().position(|(_, p)| !is_keyframe_packet(p)) {
-                g.items.remove(pos);
-            } else {
+            // Dropping a middle P-frame breaks the reference chain for every later P-frame and
+            // causes a long freeze. Discard the whole non-keyframe backlog instead and let the
+            // decode thread request one clean IDR.
+            g.items.retain(|(_, p)| is_keyframe_packet(p));
+            while g.items.len() >= 8 {
                 g.items.pop_front();
             }
+            g.overflowed = true;
         }
         g.items.push_back((seq, payload));
         self.0 .1.notify_one();
+    }
+
+    fn take_overflow(&self) -> bool {
+        let mut g = self.0 .0.lock();
+        std::mem::replace(&mut g.overflowed, false)
     }
 
     fn pop_wait(&self, timeout: Duration) -> (Option<(u32, Bytes)>, bool) {
@@ -548,6 +560,13 @@ async fn run_viewer_streams(
             if closed_empty {
                 break;
             }
+            if decode_queue_worker.take_overflow()
+                && last_pli_at.elapsed() >= Duration::from_millis(120)
+            {
+                last_pli_at = Instant::now();
+                pli_decode.store(true, Ordering::Relaxed);
+                notify_decode.notify_one();
+            }
             if let Some((seq, payload)) = maybe_item {
                 let mut skip_drain = false;
                 if is_keyframe_packet(&payload) {
@@ -641,7 +660,9 @@ async fn run_viewer_streams(
                     if let IncomingDatagram::VideoShard(raw) = dgram {
                         let now_us = epoch.elapsed().as_micros() as u32;
                         if let Ok(Some(assembled)) = reassembler.push_datagram(raw) {
-                            reassembler.update_arrival_clock(now_us, assembled.capture_ts_us);
+                            if !assembled.is_synthetic {
+                                reassembler.update_arrival_clock(now_us, assembled.capture_ts_us);
+                            }
                             decode_q_dgram.push(assembled.frame_seq, assembled.bitstream);
                         }
                     }

@@ -60,6 +60,10 @@ pub struct AbrController {
     last_ramp_at: Option<Instant>,
     last_fps_up_at: Option<Instant>,
     last_fps_down_at: Option<Instant>,
+    /// Consecutive feedback samples classified as moderate/severe congestion. Bitrate and FPS
+    /// reductions require a short streak so a single stale-timestamp sample cannot collapse the
+    /// encoder bitrate (which previously produced the "mosaic after idle" artifact).
+    congested_streak: u32,
 }
 
 impl AbrController {
@@ -84,6 +88,7 @@ impl AbrController {
             last_ramp_at: None,
             last_fps_up_at: None,
             last_fps_down_at: None,
+            congested_streak: 0,
         }
     }
 
@@ -107,6 +112,7 @@ impl AbrController {
         self.last_ramp_at = None;
         self.last_fps_up_at = None;
         self.last_fps_down_at = None;
+        self.congested_streak = 0;
     }
 
     /// Enables automatic bandwidth and/or frame-rate negotiation while keeping optional manual caps.
@@ -147,6 +153,7 @@ impl AbrController {
         self.last_ramp_at = None;
         self.last_fps_up_at = None;
         self.last_fps_down_at = None;
+        self.congested_streak = 0;
     }
 
     /// Computes updated encoder bitrate, frame rate cap, and RS-FEC parity ratio from receiver telemetry.
@@ -226,15 +233,26 @@ impl AbrController {
         let clean_link =
             queuing_delay_us < 3_000 && loss_rate_permille < 3 && rtt_inflation_us < 5_000;
 
+        if severe_congestion || moderate_congestion {
+            self.congested_streak = self.congested_streak.saturating_add(1);
+        } else {
+            self.congested_streak = 0;
+        }
+        // Require two consecutive samples for severe and three for moderate congestion before
+        // touching the encoder bitrate. Feedback arrives per decoded frame plus a 500ms tick, so
+        // this still reacts within ~100-300ms on a genuinely congested link.
+        let backoff_confirmed =
+            (severe_congestion && self.congested_streak >= 2) || self.congested_streak >= 3;
+
         // 1. Cooldown-gated delay-gradient + RTT-inflation + packet-loss AIMD control
         if severe_congestion {
-            if can_backoff {
+            if can_backoff && backoff_confirmed {
                 self.current_bitrate_kbps =
                     ((self.current_bitrate_kbps as f32 * 0.80) as u32).max(self.min_bitrate_kbps);
                 self.last_backoff_at = Some(Instant::now());
             }
         } else if moderate_congestion {
-            if can_backoff {
+            if can_backoff && backoff_confirmed {
                 self.current_bitrate_kbps =
                     ((self.current_bitrate_kbps as f32 * 0.90) as u32).max(self.min_bitrate_kbps);
                 self.last_backoff_at = Some(Instant::now());
@@ -375,10 +393,13 @@ mod tests {
         );
         assert_eq!(clean.max_fps, 60);
 
-        let inflated = abr.on_path_sample(0, 50_000, 140_000, false);
+        let mut inflated = abr.on_path_sample(0, 50_000, 140_000, false);
+        for _ in 0..3 {
+            inflated = abr.on_path_sample(0, 50_000, 140_000, false);
+        }
         assert!(
             inflated.target_bitrate_kbps < clean.target_bitrate_kbps,
-            "expected backoff on RTT inflation"
+            "expected backoff on sustained RTT inflation"
         );
         assert_eq!(inflated.max_fps, 30);
     }
@@ -397,10 +418,13 @@ mod tests {
         let mut abr = AbrController::new(20_000, 60);
         abr.set_auto_negotiation(true, true, 30, 120, 2_000, 1_000_000);
         let clean = abr.on_path_sample(0, 1_000, 2_000, true);
-        let bloated = abr.on_path_sample(0, 1_000, 14_000, true); // +12ms RTT inflation on 2ms LAN
+        let mut bloated = abr.on_path_sample(0, 1_000, 14_000, true); // +12ms RTT inflation on 2ms LAN
+        for _ in 0..3 {
+            bloated = abr.on_path_sample(0, 1_000, 14_000, true);
+        }
         assert!(
             bloated.target_bitrate_kbps < clean.target_bitrate_kbps,
-            "expected immediate backoff on +12ms LAN inflation ({} -> {})",
+            "expected backoff on sustained +12ms LAN inflation ({} -> {})",
             clean.target_bitrate_kbps,
             bloated.target_bitrate_kbps
         );

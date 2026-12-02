@@ -1,5 +1,6 @@
 use aether_proto::{
-    ProtoError, VideoShardHeader, FLAG_KEYFRAME, FLAG_PARITY, FLAG_YUV444, VIDEO_HEADER_LEN,
+    ProtoError, VideoShardHeader, FLAG_KEYFRAME, FLAG_PARITY, FLAG_SYNTHETIC, FLAG_YUV444,
+    VIDEO_HEADER_LEN,
 };
 use bytes::{Bytes, BytesMut};
 use reed_solomon_simd::ReedSolomonEncoder;
@@ -24,6 +25,7 @@ pub fn packetize_frame_with_fec(
     capture_ts_us: u32,
     is_keyframe: bool,
     is_yuv444: bool,
+    is_synthetic: bool,
     max_datagram_size: usize,
     fec_redundancy_ratio: f32,
 ) -> Result<Vec<Bytes>, MediaError> {
@@ -57,6 +59,9 @@ pub fn packetize_frame_with_fec(
     }
     if is_yuv444 {
         base_flags |= FLAG_YUV444;
+    }
+    if is_synthetic {
+        base_flags |= FLAG_SYNTHETIC;
     }
 
     let mut datagrams = Vec::with_capacity(total_shards);
