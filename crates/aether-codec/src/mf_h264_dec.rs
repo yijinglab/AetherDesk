@@ -218,13 +218,29 @@ impl MfH264Decoder {
         height: u32,
         bt709: bool,
     ) -> Result<Option<DecodedYuvPlanes>, String> {
+        self.decode_into(annexb, width, height, bt709, None)
+    }
+
+    /// Decodes one Annex-B access unit into dual-plane `NV12`, reusing `recycle`'s plane buffers
+    /// when available to avoid multi-megabyte per-frame heap churn.
+    pub fn decode_into(
+        &mut self,
+        annexb: &[u8],
+        width: u32,
+        height: u32,
+        bt709: bool,
+        recycle: Option<DecodedYuvPlanes>,
+    ) -> Result<Option<DecodedYuvPlanes>, String> {
         unsafe {
             let sample = self.make_input_sample(annexb)?;
+            let mut recycle_slot = recycle;
             let mut latest = None;
             match self.transform.ProcessInput(0, &sample, 0) {
                 Ok(()) => {}
                 Err(err) if err.code() == MF_E_NOTACCEPTING => {
-                    if let Some(planes) = self.drain_outputs(width, height, bt709)? {
+                    if let Some(planes) =
+                        self.drain_outputs(width, height, bt709, &mut recycle_slot)?
+                    {
                         latest = Some(planes);
                     }
                     self.transform
@@ -234,7 +250,7 @@ impl MfH264Decoder {
                 Err(err) => return Err(hr_err("ProcessInput", err)),
             }
             self.frame_index += 1;
-            if let Some(planes) = self.drain_outputs(width, height, bt709)? {
+            if let Some(planes) = self.drain_outputs(width, height, bt709, &mut recycle_slot)? {
                 latest = Some(planes);
             }
             Ok(latest)
@@ -268,8 +284,9 @@ impl MfH264Decoder {
         width: u32,
         height: u32,
         bt709: bool,
+        recycle: &mut Option<DecodedYuvPlanes>,
     ) -> Result<Option<DecodedYuvPlanes>, String> {
-        let mut latest = None;
+        let mut latest: Option<DecodedYuvPlanes> = None;
         for _ in 0..16 {
             let own_sample = if self.provides_samples {
                 None
@@ -300,7 +317,14 @@ impl MfH264Decoder {
             match result {
                 Ok(()) => {
                     if let Some(sample) = sample {
-                        latest = Some(self.read_nv12_picture(&sample, width, height, bt709)?);
+                        let reuse = latest.take().or_else(|| recycle.take());
+                        latest = Some(self.read_nv12_picture(
+                            &sample,
+                            width,
+                            height,
+                            bt709,
+                            reuse,
+                        )?);
                     }
                 }
                 Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
@@ -321,6 +345,7 @@ impl MfH264Decoder {
         width: u32,
         height: u32,
         bt709: bool,
+        recycle: Option<DecodedYuvPlanes>,
     ) -> Result<DecodedYuvPlanes, String> {
         let buffer = sample
             .GetBufferByIndex(0)
@@ -376,12 +401,21 @@ impl MfH264Decoder {
         }
 
         let src = std::slice::from_raw_parts(base, total_needed);
-        let mut y_plane = vec![0u8; w * h];
+        let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
+            width: 0,
+            height: 0,
+            chroma: ChromaMode::Nv12,
+            bt709,
+            y_plane: Vec::new(),
+            u_plane: Vec::new(),
+            v_plane: Vec::new(),
+        });
+        out.y_plane.resize(w * h, 0);
         if pitch == w {
-            y_plane.copy_from_slice(&src[..w * h]);
+            out.y_plane.copy_from_slice(&src[..w * h]);
         } else {
             for row in 0..h {
-                y_plane[row * w..(row + 1) * w]
+                out.y_plane[row * w..(row + 1) * w]
                     .copy_from_slice(&src[row * pitch..row * pitch + w]);
             }
         }
@@ -389,13 +423,14 @@ impl MfH264Decoder {
         // Interleaved UV rows: `(h / 2)` lines, each `w` bytes (`(w / 2)` `[U, V]` pairs).
         let ch = h / 2;
         let uv_base = pitch * surface_h;
-        let mut uv_plane = vec![0u8; w * ch];
+        out.u_plane.resize(w * ch, 0);
         if pitch == w {
-            uv_plane.copy_from_slice(&src[uv_base..uv_base + w * ch]);
+            out.u_plane.copy_from_slice(&src[uv_base..uv_base + w * ch]);
         } else {
             for row in 0..ch {
                 let row_start = uv_base + row * pitch;
-                uv_plane[row * w..(row + 1) * w].copy_from_slice(&src[row_start..row_start + w]);
+                out.u_plane[row * w..(row + 1) * w]
+                    .copy_from_slice(&src[row_start..row_start + w]);
             }
         }
 
@@ -409,15 +444,12 @@ impl MfH264Decoder {
             let _ = buffer.Unlock();
         }
 
-        Ok(DecodedYuvPlanes {
-            width: w as u32,
-            height: h as u32,
-            chroma: ChromaMode::Nv12,
-            bt709,
-            y_plane,
-            u_plane: uv_plane,
-            v_plane: Vec::new(),
-        })
+        out.width = w as u32;
+        out.height = h as u32;
+        out.chroma = ChromaMode::Nv12;
+        out.bt709 = bt709;
+        out.v_plane.clear();
+        Ok(out)
     }
 }
 

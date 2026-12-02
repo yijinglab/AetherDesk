@@ -32,10 +32,10 @@ use windows::{
     },
 };
 
-/// Number of VRAM textures in the capture ring: one in flight in the encoder, one queued in
-/// `LatestFrameSlot`, one held as `last_frame` for idle tail-flush/PLI recovery, and one free
-/// for the next `AcquireNextFrame` copy.
-const GPU_RING_SLOTS: usize = 4;
+/// Number of VRAM textures in the capture ring: `AcquireNextFrame` copies into one slot while
+/// `VideoProcessorBlt` consumes the previous slot on the same D3D11 device context. Keeping 2
+/// slots instead of 4 saves ~40–66 MB on integrated GPUs at 2.8K/4K without contention.
+const GPU_RING_SLOTS: usize = 2;
 
 struct D3d11LockGuard(Option<ID3D11Multithread>);
 

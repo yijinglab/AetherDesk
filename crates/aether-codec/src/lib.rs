@@ -766,8 +766,18 @@ impl ScreenEncoder {
             }
         }
 
+        Ok(Some(self.encode_cached_openh264(force_idr)?))
+    }
+
+    fn encode_cached_openh264(&mut self, force_idr: bool) -> Result<EncodedVideoFrame, CodecError> {
+        let (enc_w, enc_h) = self.h264_dims;
+        let (ew, eh) = (enc_w as usize, enc_h as usize);
         let yuv_buf = YUVSlices::new(
-            (&self.i420_y[..], &self.i420_u[..], &self.i420_v[..]),
+            (
+                &self.i420_y[..ew * eh],
+                &self.i420_u[..(ew / 2) * (eh / 2)],
+                &self.i420_v[..(ew / 2) * (eh / 2)],
+            ),
             (ew, eh),
             (ew, ew / 2, ew / 2),
         );
@@ -788,13 +798,77 @@ impl ScreenEncoder {
         out.extend_from_slice(&enc_h.to_be_bytes());
         bitstream.write_vec(&mut out);
 
-        Ok(Some(EncodedVideoFrame {
+        Ok(EncodedVideoFrame {
             is_keyframe,
             is_yuv444: false,
             width: enc_w,
             height: enc_h,
             payload: Bytes::from(out),
-        }))
+        })
+    }
+
+    /// Re-encodes the most recent H.264 frame already resident in encoder memory (`D3D11 NV12`,
+    /// CPU `NV12`, or `I420`) without holding a full desktop `BGRA` copy on the presenter thread.
+    pub fn reencode_last_frame(&mut self) -> Result<Option<EncodedVideoFrame>, CodecError> {
+        if self.yuv444 {
+            return Ok(None);
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(hw) = self.hw.as_mut() {
+            let uses_d3d = hw.uses_d3d11_surfaces();
+            let nv12_tex = if uses_d3d {
+                self.gpu_csc.as_ref().and_then(|c| c.last_output())
+            } else {
+                None
+            };
+            if uses_d3d && nv12_tex.is_none() {
+                return Ok(None);
+            }
+            if !uses_d3d && self.nv12.is_empty() {
+                return Ok(None);
+            }
+            if self.h264_dims.0 < 2 || self.h264_dims.1 < 2 {
+                return Ok(None);
+            }
+            let force_idr = std::mem::take(&mut self.force_next_idr);
+            let enc_res = if let Some(ref tex) = nv12_tex {
+                hw.encode_dxgi_surface(tex, force_idr)
+            } else {
+                hw.encode_nv12(&self.nv12, force_idr)
+            };
+            match enc_res {
+                Ok(Some((bitstream, is_keyframe))) => {
+                    return Ok(Some(wrap_h264_packet(
+                        self.h264_dims.0,
+                        self.h264_dims.1,
+                        &bitstream,
+                        is_keyframe,
+                        self.hw_bt709,
+                    )));
+                }
+                Ok(None) => {
+                    self.force_next_idr |= force_idr;
+                    return Ok(None);
+                }
+                Err(err) => {
+                    tracing::warn!("hardware reencode failed: {err}");
+                    self.hw = None;
+                    self.hw_failed = true;
+                    self.force_next_idr = true;
+                    return Ok(None);
+                }
+            }
+        }
+        if self.h264.is_some() && self.h264_dims.0 >= 2 && self.h264_dims.1 >= 2 {
+            let (ew, eh) = (self.h264_dims.0 as usize, self.h264_dims.1 as usize);
+            if self.i420_y.len() >= ew * eh
+                && self.i420_u.len() >= (ew / 2) * (eh / 2)
+                && self.i420_v.len() >= (ew / 2) * (eh / 2)
+            {
+                return self.encode_cached_openh264(false).map(Some);
+            }
+        }
+        Ok(None)
     }
 
     /// Non-blocking drain of any pending hardware encoder output (e.g. a delayed final frame
@@ -985,7 +1059,15 @@ impl ScreenDecoder {
         }
     }
 
-    pub fn decode_packet(&mut self, mut packet: &[u8]) -> Result<Option<DecodedYuvPlanes>, CodecError> {
+    pub fn decode_packet(&mut self, packet: &[u8]) -> Result<Option<DecodedYuvPlanes>, CodecError> {
+        self.decode_packet_with_recycle(packet, None)
+    }
+
+    pub fn decode_packet_with_recycle(
+        &mut self,
+        mut packet: &[u8],
+        recycle: Option<DecodedYuvPlanes>,
+    ) -> Result<Option<DecodedYuvPlanes>, CodecError> {
         if packet.len() < CODEC_HEADER_LEN {
             return Err(CodecError::InvalidHeader);
         }
@@ -1003,9 +1085,15 @@ impl ScreenDecoder {
                 }
 
                 #[cfg(target_os = "windows")]
-                if let Some(result) = self.decode_h264_hardware(packet, width, height, bt709) {
+                if let Some(result) =
+                    self.decode_h264_hardware(packet, width, height, bt709, recycle)
+                {
                     return result;
                 }
+                #[cfg(target_os = "windows")]
+                let mut recycle_slot = None;
+                #[cfg(not(target_os = "windows"))]
+                let mut recycle_slot = recycle;
 
                 if self.h264.is_none() {
                     self.h264 = Some(Decoder::new()?);
@@ -1018,18 +1106,27 @@ impl ScreenDecoder {
                     if let Ok(Some(yuv)) = decoder.decode(nal) {
                         let (dw, dh) = yuv.dimensions();
                         let (sy, su, sv) = yuv.strides();
-                        let y_tight = copy_strided_plane(yuv.y(), sy, dw, dh);
-                        let u_tight = copy_strided_plane(yuv.u(), su, dw / 2, dh / 2);
-                        let v_tight = copy_strided_plane(yuv.v(), sv, dw / 2, dh / 2);
-                        last_planes = Some(DecodedYuvPlanes {
-                            width: dw as u32,
-                            height: dh as u32,
-                            chroma: ChromaMode::I420,
-                            bt709,
-                            y_plane: y_tight,
-                            u_plane: u_tight,
-                            v_plane: v_tight,
-                        });
+                        let mut out =
+                            last_planes
+                                .take()
+                                .or_else(|| recycle_slot.take())
+                                .unwrap_or_else(|| DecodedYuvPlanes {
+                                    width: 0,
+                                    height: 0,
+                                    chroma: ChromaMode::I420,
+                                    bt709,
+                                    y_plane: Vec::new(),
+                                    u_plane: Vec::new(),
+                                    v_plane: Vec::new(),
+                                });
+                        copy_strided_plane_into(yuv.y(), sy, dw, dh, &mut out.y_plane);
+                        copy_strided_plane_into(yuv.u(), su, dw / 2, dh / 2, &mut out.u_plane);
+                        copy_strided_plane_into(yuv.v(), sv, dw / 2, dh / 2, &mut out.v_plane);
+                        out.width = dw as u32;
+                        out.height = dh as u32;
+                        out.chroma = ChromaMode::I420;
+                        out.bt709 = bt709;
+                        last_planes = Some(out);
                     }
                 }
                 if last_planes.is_some() {
@@ -1062,15 +1159,26 @@ impl ScreenDecoder {
                     blit_tile(&mut cur, &mut self.canvas_u, width as usize, height as usize, tx, ty)?;
                     blit_tile(&mut cur, &mut self.canvas_v, width as usize, height as usize, tx, ty)?;
                 }
-                Ok(Some(DecodedYuvPlanes {
-                    width,
-                    height,
+                let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
+                    width: 0,
+                    height: 0,
                     chroma: ChromaMode::Yuv444,
                     bt709: true,
-                    y_plane: self.canvas_y.clone(),
-                    u_plane: self.canvas_u.clone(),
-                    v_plane: self.canvas_v.clone(),
-                }))
+                    y_plane: Vec::new(),
+                    u_plane: Vec::new(),
+                    v_plane: Vec::new(),
+                });
+                out.width = width;
+                out.height = height;
+                out.chroma = ChromaMode::Yuv444;
+                out.bt709 = true;
+                out.y_plane.clear();
+                out.y_plane.extend_from_slice(&self.canvas_y);
+                out.u_plane.clear();
+                out.u_plane.extend_from_slice(&self.canvas_u);
+                out.v_plane.clear();
+                out.v_plane.extend_from_slice(&self.canvas_v);
+                Ok(Some(out))
             }
             _ => Err(CodecError::InvalidHeader),
         }
@@ -1092,6 +1200,7 @@ impl ScreenDecoder {
         width: u32,
         height: u32,
         bt709: bool,
+        recycle: Option<DecodedYuvPlanes>,
     ) -> Option<Result<Option<DecodedYuvPlanes>, CodecError>> {
         if self.hw_failed || !hardware_decoding_allowed() {
             return None;
@@ -1110,7 +1219,10 @@ impl ScreenDecoder {
                 }
             }
         }
-        let result = self.hw.as_mut()?.decode(annexb, width, height, bt709);
+        let result = self
+            .hw
+            .as_mut()?
+            .decode_into(annexb, width, height, bt709, recycle);
         match result {
             Ok(planes) => {
                 if planes.is_some() {
@@ -1129,20 +1241,33 @@ impl ScreenDecoder {
     }
 }
 
-fn copy_strided_plane(src: &[u8], stride: usize, width: usize, height: usize) -> Vec<u8> {
-    if stride == width && src.len() >= width * height {
-        return src[..width * height].to_vec();
+fn copy_strided_plane_into(
+    src: &[u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+    dst: &mut Vec<u8>,
+) {
+    let needed = width * height;
+    dst.resize(needed, 0);
+    if stride == width && src.len() >= needed {
+        dst.copy_from_slice(&src[..needed]);
+        return;
     }
-    let mut out = Vec::with_capacity(width * height);
     for row in 0..height {
         let start = row * stride;
         let end = (start + width).min(src.len());
+        let row_dst = &mut dst[row * width..(row + 1) * width];
         if start < end {
-            out.extend_from_slice(&src[start..end]);
+            let copy_len = end - start;
+            row_dst[..copy_len].copy_from_slice(&src[start..end]);
+            if copy_len < width {
+                row_dst[copy_len..].fill(0);
+            }
+        } else {
+            row_dst.fill(0);
         }
     }
-    out.resize(width * height, 0);
-    out
 }
 
 /// Source pixel span `[start, end)` covered by each destination pixel when shrinking `src` to `dst`
@@ -1580,5 +1705,37 @@ mod tests {
     fn test_poll_pending_encoded_returns_none_when_idle() {
         let mut enc = ScreenEncoder::new(640, 360, false);
         assert!(enc.poll_pending_encoded().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_reencode_last_frame_and_decode_recycle() {
+        let (w, h) = (320u32, 180u32);
+        let bgra = vec![96u8; (w * h * 4) as usize];
+        let mut enc = ScreenEncoder::new(w, h, false);
+        let mut dec = ScreenDecoder::new();
+
+        let idr = enc.encode_bgra(w, h, &bgra).unwrap().expect("IDR frame");
+        let d1 = dec.decode_packet(&idr.payload).unwrap().expect("decoded IDR");
+        let cap_y = d1.y_plane.capacity();
+
+        let tail = enc
+            .reencode_last_frame()
+            .unwrap()
+            .expect("reencoded tail P-frame");
+        assert!(!tail.is_keyframe);
+        let d2 = dec
+            .decode_packet_with_recycle(&tail.payload, Some(d1))
+            .unwrap()
+            .expect("decoded tail frame");
+        assert_eq!((d2.width, d2.height), (w, h));
+        assert!(d2.y_plane.capacity() >= cap_y);
+
+        // Ensure PLI keyframe flag produces an IDR cleanly even on cached re-encode
+        enc.request_keyframe();
+        let pli = enc
+            .reencode_last_frame()
+            .unwrap()
+            .expect("reencoded PLI IDR");
+        assert!(pli.is_keyframe);
     }
 }

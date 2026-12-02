@@ -35,8 +35,8 @@ use windows::{
     },
 };
 
-/// 4-frame NV12 output surface ring so async hardware MFTs never contend with `VideoProcessorBlt`.
-const NV12_POOL_LEN: usize = 4;
+/// 3-frame NV12 output surface ring (one in MFT, one in `VideoProcessorBlt`, one spare).
+const NV12_POOL_LEN: usize = 3;
 
 /// Captured desktop VRAM texture plus the multithread-protected D3D11 device on the same adapter.
 #[derive(Clone, Debug)]
@@ -85,6 +85,7 @@ pub(crate) struct D3d11VideoConverter {
     dst_dims: (u32, u32),
     nv12_pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     pool_cursor: usize,
+    last_output: Option<ID3D11Texture2D>,
     nv12_staging: Option<ID3D11Texture2D>,
 }
 
@@ -226,9 +227,14 @@ impl D3d11VideoConverter {
                 dst_dims: (dst_w, dst_h),
                 nv12_pool,
                 pool_cursor: 0,
+                last_output: None,
                 nv12_staging: None,
             })
         }
+    }
+
+    pub fn last_output(&self) -> Option<ID3D11Texture2D> {
+        self.last_output.clone()
     }
 
     pub fn matches(&self, device: &ID3D11Device, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> bool {
@@ -317,6 +323,7 @@ impl D3d11VideoConverter {
             // Submit the blit command buffer before an external engine (NVENC / AMF / QSV) reads `out_tex`.
             self.context.Flush();
         }
+        self.last_output = Some(out_tex.clone());
         Ok(out_tex)
     }
 

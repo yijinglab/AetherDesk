@@ -4,7 +4,7 @@ use aether_input::{ClipboardBridge, InputInjector};
 use aether_media::{packetize_frame_with_fec, AbrController, AbrDecision};
 use aether_net::{HostSession, IncomingDatagram, ViewerSession};
 use aether_proto::{
-    ControlMessage, CursorPosDatagram, InputOrderer, SequencedInputFrame, CAP_CLIPBOARD_SYNC,
+    ControlMessage, InputEvent, InputOrderer, SequencedInputFrame, CAP_CLIPBOARD_SYNC,
     CAP_FILE_TRANSFER, CAP_INPUT_CONTROL,
 };
 use parking_lot::{Condvar, Mutex};
@@ -21,8 +21,8 @@ use std::{
 /// Threshold above which burst frames ride the flow-controlled QUIC video UniStream instead of UDP datagrams.
 const RELIABLE_FRAME_THRESHOLD_BYTES: usize = 256 * 1024;
 /// Minimum and maximum unacknowledged frames in flight when computing Bandwidth-Delay Product (BDP) window.
-const MIN_IN_FLIGHT_FRAMES: u32 = 6;
-const MAX_IN_FLIGHT_FRAMES: u32 = 24;
+const MIN_IN_FLIGHT_FRAMES: u32 = 2;
+const MAX_IN_FLIGHT_FRAMES: u32 = 12;
 /// Only advance credit window after a genuine 800ms feedback stall so momentary drops recover quickly.
 const STALL_RECOVERY_TIMEOUT: Duration = Duration::from_millis(800);
 /// Number of skip-MB P-frames emitted after the desktop stops changing to flush 1-2 frame
@@ -289,10 +289,11 @@ pub async fn serve_authenticated_peer(
     });
 
     // 2. Dual-path peripheral input: sequenced frames arrive on the viewer's UniStream and, for
-    //    button/key edges, also as urgent datagrams. Both readers feed one injector; `InputOrderer`
-    //    keeps the original order (`bool` = arrived as datagram).
-    let (input_frame_tx, mut input_frame_rx) =
-        tokio::sync::mpsc::unbounded_channel::<(SequencedInputFrame, bool)>();
+    //    button/key edges, also as urgent datagrams. Both readers feed a dedicated OS thread running
+    //    `InputInjector` so `SendInput` never runs on Tokio worker threads, while `input_stream_task`
+    //    loops across `accept_uni` to heal cleanly if the Viewer ever reopens its input stream.
+    let (input_frame_tx, input_frame_rx) =
+        std::sync::mpsc::channel::<(SequencedInputFrame, bool)>();
     let input_enabled = (granted_caps & CAP_INPUT_CONTROL) != 0;
     if !input_enabled {
         tracing::warn!("input control capability not granted for this session");
@@ -305,20 +306,21 @@ pub async fn serve_authenticated_peer(
         if !input_enabled {
             return;
         }
-        let Ok(mut input_rx) = conn_input.accept_uni().await else {
-            tracing::warn!("failed to accept viewer unidirectional input stream");
-            return;
-        };
-        while !stop_input_stream.load(Ordering::Relaxed) {
-            match HostSession::recv_sequenced_input(&mut input_rx).await {
-                Ok(frame) => {
-                    if stream_frame_tx.send((frame, false)).is_err() {
+        while !stop_input_stream.load(Ordering::Relaxed) && conn_input.close_reason().is_none() {
+            let Ok(mut input_rx) = conn_input.accept_uni().await else {
+                break;
+            };
+            while !stop_input_stream.load(Ordering::Relaxed) {
+                match HostSession::recv_sequenced_input(&mut input_rx).await {
+                    Ok(frame) => {
+                        if stream_frame_tx.send((frame, false)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!("viewer input stream closed: {err:#}");
                         break;
                     }
-                }
-                Err(err) => {
-                    tracing::debug!("viewer input stream closed: {err:#}");
-                    break;
                 }
             }
         }
@@ -351,7 +353,8 @@ pub async fn serve_authenticated_peer(
 
     let stop_input = stop_flag.clone();
     let mon_input = active_monitor.clone();
-    let input_task = tokio::spawn(async move {
+    let notice_input = on_notice.clone();
+    let input_handle = std::thread::spawn(move || {
         if !input_enabled {
             return;
         }
@@ -359,21 +362,49 @@ pub async fn serve_authenticated_peer(
             tracing::warn!("failed to initialize InputInjector");
             return;
         };
-        tracing::info!("Host input injector ready (UniStream + urgent datagram paths)");
+        tracing::info!("Host input injector ready (dedicated OS thread, UniStream + urgent datagram)");
         let mut orderer = InputOrderer::new();
         let mut last_inject_warn = Instant::now() - Duration::from_secs(10);
-        while let Some((frame, via_datagram)) = input_frame_rx.recv().await {
+        loop {
             if stop_input.load(Ordering::Relaxed) {
                 break;
             }
-            if !orderer.admit(&frame, via_datagram) {
+            let (mut item, mut via_dgram) = match input_frame_rx.recv_timeout(Duration::from_millis(50))
+            {
+                Ok(pair) => pair,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            if matches!(item.event, InputEvent::MouseMove { .. }) && !via_dgram {
+                while let Ok((next, next_dgram)) = input_frame_rx.try_recv() {
+                    if matches!(next.event, InputEvent::MouseMove { .. }) && !next_dgram {
+                        item = next;
+                        via_dgram = next_dgram;
+                    } else {
+                        if orderer.admit(&item, via_dgram) {
+                            injector.set_monitor_index(mon_input.load(Ordering::Relaxed));
+                            let _ = injector.inject(&item.event);
+                        }
+                        item = next;
+                        via_dgram = next_dgram;
+                        if !matches!(item.event, InputEvent::MouseMove { .. }) || via_dgram {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !orderer.admit(&item, via_dgram) {
                 continue;
             }
             injector.set_monitor_index(mon_input.load(Ordering::Relaxed));
-            if let Err(err) = injector.inject(&frame.event) {
-                if last_inject_warn.elapsed() >= Duration::from_secs(3) {
+            if let Err(err) = injector.inject(&item.event) {
+                if last_inject_warn.elapsed() >= Duration::from_secs(5) {
                     last_inject_warn = Instant::now();
                     tracing::warn!("SendInput failed: {err:#}");
+                    let _ = notice_input.send(
+                        "Input blocked (UIPI): click 'Run as Admin' on Host for elevated windows"
+                            .into(),
+                    );
                 }
             }
         }
@@ -449,7 +480,6 @@ pub async fn serve_authenticated_peer(
             stop_cap.store(true, Ordering::Relaxed);
             return;
         };
-        let mut cursor_seq = 1u32;
         let mut last_shape_hash = [0u8; 32];
 
         while !stop_cap.load(Ordering::Relaxed) && conn_cap.close_reason().is_none() {
@@ -462,28 +492,11 @@ pub async fn serve_authenticated_peer(
                 cfg_cap.lock().force_keyframe = true;
             }
 
-            let target_fps = cfg_cap.lock().decision.max_fps;
-            let poll_ms = if target_fps >= 90 {
-                4
-            } else if target_fps >= 60 {
-                8
-            } else {
-                12
-            };
-            let Ok(tick) = capturer.poll_next(poll_ms) else {
+            let Ok(tick) = capturer.poll_next(8) else {
                 break;
             };
 
             if let Some(cur) = tick.cursor {
-                let dgram = CursorPosDatagram {
-                    seq: cursor_seq,
-                    x: cur.x,
-                    y: cur.y,
-                    visible: cur.visible,
-                };
-                cursor_seq = cursor_seq.wrapping_add(1);
-                let _ = conn_cap.send_datagram(dgram.to_bytes());
-
                 if let Some(shape) = cur.shape {
                     if shape.shape_hash != last_shape_hash {
                         last_shape_hash = shape.shape_hash;
@@ -528,7 +541,7 @@ pub async fn serve_authenticated_peer(
             let mut reported_backend = String::new();
             let mut frame_seq = 1u32;
             let mut last_frame_sent = Instant::now();
-            let mut last_frame: Option<CapturedDesktopFrame> = None;
+            let mut last_yuv444_frame: Option<CapturedDesktopFrame> = None;
             let mut tail_flush_remaining: u8 = 0;
             let mut last_flush_at = Instant::now();
             let mut last_ts_us: u32 = 0;
@@ -552,14 +565,14 @@ pub async fn serve_authenticated_peer(
                 }
 
                 // BDP-derived in-flight cap (Moonlight/Sunshine style): keeps full frame pipeline
-                // flowing across 40ms+ Relay or high-RTT Direct links while still bounding bufferbloat.
+                // flowing without accumulating multi-frame bufferbloat.
                 let rtt_secs = aether_net::active_path_stats(&conn_enc)
                     .map(|s| s.rtt.as_secs_f32())
-                    .unwrap_or(0.05)
-                    .clamp(0.01, 0.5);
+                    .unwrap_or(0.02)
+                    .clamp(0.004, 0.5);
                 let max_in_flight = ((f32::from(state_snap.decision.max_fps.max(15)) * rtt_secs)
                     .ceil() as u32
-                    + 4)
+                    + 1)
                 .clamp(MIN_IN_FLIGHT_FRAMES, MAX_IN_FLIGHT_FRAMES);
                 let sent_seq = frame_seq.saturating_sub(1);
                 let in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
@@ -578,7 +591,11 @@ pub async fn serve_authenticated_peer(
                 let mut pre_encoded = None;
                 let frame_to_encode = if let Some(desktop) = frame_slot.take_wait(Duration::from_millis(12)) {
                     last_ts_us = desktop.timestamp_us as u32;
-                    last_frame = Some(desktop.clone());
+                    last_yuv444_frame = if state_snap.yuv444 {
+                        Some(desktop.clone())
+                    } else {
+                        None
+                    };
                     tail_flush_remaining = IDLE_TAIL_FLUSH_FRAMES;
                     last_flush_at = Instant::now();
                     Some(desktop)
@@ -586,21 +603,38 @@ pub async fn serve_authenticated_peer(
                     pre_encoded = Some(pending);
                     None
                 } else if shared_cfg.lock().force_keyframe {
-                    if let Some(cached) = last_frame.clone() {
-                        tail_flush_remaining = 2;
-                        last_flush_at = Instant::now();
-                        Some(cached)
+                    if state_snap.yuv444 {
+                        if let Some(cached) = last_yuv444_frame.clone() {
+                            tail_flush_remaining = 0;
+                            Some(cached)
+                        } else {
+                            continue;
+                        }
                     } else {
-                        continue;
+                        shared_cfg.lock().force_keyframe = false;
+                        encoder.request_keyframe();
+                        match encoder.reencode_last_frame()? {
+                            Some(encoded_kf) => {
+                                tail_flush_remaining = 2;
+                                last_flush_at = Instant::now();
+                                pre_encoded = Some(encoded_kf);
+                                None
+                            }
+                            None => {
+                                shared_cfg.lock().force_keyframe = true;
+                                continue;
+                            }
+                        }
                     }
                 } else if !state_snap.yuv444
                     && tail_flush_remaining > 0
                     && last_flush_at.elapsed() >= IDLE_TAIL_FLUSH_INTERVAL
                 {
-                    if let Some(cached) = last_frame.clone() {
-                        tail_flush_remaining -= 1;
-                        last_flush_at = Instant::now();
-                        Some(cached)
+                    tail_flush_remaining -= 1;
+                    last_flush_at = Instant::now();
+                    if let Ok(Some(flushed)) = encoder.reencode_last_frame() {
+                        pre_encoded = Some(flushed);
+                        None
                     } else {
                         continue;
                     }
@@ -759,14 +793,13 @@ pub async fn serve_authenticated_peer(
     clip_fwd_task.abort();
     input_stream_task.abort();
     input_dgram_task.abort();
-    input_task.abort();
     file_accept_task.abort();
     conn.close(0u32.into(), b"session ended");
-    // Wait until DXGI capture and hardware encoder threads fully exit and release resources
-    // before accepting or starting a replacement remote session.
+    // Wait until DXGI capture, hardware encoder, and input threads exit cleanly.
     let _ = tokio::task::spawn_blocking(move || {
         let _ = cap_handle.join();
         let _ = enc_handle.join();
+        let _ = input_handle.join();
     })
     .await;
     Ok(())

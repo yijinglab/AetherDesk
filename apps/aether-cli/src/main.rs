@@ -13,9 +13,9 @@ use aether_render::{
 };
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -328,6 +328,7 @@ fn main() -> anyhow::Result<()> {
             let (action_tx, action_rx) = tokio::sync::mpsc::unbounded_channel::<ViewportAction>();
 
             let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
                 .enable_all()
                 .build()?;
 
@@ -382,6 +383,65 @@ fn main() -> anyhow::Result<()> {
             )?;
             Ok(())
         }
+    }
+}
+
+struct DecodeQueueState {
+    items: VecDeque<(u32, Bytes)>,
+    closed: bool,
+}
+
+#[derive(Clone)]
+struct BoundedDecodeQueue(Arc<(Mutex<DecodeQueueState>, Condvar)>);
+
+impl BoundedDecodeQueue {
+    fn new() -> Self {
+        Self(Arc::new((
+            Mutex::new(DecodeQueueState {
+                items: VecDeque::with_capacity(8),
+                closed: false,
+            }),
+            Condvar::new(),
+        )))
+    }
+
+    fn push(&self, seq: u32, payload: Bytes) {
+        let mut g = self.0 .0.lock();
+        if g.closed {
+            return;
+        }
+        if g.items.len() >= 8 {
+            if let Some(pos) = g.items.iter().position(|(_, p)| !is_keyframe_packet(p)) {
+                g.items.remove(pos);
+            } else {
+                g.items.pop_front();
+            }
+        }
+        g.items.push_back((seq, payload));
+        self.0 .1.notify_one();
+    }
+
+    fn pop_wait(&self, timeout: Duration) -> (Option<(u32, Bytes)>, bool) {
+        let mut g = self.0 .0.lock();
+        if g.items.is_empty() && !g.closed {
+            self.0 .1.wait_for(&mut g, timeout);
+        }
+        let item = g.items.pop_front();
+        (item, g.closed && g.items.is_empty())
+    }
+
+    fn close(&self) {
+        let mut g = self.0 .0.lock();
+        g.closed = true;
+        self.0 .1.notify_all();
+    }
+}
+
+struct DecodeQueueGuard(BoundedDecodeQueue);
+
+impl Drop for DecodeQueueGuard {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -452,7 +512,8 @@ async fn drive_viewer_network(
         move |status| *note_files.lock() = Some((status, Instant::now())),
     ));
 
-    let (decode_tx, mut decode_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, Bytes)>();
+    let decode_queue = BoundedDecodeQueue::new();
+    let _decode_guard = DecodeQueueGuard(decode_queue.clone());
     let fps_counter = Arc::new(AtomicU32::new(0));
     let highest_acked_seq = Arc::new(AtomicU32::new(0));
     let loss_permille_shared = Arc::new(AtomicU32::new(0));
@@ -461,7 +522,9 @@ async fn drive_viewer_network(
     let need_pli_keyframe = Arc::new(AtomicBool::new(false));
     let ack_notify = Arc::new(Notify::new());
 
-    // 1. Unified single-decoder with bounded BiStream/Datagram reorder buffer, PLI recovery & credit ACKs
+    // 1. Unified single-decoder on a dedicated OS thread with bounded reorder buffer,
+    //    decoded plane buffer recycling, PLI recovery & credit ACKs.
+    let decode_queue_worker = decode_queue.clone();
     let fps_for_decode = fps_counter.clone();
     let ack_seq_decode = highest_acked_seq.clone();
     let pli_decode = need_pli_keyframe.clone();
@@ -470,12 +533,12 @@ async fn drive_viewer_network(
     let decoder_label = Arc::new(Mutex::new(String::new()));
     let decoder_label_hud = decoder_label.clone();
     let latest_decode = setup.latest_frame.clone();
-    let decode_task = tokio::spawn(async move {
+    let decode_handle = std::thread::spawn(move || {
         let mut decoder = ScreenDecoder::new();
         let mut last_decoded_seq = 0u32;
         let mut last_pli_at = Instant::now() - Duration::from_secs(1);
         let mut pending: BTreeMap<u32, (Bytes, Instant)> = BTreeMap::new();
-        let mut flush_interval = tokio::time::interval(Duration::from_millis(10));
+        let mut last_stall_check = Instant::now();
 
         let ack_one = ack_seq_decode.clone();
         let fps_one = fps_for_decode.clone();
@@ -489,7 +552,8 @@ async fn drive_viewer_network(
                                payload: &[u8],
                                last_pli_at: &mut Instant|
               -> bool {
-            match decoder.decode_packet(payload) {
+            let recycle = latest_one.take_recycle();
+            match decoder.decode_packet_with_recycle(payload, recycle) {
                 Ok(planes) => {
                     ack_one.fetch_max(seq, Ordering::Relaxed);
                     if let Some(planes) = planes {
@@ -514,40 +578,40 @@ async fn drive_viewer_network(
         };
 
         loop {
-            tokio::select! {
-                maybe_item = decode_rx.recv() => {
-                    let Some((seq, payload)) = maybe_item else {
-                        break;
-                    };
-
-                    if is_keyframe_packet(&payload) {
-                        if last_decoded_seq != 0 && seq <= last_decoded_seq {
-                            continue;
-                        }
-                        if decode_one(&mut decoder, seq, &payload[..], &mut last_pli_at) {
-                            last_decoded_seq = seq;
-                            pending.retain(|&s, _| s > last_decoded_seq);
-                        }
-                    } else if seq <= last_decoded_seq {
-                        continue;
-                    } else if last_decoded_seq == 0 || seq > last_decoded_seq + 1 {
-                        if pending.len() < 8 {
-                            pending.entry(seq).or_insert_with(|| (payload, Instant::now()));
-                        } else {
-                            // Too many frames queued behind a genuine loss: advance credit window and request IDR
-                            ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
-                            pending.clear();
-                            if last_pli_at.elapsed() >= Duration::from_millis(120) {
-                                last_pli_at = Instant::now();
-                                pli_decode.store(true, Ordering::Relaxed);
-                                notify_decode.notify_one();
-                            }
-                        }
-                        continue;
+            let (maybe_item, closed_empty) =
+                decode_queue_worker.pop_wait(Duration::from_millis(10));
+            if closed_empty {
+                break;
+            }
+            if let Some((seq, payload)) = maybe_item {
+                let mut skip_drain = false;
+                if is_keyframe_packet(&payload) {
+                    if last_decoded_seq != 0 && seq <= last_decoded_seq {
+                        skip_drain = true;
                     } else if decode_one(&mut decoder, seq, &payload[..], &mut last_pli_at) {
                         last_decoded_seq = seq;
+                        pending.retain(|&s, _| s > last_decoded_seq);
                     }
+                } else if seq <= last_decoded_seq {
+                    skip_drain = true;
+                } else if last_decoded_seq == 0 || seq > last_decoded_seq + 1 {
+                    if pending.len() < 8 {
+                        pending.entry(seq).or_insert_with(|| (payload, Instant::now()));
+                    } else {
+                        ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
+                        pending.clear();
+                        if last_pli_at.elapsed() >= Duration::from_millis(120) {
+                            last_pli_at = Instant::now();
+                            pli_decode.store(true, Ordering::Relaxed);
+                            notify_decode.notify_one();
+                        }
+                    }
+                    skip_drain = true;
+                } else if decode_one(&mut decoder, seq, &payload[..], &mut last_pli_at) {
+                    last_decoded_seq = seq;
+                }
 
+                if !skip_drain {
                     while let Some((next_payload, _)) = pending.remove(&(last_decoded_seq + 1)) {
                         let next_seq = last_decoded_seq + 1;
                         if decode_one(&mut decoder, next_seq, &next_payload[..], &mut last_pli_at) {
@@ -562,26 +626,29 @@ async fn drive_viewer_network(
                         *label = decoder.backend_name().to_string();
                     }
                 }
-                _ = flush_interval.tick() => {
-                    if let Some((&oldest_seq, (_, queued_at))) = pending.iter().next() {
-                        let is_direct = aether_net::active_path_stats(&conn_decode)
-                            .is_some_and(|p| p.is_direct);
-                        let timeout = if last_decoded_seq == 0 {
-                            Duration::from_millis(2_000)
-                        } else if is_direct {
-                            Duration::from_millis(60)
-                        } else {
-                            Duration::from_millis(150)
-                        };
-                        if queued_at.elapsed() >= timeout {
-                            let max_pending = pending.keys().next_back().copied().unwrap_or(oldest_seq);
-                            ack_seq_decode.fetch_max(max_pending, Ordering::Relaxed);
-                            pending.clear();
-                            if last_decoded_seq > 0 && last_pli_at.elapsed() >= Duration::from_millis(400) {
-                                last_pli_at = Instant::now();
-                                pli_decode.store(true, Ordering::Relaxed);
-                                notify_decode.notify_one();
-                            }
+            }
+
+            if last_stall_check.elapsed() >= Duration::from_millis(10) {
+                last_stall_check = Instant::now();
+                if let Some((&oldest_seq, (_, queued_at))) = pending.iter().next() {
+                    let is_direct = aether_net::active_path_stats(&conn_decode)
+                        .is_some_and(|p| p.is_direct);
+                    let timeout = if last_decoded_seq == 0 {
+                        Duration::from_millis(2_000)
+                    } else if is_direct {
+                        Duration::from_millis(60)
+                    } else {
+                        Duration::from_millis(150)
+                    };
+                    if queued_at.elapsed() >= timeout {
+                        let max_pending = pending.keys().next_back().copied().unwrap_or(oldest_seq);
+                        ack_seq_decode.fetch_max(max_pending, Ordering::Relaxed);
+                        pending.clear();
+                        if last_decoded_seq > 0 && last_pli_at.elapsed() >= Duration::from_millis(400)
+                        {
+                            last_pli_at = Instant::now();
+                            pli_decode.store(true, Ordering::Relaxed);
+                            notify_decode.notify_one();
                         }
                     }
                 }
@@ -590,7 +657,7 @@ async fn drive_viewer_network(
     });
 
     // 2. Unreliable RS-FEC datagram reassembler
-    let decode_tx_dgram = decode_tx.clone();
+    let decode_q_dgram = decode_queue.clone();
     let loss_dgram = loss_permille_shared.clone();
     let qdelay_dgram = queue_delay_shared.clone();
     let proxy_dgram_close = proxy.clone();
@@ -609,7 +676,7 @@ async fn drive_viewer_network(
                         let now_us = epoch.elapsed().as_micros() as u32;
                         if let Ok(Some(assembled)) = reassembler.push_datagram(raw) {
                             reassembler.update_arrival_clock(now_us, assembled.capture_ts_us);
-                            let _ = decode_tx_dgram.send((assembled.frame_seq, assembled.bitstream));
+                            decode_q_dgram.push(assembled.frame_seq, assembled.bitstream);
                         }
                     }
                 }
@@ -624,7 +691,7 @@ async fn drive_viewer_network(
     });
 
     // 2b. Dedicated reliable video UniStream receiver (isolated from BiStream #0 Pong/Cursor)
-    let decode_tx_rel = decode_tx.clone();
+    let decode_q_rel = decode_queue.clone();
     let reliable_video_task = tokio::spawn(async move {
         while let Ok(mut rel_rx) = conn_reliable.accept_uni().await {
             while let Ok(msg) = aether_net::read_control_msg(&mut rel_rx).await {
@@ -632,7 +699,7 @@ async fn drive_viewer_network(
                     frame_seq, payload, ..
                 } = msg
                 {
-                    let _ = decode_tx_rel.send((frame_seq, Bytes::from(payload)));
+                    decode_q_rel.push(frame_seq, Bytes::from(payload));
                 }
             }
         }
@@ -760,8 +827,10 @@ async fn drive_viewer_network(
     });
 
     // 4. Dual-path input sender: sequenced UniStream frames for everything, plus an unreliable datagram
-    //    copy of button/key edges. 1000Hz mouse moves are coalesced before sending.
+    //    copy of button/key edges. MouseMove is coalesced and paced at <= 125Hz (8ms) while clicks/keys
+    //    dispatch immediately with 0ms delay.
     let mut input_sender = DualPathInputSender::new(session.conn.clone(), session.input_tx);
+    let conn_input_health = session.conn.clone();
     let input_send_task = tokio::spawn(async move {
         let _ = input_sender
             .send(InputEvent::MouseMove {
@@ -770,23 +839,75 @@ async fn drive_viewer_network(
             })
             .await;
 
-        while let Some(mut ev) = input_rx.recv().await {
+        const MOVE_MIN_INTERVAL: Duration = Duration::from_millis(8);
+        let mut last_move_sent = Instant::now() - MOVE_MIN_INTERVAL;
+        let mut pending_move: Option<InputEvent> = None;
+
+        loop {
+            let next_ev = if pending_move.is_some() {
+                let elapsed = last_move_sent.elapsed();
+                if elapsed >= MOVE_MIN_INTERVAL {
+                    pending_move.take()
+                } else {
+                    let wait = MOVE_MIN_INTERVAL - elapsed;
+                    tokio::select! {
+                        maybe = input_rx.recv() => match maybe {
+                            Some(ev) => Some(ev),
+                            None => break,
+                        },
+                        _ = tokio::time::sleep(wait) => pending_move.take(),
+                    }
+                }
+            } else {
+                match input_rx.recv().await {
+                    Some(ev) => Some(ev),
+                    None => break,
+                }
+            };
+
+            let Some(mut ev) = next_ev else {
+                continue;
+            };
+
             if matches!(ev, InputEvent::MouseMove { .. }) {
                 while let Ok(peeked) = input_rx.try_recv() {
                     if matches!(peeked, InputEvent::MouseMove { .. }) {
                         ev = peeked;
                     } else {
-                        if input_sender.send(ev).await.is_err() {
-                            return;
+                        if let Err(err) = input_sender.send(ev).await {
+                            tracing::debug!("input move send error: {err:#}");
+                            if conn_input_health.close_reason().is_some() {
+                                return;
+                            }
                         }
+                        last_move_sent = Instant::now();
                         ev = peeked;
                         break;
                     }
                 }
             }
 
-            if input_sender.send(ev).await.is_err() {
-                break;
+            if matches!(ev, InputEvent::MouseMove { .. }) {
+                if last_move_sent.elapsed() < MOVE_MIN_INTERVAL {
+                    pending_move = Some(ev);
+                    continue;
+                }
+                last_move_sent = Instant::now();
+            } else if let Some(move_ev) = pending_move.take() {
+                if let Err(err) = input_sender.send(move_ev).await {
+                    tracing::debug!("flushed input move send error: {err:#}");
+                    if conn_input_health.close_reason().is_some() {
+                        return;
+                    }
+                }
+                last_move_sent = Instant::now();
+            }
+
+            if let Err(err) = input_sender.send(ev).await {
+                tracing::debug!("input send error: {err:#}");
+                if conn_input_health.close_reason().is_some() {
+                    break;
+                }
             }
         }
     });
@@ -798,7 +919,7 @@ async fn drive_viewer_network(
             ControlMessage::VideoFrameReliable {
                 frame_seq, payload, ..
             } => {
-                let _ = decode_tx.send((frame_seq, Bytes::from(payload)));
+                decode_queue.push(frame_seq, Bytes::from(payload));
             }
             ControlMessage::Pong { echo_ts_us } => {
                 let now_us = epoch.elapsed().as_micros() as u64;
@@ -837,5 +958,9 @@ async fn drive_viewer_network(
     feedback_task.abort();
     reliable_video_task.abort();
     dgram_task.abort();
-    decode_task.abort();
+    decode_queue.close();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = decode_handle.join();
+    })
+    .await;
 }

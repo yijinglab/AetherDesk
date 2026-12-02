@@ -57,9 +57,27 @@ pub fn active_path_stats(conn: &Connection) -> Option<ActivePathStats> {
     })
 }
 
+fn addr_priority(sock: &SocketAddr) -> u8 {
+    match sock.ip() {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_rfc1918 = oct[0] == 10
+                || (oct[0] == 172 && (16..=31).contains(&oct[1]))
+                || (oct[0] == 192 && oct[1] == 168);
+            if is_rfc1918 {
+                0
+            } else {
+                1
+            }
+        }
+        IpAddr::V6(_) => 2,
+    }
+}
+
 /// Filters candidate local SocketAddrs before publishing to `aether-signal` or `aether://` tickets.
 /// Drops Clash/Sing-box TUN Fake-IPs (`198.18.0.0/15`), APIPA link-local (`169.254.0.0/16`, `fe80::/10`),
-/// unspecified/multicast addresses, and loopback (unless loopback is the only available interface).
+/// unspecified/multicast addresses, and loopback (unless loopback is the only available interface),
+/// and prioritizes private LAN IPv4 addresses before public IPv4 and IPv6.
 pub fn filter_advertisable_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
     let mut primary = Vec::new();
     let mut loopbacks = Vec::new();
@@ -103,6 +121,7 @@ pub fn filter_advertisable_addrs(addrs: impl IntoIterator<Item = SocketAddr>) ->
     if primary.is_empty() {
         loopbacks
     } else {
+        primary.sort_by_key(addr_priority);
         primary
     }
 }
@@ -179,10 +198,10 @@ pub struct AetherNode {
 
 fn build_quic_transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
-        .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
-        .datagram_send_buffer_size(256 * 1024)
-        .send_window(2 * 1024 * 1024)
-        .initial_rtt(Duration::from_millis(30))
+        .datagram_receive_buffer_size(Some(512 * 1024))
+        .datagram_send_buffer_size(128 * 1024)
+        .send_window(512 * 1024)
+        .initial_rtt(Duration::from_millis(8))
         .keep_alive_interval(Duration::from_secs(3))
         .build()
 }
@@ -1152,7 +1171,16 @@ impl DualPathInputSender {
             }
         }
         let framed = frame.encode_stream()?;
-        self.stream.write_all(&framed).await?;
+        if let Err(first_err) = self.stream.write_all(&framed).await {
+            if self.conn.close_reason().is_some() {
+                return Err(first_err.into());
+            }
+            tracing::warn!("input stream write failed ({first_err}); reopening input UniStream");
+            let mut replacement = self.conn.open_uni().await?;
+            let _ = replacement.set_priority(30);
+            replacement.write_all(&framed).await?;
+            self.stream = replacement;
+        }
         Ok(())
     }
 }
@@ -1519,6 +1547,23 @@ mod tests {
         // When only loopback is present (e.g. offline localhost test), keep loopback as fallback
         let only_lo: Vec<SocketAddr> = vec!["127.0.0.1:9001".parse().unwrap()];
         assert_eq!(filter_advertisable_addrs(only_lo.clone()), only_lo);
+
+        // Private RFC1918 LAN IPv4 must sort ahead of public IPv4 and IPv6
+        let mixed: Vec<SocketAddr> = vec![
+            "[2408:8207:100::1]:5000".parse().unwrap(),
+            "203.0.113.10:5000".parse().unwrap(),
+            "192.168.1.50:5000".parse().unwrap(),
+            "10.0.0.8:5000".parse().unwrap(),
+        ];
+        assert_eq!(
+            filter_advertisable_addrs(mixed),
+            vec![
+                "192.168.1.50:5000".parse().unwrap(),
+                "10.0.0.8:5000".parse().unwrap(),
+                "203.0.113.10:5000".parse().unwrap(),
+                "[2408:8207:100::1]:5000".parse().unwrap(),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -161,7 +161,11 @@ impl Drop for InputInjector {
 #[cfg(target_os = "windows")]
 mod win_imp {
     use aether_proto::{InputEvent, MouseButtonKind};
-    use std::mem::size_of;
+    use std::{
+        mem::size_of,
+        sync::{Mutex, OnceLock},
+        time::{Duration, Instant},
+    };
     use windows::Win32::{
         Foundation::{BOOL, LPARAM, RECT},
         Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO},
@@ -201,11 +205,27 @@ mod win_imp {
         BOOL(1)
     }
 
-    /// Maps `(norm_x, norm_y)` (`0..=65535`) on `monitor_index` into Win32 Virtual Desktop
-    /// normalized coordinates (`0..=65535` across `SM_*VIRTUALSCREEN`) so High-DPI and multi-monitor
-    /// setups always land on the exact pixel shown in the viewer!
-    fn map_monitor_norm_to_virtual_desk(monitor_index: u32, norm_x: u16, norm_y: u16) -> (i32, i32) {
-        unsafe {
+    #[derive(Clone)]
+    struct CachedDisplayLayout {
+        monitors: Vec<RECT>,
+        v_left: i64,
+        v_top: i64,
+        v_w: i64,
+        v_h: i64,
+    }
+
+    fn current_display_layout() -> CachedDisplayLayout {
+        static CACHE: OnceLock<Mutex<Option<(Instant, CachedDisplayLayout)>>> = OnceLock::new();
+        let mutex = CACHE.get_or_init(|| Mutex::new(None));
+        {
+            let guard = mutex.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((ref captured_at, ref layout)) = *guard {
+                if captured_at.elapsed() < Duration::from_secs(1) {
+                    return layout.clone();
+                }
+            }
+        }
+        let fresh = unsafe {
             let mut monitors: Vec<RECT> = Vec::with_capacity(4);
             let _ = EnumDisplayMonitors(
                 None,
@@ -213,33 +233,53 @@ mod win_imp {
                 Some(enum_mon_proc),
                 LPARAM((&mut monitors as *mut Vec<RECT>) as isize),
             );
-
-            let mon_rect = monitors
-                .get(monitor_index as usize)
-                .copied()
-                .or_else(|| monitors.first().copied())
-                .unwrap_or_else(|| RECT {
-                    left: 0,
-                    top: 0,
-                    right: GetSystemMetrics(SM_CXSCREEN).max(1),
-                    bottom: GetSystemMetrics(SM_CYSCREEN).max(1),
-                });
-
-            let mon_w = i64::from((mon_rect.right - mon_rect.left).max(1));
-            let mon_h = i64::from((mon_rect.bottom - mon_rect.top).max(1));
-
-            let target_px_x = i64::from(mon_rect.left) + (i64::from(norm_x) * (mon_w - 1)) / 65535;
-            let target_px_y = i64::from(mon_rect.top) + (i64::from(norm_y) * (mon_h - 1)) / 65535;
-
             let v_left = i64::from(GetSystemMetrics(SM_XVIRTUALSCREEN));
             let v_top = i64::from(GetSystemMetrics(SM_YVIRTUALSCREEN));
             let v_w = i64::from(GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1));
             let v_h = i64::from(GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1));
+            CachedDisplayLayout {
+                monitors,
+                v_left,
+                v_top,
+                v_w,
+                v_h,
+            }
+        };
+        let mut guard = mutex.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = Some((Instant::now(), fresh.clone()));
+        fresh
+    }
 
-            let v_dx = (((target_px_x - v_left) * 65536 + 32768) / v_w).clamp(0, 65535) as i32;
-            let v_dy = (((target_px_y - v_top) * 65536 + 32768) / v_h).clamp(0, 65535) as i32;
-            (v_dx, v_dy)
-        }
+    /// Maps `(norm_x, norm_y)` (`0..=65535`) on `monitor_index` into Win32 Virtual Desktop
+    /// normalized coordinates (`0..=65535` across `SM_*VIRTUALSCREEN`) so High-DPI and multi-monitor
+    /// setups always land on the exact pixel shown in the viewer!
+    fn map_monitor_norm_to_virtual_desk(monitor_index: u32, norm_x: u16, norm_y: u16) -> (i32, i32) {
+        let layout = current_display_layout();
+        let mon_rect = layout
+            .monitors
+            .get(monitor_index as usize)
+            .copied()
+            .or_else(|| layout.monitors.first().copied())
+            .unwrap_or_else(|| unsafe {
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: GetSystemMetrics(SM_CXSCREEN).max(1),
+                    bottom: GetSystemMetrics(SM_CYSCREEN).max(1),
+                }
+            });
+
+        let mon_w = i64::from((mon_rect.right - mon_rect.left).max(1));
+        let mon_h = i64::from((mon_rect.bottom - mon_rect.top).max(1));
+
+        let target_px_x = i64::from(mon_rect.left) + (i64::from(norm_x) * (mon_w - 1)) / 65535;
+        let target_px_y = i64::from(mon_rect.top) + (i64::from(norm_y) * (mon_h - 1)) / 65535;
+
+        let v_dx =
+            (((target_px_x - layout.v_left) * 65536 + 32768) / layout.v_w).clamp(0, 65535) as i32;
+        let v_dy =
+            (((target_px_y - layout.v_top) * 65536 + 32768) / layout.v_h).clamp(0, 65535) as i32;
+        (v_dx, v_dy)
     }
 
     pub fn inject_win32(monitor_index: u32, event: &InputEvent) -> anyhow::Result<()> {

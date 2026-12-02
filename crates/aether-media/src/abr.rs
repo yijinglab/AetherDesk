@@ -191,16 +191,16 @@ impl AbrController {
         };
 
         // Effective ceiling respects user max; in Auto bitrate mode it adapts to link class so
-        // WAN/Relay links stay snappy while LAN/Direct fiber can scale effortlessly up to 150+ Mbps.
+        // WAN/Relay links stay snappy without queue buildup while LAN still gets crystal-clear streams.
         let effective_max_bitrate = if self.auto_bitrate {
-            let path_cap = if is_direct && baseline_rtt_us > 0 && baseline_rtt_us < 15_000 {
-                150_000
-            } else if is_direct && baseline_rtt_us < 45_000 {
-                40_000
-            } else if baseline_rtt_us < 70_000 {
-                20_000
+            let path_cap = if is_direct && baseline_rtt_us > 0 && baseline_rtt_us < 8_000 {
+                60_000
+            } else if is_direct && baseline_rtt_us < 35_000 {
+                25_000
+            } else if baseline_rtt_us < 60_000 {
+                18_000
             } else {
-                12_000
+                10_000
             };
             self.max_bitrate_kbps
                 .min(path_cap)
@@ -220,11 +220,11 @@ impl AbrController {
                 .map_or(true, |t| t.elapsed() >= RAMP_COOLDOWN);
 
         let severe_congestion =
-            queuing_delay_us > 40_000 || loss_rate_permille > 60 || rtt_inflation_us > 70_000;
+            queuing_delay_us > 15_000 || loss_rate_permille > 35 || rtt_inflation_us > 25_000;
         let moderate_congestion =
-            queuing_delay_us > 15_000 || loss_rate_permille > 20 || rtt_inflation_us > 30_000;
+            queuing_delay_us > 6_000 || loss_rate_permille > 10 || rtt_inflation_us > 10_000;
         let clean_link =
-            queuing_delay_us < 10_000 && loss_rate_permille < 5 && rtt_inflation_us < 15_000;
+            queuing_delay_us < 3_000 && loss_rate_permille < 3 && rtt_inflation_us < 5_000;
 
         // 1. Cooldown-gated delay-gradient + RTT-inflation + packet-loss AIMD control
         if severe_congestion {
@@ -270,7 +270,7 @@ impl AbrController {
             .max(self.min_fps);
 
             let fps_congested =
-                rtt_inflation_us > 45_000 || loss_rate_permille > 40 || queuing_delay_us > 30_000;
+                rtt_inflation_us > 20_000 || loss_rate_permille > 25 || queuing_delay_us > 12_000;
             if fps_congested {
                 let can_down = self
                     .last_fps_down_at
@@ -390,5 +390,19 @@ mod tests {
         let d = abr.on_path_sample(0, 1_000, 8_000, true);
         assert!(d.target_bitrate_kbps > 8_000);
         assert_eq!(d.max_fps, 60);
+    }
+
+    #[test]
+    fn test_lan_tight_bufferbloat_backoff() {
+        let mut abr = AbrController::new(20_000, 60);
+        abr.set_auto_negotiation(true, true, 30, 120, 2_000, 1_000_000);
+        let clean = abr.on_path_sample(0, 1_000, 2_000, true);
+        let bloated = abr.on_path_sample(0, 1_000, 14_000, true); // +12ms RTT inflation on 2ms LAN
+        assert!(
+            bloated.target_bitrate_kbps < clean.target_bitrate_kbps,
+            "expected immediate backoff on +12ms LAN inflation ({} -> {})",
+            clean.target_bitrate_kbps,
+            bloated.target_bitrate_kbps
+        );
     }
 }

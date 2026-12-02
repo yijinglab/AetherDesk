@@ -76,10 +76,17 @@ impl DisplayScaleMode {
     }
 }
 
+#[derive(Default)]
+struct FrameSlotState {
+    latest: Option<DecodedYuvPlanes>,
+    recycle: Option<DecodedYuvPlanes>,
+}
+
 /// Lock-free-style single-slot queue that drops superseded frames so wgpu always renders the latest
-/// decoded picture without accumulating UI-loop backlog (Moonlight/Sunshine pattern).
+/// decoded picture without accumulating UI-loop backlog (Moonlight/Sunshine pattern), while
+/// recycling plane buffers back to the decoder thread to avoid multi-megabyte heap churn.
 #[derive(Clone, Default)]
-pub struct LatestFrameQueue(Arc<std::sync::Mutex<Option<DecodedYuvPlanes>>>);
+pub struct LatestFrameQueue(Arc<std::sync::Mutex<FrameSlotState>>);
 
 impl LatestFrameQueue {
     /// Overwrites any pending unrendered frame and returns `true` only when transitioning from
@@ -89,8 +96,10 @@ impl LatestFrameQueue {
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let was_empty = guard.is_none();
-        *guard = Some(frame);
+        let was_empty = guard.latest.is_none();
+        if let Some(superseded) = guard.latest.replace(frame) {
+            guard.recycle = Some(superseded);
+        }
         was_empty
     }
 
@@ -98,6 +107,26 @@ impl LatestFrameQueue {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .latest
+            .take()
+    }
+
+    /// Returns a rendered (or superseded) frame buffer to the decoder for zero-allocation reuse.
+    pub fn recycle(&self, planes: DecodedYuvPlanes) {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.recycle.is_none() {
+            guard.recycle = Some(planes);
+        }
+    }
+
+    pub fn take_recycle(&self) -> Option<DecodedYuvPlanes> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .recycle
             .take()
     }
 }
@@ -184,6 +213,35 @@ struct GpuVideoState {
     has_first_frame: bool,
 }
 
+fn try_create_surface_adapter(
+    backends: wgpu::Backends,
+    window: &Arc<Window>,
+) -> anyhow::Result<(wgpu::Surface<'static>, wgpu::Adapter)> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends,
+        ..Default::default()
+    });
+
+    let surface = instance
+        .create_surface(window.clone())
+        .context("failed to create wgpu window surface")?;
+
+    let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: Some(&surface),
+        force_fallback_adapter: false,
+    })) {
+        Some(hw) => hw,
+        None => pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: true,
+        }))
+        .context("no hardware or fallback WARP GPU adapter found")?,
+    };
+    Ok((surface, adapter))
+}
+
 impl GpuVideoState {
     fn new(
         window: Arc<Window>,
@@ -191,38 +249,21 @@ impl GpuVideoState {
         initial_h: u32,
         scale_mode: DisplayScaleMode,
     ) -> anyhow::Result<Self> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            ..Default::default()
-        });
-
-        let surface = instance
-            .create_surface(window.clone())
-            .context("failed to create wgpu window surface")?;
-
-        // Try hardware DX12/Vulkan/GL adapter first; fall back to Microsoft WARP / software adapter inside VMs
-        let adapter = match pollster::block_on(instance.request_adapter(
-            &wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-            },
-        )) {
-            Some(hw) => hw,
-            None => pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: true,
-            }))
-            .context("no hardware or fallback WARP GPU adapter found")?,
-        };
+        // On Windows try DX12 only first so Vulkan ICDs are not loaded into RAM (~50-100 MB saved).
+        #[cfg(target_os = "windows")]
+        let (surface, adapter) = try_create_surface_adapter(wgpu::Backends::DX12, &window)
+            .or_else(|_| {
+                try_create_surface_adapter(wgpu::Backends::GL | wgpu::Backends::VULKAN, &window)
+            })?;
+        #[cfg(not(target_os = "windows"))]
+        let (surface, adapter) = try_create_surface_adapter(wgpu::Backends::all(), &window)?;
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("AetherDesk Low-Latency Viewport Device"),
                 required_features: wgpu::Features::empty(),
                 required_limits: wgpu::Limits::default(),
-                memory_hints: wgpu::MemoryHints::Performance,
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
             },
             None,
         ))
@@ -968,7 +1009,9 @@ struct ViewportApp {
     surface_size_tx: Option<UnboundedSender<(u32, u32)>>,
     action_tx: Option<UnboundedSender<ViewportAction>>,
     last_norm_pos: (u16, u16),
+    last_cursor_pos: Option<PhysicalPosition<f64>>,
     cached_cursor: Option<CachedRemoteCursor>,
+    last_applied_cursor_key: Option<(u64, u16, u16, u16, u16)>,
     /// Whether the local pointer is over the remote picture (not the letterbox bars or outside).
     cursor_in_video: bool,
     /// Bit per `MouseButtonKind` for presses that were forwarded to the Host.
@@ -976,6 +1019,15 @@ struct ViewportApp {
     /// Keys `(scan_code, extended)` whose press was forwarded and not yet released.
     held_keys: Vec<(u16, bool)>,
     modifiers: ModifiersState,
+}
+
+fn hash_cursor_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 fn button_bit(kind: MouseButtonKind) -> u8 {
@@ -1067,13 +1119,14 @@ impl ViewportApp {
         }
     }
 
-    fn show_local_default_cursor(&self) {
+    fn show_local_default_cursor(&mut self) {
+        self.last_applied_cursor_key = None;
         if let Some(gpu) = &self.gpu {
             gpu.window.set_cursor(CursorIcon::Default);
         }
     }
 
-    fn apply_scaled_cursor(&self, event_loop: &ActiveEventLoop) {
+    fn apply_scaled_cursor(&mut self, event_loop: &ActiveEventLoop) {
         // Over the bars the normal local arrow is shown, so it is obvious the pointer left the remote screen.
         if !self.cursor_in_video {
             return;
@@ -1084,9 +1137,14 @@ impl ViewportApp {
         let host_h = self.initial_h.max(gpu.video_height);
         let rendered_h = gpu.present_rect().h as f32;
         let (rgba, w, h, hx, hy) = scale_cursor_proportional(cur, rendered_h, host_h);
+        let key = (hash_cursor_bytes(&rgba), w, h, hx, hy);
+        if self.last_applied_cursor_key == Some(key) {
+            return;
+        }
         if let Ok(src) = CustomCursor::from_rgba(rgba, w, h, hx, hy) {
             let hw_cursor = event_loop.create_custom_cursor(src);
             gpu.window.set_cursor(hw_cursor);
+            self.last_applied_cursor_key = Some(key);
         }
     }
 
@@ -1098,6 +1156,9 @@ impl ViewportApp {
             .unwrap_or(false);
         if let Some(gpu) = &mut self.gpu {
             gpu.upload_and_present(&planes);
+        }
+        if let Some(q) = &self.latest_frame {
+            q.recycle(planes);
         }
         if dims_changed {
             self.apply_scaled_cursor(event_loop);
@@ -1210,6 +1271,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 self.modifiers = new_mods.state();
             }
             WindowEvent::CursorMoved { position, .. } => {
+                self.last_cursor_pos = Some(position);
                 if let Some(gpu) = &mut self.gpu {
                     if matches!(
                         gpu.scale_mode,
@@ -1256,6 +1318,28 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     }
                 }
             }
+            WindowEvent::CursorEntered { .. } => {
+                if let Some(pos) = self.last_cursor_pos {
+                    if let Some(((nx, ny), inside)) =
+                        self.gpu.as_ref().map(|g| g.map_window_pos_to_norm(pos))
+                    {
+                        if inside != self.cursor_in_video {
+                            self.cursor_in_video = inside;
+                            if inside {
+                                self.apply_scaled_cursor(event_loop);
+                            } else {
+                                self.show_local_default_cursor();
+                            }
+                        }
+                        if inside && (nx, ny) != self.last_norm_pos {
+                            self.last_norm_pos = (nx, ny);
+                            let _ = self
+                                .input_tx
+                                .send(InputEvent::MouseMove { norm_x: nx, norm_y: ny });
+                        }
+                    }
+                }
+            }
             WindowEvent::CursorLeft { .. } => {
                 if self.cursor_in_video {
                     self.cursor_in_video = false;
@@ -1275,6 +1359,25 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 if let Some(kind) = mapped {
                     let bit = button_bit(kind);
                     if pressed {
+                        if !self.cursor_in_video {
+                            if let Some(pos) = self.last_cursor_pos {
+                                if let Some(((nx, ny), inside)) =
+                                    self.gpu.as_ref().map(|g| g.map_window_pos_to_norm(pos))
+                                {
+                                    if inside {
+                                        self.cursor_in_video = true;
+                                        self.apply_scaled_cursor(event_loop);
+                                        if (nx, ny) != self.last_norm_pos {
+                                            self.last_norm_pos = (nx, ny);
+                                            let _ = self.input_tx.send(InputEvent::MouseMove {
+                                                norm_x: nx,
+                                                norm_y: ny,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         // Clicks on the bars around the remote picture are not forwarded.
                         if !self.cursor_in_video {
                             return;
@@ -1444,7 +1547,9 @@ pub fn run_viewport_blocking(
         surface_size_tx: sinks.surface_size,
         action_tx: sinks.actions,
         last_norm_pos: (32768, 32768),
+        last_cursor_pos: None,
         cached_cursor: None,
+        last_applied_cursor_key: None,
         cursor_in_video: false,
         forwarded_buttons: 0,
         held_keys: Vec::new(),
