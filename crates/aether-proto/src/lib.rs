@@ -36,6 +36,7 @@ pub const CAP_CLIPBOARD_SYNC: u32 = 1 << 2;
 pub const CAP_FILE_TRANSFER: u32 = 1 << 3;
 pub const CAP_AUDIO_STREAM: u32 = 1 << 4;
 pub const CAP_PRIVACY_SCREEN: u32 = 1 << 5;
+pub const CAP_RELATIVE_MOUSE: u32 = 1 << 6;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
@@ -302,6 +303,12 @@ pub enum InputEvent {
         extended: bool,
         pressed: bool,
     },
+    /// Relative mouse motion for pointer-lock game mode (`Ctrl+Alt+Shift+Z`). Appended last to
+    /// preserve bincode variant discriminants.
+    MouseMoveRelative {
+        dx: i16,
+        dy: i16,
+    },
 }
 
 impl InputEvent {
@@ -557,7 +564,10 @@ impl InputOrderer {
             self.deferred_edges.remove(&seq);
             self.commit_edge(&mut out, frame);
             self.drain_ready_deferred(&mut out);
-        } else if matches!(frame.event, InputEvent::MouseMove { .. }) {
+        } else if matches!(
+            frame.event,
+            InputEvent::MouseMove { .. } | InputEvent::MouseMoveRelative { .. }
+        ) {
             if seq <= self.highest_run_seq {
                 return out;
             }

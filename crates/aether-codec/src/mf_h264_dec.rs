@@ -9,7 +9,7 @@
 use crate::{
     mf_h264::ensure_media_foundation, ChromaMode, DecodedYuvPlanes, VideoCodec,
 };
-use std::{mem::ManuallyDrop, sync::OnceLock>;
+use std::{mem::ManuallyDrop, sync::OnceLock};
 use windows::{
     core::{Interface, VARIANT},
     Win32::{

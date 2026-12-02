@@ -1148,6 +1148,8 @@ struct ViewportApp {
     /// Keys `(scan_code, extended)` whose press was forwarded and not yet released.
     held_keys: Vec<(u16, bool)>,
     modifiers: ModifiersState,
+    /// Pointer-lock game mode toggled by `Ctrl+Alt+Shift+Z`.
+    relative_mouse: bool,
 }
 
 fn hash_cursor_bytes(bytes: &[u8]) -> u64 {
@@ -1170,6 +1172,30 @@ fn button_bit(kind: MouseButtonKind) -> u8 {
 }
 
 impl ViewportApp {
+    /// Toggles pointer-lock relative mouse mode (`Ctrl+Alt+Shift+Z`).
+    fn set_relative_mouse(&mut self, event_loop: &ActiveEventLoop, enabled: bool) {
+        self.relative_mouse = enabled;
+        self.release_forwarded_input();
+        if let Some(gpu) = &self.gpu {
+            let window = &gpu.window;
+            if enabled {
+                let _ = window.set_cursor_grab(winit::window::CursorGrabMode::Confined);
+                window.set_cursor_visible(false);
+                let size = window.inner_size();
+                let _ = window.set_cursor_position(PhysicalPosition::new(
+                    f64::from(size.width) / 2.0,
+                    f64::from(size.height) / 2.0,
+                ));
+            } else {
+                let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
+                window.set_cursor_visible(true);
+            }
+        }
+        if !enabled {
+            self.apply_scaled_cursor(event_loop);
+        }
+    }
+
     /// Opens the viewport at the Host's aspect ratio so there are no black bars.
     ///
     /// The window is a whole-number multiple (1x, 2x, ...) of the Host desktop in physical pixels,
@@ -1421,6 +1447,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             }
             WindowEvent::Focused(false) => {
                 self.release_forwarded_input();
+                if self.relative_mouse {
+                    self.set_relative_mouse(event_loop, false);
+                }
             }
             WindowEvent::Focused(true) => {
                 self.sync_cursor_inside_video(event_loop);
@@ -1448,6 +1477,25 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.last_cursor_pos = Some(position);
+                if self.relative_mouse {
+                    if let Some(gpu) = &self.gpu {
+                        let size = gpu.window.inner_size();
+                        let cx = f64::from(size.width) / 2.0;
+                        let cy = f64::from(size.height) / 2.0;
+                        let dx = (position.x - cx).round();
+                        let dy = (position.y - cy).round();
+                        if dx != 0.0 || dy != 0.0 {
+                            let _ = self.input_tx.send(InputEvent::MouseMoveRelative {
+                                dx: dx.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16,
+                                dy: dy.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16,
+                            });
+                            let _ = gpu
+                                .window
+                                .set_cursor_position(PhysicalPosition::new(cx, cy));
+                        }
+                    }
+                    return;
+                }
                 if let Some(gpu) = &mut self.gpu {
                     if matches!(
                         gpu.scale_mode,
@@ -1600,6 +1648,11 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             }
                             return;
                         }
+                        PhysicalKey::Code(KeyCode::KeyZ) if self.modifiers.shift_key() => {
+                            let enable = !self.relative_mouse;
+                            self.set_relative_mouse(event_loop, enable);
+                            return;
+                        }
                         _ => {}
                     }
                 }
@@ -1698,6 +1751,7 @@ pub fn run_viewport_blocking(
         forwarded_buttons: 0,
         held_keys: Vec::new(),
         modifiers: ModifiersState::empty(),
+        relative_mouse: false,
     };
     event_loop.run_app(&mut app)?;
     Ok(())

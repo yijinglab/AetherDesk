@@ -472,9 +472,9 @@ pub async fn serve_authenticated_peer(
             // Coalesce consecutive queued MouseMove frames across both datagrams and stream so a burst
             // of intermediate moves never lags behind the latest cursor position, while strictly
             // flushing before any click, keystroke, or scroll event.
-            if matches!(item.event, InputEvent::MouseMove { .. }) {
+            if matches!(item.event, InputEvent::MouseMove { .. } | InputEvent::MouseMoveRelative { .. }) {
                 while let Ok((next, next_dgram)) = input_frame_rx.try_recv() {
-                    if matches!(next.event, InputEvent::MouseMove { .. }) {
+                    if matches!(next.event, InputEvent::MouseMove { .. } | InputEvent::MouseMoveRelative { .. }) {
                         if next.seq >= item.seq || item.seq == 0 {
                             item = next;
                             via_dgram = next_dgram;
@@ -484,7 +484,7 @@ pub async fn serve_authenticated_peer(
                         dispatch_events(ready, &mut injector);
                         item = next;
                         via_dgram = next_dgram;
-                        if !matches!(item.event, InputEvent::MouseMove { .. }) {
+                        if !matches!(item.event, InputEvent::MouseMove { .. } | InputEvent::MouseMoveRelative { .. }) {
                             break;
                         }
                     }

@@ -318,6 +318,22 @@ mod win_imp {
                 };
                 send_inputs(std::slice::from_ref(&move_in))
             }
+            InputEvent::MouseMoveRelative { dx, dy } => {
+                let move_in = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: i32::from(dx),
+                            dy: i32::from(dy),
+                            mouseData: 0,
+                            dwFlags: MOUSEEVENTF_MOVE,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                };
+                send_inputs(std::slice::from_ref(&move_in))
+            }
             InputEvent::MouseButton {
                 button,
                 pressed,

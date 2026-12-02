@@ -240,9 +240,7 @@ impl DxgiCapturer {
             // Raise GPU scheduling priority so capture/CSC work is not queued behind a
             // fullscreen game's 3D workload. Range is -7..7; 7 is the highest user-mode value.
             if let Ok(dxgi_device) = device.cast::<IDXGIDevice>() {
-                unsafe {
-                    let _ = dxgi_device.SetGPUThreadPriority(7);
-                }
+                let _ = dxgi_device.SetGPUThreadPriority(7);
             }
 
             let dupl = output1

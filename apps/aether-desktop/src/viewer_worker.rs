@@ -894,9 +894,9 @@ async fn run_viewer_streams(
                 continue;
             };
 
-            if matches!(ev, InputEvent::MouseMove { .. }) {
+            if matches!(ev, InputEvent::MouseMove { .. } | InputEvent::MouseMoveRelative { .. }) {
                 while let Ok(peeked) = input_rx.try_recv() {
-                    if matches!(peeked, InputEvent::MouseMove { .. }) {
+                    if matches!(peeked, InputEvent::MouseMove { .. } | InputEvent::MouseMoveRelative { .. }) {
                         ev = peeked;
                     } else {
                         if let Err(err) = input_sender.send(ev).await {
@@ -912,7 +912,7 @@ async fn run_viewer_streams(
                 }
             }
 
-            if matches!(ev, InputEvent::MouseMove { .. }) {
+            if matches!(ev, InputEvent::MouseMove { .. } | InputEvent::MouseMoveRelative { .. }) {
                 if last_move_sent.elapsed() < MOVE_MIN_INTERVAL {
                     pending_move = Some(ev);
                     continue;
