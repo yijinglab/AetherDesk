@@ -11,6 +11,7 @@ export component MainWindow inherits Window {
         Palette.color-scheme = ColorScheme.dark;
     }
 
+    in property <string> app-version: "";
     in property <string> local-short-code: "--- --- ---";
     in property <string> local-passcode: "------";
     in property <string> direct-ticket: "";
@@ -53,7 +54,7 @@ export component MainWindow inherits Window {
                 horizontal-stretch: 1;
                 spacing: 2px;
                 Text {
-                    text: "AetherDesk";
+                    text: root.app-version == "" ? "AetherDesk" : "AetherDesk " + root.app-version;
                     font-size: 24px;
                     font-weight: 700;
                     color: #f0f6fc;

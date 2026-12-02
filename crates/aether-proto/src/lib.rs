@@ -1,7 +1,11 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 use thiserror::Error;
 
 /// QUIC ALPN identifier for AetherDesk v1 sessions.
@@ -221,6 +225,11 @@ pub enum ControlMessage {
         min_bitrate_kbps: u32,
         max_bitrate_kbps: u32,
     },
+    /// Transient host-side diagnostic notice surfaced in the Viewer HUD (e.g. Windows UIPI block).
+    /// Appended last to preserve bincode variant discriminants.
+    HostNotice {
+        text: String,
+    },
 }
 
 impl ControlMessage {
@@ -255,7 +264,7 @@ pub enum MouseButtonKind {
 }
 
 /// Low-latency peripheral input event sent from Viewer to Host.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputEvent {
     MouseMove {
         /// Normalized 0..=65535 absolute coordinates mapped to virtual desktop.
@@ -305,14 +314,14 @@ pub const SEQUENCED_INPUT_STREAM_MAGIC: u16 = 0xFFFF;
 
 /// Monotonically numbered peripheral input event.
 ///
-/// Every event is sent in order on the reliable input UniStream. Button and key edges are also
-/// sent as an unreliable datagram that can overtake the stream; [`InputOrderer`] on the Host keeps
-/// the resulting execution order identical to the order the user produced.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Every event is sent over both an unreliable QUIC datagram (zero head-of-line blocking) and a
+/// sequenced reliable UniStream backup; [`InputOrderer`] on the Host deduplicates both paths,
+/// preserves edge ordering, and self-heals across lost packets or stream resets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SequencedInputFrame {
     pub seq: u32,
-    /// Sequence number of the previous button/key edge (0 if none). Only carried by urgent
-    /// datagrams; the Host may run a datagram edge only right after that edge has run.
+    /// Sequence number of the previous button/key edge (0 if none). Used by [`InputOrderer`]
+    /// to hold an early datagram edge briefly if an earlier edge has not yet arrived.
     pub prev_edge_seq: u32,
     pub event: InputEvent,
 }
@@ -360,19 +369,68 @@ impl SequencedInputFrame {
     }
 }
 
-/// Host-side ordering for input that arrives over the ordered stream and, for button/key edges,
-/// also over datagrams that may overtake the stream.
+/// Maximum hold duration for an out-of-order datagram button/key edge before [`InputOrderer`]
+/// self-heals past a lost edge (e.g. when both datagrams dropped and the old UniStream reset).
+pub const EDGE_GAP_RECOVERY_TIMEOUT: Duration = Duration::from_millis(60);
+const MAX_DEFERRED_EDGES: usize = 8;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct SeenSeqWindow {
+    max_seq: u32,
+    bits: u128,
+}
+
+impl SeenSeqWindow {
+    fn contains(&self, seq: u32) -> bool {
+        if seq == 0 || self.max_seq == 0 || seq > self.max_seq {
+            return false;
+        }
+        let diff = self.max_seq - seq;
+        if diff >= 128 {
+            return true;
+        }
+        ((self.bits >> diff) & 1) != 0
+    }
+
+    fn insert(&mut self, seq: u32) {
+        if seq == 0 {
+            return;
+        }
+        if self.max_seq == 0 {
+            self.max_seq = seq;
+            self.bits = 1;
+        } else if seq > self.max_seq {
+            let shift = seq - self.max_seq;
+            self.bits = if shift >= 128 { 0 } else { self.bits << shift };
+            self.bits |= 1;
+            self.max_seq = seq;
+        } else {
+            let diff = self.max_seq - seq;
+            if diff < 128 {
+                self.bits |= 1u128 << diff;
+            }
+        }
+    }
+}
+
+/// Host-side deduplicating orderer for peripheral input arriving over both QUIC datagrams and the
+/// reliable UniStream backup.
 ///
 /// Rules:
-/// - Edges run in exactly the order the Viewer produced them, each once. A datagram edge runs early
-///   only if the edge before it (`prev_edge_seq`) has already run; otherwise its stream copy will.
-/// - A mouse move older than an event that already ran is dropped, so an early click is never
-///   followed by stale moves that would drag the pointer back with the button held.
-/// - Wheel events and legacy unsequenced frames (`seq == 0`) always run.
+/// - Every sequenced event (`MouseMove`, `MouseWheel`, `MouseButton`, `KeyScanCode`) is accepted on
+///   both datagrams and the reliable stream, and executed at most once via a 128-event sliding bitset.
+/// - Button/key edges run in order: if an early datagram edge arrives before `prev_edge_seq`, it is
+///   buffered for up to [`EDGE_GAP_RECOVERY_TIMEOUT`] (`60ms`) so the reliable stream or redundant
+///   datagram can fill the gap; if the gap still persists (e.g. stream reset + packet loss), the
+///   buffered edge flushes automatically so input never deadlocks.
+/// - Mouse moves with `seq <= highest_run_seq` are dropped so an older move never drags the cursor
+///   backward after a newer move or click has already executed.
 #[derive(Debug, Default)]
 pub struct InputOrderer {
     last_edge_seq: u32,
     highest_run_seq: u32,
+    seen: SeenSeqWindow,
+    deferred_edges: BTreeMap<u32, (SequencedInputFrame, Instant)>,
 }
 
 impl InputOrderer {
@@ -380,27 +438,128 @@ impl InputOrderer {
         Self::default()
     }
 
-    /// Returns whether `frame` should be injected now. `via_datagram` tells which path it came on.
-    pub fn admit(&mut self, frame: &SequencedInputFrame, via_datagram: bool) -> bool {
+    fn commit_edge(&mut self, out: &mut Vec<InputEvent>, frame: SequencedInputFrame) {
+        if frame.seq <= self.last_edge_seq || self.seen.contains(frame.seq) {
+            return;
+        }
+        self.seen.insert(frame.seq);
+        self.last_edge_seq = frame.seq;
+        self.highest_run_seq = self.highest_run_seq.max(frame.seq);
+        out.push(frame.event);
+    }
+
+    fn drain_ready_deferred(&mut self, out: &mut Vec<InputEvent>) {
+        while let Some((&next_seq, _)) = self.deferred_edges.iter().next() {
+            if next_seq <= self.last_edge_seq || self.seen.contains(next_seq) {
+                self.deferred_edges.remove(&next_seq);
+                continue;
+            }
+            let ready = self
+                .deferred_edges
+                .get(&next_seq)
+                .is_some_and(|(f, _)| f.prev_edge_seq <= self.last_edge_seq);
+            if ready {
+                if let Some((frame, _)) = self.deferred_edges.remove(&next_seq) {
+                    self.commit_edge(out, frame);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Releases any buffered out-of-order datagram edges whose gap wait has exceeded
+    /// [`EDGE_GAP_RECOVERY_TIMEOUT`], preventing permanent lockout if an old UniStream died.
+    pub fn flush_expired(&mut self, now: Instant) -> Vec<InputEvent> {
+        let mut out = Vec::new();
+        while let Some((&next_seq, _)) = self.deferred_edges.iter().next() {
+            if next_seq <= self.last_edge_seq || self.seen.contains(next_seq) {
+                self.deferred_edges.remove(&next_seq);
+                continue;
+            }
+            let release = self.deferred_edges.get(&next_seq).is_some_and(|(f, queued_at)| {
+                f.prev_edge_seq <= self.last_edge_seq
+                    || now.saturating_duration_since(*queued_at) >= EDGE_GAP_RECOVERY_TIMEOUT
+            });
+            if release {
+                if let Some((frame, _)) = self.deferred_edges.remove(&next_seq) {
+                    self.commit_edge(&mut out, frame);
+                }
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Processes an incoming sequenced frame from either path and returns `0..=N` events ready to
+    /// inject immediately in exact causal order.
+    pub fn push(
+        &mut self,
+        frame: SequencedInputFrame,
+        via_datagram: bool,
+        now: Instant,
+    ) -> Vec<InputEvent> {
+        let mut out = self.flush_expired(now);
         let seq = frame.seq;
         if seq == 0 {
-            return true;
+            out.push(frame.event);
+            return out;
         }
+        if self.seen.contains(seq) {
+            return out;
+        }
+
         if frame.event.is_urgent_edge() {
             if seq <= self.last_edge_seq {
-                return false; // already ran via the other path
+                return out;
             }
-            if via_datagram && frame.prev_edge_seq != self.last_edge_seq {
-                return false; // an earlier edge is still in flight on the stream
+            if via_datagram && frame.prev_edge_seq > self.last_edge_seq {
+                if !self.deferred_edges.contains_key(&seq) && self.deferred_edges.len() >= MAX_DEFERRED_EDGES {
+                    if let Some((&oldest_seq, _)) = self.deferred_edges.iter().next() {
+                        if let Some((oldest_frame, _)) = self.deferred_edges.remove(&oldest_seq) {
+                            self.commit_edge(&mut out, oldest_frame);
+                        }
+                        self.drain_ready_deferred(&mut out);
+                    }
+                }
+                if frame.prev_edge_seq > self.last_edge_seq {
+                    self.deferred_edges.entry(seq).or_insert((frame, now));
+                    return out;
+                }
             }
-            self.last_edge_seq = seq;
-        } else if via_datagram {
-            return false; // only edges are sent as datagrams
-        } else if matches!(frame.event, InputEvent::MouseMove { .. }) && seq < self.highest_run_seq {
-            return false;
+
+            // Ordered stream (or gap now satisfied): flush any earlier deferred edges < seq first.
+            while let Some((&d_seq, _)) = self.deferred_edges.iter().next() {
+                if d_seq >= seq {
+                    break;
+                }
+                if let Some((d_frame, _)) = self.deferred_edges.remove(&d_seq) {
+                    self.commit_edge(&mut out, d_frame);
+                }
+            }
+            self.deferred_edges.remove(&seq);
+            self.commit_edge(&mut out, frame);
+            self.drain_ready_deferred(&mut out);
+        } else if matches!(frame.event, InputEvent::MouseMove { .. }) {
+            if seq <= self.highest_run_seq {
+                return out;
+            }
+            self.seen.insert(seq);
+            self.highest_run_seq = seq;
+            out.push(frame.event);
+        } else {
+            // MouseWheel: admit on both datagram and stream, deduplicated via `self.seen`.
+            self.seen.insert(seq);
+            self.highest_run_seq = self.highest_run_seq.max(seq);
+            out.push(frame.event);
         }
-        self.highest_run_seq = self.highest_run_seq.max(seq);
-        true
+        out
+    }
+
+    /// Convenience boolean wrapper around [`Self::push`] for single-event admission checks.
+    pub fn admit(&mut self, frame: &SequencedInputFrame, via_datagram: bool) -> bool {
+        !self.push(frame.clone(), via_datagram, Instant::now()).is_empty()
     }
 }
 
@@ -798,17 +957,54 @@ mod tests {
 
     #[test]
     fn test_orderer_keeps_edge_order_when_a_datagram_is_lost() {
+        let now = Instant::now();
         let mut o = InputOrderer::new();
-        // Datagram of edge 3 was lost; datagram of edge 4 arrives first and must wait.
-        assert!(!o.admit(&key(4, 3, false), true));
-        // The stream then delivers 3 and 4 in order.
-        assert!(o.admit(&key(3, 0, true), false));
-        assert!(o.admit(&key(4, 3, false), false));
-        // Late duplicate datagram of 3 is ignored.
-        assert!(!o.admit(&key(3, 0, true), true));
-        // Legacy frames always run; moves never come as datagrams.
+        // Datagram of edge 3 was lost; datagram of edge 4 arrives first and is buffered cleanly.
+        assert!(o.push(key(4, 3, false), true, now).is_empty());
+        // Once stream delivers edge 3, BOTH 3 and buffered 4 emit immediately in exact order!
+        let emitted = o.push(key(3, 0, true), false, now);
+        assert_eq!(emitted, vec![key(3, 0, true).event, key(4, 3, false).event]);
+        // Stream copy of 4 and late duplicate datagram of 3 are both deduplicated.
+        assert!(o.push(key(4, 3, false), false, now).is_empty());
+        assert!(o.push(key(3, 0, true), true, now).is_empty());
+        // Legacy unsequenced frames always run; datagram moves & wheels run once and deduplicate.
         assert!(o.admit(&key(0, 0, true), false));
-        assert!(!o.admit(&mv(9), true));
+        assert!(o.admit(&mv(9), true));
+        assert!(!o.admit(&mv(9), false));
+        let wheel = SequencedInputFrame {
+            seq: 10,
+            prev_edge_seq: 4,
+            event: InputEvent::MouseWheel {
+                delta_x: 0,
+                delta_y: 120,
+            },
+        };
+        assert!(o.admit(&wheel, true));
+        assert!(!o.admit(&wheel, false));
+    }
+
+    #[test]
+    fn test_orderer_self_heals_after_lost_edge_and_stream_reset() {
+        let t0 = Instant::now();
+        let mut o = InputOrderer::new();
+        assert_eq!(o.push(key(1, 0, true), true, t0).len(), 1);
+        // Suppose edge 2 (release) was lost on both UDP datagrams AND old UniStream died/reset.
+        // User clicks later: edge 5 (press, prev=2) and edge 6 (release, prev=5) arrive on datagrams.
+        assert!(o.push(key(5, 2, true), true, t0 + Duration::from_millis(10)).is_empty());
+        assert!(o.push(key(6, 5, false), true, t0 + Duration::from_millis(25)).is_empty());
+
+        // After EDGE_GAP_RECOVERY_TIMEOUT (60ms), flush_expired self-heals and emits 5 then 6 in order!
+        let recovered = o.flush_expired(t0 + Duration::from_millis(10) + EDGE_GAP_RECOVERY_TIMEOUT);
+        assert_eq!(
+            recovered,
+            vec![key(5, 2, true).event, key(6, 5, false).event]
+        );
+
+        // Subsequent edges (seq 7, prev=6) resume at 0ms latency immediately.
+        assert_eq!(
+            o.push(key(7, 6, true), true, t0 + Duration::from_millis(90)),
+            vec![key(7, 6, true).event]
+        );
     }
     #[test]
     fn test_sanitize_filename_blocks_traversal_and_reserved_names() {

@@ -306,23 +306,34 @@ pub async fn serve_authenticated_peer(
         if !input_enabled {
             return;
         }
+        let mut current_reader: Option<tokio::task::JoinHandle<()>> = None;
         while !stop_input_stream.load(Ordering::Relaxed) && conn_input.close_reason().is_none() {
             let Ok(mut input_rx) = conn_input.accept_uni().await else {
                 break;
             };
-            while !stop_input_stream.load(Ordering::Relaxed) {
-                match HostSession::recv_sequenced_input(&mut input_rx).await {
-                    Ok(frame) => {
-                        if stream_frame_tx.send((frame, false)).is_err() {
-                            return;
+            if let Some(prev) = current_reader.take() {
+                prev.abort();
+            }
+            let stop_inner = stop_input_stream.clone();
+            let tx_inner = stream_frame_tx.clone();
+            current_reader = Some(tokio::spawn(async move {
+                while !stop_inner.load(Ordering::Relaxed) {
+                    match HostSession::recv_sequenced_input(&mut input_rx).await {
+                        Ok(frame) => {
+                            if tx_inner.send((frame, false)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!("viewer input stream closed: {err:#}");
+                            break;
                         }
                     }
-                    Err(err) => {
-                        tracing::debug!("viewer input stream closed: {err:#}");
-                        break;
-                    }
                 }
-            }
+            }));
+        }
+        if let Some(prev) = current_reader {
+            prev.abort();
         }
     });
 
@@ -354,6 +365,8 @@ pub async fn serve_authenticated_peer(
     let stop_input = stop_flag.clone();
     let mon_input = active_monitor.clone();
     let notice_input = on_notice.clone();
+    let ctrl_tx_input_notice = ctrl_tx.clone();
+    let rt_input = tokio::runtime::Handle::current();
     let input_handle = std::thread::spawn(move || {
         if !input_enabled {
             return;
@@ -362,9 +375,33 @@ pub async fn serve_authenticated_peer(
             tracing::warn!("failed to initialize InputInjector");
             return;
         };
-        tracing::info!("Host input injector ready (dedicated OS thread, UniStream + urgent datagram)");
+        tracing::info!("Host input injector ready (dedicated OS thread, full datagram + UniStream)");
         let mut orderer = InputOrderer::new();
         let mut last_inject_warn = Instant::now() - Duration::from_secs(10);
+
+        let mut dispatch_events = |events: Vec<InputEvent>, injector: &mut InputInjector| {
+            if events.is_empty() {
+                return;
+            }
+            injector.set_monitor_index(mon_input.load(Ordering::Relaxed));
+            for ev in events {
+                if let Err(err) = injector.inject(&ev) {
+                    if last_inject_warn.elapsed() >= Duration::from_secs(4) {
+                        last_inject_warn = Instant::now();
+                        let msg = format!("{err}");
+                        tracing::warn!("SendInput failed: {msg}");
+                        let _ = notice_input.send(msg.clone());
+                        let tx_ref = ctrl_tx_input_notice.clone();
+                        rt_input.spawn(async move {
+                            let notice_msg = ControlMessage::HostNotice { text: msg };
+                            let mut guard = tx_ref.lock().await;
+                            let _ = aether_net::write_control_msg(&mut guard, &notice_msg).await;
+                        });
+                    }
+                }
+            }
+        };
+
         loop {
             if stop_input.load(Ordering::Relaxed) {
                 break;
@@ -372,41 +409,38 @@ pub async fn serve_authenticated_peer(
             let (mut item, mut via_dgram) = match input_frame_rx.recv_timeout(Duration::from_millis(50))
             {
                 Ok(pair) => pair,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let expired = orderer.flush_expired(Instant::now());
+                    dispatch_events(expired, &mut injector);
+                    continue;
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             };
-            if matches!(item.event, InputEvent::MouseMove { .. }) && !via_dgram {
+
+            // Coalesce consecutive queued MouseMove frames across both datagrams and stream so a burst
+            // of intermediate moves never lags behind the latest cursor position, while strictly
+            // flushing before any click, keystroke, or scroll event.
+            if matches!(item.event, InputEvent::MouseMove { .. }) {
                 while let Ok((next, next_dgram)) = input_frame_rx.try_recv() {
-                    if matches!(next.event, InputEvent::MouseMove { .. }) && !next_dgram {
-                        item = next;
-                        via_dgram = next_dgram;
-                    } else {
-                        if orderer.admit(&item, via_dgram) {
-                            injector.set_monitor_index(mon_input.load(Ordering::Relaxed));
-                            let _ = injector.inject(&item.event);
+                    if matches!(next.event, InputEvent::MouseMove { .. }) {
+                        if next.seq >= item.seq || item.seq == 0 {
+                            item = next;
+                            via_dgram = next_dgram;
                         }
+                    } else {
+                        let ready = orderer.push(item, via_dgram, Instant::now());
+                        dispatch_events(ready, &mut injector);
                         item = next;
                         via_dgram = next_dgram;
-                        if !matches!(item.event, InputEvent::MouseMove { .. }) || via_dgram {
+                        if !matches!(item.event, InputEvent::MouseMove { .. }) {
                             break;
                         }
                     }
                 }
             }
-            if !orderer.admit(&item, via_dgram) {
-                continue;
-            }
-            injector.set_monitor_index(mon_input.load(Ordering::Relaxed));
-            if let Err(err) = injector.inject(&item.event) {
-                if last_inject_warn.elapsed() >= Duration::from_secs(5) {
-                    last_inject_warn = Instant::now();
-                    tracing::warn!("SendInput failed: {err:#}");
-                    let _ = notice_input.send(
-                        "Input blocked (UIPI): click 'Run as Admin' on Host for elevated windows"
-                            .into(),
-                    );
-                }
-            }
+
+            let ready = orderer.push(item, via_dgram, Instant::now());
+            dispatch_events(ready, &mut injector);
         }
     });
 

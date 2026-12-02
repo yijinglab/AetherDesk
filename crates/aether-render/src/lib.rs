@@ -14,6 +14,135 @@ use winit::{
     window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId},
 };
 
+#[cfg(target_os = "windows")]
+mod win32_viewport {
+    use winit::{
+        dpi::PhysicalPosition,
+        raw_window_handle::{HasWindowHandle, RawWindowHandle},
+        window::Window,
+    };
+
+    const WM_NCDESTROY: u32 = 0x0082;
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    const SC_KEYMENU: usize = 0xF100;
+    const VIEWPORT_SUBCLASS_ID: usize = 0xAE74_E101;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct WinPoint {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    type SubclassProc = unsafe extern "system" fn(
+        hwnd: isize,
+        u_msg: u32,
+        w_param: usize,
+        l_param: isize,
+        u_id_subclass: usize,
+        dw_ref_data: usize,
+    ) -> isize;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetCursorPos(lp_point: *mut WinPoint) -> i32;
+        fn ScreenToClient(h_wnd: isize, lp_point: *mut WinPoint) -> i32;
+        fn GetClientRect(h_wnd: isize, lp_rect: *mut WinRect) -> i32;
+    }
+
+    #[link(name = "imm32")]
+    extern "system" {
+        fn ImmAssociateContext(h_wnd: isize, h_imc: isize) -> isize;
+    }
+
+    #[link(name = "comctl32")]
+    extern "system" {
+        fn SetWindowSubclass(
+            h_wnd: isize,
+            pfn_subclass: SubclassProc,
+            u_id_subclass: usize,
+            dw_ref_data: usize,
+        ) -> i32;
+        fn RemoveWindowSubclass(
+            h_wnd: isize,
+            pfn_subclass: SubclassProc,
+            u_id_subclass: usize,
+        ) -> i32;
+        fn DefSubclassProc(
+            h_wnd: isize,
+            u_msg: u32,
+            w_param: usize,
+            l_param: isize,
+        ) -> isize;
+    }
+
+    unsafe extern "system" fn viewport_subclass_proc(
+        hwnd: isize,
+        u_msg: u32,
+        w_param: usize,
+        l_param: isize,
+        _u_id_subclass: usize,
+        _dw_ref_data: usize,
+    ) -> isize {
+        if u_msg == WM_SYSCOMMAND && (w_param & 0xFFF0) == SC_KEYMENU {
+            // Suppress bare Alt / F10 system-menu activation so Win32 never enters its modal
+            // menu loop and swallows subsequent remote keyboard/mouse events.
+            return 0;
+        }
+        if u_msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, viewport_subclass_proc, VIEWPORT_SUBCLASS_ID);
+        }
+        DefSubclassProc(hwnd, u_msg, w_param, l_param)
+    }
+
+    fn window_hwnd(window: &Window) -> Option<isize> {
+        let handle = window.window_handle().ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        }
+    }
+
+    /// Detaches local IMM32 IME composition and suppresses `SC_KEYMENU` modal freezes on `window`.
+    pub fn harden_window_input(window: &Window) {
+        if let Some(hwnd) = window_hwnd(window) {
+            unsafe {
+                let _ = ImmAssociateContext(hwnd, 0);
+                let _ = SetWindowSubclass(hwnd, viewport_subclass_proc, VIEWPORT_SUBCLASS_ID, 0);
+            }
+        }
+    }
+
+    /// Queries the live OS cursor position strictly inside `window`'s client area.
+    pub fn query_client_cursor_pos(window: &Window) -> Option<PhysicalPosition<f64>> {
+        let hwnd = window_hwnd(window)?;
+        unsafe {
+            let mut pt = WinPoint::default();
+            let mut rc = WinRect::default();
+            if GetCursorPos(&mut pt) == 0
+                || ScreenToClient(hwnd, &mut pt) == 0
+                || GetClientRect(hwnd, &mut rc) == 0
+            {
+                return None;
+            }
+            if pt.x >= 0 && pt.y >= 0 && pt.x < rc.right && pt.y < rc.bottom {
+                Some(PhysicalPosition::new(f64::from(pt.x), f64::from(pt.y)))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// How the remote video picture is scaled and positioned inside the local viewport window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DisplayScaleMode {
@@ -1164,6 +1293,46 @@ impl ViewportApp {
             self.apply_scaled_cursor(event_loop);
         }
     }
+
+    /// Re-verifies whether the pointer lies inside the rendered remote picture (querying the live
+    /// Win32 client cursor position on Windows) so clicks and scroll wheels never drop on initial
+    /// window open, after `Alt+Tab` refocus, or after spurious `WM_MOUSELEAVE` notifications.
+    fn sync_cursor_inside_video(&mut self, event_loop: &ActiveEventLoop) {
+        let live_pos = self.gpu.as_ref().and_then(|gpu| {
+            #[cfg(target_os = "windows")]
+            {
+                win32_viewport::query_client_cursor_pos(&gpu.window)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = gpu;
+                self.last_cursor_pos
+            }
+        });
+        let Some(pos) = live_pos else {
+            return;
+        };
+        self.last_cursor_pos = Some(pos);
+        let Some(((nx, ny), inside)) =
+            self.gpu.as_ref().map(|g| g.map_window_pos_to_norm(pos))
+        else {
+            return;
+        };
+        if inside != self.cursor_in_video {
+            self.cursor_in_video = inside;
+            if inside {
+                self.apply_scaled_cursor(event_loop);
+            } else {
+                self.show_local_default_cursor();
+            }
+        }
+        if inside && (nx, ny) != self.last_norm_pos {
+            self.last_norm_pos = (nx, ny);
+            let _ = self
+                .input_tx
+                .send(InputEvent::MouseMove { norm_x: nx, norm_y: ny });
+        }
+    }
 }
 
 impl ApplicationHandler<ViewportEvent> for ViewportApp {
@@ -1177,12 +1346,16 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
 
         match event_loop.create_window(attrs) {
             Ok(win) => {
+                win.set_ime_allowed(false);
+                #[cfg(target_os = "windows")]
+                win32_viewport::harden_window_input(&win);
                 let win_arc = Arc::new(win);
                 match GpuVideoState::new(win_arc, self.initial_w, self.initial_h, self.scale_mode) {
                     Ok(state) => {
                         let size = state.window.inner_size();
                         self.gpu = Some(state);
                         self.report_surface_size(size);
+                        self.sync_cursor_inside_video(event_loop);
                     }
                     Err(err) => {
                         tracing::error!("failed to initialize wgpu viewport: {err:#}");
@@ -1248,6 +1421,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             }
             WindowEvent::Focused(false) => {
                 self.release_forwarded_input();
+            }
+            WindowEvent::Focused(true) => {
+                self.sync_cursor_inside_video(event_loop);
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = &mut self.gpu {
@@ -1319,26 +1495,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
             }
             WindowEvent::CursorEntered { .. } => {
-                if let Some(pos) = self.last_cursor_pos {
-                    if let Some(((nx, ny), inside)) =
-                        self.gpu.as_ref().map(|g| g.map_window_pos_to_norm(pos))
-                    {
-                        if inside != self.cursor_in_video {
-                            self.cursor_in_video = inside;
-                            if inside {
-                                self.apply_scaled_cursor(event_loop);
-                            } else {
-                                self.show_local_default_cursor();
-                            }
-                        }
-                        if inside && (nx, ny) != self.last_norm_pos {
-                            self.last_norm_pos = (nx, ny);
-                            let _ = self
-                                .input_tx
-                                .send(InputEvent::MouseMove { norm_x: nx, norm_y: ny });
-                        }
-                    }
-                }
+                self.sync_cursor_inside_video(event_loop);
             }
             WindowEvent::CursorLeft { .. } => {
                 if self.cursor_in_video {
@@ -1360,23 +1517,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     let bit = button_bit(kind);
                     if pressed {
                         if !self.cursor_in_video {
-                            if let Some(pos) = self.last_cursor_pos {
-                                if let Some(((nx, ny), inside)) =
-                                    self.gpu.as_ref().map(|g| g.map_window_pos_to_norm(pos))
-                                {
-                                    if inside {
-                                        self.cursor_in_video = true;
-                                        self.apply_scaled_cursor(event_loop);
-                                        if (nx, ny) != self.last_norm_pos {
-                                            self.last_norm_pos = (nx, ny);
-                                            let _ = self.input_tx.send(InputEvent::MouseMove {
-                                                norm_x: nx,
-                                                norm_y: ny,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
+                            self.sync_cursor_inside_video(event_loop);
                         }
                         // Clicks on the bars around the remote picture are not forwarded.
                         if !self.cursor_in_video {
@@ -1400,6 +1541,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if !self.cursor_in_video {
+                    self.sync_cursor_inside_video(event_loop);
+                }
                 if !self.cursor_in_video {
                     return;
                 }

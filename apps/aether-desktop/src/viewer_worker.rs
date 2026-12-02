@@ -659,15 +659,25 @@ async fn run_viewer_streams(
     // 2b. Dedicated reliable video UniStream receiver (isolated from BiStream #0 Pong/Cursor)
     let decode_q_rel = decode_queue.clone();
     let reliable_video_task = tokio::spawn(async move {
+        let mut active_rel_reader: Option<tokio::task::JoinHandle<()>> = None;
         while let Ok(mut rel_rx) = conn_reliable.accept_uni().await {
-            while let Ok(msg) = aether_net::read_control_msg(&mut rel_rx).await {
-                if let ControlMessage::VideoFrameReliable {
-                    frame_seq, payload, ..
-                } = msg
-                {
-                    decode_q_rel.push(frame_seq, Bytes::from(payload));
-                }
+            if let Some(prev) = active_rel_reader.take() {
+                prev.abort();
             }
+            let q_inner = decode_q_rel.clone();
+            active_rel_reader = Some(tokio::spawn(async move {
+                while let Ok(msg) = aether_net::read_control_msg(&mut rel_rx).await {
+                    if let ControlMessage::VideoFrameReliable {
+                        frame_seq, payload, ..
+                    } = msg
+                    {
+                        q_inner.push(frame_seq, Bytes::from(payload));
+                    }
+                }
+            }));
+        }
+        if let Some(prev) = active_rel_reader {
+            prev.abort();
         }
     });
 
@@ -912,6 +922,10 @@ async fn run_viewer_streams(
                 if let Some(bridge) = &clipboard {
                     bridge.apply_remote(text);
                 }
+            }
+            ControlMessage::HostNotice { text } => {
+                *transfer_note.lock() = Some((text, Instant::now()));
+                hud_notify.notify_one();
             }
             _ => {}
         }

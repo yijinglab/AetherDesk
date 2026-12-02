@@ -5,7 +5,9 @@ mod viewer_worker;
 
 use aether_capture::DesktopCapturer;
 use aether_crypto::{generate_6digit_passcode, DeviceIdentity};
-use aether_input::{enable_per_monitor_dpi_awareness, is_process_elevated, relaunch_as_admin};
+use aether_input::{
+    enable_per_monitor_dpi_awareness, is_process_elevated, relaunch_as_admin_with_args,
+};
 use aether_net::AetherNode;
 use aether_proto::format_short_code_pretty;
 use aether_signal::{build_signal_router, SignalServerState};
@@ -251,6 +253,16 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Automatically request Administrator elevation on Windows startup so Host `SendInput` never
+    // freezes due to UIPI when clicking elevated apps (Task Manager, proxies, terminals, installers).
+    // If the user declines the UAC prompt, fall through cleanly in non-admin mode without looping.
+    #[cfg(target_os = "windows")]
+    if !is_process_elevated() && !std::env::args().any(|a| a == "--no-auto-elevate") {
+        if let Ok(true) = relaunch_as_admin_with_args(&["--no-auto-elevate"]) {
+            return Ok(());
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -272,6 +284,7 @@ fn main() -> anyhow::Result<()> {
     let shared_node: Arc<RwLock<Option<AetherNode>>> = Arc::new(RwLock::new(None));
 
     let ui = MainWindow::new()?;
+    ui.set_app_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
     ui.set_is_elevated(is_process_elevated());
     ui.set_local_short_code(format_short_code_pretty(identity.short_code()).into());
     ui.set_local_passcode(active_passcode.read().as_str().into());
@@ -285,7 +298,7 @@ fn main() -> anyhow::Result<()> {
 
     // 0. Optional one-click UAC elevation so Host can inject input into Administrator windows
     ui.on_elevate_host(|| {
-        if let Ok(true) = relaunch_as_admin() {
+        if let Ok(true) = relaunch_as_admin_with_args(&["--no-auto-elevate"]) {
             std::process::exit(0);
         }
     });

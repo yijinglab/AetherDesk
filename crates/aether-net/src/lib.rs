@@ -15,7 +15,7 @@ use iroh::{
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
@@ -197,10 +197,13 @@ pub struct AetherNode {
 }
 
 fn build_quic_transport_config() -> QuicTransportConfig {
+    // Keep connection `send_window` at 2 MiB (above `MAX_CLIPBOARD_TEXT_BYTES` = 1 MiB) so clipboard
+    // sync or reliable IDR keyframes never starve stream flow-control credit, while video latency
+    // stays tightly bounded by the BDP frame credit window (`2..=12` frames).
     QuicTransportConfig::builder()
         .datagram_receive_buffer_size(Some(512 * 1024))
-        .datagram_send_buffer_size(128 * 1024)
-        .send_window(512 * 1024)
+        .datagram_send_buffer_size(256 * 1024)
+        .send_window(2 * 1024 * 1024)
         .initial_rtt(Duration::from_millis(8))
         .keep_alive_interval(Duration::from_secs(3))
         .build()
@@ -1135,28 +1138,149 @@ pub async fn read_file_frame(rx: &mut RecvStream) -> anyhow::Result<FileTransfer
     Ok(FileTransferFrame::decode_payload(&payload)?)
 }
 
-/// Sends peripheral input over two paths. Every event goes on the reliable UniStream with a
-/// sequence number; button and key edges are also sent as an unreliable QUIC datagram so they reach
-/// the Host without waiting behind stream retransmissions. The Host's `InputOrderer` runs each
-/// edge once, in the original order, and drops mouse moves the early edge has overtaken.
+/// Sends peripheral input over two non-blocking paths:
+/// 1. **Primary real-time path (QUIC Datagram)**: Every `MouseMove`, `MouseWheel`, `MouseButton`,
+///    and `KeyScanCode` is immediately sent as an unreliable QUIC datagram (zero head-of-line
+///    blocking), with a 2nd redundant datagram emitted 12ms later for button/key edges.
+/// 2. **Reliable backup path (Decoupled QUIC UniStream)**: Frames are queued onto a background
+///    writer bounded by a strict `250ms` write timeout. If the stream ever stalls (flow-control
+///    credit exhaustion, NAT rebind, or path migration), it immediately calls `reset()` to free
+///    send-window bytes and opens a fresh `UniStream` without ever blocking the caller.
 pub struct DualPathInputSender {
     conn: Connection,
-    stream: SendStream,
+    stream_tx: tokio::sync::mpsc::Sender<Bytes>,
+    retry_tx: tokio::sync::mpsc::Sender<Bytes>,
     next_seq: u32,
     last_edge_seq: u32,
+    stream_task: tokio::task::JoinHandle<()>,
+    retry_task: tokio::task::JoinHandle<()>,
 }
 
 impl DualPathInputSender {
     pub fn new(conn: Connection, stream: SendStream) -> Self {
+        const STREAM_QUEUE_CAP: usize = 256;
+        const STREAM_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+        const STREAM_REOPEN_TIMEOUT: Duration = Duration::from_millis(500);
+        const EDGE_RETRY_DELAY: Duration = Duration::from_millis(12);
+
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel::<Bytes>(STREAM_QUEUE_CAP);
+        let (retry_tx, mut retry_rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+
+        let conn_stream = conn.clone();
+        let stream_task = tokio::spawn(async move {
+            let mut current: Option<SendStream> = Some(stream);
+            while let Some(framed) = stream_rx.recv().await {
+                if conn_stream.close_reason().is_some() {
+                    break;
+                }
+                if current.is_none() {
+                    match tokio::time::timeout(STREAM_REOPEN_TIMEOUT, conn_stream.open_uni()).await
+                    {
+                        Ok(Ok(s)) => {
+                            let _ = s.set_priority(30);
+                            current = Some(s);
+                        }
+                        _ => continue,
+                    }
+                }
+                let ok = if let Some(ref mut s) = current {
+                    matches!(
+                        tokio::time::timeout(STREAM_WRITE_TIMEOUT, s.write_all(&framed)).await,
+                        Ok(Ok(()))
+                    )
+                } else {
+                    false
+                };
+                if !ok {
+                    if let Some(mut dead) = current.take() {
+                        let _ = dead.reset(1u32.into());
+                    }
+                    if conn_stream.close_reason().is_some() {
+                        break;
+                    }
+                    tracing::warn!("input UniStream stalled or closed; resetting and reopening");
+                    if let Ok(Ok(mut replacement)) =
+                        tokio::time::timeout(STREAM_REOPEN_TIMEOUT, conn_stream.open_uni()).await
+                    {
+                        let _ = replacement.set_priority(30);
+                        if matches!(
+                            tokio::time::timeout(
+                                STREAM_WRITE_TIMEOUT,
+                                replacement.write_all(&framed),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            current = Some(replacement);
+                        } else {
+                            let _ = replacement.reset(1u32.into());
+                        }
+                    }
+                }
+            }
+        });
+
+        let conn_retry = conn.clone();
+        let retry_task = tokio::spawn(async move {
+            let mut pending: VecDeque<(tokio::time::Instant, Bytes)> = VecDeque::with_capacity(16);
+            loop {
+                if conn_retry.close_reason().is_some() {
+                    break;
+                }
+                if let Some(&(deadline, _)) = pending.front() {
+                    tokio::select! {
+                        maybe_dgram = retry_rx.recv() => {
+                            match maybe_dgram {
+                                Some(dgram) => {
+                                    if pending.len() >= 16 {
+                                        pending.pop_front();
+                                    }
+                                    pending.push_back((tokio::time::Instant::now() + EDGE_RETRY_DELAY, dgram));
+                                }
+                                None => break,
+                            }
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {
+                            while let Some(&(due, _)) = pending.front() {
+                                if due <= tokio::time::Instant::now() {
+                                    if let Some((_, dgram)) = pending.pop_front() {
+                                        let _ = conn_retry.send_datagram(dgram);
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    match retry_rx.recv().await {
+                        Some(dgram) => {
+                            pending
+                                .push_back((tokio::time::Instant::now() + EDGE_RETRY_DELAY, dgram));
+                        }
+                        None => break,
+                    }
+                }
+            }
+        });
+
         Self {
             conn,
-            stream,
+            stream_tx,
+            retry_tx,
             next_seq: 1,
             last_edge_seq: 0,
+            stream_task,
+            retry_task,
         }
     }
 
     pub async fn send(&mut self, event: InputEvent) -> anyhow::Result<()> {
+        if self.conn.close_reason().is_some() {
+            anyhow::bail!("input connection closed");
+        }
+        let is_edge = event.is_urgent_edge();
+        let is_move = matches!(event, InputEvent::MouseMove { .. });
         let frame = SequencedInputFrame {
             seq: self.next_seq,
             prev_edge_seq: self.last_edge_seq,
@@ -1164,24 +1288,32 @@ impl DualPathInputSender {
         };
         // Sequence 0 is reserved for legacy unsequenced frames.
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
-        if frame.event.is_urgent_edge() {
+        if is_edge {
             self.last_edge_seq = frame.seq;
-            if let Ok(dgram) = frame.encode_urgent_datagram() {
-                let _ = self.conn.send_datagram(dgram);
+        }
+
+        // 1. Primary path: immediate zero-HoL QUIC datagram for ALL input events (+ 12ms retry on edges).
+        if let Ok(dgram) = frame.encode_urgent_datagram() {
+            let _ = self.conn.send_datagram(dgram.clone());
+            if is_edge {
+                let _ = self.retry_tx.try_send(dgram);
             }
         }
+
+        // 2. Backup path: non-blocking enqueue onto timeout-guarded UniStream writer (reserving 64 slots
+        //    so high-rate MouseMove bursts can never crowd out clicks, keystrokes, or scroll wheels).
         let framed = frame.encode_stream()?;
-        if let Err(first_err) = self.stream.write_all(&framed).await {
-            if self.conn.close_reason().is_some() {
-                return Err(first_err.into());
-            }
-            tracing::warn!("input stream write failed ({first_err}); reopening input UniStream");
-            let mut replacement = self.conn.open_uni().await?;
-            let _ = replacement.set_priority(30);
-            replacement.write_all(&framed).await?;
-            self.stream = replacement;
+        if !is_move || self.stream_tx.capacity() > 64 {
+            let _ = self.stream_tx.try_send(framed);
         }
         Ok(())
+    }
+}
+
+impl Drop for DualPathInputSender {
+    fn drop(&mut self) {
+        self.stream_task.abort();
+        self.retry_task.abort();
     }
 }
 
@@ -1721,5 +1853,212 @@ mod tests {
             .await
             .expect("host task timed out")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_dual_path_input_survives_dead_stream_without_stalling() {
+        use aether_proto::{InputOrderer, MouseButtonKind};
+
+        let host_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let viewer_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let host = AetherNode::bind_direct_only_for_test(host_id).await.unwrap();
+        let viewer = AetherNode::bind_direct_only_for_test(viewer_id)
+            .await
+            .unwrap();
+        wait_for_bound_addrs(&host).await;
+
+        let ticket = host.export_direct_ticket();
+        let pass = Arc::new(RwLock::new("888999".to_string()));
+        let host_accept = {
+            let host = host.clone();
+            let pass = pass.clone();
+            tokio::spawn(async move {
+                host.accept_host_session(pass, 1920, 1080, 1)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            })
+        };
+
+        let vs = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&ticket, "888999"),
+        )
+        .await
+        .expect("viewer connect timed out")
+        .expect("viewer connect should succeed");
+        let hs = host_accept.await.unwrap();
+
+        let (frame_tx, mut frame_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(SequencedInputFrame, bool)>();
+        let conn_dgram = hs.conn.clone();
+        let dgram_tx = frame_tx.clone();
+        let dgram_reader = tokio::spawn(async move {
+            while let Ok(d) = ViewerSession::next_datagram(&conn_dgram).await {
+                if let IncomingDatagram::UrgentInput(f) = d {
+                    if dgram_tx.send((f, true)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let conn_uni = hs.conn.clone();
+        let uni_reader = tokio::spawn(async move {
+            // Read just one frame on the first UniStream, then abort it with STOP_SENDING and stop
+            // draining any subsequent stream to simulate a broken/stalled stream mid-session!
+            if let Ok(mut rx) = conn_uni.accept_uni().await {
+                if let Ok(f) = HostSession::recv_sequenced_input(&mut rx).await {
+                    let _ = frame_tx.send((f, false));
+                }
+                let _ = rx.stop(1u32.into());
+            }
+        });
+
+        let mut sender = DualPathInputSender::new(vs.conn.clone(), vs.input_tx);
+
+        // Send initial move + click, wait briefly for STOP_SENDING to hit, then send moves + wheel + click + key.
+        tokio::time::timeout(Duration::from_millis(500), async {
+            sender
+                .send(InputEvent::MouseMove {
+                    norm_x: 1000,
+                    norm_y: 2000,
+                })
+                .await
+                .unwrap();
+            sender
+                .send(InputEvent::MouseButton {
+                    button: MouseButtonKind::Left,
+                    pressed: true,
+                    norm_x: 1000,
+                    norm_y: 2000,
+                })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            sender
+                .send(InputEvent::MouseMove {
+                    norm_x: 5000,
+                    norm_y: 6000,
+                })
+                .await
+                .unwrap();
+            sender
+                .send(InputEvent::MouseWheel {
+                    delta_x: 0,
+                    delta_y: 120,
+                })
+                .await
+                .unwrap();
+            sender
+                .send(InputEvent::MouseButton {
+                    button: MouseButtonKind::Left,
+                    pressed: false,
+                    norm_x: 5000,
+                    norm_y: 6000,
+                })
+                .await
+                .unwrap();
+            sender
+                .send(InputEvent::KeyScanCode {
+                    scan_code: 0x1E,
+                    extended: false,
+                    pressed: true,
+                })
+                .await
+                .unwrap();
+            sender
+                .send(InputEvent::KeyScanCode {
+                    scan_code: 0x1E,
+                    extended: false,
+                    pressed: false,
+                })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            sender
+                .send(InputEvent::MouseMove {
+                    norm_x: 9000,
+                    norm_y: 9000,
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("DualPathInputSender::send must never hang when UniStream stalls or resets");
+
+        let mut orderer = InputOrderer::new();
+        let mut admitted: Vec<InputEvent> = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(30), frame_rx.recv()).await {
+                Ok(Some((f, via_dgram))) => {
+                    admitted.extend(orderer.push(f, via_dgram, Instant::now()));
+                }
+                _ => {
+                    admitted.extend(orderer.flush_expired(Instant::now()));
+                    let has_final_move = admitted.iter().any(|e| {
+                        matches!(
+                            e,
+                            InputEvent::MouseMove {
+                                norm_x: 9000,
+                                norm_y: 9000
+                            }
+                        )
+                    });
+                    let buttons = admitted
+                        .iter()
+                        .filter(|e| matches!(e, InputEvent::MouseButton { .. }))
+                        .count();
+                    let keys = admitted
+                        .iter()
+                        .filter(|e| matches!(e, InputEvent::KeyScanCode { .. }))
+                        .count();
+                    if has_final_move && buttons >= 2 && keys >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        assert!(
+            admitted.iter().any(|e| matches!(
+                e,
+                InputEvent::MouseMove {
+                    norm_x: 9000,
+                    norm_y: 9000
+                }
+            )),
+            "expected post-stall MouseMove to arrive via datagram/stream, got {admitted:?}"
+        );
+        assert_eq!(
+            admitted
+                .iter()
+                .filter(|e| matches!(e, InputEvent::MouseWheel { delta_y: 120, .. }))
+                .count(),
+            1,
+            "expected MouseWheel to execute exactly once, got {admitted:?}"
+        );
+        assert_eq!(
+            admitted
+                .iter()
+                .filter(|e| matches!(e, InputEvent::MouseButton { .. }))
+                .count(),
+            2,
+            "expected press+release once each without deadlock, got {admitted:?}"
+        );
+        assert_eq!(
+            admitted
+                .iter()
+                .filter(|e| matches!(e, InputEvent::KeyScanCode { .. }))
+                .count(),
+            2,
+            "expected key down+up once each without deadlock, got {admitted:?}"
+        );
+
+        dgram_reader.abort();
+        uni_reader.abort();
+        vs.conn.close(0u32.into(), b"done");
+        hs.conn.close(0u32.into(), b"done");
     }
 }

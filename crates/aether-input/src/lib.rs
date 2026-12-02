@@ -30,6 +30,12 @@ pub fn is_process_elevated() -> bool {
 /// Relaunches the current executable with the Windows UAC elevation prompt (`runas`) so `SendInput`
 /// can interact with Administrator windows (Task Manager, elevated terminals, installers).
 pub fn relaunch_as_admin() -> anyhow::Result<bool> {
+    relaunch_as_admin_with_args(&[])
+}
+
+/// Relaunches the current executable via UAC `runas` with explicit command-line arguments
+/// (e.g. `["--no-auto-elevate"]` so a user-declined prompt never loops on startup).
+pub fn relaunch_as_admin_with_args(args: &[&str]) -> anyhow::Result<bool> {
     #[cfg(target_os = "windows")]
     unsafe {
         use std::os::windows::ffi::OsStrExt;
@@ -47,12 +53,22 @@ pub fn relaunch_as_admin() -> anyhow::Result<bool> {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        let joined = args.join(" ");
+        let params_w: Vec<u16> = std::ffi::OsStr::new(&joined)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let params_ptr = if joined.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(params_w.as_ptr())
+        };
 
         let hinst = ShellExecuteW(
             None,
             PCWSTR(verb_w.as_ptr()),
             PCWSTR(file_w.as_ptr()),
-            PCWSTR::null(),
+            params_ptr,
             PCWSTR::null(),
             SW_SHOWNORMAL,
         );
@@ -60,6 +76,7 @@ pub fn relaunch_as_admin() -> anyhow::Result<bool> {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = args;
         Ok(false)
     }
 }
@@ -416,14 +433,62 @@ mod win_imp {
         }
     }
 
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
+        fn SetThreadDesktop(h_desktop: isize) -> i32;
+        fn CloseDesktop(h_desktop: isize) -> i32;
+    }
+
+    static ATTACHED_HDESK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+    /// Re-binds the dedicated windowless injector thread to the currently active Windows input
+    /// desktop (e.g. after returning from UAC Secure Desktop or Lock Screen).
+    fn sync_thread_to_input_desktop() -> bool {
+        const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
+        const DESKTOP_SWITCH_AND_IO: u32 = 0x01FF;
+        unsafe {
+            let mut hdesk = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
+            if hdesk == 0 {
+                hdesk = OpenInputDesktop(0, 0, DESKTOP_SWITCH_AND_IO);
+            }
+            if hdesk == 0 {
+                return false;
+            }
+            if SetThreadDesktop(hdesk) != 0 {
+                let prev =
+                    ATTACHED_HDESK.swap(hdesk, std::sync::atomic::Ordering::AcqRel);
+                if prev != 0 && prev != hdesk {
+                    let _ = CloseDesktop(prev);
+                }
+                true
+            } else {
+                let _ = CloseDesktop(hdesk);
+                false
+            }
+        }
+    }
+
     fn send_inputs(inputs: &[INPUT]) -> anyhow::Result<()> {
         unsafe {
-            let sent = SendInput(inputs, size_of::<INPUT>() as i32);
+            let mut sent = SendInput(inputs, size_of::<INPUT>() as i32);
+            if sent == 0 && sync_thread_to_input_desktop() {
+                sent = SendInput(inputs, size_of::<INPUT>() as i32);
+            }
             if sent == 0 {
-                tracing::debug!(
-                    "SendInput blocked by UIPI (run Host as Administrator to control elevated windows)"
-                );
-                anyhow::bail!("SendInput blocked by UIPI");
+                if !super::is_process_elevated() {
+                    tracing::debug!(
+                        "SendInput blocked by UIPI (run Host as Administrator to control elevated windows)"
+                    );
+                    anyhow::bail!(
+                        "Input blocked (UIPI): foreground window is Admin — run Host as Admin"
+                    );
+                } else {
+                    tracing::debug!("SendInput blocked by Secure Desktop (UAC or Lock Screen)");
+                    anyhow::bail!(
+                        "Input paused: Windows UAC prompt or Lock Screen is active on Host"
+                    );
+                }
             }
         }
         Ok(())
