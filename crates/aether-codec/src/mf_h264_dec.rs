@@ -80,7 +80,14 @@ impl MfH264Decoder {
     /// on some Windows editions). Cached for the process lifetime.
     pub fn hevc_available() -> bool {
         static AVAILABLE: OnceLock<bool> = OnceLock::new();
-        *AVAILABLE.get_or_init(|| Self::new(VideoCodec::Hevc).is_ok())
+        *AVAILABLE.get_or_init(|| {
+            // Probe on a dedicated thread: `MfH264Decoder::new` calls CoInitializeEx(MTA). If the
+            // caller is the winit main thread, winit's later OleInitialize (drag-and-drop) fails
+            // with RPC_E_CHANGED_MODE and panics, aborting the viewer process.
+            std::thread::spawn(|| Self::new(VideoCodec::Hevc).is_ok())
+                .join()
+                .unwrap_or(false)
+        })
     }
 
     pub fn new(codec: VideoCodec) -> Result<Self, String> {

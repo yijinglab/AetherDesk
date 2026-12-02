@@ -239,13 +239,21 @@ pub fn spawn_remote_viewer_process(
             }
             Ok(out) => {
                 let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                let summary: String = err_txt
-                    .lines()
-                    .last()
-                    .unwrap_or("viewer exited with error")
-                    .chars()
-                    .take(80)
-                    .collect();
+                let lines: Vec<&str> = err_txt.lines().collect();
+                // Rust panic output: "thread '..' panicked at file:line:col:" then the message.
+                let summary_line = lines
+                    .iter()
+                    .position(|l| l.contains("panicked at"))
+                    .and_then(|i| lines.get(i + 1).copied())
+                    .or_else(|| {
+                        lines
+                            .iter()
+                            .rev()
+                            .copied()
+                            .find(|l| !l.trim().is_empty() && !l.starts_with("note:"))
+                    })
+                    .unwrap_or("viewer exited with error");
+                let summary: String = summary_line.trim().chars().take(160).collect();
                 on_status(format!("Session error: {summary}"));
             }
             Err(err) => {
