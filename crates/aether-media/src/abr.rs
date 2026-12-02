@@ -267,11 +267,13 @@ impl AbrController {
             self.current_bitrate_kbps = effective_max_bitrate;
         }
 
-        // 2. Dynamic FEC redundancy scaling
+        // 2. Dynamic FEC redundancy scaling. Direct links get a 15% floor (Wi-Fi bursts and
+        //    1Gbps->Wi-Fi rate steps routinely lose 2-3 adjacent shards), relay 8%.
+        let fec_floor = if is_direct { 0.15 } else { 0.08 };
         let fec_redundancy_ratio = if loss_rate_permille <= 5 {
-            0.06
+            fec_floor
         } else if loss_rate_permille <= 120 {
-            (loss_ratio * 1.65).clamp(0.10, 0.30)
+            (loss_ratio * 1.65).clamp(fec_floor.max(0.10), 0.30)
         } else {
             0.35
         };

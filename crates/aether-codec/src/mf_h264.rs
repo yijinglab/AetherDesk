@@ -360,7 +360,9 @@ impl MfH264Encoder {
             let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
             let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
             let _ = api.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &VARIANT::from(1u32));
-            let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps * 2));
+            // Do not insert periodic IDR keyframes: they cause a bitrate spike + mosaic pulse
+            // every GOP. Keyframes are emitted only on explicit request (PLI / scene change).
+            let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(u32::MAX));
         }
 
         let matrix = if bt709 {

@@ -591,6 +591,10 @@ pub async fn serve_authenticated_peer(
             let mut reported_backend = String::new();
             let mut frame_seq = 1u32;
             let mut last_frame_sent = Instant::now();
+            // Absolute-deadline frame pacing. Measuring the interval from the previous encode
+            // completion accumulates capture+encode time into the period, so a 60fps target
+            // actually ran at ~46-51fps and DXGI frames were repeatedly overwritten.
+            let mut next_due = Instant::now();
             let mut last_yuv444_frame: Option<CapturedDesktopFrame> = None;
             let mut tail_flush_remaining: u8 = 0;
             let mut last_flush_at = Instant::now();
@@ -605,9 +609,14 @@ pub async fn serve_authenticated_peer(
                     1_000_000 / u64::from(state_snap.decision.max_fps.max(15)),
                 );
                 if frame_seq > 1 {
-                    let elapsed = last_frame_sent.elapsed();
-                    if elapsed < min_interval {
-                        let rem = min_interval - elapsed;
+                    let now = Instant::now();
+                    // Allow a 1/8-frame early margin so a DXGI frame that arrives slightly ahead
+                    // of the deadline is not pushed a whole interval later.
+                    let gate = next_due
+                        .checked_sub(min_interval / 8)
+                        .unwrap_or(next_due);
+                    if now < gate {
+                        let rem = gate - now;
                         if rem > Duration::from_millis(2) {
                             std::thread::sleep(rem.min(Duration::from_millis(2)));
                         } else {
@@ -783,6 +792,12 @@ pub async fn serve_authenticated_peer(
                 let seq = frame_seq;
                 frame_seq = frame_seq.wrapping_add(1);
                 last_frame_sent = Instant::now();
+                next_due = if next_due + min_interval < last_frame_sent {
+                    // More than one frame behind: resync instead of bursting to catch up.
+                    last_frame_sent
+                } else {
+                    next_due + min_interval
+                };
 
                 {
                     let mut times = sent_times_enc.lock();
@@ -826,7 +841,11 @@ pub async fn serve_authenticated_peer(
                         encoded.is_yuv444,
                         is_synthetic,
                         max_dgram,
-                        fec_ratio,
+                        if encoded.is_keyframe {
+                            fec_ratio.max(0.25)
+                        } else {
+                            fec_ratio
+                        },
                     )?;
                     // Never let quinn evict the oldest queued shards: if the send buffer cannot
                     // hold this whole frame, drop it here (the receiver's loss feedback then drives

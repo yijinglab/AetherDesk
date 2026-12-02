@@ -836,7 +836,7 @@ async fn run_viewer_streams(
             })
             .await;
 
-        const MOVE_MIN_INTERVAL: Duration = Duration::from_millis(8);
+        const MOVE_MIN_INTERVAL: Duration = Duration::from_millis(1);
         let mut last_move_sent = Instant::now() - MOVE_MIN_INTERVAL;
         let mut pending_move: Option<InputEvent> = None;
 
