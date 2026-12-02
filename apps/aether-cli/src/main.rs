@@ -663,9 +663,9 @@ async fn drive_viewer_network(
                     let timeout = if last_decoded_seq == 0 {
                         Duration::from_millis(2_000)
                     } else if is_direct {
-                        Duration::from_millis(60)
+                        Duration::from_millis(8)
                     } else {
-                        Duration::from_millis(150)
+                        Duration::from_millis(40)
                     };
                     if queued_at.elapsed() >= timeout {
                         let max_pending = pending.keys().next_back().copied().unwrap_or(oldest_seq);

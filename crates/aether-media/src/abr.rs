@@ -227,11 +227,11 @@ impl AbrController {
                 .map_or(true, |t| t.elapsed() >= RAMP_COOLDOWN);
 
         let severe_congestion =
-            queuing_delay_us > 15_000 || loss_rate_permille > 35 || rtt_inflation_us > 25_000;
+            queuing_delay_us > 25_000 || loss_rate_permille > 35 || rtt_inflation_us > 25_000;
         let moderate_congestion =
-            queuing_delay_us > 6_000 || loss_rate_permille > 10 || rtt_inflation_us > 10_000;
+            queuing_delay_us > 10_000 || loss_rate_permille > 10 || rtt_inflation_us > 10_000;
         let clean_link =
-            queuing_delay_us < 3_000 && loss_rate_permille < 3 && rtt_inflation_us < 5_000;
+            queuing_delay_us < 4_000 && loss_rate_permille < 3 && rtt_inflation_us < 5_000;
 
         if severe_congestion || moderate_congestion {
             self.congested_streak = self.congested_streak.saturating_add(1);
@@ -290,7 +290,7 @@ impl AbrController {
             .max(self.min_fps);
 
             let fps_congested =
-                rtt_inflation_us > 20_000 || loss_rate_permille > 25 || queuing_delay_us > 12_000;
+                rtt_inflation_us > 20_000 || loss_rate_permille > 25 || queuing_delay_us > 18_000;
             if fps_congested {
                 let can_down = self
                     .last_fps_down_at

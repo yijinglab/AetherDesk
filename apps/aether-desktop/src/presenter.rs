@@ -18,8 +18,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Threshold above which burst frames ride the flow-controlled QUIC video UniStream instead of UDP datagrams.
-const RELIABLE_FRAME_THRESHOLD_BYTES: usize = 256 * 1024;
 /// Minimum and maximum unacknowledged frames in flight when computing Bandwidth-Delay Product (BDP) window.
 /// The floor must stay at 4: on a LAN the QUIC RTT is ~1-2ms, so a 2-frame window leaves no room
 /// for decode jitter and turns any single lost frame into a full pipeline stall.
@@ -154,15 +152,6 @@ pub async fn serve_authenticated_peer(
     let conn = session.conn.clone();
     let granted_caps = session.granted_caps;
     let ctrl_tx = Arc::new(tokio::sync::Mutex::new(session.ctrl_tx));
-    let video_reliable_stream = match conn.open_uni().await {
-        Ok(s) => {
-            // Keep reliable IDR/large video frames below control (20) and input (15).
-            let _ = s.set_priority(0);
-            Some(s)
-        }
-        Err(_) => None,
-    };
-    let video_reliable_tx = Arc::new(tokio::sync::Mutex::new(video_reliable_stream));
     let frame_sent_times = Arc::new(Mutex::new(VecDeque::<(u32, Instant)>::with_capacity(64)));
 
     // 0. Two-way text clipboard sync. Local changes are forwarded on BiStream #0 by a small task
@@ -616,7 +605,6 @@ pub async fn serve_authenticated_peer(
     // 3b. H.264 / YUV444 Encoder + Credit-Paced Sender Thread (video never blocks BiStream #0 Pong/Cursor!)
     let stop_enc = stop_flag.clone();
     let ctrl_tx_fallback = ctrl_tx.clone();
-    let rel_tx_sender = video_reliable_tx.clone();
     let sent_times_enc = frame_sent_times.clone();
     let conn_enc = conn.clone();
     let rt_enc = tokio::runtime::Handle::current();
@@ -865,94 +853,82 @@ pub async fn serve_authenticated_peer(
                     times.push_back((seq, last_frame_sent));
                 }
 
-                if seq == 1 || encoded.payload.len() > RELIABLE_FRAME_THRESHOLD_BYTES {
-                    let msg = ControlMessage::VideoFrameReliable {
-                        frame_seq: seq,
-                        capture_ts_us: ts_us,
-                        payload: encoded.payload.to_vec(),
-                    };
-                    let rel_ref = rel_tx_sender.clone();
-                    let fb_ref = ctrl_tx_fallback.clone();
-                    let send_ok = rt_enc.block_on(async move {
-                        let mut rel_guard = rel_ref.lock().await;
-                        if let Some(stream) = rel_guard.as_mut() {
-                            aether_net::write_control_msg(stream, &msg).await.is_ok()
-                        } else {
-                            let mut ctrl_guard = fb_ref.lock().await;
-                            aether_net::write_control_msg(&mut ctrl_guard, &msg)
-                                .await
-                                .is_ok()
+                // All video rides unreliable datagrams + FEC. A reliable stream would add
+                // head-of-line blocking and reorder against the datagram path; FEC recovers
+                // losses without a retransmit round trip.
+                let max_dgram = conn_enc.max_datagram_size().unwrap_or(1200);
+                let datagrams = packetize_frame_with_fec(
+                    &encoded.payload,
+                    1,
+                    seq,
+                    ts_us,
+                    encoded.is_keyframe,
+                    encoded.is_yuv444,
+                    is_synthetic,
+                    max_dgram,
+                    if encoded.is_keyframe {
+                        fec_ratio.max(0.25)
+                    } else {
+                        fec_ratio
+                    },
+                )?;
+                // Never let quinn evict the oldest queued shards: if the send buffer cannot
+                // hold this whole frame, drop it here (the receiver's loss feedback then drives
+                // ABR down) instead of losing an arbitrary middle shard.
+                let send_frame = |dgrams: &[bytes::Bytes]| -> bool {
+                    for dgram in dgrams {
+                        if conn_enc.datagram_send_buffer_space() < dgram.len() {
+                            return false;
                         }
-                    });
-                    if !send_ok {
-                        break;
+                        if let Err(err) = conn_enc.send_datagram(dgram.clone()) {
+                            tracing::debug!("video datagram send failed: {err:#}");
+                            return false;
+                        }
                     }
-                } else {
-                    // Re-read the path MTU every frame: it changes across Direct/Relay migration.
-                    let max_dgram = conn_enc.max_datagram_size().unwrap_or(1200);
-                    let datagrams = packetize_frame_with_fec(
-                        &encoded.payload,
-                        1,
-                        seq,
-                        ts_us,
-                        encoded.is_keyframe,
-                        encoded.is_yuv444,
-                        is_synthetic,
-                        max_dgram,
-                        if encoded.is_keyframe {
-                            fec_ratio.max(0.25)
-                        } else {
-                            fec_ratio
-                        },
-                    )?;
-                    // Never let quinn evict the oldest queued shards: if the send buffer cannot
-                    // hold this whole frame, drop it here (the receiver's loss feedback then drives
-                    // ABR down) instead of losing an arbitrary middle shard.
-                    let send_frame = |dgrams: &[bytes::Bytes]| -> bool {
-                        for dgram in dgrams {
-                            if conn_enc.datagram_send_buffer_space() < dgram.len() {
-                                return false;
-                            }
-                            if let Err(err) = conn_enc.send_datagram(dgram.clone()) {
-                                tracing::debug!("video datagram send failed: {err:#}");
-                                return false;
-                            }
-                        }
-                        true
-                    };
-                    let mut frame_dropped = false;
-                    // Sunshine-style micro-pacing: spread multi-packet bursts cleanly over a small
-                    // fraction of the frame interval so routers/NATs do not queue-spike or drop.
-                    if datagrams.len() > 6 {
-                        let chunks: Vec<&[bytes::Bytes]> = datagrams.chunks(4).collect();
-                        let num_chunks = chunks.len().max(1) as u32;
-                        let pace_window = (min_interval / 3).min(Duration::from_millis(4));
-                        let step = pace_window / num_chunks;
-                        let burst_start = Instant::now();
-                        for (idx, chunk) in chunks.into_iter().enumerate() {
-                            if idx > 0 && !step.is_zero() {
-                                let target_at = burst_start + step * (idx as u32);
-                                while Instant::now() < target_at {
-                                    std::hint::spin_loop();
-                                    std::thread::yield_now();
-                                }
-                            }
-                            if !send_frame(chunk) {
-                                frame_dropped = true;
-                                break;
-                            }
-                        }
-                    } else if !send_frame(&datagrams) {
-                        frame_dropped = true;
+                    true
+                };
+                let mut frame_dropped = false;
+                if datagrams.len() > 6 {
+                    let total_bytes: usize = datagrams.iter().map(|d| d.len()).sum();
+                    let bitrate_bps = u64::from(state_snap.decision.target_bitrate_kbps) * 1_000;
+                    // Pace at ~1.5x the target rate: fast enough for LAN, slow enough that a
+                    // 1Gbps sender does not dump a whole frame into a Wi-Fi AP queue at once.
+                    let pace_window = if bitrate_bps > 0 {
+                        Duration::from_secs_f64(
+                            (total_bytes as f64 * 8.0) / (bitrate_bps as f64 * 1.5),
+                        )
+                    } else {
+                        Duration::ZERO
                     }
-                    if frame_dropped {
-                        local_drop_count += 1;
-                        if last_drop_warn.elapsed() >= Duration::from_secs(2) {
-                            last_drop_warn = Instant::now();
-                            tracing::warn!(
-                                "dropped {local_drop_count} video frame(s): QUIC datagram send buffer full"
-                            );
+                    .min(min_interval)
+                    .min(Duration::from_millis(12));
+                    let chunks: Vec<&[bytes::Bytes]> = datagrams.chunks(4).collect();
+                    let num_chunks = chunks.len().max(1) as u32;
+                    let step = pace_window / num_chunks;
+                    let burst_start = Instant::now();
+                    for (idx, chunk) in chunks.into_iter().enumerate() {
+                        if idx > 0 && !step.is_zero() {
+                            let target_at = burst_start + step * (idx as u32);
+                            while Instant::now() < target_at {
+                                std::hint::spin_loop();
+                                std::thread::yield_now();
+                            }
                         }
+                        if !send_frame(chunk) {
+                            frame_dropped = true;
+                            break;
+                        }
+                    }
+                } else if !send_frame(&datagrams) {
+                    frame_dropped = true;
+                }
+                if frame_dropped {
+                    local_drop_count += 1;
+                    if last_drop_warn.elapsed() >= Duration::from_secs(2) {
+                        last_drop_warn = Instant::now();
+                        tracing::warn!(
+                            "dropped {local_drop_count} video frame(s): QUIC datagram send buffer full"
+                        );
                     }
                 }
 
