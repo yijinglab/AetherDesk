@@ -453,9 +453,11 @@ impl AetherNode {
         Self::bind_internal(identity, signal_server_url, custom_relay_url, false).await
     }
 
-    /// Binds a Viewer-side endpoint. With no custom relay the regional n0 relays serve only as a
-    /// hole-punching rendezvous (P2P); with a custom relay, internet sessions are routed through it
-    /// while same-LAN sessions still connect directly (see [`Self::connect_viewer`]).
+    /// Binds a Viewer-side endpoint. Relays (default n0 or a configured custom relay) act only as a
+    /// Happy-Eyeballs rendezvous: the connection comes up on the relay first for an instant first
+    /// frame, then iroh's QUIC NAT traversal plus the UPnP/NAT-PMP/PCP port mapping punch a direct
+    /// path and the stream migrates to P2P automatically. Set `AETHER_FORCE_RELAY=1` to stay on the
+    /// relay and never hole-punch.
     pub async fn bind_viewer(
         identity: Arc<DeviceIdentity>,
         signal_server_url: Option<String>,
@@ -900,56 +902,53 @@ impl AetherNode {
 
         let host_pubkey: [u8; 32] = *endpoint_addr.id.as_bytes();
         let host_relay_url: Option<RelayUrl> = endpoint_addr.relay_urls().next().cloned();
-        let has_custom_relay = !self.custom_relays.read().is_empty();
-        // A self-hosted relay on either side means "route internet traffic through the relay".
-        let host_relay_is_custom = host_relay_url
-            .as_ref()
-            .is_some_and(|u| !default_prod_relays().iter().any(|c| &c.url == u));
-        let relay_forced = has_custom_relay || host_relay_is_custom;
-
-        let local_addrs = self.local_ip_addrs().await;
         let host_candidates = public_candidate_summary(endpoint_addr.ip_addrs().copied());
 
-        let (conn, keepalive_endpoint) = if !relay_forced {
-            let lan_reachable = endpoint_addr
-                .ip_addrs()
-                .any(|remote| local_addrs.iter().any(|l| same_lan(l, remote)));
-            if !lan_reachable {
-                // Hole punching exchanges each side's public (reflexive) address, which the
-                // endpoint learns from its relay's address discovery a moment after bind. Dialing
-                // immediately after bind (as before) raced that discovery, so the candidate
-                // exchange had no public address and the session stayed on the relay. Wait until
-                // online (relay handshake done) first; LAN dials skip this wait.
-                if tokio::time::timeout(Duration::from_millis(2500), self.endpoint.online())
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!("relay rendezvous not ready after 2.5s; dialing anyway");
-                }
+        // Opt-in: route everything through the relay and never hole-punch (for networks where
+        // tearing is unacceptable or a direct path leaks an address). Default is Happy Eyeballs.
+        let force_relay_only = matches!(
+            std::env::var("AETHER_FORCE_RELAY")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "on" | "true" | "yes"
+        );
+
+        // Make sure the host's home relay is in our relay map, otherwise we cannot use it as the
+        // rendezvous for a host that only sits on a self-hosted relay.
+        if let Some(h_url) = &host_relay_url {
+            let known = self
+                .endpoint
+                .addr()
+                .relay_urls()
+                .any(|u| u == h_url)
+                || self.custom_relays.read().iter().any(|u| u == h_url)
+                || default_prod_relays().iter().any(|c| &c.url == h_url);
+            if !known {
+                self.endpoint
+                    .insert_relay(h_url.clone(), Arc::new(relay_config_for_url(h_url)))
+                    .await;
             }
-            // One dial with every candidate. iroh races the LAN / global IPv6 / public IPv4 direct
-            // addresses against the host's relay: LAN and open IPv6 paths win within one RTT, and
-            // behind NAT the handshake rides the relay while QUIC NAT traversal promotes a
-            // hole-punched direct path, so the relay only carries the first few packets.
-            let conn = tokio::time::timeout(
-                Duration::from_secs(15),
-                self.endpoint.connect(endpoint_addr, AETHER_ALPN),
-            )
-            .await
-            .context("P2P connection timed out after 15s")?
-            .context("QUIC P2P connection failed")?;
-            (conn, self.endpoint.clone())
-        } else if let Some(conn) = self.try_same_lan_direct(&endpoint_addr).await {
-            // Same LAN: always direct, even with a relay configured.
-            (conn, self.endpoint.clone())
+        }
+
+        // 1. Same-LAN direct: fastest path, no relay, no online wait. Returns None instantly when
+        //    no host candidate shares this machine's subnet.
+        let lan_conn = if force_relay_only {
+            None
         } else {
-            // Internet with a custom relay: use a relay-only endpoint (no UDP sockets), so iroh's
-            // QUIC NAT traversal cannot promote a hole-punched path and all traffic stays on the
-            // relay. Dial the host's home relay, since that is where the host is listening.
+            self.try_same_lan_direct(&endpoint_addr).await
+        };
+
+        let (conn, keepalive_endpoint) = if let Some(conn) = lan_conn {
+            (conn, self.endpoint.clone())
+        } else if force_relay_only {
+            // Relay-only endpoint (no UDP sockets): QUIC NAT traversal has no local IP path to
+            // promote, so all traffic stays on the relay.
             let relay_url = host_relay_url
                 .clone()
                 .or_else(|| self.custom_relays.read().first().cloned())
-                .context("relay mode: the host lease has no relay URL")?;
+                .context("AETHER_FORCE_RELAY set but neither peer has a relay URL")?;
             let relay_ep = bind_relay_only_endpoint(&self.identity, &relay_url).await?;
             for _ in 0..60 {
                 if relay_ep.addr().relay_urls().next().is_some() {
@@ -966,6 +965,26 @@ impl AetherNode {
             .with_context(|| format!("relay connection via {relay_url} timed out after 15s"))?
             .with_context(|| format!("QUIC relay connection via {relay_url} failed"))?;
             (conn, relay_ep)
+        } else {
+            // Happy Eyeballs: one dial carrying the relay URL AND every direct candidate. iroh
+            // brings up the relay path first (fast first frame), then QUIC NAT traversal + the
+            // UPnP/NAT-PMP/PCP port mapping iroh set up at bind punch a direct path and the
+            // connection migrates onto it automatically, dropping the relay. Wait up to 2.5s for
+            // online() first so address discovery has our public (reflexive) address to punch with.
+            if tokio::time::timeout(Duration::from_millis(2500), self.endpoint.online())
+                .await
+                .is_err()
+            {
+                tracing::warn!("relay rendezvous not ready after 2.5s; dialing anyway");
+            }
+            let conn = tokio::time::timeout(
+                Duration::from_secs(15),
+                self.endpoint.connect(endpoint_addr, AETHER_ALPN),
+            )
+            .await
+            .context("connection timed out after 15s")?
+            .context("QUIC connection failed")?;
+            (conn, self.endpoint.clone())
         };
         // Public candidates on each side: if neither has a public IPv4/IPv6 address, hole punching
         // has nothing to punch towards and the session stays on the relay.
@@ -975,7 +994,7 @@ impl AetherNode {
         );
         if let Some(path) = active_path_stats(&conn) {
             tracing::info!(
-                "connected via {} {} ({:.1}ms, relay_forced={relay_forced}, {nat_summary})",
+                "connected via {} {} ({:.1}ms, force_relay_only={force_relay_only}, {nat_summary})",
                 path.mode_label,
                 path.peer_addr,
                 path.rtt.as_secs_f64() * 1000.0
@@ -1079,7 +1098,7 @@ impl AetherNode {
                     desktop_width,
                     desktop_height,
                     monitor_count,
-                    relay_forced,
+                    relay_forced: force_relay_only,
                     nat_summary,
                     _keepalive_endpoint: keepalive_endpoint,
                 })
