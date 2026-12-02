@@ -33,6 +33,8 @@ use windows::{
             CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
             CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
             CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
+            CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncSliceControlMode,
+            CODECAPI_AVEncSliceControlSize,
             CODECAPI_AVEncVideoMaxNumRefFrame, CODECAPI_AVLowLatencyMode,
             METransformHaveOutput, METransformNeedInput, MFMediaType_Video,
             MFSampleExtension_CleanPoint, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
@@ -153,6 +155,9 @@ pub struct MfH264Encoder {
     /// VBV multiplier applied to forced IDR frames (peak is capped at 4x). Lower on slow paths,
     /// where a 6x keyframe takes hundreds of milliseconds to drain.
     idr_vbv_boost: u32,
+    /// B-frame count / low-latency mode as read back from the driver after configuration.
+    b_frames: Option<u32>,
+    low_latency: Option<bool>,
     codec: VideoCodec,
 }
 
@@ -404,7 +409,29 @@ impl MfH264Encoder {
             // Do not insert periodic IDR keyframes: they cause a bitrate spike + mosaic pulse
             // every GOP. Keyframes are emitted only on explicit request (PLI / scene change).
             let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(u32::MAX));
+            // Fastest encoder preset (QualityVsSpeed 0 maps to NVENC P1 / QSV TU7 / AMF speed).
+            let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(0u32));
+            // 4 horizontal slices per frame (mode 2 = macroblock rows per slice). Lets QSV / AMF
+            // encode slices in parallel; Media Foundation still returns whole frames, so slices do
+            // not start transmission before the frame is done (that needs the NVENC SDK).
+            let mb_rows = height.div_ceil(16).max(1);
+            let _ = api.SetValue(&CODECAPI_AVEncSliceControlMode, &VARIANT::from(2u32));
+            let _ = api.SetValue(
+                &CODECAPI_AVEncSliceControlSize,
+                &VARIANT::from(mb_rows.div_ceil(4).max(1)),
+            );
         }
+        // Read back what the driver actually accepted (drivers may silently ignore SetValue).
+        let b_frames = codec_api.as_ref().and_then(|api| {
+            api.GetValue(&CODECAPI_AVEncMPVDefaultBPictureCount)
+                .ok()
+                .and_then(|v| u32::try_from(&v).ok())
+        });
+        let low_latency = codec_api.as_ref().and_then(|api| {
+            api.GetValue(&CODECAPI_AVLowLatencyMode)
+                .ok()
+                .and_then(|v| bool::try_from(&v).ok())
+        });
 
         let matrix = if bt709 {
             MFVideoTransferMatrix_BT709.0 as u32
@@ -509,6 +536,8 @@ impl MfH264Encoder {
             vbv_bytes,
             rate_boost_active: false,
             idr_vbv_boost: 6,
+            b_frames,
+            low_latency,
             codec,
         };
         enc.load_sequence_header();
@@ -609,6 +638,19 @@ impl MfH264Encoder {
     /// Sets the VBV multiplier for forced IDR frames (`1` disables the keyframe boost).
     pub fn set_idr_boost(&mut self, factor: u32) {
         self.idr_vbv_boost = factor.clamp(1, 8);
+    }
+
+    /// Driver-confirmed latency settings, e.g. `B=0 LL=on` (`?` when the driver cannot report).
+    pub fn latency_flags(&self) -> String {
+        let b = self
+            .b_frames
+            .map_or_else(|| "?".to_string(), |n| n.to_string());
+        let ll = match self.low_latency {
+            Some(true) => "on",
+            Some(false) => "OFF",
+            None => "?",
+        };
+        format!("B={b} LL={ll}")
     }
 
     /// Restores the normal VBV/peak budget after a boosted IDR frame.

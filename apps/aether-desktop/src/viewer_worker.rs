@@ -34,6 +34,34 @@ use tokio::sync::{
 /// How long a transient file-transfer or hotkey status line stays in the viewport title.
 const TRANSFER_NOTE_TTL: Duration = Duration::from_secs(6);
 
+/// Latest 1 Hz `HostTelemetry` from the Host, shown in the HUD.
+#[derive(Debug, Default, Clone)]
+struct HostTelemetrySnapshot {
+    encode_us: u32,
+    encoded_fps: u16,
+    drops: u32,
+    /// Capture -> last datagram handed to QUIC on the Host.
+    pipeline_us: u32,
+    encoder: String,
+}
+
+/// Per-stage latency line for the HUD: host (capture..send), network (~RTT/2), decode, UI
+/// handoff and present, plus their sum as an estimate of capture-to-screen latency.
+fn format_latency_stages(host_us: u32, rtt_us: u32, decode_us: u32, wait_us: u32, present_us: u32) -> String {
+    let ms = |us: u32| f64::from(us) / 1000.0;
+    let net_us = rtt_us / 2;
+    let total = u64::from(host_us) + u64::from(net_us) + u64::from(decode_us) + u64::from(wait_us) + u64::from(present_us);
+    format!(
+        "lat~{:.1}ms [host {:.1} net {:.1} dec {:.1} ui {:.1} show {:.1}]",
+        total as f64 / 1000.0,
+        ms(host_us),
+        ms(net_us),
+        ms(decode_us),
+        ms(wait_us),
+        ms(present_us)
+    )
+}
+
 fn default_fps() -> u8 {
     0
 }
@@ -529,9 +557,11 @@ async fn run_viewer_streams(
     let latest_rtt_us = Arc::new(AtomicU32::new(0));
     let need_pli_keyframe = Arc::new(AtomicBool::new(false));
     let ack_notify = Arc::new(Notify::new());
-    let host_telemetry = Arc::new(Mutex::new((0u32, 0u16, 0u32)));
+    let host_telemetry = Arc::new(Mutex::new(HostTelemetrySnapshot::default()));
     let decode_in = Arc::new(AtomicU32::new(0));
     let decode_out = Arc::new(AtomicU32::new(0));
+    // EWMA of one hardware/software decode call that produced a picture.
+    let decode_us = Arc::new(AtomicU32::new(0));
 
     // 1. Gap-aware H.264 / YUV444 decoder on a dedicated OS thread with bounded reorder buffer,
     //    decoded plane buffer recycling, instant PLI keyframe recovery & credit ACKs.
@@ -546,6 +576,7 @@ async fn run_viewer_streams(
     let latest_decode = setup.latest_frame.clone();
     let decode_in_thread = decode_in.clone();
     let decode_out_thread = decode_out.clone();
+    let decode_us_thread = decode_us.clone();
     let decode_handle = std::thread::spawn(move || {
         let mut decoder = ScreenDecoder::new();
         let mut last_decoded_seq = 0u32;
@@ -561,16 +592,24 @@ async fn run_viewer_streams(
         let dims_one = dims_decode.clone();
         let latest_one = latest_decode.clone();
         let decode_out_one = decode_out_thread.clone();
+        let decode_us_one = decode_us_thread.clone();
         let decode_one = move |decoder: &mut ScreenDecoder,
                                seq: u32,
                                payload: &[u8],
                                last_pli_at: &mut Instant|
               -> bool {
             let recycle = latest_one.take_recycle();
+            let decode_start = Instant::now();
             match decoder.decode_packet_with_recycle(payload, recycle) {
                 Ok(planes) => {
                     ack_one.fetch_max(seq, Ordering::Relaxed);
                     if let Some(planes) = planes {
+                        let sample = decode_start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+                        let prev = decode_us_one.load(Ordering::Relaxed);
+                        decode_us_one.store(
+                            if prev == 0 { sample } else { (prev.saturating_mul(7).saturating_add(sample)) / 8 },
+                            Ordering::Relaxed,
+                        );
                         *dims_one.lock() = (planes.width, planes.height);
                         fps_one.fetch_add(1, Ordering::Relaxed);
                         decode_out_one.fetch_add(1, Ordering::Relaxed);
@@ -758,6 +797,8 @@ async fn run_viewer_streams(
     let telemetry_fb = host_telemetry.clone();
     let decode_in_fb = decode_in.clone();
     let decode_out_fb = decode_out.clone();
+    let decode_us_fb = decode_us.clone();
+    let latest_fb = setup.latest_frame.clone();
     let target_fps = setup.fps;
     let bitrate_mbps = setup.bitrate_mbps;
     let feedback_task = tokio::spawn(async move {
@@ -776,7 +817,12 @@ async fn run_viewer_streams(
 
         let emit_hud = |fps: u32| {
             let loss_pct = (loss_fb.load(Ordering::Relaxed) as f32) / 10.0;
-            let path_str = match aether_net::active_path_stats(&conn_hud) {
+            let path = aether_net::active_path_stats(&conn_hud);
+            let rtt_us = path
+                .as_ref()
+                .map(|p| p.rtt.as_micros().min(u128::from(u32::MAX)) as u32)
+                .unwrap_or_else(|| rtt_fb.load(Ordering::Relaxed));
+            let path_str = match &path {
                 Some(p) => format!(
                     "{} {:.1}ms {}",
                     p.mode_label,
@@ -784,7 +830,7 @@ async fn run_viewer_streams(
                     p.peer_addr
                 ),
                 None => {
-                    let rtt_ms = (rtt_fb.load(Ordering::Relaxed) as f32) / 1000.0;
+                    let rtt_ms = (rtt_us as f32) / 1000.0;
                     if rtt_ms > 0.05 {
                         format!("RTT {rtt_ms:.1}ms")
                     } else {
@@ -792,6 +838,15 @@ async fn run_viewer_streams(
                     }
                 }
             };
+            let telemetry = telemetry_fb.lock().clone();
+            let (wait_us, present_us) = latest_fb.render_timings_us();
+            let latency_str = format_latency_stages(
+                telemetry.pipeline_us,
+                rtt_us,
+                decode_us_fb.load(Ordering::Relaxed),
+                wait_us,
+                present_us,
+            );
             let (vw, vh) = *dims_fb.lock();
             let scale_str = scale_fb.lock().clone();
             let fps_cap_str = if target_fps == 0 {
@@ -805,25 +860,31 @@ async fn run_viewer_streams(
                 format!("{bitrate_mbps}M")
             };
             let mut hud = format!(
-                "{path_str} | {vw}x{vh} [{scale_str}] | {fps}/{fps_cap_str} FPS | {br_str} | Loss {loss_pct:.1}%"
+                "{path_str} | {latency_str} | {vw}x{vh} [{scale_str}] | {fps}/{fps_cap_str} FPS | {br_str} | Loss {loss_pct:.1}%"
             );
-            let decoder_name = decoder_label_hud.lock().clone();
-            if !decoder_name.is_empty() {
-                hud.push_str(" | ");
-                hud.push_str(&decoder_name);
-            }
             if let Some((note, at)) = note_fb.lock().as_ref() {
                 if at.elapsed() < TRANSFER_NOTE_TTL {
                     hud.push_str(" | ");
                     hud.push_str(note);
                 }
             }
-            let (enc_us, enc_fps, drops) = *telemetry_fb.lock();
             let dec_in = decode_in_fb.swap(0, Ordering::Relaxed);
             let dec_out = decode_out_fb.swap(0, Ordering::Relaxed);
             hud.push_str(&format!(
-                " | enc {enc_us}us {enc_fps}fps drop {drops} | dec {dec_in}/{dec_out}"
+                " | enc {:.1}ms {}fps drop {} | dec {dec_in}/{dec_out}",
+                f64::from(telemetry.encode_us) / 1000.0,
+                telemetry.encoded_fps,
+                telemetry.drops
             ));
+            if !telemetry.encoder.is_empty() {
+                hud.push_str(" | ");
+                hud.push_str(&telemetry.encoder);
+            }
+            let decoder_name = decoder_label_hud.lock().clone();
+            if !decoder_name.is_empty() {
+                hud.push_str(" | ");
+                hud.push_str(&decoder_name);
+            }
             let _ = proxy_stats.send_event(ViewportEvent::UpdateTitleStats(hud));
         };
 
@@ -1007,8 +1068,16 @@ async fn run_viewer_streams(
                 encode_latency_us,
                 encoded_fps,
                 local_drops,
+                host_pipeline_us,
+                encoder_label,
             } => {
-                *host_telemetry.lock() = (encode_latency_us, encoded_fps, local_drops);
+                *host_telemetry.lock() = HostTelemetrySnapshot {
+                    encode_us: encode_latency_us,
+                    encoded_fps,
+                    drops: local_drops,
+                    pipeline_us: host_pipeline_us,
+                    encoder: encoder_label,
+                };
             }
             _ => {}
         }

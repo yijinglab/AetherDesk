@@ -10,7 +10,10 @@ use thiserror::Error;
 
 /// QUIC ALPN identifier for AetherDesk v1 sessions.
 pub const AETHER_ALPN: &[u8] = b"aetherdesk/v1";
-pub const PROTOCOL_VERSION: u16 = 1;
+/// Bumped whenever a `ControlMessage` layout changes, so mismatched builds are rejected at the
+/// handshake with a clear "protocol version mismatch" instead of failing mid-session.
+/// v2 (0.2.15): `HostTelemetry` gained `host_pipeline_us` and `encoder_label`.
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Datagram type tags multiplexed over QUIC unreliable datagrams.
 pub const PACKET_TYPE_VIDEO: u8 = 0x01;
@@ -241,6 +244,10 @@ pub enum ControlMessage {
         encode_latency_us: u32,
         encoded_fps: u16,
         local_drops: u32,
+        /// Capture -> last datagram handed to QUIC, for the newest live frame (EWMA).
+        host_pipeline_us: u32,
+        /// Encoder backend with driver-confirmed latency flags, e.g. `NVIDIA ... (HEVC B=0 LL=on)`.
+        encoder_label: String,
     },
     /// Viewer tells the Host whether it can hardware-decode HEVC. Appended last to preserve
     /// bincode variant discriminants.

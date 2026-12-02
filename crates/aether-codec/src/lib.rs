@@ -637,7 +637,12 @@ impl ScreenEncoder {
                     enc.name(),
                     self.target_fps,
                 );
-                self.backend = format!("{} ({mode})", enc.name());
+                self.backend = format!(
+                    "{} ({mode}, {} {})",
+                    enc.name(),
+                    used_codec.label(),
+                    enc.latency_flags()
+                );
                 self.active_codec = used_codec;
                 let mut enc = enc;
                 enc.set_idr_boost(self.idr_boost);
@@ -719,7 +724,12 @@ impl ScreenEncoder {
                     enc.name(),
                     self.target_fps,
                 );
-                self.backend = format!("{} (hardware)", enc.name());
+                self.backend = format!(
+                    "{} (hardware, {} {})",
+                    enc.name(),
+                    used_codec.label(),
+                    enc.latency_flags()
+                );
                 self.active_codec = used_codec;
                 let mut enc = enc;
                 enc.set_idr_boost(self.idr_boost);

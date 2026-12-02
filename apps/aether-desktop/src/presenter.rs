@@ -665,6 +665,7 @@ pub async fn serve_authenticated_peer(
             let mut last_telemetry_at = Instant::now();
             let mut backlog_active = false;
             let mut backlog_events: u32 = 0;
+            let mut host_pipeline_ewma_us: u32 = 0;
 
             while !stop_enc.load(Ordering::Relaxed) && conn_enc.close_reason().is_none() {
                 let state_snap = *shared_cfg.lock();
@@ -749,6 +750,7 @@ pub async fn serve_authenticated_peer(
 
                 let mut pre_encoded = None;
                 let mut frame_is_synthetic = false;
+                let mut frame_captured_at: Option<Instant> = None;
                 let frame_to_encode = if let Some(desktop) = frame_slot.take_wait(Duration::from_millis(12)) {
                     last_yuv444_frame = if state_snap.yuv444 {
                         Some(desktop.clone())
@@ -815,6 +817,7 @@ pub async fn serve_authenticated_peer(
                     )
                 } else {
                     let mut desktop = frame_to_encode.expect("frame_to_encode present");
+                    frame_captured_at = Some(desktop.captured_at);
                     let (force_kf, yuv444, hevc, bitrate_kbps, fec_ratio, max_output) = {
                         let mut g = shared_cfg.lock();
                         let fk = g.force_keyframe;
@@ -996,6 +999,13 @@ pub async fn serve_authenticated_peer(
                             "dropped {local_drop_count} video frame(s): QUIC datagram send buffer full"
                         );
                     }
+                } else if let Some(captured_at) = frame_captured_at {
+                    let sample = captured_at.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+                    host_pipeline_ewma_us = if host_pipeline_ewma_us == 0 {
+                        sample
+                    } else {
+                        host_pipeline_ewma_us.saturating_mul(7).saturating_add(sample) / 8
+                    };
                 }
 
                 if last_telemetry_at.elapsed() >= Duration::from_secs(1) {
@@ -1004,6 +1014,8 @@ pub async fn serve_authenticated_peer(
                         encoded_fps: encoded_count.min(u32::from(u16::MAX)) as u16,
                         local_drops: (local_drop_count + u64::from(backlog_events))
                             .min(u64::from(u32::MAX)) as u32,
+                        host_pipeline_us: host_pipeline_ewma_us,
+                        encoder_label: reported_backend.clone(),
                     };
                     encoded_count = 0;
                     last_telemetry_at = Instant::now();

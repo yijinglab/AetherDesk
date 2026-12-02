@@ -2,7 +2,11 @@ use aether_codec::{ChromaMode, DecodedYuvPlanes};
 use aether_proto::{InputEvent, MouseButtonKind};
 use anyhow::Context;
 use bytemuck::{Pod, Zeroable};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc::UnboundedSender;
 use wgpu::util::DeviceExt;
 use winit::{
@@ -208,7 +212,22 @@ impl DisplayScaleMode {
 #[derive(Default)]
 struct FrameSlotState {
     latest: Option<DecodedYuvPlanes>,
+    /// When `latest` was handed over by the decoder thread.
+    latest_pushed_at: Option<Instant>,
     recycle: Option<DecodedYuvPlanes>,
+    /// EWMA of decoder-handoff -> UI-thread pickup (event-loop wake-up latency).
+    wait_ewma_us: u32,
+    /// EWMA of GPU plane upload + draw + `present()` on the UI thread.
+    present_ewma_us: u32,
+}
+
+fn ewma_us(prev: u32, sample: Duration) -> u32 {
+    let sample = sample.as_micros().min(u128::from(u32::MAX)) as u32;
+    if prev == 0 {
+        sample
+    } else {
+        prev.saturating_mul(7).saturating_add(sample) / 8
+    }
 }
 
 /// Lock-free-style single-slot queue that drops superseded frames so wgpu always renders the latest
@@ -229,15 +248,38 @@ impl LatestFrameQueue {
         if let Some(superseded) = guard.latest.replace(frame) {
             guard.recycle = Some(superseded);
         }
+        guard.latest_pushed_at = Some(Instant::now());
         was_empty
     }
 
     pub fn take_latest(&self) -> Option<DecodedYuvPlanes> {
-        self.0
+        let mut guard = self
+            .0
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .latest
-            .take()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let frame = guard.latest.take()?;
+        if let Some(pushed_at) = guard.latest_pushed_at.take() {
+            guard.wait_ewma_us = ewma_us(guard.wait_ewma_us, pushed_at.elapsed());
+        }
+        Some(frame)
+    }
+
+    /// Records how long uploading, drawing and presenting one frame took on the UI thread.
+    pub fn record_present(&self, elapsed: Duration) {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.present_ewma_us = ewma_us(guard.present_ewma_us, elapsed);
+    }
+
+    /// `(handoff_wait_us, present_us)` smoothed render-side timings for the HUD.
+    pub fn render_timings_us(&self) -> (u32, u32) {
+        let guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (guard.wait_ewma_us, guard.present_ewma_us)
     }
 
     /// Returns a rendered (or superseded) frame buffer to the decoder for zero-allocation reuse.
@@ -407,14 +449,32 @@ impl GpuVideoState {
             .find(|f| !f.is_srgb())
             .unwrap_or(caps.formats[0]);
 
-        // Prefer Mailbox or Immediate if supported to eliminate VSync multi-frame queue delay
-        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-            wgpu::PresentMode::Mailbox
-        } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
-            wgpu::PresentMode::Immediate
+        // V-Sync off by default: `Immediate` presents the decoded frame as soon as it is ready
+        // (tearing allowed, no wait for the next refresh, up to 16.6ms saved at 60Hz). `Mailbox`
+        // still waits for vblank. Set `AETHER_VSYNC=1` to prefer tear-free Mailbox/Fifo.
+        let vsync_requested = matches!(
+            std::env::var("AETHER_VSYNC")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "on" | "true" | "yes"
+        );
+        let order: &[wgpu::PresentMode] = if vsync_requested {
+            &[wgpu::PresentMode::Mailbox, wgpu::PresentMode::Fifo]
         } else {
-            wgpu::PresentMode::Fifo
+            &[
+                wgpu::PresentMode::Immediate,
+                wgpu::PresentMode::Mailbox,
+                wgpu::PresentMode::Fifo,
+            ]
         };
+        let present_mode = order
+            .iter()
+            .copied()
+            .find(|m| caps.present_modes.contains(m))
+            .unwrap_or(wgpu::PresentMode::Fifo);
+        tracing::info!("viewport present mode: {present_mode:?} (vsync_requested={vsync_requested})");
 
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -1309,10 +1369,12 @@ impl ViewportApp {
             .as_ref()
             .map(|g| g.video_width != planes.width || g.video_height != planes.height)
             .unwrap_or(false);
+        let present_start = Instant::now();
         if let Some(gpu) = &mut self.gpu {
             gpu.upload_and_present(&planes);
         }
         if let Some(q) = &self.latest_frame {
+            q.record_present(present_start.elapsed());
             q.recycle(planes);
         }
         if dims_changed {
