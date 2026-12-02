@@ -31,7 +31,8 @@ use windows::{
             MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonBufferSize,
             CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
             CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
-            CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+            CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
+            CODECAPI_AVEncVideoMaxNumRefFrame, CODECAPI_AVLowLatencyMode,
             METransformHaveOutput, METransformNeedInput, MFMediaType_Video,
             MFSampleExtension_CleanPoint, MFVideoFormat_H264, MFVideoFormat_NV12,
             MFVideoInterlace_Progressive, MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER,
@@ -54,9 +55,9 @@ use windows::{
 
 /// How long to wait for the MFT to ask for the next input frame before dropping a frame.
 const NEED_INPUT_TIMEOUT: Duration = Duration::from_millis(100);
-/// How long to wait for the encoded output of a frame just submitted. Later outputs are not
-/// lost: they are returned together with the next frame.
-const OUTPUT_TIMEOUT: Duration = Duration::from_millis(25);
+/// How long to wait for the encoded output of a frame just submitted. Later outputs are drained on
+/// idle ticks via [`MfH264Encoder::poll_pending`] or together with the next frame.
+const OUTPUT_TIMEOUT: Duration = Duration::from_millis(35);
 
 fn hr_err(context: &str, err: windows::core::Error) -> String {
     format!("{context}: {err}")
@@ -353,6 +354,7 @@ impl MfH264Encoder {
             let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bitrate_bps));
             let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
             let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
+            let _ = api.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &VARIANT::from(1u32));
             let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps * 60));
         }
 
@@ -606,6 +608,14 @@ impl MfH264Encoder {
 
         self.pump_events(|enc| !enc.ready.is_empty(), OUTPUT_TIMEOUT)?;
         Ok(self.take_ready())
+    }
+
+    /// Drains any queued hardware encoder output ready after a previous `OUTPUT_TIMEOUT`.
+    pub fn poll_pending(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
+        unsafe {
+            self.pump_events(|enc| !enc.ready.is_empty(), Duration::ZERO)?;
+            Ok(self.take_ready())
+        }
     }
 
     fn take_ready(&mut self) -> Option<(Vec<u8>, bool)> {

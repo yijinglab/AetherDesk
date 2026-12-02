@@ -33,8 +33,9 @@ use windows::{
 };
 
 /// Number of VRAM textures in the capture ring: one in flight in the encoder, one queued in
-/// `LatestFrameSlot`, and one free for the next `AcquireNextFrame` copy.
-const GPU_RING_SLOTS: usize = 3;
+/// `LatestFrameSlot`, one held as `last_frame` for idle tail-flush/PLI recovery, and one free
+/// for the next `AcquireNextFrame` copy.
+const GPU_RING_SLOTS: usize = 4;
 
 struct D3d11LockGuard(Option<ID3D11Multithread>);
 

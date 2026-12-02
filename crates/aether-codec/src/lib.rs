@@ -797,6 +797,33 @@ impl ScreenEncoder {
         }))
     }
 
+    /// Non-blocking drain of any pending hardware encoder output (e.g. a delayed final frame
+    /// produced right before the captured desktop went completely idle).
+    pub fn poll_pending_encoded(&mut self) -> Result<Option<EncodedVideoFrame>, CodecError> {
+        #[cfg(target_os = "windows")]
+        if !self.yuv444 {
+            if let Some(hw) = self.hw.as_mut() {
+                match hw.poll_pending() {
+                    Ok(Some((bitstream, is_keyframe))) => {
+                        return Ok(Some(wrap_h264_packet(
+                            self.h264_dims.0,
+                            self.h264_dims.1,
+                            &bitstream,
+                            is_keyframe,
+                            self.hw_bt709,
+                        )));
+                    }
+                    Ok(None) => return Ok(None),
+                    Err(err) => {
+                        tracing::warn!("pending hardware encoder poll failed: {err}");
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Interleaves the converted I420 chroma planes into the NV12 layout hardware encoders expect.
     #[cfg(target_os = "windows")]
     fn fill_nv12(&mut self, w: usize, h: usize) {
@@ -1547,5 +1574,11 @@ mod tests {
         enc.update_abr(1_000_000, false);
         let frame = enc.encode_bgra(w, h, &bgra).unwrap().expect("encoded frame");
         assert!(frame.is_keyframe);
+    }
+
+    #[test]
+    fn test_poll_pending_encoded_returns_none_when_idle() {
+        let mut enc = ScreenEncoder::new(640, 360, false);
+        assert!(enc.poll_pending_encoded().unwrap().is_none());
     }
 }

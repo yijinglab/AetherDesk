@@ -25,6 +25,11 @@ const MIN_IN_FLIGHT_FRAMES: u32 = 6;
 const MAX_IN_FLIGHT_FRAMES: u32 = 24;
 /// Only advance credit window after a genuine 800ms feedback stall so momentary drops recover quickly.
 const STALL_RECOVERY_TIMEOUT: Duration = Duration::from_millis(800);
+/// Number of skip-MB P-frames emitted after the desktop stops changing to flush 1-2 frame
+/// lookahead/reorder buffers inside hardware H.264 encoders (NVENC/QSV/AMF) and DXVA decoders.
+const IDLE_TAIL_FLUSH_FRAMES: u8 = 3;
+/// Spacing between idle tail-flush frames once DXGI updates stop.
+const IDLE_TAIL_FLUSH_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy)]
 struct SharedEncoderState {
@@ -523,6 +528,10 @@ pub async fn serve_authenticated_peer(
             let mut reported_backend = String::new();
             let mut frame_seq = 1u32;
             let mut last_frame_sent = Instant::now();
+            let mut last_frame: Option<CapturedDesktopFrame> = None;
+            let mut tail_flush_remaining: u8 = 0;
+            let mut last_flush_at = Instant::now();
+            let mut last_ts_us: u32 = 0;
 
             while !stop_enc.load(Ordering::Relaxed) && conn_enc.close_reason().is_none() {
                 let state_snap = *shared_cfg.lock();
@@ -566,73 +575,107 @@ pub async fn serve_authenticated_peer(
                     }
                 }
 
-                let Some(mut desktop) = frame_slot.take_wait(Duration::from_millis(16)) else {
+                let mut pre_encoded = None;
+                let frame_to_encode = if let Some(desktop) = frame_slot.take_wait(Duration::from_millis(12)) {
+                    last_ts_us = desktop.timestamp_us as u32;
+                    last_frame = Some(desktop.clone());
+                    tail_flush_remaining = IDLE_TAIL_FLUSH_FRAMES;
+                    last_flush_at = Instant::now();
+                    Some(desktop)
+                } else if let Ok(Some(pending)) = encoder.poll_pending_encoded() {
+                    pre_encoded = Some(pending);
+                    None
+                } else if shared_cfg.lock().force_keyframe {
+                    if let Some(cached) = last_frame.clone() {
+                        tail_flush_remaining = 2;
+                        last_flush_at = Instant::now();
+                        Some(cached)
+                    } else {
+                        continue;
+                    }
+                } else if !state_snap.yuv444
+                    && tail_flush_remaining > 0
+                    && last_flush_at.elapsed() >= IDLE_TAIL_FLUSH_INTERVAL
+                {
+                    if let Some(cached) = last_frame.clone() {
+                        tail_flush_remaining -= 1;
+                        last_flush_at = Instant::now();
+                        Some(cached)
+                    } else {
+                        continue;
+                    }
+                } else {
                     continue;
                 };
 
-                let (force_kf, yuv444, bitrate_kbps, fec_ratio, max_output) = {
-                    let mut g = shared_cfg.lock();
-                    let fk = g.force_keyframe;
-                    g.force_keyframe = false;
-                    (
-                        fk,
-                        g.yuv444,
-                        g.decision.target_bitrate_kbps,
-                        g.decision.fec_redundancy_ratio,
-                        g.max_output,
-                    )
-                };
+                let (encoded, fec_ratio, ts_us) = if let Some(pending) = pre_encoded {
+                    (pending, state_snap.decision.fec_redundancy_ratio, last_ts_us)
+                } else {
+                    let mut desktop = frame_to_encode.expect("frame_to_encode present");
+                    let (force_kf, yuv444, bitrate_kbps, fec_ratio, max_output) = {
+                        let mut g = shared_cfg.lock();
+                        let fk = g.force_keyframe;
+                        g.force_keyframe = false;
+                        (
+                            fk,
+                            g.yuv444,
+                            g.decision.target_bitrate_kbps,
+                            g.decision.fec_redundancy_ratio,
+                            g.max_output,
+                        )
+                    };
 
-                if force_kf {
-                    encoder.request_keyframe();
-                }
-                encoder.set_fps(state_snap.decision.max_fps);
-                encoder.update_abr(bitrate_kbps, yuv444);
-                encoder.set_max_output(max_output.0, max_output.1);
+                    if force_kf {
+                        encoder.request_keyframe();
+                    }
+                    encoder.set_fps(state_snap.decision.max_fps);
+                    encoder.update_abr(bitrate_kbps, yuv444);
+                    encoder.set_max_output(max_output.0, max_output.1);
 
-                #[cfg(target_os = "windows")]
-                let encoded = if !yuv444 {
-                    if let Some(gpu) = desktop.gpu_texture.clone() {
-                        let input = aether_codec::D3d11FrameInput {
-                            device: gpu.device,
-                            context: gpu.context,
-                            texture: gpu.texture,
-                            adapter_luid: gpu.adapter_luid,
-                            width: desktop.width,
-                            height: desktop.height,
-                        };
-                        encoder.encode_d3d11_or_fallback(&input, || {
-                            desktop
-                                .ensure_bgra_bytes()
-                                .map(|b| &b[..])
-                                .map_err(|e| aether_codec::CodecError::Hardware(e.to_string()))
-                        })?
+                    #[cfg(target_os = "windows")]
+                    let encoded = if !yuv444 {
+                        if let Some(gpu) = desktop.gpu_texture.clone() {
+                            let input = aether_codec::D3d11FrameInput {
+                                device: gpu.device,
+                                context: gpu.context,
+                                texture: gpu.texture,
+                                adapter_luid: gpu.adapter_luid,
+                                width: desktop.width,
+                                height: desktop.height,
+                            };
+                            encoder.encode_d3d11_or_fallback(&input, || {
+                                desktop
+                                    .ensure_bgra_bytes()
+                                    .map(|b| &b[..])
+                                    .map_err(|e| aether_codec::CodecError::Hardware(e.to_string()))
+                            })?
+                        } else {
+                            let (w, h) = (desktop.width, desktop.height);
+                            let bgra = desktop.ensure_bgra_bytes()?;
+                            encoder.encode_bgra(w, h, bgra)?
+                        }
                     } else {
                         let (w, h) = (desktop.width, desktop.height);
                         let bgra = desktop.ensure_bgra_bytes()?;
                         encoder.encode_bgra(w, h, bgra)?
+                    };
+                    #[cfg(not(target_os = "windows"))]
+                    let encoded =
+                        encoder.encode_bgra(desktop.width, desktop.height, &desktop.bgra_bytes)?;
+                    if encoder.backend_name() != reported_backend {
+                        reported_backend = encoder.backend_name().to_string();
+                        tracing::info!("video encoder: {reported_backend}");
+                        let _ = notice_enc.send(format!("Video encoder: {reported_backend}"));
                     }
-                } else {
-                    let (w, h) = (desktop.width, desktop.height);
-                    let bgra = desktop.ensure_bgra_bytes()?;
-                    encoder.encode_bgra(w, h, bgra)?
-                };
-                #[cfg(not(target_os = "windows"))]
-                let encoded =
-                    encoder.encode_bgra(desktop.width, desktop.height, &desktop.bgra_bytes)?;
-                if encoder.backend_name() != reported_backend {
-                    reported_backend = encoder.backend_name().to_string();
-                    tracing::info!("video encoder: {reported_backend}");
-                    let _ = notice_enc.send(format!("Video encoder: {reported_backend}"));
-                }
-                // The hardware encoder may need a moment before its first output.
-                let Some(encoded) = encoded else {
-                    continue;
+                    // The hardware encoder may need a moment before its first output.
+                    let Some(encoded) = encoded else {
+                        continue;
+                    };
+                    (encoded, fec_ratio, desktop.timestamp_us as u32)
                 };
                 let seq = frame_seq;
                 frame_seq = frame_seq.wrapping_add(1);
                 last_frame_sent = Instant::now();
-                let ts_us = desktop.timestamp_us as u32;
 
                 {
                     let mut times = sent_times_enc.lock();
