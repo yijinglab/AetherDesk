@@ -642,6 +642,9 @@ pub async fn serve_authenticated_peer(
             let enc_epoch = Instant::now();
             let mut local_drop_count: u64 = 0;
             let mut last_drop_warn = Instant::now() - Duration::from_secs(10);
+            let mut encode_latency_ewma_us: u32 = 0;
+            let mut encoded_count: u32 = 0;
+            let mut last_telemetry_at = Instant::now();
 
             while !stop_enc.load(Ordering::Relaxed) && conn_enc.close_reason().is_none() {
                 let state_snap = *shared_cfg.lock();
@@ -787,6 +790,8 @@ pub async fn serve_authenticated_peer(
                     encoder.set_max_output(max_output.0, max_output.1);
 
                     #[cfg(target_os = "windows")]
+                    let enc_start = Instant::now();
+                    #[cfg(target_os = "windows")]
                     let encoded = if !yuv444 {
                         if let Some(gpu) = desktop.gpu_texture.clone() {
                             let input = aether_codec::D3d11FrameInput {
@@ -813,9 +818,21 @@ pub async fn serve_authenticated_peer(
                         let bgra = desktop.ensure_bgra_bytes()?;
                         encoder.encode_bgra(w, h, bgra)?
                     };
+                    #[cfg(target_os = "windows")]
+                    let enc_elapsed_us = enc_start.elapsed().as_micros() as u32;
+                    #[cfg(not(target_os = "windows"))]
+                    let enc_elapsed_us = 0u32;
                     #[cfg(not(target_os = "windows"))]
                     let encoded =
                         encoder.encode_bgra(desktop.width, desktop.height, &desktop.bgra_bytes)?;
+                    encode_latency_ewma_us = if encode_latency_ewma_us == 0 {
+                        enc_elapsed_us
+                    } else {
+                        encode_latency_ewma_us
+                            .saturating_mul(7)
+                            .saturating_add(enc_elapsed_us)
+                            / 8
+                    };
                     if encoder.backend_name() != reported_backend {
                         reported_backend = encoder.backend_name().to_string();
                         tracing::info!("video encoder: {reported_backend}");
@@ -831,6 +848,7 @@ pub async fn serve_authenticated_peer(
                 };
                 let seq = frame_seq;
                 frame_seq = frame_seq.wrapping_add(1);
+                encoded_count = encoded_count.saturating_add(1);
                 last_frame_sent = Instant::now();
                 next_due = if next_due + min_interval < last_frame_sent {
                     // More than one frame behind: resync instead of bursting to catch up.
@@ -936,6 +954,22 @@ pub async fn serve_authenticated_peer(
                             );
                         }
                     }
+                }
+
+                if last_telemetry_at.elapsed() >= Duration::from_secs(1) {
+                    let msg = ControlMessage::HostTelemetry {
+                        encode_latency_us: encode_latency_ewma_us,
+                        encoded_fps: encoded_count.min(u32::from(u16::MAX)) as u16,
+                        local_drops: local_drop_count.min(u64::from(u32::MAX)) as u32,
+                    };
+                    encoded_count = 0;
+                    last_telemetry_at = Instant::now();
+                    let tx = ctrl_tx_fallback.clone();
+                    let _ = rt_enc.block_on(async move {
+                        if let Ok(mut guard) = tx.try_lock() {
+                            let _ = aether_net::write_control_msg(&mut guard, &msg).await;
+                        }
+                    });
                 }
             }
             Ok(())

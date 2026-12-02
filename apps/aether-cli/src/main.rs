@@ -533,6 +533,9 @@ async fn drive_viewer_network(
     let latest_rtt_us = Arc::new(AtomicU32::new(0));
     let need_pli_keyframe = Arc::new(AtomicBool::new(false));
     let ack_notify = Arc::new(Notify::new());
+    let host_telemetry = Arc::new(Mutex::new((0u32, 0u16, 0u32)));
+    let decode_in = Arc::new(AtomicU32::new(0));
+    let decode_out = Arc::new(AtomicU32::new(0));
 
     // 1. Unified single-decoder on a dedicated OS thread with bounded reorder buffer,
     //    decoded plane buffer recycling, PLI recovery & credit ACKs.
@@ -545,6 +548,8 @@ async fn drive_viewer_network(
     let decoder_label = Arc::new(Mutex::new(String::new()));
     let decoder_label_hud = decoder_label.clone();
     let latest_decode = setup.latest_frame.clone();
+    let decode_in_thread = decode_in.clone();
+    let decode_out_thread = decode_out.clone();
     let decode_handle = std::thread::spawn(move || {
         let mut decoder = ScreenDecoder::new();
         let mut last_decoded_seq = 0u32;
@@ -559,6 +564,7 @@ async fn drive_viewer_network(
         let notify_one = notify_decode.clone();
         let dims_one = dims_decode.clone();
         let latest_one = latest_decode.clone();
+        let decode_out_one = decode_out_thread.clone();
         let decode_one = move |decoder: &mut ScreenDecoder,
                                seq: u32,
                                payload: &[u8],
@@ -571,6 +577,7 @@ async fn drive_viewer_network(
                     if let Some(planes) = planes {
                         *dims_one.lock() = (planes.width, planes.height);
                         fps_one.fetch_add(1, Ordering::Relaxed);
+                        decode_out_one.fetch_add(1, Ordering::Relaxed);
                         if latest_one.push_latest(planes) {
                             let _ = proxy_one.send_event(ViewportEvent::FrameAvailable);
                         }
@@ -603,6 +610,7 @@ async fn drive_viewer_network(
                 notify_decode.notify_one();
             }
             if let Some((seq, payload)) = maybe_item {
+                decode_in_thread.fetch_add(1, Ordering::Relaxed);
                 let mut skip_drain = false;
                 if is_keyframe_packet(&payload) {
                     if last_decoded_seq != 0 && seq <= last_decoded_seq {
@@ -748,6 +756,9 @@ async fn drive_viewer_network(
     let dims_fb = video_dims.clone();
     let scale_fb = scale_label.clone();
     let hud_wake = hud_notify.clone();
+    let telemetry_fb = host_telemetry.clone();
+    let decode_in_fb = decode_in.clone();
+    let decode_out_fb = decode_out.clone();
     let target_fps = setup.fps;
     let bitrate_mbps = setup.bitrate_mbps;
     let feedback_task = tokio::spawn(async move {
@@ -767,7 +778,12 @@ async fn drive_viewer_network(
         let emit_hud = |fps: u32| {
             let loss_pct = (loss_fb.load(Ordering::Relaxed) as f32) / 10.0;
             let path_str = match aether_net::active_path_stats(&conn_hud) {
-                Some(p) => format!("{} {:.1}ms", p.mode_label, p.rtt.as_secs_f32() * 1000.0),
+                Some(p) => format!(
+                    "{} {:.1}ms {}",
+                    p.mode_label,
+                    p.rtt.as_secs_f32() * 1000.0,
+                    p.peer_addr
+                ),
                 None => {
                     let rtt_ms = (rtt_fb.load(Ordering::Relaxed) as f32) / 1000.0;
                     if rtt_ms > 0.05 {
@@ -803,6 +819,12 @@ async fn drive_viewer_network(
                     hud.push_str(note);
                 }
             }
+            let (enc_us, enc_fps, drops) = *telemetry_fb.lock();
+            let dec_in = decode_in_fb.swap(0, Ordering::Relaxed);
+            let dec_out = decode_out_fb.swap(0, Ordering::Relaxed);
+            hud.push_str(&format!(
+                " | enc {enc_us}us {enc_fps}fps drop {drops} | dec {dec_in}/{dec_out}"
+            ));
             let _ = proxy_stats.send_event(ViewportEvent::UpdateTitleStats(hud));
         };
 
@@ -981,6 +1003,13 @@ async fn drive_viewer_network(
             ControlMessage::HostNotice { text } => {
                 *transfer_note.lock() = Some((text, Instant::now()));
                 hud_notify.notify_one();
+            }
+            ControlMessage::HostTelemetry {
+                encode_latency_us,
+                encoded_fps,
+                local_drops,
+            } => {
+                *host_telemetry.lock() = (encode_latency_us, encoded_fps, local_drops);
             }
             _ => {}
         }

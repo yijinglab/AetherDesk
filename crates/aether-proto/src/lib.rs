@@ -234,6 +234,13 @@ pub enum ControlMessage {
     HostNotice {
         text: String,
     },
+    /// 1 Hz host pipeline telemetry surfaced in the Viewer HUD (encode latency, encoded fps,
+    /// local datagram drops). Appended last to preserve bincode variant discriminants.
+    HostTelemetry {
+        encode_latency_us: u32,
+        encoded_fps: u16,
+        local_drops: u32,
+    },
 }
 
 impl ControlMessage {

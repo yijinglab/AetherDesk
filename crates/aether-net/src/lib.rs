@@ -39,6 +39,8 @@ pub struct ActivePathStats {
     pub is_direct: bool,
     pub rtt: Duration,
     pub mode_label: &'static str,
+    /// Debug-formatted remote address of the selected path (e.g. `192.168.1.20:51820`).
+    pub peer_addr: String,
 }
 
 /// Queries the currently selected `iroh` transport path so the HUD and ABR see true Direct vs Relay
@@ -54,6 +56,7 @@ pub fn active_path_stats(conn: &Connection) -> Option<ActivePathStats> {
         is_direct,
         rtt: selected.rtt(),
         mode_label: if is_direct { "Direct" } else { "Relay" },
+        peer_addr: format!("{:?}", selected.remote_addr()),
     })
 }
 
