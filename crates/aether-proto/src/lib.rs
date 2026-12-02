@@ -241,6 +241,11 @@ pub enum ControlMessage {
         encoded_fps: u16,
         local_drops: u32,
     },
+    /// Viewer tells the Host whether it can hardware-decode HEVC. Appended last to preserve
+    /// bincode variant discriminants.
+    ConfigureCodec {
+        hevc: bool,
+    },
 }
 
 impl ControlMessage {

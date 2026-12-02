@@ -57,12 +57,29 @@ fn gpu_csc_allowed() -> bool {
 }
 
 const CODEC_TAG_H264_I420: u8 = 0x26;
+const CODEC_TAG_HEVC_I420: u8 = 0x27;
 const CODEC_TAG_TILE_YUV444: u8 = 0x44;
 const CODEC_FLAG_KEYFRAME: u8 = 0x01;
 /// Set when 4:2:0 H.264 luma/chroma use BT.709 studio coefficients (`D3D11VideoProcessor`).
 const CODEC_FLAG_BT709: u8 = 0x02;
 const CODEC_HEADER_LEN: usize = 10;
 const TILE_DIM: usize = 32;
+
+/// Video codec used by the hardware MFT pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+}
+
+impl VideoCodec {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+        }
+    }
+}
 
 /// Fast header inspection so transport receivers can distinguish self-contained IDR keyframes
 /// from inter-predicted P-frames without invoking the video decoder first.
@@ -300,6 +317,11 @@ pub struct ScreenEncoder {
     i420_v: Vec<u8>,
     /// Human-readable name of the H.264 backend in use.
     backend: String,
+    /// Viewer-requested codec; `active_codec` reflects what the hardware actually opened.
+    hevc_requested: bool,
+    active_codec: VideoCodec,
+    #[cfg(target_os = "windows")]
+    hevc_failed: bool,
     /// GPU `BGRA -> NV12` scaler and color-space converter (`ID3D11VideoProcessor`).
     #[cfg(target_os = "windows")]
     gpu_csc: Option<d3d11_csc::D3d11VideoConverter>,
@@ -344,6 +366,10 @@ impl ScreenEncoder {
             i420_u: Vec::new(),
             i420_v: Vec::new(),
             backend: String::new(),
+            hevc_requested: false,
+            active_codec: VideoCodec::H264,
+            #[cfg(target_os = "windows")]
+            hevc_failed: false,
             #[cfg(target_os = "windows")]
             gpu_csc: None,
             #[cfg(target_os = "windows")]
@@ -379,6 +405,20 @@ impl ScreenEncoder {
 
     pub fn set_fps(&mut self, fps: u8) {
         self.target_fps = fps.clamp(15, 144);
+    }
+
+    /// Selects the codec requested by the Viewer. Reopens the hardware encoder on change.
+    pub fn set_codec(&mut self, hevc: bool) {
+        if self.hevc_requested == hevc {
+            return;
+        }
+        self.hevc_requested = hevc;
+        self.force_next_idr = true;
+        #[cfg(target_os = "windows")]
+        {
+            self.hw = None;
+            self.hevc_failed = false;
+        }
     }
 
     pub fn update_abr(&mut self, target_bitrate_kbps: u32, yuv444: bool) {
@@ -450,11 +490,17 @@ impl ScreenEncoder {
         }
 
         let dev_key = input.device.as_raw() as usize;
+        let mut used_codec = if self.hevc_requested && !self.hevc_failed {
+            VideoCodec::Hevc
+        } else {
+            VideoCodec::H264
+        };
         if self.hw.is_some()
             && self.h264_dims == (enc_w, enc_h)
             && self.h264_fps == self.target_fps
             && self.hw_device_key == dev_key
             && self.hw_bt709
+            && self.active_codec == used_codec
         {
             if self.significant_bitrate_shift() {
                 let target = self.target_bitrate_kbps;
@@ -471,14 +517,33 @@ impl ScreenEncoder {
 
         // Release any previous session before opening a new one (some GPUs cap concurrent sessions).
         self.hw = None;
-        match mf_h264::MfH264Encoder::new_with_d3d11(
-            enc_w,
-            enc_h,
-            self.target_bitrate_kbps,
-            u32::from(self.target_fps),
-            Some((&input.device, input.adapter_luid)),
-            true,
-        ) {
+        let mut open_result =
+            mf_h264::MfH264Encoder::new_with_d3d11(
+                enc_w,
+                enc_h,
+                self.target_bitrate_kbps,
+                u32::from(self.target_fps),
+                Some((&input.device, input.adapter_luid)),
+                true,
+                used_codec,
+            );
+        if open_result.is_err() && used_codec == VideoCodec::Hevc {
+            if let Err(err) = &open_result {
+                tracing::warn!("hardware HEVC encoder unavailable, falling back to H.264: {err}");
+            }
+            self.hevc_failed = true;
+            used_codec = VideoCodec::H264;
+            open_result = mf_h264::MfH264Encoder::new_with_d3d11(
+                enc_w,
+                enc_h,
+                self.target_bitrate_kbps,
+                u32::from(self.target_fps),
+                Some((&input.device, input.adapter_luid)),
+                true,
+                used_codec,
+            );
+        }
+        match open_result {
             Ok(enc) => {
                 let mode = if enc.uses_d3d11_surfaces() {
                     "VRAM zero-copy"
@@ -486,11 +551,13 @@ impl ScreenEncoder {
                     "GPU NV12"
                 };
                 tracing::info!(
-                    "hardware H.264 encoder {} ({mode}) at {enc_w}x{enc_h} {}fps",
+                    "hardware {} encoder {} ({mode}) at {enc_w}x{enc_h} {}fps",
+                    used_codec.label(),
                     enc.name(),
                     self.target_fps,
                 );
                 self.backend = format!("{} ({mode})", enc.name());
+                self.active_codec = used_codec;
                 self.hw = Some(enc);
                 self.hw_device_key = dev_key;
                 self.hw_bt709 = true;
@@ -665,6 +732,7 @@ impl ScreenEncoder {
                                 &bitstream,
                                 is_keyframe,
                                 true,
+                                self.active_codec,
                             )));
                         }
                         Ok(None) => {
@@ -750,6 +818,7 @@ impl ScreenEncoder {
                         &bitstream,
                         is_keyframe,
                         false,
+                        self.active_codec,
                     )));
                 }
                 Ok(None) => {
@@ -844,6 +913,7 @@ impl ScreenEncoder {
                         &bitstream,
                         is_keyframe,
                         self.hw_bt709,
+                        self.active_codec,
                     )));
                 }
                 Ok(None) => {
@@ -885,6 +955,7 @@ impl ScreenEncoder {
                             &bitstream,
                             is_keyframe,
                             self.hw_bt709,
+                            self.active_codec,
                         )));
                     }
                     Ok(None) => return Ok(None),
@@ -986,7 +1057,7 @@ impl ScreenEncoder {
     }
 }
 
-/// Wraps an Annex-B H.264 access unit in the AetherDesk codec packet header.
+/// Wraps an Annex-B H.264/HEVC access unit in the AetherDesk codec packet header.
 #[cfg(target_os = "windows")]
 fn wrap_h264_packet(
     width: u32,
@@ -994,6 +1065,7 @@ fn wrap_h264_packet(
     bitstream: &[u8],
     is_keyframe: bool,
     bt709: bool,
+    codec: VideoCodec,
 ) -> EncodedVideoFrame {
     let mut flags = 0u8;
     if is_keyframe {
@@ -1003,7 +1075,10 @@ fn wrap_h264_packet(
         flags |= CODEC_FLAG_BT709;
     }
     let mut out = Vec::with_capacity(CODEC_HEADER_LEN + bitstream.len());
-    out.push(CODEC_TAG_H264_I420);
+    out.push(match codec {
+        VideoCodec::H264 => CODEC_TAG_H264_I420,
+        VideoCodec::Hevc => CODEC_TAG_HEVC_I420,
+    });
     out.push(flags);
     out.extend_from_slice(&width.to_be_bytes());
     out.extend_from_slice(&height.to_be_bytes());
@@ -1025,6 +1100,10 @@ pub struct ScreenDecoder {
     hw: Option<mf_h264_dec::MfH264Decoder>,
     #[cfg(target_os = "windows")]
     hw_failed: bool,
+    #[cfg(target_os = "windows")]
+    hw_hevc: Option<mf_h264_dec::MfH264Decoder>,
+    #[cfg(target_os = "windows")]
+    hevc_failed: bool,
     /// Set after switching decoders mid-stream: P-frames are refused until the next keyframe.
     awaiting_keyframe: bool,
     backend: String,
@@ -1049,6 +1128,10 @@ impl ScreenDecoder {
             hw: None,
             #[cfg(target_os = "windows")]
             hw_failed: false,
+            #[cfg(target_os = "windows")]
+            hw_hevc: None,
+            #[cfg(target_os = "windows")]
+            hevc_failed: false,
             awaiting_keyframe: false,
             backend: String::new(),
             tile_w: 0,
@@ -1134,6 +1217,18 @@ impl ScreenDecoder {
                 }
                 Ok(last_planes)
             }
+            CODEC_TAG_HEVC_I420 => {
+                if self.awaiting_keyframe && !is_keyframe {
+                    return Err(CodecError::NeedKeyframe);
+                }
+                #[cfg(target_os = "windows")]
+                if let Some(result) =
+                    self.decode_mf_hardware(VideoCodec::Hevc, packet, width, height, bt709, recycle)
+                {
+                    return result;
+                }
+                Err(CodecError::InvalidHeader)
+            }
             CODEC_TAG_TILE_YUV444 => {
                 if width != self.tile_w || height != self.tile_h {
                     let len = (width * height) as usize;
@@ -1191,6 +1286,18 @@ impl ScreenDecoder {
         &self.backend
     }
 
+    /// Whether HEVC hardware decoding is available on this machine.
+    pub fn hevc_available() -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            mf_h264_dec::MfH264Decoder::hevc_available()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
     /// Decodes with the Media Foundation decoder into semi-planar `NV12`. Returns `None` when the
     /// hardware path is unavailable so the caller uses OpenH264.
     #[cfg(target_os = "windows")]
@@ -1202,25 +1309,51 @@ impl ScreenDecoder {
         bt709: bool,
         recycle: Option<DecodedYuvPlanes>,
     ) -> Option<Result<Option<DecodedYuvPlanes>, CodecError>> {
-        if self.hw_failed || !hardware_decoding_allowed() {
+        self.decode_mf_hardware(VideoCodec::H264, annexb, width, height, bt709, recycle)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn decode_mf_hardware(
+        &mut self,
+        codec: VideoCodec,
+        annexb: &[u8],
+        width: u32,
+        height: u32,
+        bt709: bool,
+        recycle: Option<DecodedYuvPlanes>,
+    ) -> Option<Result<Option<DecodedYuvPlanes>, CodecError>> {
+        if !hardware_decoding_allowed() {
             return None;
         }
-        if self.hw.is_none() {
-            match mf_h264_dec::MfH264Decoder::new() {
+        let slot = match codec {
+            VideoCodec::H264 => &mut self.hw,
+            VideoCodec::Hevc => &mut self.hw_hevc,
+        };
+        let failed = match codec {
+            VideoCodec::H264 => &mut self.hw_failed,
+            VideoCodec::Hevc => &mut self.hevc_failed,
+        };
+        if *failed {
+            return None;
+        }
+        if slot.is_none() {
+            match mf_h264_dec::MfH264Decoder::new(codec) {
                 Ok(dec) => {
-                    tracing::info!("H.264 decoder: {}", dec.name());
+                    tracing::info!("{} decoder: {}", codec.label(), dec.name());
                     self.backend = dec.name().to_string();
-                    self.hw = Some(dec);
+                    *slot = Some(dec);
                 }
                 Err(err) => {
-                    tracing::warn!("Media Foundation H.264 decoder unavailable, using OpenH264: {err}");
-                    self.hw_failed = true;
+                    tracing::warn!(
+                        "Media Foundation {} decoder unavailable: {err}",
+                        codec.label()
+                    );
+                    *failed = true;
                     return None;
                 }
             }
         }
-        let result = self
-            .hw
+        let result = slot
             .as_mut()?
             .decode_into(annexb, width, height, bt709, recycle);
         match result {
@@ -1231,9 +1364,12 @@ impl ScreenDecoder {
                 Some(Ok(planes))
             }
             Err(err) => {
-                tracing::warn!("Media Foundation H.264 decoder failed, switching to OpenH264: {err}");
-                self.hw = None;
-                self.hw_failed = true;
+                tracing::warn!(
+                    "Media Foundation {} decoder failed: {err}",
+                    codec.label()
+                );
+                *slot = None;
+                *failed = true;
                 self.awaiting_keyframe = true;
                 Some(Err(CodecError::Hardware(err)))
             }

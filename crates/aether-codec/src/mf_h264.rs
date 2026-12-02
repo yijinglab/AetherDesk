@@ -8,6 +8,7 @@
 //! 2. **CPU NV12 fallback (`encode_nv12`)**: feeds system-memory `NV12` buffers when no D3D11
 //!    device is supplied or when a hybrid-GPU system encodes on a separate adapter.
 
+use crate::VideoCodec;
 use std::{
     collections::VecDeque,
     mem::{size_of, ManuallyDrop},
@@ -22,32 +23,31 @@ use windows::{
         Media::MediaFoundation::{
             eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_LowDelayVBR,
             eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_Base,
-            eAVEncH264VProfile_High, eAVEncH264VProfile_Main, ICodecAPI, IMF2DBuffer, IMFActivate,
-            IMFAttributes,
-            IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
-            IMFTransform, MFCreateAttributes, MFCreateDXGIDeviceManager,
-            MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-            MFNominalRange_16_235, MFStartup, MFTEnum2, MFTEnumEx, MFVideoTransferMatrix_BT601,
-            MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonBufferSize,
+            eAVEncH264VProfile_High, eAVEncH264VProfile_Main, eAVEncH265VProfile_Main,
+            ICodecAPI, IMF2DBuffer, IMFActivate, IMFAttributes, IMFDXGIDeviceManager,
+            IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
+            MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
+            MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFNominalRange_16_235,
+            MFStartup, MFTEnum2, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
+            MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonBufferSize,
             CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
             CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
             CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
             CODECAPI_AVEncVideoMaxNumRefFrame, CODECAPI_AVLowLatencyMode,
             METransformHaveOutput, METransformNeedInput, MFMediaType_Video,
-            MFSampleExtension_CleanPoint, MFVideoFormat_H264, MFVideoFormat_NV12,
-            MFVideoInterlace_Progressive, MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER,
-            MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-            MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-            MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
-            MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
-            MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-            MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT,
-            MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
-            MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
-            MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-            MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE,
-            MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
-            MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+            MFSampleExtension_CleanPoint, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+            MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID,
+            MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
+            MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+            MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+            MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+            MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+            MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT, MF_E_NO_EVENTS_AVAILABLE,
+            MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
+            MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+            MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
+            MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE,
+            MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
         },
         System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED},
     },
@@ -77,7 +77,7 @@ fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
 }
 
 /// Iterates `(nal_type, start_offset_including_start_code)` over an Annex-B byte stream.
-fn annexb_nal_starts(data: &[u8]) -> Vec<(u8, usize)> {
+fn annexb_nal_starts(data: &[u8], codec: VideoCodec) -> Vec<(u8, usize)> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i + 3 <= data.len() {
@@ -95,7 +95,11 @@ fn annexb_nal_starts(data: &[u8]) -> Vec<(u8, usize)> {
         };
         if is_start {
             if let Some(&header) = data.get(i + code_len) {
-                out.push((header & 0x1F, i));
+                let nal_type = match codec {
+                    VideoCodec::H264 => header & 0x1F,
+                    VideoCodec::Hevc => (header >> 1) & 0x3F,
+                };
+                out.push((nal_type, i));
             }
             i += code_len;
         } else {
@@ -105,12 +109,17 @@ fn annexb_nal_starts(data: &[u8]) -> Vec<(u8, usize)> {
     out
 }
 
-/// Copies the SPS (7) and PPS (8) NAL units, with their start codes, out of an Annex-B stream.
-fn extract_parameter_sets(data: &[u8]) -> Vec<u8> {
-    let starts = annexb_nal_starts(data);
+/// Copies the parameter-set NAL units (H.264 SPS/PPS, HEVC VPS/SPS/PPS), with their start codes,
+/// out of an Annex-B stream.
+fn extract_parameter_sets(data: &[u8], codec: VideoCodec) -> Vec<u8> {
+    let starts = annexb_nal_starts(data, codec);
     let mut out = Vec::new();
     for (idx, &(nal_type, start)) in starts.iter().enumerate() {
-        if nal_type == 7 || nal_type == 8 {
+        let is_parameter_set = match codec {
+            VideoCodec::H264 => nal_type == 7 || nal_type == 8,
+            VideoCodec::Hevc => matches!(nal_type, 32 | 33 | 34),
+        };
+        if is_parameter_set {
             let end = starts.get(idx + 1).map_or(data.len(), |&(_, s)| s);
             out.extend_from_slice(&data[start..end]);
         }
@@ -141,12 +150,19 @@ pub struct MfH264Encoder {
     max_bitrate_bps: u32,
     vbv_bytes: u32,
     rate_boost_active: bool,
+    codec: VideoCodec,
 }
 
 impl MfH264Encoder {
     /// Opens the first hardware H.264 encoder MFT in CPU NV12 buffer mode.
-    pub fn new(width: u32, height: u32, bitrate_kbps: u32, fps: u32) -> Result<Self, String> {
-        Self::new_with_d3d11(width, height, bitrate_kbps, fps, None, false)
+    pub fn new(
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        fps: u32,
+        codec: VideoCodec,
+    ) -> Result<Self, String> {
+        Self::new_with_d3d11(width, height, bitrate_kbps, fps, None, false, codec)
     }
 
     /// Opens a hardware H.264 encoder MFT, preferring an encoder on `d3d11`'s adapter (`LUID`)
@@ -159,6 +175,7 @@ impl MfH264Encoder {
         fps: u32,
         d3d11: Option<(&ID3D11Device, LUID)>,
         bt709: bool,
+        codec: VideoCodec,
     ) -> Result<Self, String> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -170,7 +187,7 @@ impl MfH264Encoder {
             if let Some((device, luid)) = d3d11 {
                 match Self::create_device_manager(device) {
                     Ok(mgr) => {
-                        let activates = Self::enumerate_activates(Some(luid))?;
+                        let activates = Self::enumerate_activates(Some(luid), codec)?;
                         for activate in activates {
                             match Self::open(
                                 activate.clone(),
@@ -180,6 +197,7 @@ impl MfH264Encoder {
                                 fps,
                                 Some((device.clone(), mgr.clone())),
                                 bt709,
+                                codec,
                             ) {
                                 Ok(enc) => return Ok(enc),
                                 Err(err) => {
@@ -193,17 +211,30 @@ impl MfH264Encoder {
                 }
             }
 
-            // 2. Fallback: any hardware H.264 encoder MFT in system-memory NV12 mode.
-            let activates = Self::enumerate_activates(None)?;
+            // 2. Fallback: any hardware encoder MFT in system-memory NV12 mode.
+            let activates = Self::enumerate_activates(None, codec)?;
             if activates.is_empty() {
                 return Err(if errors.is_empty() {
-                    "no hardware H.264 encoder found".into()
+                    format!("no hardware {} encoder found", codec.label())
                 } else {
-                    format!("no usable hardware H.264 encoder: {}", errors.join("; "))
+                    format!(
+                        "no usable hardware {} encoder: {}",
+                        codec.label(),
+                        errors.join("; ")
+                    )
                 });
             }
             for activate in activates {
-                match Self::open(activate.clone(), width, height, bitrate_kbps, fps, None, bt709) {
+                match Self::open(
+                    activate.clone(),
+                    width,
+                    height,
+                    bitrate_kbps,
+                    fps,
+                    None,
+                    bt709,
+                    codec,
+                ) {
                     Ok(enc) => return Ok(enc),
                     Err(err) => {
                         let _ = activate.ShutdownObject();
@@ -228,14 +259,20 @@ impl MfH264Encoder {
         Ok(manager)
     }
 
-    unsafe fn enumerate_activates(adapter_luid: Option<LUID>) -> Result<Vec<IMFActivate>, String> {
+    unsafe fn enumerate_activates(
+        adapter_luid: Option<LUID>,
+        codec: VideoCodec,
+    ) -> Result<Vec<IMFActivate>, String> {
         let input = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
             guidSubtype: MFVideoFormat_NV12,
         };
         let output = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
-            guidSubtype: MFVideoFormat_H264,
+            guidSubtype: match codec {
+                VideoCodec::H264 => MFVideoFormat_H264,
+                VideoCodec::Hevc => MFVideoFormat_HEVC,
+            },
         };
         let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
         let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
@@ -302,8 +339,9 @@ impl MfH264Encoder {
         fps: u32,
         d3d11: Option<(ID3D11Device, IMFDXGIDeviceManager)>,
         bt709: bool,
+        codec: VideoCodec,
     ) -> Result<Self, String> {
-        let name = Self::friendly_name(&activate);
+        let name = Self::friendly_name(&activate, codec);
         let transform: IMFTransform = activate
             .ActivateObject()
             .map_err(|e| hr_err("ActivateObject", e))?;
@@ -372,8 +410,12 @@ impl MfH264Encoder {
         };
 
         // Encoders require the output type before the input type. Prefer High -> Main -> Base profile
-        // (CABAC + 8x8 transform keeps crisp text) with 0 B-frames.
-        let out_type = Self::video_type(&MFVideoFormat_H264, width, height, fps)?;
+        // for H.264 (CABAC + 8x8 transform keeps crisp text) and Main for HEVC, with 0 B-frames.
+        let out_format = match codec {
+            VideoCodec::H264 => MFVideoFormat_H264,
+            VideoCodec::Hevc => MFVideoFormat_HEVC,
+        };
+        let out_type = Self::video_type(&out_format, width, height, fps)?;
         out_type
             .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)
             .map_err(|e| hr_err("MF_MT_AVG_BITRATE", e))?;
@@ -383,17 +425,27 @@ impl MfH264Encoder {
             MFNominalRange_16_235.0 as u32,
         );
         let mut set_ok = false;
-        for profile in [
-            eAVEncH264VProfile_High,
-            eAVEncH264VProfile_Main,
-            eAVEncH264VProfile_Base,
-        ] {
-            out_type
-                .SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)
-                .map_err(|e| hr_err("MF_MT_MPEG2_PROFILE", e))?;
-            if transform.SetOutputType(0, &out_type, 0).is_ok() {
-                set_ok = true;
-                break;
+        match codec {
+            VideoCodec::H264 => {
+                for profile in [
+                    eAVEncH264VProfile_High,
+                    eAVEncH264VProfile_Main,
+                    eAVEncH264VProfile_Base,
+                ] {
+                    out_type
+                        .SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)
+                        .map_err(|e| hr_err("MF_MT_MPEG2_PROFILE", e))?;
+                    if transform.SetOutputType(0, &out_type, 0).is_ok() {
+                        set_ok = true;
+                        break;
+                    }
+                }
+            }
+            VideoCodec::Hevc => {
+                out_type
+                    .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main.0 as u32)
+                    .map_err(|e| hr_err("MF_MT_MPEG2_PROFILE", e))?;
+                set_ok = transform.SetOutputType(0, &out_type, 0).is_ok();
             }
         }
         if !set_ok {
@@ -453,6 +505,7 @@ impl MfH264Encoder {
             max_bitrate_bps,
             vbv_bytes,
             rate_boost_active: false,
+            codec,
         };
         enc.load_sequence_header();
         Ok(enc)
@@ -478,7 +531,7 @@ impl MfH264Encoder {
         Ok(t)
     }
 
-    unsafe fn friendly_name(activate: &IMFActivate) -> String {
+    unsafe fn friendly_name(activate: &IMFActivate, codec: VideoCodec) -> String {
         let mut raw = PWSTR::null();
         let mut len = 0u32;
         if activate
@@ -492,7 +545,7 @@ impl MfH264Encoder {
                 return name;
             }
         }
-        "Hardware H.264 encoder".into()
+        format!("Hardware {} encoder", codec.label())
     }
 
     /// Some encoders publish SPS/PPS only in the output media type, not in the byte stream.
@@ -511,7 +564,7 @@ impl MfH264Encoder {
             .GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut blob, None)
             .is_ok()
         {
-            let sets = extract_parameter_sets(&blob);
+            let sets = extract_parameter_sets(&blob, self.codec);
             if !sets.is_empty() {
                 self.parameter_sets = sets;
             }
@@ -772,14 +825,20 @@ impl MfH264Encoder {
             return Ok(());
         }
 
-        let nals = annexb_nal_starts(&bytes);
-        let has_idr = nals.iter().any(|&(t, _)| t == 5);
-        let has_sps = nals.iter().any(|&(t, _)| t == 7);
+        let nals = annexb_nal_starts(&bytes, self.codec);
+        let has_idr = nals.iter().any(|&(t, _)| match self.codec {
+            VideoCodec::H264 => t == 5,
+            VideoCodec::Hevc => matches!(t, 19 | 20 | 21),
+        });
+        let has_param_sets = nals.iter().any(|&(t, _)| match self.codec {
+            VideoCodec::H264 => t == 7,
+            VideoCodec::Hevc => t == 33,
+        });
         let clean_point = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
         let keyframe = has_idr || clean_point;
 
-        if has_sps {
-            let sets = extract_parameter_sets(&bytes);
+        if has_param_sets {
+            let sets = extract_parameter_sets(&bytes, self.codec);
             if !sets.is_empty() {
                 self.parameter_sets = sets;
             }
@@ -818,10 +877,13 @@ mod tests {
             0, 0, 1, 0x68, 3, // PPS
             0, 0, 0, 1, 0x65, 9, 9, // IDR
         ];
-        let nals: Vec<u8> = annexb_nal_starts(&stream).iter().map(|&(t, _)| t).collect();
+        let nals: Vec<u8> = annexb_nal_starts(&stream, VideoCodec::H264)
+            .iter()
+            .map(|&(t, _)| t)
+            .collect();
         assert_eq!(nals, vec![7, 8, 5]);
         assert_eq!(
-            extract_parameter_sets(&stream),
+            extract_parameter_sets(&stream, VideoCodec::H264),
             vec![0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3]
         );
     }

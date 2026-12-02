@@ -133,7 +133,9 @@ impl AbrController {
         self.max_fps = clamped_max_fps;
         self.configured_max_fps = clamped_max_fps;
         if auto_fps {
-            self.current_fps = 30u8.clamp(clamped_min_fps, clamped_max_fps);
+            // Start at the negotiated ceiling so the encoder is opened once at the final frame
+            // rate instead of being reopened on every 30->60->90->120 ramp step.
+            self.current_fps = clamped_max_fps;
         } else {
             self.current_fps = clamped_max_fps;
         }
@@ -412,7 +414,7 @@ mod tests {
         abr.set_auto_negotiation(true, true, 30, 120, 2_000, 1_000_000);
         let d = abr.on_path_sample(0, 1_000, 8_000, true);
         assert!(d.target_bitrate_kbps > 8_000);
-        assert_eq!(d.max_fps, 60);
+        assert_eq!(d.max_fps, 120);
     }
 
     #[test]

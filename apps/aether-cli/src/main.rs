@@ -107,13 +107,14 @@ fn parse_bitrate_mbps(raw: &str) -> Result<u32, String> {
     }
 }
 
-/// `StreamViewport` + `ConfigureStream` + `NegotiateStream` messages that configure the Host stream.
+/// `ConfigureCodec` + `StreamViewport` + `ConfigureStream` + `NegotiateStream` messages that
+/// configure the Host stream.
 fn stream_control_messages(
     plan: StreamPlan,
     fps: u8,
     bitrate_mbps: u32,
     yuv444: bool,
-) -> [ControlMessage; 3] {
+) -> Vec<ControlMessage> {
     let auto_fps = fps == 0;
     let auto_bitrate = bitrate_mbps == 0;
     let init_fps = if auto_fps { 30 } else { fps };
@@ -127,7 +128,10 @@ fn stream_control_messages(
     } else {
         base_kbps
     };
-    [
+    vec![
+        ControlMessage::ConfigureCodec {
+            hevc: ScreenDecoder::hevc_available(),
+        },
         ControlMessage::StreamViewport {
             max_width: plan.max_output.0,
             max_height: plan.max_output.1,

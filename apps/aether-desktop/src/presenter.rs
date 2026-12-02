@@ -80,6 +80,8 @@ struct SharedEncoderState {
     /// EWMA of the measured send->decode-ACK round trip. The QUIC path RTT alone underestimates
     /// the credit loop because it excludes reassembly and hardware decode time.
     ack_rtt_us: u32,
+    /// Viewer requested HEVC (`ConfigureCodec`).
+    hevc: bool,
     /// Largest stream size requested by the Viewer (`ControlMessage::StreamViewport`).
     max_output: (u32, u32),
 }
@@ -145,6 +147,7 @@ pub async fn serve_authenticated_peer(
         highest_acked_seq: 0,
         last_ack_at: Instant::now(),
         ack_rtt_us: 0,
+        hevc: false,
         max_output: DEFAULT_MAX_OUTPUT,
     }));
 
@@ -260,6 +263,12 @@ pub async fn serve_authenticated_peer(
                         let mut guard = tx_ref.lock().await;
                         let _ = aether_net::write_control_msg(&mut guard, &pong).await;
                     });
+                }
+                ControlMessage::ConfigureCodec { hevc } => {
+                    tracing::info!("viewer codec request: hevc={hevc}");
+                    let mut guard = cfg_ctrl.lock();
+                    guard.hevc = hevc;
+                    guard.force_keyframe = true;
                 }
                 ControlMessage::ConfigureStream {
                     max_fps,
@@ -757,13 +766,14 @@ pub async fn serve_authenticated_peer(
                     )
                 } else {
                     let mut desktop = frame_to_encode.expect("frame_to_encode present");
-                    let (force_kf, yuv444, bitrate_kbps, fec_ratio, max_output) = {
+                    let (force_kf, yuv444, hevc, bitrate_kbps, fec_ratio, max_output) = {
                         let mut g = shared_cfg.lock();
                         let fk = g.force_keyframe;
                         g.force_keyframe = false;
                         (
                             fk,
                             g.yuv444,
+                            g.hevc,
                             g.decision.target_bitrate_kbps,
                             g.decision.fec_redundancy_ratio,
                             g.max_output,
@@ -773,6 +783,7 @@ pub async fn serve_authenticated_peer(
                     if force_kf {
                         encoder.request_keyframe();
                     }
+                    encoder.set_codec(hevc);
                     encoder.set_fps(state_snap.decision.max_fps);
                     encoder.update_abr(bitrate_kbps, yuv444);
                     encoder.set_max_output(max_output.0, max_output.1);

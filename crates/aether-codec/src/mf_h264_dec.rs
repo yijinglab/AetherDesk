@@ -6,8 +6,10 @@
 //! semi-planar `NV12` (`Y` + interleaved `UV`) so `wgpu` uploads `R8Unorm` + `Rg8Unorm` textures
 //! without per-pixel CPU deinterleaving.
 
-use crate::{mf_h264::ensure_media_foundation, ChromaMode, DecodedYuvPlanes};
-use std::mem::ManuallyDrop;
+use crate::{
+    mf_h264::ensure_media_foundation, ChromaMode, DecodedYuvPlanes, VideoCodec,
+};
+use std::{mem::ManuallyDrop, sync::OnceLock>;
 use windows::{
     core::{Interface, VARIANT},
     Win32::{
@@ -24,12 +26,12 @@ use windows::{
             ICodecAPI, IMF2DBuffer, IMF2DBuffer2, IMFDXGIBuffer, IMFDXGIDeviceManager,
             IMFMediaBuffer, IMFSample, IMFTransform, MF2DBuffer_LockFlags_Read,
             MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-            CLSID_MSH264DecoderMFT, CODECAPI_AVLowLatencyMode, MFMediaType_Video,
-            MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+            CLSID_MSH264DecoderMFT, CLSID_MSH265DecoderMFT, CODECAPI_AVLowLatencyMode,
+            MFMediaType_Video, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
             MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
             MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
             MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-            MFVideoFormat_H264, MFVideoFormat_NV12, MF_E_NOTACCEPTING,
+            MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MF_E_NOTACCEPTING,
             MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
             MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
         },
@@ -74,14 +76,24 @@ pub struct MfH264Decoder {
 unsafe impl Send for MfH264Decoder {}
 
 impl MfH264Decoder {
-    pub fn new() -> Result<Self, String> {
+    /// Whether the Microsoft HEVC decoder MFT can be created (requires the HEVC Video Extension
+    /// on some Windows editions). Cached for the process lifetime.
+    pub fn hevc_available() -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| Self::new(VideoCodec::Hevc).is_ok())
+    }
+
+    pub fn new(codec: VideoCodec) -> Result<Self, String> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             ensure_media_foundation()?;
 
-            let transform: IMFTransform =
-                CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
-                    .map_err(|e| hr_err("create Microsoft H.264 decoder", e))?;
+            let clsid = match codec {
+                VideoCodec::H264 => &CLSID_MSH264DecoderMFT,
+                VideoCodec::Hevc => &CLSID_MSH265DecoderMFT,
+            };
+            let transform: IMFTransform = CoCreateInstance(clsid, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| hr_err(&format!("create Microsoft {} decoder", codec.label()), e))?;
             let attrs = transform
                 .GetAttributes()
                 .map_err(|e| hr_err("GetAttributes", e))?;
@@ -105,9 +117,9 @@ impl MfH264Decoder {
                 }
             }
             let name = if manager.is_some() {
-                "Microsoft H.264 decoder (DXVA NV12)".to_string()
+                format!("Microsoft {} decoder (DXVA NV12)", codec.label())
             } else {
-                "Microsoft H.264 decoder (NV12 software)".to_string()
+                format!("Microsoft {} decoder (NV12 software)", codec.label())
             };
 
             let in_type = MFCreateMediaType().map_err(|e| hr_err("MFCreateMediaType", e))?;
@@ -115,7 +127,13 @@ impl MfH264Decoder {
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
                 .map_err(|e| hr_err("MF_MT_MAJOR_TYPE", e))?;
             in_type
-                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+                .SetGUID(
+                    &MF_MT_SUBTYPE,
+                    &match codec {
+                        VideoCodec::H264 => MFVideoFormat_H264,
+                        VideoCodec::Hevc => MFVideoFormat_HEVC,
+                    },
+                )
                 .map_err(|e| hr_err("MF_MT_SUBTYPE", e))?;
             transform
                 .SetInputType(0, &in_type, 0)
