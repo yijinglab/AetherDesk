@@ -269,7 +269,7 @@ impl AbrController {
 
         // 2. Dynamic FEC redundancy scaling. Direct links get a 15% floor (Wi-Fi bursts and
         //    1Gbps->Wi-Fi rate steps routinely lose 2-3 adjacent shards), relay 8%.
-        let fec_floor = if is_direct { 0.15 } else { 0.08 };
+        let fec_floor: f32 = if is_direct { 0.15 } else { 0.08 };
         let fec_redundancy_ratio = if loss_rate_permille <= 5 {
             fec_floor
         } else if loss_rate_permille <= 120 {
