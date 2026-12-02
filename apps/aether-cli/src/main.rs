@@ -1,4 +1,6 @@
-use aether_codec::{is_keyframe_packet, ScreenDecoder, StreamPlan, StreamResolution};
+use aether_codec::{
+    is_keyframe_packet, CodecPreference, ScreenDecoder, StreamPlan, StreamResolution,
+};
 use aether_crypto::{generate_6digit_passcode, DeviceIdentity};
 use aether_input::{enable_per_monitor_dpi_awareness, ClipboardBridge};
 use aether_media::FrameReassembler;
@@ -69,7 +71,15 @@ enum Commands {
         /// Target video bitrate in Mbps: auto (negotiate 8-1000), 8, or 10-1000
         #[arg(long, default_value = "auto", value_parser = parse_bitrate_mbps)]
         bitrate: u32,
+        /// Video codec: auto (H.265 when supported), h264, or h265
+        #[arg(long, default_value = "auto", value_parser = parse_codec)]
+        codec: CodecPreference,
     },
+}
+
+fn parse_codec(raw: &str) -> Result<CodecPreference, String> {
+    CodecPreference::parse(raw)
+        .ok_or_else(|| format!("unknown codec {raw:?}; use auto, h264, or h265"))
 }
 
 fn parse_resolution(raw: &str) -> Result<StreamResolution, String> {
@@ -114,6 +124,7 @@ fn stream_control_messages(
     fps: u8,
     bitrate_mbps: u32,
     yuv444: bool,
+    hevc: bool,
 ) -> Vec<ControlMessage> {
     let auto_fps = fps == 0;
     let auto_bitrate = bitrate_mbps == 0;
@@ -129,9 +140,7 @@ fn stream_control_messages(
         base_kbps
     };
     vec![
-        ControlMessage::ConfigureCodec {
-            hevc: ScreenDecoder::hevc_available(),
-        },
+        ControlMessage::ConfigureCodec { hevc },
         ControlMessage::StreamViewport {
             max_width: plan.max_output.0,
             max_height: plan.max_output.1,
@@ -161,6 +170,7 @@ async fn drive_viewport_controls(
     mut resolution: StreamResolution,
     host: (u32, u32),
     yuv444: bool,
+    hevc: bool,
     fps: u8,
     bitrate_mbps: u32,
     mut last: StreamPlan,
@@ -197,7 +207,7 @@ async fn drive_viewport_controls(
                     let plan = resolution.plan(host, last_window, plan_fps);
                     if plan.output != last.output {
                         last = plan;
-                        for msg in stream_control_messages(plan, fps, bitrate_mbps, yuv444) {
+                        for msg in stream_control_messages(plan, fps, bitrate_mbps, yuv444, hevc) {
                             if out.send(msg).is_err() {
                                 return;
                             }
@@ -215,7 +225,7 @@ async fn drive_viewport_controls(
                         pending_resize = None;
                         let plan = resolution.plan(host, last_window, plan_fps);
                         last = plan;
-                        for msg in stream_control_messages(plan, fps, bitrate_mbps, yuv444) {
+                        for msg in stream_control_messages(plan, fps, bitrate_mbps, yuv444, hevc) {
                             if out.send(msg).is_err() {
                                 return;
                             }
@@ -245,6 +255,10 @@ struct ViewerStreamSetup {
     resolution: StreamResolution,
     initial_scale: DisplayScaleMode,
     yuv444: bool,
+    /// Request H.265/HEVC from the Host (resolved from `--codec` at launch).
+    hevc: bool,
+    /// One-shot HUD note shown at session start (e.g. H.265 requested but unavailable).
+    initial_note: Option<String>,
     fps: u8,
     bitrate_mbps: u32,
     initial_plan: StreamPlan,
@@ -323,8 +337,13 @@ fn main() -> anyhow::Result<()> {
             scale,
             fps,
             bitrate,
+            codec,
         } => {
             let short_label = summarize_target_label(&target);
+            let (hevc, codec_note) = codec.resolve_hevc();
+            if let Some(note) = codec_note {
+                tracing::warn!("{note}");
+            }
             let (event_loop, proxy) = build_viewport_loop()?;
             let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
             let (file_tx, file_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
@@ -346,7 +365,7 @@ fn main() -> anyhow::Result<()> {
                 .await?;
                 let mut s = node.connect_viewer(&target, &passcode).await?;
                 let plan = resolution.plan((s.desktop_width, s.desktop_height), None, plan_fps);
-                for msg in stream_control_messages(plan, fps, bitrate, yuv444) {
+                for msg in stream_control_messages(plan, fps, bitrate, yuv444, hevc) {
                     s.send_control(&msg).await?;
                 }
                 Ok::<(ViewerSession, StreamPlan), anyhow::Error>((s, plan))
@@ -362,6 +381,8 @@ fn main() -> anyhow::Result<()> {
                 resolution,
                 initial_scale: scale,
                 yuv444,
+                hevc,
+                initial_note: codec_note.map(str::to_string),
                 fps,
                 bitrate_mbps: bitrate,
                 initial_plan,
@@ -479,7 +500,9 @@ async fn drive_viewer_network(
     let proxy_stats = proxy.clone();
     let mut ctrl_tx = session.ctrl_tx;
     let (ctrl_out_tx, mut ctrl_out_rx) = tokio::sync::mpsc::unbounded_channel::<ControlMessage>();
-    let transfer_note = Arc::new(Mutex::new(None::<(String, Instant)>));
+    let transfer_note = Arc::new(Mutex::new(
+        setup.initial_note.map(|note| (note, Instant::now())),
+    ));
     let scale_label = Arc::new(Mutex::new(setup.initial_scale.short_label().to_string()));
     let video_dims = Arc::new(Mutex::new((
         setup.initial_plan.output.0,
@@ -511,6 +534,7 @@ async fn drive_viewer_network(
         setup.resolution,
         (session.desktop_width, session.desktop_height),
         setup.yuv444,
+        setup.hevc,
         setup.fps,
         setup.bitrate_mbps,
         setup.initial_plan,

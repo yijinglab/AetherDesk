@@ -4,7 +4,7 @@ export component MainWindow inherits Window {
     title: "AetherDesk - Decentralized Low-Latency Remote Desktop";
     min-width: 760px;
     preferred-width: 780px;
-    preferred-height: 725px;
+    preferred-height: 770px;
     background: #0d1117;
 
     init => {
@@ -29,6 +29,8 @@ export component MainWindow inherits Window {
     in-out property <int> display-scale-index: 0;
     // 0 = Auto (30-120 FPS), 1 = 30 FPS, 2 = 60 FPS, 3 = 90 FPS, 4 = 120 FPS
     in-out property <int> stream-fps-index: 0;
+    // 0 = Auto (H.265 when both ends support it), 1 = H.264, 2 = H.265 / HEVC
+    in-out property <int> stream-codec-index: 0;
     in-out property <int> stream-bitrate-preset-index: 0;
     in-out property <string> stream-bitrate-input: "auto";
     in property <bool> local-signal-running: false;
@@ -268,6 +270,23 @@ export component MainWindow inherits Window {
 
                     HorizontalBox {
                         padding: 0px;
+                        spacing: 10px;
+                        Text {
+                            text: "Video Codec";
+                            font-size: 12px;
+                            color: #8b949e;
+                            min-width: 108px;
+                            vertical-alignment: center;
+                        }
+                        ComboBox {
+                            horizontal-stretch: 1;
+                            model: ["Auto (H.265 if supported)", "H.264 (AVC)", "H.265 (HEVC)"];
+                            current-index <=> root.stream-codec-index;
+                        }
+                    }
+
+                    HorizontalBox {
+                        padding: 0px;
                         spacing: 8px;
                         Text {
                             text: "Bitrate (Mbps)";
@@ -380,7 +399,7 @@ export component MainWindow inherits Window {
 
                     LineEdit {
                         horizontal-stretch: 1;
-                        placeholder-text: "Custom aether-relay URL (empty = Direct P2P first, auto fastest iroh relay)";
+                        placeholder-text: "Custom aether-relay URL (empty = P2P: LAN / IPv6 / NAT hole punching, public relay only as rendezvous)";
                         text <=> root.relay-url-input;
                         accepted => { root.apply-signal-url(root.signal-url-input, root.relay-url-input); }
                         edited => { root.settings-edited(root.signal-url-input, root.relay-url-input); }

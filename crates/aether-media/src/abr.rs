@@ -202,14 +202,15 @@ impl AbrController {
         // Effective ceiling respects user max; in Auto bitrate mode it adapts to link class so
         // WAN/Relay links stay snappy without queue buildup while LAN still gets crystal-clear streams.
         let effective_max_bitrate = if self.auto_bitrate {
+            // LAN (Wi-Fi 150Mbps links deliver ~70-90Mbps of goodput), internet P2P, then relay.
             let path_cap = if is_direct && baseline_rtt_us > 0 && baseline_rtt_us < 8_000 {
-                60_000
+                80_000
             } else if is_direct && baseline_rtt_us < 35_000 {
-                25_000
+                40_000
             } else if baseline_rtt_us < 60_000 {
-                18_000
+                20_000
             } else {
-                10_000
+                12_000
             };
             self.max_bitrate_kbps
                 .min(path_cap)
@@ -260,8 +261,15 @@ impl AbrController {
                 self.last_backoff_at = Some(Instant::now());
             }
         } else if clean_link && can_ramp {
+            // Ramp faster while far below the path ceiling so a fresh session reaches full quality
+            // in ~3-4s instead of ~15s, then slow down near the ceiling to avoid overshoot.
+            let factor = if self.current_bitrate_kbps.saturating_mul(2) < effective_max_bitrate {
+                1.30
+            } else {
+                1.12
+            };
             self.current_bitrate_kbps =
-                ((self.current_bitrate_kbps as f32 * 1.12) as u32 + 400).min(effective_max_bitrate);
+                ((self.current_bitrate_kbps as f32 * factor) as u32 + 400).min(effective_max_bitrate);
             self.last_ramp_at = Some(Instant::now());
         }
 

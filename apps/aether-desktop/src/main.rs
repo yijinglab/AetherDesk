@@ -448,7 +448,7 @@ fn main() -> anyhow::Result<()> {
         let ui_weak = ui.as_weak();
         ui.on_connect_remote(
             move |target, passcode, yuv444, resolution_index, scale_index, fps_index, bitrate_str| {
-                let (sig_url, relay_url) = ui_weak
+                let (sig_url, relay_url, codec_index) = ui_weak
                     .upgrade()
                     .map(|w| {
                         let sig = w.get_signal_url_input().to_string();
@@ -457,9 +457,10 @@ fn main() -> anyhow::Result<()> {
                         (
                             sig,
                             if rel.is_empty() { None } else { Some(rel) },
+                            w.get_stream_codec_index(),
                         )
                     })
-                    .unwrap_or_else(|| ("http://127.0.0.1:8440".into(), None));
+                    .unwrap_or_else(|| ("http://127.0.0.1:8440".into(), None, 0));
 
                 let ui_status = ui_weak.clone();
                 viewer_worker::spawn_remote_viewer_process(
@@ -477,6 +478,9 @@ fn main() -> anyhow::Result<()> {
                             .to_string(),
                         fps: fps_from_index(fps_index),
                         bitrate_mbps: parse_bitrate_mbps(&bitrate_str),
+                        codec: aether_codec::CodecPreference::from_index(codec_index)
+                            .as_str()
+                            .to_string(),
                     },
                     move |status_msg| {
                         let ui_cb = ui_status.clone();

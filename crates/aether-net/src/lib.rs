@@ -38,9 +38,40 @@ pub enum IncomingDatagram {
 pub struct ActivePathStats {
     pub is_direct: bool,
     pub rtt: Duration,
+    /// `LAN`, `P2P` (public IPv4, usually hole-punched), `P2P-v6` (global IPv6) or `Relay`.
     pub mode_label: &'static str,
-    /// Debug-formatted remote address of the selected path (e.g. `192.168.1.20:51820`).
+    /// Remote address of the selected path (e.g. `192.168.1.20:51820` or `[2408:...]:51820`).
     pub peer_addr: String,
+}
+
+/// Extracts a `SocketAddr` from a transport address `Debug` string such as `Ip(1.2.3.4:5)`.
+fn socket_from_debug(raw: &str) -> Option<SocketAddr> {
+    if let Ok(sock) = raw.trim().parse() {
+        return Some(sock);
+    }
+    let start = raw.find('(')? + 1;
+    let end = raw.rfind(')')?;
+    raw.get(start..end)?.trim().parse().ok()
+}
+
+fn is_private_v4(v4: &std::net::Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    oct[0] == 10 || (oct[0] == 172 && (16..=31).contains(&oct[1])) || (oct[0] == 192 && oct[1] == 168)
+}
+
+/// Unique local IPv6 (`fc00::/7`), i.e. a LAN-scoped IPv6 address.
+fn is_ula_v6(v6: &std::net::Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xfe00) == 0xfc00
+}
+
+/// HUD label for a direct path given the peer's socket address.
+fn direct_path_label(sock: &SocketAddr) -> &'static str {
+    match sock.ip() {
+        IpAddr::V4(v4) if is_private_v4(&v4) || v4.is_loopback() => "LAN",
+        IpAddr::V4(_) => "P2P",
+        IpAddr::V6(v6) if is_ula_v6(&v6) || v6.is_loopback() => "LAN",
+        IpAddr::V6(_) => "P2P-v6",
+    }
 }
 
 /// Queries the currently selected `iroh` transport path so the HUD and ABR see true Direct vs Relay
@@ -52,35 +83,36 @@ pub fn active_path_stats(conn: &Connection) -> Option<ActivePathStats> {
         .find(|p| p.is_selected())
         .or_else(|| paths.iter().next())?;
     let is_direct = selected.is_ip();
+    let raw_addr = format!("{:?}", selected.remote_addr());
+    let sock = socket_from_debug(&raw_addr);
+    let mode_label = match (is_direct, sock.as_ref()) {
+        (true, Some(s)) => direct_path_label(s),
+        (true, None) => "Direct",
+        (false, _) => "Relay",
+    };
     Some(ActivePathStats {
         is_direct,
         rtt: selected.rtt(),
-        mode_label: if is_direct { "Direct" } else { "Relay" },
-        peer_addr: format!("{:?}", selected.remote_addr()),
+        mode_label,
+        peer_addr: sock.map(|s| s.to_string()).unwrap_or(raw_addr),
     })
 }
 
+/// Candidate ordering: private LAN IPv4, LAN IPv6 (ULA), global IPv6 (no NAT, best for internet
+/// P2P), then public IPv4 (NAT reflexive, needs hole punching).
 fn addr_priority(sock: &SocketAddr) -> u8 {
     match sock.ip() {
-        IpAddr::V4(v4) => {
-            let oct = v4.octets();
-            let is_rfc1918 = oct[0] == 10
-                || (oct[0] == 172 && (16..=31).contains(&oct[1]))
-                || (oct[0] == 192 && oct[1] == 168);
-            if is_rfc1918 {
-                0
-            } else {
-                1
-            }
-        }
+        IpAddr::V4(v4) if is_private_v4(&v4) => 0,
+        IpAddr::V6(v6) if is_ula_v6(&v6) => 1,
         IpAddr::V6(_) => 2,
+        IpAddr::V4(_) => 3,
     }
 }
 
 /// Filters candidate local SocketAddrs before publishing to `aether-signal` or `aether://` tickets.
 /// Drops Clash/Sing-box TUN Fake-IPs (`198.18.0.0/15`), APIPA link-local (`169.254.0.0/16`, `fe80::/10`),
-/// unspecified/multicast addresses, and loopback (unless loopback is the only available interface),
-/// and prioritizes private LAN IPv4 addresses before public IPv4 and IPv6.
+/// unspecified/multicast addresses, IPv6 site-local/Teredo, and loopback (unless loopback is the only
+/// available interface). Orders private LAN IPv4, ULA IPv6, global IPv6, then public IPv4.
 pub fn filter_advertisable_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
     let mut primary = Vec::new();
     let mut loopbacks = Vec::new();
@@ -112,8 +144,14 @@ pub fn filter_advertisable_addrs(addrs: impl IntoIterator<Item = SocketAddr>) ->
                     loopbacks.push(sock);
                     continue;
                 }
-                // Filter IPv6 unicast link-local fe80::/10
-                if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                // Filter IPv6 unicast link-local fe80::/10 and deprecated site-local fec0::/10
+                let seg0 = v6.segments()[0];
+                if (seg0 & 0xffc0) == 0xfe80 || (seg0 & 0xffc0) == 0xfec0 {
+                    continue;
+                }
+                // Teredo (2001:0::/32) tunnels through a public UDP relay: slow and flaky for
+                // real-time video, and a native IPv4/IPv6 path is always preferable.
+                if seg0 == 0x2001 && v6.segments()[1] == 0 {
                     continue;
                 }
                 primary.push(sock);
@@ -353,8 +391,14 @@ impl AetherNode {
             initial_relays.push(relay_url);
             builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter([cfg])));
         } else if is_viewer {
-            // Viewer starts with zero relays attached so empty relay setting strictly tries Direct P2P first.
-            builder = builder.relay_mode(RelayMode::Disabled);
+            // Relays act only as a rendezvous: they carry the QUIC handshake and the NAT-traversal
+            // candidate exchange, after which iroh migrates the connection onto a direct UDP path
+            // (LAN, global IPv6, or hole-punched IPv4). A relay-less viewer cannot learn its own
+            // reflexive address or coordinate hole punching, so internet P2P would always fail
+            // over to a relayed path. iroh picks the lowest-latency of these as the home relay.
+            builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter(
+                default_prod_relays(),
+            )));
         } else if let Some((best_cfg, _rtt)) = probe_fastest_regional_relay().await {
             initial_auto_relay = Some(best_cfg.url.clone());
             builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter([best_cfg])));
@@ -558,11 +602,45 @@ impl AetherNode {
         tokio::spawn(async move {
             // Brief initial wait so iroh discovers its home relay and local sockets
             tokio::time::sleep(Duration::from_millis(600)).await;
-            let mut interval = tokio::time::interval(Duration::from_secs(45));
+            // Check every 3s and republish as soon as the relay URL or the direct candidate set
+            // changes (QUIC address discovery reports the public IPv4/IPv6 a few seconds after
+            // startup; Wi-Fi roaming and DHCP/SLAAC renewals change it later). Otherwise refresh
+            // the lease every 45s.
+            let mut tick = tokio::time::interval(Duration::from_secs(3));
+            let mut last_published: Option<(Option<RelayUrl>, Vec<SocketAddr>)> = None;
+            let mut last_publish_at = Instant::now();
+            let mut retry_not_before = Instant::now();
             loop {
-                interval.tick().await;
-                if let Err(err) = node.publish_lease_once().await {
-                    tracing::debug!("short-code signal lease heartbeat skipped: {err:#}");
+                tick.tick().await;
+                if Instant::now() < retry_not_before {
+                    continue;
+                }
+                let addr = node.endpoint.addr();
+                let snapshot = (
+                    addr.relay_urls().next().cloned(),
+                    filter_advertisable_addrs(addr.ip_addrs().copied()),
+                );
+                let changed = last_published.as_ref() != Some(&snapshot);
+                if !changed && last_publish_at.elapsed() < Duration::from_secs(45) {
+                    continue;
+                }
+                match node.publish_lease_once().await {
+                    Ok(()) => {
+                        if changed {
+                            tracing::info!(
+                                "published lease: relay={:?} addrs={:?}",
+                                snapshot.0.as_ref().map(|u| u.to_string()),
+                                snapshot.1
+                            );
+                        }
+                        last_published = Some(snapshot);
+                        last_publish_at = Instant::now();
+                    }
+                    Err(err) => {
+                        // Back off so an unreachable signal server is not hit every 3s.
+                        retry_not_before = Instant::now() + Duration::from_secs(15);
+                        tracing::debug!("short-code signal lease heartbeat skipped: {err:#}");
+                    }
                 }
             }
         });
@@ -673,92 +751,40 @@ impl AetherNode {
         };
 
         let host_pubkey: [u8; 32] = *endpoint_addr.id.as_bytes();
-        let direct_addrs: Vec<SocketAddr> = endpoint_addr.ip_addrs().copied().collect();
         let host_relay_url: Option<RelayUrl> = endpoint_addr.relay_urls().next().cloned();
         let has_custom_relay = !self.custom_relays.read().is_empty();
 
         let (conn, keepalive_endpoint) = if !has_custom_relay {
-            // Phase 1: Strictly try Direct P2P first without contacting any iroh relay.
-            let direct_res = if !direct_addrs.is_empty() {
-                let mut direct_only = EndpointAddr::new(endpoint_addr.id);
-                for sock in &direct_addrs {
-                    direct_only = direct_only.with_ip_addr(*sock);
-                }
-                match tokio::time::timeout(
-                    Duration::from_millis(2500),
-                    self.endpoint.connect(direct_only, AETHER_ALPN),
-                )
-                .await
-                {
-                    Ok(Ok(conn)) => Ok(conn),
-                    Ok(Err(err)) => Err(err.into()),
-                    Err(_) => Err(anyhow::anyhow!("direct P2P connect timed out after 2.5s")),
-                }
-            } else {
-                Err(anyhow::anyhow!("no direct P2P addresses advertised for peer"))
-            };
-
-            match direct_res {
-                Ok(conn) => (conn, self.endpoint.clone()),
-                Err(direct_err) => {
-                    tracing::info!(
-                        "direct P2P failed ({direct_err:#}); probing fastest regional iroh relay..."
-                    );
-                    let mut fallback_relays = Vec::new();
-                    if let Some((best_cfg, _rtt)) = probe_fastest_regional_relay().await {
-                        fallback_relays.push(best_cfg);
-                    }
-                    if let Some(ref h_url) = host_relay_url {
-                        if !fallback_relays.iter().any(|c| &c.url == h_url) {
-                            fallback_relays.push(relay_config_for_url(h_url));
-                        }
-                    }
-                    if fallback_relays.is_empty() {
-                        return Err(direct_err)
-                            .context("direct P2P failed and no regional iroh relay was reachable");
-                    }
-
-                    let secret_key = SecretKey::from_bytes(&self.identity.secret_bytes());
-                    let fallback_ep = Endpoint::builder(presets::Minimal)
-                        .secret_key(secret_key)
-                        .transport_config(build_quic_transport_config())
-                        .alpns(vec![AETHER_ALPN.to_vec()])
-                        .relay_mode(RelayMode::Custom(RelayMap::from_iter(
-                            fallback_relays.clone(),
-                        )))
-                        .bind()
-                        .await
-                        .context("failed to bind regional relay fallback endpoint")?;
-
-                    for _ in 0..24 {
-                        if fallback_ep.addr().relay_urls().next().is_some() {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-
-                    let mut fallback_addr = EndpointAddr::new(endpoint_addr.id);
-                    for sock in &direct_addrs {
-                        fallback_addr = fallback_addr.with_ip_addr(*sock);
-                    }
-                    if let Some(relay_url) =
-                        host_relay_url.or_else(|| fallback_relays.first().map(|c| c.url.clone()))
-                    {
-                        fallback_addr = fallback_addr.with_relay_url(relay_url);
-                    }
-
-                    let conn = tokio::time::timeout(
-                        Duration::from_secs(12),
-                        fallback_ep.connect(fallback_addr, AETHER_ALPN),
-                    )
-                    .await
-                    .context("regional iroh relay fallback timed out")?
-                    .with_context(|| {
-                        format!("QUIC relay fallback failed (direct P2P: {direct_err:#})")
-                    })?;
-                    (conn, fallback_ep)
+            // A host on a self-hosted relay is still reachable from a default-relay viewer.
+            if let Some(ref h_url) = host_relay_url {
+                if !default_prod_relays().iter().any(|c| &c.url == h_url) {
+                    self.endpoint
+                        .insert_relay(h_url.clone(), Arc::new(relay_config_for_url(h_url)))
+                        .await;
                 }
             }
+            // One dial with every candidate. iroh races the LAN / global IPv6 / public IPv4 direct
+            // addresses against the host's relay: LAN and open IPv6 paths win within one RTT, and
+            // behind NAT the handshake rides the relay while QUIC NAT traversal promotes a
+            // hole-punched direct path, so the relay only carries the first few packets. This
+            // replaces the old "2.5s direct-only attempt, then a second relay endpoint" sequence,
+            // which never hole-punched (no relay on the first endpoint) and cost 2.5s per WAN dial.
+            let conn = tokio::time::timeout(
+                Duration::from_secs(15),
+                self.endpoint.connect(endpoint_addr, AETHER_ALPN),
+            )
+            .await
+            .context("P2P connection timed out after 15s")?
+            .context("QUIC P2P connection failed")?;
+            if let Some(path) = active_path_stats(&conn) {
+                tracing::info!(
+                    "connected via {} {} ({:.1}ms)",
+                    path.mode_label,
+                    path.peer_addr,
+                    path.rtt.as_secs_f64() * 1000.0
+                );
+            }
+            (conn, self.endpoint.clone())
         } else {
             let mut dial_addr = endpoint_addr;
             if dial_addr.relay_urls().next().is_none() {
@@ -1687,7 +1713,7 @@ mod tests {
         let only_lo: Vec<SocketAddr> = vec!["127.0.0.1:9001".parse().unwrap()];
         assert_eq!(filter_advertisable_addrs(only_lo.clone()), only_lo);
 
-        // Private RFC1918 LAN IPv4 must sort ahead of public IPv4 and IPv6
+        // Private LAN IPv4 first, then global IPv6 (no NAT), then public IPv4 (needs hole punching)
         let mixed: Vec<SocketAddr> = vec![
             "[2408:8207:100::1]:5000".parse().unwrap(),
             "203.0.113.10:5000".parse().unwrap(),
@@ -1699,9 +1725,40 @@ mod tests {
             vec![
                 "192.168.1.50:5000".parse().unwrap(),
                 "10.0.0.8:5000".parse().unwrap(),
+                "[2408:8207:100::1]:5000".parse().unwrap(),
                 "203.0.113.10:5000".parse().unwrap(),
+            ]
+        );
+
+        // Teredo and site-local IPv6 are dropped; ULA sorts ahead of global IPv6
+        let v6: Vec<SocketAddr> = vec![
+            "[2001:0:4136:e378::1]:5000".parse().unwrap(),
+            "[fec0::1]:5000".parse().unwrap(),
+            "[2408:8207:100::1]:5000".parse().unwrap(),
+            "[fd12:3456::1]:5000".parse().unwrap(),
+        ];
+        assert_eq!(
+            filter_advertisable_addrs(v6),
+            vec![
+                "[fd12:3456::1]:5000".parse().unwrap(),
                 "[2408:8207:100::1]:5000".parse().unwrap(),
             ]
+        );
+    }
+
+    #[test]
+    fn test_direct_path_label_classifies_lan_p2p_and_ipv6() {
+        assert_eq!(direct_path_label(&"192.168.1.5:1".parse().unwrap()), "LAN");
+        assert_eq!(direct_path_label(&"203.0.113.10:1".parse().unwrap()), "P2P");
+        assert_eq!(direct_path_label(&"[2408:8207::1]:1".parse().unwrap()), "P2P-v6");
+        assert_eq!(direct_path_label(&"[fd00::1]:1".parse().unwrap()), "LAN");
+        assert_eq!(
+            socket_from_debug("Ip([2408:8207::1]:443)"),
+            Some("[2408:8207::1]:443".parse().unwrap())
+        );
+        assert_eq!(
+            socket_from_debug("Ip(10.0.0.2:7)"),
+            Some("10.0.0.2:7".parse().unwrap())
         );
     }
 

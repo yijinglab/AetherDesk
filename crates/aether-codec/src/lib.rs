@@ -81,6 +81,64 @@ impl VideoCodec {
     }
 }
 
+/// Viewer-side codec choice: `Auto` uses H.265/HEVC when the local hardware decoder supports it
+/// (best quality per bit), `H264` forces H.264, `Hevc` requests H.265. The Host still falls back to
+/// H.264 when it has no hardware HEVC encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CodecPreference {
+    #[default]
+    Auto,
+    H264,
+    Hevc,
+}
+
+impl CodecPreference {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Some(Self::Auto),
+            "h264" | "h.264" | "avc" => Some(Self::H264),
+            "h265" | "h.265" | "hevc" => Some(Self::Hevc),
+            _ => None,
+        }
+    }
+
+    /// Launcher combo-box index: `0` Auto, `1` H.264, `2` H.265.
+    pub fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::H264,
+            2 => Self::Hevc,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::H264 => "h264",
+            Self::Hevc => "h265",
+        }
+    }
+
+    /// Resolves whether to request HEVC from the Host, plus a user-facing note when an explicit
+    /// H.265 request cannot be honored because this machine lacks an HEVC decoder.
+    pub fn resolve_hevc(self) -> (bool, Option<&'static str>) {
+        match self {
+            Self::H264 => (false, None),
+            Self::Auto => (ScreenDecoder::hevc_available(), None),
+            Self::Hevc => {
+                if ScreenDecoder::hevc_available() {
+                    (true, None)
+                } else {
+                    (
+                        false,
+                        Some("H.265 decoder not available on this PC (install HEVC Video Extensions); using H.264"),
+                    )
+                }
+            }
+        }
+    }
+}
+
 /// Fast header inspection so transport receivers can distinguish self-contained IDR keyframes
 /// from inter-predicted P-frames without invoking the video decoder first.
 pub fn is_keyframe_packet(packet: &[u8]) -> bool {
