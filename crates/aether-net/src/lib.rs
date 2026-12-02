@@ -74,6 +74,54 @@ fn direct_path_label(sock: &SocketAddr) -> &'static str {
     }
 }
 
+/// Heuristic "same link" test between a local interface address and a peer candidate: private
+/// IPv4 in the same /24 (`192.168.x`) or /16 (`10.x`, `172.16-31.x`), IPv6 in the same /64 (ULA or
+/// global, since a shared /64 means a shared link), or both loopback (same machine).
+fn same_lan(local: &SocketAddr, remote: &SocketAddr) -> bool {
+    match (local.ip(), remote.ip()) {
+        (IpAddr::V4(l), IpAddr::V4(r)) => {
+            if l.is_loopback() && r.is_loopback() {
+                return true;
+            }
+            if !is_private_v4(&l) || !is_private_v4(&r) {
+                return false;
+            }
+            let (lo, ro) = (l.octets(), r.octets());
+            if lo[0] == 192 {
+                lo[..3] == ro[..3]
+            } else {
+                lo[..2] == ro[..2]
+            }
+        }
+        (IpAddr::V6(l), IpAddr::V6(r)) => {
+            if l.is_loopback() && r.is_loopback() {
+                return true;
+            }
+            !l.is_unspecified() && l.segments()[..4] == r.segments()[..4]
+        }
+        _ => false,
+    }
+}
+
+/// Endpoint with no UDP sockets, only the given relay: every packet must traverse the relay, so
+/// QUIC NAT traversal has no local IP path to promote.
+async fn bind_relay_only_endpoint(
+    identity: &DeviceIdentity,
+    relay: &RelayUrl,
+) -> anyhow::Result<Endpoint> {
+    Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::from_bytes(&identity.secret_bytes()))
+        .transport_config(build_quic_transport_config())
+        .alpns(vec![AETHER_ALPN.to_vec()])
+        .clear_ip_transports()
+        .relay_mode(RelayMode::Custom(RelayMap::from_iter([
+            relay_config_for_url(relay),
+        ])))
+        .bind()
+        .await
+        .context("failed to bind relay-only endpoint")
+}
+
 /// Queries the currently selected `iroh` transport path so the HUD and ABR see true Direct vs Relay
 /// status and unblocked transport RTT rather than static URI hints or stream-queued pings.
 pub fn active_path_stats(conn: &Connection) -> Option<ActivePathStats> {
@@ -354,8 +402,9 @@ impl AetherNode {
         Self::bind_internal(identity, signal_server_url, custom_relay_url, false).await
     }
 
-    /// Binds a Viewer-side endpoint that dials Direct P2P first without attaching any iroh relay
-    /// unless a custom relay URL was explicitly configured.
+    /// Binds a Viewer-side endpoint. With no custom relay the regional n0 relays serve only as a
+    /// hole-punching rendezvous (P2P); with a custom relay, internet sessions are routed through it
+    /// while same-LAN sessions still connect directly (see [`Self::connect_viewer`]).
     pub async fn bind_viewer(
         identity: Arc<DeviceIdentity>,
         signal_server_url: Option<String>,
@@ -676,6 +725,48 @@ impl AetherNode {
         Ok(())
     }
 
+    /// Dials only the host candidates that share a link with one of this endpoint's interfaces.
+    /// Returns `None` quickly when no candidate is on the local network or the dial fails within
+    /// 800ms (e.g. both sides use 192.168.1.0/24 but on different physical networks).
+    async fn try_same_lan_direct(&self, target: &EndpointAddr) -> Option<Connection> {
+        let mut local: Vec<SocketAddr> = Vec::new();
+        for _ in 0..10 {
+            local = self.endpoint.addr().ip_addrs().copied().collect();
+            if !local.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let lan: Vec<SocketAddr> = target
+            .ip_addrs()
+            .copied()
+            .filter(|remote| local.iter().any(|l| same_lan(l, remote)))
+            .collect();
+        if lan.is_empty() {
+            return None;
+        }
+        let mut lan_addr = EndpointAddr::new(target.id);
+        for sock in &lan {
+            lan_addr = lan_addr.with_ip_addr(*sock);
+        }
+        match tokio::time::timeout(
+            Duration::from_millis(800),
+            self.endpoint.connect(lan_addr, AETHER_ALPN),
+        )
+        .await
+        {
+            Ok(Ok(conn)) => Some(conn),
+            Ok(Err(err)) => {
+                tracing::info!("same-LAN direct dial to {lan:?} failed ({err:#}); using relay");
+                None
+            }
+            Err(_) => {
+                tracing::info!("same-LAN direct dial to {lan:?} timed out; using relay");
+                None
+            }
+        }
+    }
+
     /// Resolves either an `aether://` direct ticket or a 9-digit short code (`382-910-447` / `382-910-447@server`),
     /// dials the remote peer over QUIC, and executes the MITM-bound SPAKE2+ handshake.
     pub async fn connect_viewer(
@@ -753,22 +844,17 @@ impl AetherNode {
         let host_pubkey: [u8; 32] = *endpoint_addr.id.as_bytes();
         let host_relay_url: Option<RelayUrl> = endpoint_addr.relay_urls().next().cloned();
         let has_custom_relay = !self.custom_relays.read().is_empty();
+        // A self-hosted relay on either side means "route internet traffic through the relay".
+        let host_relay_is_custom = host_relay_url
+            .as_ref()
+            .is_some_and(|u| !default_prod_relays().iter().any(|c| &c.url == u));
+        let relay_forced = has_custom_relay || host_relay_is_custom;
 
-        let (conn, keepalive_endpoint) = if !has_custom_relay {
-            // A host on a self-hosted relay is still reachable from a default-relay viewer.
-            if let Some(ref h_url) = host_relay_url {
-                if !default_prod_relays().iter().any(|c| &c.url == h_url) {
-                    self.endpoint
-                        .insert_relay(h_url.clone(), Arc::new(relay_config_for_url(h_url)))
-                        .await;
-                }
-            }
+        let (conn, keepalive_endpoint) = if !relay_forced {
             // One dial with every candidate. iroh races the LAN / global IPv6 / public IPv4 direct
             // addresses against the host's relay: LAN and open IPv6 paths win within one RTT, and
             // behind NAT the handshake rides the relay while QUIC NAT traversal promotes a
-            // hole-punched direct path, so the relay only carries the first few packets. This
-            // replaces the old "2.5s direct-only attempt, then a second relay endpoint" sequence,
-            // which never hole-punched (no relay on the first endpoint) and cost 2.5s per WAN dial.
+            // hole-punched direct path, so the relay only carries the first few packets.
             let conn = tokio::time::timeout(
                 Duration::from_secs(15),
                 self.endpoint.connect(endpoint_addr, AETHER_ALPN),
@@ -776,29 +862,43 @@ impl AetherNode {
             .await
             .context("P2P connection timed out after 15s")?
             .context("QUIC P2P connection failed")?;
-            if let Some(path) = active_path_stats(&conn) {
-                tracing::info!(
-                    "connected via {} {} ({:.1}ms)",
-                    path.mode_label,
-                    path.peer_addr,
-                    path.rtt.as_secs_f64() * 1000.0
-                );
-            }
+            (conn, self.endpoint.clone())
+        } else if let Some(conn) = self.try_same_lan_direct(&endpoint_addr).await {
+            // Same LAN: always direct, even with a relay configured.
             (conn, self.endpoint.clone())
         } else {
-            let mut dial_addr = endpoint_addr;
-            if dial_addr.relay_urls().next().is_none() {
-                if let Some(custom_url) = self.custom_relays.read().first().cloned() {
-                    dial_addr = dial_addr.with_relay_url(custom_url);
+            // Internet with a custom relay: use a relay-only endpoint (no UDP sockets), so iroh's
+            // QUIC NAT traversal cannot promote a hole-punched path and all traffic stays on the
+            // relay. Dial the host's home relay, since that is where the host is listening.
+            let relay_url = host_relay_url
+                .clone()
+                .or_else(|| self.custom_relays.read().first().cloned())
+                .context("relay mode: the host lease has no relay URL")?;
+            let relay_ep = bind_relay_only_endpoint(&self.identity, &relay_url).await?;
+            for _ in 0..60 {
+                if relay_ep.addr().relay_urls().next().is_some() {
+                    break;
                 }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let conn = self
-                .endpoint
-                .connect(dial_addr, AETHER_ALPN)
-                .await
-                .context("QUIC connection failed")?;
-            (conn, self.endpoint.clone())
+            let relay_addr = EndpointAddr::new(endpoint_addr.id).with_relay_url(relay_url.clone());
+            let conn = tokio::time::timeout(
+                Duration::from_secs(15),
+                relay_ep.connect(relay_addr, AETHER_ALPN),
+            )
+            .await
+            .with_context(|| format!("relay connection via {relay_url} timed out after 15s"))?
+            .with_context(|| format!("QUIC relay connection via {relay_url} failed"))?;
+            (conn, relay_ep)
         };
+        if let Some(path) = active_path_stats(&conn) {
+            tracing::info!(
+                "connected via {} {} ({:.1}ms, relay_forced={relay_forced})",
+                path.mode_label,
+                path.peer_addr,
+                path.rtt.as_secs_f64() * 1000.0
+            );
+        }
 
         // Verify TLS peer identity matches resolved EndpointId
         let tls_peer_id = conn.remote_id();
@@ -1744,6 +1844,19 @@ mod tests {
                 "[2408:8207:100::1]:5000".parse().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn test_same_lan_heuristic() {
+        let p = |s: &str| -> SocketAddr { s.parse().unwrap() };
+        assert!(same_lan(&p("192.168.1.10:1"), &p("192.168.1.20:2")));
+        assert!(!same_lan(&p("192.168.1.10:1"), &p("192.168.2.20:2")));
+        assert!(same_lan(&p("10.0.5.1:1"), &p("10.0.9.2:2")));
+        assert!(!same_lan(&p("10.0.5.1:1"), &p("10.1.9.2:2")));
+        assert!(!same_lan(&p("192.168.1.10:1"), &p("203.0.113.5:2")));
+        assert!(same_lan(&p("[2408:8207:1:2::a]:1"), &p("[2408:8207:1:2::b]:2")));
+        assert!(!same_lan(&p("[2408:8207:1:2::a]:1"), &p("[2408:8207:1:3::b]:2")));
+        assert!(!same_lan(&p("192.168.1.10:1"), &p("[2408:8207:1:2::b]:2")));
     }
 
     #[test]

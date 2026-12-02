@@ -399,7 +399,7 @@ export component MainWindow inherits Window {
 
                     LineEdit {
                         horizontal-stretch: 1;
-                        placeholder-text: "Custom aether-relay URL (empty = P2P: LAN / IPv6 / NAT hole punching, public relay only as rendezvous)";
+                        placeholder-text: "Custom relay URL: set = internet via relay, LAN always direct; empty = P2P (LAN / IPv6 / hole punching)";
                         text <=> root.relay-url-input;
                         accepted => { root.apply-signal-url(root.signal-url-input, root.relay-url-input); }
                         edited => { root.settings-edited(root.signal-url-input, root.relay-url-input); }
