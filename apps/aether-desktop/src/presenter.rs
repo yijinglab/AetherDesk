@@ -33,6 +33,44 @@ const IDLE_TAIL_FLUSH_FRAMES: u8 = 3;
 /// Spacing between idle tail-flush frames once DXGI updates stop.
 const IDLE_TAIL_FLUSH_INTERVAL: Duration = Duration::from_millis(20);
 
+/// Registers the current thread with MMCSS (`Games` task) so capture/encode threads keep their
+/// scheduling quantum when a fullscreen game saturates the CPU/GPU. Reverts on drop.
+#[cfg(target_os = "windows")]
+pub(crate) struct MmcssGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+impl MmcssGuard {
+    pub(crate) fn games() -> Option<Self> {
+        use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+        let mut index = 0u32;
+        let handle = unsafe {
+            AvSetMmThreadCharacteristicsW(windows::core::w!("Games"), &mut index)
+        }
+        .ok()?;
+        Some(Self(handle))
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        use windows::Win32::System::Threading::AvRevertMmThreadCharacteristics;
+        unsafe {
+            let _ = AvRevertMmThreadCharacteristics(self.0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) struct MmcssGuard;
+
+#[cfg(not(target_os = "windows"))]
+impl MmcssGuard {
+    pub(crate) fn games() -> Option<Self> {
+        None
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SharedEncoderState {
     decision: AbrDecision,
@@ -504,6 +542,7 @@ pub async fn serve_authenticated_peer(
     let rt_cap = tokio::runtime::Handle::current();
 
     let cap_handle = std::thread::spawn(move || {
+        let _mmcss = MmcssGuard::games();
         let mut capturer = None;
         for attempt in 0..6 {
             if stop_cap.load(Ordering::Relaxed) {
@@ -585,6 +624,7 @@ pub async fn serve_authenticated_peer(
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<anyhow::Result<()>>();
 
     let enc_handle = std::thread::spawn(move || {
+        let _mmcss = MmcssGuard::games();
         let result = (|| -> anyhow::Result<()> {
             let (init_w, init_h) = DesktopCapturer::primary_screen_dimensions();
             let mut encoder = ScreenEncoder::new(init_w, init_h, false);

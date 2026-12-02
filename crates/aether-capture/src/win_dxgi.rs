@@ -20,8 +20,8 @@ use windows::{
                 D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
             },
             Dxgi::{
-                CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
-                IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
+                CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+                IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
                 DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND,
                 DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
                 DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
@@ -236,6 +236,13 @@ impl DxgiCapturer {
             let context = context_opt.context("ID3D11DeviceContext is None")?;
             if let Ok(mt) = device.cast::<ID3D11Multithread>() {
                 let _ = mt.SetMultithreadProtected(BOOL(1));
+            }
+            // Raise GPU scheduling priority so capture/CSC work is not queued behind a
+            // fullscreen game's 3D workload. Range is -7..7; 7 is the highest user-mode value.
+            if let Ok(dxgi_device) = device.cast::<IDXGIDevice>() {
+                unsafe {
+                    let _ = dxgi_device.SetGPUThreadPriority(7);
+                }
             }
 
             let dupl = output1
