@@ -150,6 +150,9 @@ pub struct MfH264Encoder {
     max_bitrate_bps: u32,
     vbv_bytes: u32,
     rate_boost_active: bool,
+    /// VBV multiplier applied to forced IDR frames (peak is capped at 4x). Lower on slow paths,
+    /// where a 6x keyframe takes hundreds of milliseconds to drain.
+    idr_vbv_boost: u32,
     codec: VideoCodec,
 }
 
@@ -505,6 +508,7 @@ impl MfH264Encoder {
             max_bitrate_bps,
             vbv_bytes,
             rate_boost_active: false,
+            idr_vbv_boost: 6,
             codec,
         };
         enc.load_sequence_header();
@@ -602,6 +606,11 @@ impl MfH264Encoder {
         }
     }
 
+    /// Sets the VBV multiplier for forced IDR frames (`1` disables the keyframe boost).
+    pub fn set_idr_boost(&mut self, factor: u32) {
+        self.idr_vbv_boost = factor.clamp(1, 8);
+    }
+
     /// Restores the normal VBV/peak budget after a boosted IDR frame.
     fn restore_rate_limits(&mut self) {
         if !self.rate_boost_active {
@@ -672,9 +681,10 @@ impl MfH264Encoder {
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
         if force_keyframe {
             // A normal VBV budget (1.5x average frame) crushes a full IDR into a mosaic. Give this
-            // one frame 6x VBV / 4x peak, then restore on the next submit.
-            let boosted_vbv = self.vbv_bytes.saturating_mul(6).min(16 * 1024 * 1024);
-            let boosted_max = self.max_bitrate_bps.saturating_mul(4);
+            // one frame a larger VBV / peak budget, then restore on the next submit.
+            let boost = self.idr_vbv_boost.max(1);
+            let boosted_vbv = self.vbv_bytes.saturating_mul(boost).min(16 * 1024 * 1024);
+            let boosted_max = self.max_bitrate_bps.saturating_mul(boost.min(4));
             self.rate_boost_active = true;
             if let Some(api) = &self.codec_api {
                 let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));

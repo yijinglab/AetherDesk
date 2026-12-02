@@ -378,6 +378,8 @@ pub struct ScreenEncoder {
     /// Viewer-requested codec; `active_codec` reflects what the hardware actually opened.
     hevc_requested: bool,
     active_codec: VideoCodec,
+    /// VBV multiplier for forced IDR frames on the hardware encoder.
+    idr_boost: u32,
     #[cfg(target_os = "windows")]
     hevc_failed: bool,
     /// GPU `BGRA -> NV12` scaler and color-space converter (`ID3D11VideoProcessor`).
@@ -426,6 +428,7 @@ impl ScreenEncoder {
             backend: String::new(),
             hevc_requested: false,
             active_codec: VideoCodec::H264,
+            idr_boost: 6,
             #[cfg(target_os = "windows")]
             hevc_failed: false,
             #[cfg(target_os = "windows")]
@@ -465,6 +468,20 @@ impl ScreenEncoder {
         self.target_fps = fps.clamp(15, 144);
     }
 
+    /// VBV multiplier for forced IDR frames: high (sharp keyframes) on fast direct paths, low on
+    /// relay paths where a large keyframe would queue for hundreds of milliseconds.
+    pub fn set_idr_boost(&mut self, factor: u32) {
+        let factor = factor.clamp(1, 8);
+        if self.idr_boost == factor {
+            return;
+        }
+        self.idr_boost = factor;
+        #[cfg(target_os = "windows")]
+        if let Some(hw) = self.hw.as_mut() {
+            hw.set_idr_boost(factor);
+        }
+    }
+
     /// Selects the codec requested by the Viewer. Reopens the hardware encoder on change.
     pub fn set_codec(&mut self, hevc: bool) {
         if self.hevc_requested == hevc {
@@ -497,6 +514,12 @@ impl ScreenEncoder {
             return false;
         }
         if self.force_next_idr {
+            return true;
+        }
+        // Apply large *decreases* at once: they are congestion responses, and waiting 15 frames
+        // on a backlogged link (where frames are being skipped) keeps the queue full for seconds.
+        if self.target_bitrate_kbps.saturating_mul(100) < self.h264_bitrate_kbps.saturating_mul(85)
+        {
             return true;
         }
         let bitrate_delta = self.h264_bitrate_kbps.abs_diff(self.target_bitrate_kbps);
@@ -616,6 +639,8 @@ impl ScreenEncoder {
                 );
                 self.backend = format!("{} ({mode})", enc.name());
                 self.active_codec = used_codec;
+                let mut enc = enc;
+                enc.set_idr_boost(self.idr_boost);
                 self.hw = Some(enc);
                 self.hw_device_key = dev_key;
                 self.hw_bt709 = true;
@@ -696,6 +721,8 @@ impl ScreenEncoder {
                 );
                 self.backend = format!("{} (hardware)", enc.name());
                 self.active_codec = used_codec;
+                let mut enc = enc;
+                enc.set_idr_boost(self.idr_boost);
                 self.hw = Some(enc);
                 self.hw_device_key = 0;
                 self.hw_bt709 = false;

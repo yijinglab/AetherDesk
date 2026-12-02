@@ -285,6 +285,10 @@ pub struct AetherNode {
     auto_relay: Arc<RwLock<Option<RelayUrl>>>,
 }
 
+/// QUIC datagram send buffer. Exported so the sender can measure how much video is queued
+/// locally (`DATAGRAM_SEND_BUFFER_BYTES - Connection::datagram_send_buffer_space()`).
+pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
 fn build_quic_transport_config() -> QuicTransportConfig {
     // Keep connection `send_window` at 2 MiB (above `MAX_CLIPBOARD_TEXT_BYTES` = 1 MiB) so clipboard
     // sync or reliable IDR keyframes never starve stream flow-control credit, while video latency
@@ -295,7 +299,7 @@ fn build_quic_transport_config() -> QuicTransportConfig {
     // loses a whole frame. 4 MiB covers a 4K IDR at the 1 Gbps ceiling without local drops.
     QuicTransportConfig::builder()
         .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
-        .datagram_send_buffer_size(4 * 1024 * 1024)
+        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_BYTES)
         .send_window(2 * 1024 * 1024)
         .initial_rtt(Duration::from_millis(8))
         .keep_alive_interval(Duration::from_secs(3))

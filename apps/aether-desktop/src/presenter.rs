@@ -80,6 +80,8 @@ struct SharedEncoderState {
     /// EWMA of the measured send->decode-ACK round trip. The QUIC path RTT alone underestimates
     /// the credit loop because it excludes reassembly and hardware decode time.
     ack_rtt_us: u32,
+    /// Windowed minimum of the send->ACK round trip (uncongested loop delay).
+    min_ack_rtt_us: u32,
     /// Viewer requested HEVC (`ConfigureCodec`).
     hevc: bool,
     /// Largest stream size requested by the Viewer (`ControlMessage::StreamViewport`).
@@ -147,6 +149,7 @@ pub async fn serve_authenticated_peer(
         highest_acked_seq: 0,
         last_ack_at: Instant::now(),
         ack_rtt_us: 0,
+        min_ack_rtt_us: 0,
         hevc: false,
         max_output: DEFAULT_MAX_OUTPUT,
     }));
@@ -183,6 +186,9 @@ pub async fn serve_authenticated_peer(
     });
 
     // 1. Control feedback, Ping/Pong RTT echo & stream reconfiguration loop
+    // Set by the encoder thread when its local QUIC queue exceeds the latency budget.
+    let sender_backlogged = Arc::new(AtomicBool::new(false));
+    let backlog_ctrl = sender_backlogged.clone();
     let cfg_ctrl = shared_cfg.clone();
     let mon_ctrl = active_monitor.clone();
     let stop_ctrl = stop_flag.clone();
@@ -227,6 +233,9 @@ pub async fn serve_authenticated_peer(
                         .filter(|&r| r > 0)
                         .unwrap_or(measured_rtt_us);
                     let is_direct = path_stats.as_ref().map(|s| s.is_direct).unwrap_or(true);
+                    if backlog_ctrl.swap(false, Ordering::Relaxed) {
+                        abr.note_sender_backlog();
+                    }
                     let decision = abr.on_path_sample(
                         loss_rate_permille,
                         queuing_delay_us,
@@ -244,6 +253,17 @@ pub async fn serve_authenticated_peer(
                                 .saturating_mul(7)
                                 .saturating_add(measured_rtt_us)
                                 / 8
+                        };
+                        // Windowed minimum with slow upward drift: the credit window must be sized
+                        // from the uncongested round trip, otherwise queueing inflates the RTT,
+                        // the window grows, and more frames queue (positive feedback).
+                        guard.min_ack_rtt_us = if guard.min_ack_rtt_us == 0
+                            || measured_rtt_us < guard.min_ack_rtt_us
+                        {
+                            measured_rtt_us
+                        } else {
+                            guard.min_ack_rtt_us
+                                + ((measured_rtt_us - guard.min_ack_rtt_us) / 256).min(200)
                         };
                     }
                     if highest_frame_seq >= guard.highest_acked_seq {
@@ -613,6 +633,7 @@ pub async fn serve_authenticated_peer(
 
     // 3b. H.264 / YUV444 Encoder + Credit-Paced Sender Thread (video never blocks BiStream #0 Pong/Cursor!)
     let stop_enc = stop_flag.clone();
+    let sender_backlog = sender_backlogged.clone();
     let ctrl_tx_fallback = ctrl_tx.clone();
     let sent_times_enc = frame_sent_times.clone();
     let conn_enc = conn.clone();
@@ -642,6 +663,8 @@ pub async fn serve_authenticated_peer(
             let mut encode_latency_ewma_us: u32 = 0;
             let mut encoded_count: u32 = 0;
             let mut last_telemetry_at = Instant::now();
+            let mut backlog_active = false;
+            let mut backlog_events: u32 = 0;
 
             while !stop_enc.load(Ordering::Relaxed) && conn_enc.close_reason().is_none() {
                 let state_snap = *shared_cfg.lock();
@@ -666,11 +689,12 @@ pub async fn serve_authenticated_peer(
                     }
                 }
 
-                // BDP-derived in-flight cap. Use the measured send->decode-ACK RTT (which includes
-                // reassembly + hardware decode) rather than the bare QUIC path RTT, and keep a
-                // 4-frame floor so LAN links tolerate decode jitter and single-frame loss.
-                let ack_rtt_us = if state_snap.ack_rtt_us > 0 {
-                    state_snap.ack_rtt_us
+                // BDP-derived in-flight cap, sized from the *minimum* send->decode-ACK round trip
+                // (uncongested loop delay incl. reassembly + hardware decode). Using the smoothed
+                // RTT let queueing grow the window, which queued more frames (positive feedback,
+                // seen as ~2s latency at relay session start). Keep a 4-frame floor for LAN jitter.
+                let ack_rtt_us = if state_snap.min_ack_rtt_us > 0 {
+                    state_snap.min_ack_rtt_us
                 } else {
                     aether_net::active_path_stats(&conn_enc)
                         .map(|s| s.rtt.as_micros() as u32)
@@ -697,6 +721,31 @@ pub async fn serve_authenticated_peer(
                     g.last_ack_at = Instant::now();
                     g.force_keyframe = true;
                 }
+
+                // Latency-bounded local queue (Sunshine-style frame skipping). quinn holds
+                // datagrams it cannot send yet in a 4 MiB buffer; on a slow relay that is seconds
+                // of video. If more than ~2 frames (>= 40ms) of video are already waiting, do not
+                // capture/encode a new frame: skipping *before* encoding keeps the P-frame
+                // reference chain intact, the latest-frame slot keeps the newest desktop image, and
+                // ABR is told to back off immediately.
+                let queued_bytes = aether_net::DATAGRAM_SEND_BUFFER_BYTES
+                    .saturating_sub(conn_enc.datagram_send_buffer_space());
+                let bytes_per_sec =
+                    u64::from(state_snap.decision.target_bitrate_kbps.max(500)) * 1_000 / 8;
+                let frame_interval_us = min_interval.as_micros() as u64;
+                let queue_budget = (bytes_per_sec * (frame_interval_us * 2).max(40_000)
+                    / 1_000_000)
+                    .max(64 * 1024) as usize;
+                if queued_bytes > queue_budget {
+                    sender_backlog.store(true, Ordering::Relaxed);
+                    if !backlog_active {
+                        backlog_active = true;
+                        backlog_events = backlog_events.saturating_add(1);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                backlog_active = false;
 
                 let mut pre_encoded = None;
                 let mut frame_is_synthetic = false;
@@ -784,6 +833,12 @@ pub async fn serve_authenticated_peer(
                         encoder.request_keyframe();
                     }
                     encoder.set_codec(hevc);
+                    // Sharp keyframes on direct paths; small keyframes on relay paths so an IDR
+                    // does not sit in the relay's TCP queue for hundreds of milliseconds.
+                    let direct_path = aether_net::active_path_stats(&conn_enc)
+                        .map(|s| s.is_direct)
+                        .unwrap_or(true);
+                    encoder.set_idr_boost(if direct_path { 6 } else { 2 });
                     encoder.set_fps(state_snap.decision.max_fps);
                     encoder.update_abr(bitrate_kbps, yuv444);
                     encoder.set_max_output(max_output.0, max_output.1);
@@ -947,7 +1002,8 @@ pub async fn serve_authenticated_peer(
                     let msg = ControlMessage::HostTelemetry {
                         encode_latency_us: encode_latency_ewma_us,
                         encoded_fps: encoded_count.min(u32::from(u16::MAX)) as u16,
-                        local_drops: local_drop_count.min(u64::from(u32::MAX)) as u32,
+                        local_drops: (local_drop_count + u64::from(backlog_events))
+                            .min(u64::from(u32::MAX)) as u32,
                     };
                     encoded_count = 0;
                     last_telemetry_at = Instant::now();

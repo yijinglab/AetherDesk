@@ -64,6 +64,9 @@ pub struct AbrController {
     /// reductions require a short streak so a single stale-timestamp sample cannot collapse the
     /// encoder bitrate (which previously produced the "mosaic after idle" artifact).
     congested_streak: u32,
+    /// Set by the sender when its local QUIC datagram queue exceeded the latency budget. This is
+    /// direct evidence that the path is slower than the encoder, so it backs off immediately.
+    sender_backlog: bool,
 }
 
 impl AbrController {
@@ -89,6 +92,7 @@ impl AbrController {
             last_fps_up_at: None,
             last_fps_down_at: None,
             congested_streak: 0,
+            sender_backlog: false,
         }
     }
 
@@ -156,6 +160,12 @@ impl AbrController {
         self.last_fps_up_at = None;
         self.last_fps_down_at = None;
         self.congested_streak = 0;
+    }
+
+    /// Records that the sender had to hold back frames because its local send queue exceeded the
+    /// latency budget. The next sample backs off without waiting for a congestion streak.
+    pub fn note_sender_backlog(&mut self) {
+        self.sender_backlog = true;
     }
 
     /// Computes updated encoder bitrate, frame rate cap, and RS-FEC parity ratio from receiver telemetry.
@@ -229,12 +239,17 @@ impl AbrController {
                 .last_backoff_at
                 .map_or(true, |t| t.elapsed() >= RAMP_COOLDOWN);
 
-        let severe_congestion =
-            queuing_delay_us > 25_000 || loss_rate_permille > 35 || rtt_inflation_us > 25_000;
+        let backlog = std::mem::take(&mut self.sender_backlog);
+        let severe_congestion = backlog
+            || queuing_delay_us > 25_000
+            || loss_rate_permille > 35
+            || rtt_inflation_us > 25_000;
         let moderate_congestion =
             queuing_delay_us > 10_000 || loss_rate_permille > 10 || rtt_inflation_us > 10_000;
-        let clean_link =
-            queuing_delay_us < 4_000 && loss_rate_permille < 3 && rtt_inflation_us < 5_000;
+        let clean_link = !backlog
+            && queuing_delay_us < 4_000
+            && loss_rate_permille < 3
+            && rtt_inflation_us < 5_000;
 
         if severe_congestion || moderate_congestion {
             self.congested_streak = self.congested_streak.saturating_add(1);
@@ -243,15 +258,18 @@ impl AbrController {
         }
         // Require two consecutive samples for severe and three for moderate congestion before
         // touching the encoder bitrate. Feedback arrives per decoded frame plus a 500ms tick, so
-        // this still reacts within ~100-300ms on a genuinely congested link.
-        let backoff_confirmed =
-            (severe_congestion && self.congested_streak >= 2) || self.congested_streak >= 3;
+        // this still reacts within ~100-300ms on a genuinely congested link. A sender backlog is
+        // measured locally and is never a stale-timestamp artifact, so it acts immediately.
+        let backoff_confirmed = backlog
+            || (severe_congestion && self.congested_streak >= 2)
+            || self.congested_streak >= 3;
 
         // 1. Cooldown-gated delay-gradient + RTT-inflation + packet-loss AIMD control
         if severe_congestion {
             if can_backoff && backoff_confirmed {
+                let factor = if backlog { 0.70 } else { 0.80 };
                 self.current_bitrate_kbps =
-                    ((self.current_bitrate_kbps as f32 * 0.80) as u32).max(self.min_bitrate_kbps);
+                    ((self.current_bitrate_kbps as f32 * factor) as u32).max(self.min_bitrate_kbps);
                 self.last_backoff_at = Some(Instant::now());
             }
         } else if moderate_congestion {
@@ -355,6 +373,19 @@ mod tests {
                 d.target_bitrate_kbps
             );
         }
+    }
+
+    #[test]
+    fn test_sender_backlog_backs_off_immediately() {
+        let mut abr = AbrController::new(20_000, 60);
+        abr.set_user_limits(20_000, 60);
+        let before = abr.on_network_sample(0, 1_000, 20_000).target_bitrate_kbps;
+        abr.note_sender_backlog();
+        let after = abr.on_network_sample(0, 1_000, 20_000).target_bitrate_kbps;
+        assert!(
+            after < before,
+            "sender backlog must cut bitrate without a congestion streak ({before} -> {after})"
+        );
     }
 
     #[test]
