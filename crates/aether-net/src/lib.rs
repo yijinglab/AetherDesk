@@ -2753,7 +2753,7 @@ mod tests {
 
         let host_id = Arc::new(DeviceIdentity::generate_ephemeral());
         let viewer_id = Arc::new(DeviceIdentity::generate_ephemeral());
-        let host = AetherNode::bind_host(host_id, None, Some(relay_url.clone()))
+        let host = AetherNode::bind(host_id, None, Some(relay_url.clone()))
             .await
             .unwrap();
         let viewer = AetherNode::bind_viewer(viewer_id, None, Some(relay_url))
