@@ -210,6 +210,7 @@ impl AbrController {
         };
 
         let is_clean_lan = is_direct && baseline_rtt_us > 0 && baseline_rtt_us < 8_000;
+        let is_low_rtt_direct = is_direct && baseline_rtt_us > 0 && baseline_rtt_us < 15_000;
 
         // Effective ceiling respects user max; in Auto bitrate mode it adapts to link class so
         // WAN/Relay links stay snappy without queue buildup while LAN still gets crystal-clear streams.
@@ -266,7 +267,7 @@ impl AbrController {
             || (severe_congestion && self.congested_streak >= 2)
             || self.congested_streak >= 3;
 
-        let lan_floor_kbps = if is_clean_lan && loss_rate_permille < 30 {
+        let lan_floor_kbps = if is_low_rtt_direct && loss_rate_permille < 30 {
             effective_max_bitrate
                 .min(12_000)
                 .max(self.min_bitrate_kbps)
@@ -275,7 +276,7 @@ impl AbrController {
         };
 
         // 1. Cooldown-gated delay-gradient + RTT-inflation + packet-loss AIMD control
-        if is_clean_lan
+        if is_low_rtt_direct
             && clean_link
             && self.auto_bitrate
             && self.last_backoff_at.is_none()
@@ -311,7 +312,8 @@ impl AbrController {
             self.last_ramp_at = Some(Instant::now());
         }
 
-        if is_clean_lan && loss_rate_permille < 30 && self.current_bitrate_kbps < lan_floor_kbps {
+        if is_low_rtt_direct && loss_rate_permille < 30 && self.current_bitrate_kbps < lan_floor_kbps
+        {
             self.current_bitrate_kbps = lan_floor_kbps;
         }
         if self.current_bitrate_kbps > effective_max_bitrate {
@@ -331,7 +333,7 @@ impl AbrController {
 
         // 3. Auto or manual frame rate control
         let max_fps = if self.auto_fps {
-            let mut path_fps_cap = if is_direct && baseline_rtt_us > 0 && baseline_rtt_us < 15_000 {
+            let mut path_fps_cap = if is_low_rtt_direct {
                 self.max_fps
             } else if baseline_rtt_us > 0 && baseline_rtt_us < 60_000 {
                 self.max_fps.min(60)
