@@ -414,6 +414,48 @@ impl InputEvent {
 /// Magic 2-byte marker distinguishing sequenced UniStream input frames (`0xFFFF`) from legacy `u16` length frames.
 pub const SEQUENCED_INPUT_STREAM_MAGIC: u16 = 0xFFFF;
 
+/// Merges adjacent mouse-motion events while preserving the order of everything else.
+///
+/// * consecutive absolute [`InputEvent::MouseMove`]: latest position wins (a position is a state).
+/// * consecutive [`InputEvent::MouseMoveRelative`]: deltas are **summed** (a delta is an event, so
+///   keeping only the last one would silently drop motion). If the sum would overflow `i16` the
+///   event is kept separate instead of being clamped.
+/// * motion is never merged across a click, key or wheel event, so ordering is unchanged.
+pub fn coalesce_mouse_motion(events: Vec<InputEvent>) -> Vec<InputEvent> {
+    let mut out: Vec<InputEvent> = Vec::with_capacity(events.len());
+    for ev in events {
+        let merged = match (out.last_mut(), &ev) {
+            (
+                Some(InputEvent::MouseMove { norm_x, norm_y }),
+                InputEvent::MouseMove {
+                    norm_x: new_x,
+                    norm_y: new_y,
+                },
+            ) => {
+                *norm_x = *new_x;
+                *norm_y = *new_y;
+                true
+            }
+            (
+                Some(InputEvent::MouseMoveRelative { dx: last_dx, dy: last_dy }),
+                InputEvent::MouseMoveRelative { dx, dy },
+            ) => match (last_dx.checked_add(*dx), last_dy.checked_add(*dy)) {
+                (Some(sum_x), Some(sum_y)) => {
+                    *last_dx = sum_x;
+                    *last_dy = sum_y;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !merged {
+            out.push(ev);
+        }
+    }
+    out
+}
+
 /// Monotonically numbered peripheral input event.
 ///
 /// Every event is sent over both an unreliable QUIC datagram (zero head-of-line blocking) and a
@@ -1204,5 +1246,60 @@ mod tests {
         assert_eq!(normalize_cursor_coord(10, 1), 0);
         let mid = normalize_cursor_coord(960, 1921);
         assert!((32_767..=32_768).contains(&mid), "mid={mid}");
+    }
+
+    #[test]
+    fn test_coalesce_absolute_moves_keep_latest_and_relative_deltas_sum() {
+        let abs = |x, y| InputEvent::MouseMove { norm_x: x, norm_y: y };
+        let rel = |dx, dy| InputEvent::MouseMoveRelative { dx, dy };
+
+        // Absolute: latest position wins.
+        assert_eq!(
+            coalesce_mouse_motion(vec![abs(1, 1), abs(2, 2), abs(3, 3)]),
+            vec![abs(3, 3)]
+        );
+        // Relative: deltas are summed, none dropped (the old code kept only the last delta).
+        assert_eq!(
+            coalesce_mouse_motion(vec![rel(3, -1), rel(4, 2), rel(-2, 5)]),
+            vec![rel(5, 6)]
+        );
+        // Overflow of i16 is kept as a separate event instead of being clamped.
+        assert_eq!(
+            coalesce_mouse_motion(vec![rel(i16::MAX, 0), rel(1, 0)]),
+            vec![rel(i16::MAX, 0), rel(1, 0)]
+        );
+    }
+
+    #[test]
+    fn test_coalesce_never_merges_across_clicks_or_keys() {
+        let rel = |dx, dy| InputEvent::MouseMoveRelative { dx, dy };
+        let click = InputEvent::MouseButton {
+            button: MouseButtonKind::Left,
+            pressed: true,
+            norm_x: 10,
+            norm_y: 10,
+        };
+        let key = InputEvent::KeyScanCode {
+            scan_code: 0x1E,
+            extended: false,
+            pressed: true,
+        };
+        let merged = coalesce_mouse_motion(vec![
+            rel(1, 1),
+            rel(1, 1),
+            click.clone(),
+            rel(2, 2),
+            key.clone(),
+            rel(3, 3),
+            rel(3, 3),
+        ]);
+        assert_eq!(merged, vec![rel(2, 2), click, rel(2, 2), key, rel(6, 6)]);
+        // Absolute and relative motion are different kinds and must not merge with each other.
+        let mixed = coalesce_mouse_motion(vec![
+            InputEvent::MouseMove { norm_x: 5, norm_y: 5 },
+            rel(1, 1),
+        ]);
+        assert_eq!(mixed.len(), 2);
+        assert!(coalesce_mouse_motion(Vec::new()).is_empty());
     }
 }

@@ -378,8 +378,10 @@ struct PresentUniforms {
     /// Source video texels covered by one output physical pixel (`vid_dim / rect_dim`).
     texels_per_px_x: f32,
     texels_per_px_y: f32,
-    _pad2: f32,
-    _pad3: f32,
+    /// Contrast-adaptive sharpening strength used at 1:1 or when magnified (0.0 disables).
+    cas_strength: f32,
+    /// 1.0 when the picture is magnified through the Catmull-Rom kernel instead of bilinear.
+    catmull_upscale: f32,
     _pad4: f32,
 }
 
@@ -989,13 +991,6 @@ impl GpuVideoState {
         let norm_y = (uv_y.clamp(0.0, 1.0) * 65535.0).round() as u16;
         ((norm_x, norm_y), inside)
     }
-
-    fn map_norm_to_window_pos(&self, norm_x: u16, norm_y: u16) -> PhysicalPosition<f64> {
-        let rect = self.present_rect();
-        let px = rect.x + (f64::from(norm_x) / 65535.0) * rect.w.max(1.0);
-        let py = rect.y + (f64::from(norm_y) / 65535.0) * rect.h.max(1.0);
-        PhysicalPosition::new(px, py)
-    }
 }
 
 fn texture_layout_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -1165,6 +1160,24 @@ fn compute_present_rect_with_scale(
     }
 }
 
+/// Strength of the contrast-adaptive sharpen applied when the picture is shown 1:1 or magnified.
+const CAS_STRENGTH: f32 = 0.35;
+
+/// Returns `(cas_strength, catmull_upscale)` for the shader.
+///
+/// Downscaling keeps its own area filter plus `PresentRect::sharpen`. Whole-number magnification uses the
+/// nearest sampler and must stay pixel exact, so it gets neither CAS nor the bicubic kernel.
+fn resample_params(rect: &PresentRect, texels_per_px: f32) -> (f32, f32) {
+    if texels_per_px > 1.15 {
+        return (0.0, 0.0);
+    }
+    let magnified = texels_per_px < 0.99;
+    if magnified && rect.integer_scale {
+        return (0.0, 0.0);
+    }
+    (CAS_STRENGTH, if magnified { 1.0 } else { 0.0 })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_present_uniforms(
     surf_w: u32,
@@ -1189,6 +1202,9 @@ fn compute_present_uniforms(
         (ChromaMode::Nv12, false) => 3,
         (ChromaMode::Nv12, true) => 4,
     };
+    let texels_x = (f64::from(vid_w.max(1)) / rect.w.max(1.0)) as f32;
+    let texels_y = (f64::from(vid_h.max(1)) / rect.h.max(1.0)) as f32;
+    let (cas_strength, catmull_upscale) = resample_params(&rect, texels_x.max(texels_y));
     let uniforms = PresentUniforms {
         color_mode,
         _pad0: 0,
@@ -1197,10 +1213,10 @@ fn compute_present_uniforms(
         size_x: (rect.w / sw) as f32,
         size_y: (rect.h / sh) as f32,
         sharpen: rect.sharpen,
-        texels_per_px_x: (f64::from(vid_w.max(1)) / rect.w.max(1.0)) as f32,
-        texels_per_px_y: (f64::from(vid_h.max(1)) / rect.h.max(1.0)) as f32,
-        _pad2: 0.0,
-        _pad3: 0.0,
+        texels_per_px_x: texels_x,
+        texels_per_px_y: texels_y,
+        cas_strength,
+        catmull_upscale,
         _pad4: 0.0,
     };
     (uniforms, rect)
@@ -1312,8 +1328,6 @@ struct ViewportApp {
     remote_cursor_visible: bool,
     local_cursor_hidden: bool,
     window_focused: bool,
-    last_local_move_at: Instant,
-    suppressed_warp_norm: Option<(u16, u16)>,
     /// Bit per `MouseButtonKind` for presses that were forwarded to the Host.
     forwarded_buttons: u8,
     /// Keys `(scan_code, extended)` whose press was forwarded and not yet released.
@@ -1321,6 +1335,8 @@ struct ViewportApp {
     modifiers: ModifiersState,
     /// Pointer-lock game mode toggled by `Ctrl+Alt+Shift+Z`.
     relative_mouse: bool,
+    /// Late-bound UI-thread fast path for absolute mouse moves (see [`FastMoveSlot`]).
+    fast_move: FastMoveSlot,
 }
 
 fn button_bit(kind: MouseButtonKind) -> u8 {
@@ -1636,32 +1652,18 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
             }
             ViewportEvent::UpdateCursorPos {
-                norm_x,
-                norm_y,
                 visible,
+                ..
             } => {
+                // Absolute-mouse mode: the local pointer is driven 100% by the local OS/hardware
+                // cursor (0ms, zero drift). The Host's pointer position is deliberately NOT applied
+                // back to the local cursor: a stale or hotspot-offset remote coordinate arriving
+                // after the user stops moving used to yank the local pointer by several pixels.
+                // Only show/hide is synced so a hidden remote cursor (e.g. games) hides locally too.
                 let vis_changed = visible != self.remote_cursor_visible;
                 self.remote_cursor_visible = visible;
                 if vis_changed {
                     self.apply_scaled_cursor(event_loop);
-                }
-                if visible
-                    && self.window_focused
-                    && self.cursor_in_video
-                    && !self.relative_mouse
-                    && self.forwarded_buttons == 0
-                    && self.last_local_move_at.elapsed() >= Duration::from_millis(220)
-                    && (norm_x.abs_diff(self.last_norm_pos.0) > 256
-                        || norm_y.abs_diff(self.last_norm_pos.1) > 256)
-                {
-                    if let Some(gpu) = &self.gpu {
-                        let target_pos = gpu.map_norm_to_window_pos(norm_x, norm_y);
-                        if gpu.window.set_cursor_position(target_pos).is_ok() {
-                            self.last_cursor_pos = Some(target_pos);
-                            self.last_norm_pos = (norm_x, norm_y);
-                            self.suppressed_warp_norm = Some((norm_x, norm_y));
-                        }
-                    }
                 }
             }
             ViewportEvent::UpdateTitleStats(stats) => {
@@ -1785,23 +1787,22 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     return;
                 };
                 let was_inside = self.cursor_in_video;
-                let from_remote_warp = self
-                    .suppressed_warp_norm
-                    .take()
-                    .is_some_and(|(wx, wy)| nx.abs_diff(wx) <= 64 && ny.abs_diff(wy) <= 64);
-                if !from_remote_warp {
-                    self.last_local_move_at = Instant::now();
-                }
                 // Inside the picture: normal move. On the way out (or while dragging over the bars):
                 // pin the remote pointer to the picture edge instead of leaving it short of it.
-                if !from_remote_warp
-                    && (inside || was_inside || self.forwarded_buttons != 0)
+                if (inside || was_inside || self.forwarded_buttons != 0)
                     && (nx, ny) != self.last_norm_pos
                 {
                     self.last_norm_pos = (nx, ny);
-                    let _ = self
-                        .input_tx
-                        .send(InputEvent::MouseMove { norm_x: nx, norm_y: ny });
+                    // Hot path: hand the position straight to the network layer from this (UI)
+                    // thread as a latest-wins datagram, skipping the channel -> async task ->
+                    // 1ms-timer hop. Falls back to the channel until the network side is ready.
+                    if let Some(fast) = self.fast_move.get() {
+                        fast(nx, ny);
+                    } else {
+                        let _ = self
+                            .input_tx
+                            .send(InputEvent::MouseMove { norm_x: nx, norm_y: ny });
+                    }
                 }
                 if inside != was_inside {
                     self.cursor_in_video = inside;
@@ -2035,7 +2036,16 @@ pub struct ViewportSinks {
     pub initial_scale: DisplayScaleMode,
     /// Optional latest-frame drop-oldest queue used by `ViewportEvent::FrameAvailable`.
     pub latest_frame: Option<LatestFrameQueue>,
+    /// Late-bound fast path for absolute mouse moves, filled in once the network side exists.
+    pub fast_move: FastMoveSlot,
 }
+
+/// Callback that sends one absolute mouse position `(norm_x, norm_y)` to the Host immediately.
+/// It runs on the UI thread, so it must never block or await.
+pub type FastMoveFn = Box<dyn Fn(u16, u16) + Send + Sync>;
+
+/// Shared slot the network layer fills with a [`FastMoveFn`] after the session is established.
+pub type FastMoveSlot = Arc<std::sync::OnceLock<FastMoveFn>>;
 
 /// Runs the viewport window on the current thread. `initial_w` / `initial_h` are the Host desktop
 /// size in physical pixels; they decide the initial window size.
@@ -2067,12 +2077,11 @@ pub fn run_viewport_blocking(
         remote_cursor_visible: true,
         local_cursor_hidden: false,
         window_focused: true,
-        last_local_move_at: Instant::now(),
-        suppressed_warp_norm: None,
         forwarded_buttons: 0,
         held_keys: Vec::new(),
         modifiers: ModifiersState::empty(),
         relative_mouse: false,
+        fast_move: sinks.fast_move,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -2080,7 +2089,31 @@ pub fn run_viewport_blocking(
 
 #[cfg(test)]
 mod tests {
-    use super::fit_present_rect;
+    use super::{fit_present_rect, resample_params, PresentRect, CAS_STRENGTH};
+
+    fn rect(integer_scale: bool) -> PresentRect {
+        PresentRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            integer_scale,
+            sharpen: 0.0,
+        }
+    }
+
+    #[test]
+    fn resample_params_pick_filter_by_scale() {
+        // Downscale: the area filter handles it.
+        assert_eq!(resample_params(&rect(false), 1.5), (0.0, 0.0));
+        // 1:1 (also through the nearest sampler): sharpen only.
+        assert_eq!(resample_params(&rect(true), 1.0), (CAS_STRENGTH, 0.0));
+        assert_eq!(resample_params(&rect(false), 1.05), (CAS_STRENGTH, 0.0));
+        // Fractional magnification: bicubic + sharpen.
+        assert_eq!(resample_params(&rect(false), 0.67), (CAS_STRENGTH, 1.0));
+        // Whole-number magnification stays pixel exact.
+        assert_eq!(resample_params(&rect(true), 0.5), (0.0, 0.0));
+    }
 
     #[test]
     fn test_fit_present_rect_never_overflows_and_stays_symmetric() {

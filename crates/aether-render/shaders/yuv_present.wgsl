@@ -23,8 +23,11 @@ struct PresentUniforms {
     sharpen: f32,
     texels_per_px_x: f32,
     texels_per_px_y: f32,
-    _pad2: f32,
-    _pad3: f32,
+    // Contrast-adaptive sharpening strength (0 disables) used when the picture is shown at
+    // 1:1 or magnified; compensates for the softness a low-bitrate encode leaves behind.
+    cas_strength: f32,
+    // > 0.5: magnified through a Catmull-Rom bicubic kernel instead of plain bilinear.
+    catmull_upscale: f32,
     _pad4: f32,
 };
 
@@ -70,6 +73,45 @@ fn sample_y_area(uv: vec2<f32>, foot_uv: vec2<f32>, ratio: f32) -> f32 {
     return textureSampleLevel(tex_y, linear_sampler, uv, 0.0).r;
 }
 
+// Catmull-Rom bicubic luma sample using 9 bilinear taps (the classic "fast bicubic" form).
+// Sharper than bilinear when the picture is magnified; the caller clamps ringing.
+fn sample_y_catmull(uv: vec2<f32>, tex_size: vec2<f32>) -> f32 {
+    let pos = uv * tex_size;
+    let center = floor(pos - vec2<f32>(0.5)) + vec2<f32>(0.5);
+    let f = pos - center;
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let w0 = f2 - 0.5 * (f3 + f);
+    let w1 = 1.5 * f3 - 2.5 * f2 + vec2<f32>(1.0);
+    let w3 = 0.5 * (f3 - f2);
+    let w2 = vec2<f32>(1.0) - w0 - w1 - w3;
+    let w12 = w1 + w2;
+    let t0 = (center - vec2<f32>(1.0)) / tex_size;
+    let t3 = (center + vec2<f32>(2.0)) / tex_size;
+    let t12 = (center + w2 / w12) / tex_size;
+
+    var acc: f32 = 0.0;
+    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t0.x, t0.y), 0.0).r * (w0.x * w0.y);
+    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t12.x, t0.y), 0.0).r * (w12.x * w0.y);
+    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t3.x, t0.y), 0.0).r * (w3.x * w0.y);
+    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t0.x, t12.y), 0.0).r * (w0.x * w12.y);
+    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t12.x, t12.y), 0.0).r * (w12.x * w12.y);
+    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t3.x, t12.y), 0.0).r * (w3.x * w12.y);
+    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t0.x, t3.y), 0.0).r * (w0.x * w3.y);
+    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t12.x, t3.y), 0.0).r * (w12.x * w3.y);
+    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t3.x, t3.y), 0.0).r * (w3.x * w3.y);
+    return clamp(acc, 0.0, 1.0);
+}
+
+// Maps stored luma to 0..1 over the nominal range so the CAS headroom test is not skewed
+// by the 16..235 studio swing.
+fn nominal_luma(v: f32) -> f32 {
+    if (params.color_mode == 2u) {
+        return v;
+    }
+    return clamp((v - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
+}
+
 fn sample_uv_area(uv: vec2<f32>, foot_uv: vec2<f32>, ratio: f32, is_nv12: bool) -> vec2<f32> {
     if (ratio > 1.5) {
         let dx = 0.25 * foot_uv.x;
@@ -104,7 +146,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let ratio = max(params.texels_per_px_x, params.texels_per_px_y);
     let foot_uv = vec2<f32>(params.texels_per_px_x, params.texels_per_px_y) / tex_size;
 
-    let y_base = sample_y_area(in.uv, foot_uv, ratio);
+    var y_base = sample_y_area(in.uv, foot_uv, ratio);
+    if (params.catmull_upscale > 0.5 && ratio < 0.99) {
+        y_base = sample_y_catmull(in.uv, tex_size);
+    }
     let chroma = sample_uv_area(in.uv, foot_uv, ratio, params.color_mode >= 3u);
     let u_raw = chroma.x;
     let v_raw = chroma.y;
@@ -120,6 +165,28 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let blur = (n + s + e + w) * 0.25;
         let delta = clamp(y_base - blur, -0.10, 0.10);
         y_val = clamp(y_base + params.sharpen * delta, 0.0, 1.0);
+    } else if (params.cas_strength > 0.0 && ratio <= 1.15) {
+        // Contrast-adaptive sharpen (FidelityFX CAS style, luma only): the 4-neighbour kernel
+        // weight shrinks where the local contrast already uses the full range, so flat areas
+        // gain crispness without clipping or haloing hard edges.
+        let step_uv = foot_uv;
+        let n = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(0.0, -step_uv.y), 0.0).r;
+        let s = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(0.0, step_uv.y), 0.0).r;
+        let e = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(step_uv.x, 0.0), 0.0).r;
+        let w = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(-step_uv.x, 0.0), 0.0).r;
+
+        let nn = nominal_luma(n);
+        let ns = nominal_luma(s);
+        let ne = nominal_luma(e);
+        let nw = nominal_luma(w);
+        let nc = nominal_luma(y_base);
+        let mn = min(min(min(nn, ns), min(ne, nw)), nc);
+        let mx = max(max(max(nn, ns), max(ne, nw)), nc);
+        let amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0));
+        let peak = -1.0 / mix(8.0, 5.0, clamp(params.cas_strength, 0.0, 1.0));
+        let wgt = amp * peak;
+        let sharp = (wgt * (n + s + e + w) + y_base) / (1.0 + 4.0 * wgt);
+        y_val = clamp(y_base + clamp(sharp - y_base, -0.08, 0.08), 0.0, 1.0);
     }
 
     if (params.color_mode == 2u) {

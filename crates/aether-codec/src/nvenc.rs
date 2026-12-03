@@ -3,7 +3,8 @@
 //! Dynamically loads NVIDIA's driver-bundled `nvEncodeAPI64.dll` at runtime (no proprietary SDK
 //! headers or DLLs are linked or redistributed), verifies the capture D3D11 adapter belongs to
 //! NVIDIA (`VendorId == 0x10DE`), and encodes GPU `NV12` `ID3D11Texture2D` surfaces directly via
-//! `NV_ENC_PRESET_P1_GUID` + `NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY` with zero lookahead and zero
+//! `NV_ENC_PRESET_P4_GUID` (Quality profile; `P1` + CBR as the Safe fallback) +
+//! `NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY` with zero lookahead and zero
 //! frame reordering (`~1.0–1.5 ms` at 1080p vs `~100 ms` on Media Foundation async MFTs).
 
 use crate::{
@@ -11,6 +12,7 @@ use crate::{
         NvEncConfig, NvEncConfigH264VuiParameters, NvEncCreateBitstreamBuffer,
         NvEncInitializeParams, NvEncLockBitstream, NvEncMapInputResource,
         NvEncOpenEncodeSessionExParams, NvEncPicParams, NvEncPresetConfig,
+        NvEncQp, NvEncRcParams,
         NvEncReconfigureParams, NvEncRegisterResource, NvEncodeApiFunctionList, NvGuid,
         NvencStatus, PfnNvEncodeAPICreateInstance, PfnNvEncodeAPIGetMaxSupportedVersion,
         NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION, NVENCAPI_VERSION,
@@ -23,12 +25,14 @@ use crate::{
         NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX, NV_ENC_LOCK_BITSTREAM_VER,
         NV_ENC_MAP_INPUT_RESOURCE_VER, NV_ENC_MULTI_PASS_DISABLED,
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME,
-        NV_ENC_PARAMS_RC_CBR, NV_ENC_PIC_FLAG_FORCEIDR, NV_ENC_PIC_FLAG_OUTPUT_SPSPPS,
-        NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_STRUCT_FRAME, NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR,
-        NV_ENC_PIC_TYPE_P, NV_ENC_PRESET_CONFIG_VER, NV_ENC_PRESET_P1_GUID, NV_ENC_RC_PARAMS_VER,
+        NV_ENC_PARAMS_RC_CBR, NV_ENC_PARAMS_RC_VBR, NV_ENC_PIC_FLAG_FORCEIDR,
+        NV_ENC_PIC_FLAG_OUTPUT_SPSPPS, NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_STRUCT_FRAME,
+        NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR, NV_ENC_PIC_TYPE_P, NV_ENC_PRESET_CONFIG_VER,
+        NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_RC_PARAMS_VER,
         NV_ENC_RECONFIGURE_PARAMS_VER, NV_ENC_REGISTER_RESOURCE_VER, NV_ENC_SUCCESS,
         NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
     },
+    rate_plan::{rc_bitfields, NvencProfile, RatePlan},
     VideoCodec,
 };
 use core::ffi::{c_void, CStr};
@@ -183,13 +187,33 @@ impl Drop for NvencSession {
     }
 }
 
-fn single_frame_vbv_bits(bitrate_bps: u32, fps: u32, width: u32, height: u32) -> u32 {
-    let rc_fps = u64::from(fps.clamp(15, 60));
-    let per_frame = u64::from(bitrate_bps) / rc_fps;
-    let pixel_floor =
-        (u64::from(width) * u64::from(height) / 2).clamp(512 * 1024, 16 * 1024 * 1024);
-    // 3x single-frame VBV with a resolution-based floor prevents 2.8K/4K IDR mosaic.
-    (per_frame * 3).clamp(pixel_floor, 32 * 1024 * 1024) as u32
+/// Writes `plan` into the NVENC rate-control block (mode, bitrates, VBV, QP limits, AQ).
+fn apply_rate_plan(rc: &mut NvEncRcParams, plan: &RatePlan, idr_scale: u8) {
+    let qp = |l: crate::rate_plan::QpLimits| NvEncQp {
+        qp_inter_p: l.inter_p,
+        qp_inter_b: l.inter_p,
+        qp_intra: l.intra,
+    };
+    rc.version = NV_ENC_RC_PARAMS_VER;
+    rc.rate_control_mode = if plan.vbr {
+        NV_ENC_PARAMS_RC_VBR
+    } else {
+        NV_ENC_PARAMS_RC_CBR
+    };
+    rc.average_bit_rate = plan.average_bps;
+    rc.max_bit_rate = plan.max_bps;
+    rc.vbv_buffer_size = plan.vbv_bits;
+    rc.vbv_initial_delay = plan.vbv_bits;
+    rc.multi_pass = NV_ENC_MULTI_PASS_DISABLED;
+    rc.low_delay_key_frame_scale = idr_scale.clamp(2, 4);
+    if let Some(min) = plan.min_qp {
+        rc.min_qp = qp(min);
+    }
+    if let Some(max) = plan.max_qp {
+        rc.max_qp = qp(max);
+    }
+    // Spatial AQ on, lookahead and temporal AQ off, zero reorder delay on (all decided by the plan).
+    rc.bitfields = rc_bitfields(rc.bitfields, plan);
 }
 
 fn set_bt709_vui(vui: &mut NvEncConfigH264VuiParameters) {
@@ -205,10 +229,7 @@ fn set_bt709_vui(vui: &mut NvEncConfigH264VuiParameters) {
 fn configure_low_latency_config(
     cfg: &mut NvEncConfig,
     codec: VideoCodec,
-    width: u32,
-    height: u32,
-    bitrate_bps: u32,
-    fps: u32,
+    plan: &RatePlan,
     idr_scale: u8,
 ) {
     cfg.version = NV_ENC_CONFIG_VER;
@@ -220,18 +241,7 @@ fn configure_low_latency_config(
     cfg.frame_interval_p = 1; // IPP (no B-frames)
     cfg.frame_field_mode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
 
-    let vbv_bits = single_frame_vbv_bits(bitrate_bps, fps, width, height);
-    cfg.rc_params.version = NV_ENC_RC_PARAMS_VER;
-    cfg.rc_params.rate_control_mode = NV_ENC_PARAMS_RC_CBR;
-    cfg.rc_params.average_bit_rate = bitrate_bps;
-    cfg.rc_params.max_bit_rate = bitrate_bps;
-    cfg.rc_params.vbv_buffer_size = vbv_bits;
-    cfg.rc_params.vbv_initial_delay = vbv_bits;
-    cfg.rc_params.multi_pass = NV_ENC_MULTI_PASS_DISABLED;
-    cfg.rc_params.low_delay_key_frame_scale = idr_scale.clamp(2, 4);
-    // zeroReorderDelay = 1 (bit 9); disable lookahead (bit 5), spatial AQ (bit 3), temporal AQ (bit 8).
-    cfg.rc_params.bitfields =
-        (cfg.rc_params.bitfields | (1 << 9)) & !((1 << 3) | (1 << 5) | (1 << 8));
+    apply_rate_plan(&mut cfg.rc_params, plan, idr_scale);
 
     unsafe {
         match codec {
@@ -277,6 +287,9 @@ pub struct NvencEncoder {
     height: u32,
     codec: VideoCodec,
     idr_scale: u8,
+    profile: NvencProfile,
+    /// QP ceiling lifted because the link is congested (see [`Self::set_qp_cap_released`]).
+    qp_cap_released: bool,
     frame_idx: u32,
 }
 
@@ -292,6 +305,7 @@ impl NvencEncoder {
         bitrate_kbps: u32,
         fps: u32,
         codec: VideoCodec,
+        profile: NvencProfile,
     ) -> Result<Self, String> {
         let dxgi_dev: IDXGIDevice = device
             .cast()
@@ -393,6 +407,13 @@ impl NvencEncoder {
             VideoCodec::Hevc => NV_ENC_CODEC_HEVC_GUID,
         };
 
+        // Quality: P4 (balanced, ~2-4 ms at 4K) with spatial AQ + QP floor. Safe: the former
+        // P1 / CBR configuration, used when a driver rejects the quality profile.
+        let (preset_guid, preset_name) = match profile {
+            NvencProfile::Quality => (NV_ENC_PRESET_P4_GUID, "P4"),
+            NvencProfile::Safe => (NV_ENC_PRESET_P1_GUID, "P1"),
+        };
+
         let mut preset_cfg = NvEncPresetConfig {
             version: NV_ENC_PRESET_CONFIG_VER,
             ..Default::default()
@@ -402,32 +423,28 @@ impl NvencEncoder {
             get_preset_ex(
                 session.encoder,
                 codec_guid,
-                NV_ENC_PRESET_P1_GUID,
+                preset_guid,
                 NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
                 &mut preset_cfg,
             )
         };
         if st != NV_ENC_SUCCESS {
-            return Err(session.nvenc_err("nvEncGetEncodePresetConfigEx(P1/ULL)", st));
+            return Err(session.nvenc_err(
+                &format!("nvEncGetEncodePresetConfigEx({preset_name}/ULL)"),
+                st,
+            ));
         }
 
         let idr_scale = 2u8;
         let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(800_000_000) as u32;
+        let plan = RatePlan::new(profile, bitrate_bps, fps, width, height, false);
         let mut encode_config = Box::new(preset_cfg.preset_cfg);
-        configure_low_latency_config(
-            &mut encode_config,
-            codec,
-            width,
-            height,
-            bitrate_bps,
-            fps,
-            idr_scale,
-        );
+        configure_low_latency_config(&mut encode_config, codec, &plan, idr_scale);
 
         let mut init_params = NvEncInitializeParams {
             version: NV_ENC_INITIALIZE_PARAMS_VER,
             encode_guid: codec_guid,
-            preset_guid: NV_ENC_PRESET_P1_GUID,
+            preset_guid,
             encode_width: width,
             encode_height: height,
             dar_width: width,
@@ -471,6 +488,8 @@ impl NvencEncoder {
             height,
             codec,
             idr_scale,
+            profile,
+            qp_cap_released: false,
             frame_idx: 0,
         })
     }
@@ -485,26 +504,48 @@ impl NvencEncoder {
         self.encode_config.rc_params.low_delay_key_frame_scale = scale;
     }
 
+    /// Releases (or restores) the QP ceiling. Released while the link is congested so the encoder
+    /// can obey a lowered bitrate; the very next [`Self::reconfigure_rate`] applies it.
+    pub fn set_qp_cap_released(&mut self, released: bool) {
+        self.qp_cap_released = released;
+    }
+
+    /// Short label of the active quality profile for the HUD.
+    pub fn profile_label(&self) -> &'static str {
+        match self.profile {
+            NvencProfile::Quality => "P4 AQ VBR",
+            NvencProfile::Safe => "P1 CBR",
+        }
+    }
+
     pub fn reconfigure_rate(&mut self, bitrate_kbps: u32, fps: u32) -> bool {
         let Some(reconfig_fn) = self.session.fns.nv_enc_reconfigure_encoder else {
             return false;
         };
         let rc_fps = fps.clamp(15, 60);
         let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(800_000_000) as u32;
-        let vbv_bits = single_frame_vbv_bits(bitrate_bps, rc_fps, self.width, self.height);
+        let plan = RatePlan::new(
+            self.profile,
+            bitrate_bps,
+            rc_fps,
+            self.width,
+            self.height,
+            self.qp_cap_released,
+        );
 
-        if self.encode_config.rc_params.average_bit_rate == bitrate_bps
-            && self.encode_config.rc_params.vbv_buffer_size == vbv_bits
+        let rc = &self.encode_config.rc_params;
+        // The bitfield word encodes AQ and the QP-cap state; equal means nothing to re-apply.
+        let bitfields_match = rc_bitfields(rc.bitfields, &plan) == rc.bitfields;
+        if rc.average_bit_rate == plan.average_bps
+            && rc.max_bit_rate == plan.max_bps
+            && rc.vbv_buffer_size == plan.vbv_bits
+            && bitfields_match
             && self.init_params.frame_rate_num == rc_fps
         {
             return true;
         }
 
-        self.encode_config.rc_params.average_bit_rate = bitrate_bps;
-        self.encode_config.rc_params.max_bit_rate = bitrate_bps;
-        self.encode_config.rc_params.vbv_buffer_size = vbv_bits;
-        self.encode_config.rc_params.vbv_initial_delay = vbv_bits;
-        self.encode_config.rc_params.low_delay_key_frame_scale = self.idr_scale.clamp(2, 4);
+        apply_rate_plan(&mut self.encode_config.rc_params, &plan, self.idr_scale);
         self.init_params.frame_rate_num = rc_fps;
 
         let mut re_init = self.init_params;

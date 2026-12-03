@@ -30,7 +30,10 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU32, AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -1693,10 +1696,92 @@ pub struct DualPathInputSender {
     conn: Connection,
     stream_tx: tokio::sync::mpsc::Sender<Bytes>,
     retry_tx: tokio::sync::mpsc::Sender<Bytes>,
-    next_seq: u32,
+    /// Shared with [`FastMoveSender`] so datagrams from the UI thread and from this task draw from
+    /// one monotonic sequence space (the Host de-duplicates and orders by `seq`).
+    next_seq: Arc<AtomicU32>,
     last_edge_seq: u32,
     stream_task: tokio::task::JoinHandle<()>,
     retry_task: tokio::task::JoinHandle<()>,
+}
+
+/// Allocates the next input sequence number; `0` is reserved for legacy unsequenced frames.
+fn alloc_input_seq(counter: &AtomicU32) -> u32 {
+    loop {
+        let seq = counter.fetch_add(1, Ordering::Relaxed);
+        if seq != 0 {
+            return seq;
+        }
+    }
+}
+
+/// Packs an absolute mouse position into one atomic word (`x << 16 | y`).
+fn pack_pos(norm_x: u16, norm_y: u16) -> u32 {
+    (u32::from(norm_x) << 16) | u32::from(norm_y)
+}
+
+/// Marker for "no position yet" (a real position fits in 32 bits, so it can never collide).
+const NO_POS: u64 = u64::MAX;
+
+fn unpack_pos(packed: u32) -> (u16, u16) {
+    ((packed >> 16) as u16, (packed & 0xFFFF) as u16)
+}
+
+/// Lock-free, clonable handle that sends absolute mouse moves as latest-wins datagrams directly
+/// from the caller's thread (the UI thread), without any channel, task wake-up or timer hop.
+///
+/// A datagram can be lost and mouse moves are not retransmitted, so the handle also records the
+/// newest position; [`DualPathInputSender`]'s owner polls [`FastMoveSender::take_unsettled`] and
+/// re-sends the final resting position over the reliable path once the pointer has stopped.
+#[derive(Clone)]
+pub struct FastMoveSender {
+    conn: Connection,
+    next_seq: Arc<AtomicU32>,
+    /// Newest position, or [`NO_POS`] before the first move.
+    latest: Arc<AtomicU64>,
+    /// Microseconds since `epoch` of the newest move.
+    last_move_us: Arc<AtomicU64>,
+    /// Newest position already confirmed through the reliable path ([`NO_POS`] = none yet).
+    settled: Arc<AtomicU64>,
+    epoch: Instant,
+}
+
+impl FastMoveSender {
+    /// Sends the position immediately. Never blocks and never awaits.
+    pub fn send_move(&self, norm_x: u16, norm_y: u16) {
+        self.latest
+            .store(u64::from(pack_pos(norm_x, norm_y)), Ordering::Relaxed);
+        // Any new move invalidates the previous settle, even if the pointer returns to that spot.
+        self.settled.store(NO_POS, Ordering::Relaxed);
+        self.last_move_us
+            .store(self.epoch.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let frame = SequencedInputFrame {
+            seq: alloc_input_seq(&self.next_seq),
+            prev_edge_seq: 0,
+            event: InputEvent::MouseMove { norm_x, norm_y },
+        };
+        if let Ok(dgram) = frame.encode_urgent_datagram() {
+            let _ = self.conn.send_datagram(dgram);
+        }
+    }
+
+    /// Returns the resting position that still has to be re-sent reliably, once the pointer has
+    /// been still for at least `quiet`. Marks it as settled so it is returned only once.
+    pub fn take_unsettled(&self, quiet: Duration) -> Option<(u16, u16)> {
+        let latest = self.latest.load(Ordering::Relaxed);
+        if latest == NO_POS || self.settled.load(Ordering::Relaxed) == latest {
+            return None;
+        }
+        let since_move = self
+            .epoch
+            .elapsed()
+            .as_micros()
+            .saturating_sub(u128::from(self.last_move_us.load(Ordering::Relaxed)));
+        if since_move < quiet.as_micros() {
+            return None;
+        }
+        self.settled.store(latest, Ordering::Relaxed);
+        Some(unpack_pos(latest as u32))
+    }
 }
 
 impl DualPathInputSender {
@@ -1811,10 +1896,22 @@ impl DualPathInputSender {
             conn,
             stream_tx,
             retry_tx,
-            next_seq: 1,
+            next_seq: Arc::new(AtomicU32::new(1)),
             last_edge_seq: 0,
             stream_task,
             retry_task,
+        }
+    }
+
+    /// Creates a handle for UI-thread mouse moves that shares this sender's sequence space.
+    pub fn fast_move_sender(&self) -> FastMoveSender {
+        FastMoveSender {
+            conn: self.conn.clone(),
+            next_seq: self.next_seq.clone(),
+            latest: Arc::new(AtomicU64::new(NO_POS)),
+            last_move_us: Arc::new(AtomicU64::new(0)),
+            settled: Arc::new(AtomicU64::new(NO_POS)),
+            epoch: Instant::now(),
         }
     }
 
@@ -1825,12 +1922,10 @@ impl DualPathInputSender {
         let is_edge = event.is_urgent_edge();
         let is_move = matches!(event, InputEvent::MouseMove { .. });
         let frame = SequencedInputFrame {
-            seq: self.next_seq,
+            seq: alloc_input_seq(&self.next_seq),
             prev_edge_seq: self.last_edge_seq,
             event,
         };
-        // Sequence 0 is reserved for legacy unsequenced frames.
-        self.next_seq = self.next_seq.wrapping_add(1).max(1);
         if is_edge {
             self.last_edge_seq = frame.seq;
         }

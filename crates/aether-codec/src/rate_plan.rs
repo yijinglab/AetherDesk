@@ -1,0 +1,229 @@
+//! NVENC rate-control plan for desktop streaming, kept free of FFI types so it is unit-testable
+//! on any platform.
+//!
+//! Two profiles:
+//! * [`NvencProfile::Quality`]: controlled VBR with spatial adaptive quantization and a QP floor
+//!   (min/max QP). Desktop content is mostly static or locally changing: static frames cost ~0
+//!   bits, a typed character costs a few kbit at a sharp QP, and only a full-screen change (window
+//!   switch, scroll) produces a short burst. AQ (computed per frame on the GPU, zero frame delay)
+//!   moves bits from flat wallpaper to text and icon edges, which a plain CBR does not.
+//! * [`NvencProfile::Safe`]: the previous conservative CBR configuration, used if the driver
+//!   rejects the quality profile at encoder initialization.
+
+/// QP limits for intra and inter-predicted pictures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QpLimits {
+    pub inter_p: u32,
+    pub intra: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NvencProfile {
+    Quality,
+    Safe,
+}
+
+/// `NV_ENC_RC_PARAMS` bitfield positions (see `nvEncodeAPI.h`).
+const RC_ENABLE_MIN_QP: u32 = 1 << 0;
+const RC_ENABLE_MAX_QP: u32 = 1 << 1;
+const RC_ENABLE_AQ: u32 = 1 << 3;
+const RC_ENABLE_LOOKAHEAD: u32 = 1 << 5;
+const RC_ENABLE_TEMPORAL_AQ: u32 = 1 << 8;
+const RC_ZERO_REORDER_DELAY: u32 = 1 << 9;
+const RC_AQ_STRENGTH_SHIFT: u32 = 12;
+const RC_AQ_STRENGTH_MASK: u32 = 0xF << RC_AQ_STRENGTH_SHIFT;
+
+/// Spatial AQ strength (1 = weak .. 15 = aggressive).
+pub const AQ_STRENGTH: u32 = 10;
+/// Lowest QP the Quality profile will spend bits on (no point coding static content near-lossless).
+pub const MIN_QP: QpLimits = QpLimits {
+    inter_p: 18,
+    intra: 16,
+};
+/// Sharpness floor: QP never rises above this while the link keeps up.
+pub const MAX_QP: QpLimits = QpLimits {
+    inter_p: 34,
+    intra: 34,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RatePlan {
+    pub profile: NvencProfile,
+    /// `true` = VBR, `false` = CBR.
+    pub vbr: bool,
+    pub average_bps: u32,
+    pub max_bps: u32,
+    pub vbv_bits: u32,
+    pub aq_strength: Option<u32>,
+    pub min_qp: Option<QpLimits>,
+    /// `None` = the encoder may raise QP as far as needed to obey the bitrate.
+    pub max_qp: Option<QpLimits>,
+}
+
+/// Single-frame-VBV size in bits: 3 average frames with a resolution based floor so a 2.8K/4K
+/// keyframe does not collapse into mosaic.
+pub fn single_frame_vbv_bits(bitrate_bps: u32, fps: u32, width: u32, height: u32) -> u32 {
+    let rc_fps = u64::from(fps.clamp(15, 60));
+    let per_frame = u64::from(bitrate_bps) / rc_fps;
+    let pixel_floor =
+        (u64::from(width) * u64::from(height) / 2).clamp(512 * 1024, 16 * 1024 * 1024);
+    (per_frame * 3).clamp(pixel_floor, 32 * 1024 * 1024) as u32
+}
+
+impl RatePlan {
+    /// Builds the plan. `qp_cap_released` lifts the QP ceiling so the encoder can obey a lowered
+    /// bitrate on a congested link instead of overshooting it to protect sharpness.
+    pub fn new(
+        profile: NvencProfile,
+        bitrate_bps: u32,
+        fps: u32,
+        width: u32,
+        height: u32,
+        qp_cap_released: bool,
+    ) -> Self {
+        let vbv_bits = single_frame_vbv_bits(bitrate_bps, fps, width, height);
+        match profile {
+            NvencProfile::Safe => Self {
+                profile,
+                vbr: false,
+                average_bps: bitrate_bps,
+                max_bps: bitrate_bps,
+                vbv_bits,
+                aq_strength: None,
+                min_qp: None,
+                max_qp: None,
+            },
+            NvencProfile::Quality => Self {
+                profile,
+                vbr: true,
+                average_bps: bitrate_bps,
+                // 25% headroom for the short burst of a window switch; the VBV bounds its size.
+                max_bps: (u64::from(bitrate_bps) * 5 / 4).min(u64::from(u32::MAX)) as u32,
+                vbv_bits,
+                aq_strength: Some(AQ_STRENGTH),
+                min_qp: Some(MIN_QP),
+                max_qp: if qp_cap_released { None } else { Some(MAX_QP) },
+            },
+        }
+    }
+}
+
+/// Computes the `NV_ENC_RC_PARAMS` bitfield word for `plan`, preserving unrelated bits.
+/// Always forces `zeroReorderDelay` on and lookahead / temporal AQ off (both add frame latency).
+pub fn rc_bitfields(existing: u32, plan: &RatePlan) -> u32 {
+    let mut bits = existing;
+    bits &= !(RC_ENABLE_MIN_QP
+        | RC_ENABLE_MAX_QP
+        | RC_ENABLE_AQ
+        | RC_ENABLE_LOOKAHEAD
+        | RC_ENABLE_TEMPORAL_AQ
+        | RC_AQ_STRENGTH_MASK);
+    bits |= RC_ZERO_REORDER_DELAY;
+    if plan.min_qp.is_some() {
+        bits |= RC_ENABLE_MIN_QP;
+    }
+    if plan.max_qp.is_some() {
+        bits |= RC_ENABLE_MAX_QP;
+    }
+    if let Some(strength) = plan.aq_strength {
+        bits |= RC_ENABLE_AQ | ((strength.clamp(1, 15)) << RC_AQ_STRENGTH_SHIFT);
+    }
+    bits
+}
+
+/// Whether an NVENC initialization error is about the *configuration* (so retrying with the Safe
+/// profile can help) rather than the environment (non-NVIDIA adapter, missing driver DLL, old
+/// driver, no session slots), where a retry would fail identically and only add log noise.
+pub fn is_profile_rejection(error: &str) -> bool {
+    error.starts_with("nvEncGetEncodePresetConfigEx") || error.starts_with("nvEncInitializeEncoder")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: u32 = 3840;
+    const H: u32 = 2160;
+
+    #[test]
+    fn test_only_configuration_errors_trigger_the_safe_retry() {
+        assert!(is_profile_rejection("nvEncInitializeEncoder: status 8 (invalid param)"));
+        assert!(is_profile_rejection("nvEncGetEncodePresetConfigEx(P4/ULL): status 8"));
+        assert!(!is_profile_rejection("D3D11 adapter vendor 0x8086 is not NVIDIA"));
+        assert!(!is_profile_rejection("LoadLibraryW(nvEncodeAPI64.dll) failed: not found"));
+        assert!(!is_profile_rejection("NVIDIA driver NVENC 12.0 < 13.0"));
+        assert!(!is_profile_rejection("nvEncOpenEncodeSessionEx: status 2"));
+    }
+
+    #[test]
+    fn test_quality_plan_is_vbr_with_aq_and_qp_floor() {
+        let plan = RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, false);
+        assert!(plan.vbr);
+        assert_eq!(plan.average_bps, 10_000_000);
+        assert_eq!(plan.max_bps, 12_500_000);
+        assert_eq!(plan.aq_strength, Some(AQ_STRENGTH));
+        assert_eq!(plan.min_qp, Some(MIN_QP));
+        assert_eq!(plan.max_qp, Some(MAX_QP));
+        assert!(plan.vbv_bits >= 4_000_000, "4K VBV floor, got {}", plan.vbv_bits);
+    }
+
+    #[test]
+    fn test_releasing_the_cap_only_drops_max_qp() {
+        let held = RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, false);
+        let released = RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, true);
+        assert_eq!(released.max_qp, None);
+        assert_eq!(released.min_qp, held.min_qp);
+        assert_eq!(released.aq_strength, held.aq_strength);
+        assert_eq!(released.average_bps, held.average_bps);
+    }
+
+    #[test]
+    fn test_safe_plan_is_the_old_cbr_without_aq_or_qp_limits() {
+        let plan = RatePlan::new(NvencProfile::Safe, 8_000_000, 30, 1920, 1080, false);
+        assert!(!plan.vbr);
+        assert_eq!(plan.average_bps, plan.max_bps);
+        assert_eq!(plan.aq_strength, None);
+        assert_eq!(plan.min_qp, None);
+        assert_eq!(plan.max_qp, None);
+    }
+
+    #[test]
+    fn test_bitfields_enable_aq_strength_and_qp_limits() {
+        let plan = RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, false);
+        let bits = rc_bitfields(0, &plan);
+        assert_ne!(bits & RC_ENABLE_AQ, 0, "spatial AQ must be on");
+        assert_ne!(bits & RC_ENABLE_MIN_QP, 0);
+        assert_ne!(bits & RC_ENABLE_MAX_QP, 0);
+        assert_ne!(bits & RC_ZERO_REORDER_DELAY, 0, "zero reorder delay must stay on");
+        assert_eq!((bits & RC_AQ_STRENGTH_MASK) >> RC_AQ_STRENGTH_SHIFT, AQ_STRENGTH);
+    }
+
+    #[test]
+    fn test_bitfields_always_clear_latency_features_and_keep_unrelated_bits() {
+        let dirty = RC_ENABLE_LOOKAHEAD | RC_ENABLE_TEMPORAL_AQ | (1 << 20);
+        for profile in [NvencProfile::Quality, NvencProfile::Safe] {
+            let plan = RatePlan::new(profile, 10_000_000, 60, W, H, false);
+            let bits = rc_bitfields(dirty, &plan);
+            assert_eq!(bits & RC_ENABLE_LOOKAHEAD, 0, "{profile:?}: lookahead adds latency");
+            assert_eq!(bits & RC_ENABLE_TEMPORAL_AQ, 0, "{profile:?}: temporal AQ adds latency");
+            assert_ne!(bits & (1 << 20), 0, "{profile:?}: unrelated bit must be preserved");
+        }
+        let safe = rc_bitfields(0, &RatePlan::new(NvencProfile::Safe, 8_000_000, 30, 1920, 1080, false));
+        assert_eq!(safe & (RC_ENABLE_AQ | RC_ENABLE_MIN_QP | RC_ENABLE_MAX_QP), 0);
+    }
+
+    #[test]
+    fn test_released_plan_clears_only_the_max_qp_bit() {
+        let held = rc_bitfields(0, &RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, false));
+        let released = rc_bitfields(0, &RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, true));
+        assert_eq!(held ^ released, RC_ENABLE_MAX_QP);
+    }
+
+    #[test]
+    fn test_vbv_has_resolution_floor_and_ceiling() {
+        // 1080p @ 8 Mbps / 30 fps: 3 frames = 800 kbit, floor = 1080p/2 px = ~1 Mbit.
+        assert!(single_frame_vbv_bits(8_000_000, 30, 1920, 1080) >= 1_000_000);
+        // Absurd rates are capped at 32 Mbit.
+        assert_eq!(single_frame_vbv_bits(u32::MAX, 15, W, H), 32 * 1024 * 1024);
+    }
+}

@@ -11,8 +11,8 @@ use aether_proto::{
     CAP_DEFAULT_INTERACTIVE, CAP_FILE_TRANSFER,
 };
 use aether_render::{
-    build_viewport_loop, run_viewport_blocking, DisplayScaleMode, LatestFrameQueue, ViewportAction,
-    ViewportEvent, ViewportProxy, ViewportSinks,
+    build_viewport_loop, run_viewport_blocking, DisplayScaleMode, FastMoveSlot, LatestFrameQueue,
+    ViewportAction, ViewportEvent, ViewportProxy, ViewportSinks,
 };
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
@@ -224,6 +224,8 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     let (size_tx, size_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
     let (action_tx, action_rx) = tokio::sync::mpsc::unbounded_channel::<ViewportAction>();
     let latest_frame = LatestFrameQueue::default();
+    // Filled by the network task once the input sender exists; read on the UI thread.
+    let fast_move: FastMoveSlot = Arc::new(std::sync::OnceLock::new());
     let init_w = session.desktop_width;
     let init_h = session.desktop_height;
     let title = format!("AetherDesk - {short_label}");
@@ -240,6 +242,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         bitrate_mbps,
         initial_plan,
         latest_frame: latest_frame.clone(),
+        fast_move: fast_move.clone(),
         file_rx,
         size_rx,
         action_rx,
@@ -257,6 +260,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
             actions: Some(action_tx),
             initial_scale: config.scale,
             latest_frame: Some(latest_frame),
+            fast_move,
         },
     );
     net_handle.abort();
@@ -341,6 +345,8 @@ struct ViewerStreamSetup {
     bitrate_mbps: u32,
     initial_plan: StreamPlan,
     latest_frame: LatestFrameQueue,
+    /// Slot the input task fills with the UI-thread mouse fast path once the session is up.
+    fast_move: FastMoveSlot,
     file_rx: UnboundedReceiver<PathBuf>,
     size_rx: UnboundedReceiver<(u32, u32)>,
     action_rx: UnboundedReceiver<ViewportAction>,
@@ -1065,6 +1071,17 @@ async fn run_viewer_streams(
     // 4. Dual-path input sender
     let mut input_sender = DualPathInputSender::new(session.conn.clone(), session.input_tx);
     let conn_input_health = session.conn.clone();
+    // Absolute mouse moves bypass this task entirely: the UI thread sends them straight to QUIC
+    // as latest-wins datagrams. This task keeps clicks/keys/wheel/relative motion (ordered,
+    // reliable backup) and re-sends the final resting position once the pointer stops, so a lost
+    // move datagram can never leave the remote pointer parked at a stale spot.
+    let fast_sender = input_sender.fast_move_sender();
+    {
+        let fast_for_ui = fast_sender.clone();
+        let _ = setup
+            .fast_move
+            .set(Box::new(move |x, y| fast_for_ui.send_move(x, y)));
+    }
     let input_send_task = tokio::spawn(async move {
         let _ = input_sender
             .send(InputEvent::MouseMove {
@@ -1073,83 +1090,46 @@ async fn run_viewer_streams(
             })
             .await;
 
-        const MOVE_MIN_INTERVAL: Duration = Duration::from_millis(1);
-        let mut last_move_sent = Instant::now() - MOVE_MIN_INTERVAL;
-        let mut pending_move: Option<InputEvent> = None;
+        const SETTLE_QUIET: Duration = Duration::from_millis(20);
+        let mut settle_tick = tokio::time::interval(SETTLE_QUIET);
+        settle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
-            let next_ev = if pending_move.is_some() {
-                let elapsed = last_move_sent.elapsed();
-                if elapsed >= MOVE_MIN_INTERVAL {
-                    pending_move.take()
-                } else {
-                    let wait = MOVE_MIN_INTERVAL - elapsed;
-                    tokio::select! {
-                        maybe = input_rx.recv() => match maybe {
-                            Some(ev) => Some(ev),
-                            None => break,
-                        },
-                        _ = tokio::time::sleep(wait) => pending_move.take(),
+            tokio::select! {
+                maybe = input_rx.recv() => {
+                    let Some(first) = maybe else {
+                        break;
+                    };
+                    // Drain whatever queued up while the previous batch was being sent, then
+                    // merge adjacent motion events (order around clicks/keys is preserved).
+                    let mut batch = vec![first];
+                    while batch.len() < 512 {
+                        match input_rx.try_recv() {
+                            Ok(next) => batch.push(next),
+                            Err(_) => break,
+                        }
                     }
-                }
-            } else {
-                match input_rx.recv().await {
-                    Some(ev) => Some(ev),
-                    None => break,
-                }
-            };
-
-            let Some(mut ev) = next_ev else {
-                continue;
-            };
-
-            if matches!(
-                ev,
-                InputEvent::MouseMove { .. } | InputEvent::MouseMoveRelative { .. }
-            ) {
-                while let Ok(peeked) = input_rx.try_recv() {
-                    if matches!(
-                        peeked,
-                        InputEvent::MouseMove { .. } | InputEvent::MouseMoveRelative { .. }
-                    ) {
-                        ev = peeked;
-                    } else {
+                    for ev in aether_proto::coalesce_mouse_motion(batch) {
                         if let Err(err) = input_sender.send(ev).await {
-                            tracing::debug!("input move send error: {err:#}");
+                            tracing::debug!("input send error: {err:#}");
                             if conn_input_health.close_reason().is_some() {
                                 return;
                             }
                         }
-                        last_move_sent = Instant::now();
-                        ev = peeked;
-                        break;
                     }
                 }
-            }
-
-            if matches!(
-                ev,
-                InputEvent::MouseMove { .. } | InputEvent::MouseMoveRelative { .. }
-            ) {
-                if last_move_sent.elapsed() < MOVE_MIN_INTERVAL {
-                    pending_move = Some(ev);
-                    continue;
-                }
-                last_move_sent = Instant::now();
-            } else if let Some(move_ev) = pending_move.take() {
-                if let Err(err) = input_sender.send(move_ev).await {
-                    tracing::debug!("flushed input move send error: {err:#}");
-                    if conn_input_health.close_reason().is_some() {
-                        return;
+                _ = settle_tick.tick() => {
+                    if let Some((norm_x, norm_y)) = fast_sender.take_unsettled(SETTLE_QUIET) {
+                        if let Err(err) = input_sender
+                            .send(InputEvent::MouseMove { norm_x, norm_y })
+                            .await
+                        {
+                            tracing::debug!("settle move send error: {err:#}");
+                            if conn_input_health.close_reason().is_some() {
+                                return;
+                            }
+                        }
                     }
-                }
-                last_move_sent = Instant::now();
-            }
-
-            if let Err(err) = input_sender.send(ev).await {
-                tracing::debug!("input send error: {err:#}");
-                if conn_input_health.close_reason().is_some() {
-                    break;
                 }
             }
         }

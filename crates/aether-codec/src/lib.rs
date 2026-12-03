@@ -13,6 +13,7 @@ mod d3d11_csc;
 mod mf_h264;
 #[cfg(target_os = "windows")]
 mod mf_h264_dec;
+pub mod rate_plan;
 #[cfg(target_os = "windows")]
 mod nvenc;
 mod nvenc_ffi;
@@ -78,6 +79,49 @@ enum HwEncoder {
     Mf(mf_h264::MfH264Encoder),
 }
 
+/// Opens Direct NVENC with the Quality profile (P4 + spatial AQ + VBR + QP floor); if the driver
+/// rejects that configuration, retries once with the Safe profile (P1 + CBR) before the caller
+/// falls back to Media Foundation. Environment failures (non-NVIDIA GPU, missing DLL) are not
+/// retried because they would fail identically.
+#[cfg(target_os = "windows")]
+fn open_nvenc_with_fallback(
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    width: u32,
+    height: u32,
+    bitrate_kbps: u32,
+    fps: u32,
+    codec: VideoCodec,
+) -> Result<nvenc::NvencEncoder, String> {
+    use rate_plan::{is_profile_rejection, NvencProfile};
+    match nvenc::NvencEncoder::new_d3d11(
+        device,
+        width,
+        height,
+        bitrate_kbps,
+        fps,
+        codec,
+        NvencProfile::Quality,
+    ) {
+        Ok(enc) => Ok(enc),
+        Err(quality_err) if is_profile_rejection(&quality_err) => {
+            tracing::warn!(
+                "NVENC quality profile (P4/VBR/AQ) rejected ({quality_err}); retrying safe P1/CBR"
+            );
+            nvenc::NvencEncoder::new_d3d11(
+                device,
+                width,
+                height,
+                bitrate_kbps,
+                fps,
+                codec,
+                NvencProfile::Safe,
+            )
+            .map_err(|safe_err| format!("{quality_err}; safe profile: {safe_err}"))
+        }
+        Err(other) => Err(other),
+    }
+}
+
 #[cfg(target_os = "windows")]
 impl HwEncoder {
     fn is_nvenc(&self) -> bool {
@@ -95,6 +139,12 @@ impl HwEncoder {
         match self {
             Self::Nvenc(n) => n.set_idr_boost(factor),
             Self::Mf(m) => m.set_idr_boost(factor),
+        }
+    }
+
+    fn set_qp_cap_released(&mut self, released: bool) {
+        if let Self::Nvenc(n) = self {
+            n.set_qp_cap_released(released);
         }
     }
 
@@ -203,12 +253,22 @@ impl CodecPreference {
         }
     }
 
-    /// Resolves whether to request HEVC from the Host, plus a user-facing note when an explicit
-    /// H.265 request cannot be honored because this machine lacks an HEVC decoder.
+    /// Resolves whether to request HEVC from the Host, plus a user-facing note when HEVC could not
+    /// be used because this machine lacks an HEVC decoder. In `Auto` mode the fallback to H.264 is
+    /// otherwise silent, which hides the ~2x bitrate-efficiency loss, so it is reported too.
     pub fn resolve_hevc(self) -> (bool, Option<&'static str>) {
         match self {
             Self::H264 => (false, None),
-            Self::Auto => (ScreenDecoder::hevc_available(), None),
+            Self::Auto => {
+                if ScreenDecoder::hevc_available() {
+                    (true, None)
+                } else {
+                    (
+                        false,
+                        Some("No H.265 decoder on this PC, using H.264 (install \"HEVC Video Extensions\" for better quality at low bitrate)"),
+                    )
+                }
+            }
             Self::Hevc => {
                 if ScreenDecoder::hevc_available() {
                     (true, None)
@@ -464,6 +524,9 @@ pub struct ScreenEncoder {
     active_codec: VideoCodec,
     /// VBV multiplier for forced IDR frames on the hardware encoder.
     idr_boost: u32,
+    /// QP ceiling lifted because the link is congested; applied to Direct NVENC (see
+    /// [`ScreenEncoder::set_qp_cap_released`]).
+    qp_cap_released: bool,
     #[cfg(target_os = "windows")]
     hevc_failed: bool,
     /// GPU `BGRA -> NV12` scaler and color-space converter (`ID3D11VideoProcessor`).
@@ -520,6 +583,7 @@ impl ScreenEncoder {
             hevc_requested: false,
             active_codec: VideoCodec::H264,
             idr_boost: 6,
+            qp_cap_released: false,
             #[cfg(target_os = "windows")]
             hevc_failed: false,
             #[cfg(target_os = "windows")]
@@ -563,6 +627,27 @@ impl ScreenEncoder {
 
     pub fn set_fps(&mut self, fps: u8) {
         self.target_fps = fps.clamp(15, 144);
+    }
+
+    /// Releases (`true`) or restores (`false`) the NVENC quality floor (max QP). The sender
+    /// releases it while its queue is persistently backed up so the encoder can obey a lowered
+    /// bitrate instead of overshooting it to protect sharpness. No effect on other encoders.
+    pub fn set_qp_cap_released(&mut self, released: bool) {
+        if self.qp_cap_released == released {
+            return;
+        }
+        self.qp_cap_released = released;
+        #[cfg(target_os = "windows")]
+        {
+            let (applied_kbps, applied_fps) = (self.h264_bitrate_kbps, u32::from(self.h264_fps));
+            if let Some(hw) = self.hw.as_mut() {
+                hw.set_qp_cap_released(released);
+                // Apply the new ceiling now rather than waiting for the next bitrate change.
+                if hw.is_nvenc() {
+                    hw.set_rate(applied_kbps, applied_fps);
+                }
+            }
+        }
     }
 
     /// VBV multiplier for forced IDR frames: high (sharp keyframes) on fast direct paths, low on
@@ -702,7 +787,7 @@ impl ScreenEncoder {
         self.hw = None;
         self.last_d3d11_surface = None;
         if nvenc_allowed() && self.nvenc_failed_device_key != Some(dev_key) {
-            let mut nv_res = nvenc::NvencEncoder::new_d3d11(
+            let mut nv_res = open_nvenc_with_fallback(
                 &input.device,
                 enc_w,
                 enc_h,
@@ -711,7 +796,7 @@ impl ScreenEncoder {
                 used_codec,
             );
             if nv_res.is_err() && used_codec == VideoCodec::Hevc {
-                if let Ok(enc_h264) = nvenc::NvencEncoder::new_d3d11(
+                if let Ok(enc_h264) = open_nvenc_with_fallback(
                     &input.device,
                     enc_w,
                     enc_h,
@@ -731,9 +816,11 @@ impl ScreenEncoder {
             match nv_res {
                 Ok(mut enc) => {
                     enc.set_idr_boost(self.idr_boost);
+                    enc.set_qp_cap_released(self.qp_cap_released);
                     self.backend = format!(
-                        "NVENC Direct (VRAM zero-copy, {} P1 ULL)",
-                        used_codec.label()
+                        "NVENC Direct (VRAM zero-copy, {} {} ULL)",
+                        used_codec.label(),
+                        enc.profile_label()
                     );
                     tracing::info!(
                         "hardware {} encoder NVENC Direct at {enc_w}x{enc_h} {}fps",

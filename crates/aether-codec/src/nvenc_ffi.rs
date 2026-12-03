@@ -47,6 +47,7 @@ pub const NV_ENC_BUFFER_FORMAT_ARGB: u32 = 0x0100_0000;
 
 pub const NV_ENC_INPUT_IMAGE: u32 = 0x0;
 
+pub const NV_ENC_PARAMS_RC_VBR: u32 = 0x1;
 pub const NV_ENC_PARAMS_RC_CBR: u32 = 0x2;
 pub const NV_ENC_MULTI_PASS_DISABLED: u32 = 0x0;
 pub const NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY: u32 = 3;
@@ -105,6 +106,14 @@ pub const NV_ENC_PRESET_P1_GUID: NvGuid = NvGuid {
     data2: 0x45f8,
     data3: 0x4cf8,
     data4: [0x80, 0xc7, 0x29, 0x88, 0x71, 0x59, 0x0e, 0xbf],
+};
+
+/// `{90A7B826-DF06-4862-B9D2-CD6D73A08681}` (P4: balanced; still ~2-4 ms at 4K on current GPUs).
+pub const NV_ENC_PRESET_P4_GUID: NvGuid = NvGuid {
+    data1: 0x90a7_b826,
+    data2: 0xdf06,
+    data3: 0x4862,
+    data4: [0xb9, 0xd2, 0xcd, 0x6d, 0x73, 0xa0, 0x86, 0x81],
 };
 
 #[repr(C)]

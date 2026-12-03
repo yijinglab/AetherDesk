@@ -690,39 +690,10 @@ pub async fn serve_authenticated_peer(
     });
 
     // 3b. H.264 / YUV444 Encoder + Credit-Paced Sender Thread (video never blocks BiStream #0 Pong/Cursor!)
+    // All video, keyframes included, rides unreliable datagrams + FEC. A keyframe on a separate
+    // reliable stream raced the datagram P-frames: they arrived first, the viewer saw a gap,
+    // discarded them and requested yet another keyframe (a self-sustaining latency spike).
     let stop_enc = stop_flag.clone();
-    let (rel_video_tx, mut rel_video_rx) =
-        tokio::sync::mpsc::channel::<(u32, u32, bytes::Bytes)>(2);
-    let conn_rel = conn.clone();
-    let rel_video_task = tokio::spawn(async move {
-        let mut rel_stream = None;
-        while let Some((frame_seq, capture_ts_us, payload)) = rel_video_rx.recv().await {
-            if conn_rel.close_reason().is_some() {
-                break;
-            }
-            if rel_stream.is_none() {
-                match conn_rel.open_uni().await {
-                    Ok(s) => rel_stream = Some(s),
-                    Err(err) => {
-                        tracing::debug!("open_uni for reliable video frame failed: {err:#}");
-                        continue;
-                    }
-                }
-            }
-            if let Some(stream) = rel_stream.as_mut() {
-                let msg = ControlMessage::VideoFrameReliable {
-                    frame_seq,
-                    capture_ts_us,
-                    payload: payload.to_vec(),
-                };
-                if let Err(err) = aether_net::write_control_msg(stream, &msg).await {
-                    tracing::debug!("write reliable video frame failed: {err:#}");
-                    rel_stream = None;
-                }
-            }
-        }
-    });
-
     let sender_backlog = sender_backlogged.clone();
     let ctrl_tx_fallback = ctrl_tx.clone();
     let sent_times_enc = frame_sent_times.clone();
@@ -757,6 +728,11 @@ pub async fn serve_authenticated_peer(
             let mut last_telemetry_at = Instant::now();
             let mut backlog_active = false;
             let mut backlog_events: u32 = 0;
+            // When the local queue first went over budget in the current episode.
+            let mut backlog_since: Option<Instant> = None;
+            // While set and in the future, the encoder's QP ceiling is released so it can obey a
+            // reduced bitrate on a congested link.
+            let mut qp_cap_released_until: Option<Instant> = None;
             let mut host_pipeline_ewma_us: u32 = 0;
 
             let maybe_send_telemetry = |last_telemetry_at: &mut Instant,
@@ -866,26 +842,28 @@ pub async fn serve_authenticated_peer(
                 let path_rtt = path_stats.as_ref().map(|s| s.rtt).unwrap_or_default();
                 let low_rtt_direct = direct_path && path_rtt < Duration::from_millis(8);
 
-                // Latency-bounded local queue (Sunshine-style frame skipping). quinn holds
-                // datagrams it cannot send yet in a 4 MiB buffer; on a slow relay that is seconds
-                // of video. If more than ~2 frames (>= 40ms) of video are already waiting, do not
-                // capture/encode a new frame: skipping *before* encoding keeps the P-frame
-                // reference chain intact, the latest-frame slot keeps the newest desktop image, and
-                // ABR is told to back off immediately.
+                // Latency-bounded local queue (Sunshine-style frame skipping). Whatever sits unsent in
+                // quinn's buffer is stale video, so allow only ~1.5 frames at the target rate
+                // (~32 KiB at 10 Mbps / 60 fps instead of the old fixed 512 KiB = ~410 ms). Over
+                // budget -> skip capture/encode of a new frame: skipping *before* encoding keeps the
+                // P-frame reference chain intact and the latest-frame slot keeps the newest desktop.
                 let queued_bytes = aether_net::DATAGRAM_SEND_BUFFER_BYTES
                     .saturating_sub(conn_enc.datagram_send_buffer_space());
-                let bytes_per_sec =
-                    u64::from(state_snap.decision.target_bitrate_kbps.max(500)) * 1_000 / 8;
-                let frame_interval_us = min_interval.as_micros() as u64;
-                let budget_floor = if direct_path { 512 * 1024 } else { 192 * 1024 };
-                let queue_budget = (bytes_per_sec * (frame_interval_us * 2).max(40_000)
-                    / 1_000_000)
-                    .max(budget_floor) as usize;
+                let queue_budget = aether_media::send_queue_budget_bytes(
+                    state_snap.decision.target_bitrate_kbps,
+                    state_snap.decision.max_fps,
+                );
                 if queued_bytes > queue_budget {
-                    sender_backlog.store(true, Ordering::Relaxed);
-                    if !backlog_active {
-                        backlog_active = true;
-                        backlog_events = backlog_events.saturating_add(1);
+                    // A burst that drains in a few ms (keyframe, scroll) only skips frames. Only a
+                    // backlog that *persists* is congestion: back ABR off and release the QP cap.
+                    let since = *backlog_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= aether_media::SUSTAINED_BACKLOG {
+                        sender_backlog.store(true, Ordering::Relaxed);
+                        qp_cap_released_until = Some(Instant::now() + Duration::from_secs(3));
+                        if !backlog_active {
+                            backlog_active = true;
+                            backlog_events = backlog_events.saturating_add(1);
+                        }
                     }
                     maybe_send_telemetry(
                         &mut last_telemetry_at,
@@ -899,6 +877,7 @@ pub async fn serve_authenticated_peer(
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
+                backlog_since = None;
                 backlog_active = false;
 
                 let mut pre_encoded = None;
@@ -1028,6 +1007,10 @@ pub async fn serve_authenticated_peer(
                     // Sharp keyframes on direct paths; small keyframes on relay paths so an IDR
                     // does not sit in the relay's TCP queue for hundreds of milliseconds.
                     encoder.set_idr_boost(if direct_path { 6 } else { 2 });
+                    // Keep the sharpness floor (max QP) unless the link is persistently backed up.
+                    let qp_cap_released =
+                        qp_cap_released_until.is_some_and(|until| Instant::now() < until);
+                    encoder.set_qp_cap_released(qp_cap_released);
                     encoder.set_fps(state_snap.decision.max_fps);
                     encoder.update_abr(bitrate_kbps, yuv444);
                     encoder.set_max_output(max_output.0, max_output.1);
@@ -1121,24 +1104,14 @@ pub async fn serve_authenticated_peer(
                     times.push_back((seq, last_frame_sent));
                 }
 
-                // Route keyframes over the persistent reliable UniStream whenever possible so a lost
-                // IDR shard never stalls P-frame decoding across Wi-Fi/relay loss bursts, while all
-                // low-latency P-frames stay on unreliable FEC datagrams.
+                // All video, keyframes included, is sent as datagrams + FEC (see the note at the
+                // top of this thread): one ordered channel, no cross-channel reordering.
                 let mut frame_dropped = false;
-                let sent_reliably = if encoded.is_keyframe
-                    && encoded.payload.len() <= 3_500_000
-                    && (!low_rtt_direct || encoded.payload.len() > 20 * 1024)
                 {
-                    rel_video_tx
-                        .try_send((seq, ts_us, bytes::Bytes::copy_from_slice(&encoded.payload)))
-                        .is_ok()
-                } else {
-                    false
-                };
-
-                if !sent_reliably {
+                    // Keyframes get the strongest parity because a lost keyframe forces another
+                    // keyframe; loss-prone (non-LAN) paths get a little more.
                     let eff_fec_ratio = if encoded.is_keyframe {
-                        fec_ratio.max(0.25)
+                        fec_ratio.max(if low_rtt_direct { 0.25 } else { 0.30 })
                     } else if direct_path && path_rtt < Duration::from_millis(5) {
                         fec_ratio.min(0.05)
                     } else {
@@ -1275,7 +1248,6 @@ pub async fn serve_authenticated_peer(
     input_stream_task.abort();
     input_dgram_task.abort();
     file_accept_task.abort();
-    rel_video_task.abort();
     cursor_ctrl_task.abort();
     conn.close(0u32.into(), b"session ended");
     // Wait until DXGI capture, hardware encoder, input, and audio threads exit cleanly.
