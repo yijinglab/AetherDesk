@@ -13,6 +13,8 @@ mod d3d11_csc;
 mod mf_h264;
 #[cfg(target_os = "windows")]
 mod mf_h264_dec;
+pub mod dump;
+pub mod h264_sps;
 pub mod nv12_layout;
 pub mod rate_plan;
 #[cfg(target_os = "windows")]
@@ -690,6 +692,27 @@ impl ScreenEncoder {
 
     /// Name of the active encoder backend, e.g. `"NVIDIA H.264 Encoder MFT (VRAM zero-copy)"`.
     pub fn backend_name(&self) -> &str {
+        &self.backend
+    }
+
+    /// Like [`Self::backend_name`], plus the H.264 profile/level the hardware encoder actually
+    /// produced (read from its own SPS) once it has emitted a frame, e.g. `... | High L4.0`.
+    ///
+    /// Requesting High from a Media Foundation encoder can succeed while the stream is still
+    /// Constrained Baseline, so the HUD reports what is really on the wire.
+    pub fn backend_label(&mut self) -> &str {
+        #[cfg(target_os = "windows")]
+        if let Some(HwEncoder::Mf(mf)) = self.hw.as_ref() {
+            if let Some(profile) = mf.stream_profile() {
+                let suffix = format!(" | {}", profile.label());
+                if !self.backend.ends_with(&suffix) {
+                    if let Some(cut) = self.backend.find(" | ") {
+                        self.backend.truncate(cut);
+                    }
+                    self.backend.push_str(&suffix);
+                }
+            }
+        }
         &self.backend
     }
 

@@ -794,6 +794,9 @@ async fn run_viewer_streams(
     let proxy_dgram_close = proxy.clone();
     let audio_dgram = audio_handle.clone();
     let dgram_task = tokio::spawn(async move {
+        // Optional raw capture of what arrives (after FEC reassembly, before decoding); see
+        // `aether_codec::dump`.
+        let mut viewer_dump = aether_codec::dump::BitstreamDump::from_env("viewer");
         let mut reassembler = FrameReassembler::new(4);
         let mut last_cursor_seq = 0u32;
         let mut decay_interval = tokio::time::interval(Duration::from_secs(1));
@@ -815,6 +818,9 @@ async fn run_viewer_streams(
                                 }
                                 if !assembled.is_synthetic {
                                     reassembler.update_arrival_clock(now_us, assembled.capture_ts_us);
+                                }
+                                if let Some(dump) = viewer_dump.as_mut() {
+                                    dump.write_packet(&assembled.bitstream);
                                 }
                                 decode_q_dgram.push(assembled.frame_seq, assembled.bitstream);
                             }

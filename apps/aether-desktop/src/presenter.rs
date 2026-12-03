@@ -772,6 +772,7 @@ pub async fn serve_authenticated_peer(
             // While set and in the future, the encoder's QP ceiling is released so it can obey a
             // reduced bitrate on a congested link.
             let mut qp_cap_released_until: Option<Instant> = None;
+            let mut host_dump = aether_codec::dump::BitstreamDump::from_env("host");
             let mut host_pipeline_ewma_us: u32 = 0;
 
             // Live values for the HUD label (plain atomics: this closure is called from places where
@@ -1138,8 +1139,8 @@ pub async fn serve_authenticated_peer(
                                 / 4
                         };
                     }
-                    if encoder.backend_name() != reported_backend {
-                        reported_backend = encoder.backend_name().to_string();
+                    if encoder.backend_label() != reported_backend {
+                        reported_backend = encoder.backend_label().to_string();
                         tracing::info!("video encoder: {reported_backend}");
                         let _ = notice_enc.send(format!("Video encoder: {reported_backend}"));
                     }
@@ -1194,6 +1195,9 @@ pub async fn serve_authenticated_peer(
                         fec_ratio
                     };
                     let max_dgram = conn_enc.max_datagram_size().unwrap_or(1200);
+                    if let Some(dump) = host_dump.as_mut() {
+                        dump.write_packet(&encoded.payload);
+                    }
                     let datagrams = packetize_frame_with_fec(
                         &encoded.payload,
                         1,

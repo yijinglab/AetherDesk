@@ -153,6 +153,9 @@ pub struct MfH264Encoder {
     frame_index: i64,
     ready: VecDeque<(Vec<u8>, bool)>,
     parameter_sets: Vec<u8>,
+    /// Profile and level the encoder actually signalled in its SPS (H.264 only). Requesting High
+    /// via `MF_MT_MPEG2_PROFILE` can succeed while the hardware still emits Constrained Baseline.
+    stream_profile: Option<crate::h264_sps::H264Profile>,
     /// B-frame count / low-latency mode as read back from the driver after configuration.
     b_frames: Option<u32>,
     low_latency: Option<bool>,
@@ -496,6 +499,7 @@ impl MfH264Encoder {
             frame_index: 0,
             ready: VecDeque::new(),
             parameter_sets: Vec::new(),
+            stream_profile: None,
             b_frames,
             low_latency,
             codec,
@@ -594,6 +598,7 @@ impl MfH264Encoder {
         {
             let sets = extract_parameter_sets(&blob, self.codec);
             if !sets.is_empty() {
+                self.record_stream_profile(&sets);
                 self.parameter_sets = sets;
             }
         }
@@ -633,6 +638,37 @@ impl MfH264Encoder {
     /// Retained for API parity with [`crate::nvenc::NvencEncoder`]; MFT keeps fixed VBV limits
     /// because runtime VBV changes flush the NVIDIA MFT pipeline.
     pub fn set_idr_boost(&mut self, _factor: u32) {}
+
+    /// Remembers the profile/level the encoder really produced and logs it once. A hardware MFT can
+    /// accept a High output type and still emit Constrained Baseline; that is invisible unless the
+    /// SPS is read back, and it is the difference between crisp and smeared text at a given bitrate.
+    fn record_stream_profile(&mut self, parameter_sets: &[u8]) {
+        if self.codec != VideoCodec::H264 {
+            return;
+        }
+        let Some(profile) = crate::h264_sps::h264_sps_profile(parameter_sets) else {
+            return;
+        };
+        if self.stream_profile == Some(profile) {
+            return;
+        }
+        self.stream_profile = Some(profile);
+        if profile.has_cabac() {
+            tracing::info!("{}: H.264 stream profile {}", self.name, profile.label());
+        } else {
+            tracing::warn!(
+                "{}: encoder emits {} (no CABAC / 8x8 transform) although High was requested; \
+                 text will cost 20-30% more bits at the same sharpness",
+                self.name,
+                profile.label()
+            );
+        }
+    }
+
+    /// Profile and level read from the encoder's own SPS, once it has produced one.
+    pub fn stream_profile(&self) -> Option<crate::h264_sps::H264Profile> {
+        self.stream_profile
+    }
 
     /// Driver-confirmed latency settings, e.g. `B=0 LL=on` (`?` when the driver cannot report).
     pub fn latency_flags(&self) -> String {
@@ -856,6 +892,7 @@ impl MfH264Encoder {
         if has_param_sets {
             let sets = extract_parameter_sets(&bytes, self.codec);
             if !sets.is_empty() {
+                self.record_stream_profile(&sets);
                 self.parameter_sets = sets;
             }
         } else if keyframe && !self.parameter_sets.is_empty() {
