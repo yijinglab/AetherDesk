@@ -20,7 +20,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -578,6 +578,11 @@ async fn run_viewer_streams(
     let decode_in = Arc::new(AtomicU32::new(0));
     let decode_out = Arc::new(AtomicU32::new(0));
     let decode_us = Arc::new(AtomicU32::new(0));
+    // Bytes of video shards and keyframes received since the last HUD refresh: the actual stream
+    // rate, as opposed to the Host's target (which is only a ceiling).
+    let rx_video_bytes = Arc::new(AtomicU64::new(0));
+    let rx_keyframes = Arc::new(AtomicU32::new(0));
+    let rx_last_hud_us = Arc::new(AtomicU64::new(0));
 
     // 1. Gap-aware H.264 / HEVC / YUV444 decoder thread
     let decode_queue_worker = decode_queue.clone();
@@ -782,6 +787,8 @@ async fn run_viewer_streams(
 
     // 2. Unreliable RS-FEC video + Opus audio datagram receiver
     let decode_q_dgram = decode_queue.clone();
+    let rx_bytes_dgram = rx_video_bytes.clone();
+    let rx_kf_dgram = rx_keyframes.clone();
     let loss_dgram = loss_permille_shared.clone();
     let qdelay_dgram = queue_delay_shared.clone();
     let proxy_dgram_close = proxy.clone();
@@ -801,7 +808,11 @@ async fn run_viewer_streams(
                     match dgram {
                         IncomingDatagram::VideoShard(raw) => {
                             let now_us = epoch.elapsed().as_micros() as u32;
+                            rx_bytes_dgram.fetch_add(raw.len() as u64, Ordering::Relaxed);
                             if let Ok(Some(assembled)) = reassembler.push_datagram(raw) {
+                                if assembled.is_keyframe {
+                                    rx_kf_dgram.fetch_add(1, Ordering::Relaxed);
+                                }
                                 if !assembled.is_synthetic {
                                     reassembler.update_arrival_clock(now_us, assembled.capture_ts_us);
                                 }
@@ -884,6 +895,9 @@ async fn run_viewer_streams(
     let decode_in_fb = decode_in.clone();
     let decode_out_fb = decode_out.clone();
     let decode_us_fb = decode_us.clone();
+    let rx_bytes_fb = rx_video_bytes.clone();
+    let rx_kf_fb = rx_keyframes.clone();
+    let rx_last_hud_fb = rx_last_hud_us.clone();
     let latest_fb = setup.latest_frame.clone();
     let target_fps = setup.fps;
     let bitrate_mbps = setup.bitrate_mbps;
@@ -979,6 +993,17 @@ async fn run_viewer_streams(
                 telemetry.encoded_fps,
                 telemetry.drops
             ));
+            // Actual received video rate over the last HUD interval and the keyframes it held. This
+            // is what the stream really costs; the Host's "cap" is only a ceiling.
+            let now_us = epoch.elapsed().as_micros() as u64;
+            let prev_us = rx_last_hud_fb.swap(now_us, Ordering::Relaxed);
+            let rx_bytes = rx_bytes_fb.swap(0, Ordering::Relaxed);
+            let rx_kf = rx_kf_fb.swap(0, Ordering::Relaxed);
+            if prev_us > 0 && now_us > prev_us {
+                let secs = (now_us - prev_us) as f64 / 1_000_000.0;
+                let rx_kbps = rx_bytes as f64 * 8.0 / 1_000.0 / secs;
+                hud.push_str(&format!(" | rx {rx_kbps:.0}kbps kf{rx_kf}"));
+            }
             if !telemetry.encoder.is_empty() {
                 hud.push_str(" | ");
                 hud.push_str(&telemetry.encoder);

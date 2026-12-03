@@ -793,7 +793,7 @@ pub async fn serve_authenticated_peer(
                 // the encoder name (the window title is cut off at the end), so a slow or bloated link
                 // is visible without log access.
                 let status = format!(
-                    "{:.1}Mbps q{}ms",
+                    "cap {:.1}M q{}ms",
                     f64::from(hud_target_kbps.load(Ordering::Relaxed)) / 1000.0,
                     hud_queue_ms.load(Ordering::Relaxed)
                 );
