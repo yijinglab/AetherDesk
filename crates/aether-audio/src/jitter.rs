@@ -56,17 +56,16 @@ impl AudioJitterBuffer {
 
         self.packets.insert(seq, payload);
 
-        while self.packets.len() > MAX_BUFFERED_FRAMES {
-            if let Some((&oldest_seq, _)) = self.packets.iter().next() {
-                self.packets.remove(&oldest_seq);
-                if self.packets.len() <= TRIM_TARGET_FRAMES {
-                    if let Some((&new_head, _)) = self.packets.iter().next() {
-                        self.next_play_seq = Some(new_head);
-                    }
+        if self.packets.len() > MAX_BUFFERED_FRAMES {
+            while self.packets.len() > TRIM_TARGET_FRAMES {
+                if let Some((&oldest_seq, _)) = self.packets.iter().next() {
+                    self.packets.remove(&oldest_seq);
+                } else {
                     break;
                 }
-            } else {
-                break;
+            }
+            if let Some((&new_head, _)) = self.packets.iter().next() {
+                self.next_play_seq = Some(new_head);
             }
         }
 
@@ -168,18 +167,41 @@ mod tests {
 
     #[test]
     fn test_jitter_overflow_trims_to_bound_latency() {
-        let mut jb = AudioJitterBuffer::new();
+        let mut jb1 = AudioJitterBuffer::new();
+        for seq in 1..=7 {
+            jb1.push(seq, Bytes::from(vec![seq as u8]));
+        }
+        let mut played1 = Vec::new();
+        while let JitterAction::Play(p) = jb1.pop_next() {
+            played1.push(p[0]);
+        }
+        assert_eq!(played1, vec![5, 6, 7]);
+        assert_eq!(played1.len(), TRIM_TARGET_FRAMES);
+
+        let mut jb2 = AudioJitterBuffer::new();
         for seq in 1..=10 {
-            jb.push(seq, Bytes::from(vec![seq as u8]));
+            jb2.push(seq, Bytes::from(vec![seq as u8]));
         }
-        let mut played = Vec::new();
-        while let JitterAction::Play(p) = jb.pop_next() {
-            played.push(p[0]);
+        let mut played2 = Vec::new();
+        while let JitterAction::Play(p) = jb2.pop_next() {
+            played2.push(p[0]);
         }
+        assert_eq!(played2, vec![5, 6, 7, 8, 9, 10]);
         assert!(
-            played.len() <= TRIM_TARGET_FRAMES,
-            "expected trimmed queue <= {TRIM_TARGET_FRAMES}, got {played:?}"
+            played2.len() <= MAX_BUFFERED_FRAMES,
+            "expected bounded queue <= {MAX_BUFFERED_FRAMES}, got {played2:?}"
         );
-        assert_eq!(played.last().copied(), Some(10));
+        assert_eq!(played2.last().copied(), Some(10));
+
+        let mut jb3 = AudioJitterBuffer::new();
+        for seq in 1..=11 {
+            jb3.push(seq, Bytes::from(vec![seq as u8]));
+        }
+        let mut played3 = Vec::new();
+        while let JitterAction::Play(p) = jb3.pop_next() {
+            played3.push(p[0]);
+        }
+        assert_eq!(played3, vec![9, 10, 11]);
+        assert_eq!(played3.len(), TRIM_TARGET_FRAMES);
     }
 }

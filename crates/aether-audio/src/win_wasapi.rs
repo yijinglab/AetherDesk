@@ -69,34 +69,35 @@ fn target_stereo_48k_f32_format() -> WAVEFORMATEX {
     }
 }
 
-unsafe fn read_mix_spec(client: &IAudioClient) -> anyhow::Result<MixSpec> {
-    let ptr = client
-        .GetMixFormat()
-        .context("IAudioClient::GetMixFormat failed")?;
+unsafe fn parse_mix_spec(ptr: *const WAVEFORMATEX) -> anyhow::Result<MixSpec> {
     let wfx = std::ptr::read_unaligned(ptr);
-    let is_float = if wfx.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
+    let format_tag = wfx.wFormatTag;
+    let cb_size = wfx.cbSize;
+    let sample_rate = wfx.nSamplesPerSec;
+    let channels = wfx.nChannels;
+    let bits_per_sample = wfx.wBitsPerSample;
+
+    let is_float = if format_tag == WAVE_FORMAT_IEEE_FLOAT {
         true
-    } else if wfx.wFormatTag == WAVE_FORMAT_PCM {
+    } else if format_tag == WAVE_FORMAT_PCM {
         false
-    } else if wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE && wfx.cbSize >= 22 {
+    } else if format_tag == WAVE_FORMAT_EXTENSIBLE && cb_size >= 22 {
         let ext = std::ptr::read_unaligned(ptr as *const WAVEFORMATEXTENSIBLE);
-        if ext.SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+        let sub_format: GUID = ext.SubFormat;
+        if sub_format == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
             true
-        } else if ext.SubFormat == KSDATAFORMAT_SUBTYPE_PCM {
+        } else if sub_format == KSDATAFORMAT_SUBTYPE_PCM {
             false
         } else {
-            CoTaskMemFree(Some(ptr as *const core::ffi::c_void));
             anyhow::bail!("unsupported WASAPI extensible subformat");
         }
     } else {
-        CoTaskMemFree(Some(ptr as *const core::ffi::c_void));
-        anyhow::bail!("unsupported WASAPI wave format tag {}", wfx.wFormatTag);
+        anyhow::bail!("unsupported WASAPI wave format tag {format_tag}");
     };
-    CoTaskMemFree(Some(ptr as *const core::ffi::c_void));
     Ok(MixSpec {
-        sample_rate: wfx.nSamplesPerSec,
-        channels: wfx.nChannels,
-        bits_per_sample: wfx.wBitsPerSample,
+        sample_rate,
+        channels,
+        bits_per_sample,
         is_float,
     })
 }
@@ -150,16 +151,21 @@ impl AudioLoopbackCapturer {
                 let raw_ptr = fresh
                     .GetMixFormat()
                     .context("GetMixFormat fallback failed")?;
-                let spec = read_mix_spec(&fresh)?;
-                let init_res = fresh.Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_LOOPBACK,
-                    400_000,
-                    0,
-                    raw_ptr,
-                    None,
-                );
+                let spec_res = parse_mix_spec(raw_ptr);
+                let init_res = if spec_res.is_ok() {
+                    fresh.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK,
+                        400_000,
+                        0,
+                        raw_ptr,
+                        None,
+                    )
+                } else {
+                    Ok(())
+                };
                 CoTaskMemFree(Some(raw_ptr as *const core::ffi::c_void));
+                let spec = spec_res?;
                 init_res.context("WASAPI loopback Initialize fallback failed")?;
                 (fresh, spec)
             };
@@ -272,16 +278,21 @@ impl AudioPlayer {
                 let raw_ptr = fresh
                     .GetMixFormat()
                     .context("GetMixFormat render fallback failed")?;
-                let spec = read_mix_spec(&fresh)?;
-                let init_res = fresh.Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    0,
-                    600_000,
-                    0,
-                    raw_ptr,
-                    None,
-                );
+                let spec_res = parse_mix_spec(raw_ptr);
+                let init_res = if spec_res.is_ok() {
+                    fresh.Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        0,
+                        600_000,
+                        0,
+                        raw_ptr,
+                        None,
+                    )
+                } else {
+                    Ok(())
+                };
                 CoTaskMemFree(Some(raw_ptr as *const core::ffi::c_void));
+                let spec = spec_res?;
                 init_res.context("WASAPI render Initialize fallback failed")?;
                 (fresh, spec)
             };

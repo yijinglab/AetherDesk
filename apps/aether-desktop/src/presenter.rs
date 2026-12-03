@@ -191,7 +191,6 @@ pub async fn serve_authenticated_peer(
     let sender_backlogged = Arc::new(AtomicBool::new(false));
     let backlog_ctrl = sender_backlogged.clone();
     let cfg_ctrl = shared_cfg.clone();
-    let mon_ctrl = active_monitor.clone();
     let stop_ctrl = stop_flag.clone();
     let ctrl_tx_pong = ctrl_tx.clone();
     let sent_times_ctrl = frame_sent_times.clone();
