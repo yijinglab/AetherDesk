@@ -5,7 +5,7 @@
 //! VRAM ring pool (`BT.709` studio range `16..235`) that can be wrapped directly by
 //! `MFCreateDXGISurfaceBuffer` and fed to a hardware H.264 encoder MFT on the same adapter.
 
-use std::mem::ManuallyDrop;
+use std::{collections::HashMap, mem::ManuallyDrop};
 use windows::{
     core::Interface,
     Win32::{
@@ -87,6 +87,7 @@ pub(crate) struct D3d11VideoConverter {
     pool_cursor: usize,
     last_output: Option<ID3D11Texture2D>,
     nv12_staging: Option<ID3D11Texture2D>,
+    input_views: HashMap<usize, (ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
 }
 
 impl D3d11VideoConverter {
@@ -229,6 +230,7 @@ impl D3d11VideoConverter {
                 pool_cursor: 0,
                 last_output: None,
                 nv12_staging: None,
+                input_views: HashMap::new(),
             })
         }
     }
@@ -287,32 +289,44 @@ impl D3d11VideoConverter {
         let (out_tex, out_view) = &self.nv12_pool[slot_idx];
         let out_tex = out_tex.clone();
         let out_view = out_view.clone();
+        let src_key = src_tex.as_raw() as usize;
 
         unsafe {
             let _lock = D3d11LockGuard::acquire(self.multithread.as_ref());
-            let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPIV {
-                        MipSlice: 0,
-                        ArraySlice: 0,
+            let in_view = if let Some((_, cached)) = self.input_views.get(&src_key) {
+                cached.clone()
+            } else {
+                if self.input_views.len() >= 8 {
+                    self.input_views.clear();
+                }
+                let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: 0,
+                        },
                     },
-                },
+                };
+                let mut created: Option<ID3D11VideoProcessorInputView> = None;
+                self.video_device
+                    .CreateVideoProcessorInputView(
+                        src_tex,
+                        &self.enumerator,
+                        &in_desc,
+                        Some(&mut created),
+                    )
+                    .map_err(|e| format!("CreateVideoProcessorInputView: {e}"))?;
+                let view = created.ok_or("VideoProcessorInputView is None")?;
+                self.input_views
+                    .insert(src_key, (src_tex.clone(), view.clone()));
+                view
             };
-            let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
-            self.video_device
-                .CreateVideoProcessorInputView(
-                    src_tex,
-                    &self.enumerator,
-                    &in_desc,
-                    Some(&mut in_view),
-                )
-                .map_err(|e| format!("CreateVideoProcessorInputView: {e}"))?;
 
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: BOOL(1),
-                pInputSurface: ManuallyDrop::new(in_view),
+                pInputSurface: ManuallyDrop::new(Some(in_view)),
                 ..Default::default()
             }];
             let blt_res =

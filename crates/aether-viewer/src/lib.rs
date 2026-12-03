@@ -384,9 +384,11 @@ async fn drive_viewport_controls(
                 let Some(size) = maybe_size else {
                     break;
                 };
+                let delay_ms = if last_window.is_none() { 120 } else { 350 };
                 last_window = Some(size);
                 if resolution.follows_window() {
-                    pending_resize = Some(tokio::time::Instant::now() + Duration::from_millis(400));
+                    pending_resize =
+                        Some(tokio::time::Instant::now() + Duration::from_millis(delay_ms));
                 }
             }
             _ = sleep_fut, if pending_resize.is_some() => {
@@ -588,6 +590,7 @@ async fn run_viewer_streams(
         let mut decoder = ScreenDecoder::new();
         let mut last_decoded_seq = 0u32;
         let mut last_pli_at = Instant::now() - Duration::from_secs(1);
+        let mut awaiting_recovery_keyframe = false;
         let mut pending: BTreeMap<u32, (Bytes, Instant)> = BTreeMap::new();
         let mut last_stall_check = Instant::now();
 
@@ -603,7 +606,9 @@ async fn run_viewer_streams(
         let decode_one = move |decoder: &mut ScreenDecoder,
                                seq: u32,
                                payload: &[u8],
-                               last_pli_at: &mut Instant|
+                               is_keyframe: bool,
+                               last_pli_at: &mut Instant,
+                               awaiting_recovery: &mut bool|
               -> bool {
             let recycle = latest_one.take_recycle();
             let decode_start = Instant::now();
@@ -611,6 +616,9 @@ async fn run_viewer_streams(
                 Ok(planes) => {
                     ack_one.fetch_max(seq, Ordering::Relaxed);
                     if let Some(planes) = planes {
+                        if is_keyframe {
+                            *awaiting_recovery = false;
+                        }
                         let sample =
                             decode_start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
                         let prev = decode_us_one.load(Ordering::Relaxed);
@@ -633,6 +641,7 @@ async fn run_viewer_streams(
                     true
                 }
                 Err(_) => {
+                    *awaiting_recovery = true;
                     if last_pli_at.elapsed() >= Duration::from_millis(120) {
                         *last_pli_at = Instant::now();
                         pli_one.store(true, Ordering::Relaxed);
@@ -649,12 +658,13 @@ async fn run_viewer_streams(
             if closed_empty {
                 break;
             }
-            if decode_queue_worker.take_overflow()
-                && last_pli_at.elapsed() >= Duration::from_millis(120)
-            {
-                last_pli_at = Instant::now();
-                pli_decode.store(true, Ordering::Relaxed);
-                notify_decode.notify_one();
+            if decode_queue_worker.take_overflow() {
+                awaiting_recovery_keyframe = true;
+                if last_pli_at.elapsed() >= Duration::from_millis(120) {
+                    last_pli_at = Instant::now();
+                    pli_decode.store(true, Ordering::Relaxed);
+                    notify_decode.notify_one();
+                }
             }
             if let Some((seq, payload)) = maybe_item {
                 decode_in_thread.fetch_add(1, Ordering::Relaxed);
@@ -662,16 +672,27 @@ async fn run_viewer_streams(
                 if is_keyframe_packet(&payload) {
                     if last_decoded_seq != 0 && seq <= last_decoded_seq {
                         skip_drain = true;
-                    } else if decode_one(&mut decoder, seq, &payload[..], &mut last_pli_at) {
+                    } else if decode_one(
+                        &mut decoder,
+                        seq,
+                        &payload[..],
+                        true,
+                        &mut last_pli_at,
+                        &mut awaiting_recovery_keyframe,
+                    ) {
                         last_decoded_seq = seq;
                         pending.retain(|&s, _| s > last_decoded_seq);
                     }
                 } else if seq <= last_decoded_seq {
                     skip_drain = true;
                 } else if last_decoded_seq == 0 || seq > last_decoded_seq + 1 {
+                    if last_decoded_seq == 0 {
+                        awaiting_recovery_keyframe = true;
+                    }
                     if pending.len() < 8 {
                         pending.entry(seq).or_insert_with(|| (payload, Instant::now()));
                     } else {
+                        awaiting_recovery_keyframe = true;
                         ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
                         pending.clear();
                         if last_pli_at.elapsed() >= Duration::from_millis(120) {
@@ -681,14 +702,28 @@ async fn run_viewer_streams(
                         }
                     }
                     skip_drain = true;
-                } else if decode_one(&mut decoder, seq, &payload[..], &mut last_pli_at) {
+                } else if decode_one(
+                    &mut decoder,
+                    seq,
+                    &payload[..],
+                    false,
+                    &mut last_pli_at,
+                    &mut awaiting_recovery_keyframe,
+                ) {
                     last_decoded_seq = seq;
                 }
 
                 if !skip_drain {
                     while let Some((next_payload, _)) = pending.remove(&(last_decoded_seq + 1)) {
                         let next_seq = last_decoded_seq + 1;
-                        if decode_one(&mut decoder, next_seq, &next_payload[..], &mut last_pli_at) {
+                        if decode_one(
+                            &mut decoder,
+                            next_seq,
+                            &next_payload[..],
+                            false,
+                            &mut last_pli_at,
+                            &mut awaiting_recovery_keyframe,
+                        ) {
                             last_decoded_seq = next_seq;
                         } else {
                             break;
@@ -715,16 +750,17 @@ async fn run_viewer_streams(
                         Duration::from_millis(40)
                     };
                     if queued_at.elapsed() >= timeout {
+                        awaiting_recovery_keyframe = true;
                         let max_pending = pending.keys().next_back().copied().unwrap_or(oldest_seq);
                         ack_seq_decode.fetch_max(max_pending, Ordering::Relaxed);
                         pending.clear();
-                        if last_decoded_seq > 0 && last_pli_at.elapsed() >= Duration::from_millis(400)
-                        {
-                            last_pli_at = Instant::now();
-                            pli_decode.store(true, Ordering::Relaxed);
-                            notify_decode.notify_one();
-                        }
                     }
+                }
+                if awaiting_recovery_keyframe && last_pli_at.elapsed() >= Duration::from_millis(250)
+                {
+                    last_pli_at = Instant::now();
+                    pli_decode.store(true, Ordering::Relaxed);
+                    notify_decode.notify_one();
                 }
             }
         }

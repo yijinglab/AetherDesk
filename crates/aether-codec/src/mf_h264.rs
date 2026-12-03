@@ -58,7 +58,14 @@ use windows::{
 const NEED_INPUT_TIMEOUT: Duration = Duration::from_millis(16);
 /// How long to wait for the encoded output of a frame just submitted. Later outputs are drained on
 /// idle ticks via [`MfH264Encoder::poll_pending`] or together with the next frame.
-const OUTPUT_TIMEOUT: Duration = Duration::from_millis(20);
+const OUTPUT_TIMEOUT: Duration = Duration::from_millis(40);
+
+fn compute_vbv_bytes(width: u32, height: u32, bitrate_bps: u32, fps: u32) -> u32 {
+    let rc_fps = u64::from(fps.clamp(15, 60));
+    let pixel_floor =
+        (u64::from(width) * u64::from(height) / 6).clamp(192 * 1024, 2 * 1024 * 1024);
+    ((u64::from(bitrate_bps) / 8 / rc_fps) * 4).clamp(pixel_floor, 8 * 1024 * 1024) as u32
+}
 
 fn hr_err(context: &str, err: windows::core::Error) -> String {
     format!("{context}: {err}")
@@ -369,8 +376,7 @@ impl MfH264Encoder {
 
         let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(u64::from(u32::MAX)) as u32;
         let max_bitrate_bps = (u64::from(bitrate_kbps) * 2_000).min(u64::from(u32::MAX)) as u32;
-        let vbv_bytes = ((u64::from(bitrate_bps) / 8 / u64::from(fps.max(1))) * 2)
-            .clamp(96 * 1024, 4 * 1024 * 1024) as u32;
+        let vbv_bytes = compute_vbv_bytes(width, height, bitrate_bps, fps);
         let codec_api: Option<ICodecAPI> = transform.cast().ok();
         if let Some(api) = &codec_api {
             Self::apply_low_latency_codec_api(api, bitrate_bps, max_bitrate_bps, vbv_bytes);
@@ -612,8 +618,7 @@ impl MfH264Encoder {
     pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> bool {
         let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(u64::from(u32::MAX)) as u32;
         let max_bitrate_bps = (u64::from(bitrate_kbps) * 2_000).min(u64::from(u32::MAX)) as u32;
-        let vbv_bytes = ((u64::from(bitrate_bps) / 8 / u64::from(self.fps.max(1))) * 2)
-            .clamp(96 * 1024, 4 * 1024 * 1024) as u32;
+        let vbv_bytes = compute_vbv_bytes(self.width, self.height, bitrate_bps, self.fps);
         let Some(api) = &self.codec_api else {
             return false;
         };

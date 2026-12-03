@@ -671,7 +671,7 @@ impl ScreenEncoder {
             && self.hw_bt709
             && self.active_codec == used_codec
         {
-            let fps_changed = self.h264_fps != self.target_fps;
+            let fps_changed = self.h264_fps.min(60) != self.target_fps.min(60);
             if fps_changed || self.significant_bitrate_shift() {
                 let target_br = self.target_bitrate_kbps;
                 let target_fps = self.target_fps;
@@ -682,6 +682,7 @@ impl ScreenEncoder {
                 self.h264_fps = target_fps;
                 self.frames_since_reconfig = 0;
             } else {
+                self.h264_fps = self.target_fps;
                 self.frames_since_reconfig = self.frames_since_reconfig.saturating_add(1);
             }
             return true;

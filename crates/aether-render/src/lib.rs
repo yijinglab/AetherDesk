@@ -21,7 +21,7 @@ use winit::{
 #[cfg(target_os = "windows")]
 mod win32_viewport {
     use winit::{
-        dpi::PhysicalPosition,
+        dpi::{PhysicalPosition, PhysicalSize},
         raw_window_handle::{HasWindowHandle, RawWindowHandle},
         window::Window,
     };
@@ -140,6 +140,24 @@ mod win32_viewport {
             }
             if pt.x >= 0 && pt.y >= 0 && pt.x < rc.right && pt.y < rc.bottom {
                 Some(PhysicalPosition::new(f64::from(pt.x), f64::from(pt.y)))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Queries the live OS client area dimensions in physical pixels.
+    pub fn query_client_size(window: &Window) -> Option<PhysicalSize<u32>> {
+        let hwnd = window_hwnd(window)?;
+        unsafe {
+            let mut rc = WinRect::default();
+            if GetClientRect(hwnd, &mut rc) == 0 {
+                return None;
+            }
+            let w = rc.right.saturating_sub(rc.left).max(0) as u32;
+            let h = rc.bottom.saturating_sub(rc.top).max(0) as u32;
+            if w > 0 && h > 0 {
+                Some(PhysicalSize::new(w, h))
             } else {
                 None
             }
@@ -443,6 +461,10 @@ impl GpuVideoState {
         ))
         .context("failed to request logical wgpu device")?;
 
+        #[cfg(target_os = "windows")]
+        let win_size =
+            win32_viewport::query_client_size(&window).unwrap_or_else(|| window.inner_size());
+        #[cfg(not(target_os = "windows"))]
         let win_size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
         let surface_format = caps
@@ -720,6 +742,14 @@ impl GpuVideoState {
         (tex_y, tex_uv_or_u, tex_v, bind_group, bind_group_nearest)
     }
 
+    fn live_client_size(&self) -> PhysicalSize<u32> {
+        #[cfg(target_os = "windows")]
+        if let Some(sz) = win32_viewport::query_client_size(&self.window) {
+            return sz;
+        }
+        self.window.inner_size()
+    }
+
     fn resize(&mut self, new_size: PhysicalSize<u32>) {
         if new_size.width == 0 || new_size.height == 0 {
             return;
@@ -847,14 +877,40 @@ impl GpuVideoState {
     }
 
     fn render_current(&mut self) {
+        let live_size = self.live_client_size();
+        if live_size.width > 0
+            && live_size.height > 0
+            && (live_size.width != self.surface_config.width
+                || live_size.height != self.surface_config.height)
+        {
+            self.resize(live_size);
+        }
+
         let output = match self.surface.get_current_texture() {
             Ok(tex) => tex,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                let sz = self.live_client_size();
+                if sz.width > 0 && sz.height > 0 {
+                    self.surface_config.width = sz.width;
+                    self.surface_config.height = sz.height;
+                    self.refresh_uniforms();
+                }
                 self.surface.configure(&self.device, &self.surface_config);
-                return;
+                match self.surface.get_current_texture() {
+                    Ok(tex) => tex,
+                    Err(_) => return,
+                }
             }
             Err(_) => return,
         };
+
+        let tex_w = output.texture.width().max(1);
+        let tex_h = output.texture.height().max(1);
+        if tex_w != self.surface_config.width || tex_h != self.surface_config.height {
+            self.surface_config.width = tex_w;
+            self.surface_config.height = tex_h;
+            self.refresh_uniforms();
+        }
 
         let view = output
             .texture
@@ -885,6 +941,8 @@ impl GpuVideoState {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            rpass.set_viewport(0.0, 0.0, tex_w as f32, tex_h as f32, 0.0, 1.0);
+            rpass.set_scissor_rect(0, 0, tex_w, tex_h);
             if self.has_first_frame {
                 rpass.set_pipeline(&self.pipeline);
                 let group = if self.use_nearest {
@@ -984,6 +1042,29 @@ fn write_plane(
     );
 }
 
+fn fit_present_rect(surf_w: u32, surf_h: u32, vid_w: u32, vid_h: u32) -> PresentRect {
+    let sw = f64::from(surf_w.max(1));
+    let sh = f64::from(surf_h.max(1));
+    let vw = f64::from(vid_w.max(1));
+    let vh = f64::from(vid_h.max(1));
+
+    let fit = (sw / vw).min(sh / vh);
+    let whole = fit.round();
+    let integer_scale = whole >= 1.0 && (fit - whole).abs() <= whole * 1e-3;
+    let scale = if integer_scale { whole } else { fit };
+    let w = (vw * scale).round().clamp(1.0, sw);
+    let h = (vh * scale).round().clamp(1.0, sh);
+    let downscaled = w < vw * 0.99 || h < vh * 0.99;
+    PresentRect {
+        x: ((sw - w) / 2.0).floor().max(0.0),
+        y: ((sh - h) / 2.0).floor().max(0.0),
+        w,
+        h,
+        integer_scale,
+        sharpen: if downscaled { 0.22 } else { 0.0 },
+    }
+}
+
 /// Computes the destination rectangle for the remote picture inside the surface according to
 /// [`DisplayScaleMode`] and optional pan offsets.
 fn compute_present_rect_with_scale(
@@ -1001,23 +1082,7 @@ fn compute_present_rect_with_scale(
     let vh = f64::from(vid_h.max(1));
 
     match scale_mode {
-        DisplayScaleMode::Fit => {
-            let fit = (sw / vw).min(sh / vh);
-            let whole = fit.round();
-            let integer_scale = whole >= 1.0 && (fit - whole).abs() <= whole * 1e-3;
-            let scale = if integer_scale { whole } else { fit };
-            let w = (vw * scale).round().clamp(1.0, sw);
-            let h = (vh * scale).round().clamp(1.0, sh);
-            let downscaled = w < vw * 0.99 || h < vh * 0.99;
-            PresentRect {
-                x: ((sw - w) / 2.0).floor(),
-                y: ((sh - h) / 2.0).floor(),
-                w,
-                h,
-                integer_scale,
-                sharpen: if downscaled { 0.22 } else { 0.0 },
-            }
-        }
+        DisplayScaleMode::Fit => fit_present_rect(surf_w, surf_h, vid_w, vid_h),
         DisplayScaleMode::Original100 => {
             let x = if vw > sw {
                 -pan_x.clamp(0.0, vw - sw).round()
@@ -1265,23 +1330,26 @@ impl ViewportApp {
     /// picking the largest multiple up to the local DPI scale that fits the monitor, so the picture is
     /// drawn pixel-exact and text stays sharp. A Host desktop larger than the local monitor is shrunk
     /// to fit; with the `Auto` stream resolution the Host then streams at exactly the window size.
-    fn initial_window_size(&self, event_loop: &ActiveEventLoop) -> Size {
+    fn initial_window_layout(
+        &self,
+        event_loop: &ActiveEventLoop,
+    ) -> (Size, Option<PhysicalPosition<i32>>) {
         let fallback: Size = LogicalSize::new(1280.0, 720.0).into();
         let Some(monitor) = event_loop
             .primary_monitor()
             .or_else(|| event_loop.available_monitors().next())
         else {
-            return fallback;
+            return (fallback, None);
         };
         let mon = monitor.size();
         if mon.width == 0 || mon.height == 0 || self.initial_w < 2 || self.initial_h < 2 {
-            return fallback;
+            return (fallback, None);
         }
         let host_w = f64::from(self.initial_w);
         let host_h = f64::from(self.initial_h);
-        // Leave room for the title bar and taskbar.
-        let max_w = f64::from(mon.width) * 0.90;
-        let max_h = f64::from(mon.height) * 0.85;
+        // Leave clear margin for the title bar, window borders, and taskbar.
+        let max_w = f64::from(mon.width) * 0.88;
+        let max_h = f64::from(mon.height) * 0.82;
 
         let mut k = monitor.scale_factor().max(1.0).floor();
         while k > 1.0 && (host_w * k > max_w || host_h * k > max_h) {
@@ -1292,11 +1360,15 @@ impl ViewportApp {
         } else {
             (max_w / host_w).min(max_h / host_h)
         };
-        PhysicalSize::new(
-            (host_w * fit).round().max(320.0) as u32,
-            (host_h * fit).round().max(180.0) as u32,
+        let win_w = (host_w * fit).round().max(320.0).min(f64::from(mon.width)) as u32;
+        let win_h = (host_h * fit).round().max(180.0).min(f64::from(mon.height)) as u32;
+        let mon_pos = monitor.position();
+        let centered_x = mon_pos.x + ((mon.width as i32 - win_w as i32).max(0) / 2);
+        let centered_y = mon_pos.y + ((mon.height as i32 - win_h as i32).max(0) / 2);
+        (
+            PhysicalSize::new(win_w, win_h).into(),
+            Some(PhysicalPosition::new(centered_x, centered_y)),
         )
-        .into()
     }
 
     fn report_surface_size(&self, size: PhysicalSize<u32>) {
@@ -1431,9 +1503,13 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
         if self.gpu.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        let (win_size, win_pos) = self.initial_window_layout(event_loop);
+        let mut attrs = Window::default_attributes()
             .with_title(&self.window_title_prefix)
-            .with_inner_size(self.initial_window_size(event_loop));
+            .with_inner_size(win_size);
+        if let Some(pos) = win_pos {
+            attrs = attrs.with_position(winit::dpi::Position::Physical(pos));
+        }
 
         match event_loop.create_window(attrs) {
             Ok(win) => {
@@ -1443,7 +1519,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 let win_arc = Arc::new(win);
                 match GpuVideoState::new(win_arc, self.initial_w, self.initial_h, self.scale_mode) {
                     Ok(state) => {
-                        let size = state.window.inner_size();
+                        let size = state.live_client_size();
                         self.gpu = Some(state);
                         self.report_surface_size(size);
                         self.sync_cursor_inside_video(event_loop);
@@ -1520,12 +1596,29 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 self.sync_cursor_inside_video(event_loop);
             }
             WindowEvent::Resized(new_size) => {
+                let effective_size = self
+                    .gpu
+                    .as_ref()
+                    .map(|g| g.live_client_size())
+                    .filter(|s| s.width > 0 && s.height > 0)
+                    .unwrap_or(new_size);
                 if let Some(gpu) = &mut self.gpu {
-                    gpu.resize(new_size);
+                    gpu.resize(effective_size);
                     gpu.render_current();
                 }
                 self.apply_scaled_cursor(event_loop);
-                self.report_surface_size(new_size);
+                self.report_surface_size(effective_size);
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let live_size = self.gpu.as_ref().map(|g| g.live_client_size());
+                if let (Some(gpu), Some(sz)) = (&mut self.gpu, live_size) {
+                    gpu.resize(sz);
+                    gpu.render_current();
+                }
+                self.apply_scaled_cursor(event_loop);
+                if let Some(sz) = live_size {
+                    self.report_surface_size(sz);
+                }
             }
             WindowEvent::DroppedFile(path) => {
                 if let Some(tx) = &self.file_drop_tx {
@@ -1864,4 +1957,49 @@ pub fn run_viewport_blocking(
     };
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_present_rect;
+
+    #[test]
+    fn test_fit_present_rect_never_overflows_and_stays_symmetric() {
+        let cases = [
+            (1024, 444, 1920, 1080),
+            (1025, 445, 1920, 1080),
+            (1920, 1080, 2880, 1920),
+            (2880, 1920, 1920, 1080),
+            (1279, 719, 1280, 720),
+            (2560, 1440, 1920, 1080),
+        ];
+        for (sw, sh, vw, vh) in cases {
+            let rect = fit_present_rect(sw, sh, vw, vh);
+            assert!(rect.x >= 0.0 && rect.y >= 0.0, "negative origin for ({sw}x{sh})");
+            assert!(
+                rect.x + rect.w <= f64::from(sw),
+                "right edge overflow: {} + {} > {sw}",
+                rect.x,
+                rect.w
+            );
+            assert!(
+                rect.y + rect.h <= f64::from(sh),
+                "bottom edge overflow: {} + {} > {sh}",
+                rect.y,
+                rect.h
+            );
+            let right_gap = f64::from(sw) - (rect.x + rect.w);
+            let bottom_gap = f64::from(sh) - (rect.y + rect.h);
+            assert!(
+                (rect.x - right_gap).abs() <= 1.0,
+                "asymmetric horizontal letterbox for ({sw}x{sh}): left={} right={right_gap}",
+                rect.x
+            );
+            assert!(
+                (rect.y - bottom_gap).abs() <= 1.0,
+                "asymmetric vertical letterbox for ({sw}x{sh}): top={} bottom={bottom_gap}",
+                rect.y
+            );
+        }
+    }
 }

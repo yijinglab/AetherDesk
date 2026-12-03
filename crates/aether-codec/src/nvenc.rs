@@ -180,10 +180,13 @@ impl Drop for NvencSession {
     }
 }
 
-fn single_frame_vbv_bits(bitrate_bps: u32, fps: u32) -> u32 {
-    let per_frame = u64::from(bitrate_bps) / u64::from(fps.max(1));
-    // 1.5x single-frame VBV keeps keyframes crisp while bounding P-frame bursts tightly.
-    ((per_frame * 3) / 2).clamp(256 * 1024, 16 * 1024 * 1024) as u32
+fn single_frame_vbv_bits(bitrate_bps: u32, fps: u32, width: u32, height: u32) -> u32 {
+    let rc_fps = u64::from(fps.clamp(15, 60));
+    let per_frame = u64::from(bitrate_bps) / rc_fps;
+    let pixel_floor =
+        (u64::from(width) * u64::from(height) / 2).clamp(512 * 1024, 16 * 1024 * 1024);
+    // 3x single-frame VBV with a resolution-based floor prevents 2.8K/4K IDR mosaic.
+    (per_frame * 3).clamp(pixel_floor, 32 * 1024 * 1024) as u32
 }
 
 fn set_bt709_vui(vui: &mut NvEncConfigH264VuiParameters) {
@@ -199,6 +202,8 @@ fn set_bt709_vui(vui: &mut NvEncConfigH264VuiParameters) {
 fn configure_low_latency_config(
     cfg: &mut NvEncConfig,
     codec: VideoCodec,
+    width: u32,
+    height: u32,
     bitrate_bps: u32,
     fps: u32,
     idr_scale: u8,
@@ -212,7 +217,7 @@ fn configure_low_latency_config(
     cfg.frame_interval_p = 1; // IPP (no B-frames)
     cfg.frame_field_mode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
 
-    let vbv_bits = single_frame_vbv_bits(bitrate_bps, fps);
+    let vbv_bits = single_frame_vbv_bits(bitrate_bps, fps, width, height);
     cfg.rc_params.version = NV_ENC_RC_PARAMS_VER;
     cfg.rc_params.rate_control_mode = NV_ENC_PARAMS_RC_CBR;
     cfg.rc_params.average_bit_rate = bitrate_bps;
@@ -220,7 +225,7 @@ fn configure_low_latency_config(
     cfg.rc_params.vbv_buffer_size = vbv_bits;
     cfg.rc_params.vbv_initial_delay = vbv_bits;
     cfg.rc_params.multi_pass = NV_ENC_MULTI_PASS_DISABLED;
-    cfg.rc_params.low_delay_key_frame_scale = idr_scale.clamp(1, 4);
+    cfg.rc_params.low_delay_key_frame_scale = idr_scale.clamp(2, 4);
     // zeroReorderDelay = 1 (bit 9); disable lookahead (bit 5), spatial AQ (bit 3), temporal AQ (bit 8).
     cfg.rc_params.bitfields =
         (cfg.rc_params.bitfields | (1 << 9)) & !((1 << 3) | (1 << 5) | (1 << 8));
@@ -406,7 +411,15 @@ impl NvencEncoder {
         let idr_scale = 2u8;
         let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(800_000_000) as u32;
         let mut encode_config = Box::new(preset_cfg.preset_cfg);
-        configure_low_latency_config(&mut encode_config, codec, bitrate_bps, fps, idr_scale);
+        configure_low_latency_config(
+            &mut encode_config,
+            codec,
+            width,
+            height,
+            bitrate_bps,
+            fps,
+            idr_scale,
+        );
 
         let mut init_params = NvEncInitializeParams {
             version: NV_ENC_INITIALIZE_PARAMS_VER,
@@ -416,7 +429,7 @@ impl NvencEncoder {
             encode_height: height,
             dar_width: width,
             dar_height: height,
-            frame_rate_num: fps.max(1),
+            frame_rate_num: fps.clamp(15, 60),
             frame_rate_den: 1,
             enable_encode_async: 0,
             enable_ptd: 1,
@@ -464,7 +477,7 @@ impl NvencEncoder {
     }
 
     pub fn set_idr_boost(&mut self, factor: u32) {
-        let scale = (factor / 2).clamp(1, 4) as u8;
+        let scale = (factor / 2).clamp(2, 4) as u8;
         self.idr_scale = scale;
         self.encode_config.rc_params.low_delay_key_frame_scale = scale;
     }
@@ -473,16 +486,23 @@ impl NvencEncoder {
         let Some(reconfig_fn) = self.session.fns.nv_enc_reconfigure_encoder else {
             return false;
         };
-        let fps = fps.max(1);
+        let rc_fps = fps.clamp(15, 60);
         let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(800_000_000) as u32;
-        let vbv_bits = single_frame_vbv_bits(bitrate_bps, fps);
+        let vbv_bits = single_frame_vbv_bits(bitrate_bps, rc_fps, self.width, self.height);
+
+        if self.encode_config.rc_params.average_bit_rate == bitrate_bps
+            && self.encode_config.rc_params.vbv_buffer_size == vbv_bits
+            && self.init_params.frame_rate_num == rc_fps
+        {
+            return true;
+        }
 
         self.encode_config.rc_params.average_bit_rate = bitrate_bps;
         self.encode_config.rc_params.max_bit_rate = bitrate_bps;
         self.encode_config.rc_params.vbv_buffer_size = vbv_bits;
         self.encode_config.rc_params.vbv_initial_delay = vbv_bits;
-        self.encode_config.rc_params.low_delay_key_frame_scale = self.idr_scale;
-        self.init_params.frame_rate_num = fps;
+        self.encode_config.rc_params.low_delay_key_frame_scale = self.idr_scale.clamp(2, 4);
+        self.init_params.frame_rate_num = rc_fps;
 
         let mut re_init = self.init_params;
         re_init.encode_config = self.encode_config.as_mut();

@@ -266,7 +266,7 @@ pub async fn serve_authenticated_peer(
                                 + ((measured_rtt_us - guard.min_ack_rtt_us) / 256).min(200)
                         };
                     }
-                    if highest_frame_seq >= guard.highest_acked_seq {
+                    if highest_frame_seq > guard.highest_acked_seq {
                         guard.highest_acked_seq = highest_frame_seq;
                         guard.last_ack_at = Instant::now();
                     }
@@ -326,7 +326,7 @@ pub async fn serve_authenticated_peer(
                     );
                     let mut guard = cfg_ctrl.lock();
                     guard.decision.max_fps = if auto_fps {
-                        30u8.clamp(min_fps, max_fps)
+                        60u8.clamp(min_fps, max_fps)
                     } else {
                         max_fps
                     };
@@ -667,6 +667,38 @@ pub async fn serve_authenticated_peer(
 
     // 3b. H.264 / YUV444 Encoder + Credit-Paced Sender Thread (video never blocks BiStream #0 Pong/Cursor!)
     let stop_enc = stop_flag.clone();
+    let (rel_video_tx, mut rel_video_rx) =
+        tokio::sync::mpsc::channel::<(u32, u32, bytes::Bytes)>(2);
+    let conn_rel = conn.clone();
+    let rel_video_task = tokio::spawn(async move {
+        let mut rel_stream = None;
+        while let Some((frame_seq, capture_ts_us, payload)) = rel_video_rx.recv().await {
+            if conn_rel.close_reason().is_some() {
+                break;
+            }
+            if rel_stream.is_none() {
+                match conn_rel.open_uni().await {
+                    Ok(s) => rel_stream = Some(s),
+                    Err(err) => {
+                        tracing::debug!("open_uni for reliable video frame failed: {err:#}");
+                        continue;
+                    }
+                }
+            }
+            if let Some(stream) = rel_stream.as_mut() {
+                let msg = ControlMessage::VideoFrameReliable {
+                    frame_seq,
+                    capture_ts_us,
+                    payload: payload.to_vec(),
+                };
+                if let Err(err) = aether_net::write_control_msg(stream, &msg).await {
+                    tracing::debug!("write reliable video frame failed: {err:#}");
+                    rel_stream = None;
+                }
+            }
+        }
+    });
+
     let sender_backlog = sender_backlogged.clone();
     let ctrl_tx_fallback = ctrl_tx.clone();
     let sent_times_enc = frame_sent_times.clone();
@@ -696,10 +728,40 @@ pub async fn serve_authenticated_peer(
             let mut last_drop_warn = Instant::now() - Duration::from_secs(10);
             let mut encode_latency_ewma_us: u32 = 0;
             let mut encoded_count: u32 = 0;
+            let mut total_encoded_frames: u64 = 0;
+            let mut live_encode_calls: u64 = 0;
             let mut last_telemetry_at = Instant::now();
             let mut backlog_active = false;
             let mut backlog_events: u32 = 0;
             let mut host_pipeline_ewma_us: u32 = 0;
+
+            let maybe_send_telemetry = |last_telemetry_at: &mut Instant,
+                                        encoded_count: &mut u32,
+                                        encode_latency_ewma_us: u32,
+                                        local_drop_count: u64,
+                                        backlog_events: u32,
+                                        host_pipeline_ewma_us: u32,
+                                        reported_backend: &str| {
+                if last_telemetry_at.elapsed() < Duration::from_secs(1) {
+                    return;
+                }
+                let msg = ControlMessage::HostTelemetry {
+                    encode_latency_us: encode_latency_ewma_us,
+                    encoded_fps: (*encoded_count).min(u32::from(u16::MAX)) as u16,
+                    local_drops: (local_drop_count + u64::from(backlog_events))
+                        .min(u64::from(u32::MAX)) as u32,
+                    host_pipeline_us: host_pipeline_ewma_us,
+                    encoder_label: reported_backend.to_string(),
+                };
+                *encoded_count = 0;
+                *last_telemetry_at = Instant::now();
+                let tx = ctrl_tx_fallback.clone();
+                let _ = rt_enc.block_on(async move {
+                    if let Ok(mut guard) = tx.try_lock() {
+                        let _ = aether_net::write_control_msg(&mut guard, &msg).await;
+                    }
+                });
+            };
 
             while !stop_enc.load(Ordering::Relaxed) && conn_enc.close_reason().is_none() {
                 let state_snap = *shared_cfg.lock();
@@ -714,6 +776,15 @@ pub async fn serve_authenticated_peer(
                         .checked_sub(min_interval / 8)
                         .unwrap_or(next_due);
                     if now < gate {
+                        maybe_send_telemetry(
+                            &mut last_telemetry_at,
+                            &mut encoded_count,
+                            encode_latency_ewma_us,
+                            local_drop_count,
+                            backlog_events,
+                            host_pipeline_ewma_us,
+                            &reported_backend,
+                        );
                         let rem = gate - now;
                         if rem > Duration::from_millis(2) {
                             std::thread::sleep(rem.min(Duration::from_millis(2)));
@@ -746,6 +817,15 @@ pub async fn serve_authenticated_peer(
                 let in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
                 if in_flight >= max_in_flight {
                     if state_snap.last_ack_at.elapsed() < stall_timeout {
+                        maybe_send_telemetry(
+                            &mut last_telemetry_at,
+                            &mut encoded_count,
+                            encode_latency_ewma_us,
+                            local_drop_count,
+                            backlog_events,
+                            host_pipeline_ewma_us,
+                            &reported_backend,
+                        );
                         std::thread::sleep(Duration::from_millis(2));
                         continue;
                     }
@@ -756,6 +836,11 @@ pub async fn serve_authenticated_peer(
                     g.last_ack_at = Instant::now();
                     g.force_keyframe = true;
                 }
+
+                let path_stats = aether_net::active_path_stats(&conn_enc);
+                let direct_path = path_stats.as_ref().is_some_and(|s| s.is_direct);
+                let path_rtt = path_stats.as_ref().map(|s| s.rtt).unwrap_or_default();
+                let low_rtt_direct = direct_path && path_rtt < Duration::from_millis(8);
 
                 // Latency-bounded local queue (Sunshine-style frame skipping). quinn holds
                 // datagrams it cannot send yet in a 4 MiB buffer; on a slow relay that is seconds
@@ -768,15 +853,25 @@ pub async fn serve_authenticated_peer(
                 let bytes_per_sec =
                     u64::from(state_snap.decision.target_bitrate_kbps.max(500)) * 1_000 / 8;
                 let frame_interval_us = min_interval.as_micros() as u64;
+                let budget_floor = if direct_path { 512 * 1024 } else { 192 * 1024 };
                 let queue_budget = (bytes_per_sec * (frame_interval_us * 2).max(40_000)
                     / 1_000_000)
-                    .max(64 * 1024) as usize;
+                    .max(budget_floor) as usize;
                 if queued_bytes > queue_budget {
                     sender_backlog.store(true, Ordering::Relaxed);
                     if !backlog_active {
                         backlog_active = true;
                         backlog_events = backlog_events.saturating_add(1);
                     }
+                    maybe_send_telemetry(
+                        &mut last_telemetry_at,
+                        &mut encoded_count,
+                        encode_latency_ewma_us,
+                        local_drop_count,
+                        backlog_events,
+                        host_pipeline_ewma_us,
+                        &reported_backend,
+                    );
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
@@ -806,6 +901,15 @@ pub async fn serve_authenticated_peer(
                             frame_is_synthetic = true;
                             Some(cached)
                         } else {
+                            maybe_send_telemetry(
+                                &mut last_telemetry_at,
+                                &mut encoded_count,
+                                encode_latency_ewma_us,
+                                local_drop_count,
+                                backlog_events,
+                                host_pipeline_ewma_us,
+                                &reported_backend,
+                            );
                             continue;
                         }
                     } else {
@@ -821,6 +925,15 @@ pub async fn serve_authenticated_peer(
                             }
                             None => {
                                 shared_cfg.lock().force_keyframe = true;
+                                maybe_send_telemetry(
+                                    &mut last_telemetry_at,
+                                    &mut encoded_count,
+                                    encode_latency_ewma_us,
+                                    local_drop_count,
+                                    backlog_events,
+                                    host_pipeline_ewma_us,
+                                    &reported_backend,
+                                );
                                 continue;
                             }
                         }
@@ -836,16 +949,29 @@ pub async fn serve_authenticated_peer(
                         pre_encoded = Some(flushed);
                         None
                     } else {
+                        maybe_send_telemetry(
+                            &mut last_telemetry_at,
+                            &mut encoded_count,
+                            encode_latency_ewma_us,
+                            local_drop_count,
+                            backlog_events,
+                            host_pipeline_ewma_us,
+                            &reported_backend,
+                        );
                         continue;
                     }
                 } else {
+                    maybe_send_telemetry(
+                        &mut last_telemetry_at,
+                        &mut encoded_count,
+                        encode_latency_ewma_us,
+                        local_drop_count,
+                        backlog_events,
+                        host_pipeline_ewma_us,
+                        &reported_backend,
+                    );
                     continue;
                 };
-
-                let path_stats = aether_net::active_path_stats(&conn_enc);
-                let direct_path = path_stats.as_ref().is_some_and(|s| s.is_direct);
-                let path_rtt = path_stats.as_ref().map(|s| s.rtt).unwrap_or_default();
-                let low_rtt_direct = direct_path && path_rtt < Duration::from_millis(8);
 
                 let (encoded, fec_ratio, ts_us, is_synthetic) = if let Some(pending) = pre_encoded {
                     (
@@ -918,14 +1044,17 @@ pub async fn serve_authenticated_peer(
                     #[cfg(not(target_os = "windows"))]
                     let encoded =
                         encoder.encode_bgra(desktop.width, desktop.height, &desktop.bgra_bytes)?;
-                    encode_latency_ewma_us = if encode_latency_ewma_us == 0 {
-                        enc_elapsed_us
-                    } else {
-                        encode_latency_ewma_us
-                            .saturating_mul(7)
-                            .saturating_add(enc_elapsed_us)
-                            / 8
-                    };
+                    live_encode_calls = live_encode_calls.saturating_add(1);
+                    if live_encode_calls > 3 {
+                        encode_latency_ewma_us = if encode_latency_ewma_us == 0 {
+                            enc_elapsed_us
+                        } else {
+                            encode_latency_ewma_us
+                                .saturating_mul(3)
+                                .saturating_add(enc_elapsed_us)
+                                / 4
+                        };
+                    }
                     if encoder.backend_name() != reported_backend {
                         reported_backend = encoder.backend_name().to_string();
                         tracing::info!("video encoder: {reported_backend}");
@@ -933,6 +1062,15 @@ pub async fn serve_authenticated_peer(
                     }
                     // The hardware encoder may need a moment before its first output.
                     let Some(encoded) = encoded else {
+                        maybe_send_telemetry(
+                            &mut last_telemetry_at,
+                            &mut encoded_count,
+                            encode_latency_ewma_us,
+                            local_drop_count,
+                            backlog_events,
+                            host_pipeline_ewma_us,
+                            &reported_backend,
+                        );
                         continue;
                     };
                     let submit_ts_us = enc_epoch.elapsed().as_micros() as u32;
@@ -942,6 +1080,7 @@ pub async fn serve_authenticated_peer(
                 let seq = frame_seq;
                 frame_seq = frame_seq.wrapping_add(1);
                 encoded_count = encoded_count.saturating_add(1);
+                total_encoded_frames = total_encoded_frames.saturating_add(1);
                 last_frame_sent = Instant::now();
                 next_due = if next_due + min_interval < last_frame_sent {
                     // More than one frame behind: resync instead of bursting to catch up.
@@ -958,79 +1097,103 @@ pub async fn serve_authenticated_peer(
                     times.push_back((seq, last_frame_sent));
                 }
 
-                // All video rides unreliable datagrams + FEC. A reliable stream would add
-                // head-of-line blocking and reorder against the datagram path; FEC recovers
-                // losses without a retransmit round trip.
-                let eff_fec_ratio = if encoded.is_keyframe {
-                    fec_ratio.max(0.25)
-                } else if direct_path && path_rtt < Duration::from_millis(5) {
-                    fec_ratio.min(0.05)
-                } else {
-                    fec_ratio
-                };
-                let max_dgram = conn_enc.max_datagram_size().unwrap_or(1200);
-                let datagrams = packetize_frame_with_fec(
-                    &encoded.payload,
-                    1,
-                    seq,
-                    ts_us,
-                    encoded.is_keyframe,
-                    encoded.is_yuv444,
-                    is_synthetic,
-                    max_dgram,
-                    eff_fec_ratio,
-                )?;
-                // Never let quinn evict the oldest queued shards: if the send buffer cannot
-                // hold this whole frame, drop it here (the receiver's loss feedback then drives
-                // ABR down) instead of losing an arbitrary middle shard.
-                let send_frame = |dgrams: &[bytes::Bytes]| -> bool {
-                    for dgram in dgrams {
-                        if conn_enc.datagram_send_buffer_space() < dgram.len() {
-                            return false;
-                        }
-                        if let Err(err) = conn_enc.send_datagram(dgram.clone()) {
-                            tracing::debug!("video datagram send failed: {err:#}");
-                            return false;
-                        }
-                    }
-                    true
-                };
+                // Route keyframes over the persistent reliable UniStream whenever possible so a lost
+                // IDR shard never stalls P-frame decoding across Wi-Fi/relay loss bursts, while all
+                // low-latency P-frames stay on unreliable FEC datagrams.
                 let mut frame_dropped = false;
-                if !low_rtt_direct && datagrams.len() > 6 {
-                    let total_bytes: usize = datagrams.iter().map(|d| d.len()).sum();
-                    let bitrate_bps = u64::from(state_snap.decision.target_bitrate_kbps) * 1_000;
-                    // Pace at ~1.5x the target rate on higher-RTT/relay links without stalling LAN.
-                    let pace_window = if bitrate_bps > 0 {
-                        Duration::from_secs_f64(
-                            (total_bytes as f64 * 8.0) / (bitrate_bps as f64 * 1.5),
-                        )
+                let sent_reliably = if encoded.is_keyframe
+                    && encoded.payload.len() <= 3_500_000
+                    && (!low_rtt_direct || encoded.payload.len() > 20 * 1024)
+                {
+                    rel_video_tx
+                        .try_send((seq, ts_us, bytes::Bytes::copy_from_slice(&encoded.payload)))
+                        .is_ok()
+                } else {
+                    false
+                };
+
+                if !sent_reliably {
+                    let eff_fec_ratio = if encoded.is_keyframe {
+                        fec_ratio.max(0.25)
+                    } else if direct_path && path_rtt < Duration::from_millis(5) {
+                        fec_ratio.min(0.05)
                     } else {
-                        Duration::ZERO
-                    }
-                    .min(min_interval)
-                    .min(Duration::from_millis(6));
-                    let chunks: Vec<&[bytes::Bytes]> = datagrams.chunks(4).collect();
-                    let num_chunks = chunks.len().max(1) as u32;
-                    let step = pace_window / num_chunks;
-                    let burst_start = Instant::now();
-                    for (idx, chunk) in chunks.into_iter().enumerate() {
-                        if idx > 0 && !step.is_zero() {
-                            let target_at = burst_start + step * (idx as u32);
-                            while Instant::now() < target_at {
-                                std::hint::spin_loop();
-                                std::thread::yield_now();
+                        fec_ratio
+                    };
+                    let max_dgram = conn_enc.max_datagram_size().unwrap_or(1200);
+                    let datagrams = packetize_frame_with_fec(
+                        &encoded.payload,
+                        1,
+                        seq,
+                        ts_us,
+                        encoded.is_keyframe,
+                        encoded.is_yuv444,
+                        is_synthetic,
+                        max_dgram,
+                        eff_fec_ratio,
+                    )?;
+                    let total_dgram_bytes: usize = datagrams.iter().map(|d| d.len()).sum();
+                    // Never let quinn evict the oldest queued shards: if the send buffer cannot
+                    // hold this whole frame, drop it cleanly and request an IDR instead of losing
+                    // an arbitrary middle shard.
+                    let send_frame = |dgrams: &[bytes::Bytes]| -> bool {
+                        for dgram in dgrams {
+                            if conn_enc.datagram_send_buffer_space() < dgram.len() {
+                                return false;
+                            }
+                            if let Err(err) = conn_enc.send_datagram(dgram.clone()) {
+                                tracing::debug!("video datagram send failed: {err:#}");
+                                return false;
                             }
                         }
-                        if !send_frame(chunk) {
-                            frame_dropped = true;
-                            break;
+                        true
+                    };
+                    let pace_params = if !low_rtt_direct && datagrams.len() > 6 {
+                        Some((4usize, Duration::from_millis(6)))
+                    } else if low_rtt_direct && datagrams.len() > 24 {
+                        Some((8usize, Duration::from_millis(2)))
+                    } else {
+                        None
+                    };
+                    if conn_enc.datagram_send_buffer_space() < total_dgram_bytes {
+                        frame_dropped = true;
+                    } else if let Some((chunk_size, max_pace)) = pace_params {
+                        let bitrate_bps =
+                            u64::from(state_snap.decision.target_bitrate_kbps) * 1_000;
+                        // Pace at ~1.5x the target rate to avoid burst-dropping shards in small TX rings.
+                        let pace_window = if bitrate_bps > 0 {
+                            Duration::from_secs_f64(
+                                (total_dgram_bytes as f64 * 8.0) / (bitrate_bps as f64 * 1.5),
+                            )
+                        } else {
+                            Duration::ZERO
                         }
+                        .min(min_interval)
+                        .min(max_pace);
+                        let chunks: Vec<&[bytes::Bytes]> = datagrams.chunks(chunk_size).collect();
+                        let num_chunks = chunks.len().max(1) as u32;
+                        let step = pace_window / num_chunks;
+                        let burst_start = Instant::now();
+                        for (idx, chunk) in chunks.into_iter().enumerate() {
+                            if idx > 0 && !step.is_zero() {
+                                let target_at = burst_start + step * (idx as u32);
+                                while Instant::now() < target_at {
+                                    std::hint::spin_loop();
+                                    std::thread::yield_now();
+                                }
+                            }
+                            if !send_frame(chunk) {
+                                frame_dropped = true;
+                                break;
+                            }
+                        }
+                    } else if !send_frame(&datagrams) {
+                        frame_dropped = true;
                     }
-                } else if !send_frame(&datagrams) {
-                    frame_dropped = true;
                 }
                 if frame_dropped {
                     local_drop_count += 1;
+                    shared_cfg.lock().force_keyframe = true;
                     if last_drop_warn.elapsed() >= Duration::from_secs(2) {
                         last_drop_warn = Instant::now();
                         tracing::warn!(
@@ -1038,32 +1201,26 @@ pub async fn serve_authenticated_peer(
                         );
                     }
                 } else if let Some(captured_at) = frame_captured_at {
-                    let sample = captured_at.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
-                    host_pipeline_ewma_us = if host_pipeline_ewma_us == 0 {
-                        sample
-                    } else {
-                        host_pipeline_ewma_us.saturating_mul(7).saturating_add(sample) / 8
-                    };
+                    if total_encoded_frames > 3 {
+                        let sample =
+                            captured_at.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+                        host_pipeline_ewma_us = if host_pipeline_ewma_us == 0 {
+                            sample
+                        } else {
+                            host_pipeline_ewma_us.saturating_mul(3).saturating_add(sample) / 4
+                        };
+                    }
                 }
 
-                if last_telemetry_at.elapsed() >= Duration::from_secs(1) {
-                    let msg = ControlMessage::HostTelemetry {
-                        encode_latency_us: encode_latency_ewma_us,
-                        encoded_fps: encoded_count.min(u32::from(u16::MAX)) as u16,
-                        local_drops: (local_drop_count + u64::from(backlog_events))
-                            .min(u64::from(u32::MAX)) as u32,
-                        host_pipeline_us: host_pipeline_ewma_us,
-                        encoder_label: reported_backend.clone(),
-                    };
-                    encoded_count = 0;
-                    last_telemetry_at = Instant::now();
-                    let tx = ctrl_tx_fallback.clone();
-                    let _ = rt_enc.block_on(async move {
-                        if let Ok(mut guard) = tx.try_lock() {
-                            let _ = aether_net::write_control_msg(&mut guard, &msg).await;
-                        }
-                    });
-                }
+                maybe_send_telemetry(
+                    &mut last_telemetry_at,
+                    &mut encoded_count,
+                    encode_latency_ewma_us,
+                    local_drop_count,
+                    backlog_events,
+                    host_pipeline_ewma_us,
+                    &reported_backend,
+                );
             }
             Ok(())
         })();
@@ -1094,6 +1251,7 @@ pub async fn serve_authenticated_peer(
     input_stream_task.abort();
     input_dgram_task.abort();
     file_accept_task.abort();
+    rel_video_task.abort();
     conn.close(0u32.into(), b"session ended");
     // Wait until DXGI capture, hardware encoder, input, and audio threads exit cleanly.
     let _ = tokio::task::spawn_blocking(move || {
