@@ -41,7 +41,7 @@
 - `aether-desktop.exe`：图形化桌面主控与被控一体客户端
 - `aether-cli.exe`：命令行身份诊断与连接工具
 - `aether-signal.exe` / `aether-signal-linux-x64`：9 位短码映射信令服务端（Windows / Linux 静态 musl 版）
-- `aether-relay.exe` / `aether-relay-linux-x64`：无状态加密盲中继服务端（基于 `iroh-relay`，Windows / Linux 静态 musl 版）
+- `aether-relay.exe` / `aether-relay-linux-x64`：零拷贝直通加密盲中继服务端（原地 WebSocket 透传、不拆包不解包 QUIC 载荷、兼容 `iroh-relay-v2`、Docker Host 网络直通，Windows / Linux 静态 musl 版）
 
 在 Windows PowerShell 中拉取最新构建至 `./dist-local/`：
 

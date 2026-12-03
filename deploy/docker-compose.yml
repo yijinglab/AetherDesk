@@ -17,6 +17,10 @@ services:
       dockerfile: Dockerfile.relay
     image: aether-relay:latest
     container_name: aether-relay
+    network_mode: host
     restart: unless-stopped
-    ports:
-      - "${AETHER_RELAY_PORT:-3340}:3340"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    command: ["--http-bind", "0.0.0.0:${AETHER_RELAY_PORT:-3340}"]
