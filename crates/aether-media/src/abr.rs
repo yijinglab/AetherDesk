@@ -73,7 +73,7 @@ pub struct AbrController {
     max_fps: u8,
     current_fps: u8,
     baseline_rtt_us: Option<u32>,
-    /// Origin of the monotonic clock fed to tt_floor.
+    /// Origin of the monotonic clock fed to `rtt_floor`.
     epoch: Instant,
     /// Sliding-window minimum of the path RTT (propagation floor).
     rtt_floor: WindowedMin,
@@ -293,7 +293,7 @@ impl AbrController {
         // WAN/Relay links stay snappy without queue buildup while LAN still gets crystal-clear streams.
         let effective_max_bitrate = if self.auto_bitrate {
             // LAN (Wi-Fi 150Mbps links deliver ~70-90Mbps of goodput), internet P2P, then relay.
-            let mut path_cap = if is_clean_lan {
+            let mut path_cap: u32 = if is_clean_lan {
                 80_000
             } else if is_direct && baseline_rtt_us < 35_000 {
                 40_000

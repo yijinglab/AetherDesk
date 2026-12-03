@@ -279,7 +279,7 @@ mod tests {
         r.snapshot_and_decay_stats();
         // Then 25 s of a standing 1.3 s queue. The old drifting baseline climbed ~1.3 ms per frame
         // and had absorbed most of it by now; the windowed floor must still report it.
-        let mut last = 0;
+        let mut last = 0u32;
         for i in 0..500u32 {
             now_us += 50_000;
             r.update_arrival_clock(now_us, now_us - 1_340_000);
@@ -294,7 +294,7 @@ mod tests {
     fn test_queuing_delay_survives_the_32bit_clock_wrap() {
         let mut r = FrameReassembler::new(4);
         let mut now_us: u32 = u32::MAX - 1_000_000;
-        let mut worst = 0;
+        let mut worst = 0u32;
         for i in 0..80u32 {
             now_us = now_us.wrapping_add(50_000);
             r.update_arrival_clock(now_us, now_us.wrapping_sub(40_000));
