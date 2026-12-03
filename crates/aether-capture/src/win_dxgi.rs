@@ -118,6 +118,7 @@ pub struct DxgiCapturer {
     desktop_rect: (i32, i32, i32, i32),
     epoch: Instant,
     pointer_buf: Vec<u8>,
+    last_hotspot: (i32, i32),
 }
 
 impl DxgiCapturer {
@@ -140,6 +141,7 @@ impl DxgiCapturer {
             desktop_rect,
             epoch: Instant::now(),
             pointer_buf: Vec::with_capacity(16 * 1024),
+            last_hotspot: (0, 0),
         })
     }
 
@@ -290,6 +292,7 @@ impl DxgiCapturer {
         self.ring_dims = (0, 0);
         self.staging_cache = Arc::new(Mutex::new(None));
         self.has_captured_initial = false;
+        self.last_hotspot = (0, 0);
         let (device, context, dupl, adapter_luid, width, height, desktop_rect) =
             Self::init_pipeline(self.monitor_index)?;
         self.device = device;
@@ -343,8 +346,16 @@ impl DxgiCapturer {
                     None
                 };
                 Some(CursorUpdate {
-                    x: frame_info.PointerPosition.Position.x,
-                    y: frame_info.PointerPosition.Position.y,
+                    x: frame_info
+                        .PointerPosition
+                        .Position
+                        .x
+                        .saturating_add(self.last_hotspot.0),
+                    y: frame_info
+                        .PointerPosition
+                        .Position
+                        .y
+                        .saturating_add(self.last_hotspot.1),
                     visible: frame_info.PointerPosition.Visible.as_bool(),
                     shape,
                 })
@@ -434,6 +445,7 @@ impl DxgiCapturer {
                 let dst_res: ID3D11Resource = ring_tex.cast()?;
                 let src_res: ID3D11Resource = src_tex.cast()?;
                 self.context.CopyResource(&dst_res, &src_res);
+                self.context.Flush();
             }
             let gpu_handle = GpuDesktopTexture {
                 device: self.device.clone(),
@@ -495,6 +507,7 @@ impl DxgiCapturer {
         {
             return None;
         }
+        self.last_hotspot = (shape_info.HotSpot.x as i32, shape_info.HotSpot.y as i32);
 
         let w = shape_info.Width as usize;
         let pos_h = shape_info.Height as usize;

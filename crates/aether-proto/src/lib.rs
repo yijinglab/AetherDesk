@@ -118,12 +118,25 @@ impl VideoShardHeader {
 }
 
 /// High-frequency 14-byte hardware cursor coordinate update sent over QUIC datagram.
+/// `x` and `y` carry normalized `0..=65535` hotspot coordinates relative to the active monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CursorPosDatagram {
     pub seq: u32,
     pub x: i32,
     pub y: i32,
     pub visible: bool,
+}
+
+/// Maps a monitor-local cursor pixel coordinate `px` into normalized `0..=65535` space.
+pub fn normalize_cursor_coord(px: i32, extent: u32) -> u16 {
+    if extent <= 1 {
+        return 0;
+    }
+    let max_px = (extent - 1) as i32;
+    let clamped = px.clamp(0, max_px) as f64;
+    ((clamped / f64::from(max_px)) * 65535.0)
+        .round()
+        .clamp(0.0, 65535.0) as u16
 }
 
 impl CursorPosDatagram {
@@ -307,6 +320,11 @@ pub enum ControlMessage {
     /// bincode variant discriminants.
     ConfigureCodec {
         hevc: bool,
+    },
+    /// Selects a previously transmitted cursor shape from the Viewer's shape cache (~36 bytes)
+    /// instead of re-sending the full RGBA bitmap on repeated Arrow <-> I-Beam switches.
+    CursorShapeSelect {
+        shape_hash: [u8; 32],
     },
 }
 
@@ -1134,5 +1152,57 @@ mod tests {
                 actual: 3
             })
         ));
+    }
+
+    #[test]
+    fn test_cursor_pos_datagram_roundtrip_14_bytes() {
+        let pkt = CursorPosDatagram {
+            seq: 42_424,
+            x: 32_768,
+            y: 16_384,
+            visible: true,
+        };
+        let encoded = pkt.to_bytes();
+        assert_eq!(encoded.len(), CURSOR_POS_DATAGRAM_LEN);
+        assert_eq!(CURSOR_POS_DATAGRAM_LEN, 14);
+        assert_eq!(CursorPosDatagram::from_bytes(&encoded).unwrap(), pkt);
+
+        let hidden = CursorPosDatagram {
+            seq: 42_425,
+            x: 0,
+            y: 65_535,
+            visible: false,
+        };
+        assert_eq!(
+            CursorPosDatagram::from_bytes(&hidden.to_bytes()).unwrap(),
+            hidden
+        );
+    }
+
+    #[test]
+    fn test_cursor_shape_select_compact_wire_roundtrip() {
+        let msg = ControlMessage::CursorShapeSelect {
+            shape_hash: [0xAB; 32],
+        };
+        let framed = msg.encode_framed().unwrap();
+        assert!(framed.len() < 64, "framed length was {}", framed.len());
+        let decoded = ControlMessage::decode_payload(&framed[4..]).unwrap();
+        match decoded {
+            ControlMessage::CursorShapeSelect { shape_hash } => {
+                assert_eq!(shape_hash, [0xAB; 32]);
+            }
+            other => panic!("unexpected control message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_normalize_cursor_coord_bounds() {
+        assert_eq!(normalize_cursor_coord(0, 1920), 0);
+        assert_eq!(normalize_cursor_coord(-12, 1920), 0);
+        assert_eq!(normalize_cursor_coord(1919, 1920), 65_535);
+        assert_eq!(normalize_cursor_coord(2500, 1920), 65_535);
+        assert_eq!(normalize_cursor_coord(10, 1), 0);
+        let mid = normalize_cursor_coord(960, 1921);
+        assert!((32_767..=32_768).contains(&mid), "mid={mid}");
     }
 }

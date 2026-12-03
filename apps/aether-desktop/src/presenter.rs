@@ -4,8 +4,9 @@ use aether_input::{ClipboardBridge, InputInjector};
 use aether_media::{packetize_frame_with_fec, AbrController, AbrDecision};
 use aether_net::{HostSession, IncomingDatagram, ViewerSession};
 use aether_proto::{
-    ControlMessage, InputEvent, InputOrderer, SequencedInputFrame, CAP_AUDIO_STREAM,
-    CAP_CLIPBOARD_SYNC, CAP_FILE_TRANSFER, CAP_INPUT_CONTROL,
+    normalize_cursor_coord, ControlMessage, CursorPosDatagram, InputEvent, InputOrderer,
+    SequencedInputFrame, CAP_AUDIO_STREAM, CAP_CLIPBOARD_SYNC, CAP_FILE_TRANSFER,
+    CAP_INPUT_CONTROL,
 };
 use parking_lot::{Condvar, Mutex};
 use std::{
@@ -552,15 +553,25 @@ pub async fn serve_authenticated_peer(
     });
 
     // 3a. Dedicated DXGI Capture + Hardware Cursor Thread (writes pixels to capacity-1 overwrite slot)
+    let (cursor_ctrl_tx, mut cursor_ctrl_rx) =
+        tokio::sync::mpsc::unbounded_channel::<ControlMessage>();
+    let ctrl_tx_cursor_writer = ctrl_tx.clone();
+    let cursor_ctrl_task = tokio::spawn(async move {
+        while let Some(msg) = cursor_ctrl_rx.recv().await {
+            let mut guard = ctrl_tx_cursor_writer.lock().await;
+            if aether_net::write_control_msg(&mut guard, &msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
     let frame_slot = Arc::new(LatestFrameSlot::new());
     let slot_producer = frame_slot.clone();
     let stop_cap = stop_flag.clone();
     let cfg_cap = shared_cfg.clone();
     let mon_cap = active_monitor.clone();
     let rect_cap = active_monitor_rect.clone();
-    let ctrl_tx_cursor = ctrl_tx.clone();
     let conn_cap = conn.clone();
-    let rt_cap = tokio::runtime::Handle::current();
 
     let cap_handle = std::thread::spawn(move || {
         let _mmcss = MmcssGuard::games();
@@ -591,7 +602,10 @@ pub async fn serve_authenticated_peer(
             return;
         };
         *rect_cap.lock() = Some(capturer.desktop_rect());
+        let mut cursor_pos_seq: u32 = 0;
+        let mut last_cursor_pos: Option<(i32, i32, bool)> = None;
         let mut last_shape_hash = [0u8; 32];
+        let mut known_shapes: VecDeque<[u8; 32]> = VecDeque::with_capacity(32);
 
         while !stop_cap.load(Ordering::Relaxed) && conn_cap.close_reason().is_none() {
             let switch_mon = {
@@ -601,34 +615,20 @@ pub async fn serve_authenticated_peer(
             if let Some(mon_idx) = switch_mon {
                 let total = DesktopCapturer::monitor_count().max(1);
                 let target = mon_idx % total;
-                let tx_ref = ctrl_tx_cursor.clone();
                 match capturer.switch_monitor(u32::from(target)) {
                     Ok(()) => {
                         mon_cap.store(u32::from(target), Ordering::Relaxed);
                         *rect_cap.lock() = Some(capturer.desktop_rect());
                         cfg_cap.lock().force_keyframe = true;
+                        last_cursor_pos = None;
                         let (w, h) = capturer.dimensions();
                         let text = format!("Monitor {}/{} ({w}x{h})", target + 1, total);
-                        rt_cap.spawn(async move {
-                            let mut guard = tx_ref.lock().await;
-                            let _ = aether_net::write_control_msg(
-                                &mut guard,
-                                &ControlMessage::HostNotice { text },
-                            )
-                            .await;
-                        });
+                        let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice { text });
                     }
                     Err(err) => {
                         tracing::warn!("failed to switch to monitor {target}: {err:#}");
                         let text = format!("Monitor switch failed: {err}");
-                        rt_cap.spawn(async move {
-                            let mut guard = tx_ref.lock().await;
-                            let _ = aether_net::write_control_msg(
-                                &mut guard,
-                                &ControlMessage::HostNotice { text },
-                            )
-                            .await;
-                        });
+                        let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice { text });
                     }
                 }
             }
@@ -638,22 +638,46 @@ pub async fn serve_authenticated_peer(
             };
 
             if let Some(cur) = tick.cursor {
+                let (mon_w, mon_h) = capturer.dimensions();
+                let nx = i32::from(normalize_cursor_coord(cur.x, mon_w));
+                let ny = i32::from(normalize_cursor_coord(cur.y, mon_h));
+                if last_cursor_pos != Some((nx, ny, cur.visible)) {
+                    last_cursor_pos = Some((nx, ny, cur.visible));
+                    cursor_pos_seq = cursor_pos_seq.wrapping_add(1).max(1);
+                    let dgram = CursorPosDatagram {
+                        seq: cursor_pos_seq,
+                        x: nx,
+                        y: ny,
+                        visible: cur.visible,
+                    }
+                    .to_bytes();
+                    let _ = conn_cap.send_datagram(dgram);
+                }
+
                 if let Some(shape) = cur.shape {
                     if shape.shape_hash != last_shape_hash {
                         last_shape_hash = shape.shape_hash;
-                        let msg = ControlMessage::CursorShape {
-                            shape_hash: shape.shape_hash,
-                            hotspot_x: shape.hotspot_x,
-                            hotspot_y: shape.hotspot_y,
-                            width: shape.width,
-                            height: shape.height,
-                            rgba_pixels: shape.rgba_pixels,
-                        };
-                        let tx_ref = ctrl_tx_cursor.clone();
-                        rt_cap.spawn(async move {
-                            let mut guard = tx_ref.lock().await;
-                            let _ = aether_net::write_control_msg(&mut guard, &msg).await;
-                        });
+                        if let Some(pos) = known_shapes.iter().position(|h| *h == shape.shape_hash)
+                        {
+                            known_shapes.remove(pos);
+                            known_shapes.push_back(shape.shape_hash);
+                            let _ = cursor_ctrl_tx.send(ControlMessage::CursorShapeSelect {
+                                shape_hash: shape.shape_hash,
+                            });
+                        } else {
+                            if known_shapes.len() >= 32 {
+                                known_shapes.pop_front();
+                            }
+                            known_shapes.push_back(shape.shape_hash);
+                            let _ = cursor_ctrl_tx.send(ControlMessage::CursorShape {
+                                shape_hash: shape.shape_hash,
+                                hotspot_x: shape.hotspot_x,
+                                hotspot_y: shape.hotspot_y,
+                                width: shape.width,
+                                height: shape.height,
+                                rgba_pixels: shape.rgba_pixels,
+                            });
+                        }
                     }
                 }
             }
@@ -1252,6 +1276,7 @@ pub async fn serve_authenticated_peer(
     input_dgram_task.abort();
     file_accept_task.abort();
     rel_video_task.abort();
+    cursor_ctrl_task.abort();
     conn.close(0u32.into(), b"session ended");
     // Wait until DXGI capture, hardware encoder, input, and audio threads exit cleanly.
     let _ = tokio::task::spawn_blocking(move || {

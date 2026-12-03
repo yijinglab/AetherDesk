@@ -482,6 +482,10 @@ pub struct ScreenEncoder {
     /// Adapter `ID3D11Device` raw key where Direct NVENC failed; falls back to MFT on that adapter.
     #[cfg(target_os = "windows")]
     nvenc_failed_device_key: Option<usize>,
+    #[cfg(target_os = "windows")]
+    last_d3d11_surface: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+    #[cfg(target_os = "windows")]
+    nvenc_direct_bgra_failed: bool,
     /// Set after the hardware encoder failed once; the session then stays on OpenH264.
     #[cfg(target_os = "windows")]
     hw_failed: bool,
@@ -530,6 +534,10 @@ impl ScreenEncoder {
             hw_bt709: false,
             #[cfg(target_os = "windows")]
             nvenc_failed_device_key: None,
+            #[cfg(target_os = "windows")]
+            last_d3d11_surface: None,
+            #[cfg(target_os = "windows")]
+            nvenc_direct_bgra_failed: false,
             #[cfg(target_os = "windows")]
             hw_failed: false,
             #[cfg(target_os = "windows")]
@@ -581,6 +589,7 @@ impl ScreenEncoder {
         #[cfg(target_os = "windows")]
         {
             self.hw = None;
+            self.last_d3d11_surface = None;
             self.hevc_failed = false;
         }
     }
@@ -640,6 +649,7 @@ impl ScreenEncoder {
             .is_some_and(|c| c.matches(&input.device, input.width, input.height, enc_w, enc_h));
         if !csc_matches {
             self.gpu_csc = None;
+            self.last_d3d11_surface = None;
             match d3d11_csc::D3d11VideoConverter::new(
                 &input.device,
                 &input.context,
@@ -690,6 +700,7 @@ impl ScreenEncoder {
 
         // Release any previous session before opening a new one (some GPUs cap concurrent sessions).
         self.hw = None;
+        self.last_d3d11_surface = None;
         if nvenc_allowed() && self.nvenc_failed_device_key != Some(dev_key) {
             let mut nv_res = nvenc::NvencEncoder::new_d3d11(
                 &input.device,
@@ -975,6 +986,42 @@ impl ScreenEncoder {
                 .hw
                 .as_ref()
                 .is_some_and(|hw| hw.uses_d3d11_surfaces());
+            if self.hw.as_ref().is_some_and(HwEncoder::is_nvenc)
+                && input.width == enc_w
+                && input.height == enc_h
+                && !self.nvenc_direct_bgra_failed
+            {
+                let force_idr = std::mem::take(&mut self.force_next_idr);
+                let bgra_res = match self.hw.as_mut() {
+                    Some(hw) => hw.encode_dxgi_surface(&input.texture, force_idr),
+                    None => Ok(None),
+                };
+                match bgra_res {
+                    Ok(Some((bitstream, is_keyframe))) => {
+                        self.last_d3d11_surface = Some(input.texture.clone());
+                        return Ok(Some(wrap_h264_packet(
+                            enc_w,
+                            enc_h,
+                            &bitstream,
+                            is_keyframe,
+                            true,
+                            self.active_codec,
+                        )));
+                    }
+                    Ok(None) => {
+                        self.last_d3d11_surface = Some(input.texture.clone());
+                        self.force_next_idr |= force_idr;
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "NVENC Direct BGRA input unavailable ({err}); using D3D11VideoProcessor NV12"
+                        );
+                        self.nvenc_direct_bgra_failed = true;
+                        self.force_next_idr |= force_idr;
+                    }
+                }
+            }
             let csc_res = match self.gpu_csc.as_mut() {
                 Some(csc) => csc.convert(&input.texture).and_then(|tex| {
                     if !uses_d3d_surfaces {
@@ -997,6 +1044,7 @@ impl ScreenEncoder {
                     };
                     match enc_res {
                         Ok(Some((bitstream, is_keyframe))) => {
+                            self.last_d3d11_surface = Some(nv12_tex.clone());
                             return Ok(Some(wrap_h264_packet(
                                 enc_w,
                                 enc_h,
@@ -1007,12 +1055,14 @@ impl ScreenEncoder {
                             )));
                         }
                         Ok(None) => {
+                            self.last_d3d11_surface = Some(nv12_tex.clone());
                             self.force_next_idr |= force_idr;
                             return Ok(None);
                         }
                         Err(err) => {
                             let was_nvenc = self.hw.as_ref().is_some_and(HwEncoder::is_nvenc);
                             self.hw = None;
+                            self.last_d3d11_surface = None;
                             self.force_next_idr = true;
                             if was_nvenc {
                                 tracing::warn!(
@@ -1034,8 +1084,9 @@ impl ScreenEncoder {
                         "D3D11VideoProcessor convert failed, falling back to CPU CSC: {err}"
                     );
                     self.gpu_csc = None;
-                    self.gpu_csc_failed = true;
                     self.hw = None;
+                    self.last_d3d11_surface = None;
+                    self.gpu_csc_failed = true;
                     self.force_next_idr = true;
                 }
             }
@@ -1166,7 +1217,9 @@ impl ScreenEncoder {
         if let Some(hw) = self.hw.as_mut() {
             let uses_d3d = hw.uses_d3d11_surfaces();
             let nv12_tex = if uses_d3d {
-                self.gpu_csc.as_ref().and_then(|c| c.last_output())
+                self.last_d3d11_surface
+                    .clone()
+                    .or_else(|| self.gpu_csc.as_ref().and_then(|c| c.last_output()))
             } else {
                 None
             };
@@ -1204,6 +1257,7 @@ impl ScreenEncoder {
                     let was_nvenc = self.hw.as_ref().is_some_and(HwEncoder::is_nvenc);
                     let failed_dev = self.hw_device_key;
                     self.hw = None;
+                    self.last_d3d11_surface = None;
                     self.force_next_idr = true;
                     if was_nvenc {
                         tracing::warn!("NVENC Direct reencode failed ({err}); falling back to MFT");

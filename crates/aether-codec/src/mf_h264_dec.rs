@@ -31,9 +31,10 @@ use windows::{
             MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
             MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
             MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-            MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MF_E_NOTACCEPTING,
-            MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
-            MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
+            MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+            MFVideoInterlace_Progressive, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+            MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE,
+            MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
         },
         System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED},
     },
@@ -68,6 +69,9 @@ pub struct MfH264Decoder {
     /// Decoder output surface size; the height is usually padded to a multiple of 16.
     coded: (u32, u32),
     frame_index: i64,
+    cached_surface_height: Option<u32>,
+    input_sample: Option<(IMFSample, IMFMediaBuffer, u32)>,
+    output_sample: Option<(IMFSample, u32)>,
 }
 
 // SAFETY: every object here is created after joining the COM multithreaded apartment and is
@@ -142,6 +146,8 @@ impl MfH264Decoder {
                     },
                 )
                 .map_err(|e| hr_err("MF_MT_SUBTYPE", e))?;
+            let _ =
+                in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
             transform
                 .SetInputType(0, &in_type, 0)
                 .map_err(|e| hr_err("SetInputType", e))?;
@@ -155,6 +161,9 @@ impl MfH264Decoder {
                 output_buffer_size: 0,
                 coded: (0, 0),
                 frame_index: 0,
+                cached_surface_height: None,
+                input_sample: None,
+                output_sample: None,
             };
             dec.select_nv12_output()?;
             dec.transform
@@ -232,6 +241,8 @@ impl MfH264Decoder {
             | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
         self.provides_samples = (info.dwFlags & provides_flags) != 0;
         self.output_buffer_size = info.cbSize;
+        self.cached_surface_height = None;
+        self.output_sample = None;
         Ok(())
     }
 
@@ -282,25 +293,37 @@ impl MfH264Decoder {
         }
     }
 
-    unsafe fn make_input_sample(&self, data: &[u8]) -> Result<IMFSample, String> {
+    unsafe fn make_input_sample(&mut self, data: &[u8]) -> Result<IMFSample, String> {
         let len = u32::try_from(data.len()).map_err(|_| "packet too large".to_string())?;
-        let buffer = MFCreateMemoryBuffer(len.max(1)).map_err(|e| hr_err("MFCreateMemoryBuffer", e))?;
+        let need = len.max(1);
+        let need_alloc = match self.input_sample {
+            Some((_, _, cap)) => cap < need,
+            None => true,
+        };
+        if need_alloc {
+            let buffer =
+                MFCreateMemoryBuffer(need).map_err(|e| hr_err("MFCreateMemoryBuffer", e))?;
+            let sample = MFCreateSample().map_err(|e| hr_err("MFCreateSample", e))?;
+            sample
+                .AddBuffer(&buffer)
+                .map_err(|e| hr_err("AddBuffer", e))?;
+            self.input_sample = Some((sample, buffer, need));
+        }
+        let (sample, buffer, _) = self.input_sample.as_ref().expect("input sample cached");
         let mut ptr: *mut u8 = std::ptr::null_mut();
         buffer
             .Lock(&mut ptr, None, None)
             .map_err(|e| hr_err("input Lock", e))?;
-        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+        if !data.is_empty() {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+        }
         let _ = buffer.Unlock();
         buffer
             .SetCurrentLength(len)
             .map_err(|e| hr_err("SetCurrentLength", e))?;
-        let sample = MFCreateSample().map_err(|e| hr_err("MFCreateSample", e))?;
-        sample
-            .AddBuffer(&buffer)
-            .map_err(|e| hr_err("AddBuffer", e))?;
         let _ = sample.SetSampleTime(self.frame_index * 166_667);
         let _ = sample.SetSampleDuration(166_667);
-        Ok(sample)
+        Ok(sample.clone())
     }
 
     /// Pulls every ready output picture and returns the newest one.
@@ -320,13 +343,20 @@ impl MfH264Decoder {
                     .output_buffer_size
                     .max(self.coded.0 * self.coded.1 * 3 / 2)
                     .max(width * height * 3 / 2);
-                let sample = MFCreateSample().map_err(|e| hr_err("MFCreateSample", e))?;
-                let buffer =
-                    MFCreateMemoryBuffer(size).map_err(|e| hr_err("MFCreateMemoryBuffer", e))?;
-                sample
-                    .AddBuffer(&buffer)
-                    .map_err(|e| hr_err("AddBuffer", e))?;
-                Some(sample)
+                let need_alloc = match self.output_sample {
+                    Some((_, cap)) => cap < size,
+                    None => true,
+                };
+                if need_alloc {
+                    let sample = MFCreateSample().map_err(|e| hr_err("MFCreateSample", e))?;
+                    let buffer = MFCreateMemoryBuffer(size)
+                        .map_err(|e| hr_err("MFCreateMemoryBuffer", e))?;
+                    sample
+                        .AddBuffer(&buffer)
+                        .map_err(|e| hr_err("AddBuffer", e))?;
+                    self.output_sample = Some((sample, size));
+                }
+                self.output_sample.as_ref().map(|(s, _)| s.clone())
             };
             let mut out = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
@@ -365,7 +395,7 @@ impl MfH264Decoder {
     /// Copies a decoded NV12 surface (cropped to `width x height`) directly into dual-plane `NV12`
     /// (`y_plane` + interleaved `UV` in `u_plane`) without CPU chroma deinterleaving.
     unsafe fn read_nv12_picture(
-        &self,
+        &mut self,
         sample: &IMFSample,
         width: u32,
         height: u32,
@@ -413,7 +443,15 @@ impl MfH264Decoder {
 
         let pitch = pitch as usize;
         let surface_h = if locked_2d {
-            dxgi_surface_height(&buffer).unwrap_or(coded_h).max(h as u32)
+            match self.cached_surface_height {
+                Some(cached) => cached,
+                None => {
+                    let h_surf = dxgi_surface_height(&buffer).unwrap_or(coded_h);
+                    self.cached_surface_height = Some(h_surf);
+                    h_surf
+                }
+            }
+            .max(h as u32)
         } else {
             coded_h
         } as usize;

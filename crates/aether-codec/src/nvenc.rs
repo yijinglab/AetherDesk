@@ -14,8 +14,8 @@ use crate::{
         NvEncReconfigureParams, NvEncRegisterResource, NvEncodeApiFunctionList, NvGuid,
         NvencStatus, PfnNvEncodeAPICreateInstance, PfnNvEncodeAPIGetMaxSupportedVersion,
         NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION, NVENCAPI_VERSION,
-        NVENC_INFINITE_GOPLENGTH, NV_ENCODE_API_FUNCTION_LIST_VER, NV_ENC_BUFFER_FORMAT_NV12,
-        NV_ENC_BUFFER_FORMAT_UNDEFINED, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID,
+        NVENC_INFINITE_GOPLENGTH, NV_ENCODE_API_FUNCTION_LIST_VER, NV_ENC_BUFFER_FORMAT_ARGB,
+        NV_ENC_BUFFER_FORMAT_NV12, NV_ENC_BUFFER_FORMAT_UNDEFINED, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID,
         NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER, NV_ENC_DEVICE_TYPE_DIRECTX,
         NV_ENC_ERR_NEED_MORE_INPUT, NV_ENC_H264_ADAPTIVE_TRANSFORM_ENABLE,
         NV_ENC_H264_ENTROPY_CODING_MODE_CABAC, NV_ENC_H264_PROFILE_HIGH_GUID,
@@ -39,7 +39,10 @@ use windows::{
         Foundation::{FreeLibrary, BOOL, HMODULE},
         Graphics::{
             Direct3D11::{ID3D11Device, ID3D11Multithread, ID3D11Texture2D, D3D11_TEXTURE2D_DESC},
-            Dxgi::{Common::DXGI_FORMAT_NV12, IDXGIDevice},
+            Dxgi::{
+                Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12},
+                IDXGIDevice,
+            },
         },
         System::LibraryLoader::{GetProcAddress, LoadLibraryW},
     },
@@ -527,9 +530,19 @@ impl NvencEncoder {
         unsafe {
             nv12_tex.GetDesc(&mut desc);
         }
-        if desc.Format != DXGI_FORMAT_NV12 || desc.Width != self.width || desc.Height != self.height {
+        let buffer_format = match desc.Format {
+            DXGI_FORMAT_NV12 => NV_ENC_BUFFER_FORMAT_NV12,
+            DXGI_FORMAT_B8G8R8A8_UNORM => NV_ENC_BUFFER_FORMAT_ARGB,
+            other => {
+                return Err(format!(
+                    "NVENC input texture unsupported format {:?} ({}x{})",
+                    other, desc.Width, desc.Height
+                ));
+            }
+        };
+        if desc.Width != self.width || desc.Height != self.height {
             return Err(format!(
-                "NVENC input texture mismatch: got {}x{} fmt={:?}, expected {}x{} NV12",
+                "NVENC input texture mismatch: got {}x{} fmt={:?}, expected {}x{}",
                 desc.Width, desc.Height, desc.Format, self.width, self.height
             ));
         }
@@ -548,7 +561,7 @@ impl NvencEncoder {
             pitch: 0, // Must be 0 for DirectX surfaces
             sub_resource_index: 0,
             resource_to_register: nv12_tex.as_raw(),
-            buffer_format: NV_ENC_BUFFER_FORMAT_NV12,
+            buffer_format,
             buffer_usage: NV_ENC_INPUT_IMAGE,
             ..Default::default()
         };
@@ -612,7 +625,7 @@ impl NvencEncoder {
             version: NV_ENC_PIC_PARAMS_VER,
             input_width: self.width,
             input_height: self.height,
-            input_pitch: self.width,
+            input_pitch: 0,
             encode_pic_flags,
             frame_idx,
             input_time_stamp: u64::from(frame_idx),

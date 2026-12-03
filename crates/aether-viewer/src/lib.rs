@@ -591,6 +591,7 @@ async fn run_viewer_streams(
         let mut last_decoded_seq = 0u32;
         let mut last_pli_at = Instant::now() - Duration::from_secs(1);
         let mut awaiting_recovery_keyframe = false;
+        let mut decode_samples = 0u32;
         let mut pending: BTreeMap<u32, (Bytes, Instant)> = BTreeMap::new();
         let mut last_stall_check = Instant::now();
 
@@ -608,7 +609,8 @@ async fn run_viewer_streams(
                                payload: &[u8],
                                is_keyframe: bool,
                                last_pli_at: &mut Instant,
-                               awaiting_recovery: &mut bool|
+                               awaiting_recovery: &mut bool,
+                               decode_samples: &mut u32|
               -> bool {
             let recycle = latest_one.take_recycle();
             let decode_start = Instant::now();
@@ -619,17 +621,20 @@ async fn run_viewer_streams(
                         if is_keyframe {
                             *awaiting_recovery = false;
                         }
-                        let sample =
-                            decode_start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
-                        let prev = decode_us_one.load(Ordering::Relaxed);
-                        decode_us_one.store(
-                            if prev == 0 {
-                                sample
-                            } else {
-                                (prev.saturating_mul(7).saturating_add(sample)) / 8
-                            },
-                            Ordering::Relaxed,
-                        );
+                        *decode_samples = decode_samples.saturating_add(1);
+                        if *decode_samples > 3 {
+                            let sample =
+                                decode_start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+                            let prev = decode_us_one.load(Ordering::Relaxed);
+                            decode_us_one.store(
+                                if prev == 0 {
+                                    sample
+                                } else {
+                                    (prev.saturating_mul(3).saturating_add(sample)) / 4
+                                },
+                                Ordering::Relaxed,
+                            );
+                        }
                         *dims_one.lock() = (planes.width, planes.height);
                         fps_one.fetch_add(1, Ordering::Relaxed);
                         decode_out_one.fetch_add(1, Ordering::Relaxed);
@@ -679,6 +684,7 @@ async fn run_viewer_streams(
                         true,
                         &mut last_pli_at,
                         &mut awaiting_recovery_keyframe,
+                        &mut decode_samples,
                     ) {
                         last_decoded_seq = seq;
                         pending.retain(|&s, _| s > last_decoded_seq);
@@ -709,6 +715,7 @@ async fn run_viewer_streams(
                     false,
                     &mut last_pli_at,
                     &mut awaiting_recovery_keyframe,
+                    &mut decode_samples,
                 ) {
                     last_decoded_seq = seq;
                 }
@@ -723,6 +730,7 @@ async fn run_viewer_streams(
                             false,
                             &mut last_pli_at,
                             &mut awaiting_recovery_keyframe,
+                            &mut decode_samples,
                         ) {
                             last_decoded_seq = next_seq;
                         } else {
@@ -774,6 +782,7 @@ async fn run_viewer_streams(
     let audio_dgram = audio_handle.clone();
     let dgram_task = tokio::spawn(async move {
         let mut reassembler = FrameReassembler::new(4);
+        let mut last_cursor_seq = 0u32;
         let mut decay_interval = tokio::time::interval(Duration::from_secs(1));
         decay_interval.tick().await;
 
@@ -792,6 +801,21 @@ async fn run_viewer_streams(
                                 }
                                 decode_q_dgram.push(assembled.frame_seq, assembled.bitstream);
                             }
+                        }
+                        IncomingDatagram::CursorPos(pos) => {
+                            if last_cursor_seq != 0
+                                && pos.seq != 0
+                                && (pos.seq == last_cursor_seq
+                                    || pos.seq.wrapping_sub(last_cursor_seq) > (u32::MAX / 2))
+                            {
+                                continue;
+                            }
+                            last_cursor_seq = pos.seq;
+                            let _ = proxy_dgram_close.send_event(ViewportEvent::UpdateCursorPos {
+                                norm_x: pos.x.clamp(0, 65_535) as u16,
+                                norm_y: pos.y.clamp(0, 65_535) as u16,
+                                visible: pos.visible,
+                            });
                         }
                         IncomingDatagram::AudioPacket(pkt) => {
                             if let Some(ref audio) = audio_dgram {
@@ -1146,20 +1170,24 @@ async fn run_viewer_streams(
                 latest_rtt_us.store(rtt, Ordering::Relaxed);
             }
             ControlMessage::CursorShape {
+                shape_hash,
                 hotspot_x,
                 hotspot_y,
                 width,
                 height,
                 rgba_pixels,
-                ..
             } => {
                 let _ = proxy.send_event(ViewportEvent::UpdateCursorShape {
+                    shape_hash,
                     rgba: rgba_pixels,
                     width,
                     height,
                     hotspot_x,
                     hotspot_y,
                 });
+            }
+            ControlMessage::CursorShapeSelect { shape_hash } => {
+                let _ = proxy.send_event(ViewportEvent::SelectCursorShape { shape_hash });
             }
             ControlMessage::ClipboardText { text } => {
                 if let Some(bridge) = &clipboard {

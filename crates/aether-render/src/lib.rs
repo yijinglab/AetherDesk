@@ -3,6 +3,7 @@ use aether_proto::{InputEvent, MouseButtonKind};
 use anyhow::Context;
 use bytemuck::{Pod, Zeroable};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -235,16 +236,22 @@ struct FrameSlotState {
     recycle: Option<DecodedYuvPlanes>,
     /// EWMA of decoder-handoff -> UI-thread pickup (event-loop wake-up latency).
     wait_ewma_us: u32,
+    wait_samples: u32,
     /// EWMA of GPU plane upload + draw + `present()` on the UI thread.
     present_ewma_us: u32,
+    present_samples: u32,
 }
 
-fn ewma_us(prev: u32, sample: Duration) -> u32 {
-    let sample = sample.as_micros().min(u128::from(u32::MAX)) as u32;
+fn ewma_us(prev: u32, samples: &mut u32, elapsed: Duration) -> u32 {
+    *samples = samples.saturating_add(1);
+    if *samples <= 3 {
+        return prev;
+    }
+    let sample = elapsed.as_micros().min(u128::from(u32::MAX)) as u32;
     if prev == 0 {
         sample
     } else {
-        prev.saturating_mul(7).saturating_add(sample) / 8
+        prev.saturating_mul(3).saturating_add(sample) / 4
     }
 }
 
@@ -277,7 +284,8 @@ impl LatestFrameQueue {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let frame = guard.latest.take()?;
         if let Some(pushed_at) = guard.latest_pushed_at.take() {
-            guard.wait_ewma_us = ewma_us(guard.wait_ewma_us, pushed_at.elapsed());
+            let prev = guard.wait_ewma_us;
+            guard.wait_ewma_us = ewma_us(prev, &mut guard.wait_samples, pushed_at.elapsed());
         }
         Some(frame)
     }
@@ -288,7 +296,8 @@ impl LatestFrameQueue {
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.present_ewma_us = ewma_us(guard.present_ewma_us, elapsed);
+        let prev = guard.present_ewma_us;
+        guard.present_ewma_us = ewma_us(prev, &mut guard.present_samples, elapsed);
     }
 
     /// `(handoff_wait_us, present_us)` smoothed render-side timings for the HUD.
@@ -335,11 +344,20 @@ pub enum ViewportEvent {
     FrameAvailable,
     PresentFrame(DecodedYuvPlanes),
     UpdateCursorShape {
+        shape_hash: [u8; 32],
         rgba: Vec<u8>,
         width: u16,
         height: u16,
         hotspot_x: u16,
         hotspot_y: u16,
+    },
+    SelectCursorShape {
+        shape_hash: [u8; 32],
+    },
+    UpdateCursorPos {
+        norm_x: u16,
+        norm_y: u16,
+        visible: bool,
     },
     UpdateTitleStats(String),
     CloseSession,
@@ -971,6 +989,13 @@ impl GpuVideoState {
         let norm_y = (uv_y.clamp(0.0, 1.0) * 65535.0).round() as u16;
         ((norm_x, norm_y), inside)
     }
+
+    fn map_norm_to_window_pos(&self, norm_x: u16, norm_y: u16) -> PhysicalPosition<f64> {
+        let rect = self.present_rect();
+        let px = rect.x + (f64::from(norm_x) / 65535.0) * rect.w.max(1.0);
+        let py = rect.y + (f64::from(norm_y) / 65535.0) * rect.h.max(1.0);
+        PhysicalPosition::new(px, py)
+    }
 }
 
 fn texture_layout_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -1190,6 +1215,16 @@ struct CachedRemoteCursor {
     hotspot_y: u16,
 }
 
+fn scaled_cursor_dims(src: &CachedRemoteCursor, rendered_vid_h: f32, host_h: u32) -> (u16, u16) {
+    let scale = (rendered_vid_h / (host_h.max(1) as f32)).clamp(0.20, 2.0);
+    if (scale - 1.0).abs() < 0.06 {
+        return (src.width.max(1), src.height.max(1));
+    }
+    let dw = ((f32::from(src.width.max(1)) * scale).round() as usize).clamp(12, 128) as u16;
+    let dh = ((f32::from(src.height.max(1)) * scale).round() as usize).clamp(12, 128) as u16;
+    (dw, dh)
+}
+
 /// Resamples an RGBA cursor bitmap proportionally to `(rendered_viewport_height / remote_desktop_height)`
 /// using bilinear filtering so high-DPI 4K host cursors never appear oversized on lower-resolution viewers.
 fn scale_cursor_proportional(
@@ -1211,8 +1246,9 @@ fn scale_cursor_proportional(
 
     let sw = usize::from(src.width.max(1));
     let sh = usize::from(src.height.max(1));
-    let dw = ((sw as f32 * scale).round() as usize).clamp(12, 128);
-    let dh = ((sh as f32 * scale).round() as usize).clamp(12, 128);
+    let (dw_u16, dh_u16) = scaled_cursor_dims(src, rendered_vid_h, host_h);
+    let dw = usize::from(dw_u16);
+    let dh = usize::from(dh_u16);
 
     let mut dst = vec![0u8; dw * dh * 4];
     for dy in 0..dh {
@@ -1267,10 +1303,17 @@ struct ViewportApp {
     action_tx: Option<UnboundedSender<ViewportAction>>,
     last_norm_pos: (u16, u16),
     last_cursor_pos: Option<PhysicalPosition<f64>>,
-    cached_cursor: Option<CachedRemoteCursor>,
-    last_applied_cursor_key: Option<(u64, u16, u16, u16, u16)>,
+    cached_cursor: Option<([u8; 32], CachedRemoteCursor)>,
+    cursor_shape_cache: HashMap<[u8; 32], CachedRemoteCursor>,
+    hw_cursor_cache: HashMap<([u8; 32], u16, u16), CustomCursor>,
+    last_applied_cursor_key: Option<([u8; 32], u16, u16)>,
     /// Whether the local pointer is over the remote picture (not the letterbox bars or outside).
     cursor_in_video: bool,
+    remote_cursor_visible: bool,
+    local_cursor_hidden: bool,
+    window_focused: bool,
+    last_local_move_at: Instant,
+    suppressed_warp_norm: Option<(u16, u16)>,
     /// Bit per `MouseButtonKind` for presses that were forwarded to the Host.
     forwarded_buttons: u8,
     /// Keys `(scan_code, extended)` whose press was forwarded and not yet released.
@@ -1278,15 +1321,6 @@ struct ViewportApp {
     modifiers: ModifiersState,
     /// Pointer-lock game mode toggled by `Ctrl+Alt+Shift+Z`.
     relative_mouse: bool,
-}
-
-fn hash_cursor_bytes(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
 }
 
 fn button_bit(kind: MouseButtonKind) -> u8 {
@@ -1412,27 +1446,53 @@ impl ViewportApp {
     fn show_local_default_cursor(&mut self) {
         self.last_applied_cursor_key = None;
         if let Some(gpu) = &self.gpu {
+            gpu.window.set_cursor_visible(true);
             gpu.window.set_cursor(CursorIcon::Default);
         }
+        self.local_cursor_hidden = false;
     }
 
     fn apply_scaled_cursor(&mut self, event_loop: &ActiveEventLoop) {
         // Over the bars the normal local arrow is shown, so it is obvious the pointer left the remote screen.
-        if !self.cursor_in_video {
+        if !self.cursor_in_video || self.relative_mouse {
             return;
         }
-        let (Some(gpu), Some(cur)) = (&self.gpu, &self.cached_cursor) else {
+        let Some(gpu) = &self.gpu else {
+            return;
+        };
+        if !self.remote_cursor_visible {
+            if !self.local_cursor_hidden {
+                gpu.window.set_cursor_visible(false);
+                self.local_cursor_hidden = true;
+            }
+            return;
+        }
+        if self.local_cursor_hidden {
+            gpu.window.set_cursor_visible(true);
+            self.local_cursor_hidden = false;
+        }
+        let Some((shape_hash, cur)) = &self.cached_cursor else {
             return;
         };
         let host_h = self.initial_h.max(gpu.video_height);
         let rendered_h = gpu.present_rect().h as f32;
-        let (rgba, w, h, hx, hy) = scale_cursor_proportional(cur, rendered_h, host_h);
-        let key = (hash_cursor_bytes(&rgba), w, h, hx, hy);
+        let (dw, dh) = scaled_cursor_dims(cur, rendered_h, host_h);
+        let key = (*shape_hash, dw, dh);
         if self.last_applied_cursor_key == Some(key) {
             return;
         }
+        if let Some(hw) = self.hw_cursor_cache.get(&key) {
+            gpu.window.set_cursor(hw.clone());
+            self.last_applied_cursor_key = Some(key);
+            return;
+        }
+        let (rgba, w, h, hx, hy) = scale_cursor_proportional(cur, rendered_h, host_h);
         if let Ok(src) = CustomCursor::from_rgba(rgba, w, h, hx, hy) {
             let hw_cursor = event_loop.create_custom_cursor(src);
+            if self.hw_cursor_cache.len() >= 32 {
+                self.hw_cursor_cache.clear();
+            }
+            self.hw_cursor_cache.insert(key, hw_cursor.clone());
             gpu.window.set_cursor(hw_cursor);
             self.last_applied_cursor_key = Some(key);
         }
@@ -1548,20 +1608,61 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 self.present_decoded_frame(event_loop, planes);
             }
             ViewportEvent::UpdateCursorShape {
+                shape_hash,
                 rgba,
                 width,
                 height,
                 hotspot_x,
                 hotspot_y,
             } => {
-                self.cached_cursor = Some(CachedRemoteCursor {
+                let entry = CachedRemoteCursor {
                     rgba,
                     width,
                     height,
                     hotspot_x,
                     hotspot_y,
-                });
+                };
+                if self.cursor_shape_cache.len() >= 32 {
+                    self.cursor_shape_cache.clear();
+                }
+                self.cursor_shape_cache.insert(shape_hash, entry.clone());
+                self.cached_cursor = Some((shape_hash, entry));
                 self.apply_scaled_cursor(event_loop);
+            }
+            ViewportEvent::SelectCursorShape { shape_hash } => {
+                if let Some(entry) = self.cursor_shape_cache.get(&shape_hash).cloned() {
+                    self.cached_cursor = Some((shape_hash, entry));
+                    self.apply_scaled_cursor(event_loop);
+                }
+            }
+            ViewportEvent::UpdateCursorPos {
+                norm_x,
+                norm_y,
+                visible,
+            } => {
+                let vis_changed = visible != self.remote_cursor_visible;
+                self.remote_cursor_visible = visible;
+                if vis_changed {
+                    self.apply_scaled_cursor(event_loop);
+                }
+                if visible
+                    && self.window_focused
+                    && self.cursor_in_video
+                    && !self.relative_mouse
+                    && self.forwarded_buttons == 0
+                    && self.last_local_move_at.elapsed() >= Duration::from_millis(220)
+                    && (norm_x.abs_diff(self.last_norm_pos.0) > 256
+                        || norm_y.abs_diff(self.last_norm_pos.1) > 256)
+                {
+                    if let Some(gpu) = &self.gpu {
+                        let target_pos = gpu.map_norm_to_window_pos(norm_x, norm_y);
+                        if gpu.window.set_cursor_position(target_pos).is_ok() {
+                            self.last_cursor_pos = Some(target_pos);
+                            self.last_norm_pos = (norm_x, norm_y);
+                            self.suppressed_warp_norm = Some((norm_x, norm_y));
+                        }
+                    }
+                }
             }
             ViewportEvent::UpdateTitleStats(stats) => {
                 if let Some(gpu) = &self.gpu {
@@ -1587,12 +1688,15 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 event_loop.exit();
             }
             WindowEvent::Focused(false) => {
+                self.window_focused = false;
                 self.release_forwarded_input();
                 if self.relative_mouse {
                     self.set_relative_mouse(event_loop, false);
                 }
+                self.show_local_default_cursor();
             }
             WindowEvent::Focused(true) => {
+                self.window_focused = true;
                 self.sync_cursor_inside_video(event_loop);
             }
             WindowEvent::Resized(new_size) => {
@@ -1681,9 +1785,17 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     return;
                 };
                 let was_inside = self.cursor_in_video;
+                let from_remote_warp = self
+                    .suppressed_warp_norm
+                    .take()
+                    .is_some_and(|(wx, wy)| nx.abs_diff(wx) <= 64 && ny.abs_diff(wy) <= 64);
+                if !from_remote_warp {
+                    self.last_local_move_at = Instant::now();
+                }
                 // Inside the picture: normal move. On the way out (or while dragging over the bars):
                 // pin the remote pointer to the picture edge instead of leaving it short of it.
-                if (inside || was_inside || self.forwarded_buttons != 0)
+                if !from_remote_warp
+                    && (inside || was_inside || self.forwarded_buttons != 0)
                     && (nx, ny) != self.last_norm_pos
                 {
                     self.last_norm_pos = (nx, ny);
@@ -1948,8 +2060,15 @@ pub fn run_viewport_blocking(
         last_norm_pos: (32768, 32768),
         last_cursor_pos: None,
         cached_cursor: None,
+        cursor_shape_cache: HashMap::new(),
+        hw_cursor_cache: HashMap::new(),
         last_applied_cursor_key: None,
         cursor_in_video: false,
+        remote_cursor_visible: true,
+        local_cursor_hidden: false,
+        window_focused: true,
+        last_local_move_at: Instant::now(),
+        suppressed_warp_norm: None,
         forwarded_buttons: 0,
         held_keys: Vec::new(),
         modifiers: ModifiersState::empty(),
