@@ -35,7 +35,7 @@ impl BitstreamDump {
     /// Opens `<AETHER_DUMP_H264>.<side>.h264` when the variable is set, otherwise `None`.
     pub fn from_env(side: &str) -> Option<Self> {
         let prefix = std::env::var_os("AETHER_DUMP_H264")?;
-        let mut path = prefix.into_os_string();
+        let mut path = prefix;
         path.push(format!(".{side}.h264"));
         match Self::create(Path::new(&path)) {
             Ok(dump) => {
