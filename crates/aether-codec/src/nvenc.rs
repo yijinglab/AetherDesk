@@ -21,7 +21,8 @@ use crate::{
         NV_ENC_H264_ENTROPY_CODING_MODE_CABAC, NV_ENC_H264_PROFILE_HIGH_GUID,
         NV_ENC_HEVC_PROFILE_MAIN_GUID, NV_ENC_INITIALIZE_PARAMS_VER, NV_ENC_INPUT_IMAGE,
         NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX, NV_ENC_LOCK_BITSTREAM_VER,
-        NV_ENC_MAP_INPUT_RESOURCE_VER, NV_ENC_MULTI_PASS_DISABLED, NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME,
+        NV_ENC_MAP_INPUT_RESOURCE_VER, NV_ENC_MULTI_PASS_DISABLED,
+        NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME,
         NV_ENC_PARAMS_RC_CBR, NV_ENC_PIC_FLAG_FORCEIDR, NV_ENC_PIC_FLAG_OUTPUT_SPSPPS,
         NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_STRUCT_FRAME, NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR,
         NV_ENC_PIC_TYPE_P, NV_ENC_PRESET_CONFIG_VER, NV_ENC_PRESET_P1_GUID, NV_ENC_RC_PARAMS_VER,
@@ -38,7 +39,7 @@ use windows::{
         Foundation::{FreeLibrary, BOOL, HMODULE},
         Graphics::{
             Direct3D11::{ID3D11Device, ID3D11Multithread, ID3D11Texture2D, D3D11_TEXTURE2D_DESC},
-            Dxgi::{IDXGIDevice, DXGI_FORMAT_NV12},
+            Dxgi::{Common::DXGI_FORMAT_NV12, IDXGIDevice},
         },
         System::LibraryLoader::{GetProcAddress, LoadLibraryW},
     },
@@ -563,7 +564,8 @@ impl NvencEncoder {
             .nv_enc_lock_bitstream
             .ok_or_else(|| "nvEncLockBitstream missing".to_string())?;
 
-        let _lock = D3d11LockGuard::acquire(self.session.multithread.as_ref());
+        let mt = self.session.multithread.clone();
+        let _lock = D3d11LockGuard::acquire(mt.as_ref());
         let registered_handle = self.ensure_registered(nv12_tex)?;
 
         let mut map = NvEncMapInputResource {

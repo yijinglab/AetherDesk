@@ -1017,7 +1017,8 @@ impl ScreenEncoder {
                                 tracing::warn!(
                                     "NVENC Direct encode failed ({err}); falling back to Media Foundation MFT"
                                 );
-                                self.nvenc_failed_device_key = Some(input.device.as_raw() as usize);
+                                self.nvenc_failed_device_key =
+                                    Some(windows::core::Interface::as_raw(&input.device) as usize);
                             } else {
                                 tracing::warn!(
                                     "GPU H.264 encode failed, falling back to CPU OpenH264: {err}"
