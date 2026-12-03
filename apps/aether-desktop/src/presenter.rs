@@ -1,7 +1,9 @@
 use aether_capture::{CapturedDesktopFrame, DesktopCapturer};
 use aether_codec::{ScreenEncoder, DEFAULT_MAX_OUTPUT};
 use aether_input::{ClipboardBridge, InputInjector};
-use aether_media::{packetize_frame_with_fec, AbrController, AbrDecision};
+use aether_media::{
+    packetize_frame_with_fec, AbrController, AbrDecision, DeliveryRate, WindowedMin,
+};
 use aether_net::{HostSession, IncomingDatagram, ViewerSession};
 use aether_proto::{
     normalize_cursor_coord, ControlMessage, CursorPosDatagram, InputEvent, InputOrderer,
@@ -24,6 +26,14 @@ use std::{
 /// for decode jitter and turns any single lost frame into a full pipeline stall.
 const MIN_IN_FLIGHT_FRAMES: u32 = 4;
 const MAX_IN_FLIGHT_FRAMES: u32 = 16;
+/// Standing-queue drain: when a frame's send->ACK time exceeds its 30 s floor by more than
+/// DRAIN_ENTER_US, stop sending new frames until the frames already in flight are acknowledged
+/// (the queue is then empty), and resume once the excess is below DRAIN_EXIT_US.
+const DRAIN_ENTER_US: u32 = 250_000;
+const DRAIN_EXIT_US: u32 = 80_000;
+/// Host-measured ACK delay above this counts as congestion even if the viewer-side delay estimate
+/// missed it. High on purpose: keyframe serialization and decode jitter stay well below it.
+const HOST_QUEUE_BACKSTOP_US: u32 = 150_000;
 /// Stall recovery is derived from the measured send->ACK round trip (3x, clamped 60..400ms) so
 /// low-RTT links recover in ~60ms instead of waiting a fixed 800ms.
 /// Number of skip-MB P-frames emitted after the desktop stops changing to flush 1-2 frame
@@ -83,6 +93,9 @@ struct SharedEncoderState {
     ack_rtt_us: u32,
     /// Windowed minimum of the send->ACK round trip (uncongested loop delay).
     min_ack_rtt_us: u32,
+    /// Excess of the latest send->ACK time over its windowed floor: how long the newest frame sat in
+    /// queues on the path (0 when no measurement yet).
+    ack_queue_us: u32,
     /// Viewer requested HEVC (`ConfigureCodec`).
     hevc: bool,
     /// Largest stream size requested by the Viewer (`ControlMessage::StreamViewport`).
@@ -151,6 +164,7 @@ pub async fn serve_authenticated_peer(
         last_ack_at: Instant::now(),
         ack_rtt_us: 0,
         min_ack_rtt_us: 0,
+        ack_queue_us: 0,
         hevc: false,
         max_output: DEFAULT_MAX_OUTPUT,
     }));
@@ -160,7 +174,7 @@ pub async fn serve_authenticated_peer(
     let conn = session.conn.clone();
     let granted_caps = session.granted_caps;
     let ctrl_tx = Arc::new(tokio::sync::Mutex::new(session.ctrl_tx));
-    let frame_sent_times = Arc::new(Mutex::new(VecDeque::<(u32, Instant)>::with_capacity(64)));
+    let frame_sent_times = Arc::new(Mutex::new(VecDeque::<(u32, Instant, u32)>::with_capacity(64)));
 
     // 0. Two-way text clipboard sync. Local changes are forwarded on BiStream #0 by a small task
     //    because the clipboard thread cannot await the async control-stream lock itself.
@@ -199,6 +213,10 @@ pub async fn serve_authenticated_peer(
     let mut ctrl_rx = session.ctrl_rx;
     let ctrl_task = tokio::spawn(async move {
         let mut abr = AbrController::new(8_000, 30);
+        // 30 s floor of the send->ACK time and the acknowledged-bytes rate (see aether_media::windowed).
+        let ack_epoch = Instant::now();
+        let mut ack_rtt_floor = WindowedMin::new(Duration::from_secs(30), Duration::from_millis(500));
+        let mut delivery = DeliveryRate::new(Duration::from_millis(600));
         while !stop_ctrl.load(Ordering::Relaxed) {
             let Ok(msg) = HostSession::recv_control(&mut ctrl_rx).await else {
                 break;
@@ -213,11 +231,13 @@ pub async fn serve_authenticated_peer(
                     let measured_rtt_us = {
                         let mut times = sent_times_ctrl.lock();
                         let mut rtt = 0u32;
-                        while let Some(&(seq, ts)) = times.front() {
+                        let acked_at = Instant::now();
+                        while let Some(&(seq, ts, bytes)) = times.front() {
                             if seq <= highest_frame_seq {
                                 if seq == highest_frame_seq {
                                     rtt = ts.elapsed().as_micros() as u32;
                                 }
+                                delivery.on_acked(acked_at, bytes);
                                 times.pop_front();
                             } else {
                                 break;
@@ -237,9 +257,32 @@ pub async fn serve_authenticated_peer(
                     if backlog_ctrl.swap(false, Ordering::Relaxed) {
                         abr.note_sender_backlog();
                     }
+                    // Floor of the send->ACK time over 30 s (a real sliding minimum, so a standing
+                    // queue is never absorbed into the baseline) and the excess over it.
+                    let (ack_floor_us, ack_queue_us) = if measured_rtt_us > 0 {
+                        let now_us = ack_epoch.elapsed().as_micros() as u64;
+                        let floor = ack_rtt_floor
+                            .update(now_us, i64::from(measured_rtt_us))
+                            .max(0) as u32;
+                        (floor, measured_rtt_us.saturating_sub(floor))
+                    } else {
+                        (0, 0)
+                    };
+                    // Measured link capacity: steers a congested encoder straight to what the path
+                    // actually delivers instead of walking down in fixed steps.
+                    if let Some(kbps) = delivery.kbps(Instant::now()) {
+                        abr.note_delivery_rate(kbps);
+                    }
+                    // The viewer's one-way estimate is the primary signal; the host-measured ACK
+                    // delay is a backstop for a deep queue it might miss.
+                    let host_queue_us = if ack_queue_us > HOST_QUEUE_BACKSTOP_US {
+                        ack_queue_us
+                    } else {
+                        0
+                    };
                     let decision = abr.on_path_sample(
                         loss_rate_permille,
-                        queuing_delay_us,
+                        queuing_delay_us.max(host_queue_us),
                         transport_rtt_us,
                         is_direct,
                     );
@@ -255,17 +298,11 @@ pub async fn serve_authenticated_peer(
                                 .saturating_add(measured_rtt_us)
                                 / 8
                         };
-                        // Windowed minimum with slow upward drift: the credit window must be sized
-                        // from the uncongested round trip, otherwise queueing inflates the RTT,
-                        // the window grows, and more frames queue (positive feedback).
-                        guard.min_ack_rtt_us = if guard.min_ack_rtt_us == 0
-                            || measured_rtt_us < guard.min_ack_rtt_us
-                        {
-                            measured_rtt_us
-                        } else {
-                            guard.min_ack_rtt_us
-                                + ((measured_rtt_us - guard.min_ack_rtt_us) / 256).min(200)
-                        };
+                        // The credit window is sized from the uncongested round trip (30 s sliding
+                        // minimum); sizing it from the inflated RTT lets queueing grow the window,
+                        // which queues more frames (positive feedback).
+                        guard.min_ack_rtt_us = ack_floor_us;
+                        guard.ack_queue_us = ack_queue_us;
                     }
                     if highest_frame_seq > guard.highest_acked_seq {
                         guard.highest_acked_seq = highest_frame_seq;
@@ -730,10 +767,17 @@ pub async fn serve_authenticated_peer(
             let mut backlog_events: u32 = 0;
             // When the local queue first went over budget in the current episode.
             let mut backlog_since: Option<Instant> = None;
+            // Standing-queue drain mode (see DRAIN_ENTER_US).
+            let mut draining = false;
             // While set and in the future, the encoder's QP ceiling is released so it can obey a
             // reduced bitrate on a congested link.
             let mut qp_cap_released_until: Option<Instant> = None;
             let mut host_pipeline_ewma_us: u32 = 0;
+
+            // Live values for the HUD label (plain atomics: this closure is called from places where
+            // the shared-state lock may already be held).
+            let hud_target_kbps = AtomicU32::new(0);
+            let hud_queue_ms = AtomicU32::new(0);
 
             let maybe_send_telemetry = |last_telemetry_at: &mut Instant,
                                         encoded_count: &mut u32,
@@ -745,13 +789,25 @@ pub async fn serve_authenticated_peer(
                 if last_telemetry_at.elapsed() < Duration::from_secs(1) {
                     return;
                 }
+                // The HUD shows the live ABR target and the host-measured queue on the path next to
+                // the encoder name, so a slow or bloated link is visible without log access.
+                let status = format!(
+                    "{:.1}Mbps q{}ms",
+                    f64::from(hud_target_kbps.load(Ordering::Relaxed)) / 1000.0,
+                    hud_queue_ms.load(Ordering::Relaxed)
+                );
+                let encoder_label = if reported_backend.is_empty() {
+                    status
+                } else {
+                    format!("{reported_backend} | {status}")
+                };
                 let msg = ControlMessage::HostTelemetry {
                     encode_latency_us: encode_latency_ewma_us,
                     encoded_fps: (*encoded_count).min(u32::from(u16::MAX)) as u16,
                     local_drops: (local_drop_count + u64::from(backlog_events))
                         .min(u64::from(u32::MAX)) as u32,
                     host_pipeline_us: host_pipeline_ewma_us,
-                    encoder_label: reported_backend.to_string(),
+                    encoder_label,
                 };
                 *encoded_count = 0;
                 *last_telemetry_at = Instant::now();
@@ -765,6 +821,8 @@ pub async fn serve_authenticated_peer(
 
             while !stop_enc.load(Ordering::Relaxed) && conn_enc.close_reason().is_none() {
                 let state_snap = *shared_cfg.lock();
+                hud_target_kbps.store(state_snap.decision.target_bitrate_kbps, Ordering::Relaxed);
+                hud_queue_ms.store(state_snap.ack_queue_us / 1000, Ordering::Relaxed);
                 let min_interval = Duration::from_micros(
                     1_000_000 / u64::from(state_snap.decision.max_fps.max(15)),
                 );
@@ -807,12 +865,29 @@ pub async fn serve_authenticated_peer(
                         .unwrap_or(20_000)
                 };
                 let rtt_secs = (ack_rtt_us as f32 / 1_000_000.0).clamp(0.004, 0.5);
-                let max_in_flight = ((f32::from(state_snap.decision.max_fps.max(15)) * rtt_secs)
-                    .ceil() as u32
-                    + 2)
-                .clamp(MIN_IN_FLIGHT_FRAMES, MAX_IN_FLIGHT_FRAMES);
+                // Standing queue on the path (the newest ACK took far longer than its 30 s floor):
+                // hold new frames back until everything in flight is acknowledged. The queue is
+                // then empty, so latency returns to the floor within about one queue-drain time
+                // instead of staying at seconds. Hysteresis avoids flapping around the threshold.
+                if draining {
+                    if state_snap.ack_queue_us < DRAIN_EXIT_US {
+                        draining = false;
+                    }
+                } else if state_snap.ack_queue_us > DRAIN_ENTER_US {
+                    draining = true;
+                }
+                let max_in_flight = if draining {
+                    1
+                } else {
+                    ((f32::from(state_snap.decision.max_fps.max(15)) * rtt_secs).ceil() as u32 + 2)
+                        .clamp(MIN_IN_FLIGHT_FRAMES, MAX_IN_FLIGHT_FRAMES)
+                };
+                // ACKs of in-flight frames legitimately take as long as the queue is deep, so the
+                // stall timeout grows with it; otherwise a deep queue would be mistaken for a dead
+                // link and answered with a (huge) forced keyframe.
                 let stall_timeout = Duration::from_micros(u64::from(ack_rtt_us.max(4_000)) * 3)
-                    .clamp(Duration::from_millis(60), Duration::from_millis(400));
+                    .clamp(Duration::from_millis(60), Duration::from_millis(400))
+                    + Duration::from_micros(u64::from(state_snap.ack_queue_us) * 2);
                 let sent_seq = frame_seq.saturating_sub(1);
                 let in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
                 if in_flight >= max_in_flight {
@@ -1101,7 +1176,7 @@ pub async fn serve_authenticated_peer(
                     if times.len() >= 64 {
                         times.pop_front();
                     }
-                    times.push_back((seq, last_frame_sent));
+                    times.push_back((seq, last_frame_sent, encoded.payload.len() as u32));
                 }
 
                 // All video, keyframes included, is sent as datagrams + FEC (see the note at the

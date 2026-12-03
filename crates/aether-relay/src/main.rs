@@ -17,7 +17,7 @@ struct Args {
     queue_depth: usize,
 
     /// Linux TCP_NOTSENT_LOWAT byte ceiling to prevent kernel send-queue bloat (0 = kernel default)
-    #[arg(long, env = "AETHER_RELAY_TCP_NOTSENT_LOWAT", default_value_t = 131_072)]
+    #[arg(long, env = "AETHER_RELAY_TCP_NOTSENT_LOWAT", default_value_t = 32_768)]
     tcp_notsent_lowat: u32,
 
     /// Fixed SO_RCVBUF/SO_SNDBUF size in KiB (0 = preserve OS dynamic BBR TCP autotuning)

@@ -1,10 +1,18 @@
 use crate::packetizer::MediaError;
+use crate::windowed::WindowedMin;
 use aether_proto::{
     VideoShardHeader, FLAG_KEYFRAME, FLAG_PARITY, FLAG_SYNTHETIC, FLAG_YUV444, VIDEO_HEADER_LEN,
 };
 use bytes::{Bytes, BytesMut};
 use reed_solomon_simd::ReedSolomonDecoder;
 use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// How long a one-way-delay floor is remembered. Long enough that a standing queue cannot be mistaken
+/// for the path's propagation delay, short enough to follow real route changes and clock drift
+/// (50 ppm of drift is ~1.5 ms over 30 s).
+const DELAY_FLOOR_WINDOW: Duration = Duration::from_secs(30);
+const DELAY_FLOOR_BUCKET: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct ReassembledFrame {
@@ -43,7 +51,11 @@ pub struct FrameReassembler {
     slots: BTreeMap<u32, AssemblySlot>,
     expected_shards_window: u64,
     missing_shards_window: u64,
-    min_one_way_delta_us: Option<i64>,
+    /// Sliding-window minimum of local arrival - capture timestamp (propagation floor).
+    one_way_floor: WindowedMin,
+    /// Last local timestamp seen, to unwrap the 32-bit microsecond clock into a monotonic u64.
+    last_now_us: Option<u32>,
+    now_unwrapped_us: u64,
     /// Minimum queuing delay observed since the last stats snapshot. Using the minimum instead of
     /// the most recent sample keeps a single stale-timestamp frame (idle flush / re-encode) from
     /// poisoning a whole second of ABR feedback.
@@ -58,32 +70,31 @@ impl FrameReassembler {
             slots: BTreeMap::new(),
             expected_shards_window: 0,
             missing_shards_window: 0,
-            min_one_way_delta_us: None,
+            one_way_floor: WindowedMin::new(DELAY_FLOOR_WINDOW, DELAY_FLOOR_BUCKET),
+            last_now_us: None,
+            now_unwrapped_us: 0,
             min_queuing_delay_us: None,
         }
     }
 
     pub fn update_arrival_clock(&mut self, local_now_us: u32, capture_ts_us: u32) {
-        let delta = i64::from(local_now_us.wrapping_sub(capture_ts_us) as i32);
-        let base = match self.min_one_way_delta_us {
-            Some(prev_min) => {
-                if delta < prev_min {
-                    delta
-                } else {
-                    // Slowly adapt baseline upward to account for clock drift
-                    prev_min + ((delta - prev_min) >> 10)
-                }
-            }
-            None => delta,
+        // `local_now_us` wraps every ~71 minutes; unwrap it so the window clock is monotonic.
+        self.now_unwrapped_us = match self.last_now_us {
+            Some(prev) => self
+                .now_unwrapped_us
+                .saturating_add(u64::from(local_now_us.wrapping_sub(prev))),
+            None => u64::from(local_now_us),
         };
-        self.min_one_way_delta_us = Some(base);
-        let queuing = (delta - base).max(0) as u32;
+        self.last_now_us = Some(local_now_us);
+
+        let delta = i64::from(local_now_us.wrapping_sub(capture_ts_us) as i32);
+        let floor = self.one_way_floor.update(self.now_unwrapped_us, delta);
+        let queuing = (delta - floor).max(0) as u32;
         self.min_queuing_delay_us = Some(match self.min_queuing_delay_us {
             Some(prev) => prev.min(queuing),
             None => queuing,
         });
     }
-
     pub fn snapshot_and_decay_stats(&mut self) -> ReceiverStatsSnapshot {
         let loss_permille = if self.expected_shards_window == 0 {
             0
@@ -249,5 +260,48 @@ impl FrameReassembler {
                 self.slots.remove(&oldest_seq);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_standing_queue_is_not_absorbed_into_the_baseline() {
+        let mut r = FrameReassembler::new(4);
+        let mut now_us: u32 = 1_000_000;
+        // 5 s on a clean path: one-way delay 40 ms at 20 fps.
+        for _ in 0..100 {
+            now_us += 50_000;
+            r.update_arrival_clock(now_us, now_us - 40_000);
+        }
+        r.snapshot_and_decay_stats();
+        // Then 25 s of a standing 1.3 s queue. The old drifting baseline climbed ~1.3 ms per frame
+        // and had absorbed most of it by now; the windowed floor must still report it.
+        let mut last = 0;
+        for i in 0..500u32 {
+            now_us += 50_000;
+            r.update_arrival_clock(now_us, now_us - 1_340_000);
+            if i % 20 == 19 {
+                last = r.snapshot_and_decay_stats().estimated_queuing_delay_us;
+            }
+        }
+        assert!(last > 1_200_000, "standing queue reported as only {last} us");
+    }
+
+    #[test]
+    fn test_queuing_delay_survives_the_32bit_clock_wrap() {
+        let mut r = FrameReassembler::new(4);
+        let mut now_us: u32 = u32::MAX - 1_000_000;
+        let mut worst = 0;
+        for i in 0..80u32 {
+            now_us = now_us.wrapping_add(50_000);
+            r.update_arrival_clock(now_us, now_us.wrapping_sub(40_000));
+            if i % 10 == 9 {
+                worst = worst.max(r.snapshot_and_decay_stats().estimated_queuing_delay_us);
+            }
+        }
+        assert_eq!(worst, 0, "a clean path reported queuing delay across the wrap");
     }
 }

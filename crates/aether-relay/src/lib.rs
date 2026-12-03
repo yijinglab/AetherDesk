@@ -53,6 +53,12 @@ const PING_INTERVAL: Duration = Duration::from_secs(15);
 const PONG_TIMEOUT: Duration = Duration::from_secs(10);
 const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest a forwarded packet may wait in a client's outbound queue before it is dropped at the
+/// head. The queue holds QUIC packets of a real-time video stream: a packet that sat for seconds
+/// behind a slow link is worthless on arrival, and keeping it only delays the fresh ones (the
+/// bufferbloat that showed up as multi-second latency). Dropping early is also the loss signal
+/// that lets the sender's congestion control find the link rate.
+const MAX_QUEUE_SOJOURN: Duration = Duration::from_millis(120);
 const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Tunable configuration for the zero-copy relay server.
@@ -71,7 +77,7 @@ impl Default for RelayServerConfig {
         Self {
             http_bind: "0.0.0.0:3340".parse().expect("valid default bind"),
             queue_depth: 512,
-            tcp_notsent_lowat: 131_072,
+            tcp_notsent_lowat: 32_768,
             socket_buf_kb: 0,
             qad_enabled: true,
             qad_bind: None,
@@ -110,7 +116,7 @@ struct ClientHandle {
     conn_id: u64,
     active: Arc<AtomicBool>,
     proto: RelayProtoVersion,
-    data_tx: mpsc::Sender<Bytes>,
+    data_tx: mpsc::Sender<(Instant, Bytes)>,
     ctrl_tx: mpsc::Sender<Bytes>,
     cancelled: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
@@ -126,7 +132,7 @@ impl ClientHandle {
 
     #[inline]
     fn try_send_data(&self, wire: Bytes) -> bool {
-        self.data_tx.try_send(wire).is_ok()
+        self.data_tx.try_send((Instant::now(), wire)).is_ok()
     }
 
     #[inline]
@@ -1145,7 +1151,7 @@ fn handle_reassembled_binary(
 async fn run_writer_loop(
     mut writer: OwnedWriteHalf,
     conn_id: u64,
-    mut data_rx: mpsc::Receiver<Bytes>,
+    mut data_rx: mpsc::Receiver<(Instant, Bytes)>,
     mut ctrl_rx: mpsc::Receiver<Bytes>,
     epoch: Instant,
     last_rx_ms: Arc<AtomicU64>,
@@ -1172,7 +1178,7 @@ async fn run_writer_loop(
                 None => break,
             },
             data = data_rx.recv() => match data {
-                Some(b) => Some(b),
+                Some((queued_at, b)) => drop_if_stale(queued_at, b),
                 None => break,
             },
             _ = keepalive_tick.tick() => {
@@ -1213,9 +1219,11 @@ async fn run_writer_loop(
             if let Ok(msg) = ctrl_rx.try_recv() {
                 total_bytes += msg.len();
                 batch.push(msg);
-            } else if let Ok(msg) = data_rx.try_recv() {
-                total_bytes += msg.len();
-                batch.push(msg);
+            } else if let Ok((queued_at, msg)) = data_rx.try_recv() {
+                if let Some(msg) = drop_if_stale(queued_at, msg) {
+                    total_bytes += msg.len();
+                    batch.push(msg);
+                }
             } else {
                 break;
             }
@@ -1237,6 +1245,16 @@ async fn run_writer_loop(
 
     cancelled.store(true, Ordering::Release);
     cancel_notify.notify_waiters();
+}
+
+/// Head-drop for packets that waited longer than [`MAX_QUEUE_SOJOURN`] in a client's queue.
+#[inline]
+fn drop_if_stale(queued_at: Instant, wire: Bytes) -> Option<Bytes> {
+    if queued_at.elapsed() > MAX_QUEUE_SOJOURN {
+        None
+    } else {
+        Some(wire)
+    }
 }
 
 async fn write_all_vectored_batch(
