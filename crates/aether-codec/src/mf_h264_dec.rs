@@ -7,7 +7,8 @@
 //! without per-pixel CPU deinterleaving.
 
 use crate::{
-    mf_h264::ensure_media_foundation, ChromaMode, DecodedYuvPlanes, VideoCodec,
+    mf_h264::ensure_media_foundation, nv12_layout::plan_nv12_copy, ChromaMode, DecodedYuvPlanes,
+    VideoCodec,
 };
 use std::{mem::ManuallyDrop, sync::OnceLock};
 use windows::{
@@ -405,10 +406,13 @@ impl MfH264Decoder {
         let buffer = sample
             .GetBufferByIndex(0)
             .map_err(|e| hr_err("GetBufferByIndex", e))?;
-        let coded_w = self.coded.0.max(width);
-        let coded_h = self.coded.1.max(height);
-        let w = (width.min(coded_w) & !1) as usize;
-        let h = (height.min(coded_h) & !1) as usize;
+        // Size of the picture the decoder actually produced. The packet header carries the size the
+        // Host *announced*, and the two differ for the output that is still in flight when the
+        // stream is resized: the decoder then hands back a picture of the previous size while the
+        // header already names the new one. Trusting the header there read past the surface
+        // (`range end index .. out of range`), so the decoder-reported size always wins.
+        let coded_w = if self.coded.0 > 0 { self.coded.0 } else { width };
+        let coded_h = if self.coded.1 > 0 { self.coded.1 } else { height };
 
         // Prefer IMF2DBuffer2::Lock2DSize(Read) so Unlock2D never writes CPU memory back to VRAM.
         let mut base: *mut u8 = std::ptr::null_mut();
@@ -440,9 +444,20 @@ impl MfH264Decoder {
                 .map_err(|e| hr_err("output Lock", e))?;
             pitch = coded_w as i32;
         }
+        let unlock = || {
+            if locked_2d {
+                if let Some(ref b2d2) = two_d2 {
+                    let _ = b2d2.Unlock2D();
+                } else if let Some(ref b2d) = two_d {
+                    let _ = b2d.Unlock2D();
+                }
+            } else {
+                let _ = buffer.Unlock();
+            }
+        };
 
         let pitch = pitch as usize;
-        let surface_h = if locked_2d {
+        let surface_rows = if locked_2d {
             match self.cached_surface_height {
                 Some(cached) => cached,
                 None => {
@@ -451,18 +466,28 @@ impl MfH264Decoder {
                     h_surf
                 }
             }
-            .max(h as u32)
         } else {
             coded_h
         } as usize;
-        let total_needed = pitch * surface_h + pitch * (surface_h / 2);
-        if !locked_2d && (contiguous_len as usize) < total_needed {
-            let _ = buffer.Unlock();
+        // Every byte range read below must lie inside the mapped surface (bounds are unit-tested in
+        // `nv12_layout`); a mismatch becomes a decode error, which makes the viewer ask for a
+        // keyframe, instead of a panic that ends the session.
+        let plan = match plan_nv12_copy((width, height), self.coded, pitch, surface_rows) {
+            Ok(plan) => plan,
+            Err(err) => {
+                unlock();
+                return Err(err);
+            }
+        };
+        if !locked_2d && (contiguous_len as usize) < plan.total {
+            unlock();
             return Err(format!(
-                "decoded buffer too small ({contiguous_len} < {total_needed})"
+                "decoded buffer too small ({contiguous_len} < {})",
+                plan.total
             ));
         }
-
+        let (w, h, uv_base, total_needed) = (plan.width, plan.height, plan.uv_base, plan.total);
+        let ch = h / 2;
         let src = std::slice::from_raw_parts(base, total_needed);
         let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
             width: 0,
@@ -484,8 +509,6 @@ impl MfH264Decoder {
         }
 
         // Interleaved UV rows: `(h / 2)` lines, each `w` bytes (`(w / 2)` `[U, V]` pairs).
-        let ch = h / 2;
-        let uv_base = pitch * surface_h;
         out.u_plane.resize(w * ch, 0);
         if pitch == w {
             out.u_plane.copy_from_slice(&src[uv_base..uv_base + w * ch]);
@@ -496,16 +519,7 @@ impl MfH264Decoder {
                     .copy_from_slice(&src[row_start..row_start + w]);
             }
         }
-
-        if locked_2d {
-            if let Some(ref b2d2) = two_d2 {
-                let _ = b2d2.Unlock2D();
-            } else if let Some(ref b2d) = two_d {
-                let _ = b2d.Unlock2D();
-            }
-        } else {
-            let _ = buffer.Unlock();
-        }
+        unlock();
 
         out.width = w as u32;
         out.height = h as u32;

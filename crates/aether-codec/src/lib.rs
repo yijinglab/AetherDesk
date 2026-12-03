@@ -13,6 +13,7 @@ mod d3d11_csc;
 mod mf_h264;
 #[cfg(target_os = "windows")]
 mod mf_h264_dec;
+pub mod nv12_layout;
 pub mod rate_plan;
 #[cfg(target_os = "windows")]
 mod nvenc;

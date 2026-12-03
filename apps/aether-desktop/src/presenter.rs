@@ -789,8 +789,9 @@ pub async fn serve_authenticated_peer(
                 if last_telemetry_at.elapsed() < Duration::from_secs(1) {
                     return;
                 }
-                // The HUD shows the live ABR target and the host-measured queue on the path next to
-                // the encoder name, so a slow or bloated link is visible without log access.
+                // The HUD shows the live ABR target and the host-measured queue on the path in front of
+                // the encoder name (the window title is cut off at the end), so a slow or bloated link
+                // is visible without log access.
                 let status = format!(
                     "{:.1}Mbps q{}ms",
                     f64::from(hud_target_kbps.load(Ordering::Relaxed)) / 1000.0,
@@ -799,7 +800,7 @@ pub async fn serve_authenticated_peer(
                 let encoder_label = if reported_backend.is_empty() {
                     status
                 } else {
-                    format!("{reported_backend} | {status}")
+                    format!("{status} | {reported_backend}")
                 };
                 let msg = ControlMessage::HostTelemetry {
                     encode_latency_us: encode_latency_ewma_us,

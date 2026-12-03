@@ -94,19 +94,35 @@ pub fn spawn_remote_viewer_process(
             Ok(out) => {
                 let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 let lines: Vec<&str> = err_txt.lines().collect();
-                let summary_line = lines
+                // A panic prints `thread '..' panicked at <file>:<line>:<col>:` and the message on the
+                // next line. Keep both: the message alone does not say where to look.
+                let panic_summary = lines
                     .iter()
                     .position(|l| l.contains("panicked at"))
-                    .and_then(|i| lines.get(i + 1).copied())
+                    .and_then(|i| {
+                        let message = lines.get(i + 1).copied()?.trim();
+                        let location = lines[i]
+                            .split("panicked at ")
+                            .nth(1)
+                            .map(|s| s.trim().trim_end_matches(':'))
+                            .unwrap_or_default();
+                        Some(if location.is_empty() {
+                            message.to_string()
+                        } else {
+                            format!("{message} @ {location}")
+                        })
+                    });
+                let summary_line = panic_summary
                     .or_else(|| {
                         lines
                             .iter()
                             .rev()
                             .copied()
                             .find(|l| !l.trim().is_empty() && !l.starts_with("note:"))
+                            .map(str::to_string)
                     })
-                    .unwrap_or("viewer exited with error");
-                let summary: String = summary_line.trim().chars().take(160).collect();
+                    .unwrap_or_else(|| "viewer exited with error".to_string());
+                let summary: String = summary_line.trim().chars().take(220).collect();
                 on_status(format!("Session error: {summary}"));
             }
             Err(err) => {
