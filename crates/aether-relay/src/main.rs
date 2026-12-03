@@ -23,6 +23,14 @@ struct Args {
     /// Fixed SO_RCVBUF/SO_SNDBUF size in KiB (0 = preserve OS dynamic BBR TCP autotuning)
     #[arg(long, env = "AETHER_RELAY_SOCKET_BUF_KB", default_value_t = 0)]
     socket_buf_kb: usize,
+
+    /// Optional UDP bind address for QUIC Address Discovery (defaults to HTTP IP/port over UDP)
+    #[arg(long, env = "AETHER_RELAY_QAD_BIND")]
+    qad_bind: Option<SocketAddr>,
+
+    /// Disable the embedded QUIC Address Discovery (QAD) UDP listener
+    #[arg(long, env = "AETHER_RELAY_NO_QAD", default_value_t = false)]
+    no_qad: bool,
 }
 
 async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
@@ -57,6 +65,8 @@ async fn main() -> anyhow::Result<()> {
         queue_depth: args.queue_depth,
         tcp_notsent_lowat: args.tcp_notsent_lowat,
         socket_buf_kb: args.socket_buf_kb,
+        qad_enabled: !args.no_qad,
+        qad_bind: args.qad_bind,
     };
 
     let server = RelayServer::spawn(cfg.clone()).await?;
@@ -67,6 +77,13 @@ async fn main() -> anyhow::Result<()> {
         cfg.tcp_notsent_lowat,
         cfg.socket_buf_kb,
     );
+    if let (Some(qad_addr), Some(cert_hash)) = (server.qad_addr(), server.qad_cert_blake3_hex()) {
+        tracing::info!(
+            "AetherDesk QAD UDP discovery listening on udp://{} (cert_blake3={:.16}..)",
+            qad_addr,
+            cert_hash,
+        );
+    }
 
     wait_for_shutdown_signal().await?;
     tracing::info!("Shutting down aether-relay...");

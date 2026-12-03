@@ -1,0 +1,644 @@
+//! Zero-copy Direct NVENC hardware encoder (`nvEncodeAPI64.dll` over `ID3D11Device`).
+//!
+//! Dynamically loads NVIDIA's driver-bundled `nvEncodeAPI64.dll` at runtime (no proprietary SDK
+//! headers or DLLs are linked or redistributed), verifies the capture D3D11 adapter belongs to
+//! NVIDIA (`VendorId == 0x10DE`), and encodes GPU `NV12` `ID3D11Texture2D` surfaces directly via
+//! `NV_ENC_PRESET_P1_GUID` + `NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY` with zero lookahead and zero
+//! frame reordering (`~1.0–1.5 ms` at 1080p vs `~100 ms` on Media Foundation async MFTs).
+
+use crate::{
+    nvenc_ffi::{
+        NvEncConfig, NvEncConfigH264VuiParameters, NvEncCreateBitstreamBuffer,
+        NvEncInitializeParams, NvEncLockBitstream, NvEncMapInputResource,
+        NvEncOpenEncodeSessionExParams, NvEncPicParams, NvEncPresetConfig,
+        NvEncReconfigureParams, NvEncRegisterResource, NvEncodeApiFunctionList, NvGuid,
+        NvencStatus, PfnNvEncodeAPICreateInstance, PfnNvEncodeAPIGetMaxSupportedVersion,
+        NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION, NVENCAPI_VERSION,
+        NVENC_INFINITE_GOPLENGTH, NV_ENCODE_API_FUNCTION_LIST_VER, NV_ENC_BUFFER_FORMAT_NV12,
+        NV_ENC_BUFFER_FORMAT_UNDEFINED, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID,
+        NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER, NV_ENC_DEVICE_TYPE_DIRECTX,
+        NV_ENC_ERR_NEED_MORE_INPUT, NV_ENC_H264_ADAPTIVE_TRANSFORM_ENABLE,
+        NV_ENC_H264_ENTROPY_CODING_MODE_CABAC, NV_ENC_H264_PROFILE_HIGH_GUID,
+        NV_ENC_HEVC_PROFILE_MAIN_GUID, NV_ENC_INITIALIZE_PARAMS_VER, NV_ENC_INPUT_IMAGE,
+        NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX, NV_ENC_LOCK_BITSTREAM_VER,
+        NV_ENC_MAP_INPUT_RESOURCE_VER, NV_ENC_MULTI_PASS_DISABLED, NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME,
+        NV_ENC_PARAMS_RC_CBR, NV_ENC_PIC_FLAG_FORCEIDR, NV_ENC_PIC_FLAG_OUTPUT_SPSPPS,
+        NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_STRUCT_FRAME, NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR,
+        NV_ENC_PIC_TYPE_P, NV_ENC_PRESET_CONFIG_VER, NV_ENC_PRESET_P1_GUID, NV_ENC_RC_PARAMS_VER,
+        NV_ENC_RECONFIGURE_PARAMS_VER, NV_ENC_REGISTER_RESOURCE_VER, NV_ENC_SUCCESS,
+        NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+    },
+    VideoCodec,
+};
+use core::ffi::{c_void, CStr};
+use std::collections::HashMap;
+use windows::{
+    core::{s, w, Interface},
+    Win32::{
+        Foundation::{FreeLibrary, BOOL, HMODULE},
+        Graphics::{
+            Direct3D11::{ID3D11Device, ID3D11Multithread, ID3D11Texture2D, D3D11_TEXTURE2D_DESC},
+            Dxgi::{IDXGIDevice, DXGI_FORMAT_NV12},
+        },
+        System::LibraryLoader::{GetProcAddress, LoadLibraryW},
+    },
+};
+
+const NVIDIA_PCI_VENDOR_ID: u32 = 0x10DE;
+
+struct D3d11LockGuard<'a>(Option<&'a ID3D11Multithread>);
+
+impl<'a> D3d11LockGuard<'a> {
+    fn acquire(mt: Option<&'a ID3D11Multithread>) -> Self {
+        if let Some(lock) = mt {
+            unsafe {
+                lock.Enter();
+            }
+        }
+        Self(mt)
+    }
+}
+
+impl Drop for D3d11LockGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(lock) = self.0 {
+            unsafe {
+                lock.Leave();
+            }
+        }
+    }
+}
+
+struct MappedInputGuard<'a> {
+    session: &'a NvencSession,
+    mapped: *mut c_void,
+}
+
+impl Drop for MappedInputGuard<'_> {
+    fn drop(&mut self) {
+        if !self.mapped.is_null() {
+            if let Some(unmap) = self.session.fns.nv_enc_unmap_input_resource {
+                unsafe {
+                    let _ = unmap(self.session.encoder, self.mapped);
+                }
+            }
+        }
+    }
+}
+
+struct BitstreamLockGuard<'a> {
+    session: &'a NvencSession,
+    bitstream: *mut c_void,
+}
+
+impl Drop for BitstreamLockGuard<'_> {
+    fn drop(&mut self) {
+        if !self.bitstream.is_null() {
+            if let Some(unlock) = self.session.fns.nv_enc_unlock_bitstream {
+                unsafe {
+                    let _ = unlock(self.session.encoder, self.bitstream);
+                }
+            }
+        }
+    }
+}
+
+struct NvencSession {
+    dll: HMODULE,
+    fns: NvEncodeApiFunctionList,
+    encoder: *mut c_void,
+    bitstream_buf: *mut c_void,
+    registered: HashMap<usize, (ID3D11Texture2D, *mut c_void)>,
+    multithread: Option<ID3D11Multithread>,
+    _device: ID3D11Device,
+}
+
+impl NvencSession {
+    fn nvenc_err(&self, ctx: &str, status: NvencStatus) -> String {
+        let detail = if !self.encoder.is_null() {
+            if let Some(get_err) = self.fns.nv_enc_get_last_error_string {
+                let ptr = unsafe { get_err(self.encoder) };
+                if !ptr.is_null() {
+                    let msg = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+                    if !msg.is_empty() {
+                        return format!("{ctx}: status {status} ({msg})");
+                    }
+                }
+            }
+            String::new()
+        } else {
+            String::new()
+        };
+        let _ = detail;
+        format!("{ctx}: status {status}")
+    }
+}
+
+impl Drop for NvencSession {
+    fn drop(&mut self) {
+        let _lock = D3d11LockGuard::acquire(self.multithread.as_ref());
+        if !self.encoder.is_null() {
+            if let Some(unreg) = self.fns.nv_enc_unregister_resource {
+                for (_, (tex, handle)) in self.registered.drain() {
+                    if !handle.is_null() {
+                        unsafe {
+                            let _ = unreg(self.encoder, handle);
+                        }
+                    }
+                    drop(tex);
+                }
+            } else {
+                self.registered.clear();
+            }
+
+            if !self.bitstream_buf.is_null() {
+                if let Some(destroy_bs) = self.fns.nv_enc_destroy_bitstream_buffer {
+                    unsafe {
+                        let _ = destroy_bs(self.encoder, self.bitstream_buf);
+                    }
+                }
+                self.bitstream_buf = core::ptr::null_mut();
+            }
+
+            if let Some(destroy_enc) = self.fns.nv_enc_destroy_encoder {
+                unsafe {
+                    let _ = destroy_enc(self.encoder);
+                }
+            }
+            self.encoder = core::ptr::null_mut();
+        } else {
+            self.registered.clear();
+        }
+        drop(_lock);
+
+        if !self.dll.is_invalid() {
+            unsafe {
+                let _ = FreeLibrary(self.dll);
+            }
+        }
+    }
+}
+
+fn single_frame_vbv_bits(bitrate_bps: u32, fps: u32) -> u32 {
+    let per_frame = u64::from(bitrate_bps) / u64::from(fps.max(1));
+    // 1.5x single-frame VBV keeps keyframes crisp while bounding P-frame bursts tightly.
+    ((per_frame * 3) / 2).clamp(256 * 1024, 16 * 1024 * 1024) as u32
+}
+
+fn set_bt709_vui(vui: &mut NvEncConfigH264VuiParameters) {
+    vui.video_signal_type_present_flag = 1;
+    vui.video_format = 5; // Unspecified
+    vui.video_full_range_flag = 0; // Studio range 16..235 matches D3D11VideoProcessor
+    vui.colour_description_present_flag = 1;
+    vui.colour_primaries = 1; // BT.709
+    vui.transfer_characteristics = 1; // BT.709
+    vui.colour_matrix = 1; // BT.709
+}
+
+fn configure_low_latency_config(
+    cfg: &mut NvEncConfig,
+    codec: VideoCodec,
+    bitrate_bps: u32,
+    fps: u32,
+    idr_scale: u8,
+) {
+    cfg.version = NV_ENC_CONFIG_VER;
+    cfg.profile_guid = match codec {
+        VideoCodec::H264 => NV_ENC_H264_PROFILE_HIGH_GUID,
+        VideoCodec::Hevc => NV_ENC_HEVC_PROFILE_MAIN_GUID,
+    };
+    cfg.gop_length = NVENC_INFINITE_GOPLENGTH;
+    cfg.frame_interval_p = 1; // IPP (no B-frames)
+    cfg.frame_field_mode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
+
+    let vbv_bits = single_frame_vbv_bits(bitrate_bps, fps);
+    cfg.rc_params.version = NV_ENC_RC_PARAMS_VER;
+    cfg.rc_params.rate_control_mode = NV_ENC_PARAMS_RC_CBR;
+    cfg.rc_params.average_bit_rate = bitrate_bps;
+    cfg.rc_params.max_bit_rate = bitrate_bps;
+    cfg.rc_params.vbv_buffer_size = vbv_bits;
+    cfg.rc_params.vbv_initial_delay = vbv_bits;
+    cfg.rc_params.multi_pass = NV_ENC_MULTI_PASS_DISABLED;
+    cfg.rc_params.low_delay_key_frame_scale = idr_scale.clamp(1, 4);
+    // zeroReorderDelay = 1 (bit 9); disable lookahead (bit 5), spatial AQ (bit 3), temporal AQ (bit 8).
+    cfg.rc_params.bitfields =
+        (cfg.rc_params.bitfields | (1 << 9)) & !((1 << 3) | (1 << 5) | (1 << 8));
+
+    unsafe {
+        match codec {
+            VideoCodec::H264 => {
+                let h = &mut cfg.encode_codec_config.h264_config;
+                h.idr_period = NVENC_INFINITE_GOPLENGTH;
+                h.max_num_ref_frames = 1;
+                h.slice_mode = 0;
+                h.slice_mode_data = 0;
+                h.chroma_format_idc = 1;
+                h.entropy_coding_mode = NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
+                h.adaptive_transform_mode = NV_ENC_H264_ADAPTIVE_TRANSFORM_ENABLE;
+                // repeatSPSPPS = 1 (bit 12); clear disableSPSPPS (7), buffering/picTiming SEI (4, 5),
+                // enableIntraRefresh (10).
+                h.bitfields =
+                    (h.bitfields | (1 << 12)) & !((1 << 4) | (1 << 5) | (1 << 7) | (1 << 10));
+                set_bt709_vui(&mut h.h264_vui_parameters);
+            }
+            VideoCodec::Hevc => {
+                let h = &mut cfg.encode_codec_config.hevc_config;
+                h.idr_period = NVENC_INFINITE_GOPLENGTH;
+                h.max_num_ref_frames_in_dpb = 1;
+                h.slice_mode = 0;
+                h.slice_mode_data = 0;
+                // repeatSPSPPS = 1 (bit 7), chromaFormatIDC = 1 (bits 9..10), pixelBitDepthMinus8 = 0 (11..13);
+                // clear SEI (2, 3), disableSPSPPS (6), enableIntraRefresh (8).
+                h.bitfields = (h.bitfields
+                    & !((1 << 2) | (1 << 3) | (1 << 6) | (1 << 8) | (0b11 << 9) | (0b111 << 11)))
+                    | (1 << 7)
+                    | (1 << 9);
+                set_bt709_vui(&mut h.hevc_vui_parameters);
+            }
+        }
+    }
+}
+
+/// Zero-copy direct NVENC hardware encoder sharing the capture `ID3D11Device`.
+pub struct NvencEncoder {
+    session: NvencSession,
+    encode_config: Box<NvEncConfig>,
+    init_params: NvEncInitializeParams,
+    width: u32,
+    height: u32,
+    codec: VideoCodec,
+    idr_scale: u8,
+    frame_idx: u32,
+}
+
+// SAFETY: Every D3D11 and NVENC access is synchronized via `ID3D11Multithread` (`SetMultithreadProtected(1)`
+// + `Enter`/`Leave` guards) and `NvencEncoder` is uniquely owned (`&mut self`) on the host encoder thread.
+unsafe impl Send for NvencEncoder {}
+
+impl NvencEncoder {
+    pub fn new_d3d11(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        fps: u32,
+        codec: VideoCodec,
+    ) -> Result<Self, String> {
+        let dxgi_dev: IDXGIDevice = device
+            .cast()
+            .map_err(|e| format!("ID3D11Device -> IDXGIDevice: {e}"))?;
+        let adapter = unsafe { dxgi_dev.GetAdapter() }
+            .map_err(|e| format!("IDXGIDevice::GetAdapter: {e}"))?;
+        let desc = unsafe { adapter.GetDesc() }
+            .map_err(|e| format!("IDXGIAdapter::GetDesc: {e}"))?;
+        if desc.VendorId != NVIDIA_PCI_VENDOR_ID {
+            return Err(format!(
+                "D3D11 adapter vendor 0x{:04x} is not NVIDIA",
+                desc.VendorId
+            ));
+        }
+
+        let multithread = device.cast::<ID3D11Multithread>().ok();
+        if let Some(ref mt) = multithread {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(BOOL(1));
+            }
+        }
+
+        let dll = unsafe { LoadLibraryW(w!("nvEncodeAPI64.dll")) }
+            .map_err(|e| format!("LoadLibraryW(nvEncodeAPI64.dll) failed: {e}"))?;
+
+        let mut session = NvencSession {
+            dll,
+            fns: NvEncodeApiFunctionList {
+                version: NV_ENCODE_API_FUNCTION_LIST_VER,
+                ..Default::default()
+            },
+            encoder: core::ptr::null_mut(),
+            bitstream_buf: core::ptr::null_mut(),
+            registered: HashMap::new(),
+            multithread,
+            _device: device.clone(),
+        };
+
+        unsafe {
+            let max_ver_proc = GetProcAddress(dll, s!("NvEncodeAPIGetMaxSupportedVersion"))
+                .ok_or_else(|| "NvEncodeAPIGetMaxSupportedVersion symbol missing".to_string())?;
+            let get_max_ver: PfnNvEncodeAPIGetMaxSupportedVersion =
+                core::mem::transmute(max_ver_proc);
+            let mut max_ver = 0u32;
+            let st = get_max_ver(&mut max_ver);
+            if st != NV_ENC_SUCCESS {
+                return Err(format!("NvEncodeAPIGetMaxSupportedVersion failed ({st})"));
+            }
+            let driver_major = max_ver >> 4;
+            let driver_minor = max_ver & 0xF;
+            if (driver_major, driver_minor) < (NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION) {
+                return Err(format!(
+                    "NVIDIA driver NVENC {driver_major}.{driver_minor} < {NVENCAPI_MAJOR_VERSION}.{NVENCAPI_MINOR_VERSION}"
+                ));
+            }
+
+            let create_proc = GetProcAddress(dll, s!("NvEncodeAPICreateInstance"))
+                .ok_or_else(|| "NvEncodeAPICreateInstance symbol missing".to_string())?;
+            let create_inst: PfnNvEncodeAPICreateInstance = core::mem::transmute(create_proc);
+            let st = create_inst(&mut session.fns);
+            if st != NV_ENC_SUCCESS {
+                return Err(format!("NvEncodeAPICreateInstance failed ({st})"));
+            }
+        }
+
+        let open_session_ex = session
+            .fns
+            .nv_enc_open_encode_session_ex
+            .ok_or_else(|| "nvEncOpenEncodeSessionEx missing".to_string())?;
+        let get_preset_ex = session
+            .fns
+            .nv_enc_get_encode_preset_config_ex
+            .ok_or_else(|| "nvEncGetEncodePresetConfigEx missing".to_string())?;
+        let init_enc = session
+            .fns
+            .nv_enc_initialize_encoder
+            .ok_or_else(|| "nvEncInitializeEncoder missing".to_string())?;
+        let create_bs = session
+            .fns
+            .nv_enc_create_bitstream_buffer
+            .ok_or_else(|| "nvEncCreateBitstreamBuffer missing".to_string())?;
+
+        let _lock = D3d11LockGuard::acquire(session.multithread.as_ref());
+
+        let mut open_params = NvEncOpenEncodeSessionExParams {
+            version: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER,
+            device_type: NV_ENC_DEVICE_TYPE_DIRECTX,
+            device: device.as_raw(),
+            api_version: NVENCAPI_VERSION,
+            ..Default::default()
+        };
+        let st = unsafe { open_session_ex(&mut open_params, &mut session.encoder) };
+        if st != NV_ENC_SUCCESS || session.encoder.is_null() {
+            return Err(session.nvenc_err("nvEncOpenEncodeSessionEx", st));
+        }
+
+        let codec_guid: NvGuid = match codec {
+            VideoCodec::H264 => NV_ENC_CODEC_H264_GUID,
+            VideoCodec::Hevc => NV_ENC_CODEC_HEVC_GUID,
+        };
+
+        let mut preset_cfg = NvEncPresetConfig {
+            version: NV_ENC_PRESET_CONFIG_VER,
+            ..Default::default()
+        };
+        preset_cfg.preset_cfg.version = NV_ENC_CONFIG_VER;
+        let st = unsafe {
+            get_preset_ex(
+                session.encoder,
+                codec_guid,
+                NV_ENC_PRESET_P1_GUID,
+                NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                &mut preset_cfg,
+            )
+        };
+        if st != NV_ENC_SUCCESS {
+            return Err(session.nvenc_err("nvEncGetEncodePresetConfigEx(P1/ULL)", st));
+        }
+
+        let idr_scale = 2u8;
+        let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(800_000_000) as u32;
+        let mut encode_config = Box::new(preset_cfg.preset_cfg);
+        configure_low_latency_config(&mut encode_config, codec, bitrate_bps, fps, idr_scale);
+
+        let mut init_params = NvEncInitializeParams {
+            version: NV_ENC_INITIALIZE_PARAMS_VER,
+            encode_guid: codec_guid,
+            preset_guid: NV_ENC_PRESET_P1_GUID,
+            encode_width: width,
+            encode_height: height,
+            dar_width: width,
+            dar_height: height,
+            frame_rate_num: fps.max(1),
+            frame_rate_den: 1,
+            enable_encode_async: 0,
+            enable_ptd: 1,
+            encode_config: encode_config.as_mut(),
+            max_encode_width: width,
+            max_encode_height: height,
+            tuning_info: NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+            buffer_format: NV_ENC_BUFFER_FORMAT_UNDEFINED,
+            ..Default::default()
+        };
+
+        let st = unsafe { init_enc(session.encoder, &mut init_params) };
+        if st != NV_ENC_SUCCESS {
+            return Err(session.nvenc_err("nvEncInitializeEncoder", st));
+        }
+
+        let mut bs_params = NvEncCreateBitstreamBuffer {
+            version: NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
+            ..Default::default()
+        };
+        let st = unsafe { create_bs(session.encoder, &mut bs_params) };
+        if st != NV_ENC_SUCCESS || bs_params.bitstream_buffer.is_null() {
+            return Err(session.nvenc_err("nvEncCreateBitstreamBuffer", st));
+        }
+        session.bitstream_buf = bs_params.bitstream_buffer;
+        drop(_lock);
+
+        // Do not keep a stack-stale pointer inside stored init_params.
+        init_params.encode_config = core::ptr::null_mut();
+
+        Ok(Self {
+            session,
+            encode_config,
+            init_params,
+            width,
+            height,
+            codec,
+            idr_scale,
+            frame_idx: 0,
+        })
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    pub fn set_idr_boost(&mut self, factor: u32) {
+        let scale = (factor / 2).clamp(1, 4) as u8;
+        self.idr_scale = scale;
+        self.encode_config.rc_params.low_delay_key_frame_scale = scale;
+    }
+
+    pub fn reconfigure_rate(&mut self, bitrate_kbps: u32, fps: u32) -> bool {
+        let Some(reconfig_fn) = self.session.fns.nv_enc_reconfigure_encoder else {
+            return false;
+        };
+        let fps = fps.max(1);
+        let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(800_000_000) as u32;
+        let vbv_bits = single_frame_vbv_bits(bitrate_bps, fps);
+
+        self.encode_config.rc_params.average_bit_rate = bitrate_bps;
+        self.encode_config.rc_params.max_bit_rate = bitrate_bps;
+        self.encode_config.rc_params.vbv_buffer_size = vbv_bits;
+        self.encode_config.rc_params.vbv_initial_delay = vbv_bits;
+        self.encode_config.rc_params.low_delay_key_frame_scale = self.idr_scale;
+        self.init_params.frame_rate_num = fps;
+
+        let mut re_init = self.init_params;
+        re_init.encode_config = self.encode_config.as_mut();
+        let mut params = NvEncReconfigureParams {
+            version: NV_ENC_RECONFIGURE_PARAMS_VER,
+            re_init_encode_params: re_init,
+            bitfields: 0,
+        };
+
+        let _lock = D3d11LockGuard::acquire(self.session.multithread.as_ref());
+        let st = unsafe { reconfig_fn(self.session.encoder, &mut params) };
+        st == NV_ENC_SUCCESS
+    }
+
+    fn ensure_registered(&mut self, nv12_tex: &ID3D11Texture2D) -> Result<*mut c_void, String> {
+        let key = nv12_tex.as_raw() as usize;
+        if let Some((_, handle)) = self.session.registered.get(&key) {
+            return Ok(*handle);
+        }
+
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            nv12_tex.GetDesc(&mut desc);
+        }
+        if desc.Format != DXGI_FORMAT_NV12 || desc.Width != self.width || desc.Height != self.height {
+            return Err(format!(
+                "NVENC input texture mismatch: got {}x{} fmt={:?}, expected {}x{} NV12",
+                desc.Width, desc.Height, desc.Format, self.width, self.height
+            ));
+        }
+
+        let reg_fn = self
+            .session
+            .fns
+            .nv_enc_register_resource
+            .ok_or_else(|| "nvEncRegisterResource missing".to_string())?;
+
+        let mut reg = NvEncRegisterResource {
+            version: NV_ENC_REGISTER_RESOURCE_VER,
+            resource_type: NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX,
+            width: self.width,
+            height: self.height,
+            pitch: 0, // Must be 0 for DirectX surfaces
+            sub_resource_index: 0,
+            resource_to_register: nv12_tex.as_raw(),
+            buffer_format: NV_ENC_BUFFER_FORMAT_NV12,
+            buffer_usage: NV_ENC_INPUT_IMAGE,
+            ..Default::default()
+        };
+        let st = unsafe { reg_fn(self.session.encoder, &mut reg) };
+        if st != NV_ENC_SUCCESS || reg.registered_resource.is_null() {
+            return Err(self.session.nvenc_err("nvEncRegisterResource", st));
+        }
+        let handle = reg.registered_resource;
+        self.session
+            .registered
+            .insert(key, (nv12_tex.clone(), handle));
+        Ok(handle)
+    }
+
+    pub fn encode_dxgi_surface(
+        &mut self,
+        nv12_tex: &ID3D11Texture2D,
+        force_keyframe: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        let map_fn = self
+            .session
+            .fns
+            .nv_enc_map_input_resource
+            .ok_or_else(|| "nvEncMapInputResource missing".to_string())?;
+        let encode_fn = self
+            .session
+            .fns
+            .nv_enc_encode_picture
+            .ok_or_else(|| "nvEncEncodePicture missing".to_string())?;
+        let lock_bs_fn = self
+            .session
+            .fns
+            .nv_enc_lock_bitstream
+            .ok_or_else(|| "nvEncLockBitstream missing".to_string())?;
+
+        let _lock = D3d11LockGuard::acquire(self.session.multithread.as_ref());
+        let registered_handle = self.ensure_registered(nv12_tex)?;
+
+        let mut map = NvEncMapInputResource {
+            version: NV_ENC_MAP_INPUT_RESOURCE_VER,
+            registered_resource: registered_handle,
+            ..Default::default()
+        };
+        let st = unsafe { map_fn(self.session.encoder, &mut map) };
+        if st != NV_ENC_SUCCESS || map.mapped_resource.is_null() {
+            return Err(self.session.nvenc_err("nvEncMapInputResource", st));
+        }
+        let _map_guard = MappedInputGuard {
+            session: &self.session,
+            mapped: map.mapped_resource,
+        };
+
+        let frame_idx = self.frame_idx;
+        let encode_pic_flags = if force_keyframe {
+            NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS
+        } else {
+            0
+        };
+        let mut pic = NvEncPicParams {
+            version: NV_ENC_PIC_PARAMS_VER,
+            input_width: self.width,
+            input_height: self.height,
+            input_pitch: self.width,
+            encode_pic_flags,
+            frame_idx,
+            input_time_stamp: u64::from(frame_idx),
+            input_duration: 1,
+            input_buffer: map.mapped_resource,
+            output_bitstream: self.session.bitstream_buf,
+            buffer_fmt: map.mapped_buffer_fmt,
+            picture_struct: NV_ENC_PIC_STRUCT_FRAME,
+            picture_type: NV_ENC_PIC_TYPE_P,
+            ..Default::default()
+        };
+
+        let st = unsafe { encode_fn(self.session.encoder, &mut pic) };
+        if st == NV_ENC_ERR_NEED_MORE_INPUT {
+            self.frame_idx = self.frame_idx.wrapping_add(1);
+            return Ok(None);
+        }
+        if st != NV_ENC_SUCCESS {
+            return Err(self.session.nvenc_err("nvEncEncodePicture", st));
+        }
+        self.frame_idx = self.frame_idx.wrapping_add(1);
+
+        let mut lock_bs = NvEncLockBitstream {
+            version: NV_ENC_LOCK_BITSTREAM_VER,
+            output_bitstream: self.session.bitstream_buf,
+            ..Default::default()
+        };
+        let st = unsafe { lock_bs_fn(self.session.encoder, &mut lock_bs) };
+        if st != NV_ENC_SUCCESS {
+            return Err(self.session.nvenc_err("nvEncLockBitstream", st));
+        }
+        let _bs_guard = BitstreamLockGuard {
+            session: &self.session,
+            bitstream: self.session.bitstream_buf,
+        };
+
+        let size = lock_bs.bitstream_size_in_bytes as usize;
+        if size == 0 || lock_bs.bitstream_buffer_ptr.is_null() {
+            return Ok(None);
+        }
+        let bytes = unsafe {
+            core::slice::from_raw_parts(lock_bs.bitstream_buffer_ptr as *const u8, size)
+        }
+        .to_vec();
+        let is_keyframe =
+            matches!(lock_bs.picture_type, NV_ENC_PIC_TYPE_IDR | NV_ENC_PIC_TYPE_I)
+                || force_keyframe;
+
+        Ok(Some((bytes, is_keyframe)))
+    }
+}

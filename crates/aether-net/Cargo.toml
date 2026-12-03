@@ -9,6 +9,9 @@ aether-proto = { path = "../aether-proto" }
 aether-crypto = { path = "../aether-crypto" }
 aether-signal = { path = "../aether-signal" }
 iroh.workspace = true
+iroh-relay = { version = "1.5", default-features = false, features = ["tls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0"
 tokio.workspace = true
 bytes.workspace = true
 parking_lot.workspace = true
@@ -19,3 +22,6 @@ hex.workspace = true
 url.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
+
+[dev-dependencies]
+aether-relay = { path = "../aether-relay" }

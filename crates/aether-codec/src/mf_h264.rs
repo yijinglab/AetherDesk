@@ -33,8 +33,7 @@ use windows::{
             CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
             CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
             CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
-            CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncSliceControlMode,
-            CODECAPI_AVEncSliceControlSize,
+            CODECAPI_AVEncCommonQualityVsSpeed,
             CODECAPI_AVEncVideoMaxNumRefFrame, CODECAPI_AVLowLatencyMode,
             METransformHaveOutput, METransformNeedInput, MFMediaType_Video,
             MFSampleExtension_CleanPoint, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
@@ -56,10 +55,10 @@ use windows::{
 };
 
 /// How long to wait for the MFT to ask for the next input frame before dropping a frame.
-const NEED_INPUT_TIMEOUT: Duration = Duration::from_millis(100);
+const NEED_INPUT_TIMEOUT: Duration = Duration::from_millis(16);
 /// How long to wait for the encoded output of a frame just submitted. Later outputs are drained on
 /// idle ticks via [`MfH264Encoder::poll_pending`] or together with the next frame.
-const OUTPUT_TIMEOUT: Duration = Duration::from_millis(35);
+const OUTPUT_TIMEOUT: Duration = Duration::from_millis(20);
 
 fn hr_err(context: &str, err: windows::core::Error) -> String {
     format!("{context}: {err}")
@@ -147,14 +146,6 @@ pub struct MfH264Encoder {
     frame_index: i64,
     ready: VecDeque<(Vec<u8>, bool)>,
     parameter_sets: Vec<u8>,
-    /// Normal-rate VBV/peak budget, restored after a boosted IDR frame.
-    bitrate_bps: u32,
-    max_bitrate_bps: u32,
-    vbv_bytes: u32,
-    rate_boost_active: bool,
-    /// VBV multiplier applied to forced IDR frames (peak is capped at 4x). Lower on slow paths,
-    /// where a 6x keyframe takes hundreds of milliseconds to drain.
-    idr_vbv_boost: u32,
     /// B-frame count / low-latency mode as read back from the driver after configuration.
     b_frames: Option<u32>,
     low_latency: Option<bool>,
@@ -377,61 +368,13 @@ impl MfH264Encoder {
         };
 
         let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(u64::from(u32::MAX)) as u32;
-        let max_bitrate_bps = (u64::from(bitrate_kbps) * 1_250).min(u64::from(u32::MAX)) as u32;
-        let vbv_bytes = ((u64::from(bitrate_bps) / 8 / u64::from(fps.max(1))) * 3 / 2)
-            .clamp(48 * 1024, 4 * 1024 * 1024) as u32;
+        let max_bitrate_bps = (u64::from(bitrate_kbps) * 2_000).min(u64::from(u32::MAX)) as u32;
+        let vbv_bytes = ((u64::from(bitrate_bps) / 8 / u64::from(fps.max(1))) * 2)
+            .clamp(96 * 1024, 4 * 1024 * 1024) as u32;
         let codec_api: Option<ICodecAPI> = transform.cast().ok();
         if let Some(api) = &codec_api {
-            let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
-            if api
-                .SetValue(
-                    &CODECAPI_AVEncCommonRateControlMode,
-                    &VARIANT::from(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32),
-                )
-                .is_err()
-                && api
-                    .SetValue(
-                        &CODECAPI_AVEncCommonRateControlMode,
-                        &VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32),
-                    )
-                    .is_err()
-            {
-                let _ = api.SetValue(
-                    &CODECAPI_AVEncCommonRateControlMode,
-                    &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
-                );
-            }
-            let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate_bps));
-            let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bitrate_bps));
-            let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
-            let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
-            let _ = api.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &VARIANT::from(1u32));
-            // Do not insert periodic IDR keyframes: they cause a bitrate spike + mosaic pulse
-            // every GOP. Keyframes are emitted only on explicit request (PLI / scene change).
-            let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(u32::MAX));
-            // Fastest encoder preset (QualityVsSpeed 0 maps to NVENC P1 / QSV TU7 / AMF speed).
-            let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(0u32));
-            // 4 horizontal slices per frame (mode 2 = macroblock rows per slice). Lets QSV / AMF
-            // encode slices in parallel; Media Foundation still returns whole frames, so slices do
-            // not start transmission before the frame is done (that needs the NVENC SDK).
-            let mb_rows = height.div_ceil(16).max(1);
-            let _ = api.SetValue(&CODECAPI_AVEncSliceControlMode, &VARIANT::from(2u32));
-            let _ = api.SetValue(
-                &CODECAPI_AVEncSliceControlSize,
-                &VARIANT::from(mb_rows.div_ceil(4).max(1)),
-            );
+            Self::apply_low_latency_codec_api(api, bitrate_bps, max_bitrate_bps, vbv_bytes);
         }
-        // Read back what the driver actually accepted (drivers may silently ignore SetValue).
-        let b_frames = codec_api.as_ref().and_then(|api| {
-            api.GetValue(&CODECAPI_AVEncMPVDefaultBPictureCount)
-                .ok()
-                .and_then(|v| u32::try_from(&v).ok())
-        });
-        let low_latency = codec_api.as_ref().and_then(|api| {
-            api.GetValue(&CODECAPI_AVLowLatencyMode)
-                .ok()
-                .and_then(|v| bool::try_from(&v).ok())
-        });
 
         let matrix = if bt709 {
             MFVideoTransferMatrix_BT709.0 as u32
@@ -495,6 +438,22 @@ impl MfH264Encoder {
             .SetInputType(0, &in_type, 0)
             .map_err(|e| hr_err(&format!("{name}: SetInputType"), e))?;
 
+        // Many hardware MFT drivers (notably NVIDIA) reset ICodecAPI attributes during SetInputType,
+        // so re-apply low-latency properties and read back driver-confirmed values afterward.
+        if let Some(api) = &codec_api {
+            Self::apply_low_latency_codec_api(api, bitrate_bps, max_bitrate_bps, vbv_bytes);
+        }
+        let b_frames = codec_api.as_ref().and_then(|api| {
+            api.GetValue(&CODECAPI_AVEncMPVDefaultBPictureCount)
+                .ok()
+                .and_then(|v| u32::try_from(&v).ok())
+        });
+        let low_latency = codec_api.as_ref().and_then(|api| {
+            api.GetValue(&CODECAPI_AVLowLatencyMode)
+                .ok()
+                .and_then(|v| bool::try_from(&v).ok())
+        });
+
         let info = transform
             .GetOutputStreamInfo(0)
             .map_err(|e| hr_err("GetOutputStreamInfo", e))?;
@@ -531,17 +490,47 @@ impl MfH264Encoder {
             frame_index: 0,
             ready: VecDeque::new(),
             parameter_sets: Vec::new(),
-            bitrate_bps,
-            max_bitrate_bps,
-            vbv_bytes,
-            rate_boost_active: false,
-            idr_vbv_boost: 6,
             b_frames,
             low_latency,
             codec,
         };
         enc.load_sequence_header();
         Ok(enc)
+    }
+
+    unsafe fn apply_low_latency_codec_api(
+        api: &ICodecAPI,
+        bitrate_bps: u32,
+        max_bitrate_bps: u32,
+        vbv_bytes: u32,
+    ) {
+        let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
+        if api
+            .SetValue(
+                &CODECAPI_AVEncCommonRateControlMode,
+                &VARIANT::from(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32),
+            )
+            .is_err()
+            && api
+                .SetValue(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    &VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32),
+                )
+                .is_err()
+        {
+            let _ = api.SetValue(
+                &CODECAPI_AVEncCommonRateControlMode,
+                &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+            );
+        }
+        let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate_bps));
+        let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bitrate_bps));
+        let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
+        let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
+        let _ = api.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &VARIANT::from(1u32));
+        let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(3600u32));
+        // Fastest encoder preset (QualityVsSpeed 0 maps to NVENC P1 / QSV TU7 / AMF speed).
+        let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(0u32));
     }
 
     unsafe fn video_type(
@@ -614,16 +603,17 @@ impl MfH264Encoder {
         self.d3d11_surfaces
     }
 
+    /// Updates the target FPS metadata without destroying or reopening the MFT.
+    pub fn set_fps(&mut self, fps: u32) {
+        self.fps = fps.max(1);
+    }
+
     /// Changes the target bitrate without re-creating the encoder (where the driver supports it).
     pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> bool {
         let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(u64::from(u32::MAX)) as u32;
-        let max_bitrate_bps = (u64::from(bitrate_kbps) * 1_250).min(u64::from(u32::MAX)) as u32;
-        let vbv_bytes = ((u64::from(bitrate_bps) / 8 / u64::from(self.fps.max(1))) * 3 / 2)
-            .clamp(48 * 1024, 4 * 1024 * 1024) as u32;
-        self.bitrate_bps = bitrate_bps;
-        self.max_bitrate_bps = max_bitrate_bps;
-        self.vbv_bytes = vbv_bytes;
-        self.rate_boost_active = false;
+        let max_bitrate_bps = (u64::from(bitrate_kbps) * 2_000).min(u64::from(u32::MAX)) as u32;
+        let vbv_bytes = ((u64::from(bitrate_bps) / 8 / u64::from(self.fps.max(1))) * 2)
+            .clamp(96 * 1024, 4 * 1024 * 1024) as u32;
         let Some(api) = &self.codec_api else {
             return false;
         };
@@ -635,10 +625,9 @@ impl MfH264Encoder {
         }
     }
 
-    /// Sets the VBV multiplier for forced IDR frames (`1` disables the keyframe boost).
-    pub fn set_idr_boost(&mut self, factor: u32) {
-        self.idr_vbv_boost = factor.clamp(1, 8);
-    }
+    /// Retained for API parity with [`crate::nvenc::NvencEncoder`]; MFT keeps fixed VBV limits
+    /// because runtime VBV changes flush the NVIDIA MFT pipeline.
+    pub fn set_idr_boost(&mut self, _factor: u32) {}
 
     /// Driver-confirmed latency settings, e.g. `B=0 LL=on` (`?` when the driver cannot report).
     pub fn latency_flags(&self) -> String {
@@ -651,26 +640,6 @@ impl MfH264Encoder {
             None => "?",
         };
         format!("B={b} LL={ll}")
-    }
-
-    /// Restores the normal VBV/peak budget after a boosted IDR frame.
-    fn restore_rate_limits(&mut self) {
-        if !self.rate_boost_active {
-            return;
-        }
-        self.rate_boost_active = false;
-        if let Some(api) = &self.codec_api {
-            unsafe {
-                let _ = api.SetValue(
-                    &CODECAPI_AVEncCommonMaxBitRate,
-                    &VARIANT::from(self.max_bitrate_bps),
-                );
-                let _ = api.SetValue(
-                    &CODECAPI_AVEncCommonBufferSize,
-                    &VARIANT::from(self.vbv_bytes),
-                );
-            }
-        }
     }
 
     /// Encodes one VRAM-resident `NV12` `ID3D11Texture2D` without copying pixels through CPU RAM.
@@ -722,19 +691,9 @@ impl MfH264Encoder {
         force_keyframe: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
         if force_keyframe {
-            // A normal VBV budget (1.5x average frame) crushes a full IDR into a mosaic. Give this
-            // one frame a larger VBV / peak budget, then restore on the next submit.
-            let boost = self.idr_vbv_boost.max(1);
-            let boosted_vbv = self.vbv_bytes.saturating_mul(boost).min(16 * 1024 * 1024);
-            let boosted_max = self.max_bitrate_bps.saturating_mul(boost.min(4));
-            self.rate_boost_active = true;
             if let Some(api) = &self.codec_api {
                 let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
-                let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(boosted_max));
-                let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(boosted_vbv));
             }
-        } else {
-            self.restore_rate_limits();
         }
 
         if !self.pump_events(|enc| enc.need_input > 0, NEED_INPUT_TIMEOUT)? {

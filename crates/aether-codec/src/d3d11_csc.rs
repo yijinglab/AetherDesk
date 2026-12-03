@@ -249,8 +249,9 @@ impl D3d11VideoConverter {
         height: u32,
     ) -> Result<ID3D11Texture2D, String> {
         let bind_candidates = [
-            (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+            // NVENC D3D11 interop requires RENDER_TARGET | SHADER_RESOURCE (without VIDEO_ENCODER) on NVIDIA drivers.
             (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
             D3D11_BIND_RENDER_TARGET.0 as u32,
         ];
         for bind_flags in bind_candidates {

@@ -842,6 +842,11 @@ pub async fn serve_authenticated_peer(
                     continue;
                 };
 
+                let path_stats = aether_net::active_path_stats(&conn_enc);
+                let direct_path = path_stats.as_ref().is_some_and(|s| s.is_direct);
+                let path_rtt = path_stats.as_ref().map(|s| s.rtt).unwrap_or_default();
+                let low_rtt_direct = direct_path && path_rtt < Duration::from_millis(8);
+
                 let (encoded, fec_ratio, ts_us, is_synthetic) = if let Some(pending) = pre_encoded {
                     (
                         pending,
@@ -872,9 +877,6 @@ pub async fn serve_authenticated_peer(
                     encoder.set_codec(hevc);
                     // Sharp keyframes on direct paths; small keyframes on relay paths so an IDR
                     // does not sit in the relay's TCP queue for hundreds of milliseconds.
-                    let direct_path = aether_net::active_path_stats(&conn_enc)
-                        .map(|s| s.is_direct)
-                        .unwrap_or(true);
                     encoder.set_idr_boost(if direct_path { 6 } else { 2 });
                     encoder.set_fps(state_snap.decision.max_fps);
                     encoder.update_abr(bitrate_kbps, yuv444);
@@ -959,6 +961,13 @@ pub async fn serve_authenticated_peer(
                 // All video rides unreliable datagrams + FEC. A reliable stream would add
                 // head-of-line blocking and reorder against the datagram path; FEC recovers
                 // losses without a retransmit round trip.
+                let eff_fec_ratio = if encoded.is_keyframe {
+                    fec_ratio.max(0.25)
+                } else if direct_path && path_rtt < Duration::from_millis(5) {
+                    fec_ratio.min(0.05)
+                } else {
+                    fec_ratio
+                };
                 let max_dgram = conn_enc.max_datagram_size().unwrap_or(1200);
                 let datagrams = packetize_frame_with_fec(
                     &encoded.payload,
@@ -969,11 +978,7 @@ pub async fn serve_authenticated_peer(
                     encoded.is_yuv444,
                     is_synthetic,
                     max_dgram,
-                    if encoded.is_keyframe {
-                        fec_ratio.max(0.25)
-                    } else {
-                        fec_ratio
-                    },
+                    eff_fec_ratio,
                 )?;
                 // Never let quinn evict the oldest queued shards: if the send buffer cannot
                 // hold this whole frame, drop it here (the receiver's loss feedback then drives
@@ -991,11 +996,10 @@ pub async fn serve_authenticated_peer(
                     true
                 };
                 let mut frame_dropped = false;
-                if datagrams.len() > 6 {
+                if !low_rtt_direct && datagrams.len() > 6 {
                     let total_bytes: usize = datagrams.iter().map(|d| d.len()).sum();
                     let bitrate_bps = u64::from(state_snap.decision.target_bitrate_kbps) * 1_000;
-                    // Pace at ~1.5x the target rate: fast enough for LAN, slow enough that a
-                    // 1Gbps sender does not dump a whole frame into a Wi-Fi AP queue at once.
+                    // Pace at ~1.5x the target rate on higher-RTT/relay links without stalling LAN.
                     let pace_window = if bitrate_bps > 0 {
                         Duration::from_secs_f64(
                             (total_bytes as f64 * 8.0) / (bitrate_bps as f64 * 1.5),
@@ -1004,7 +1008,7 @@ pub async fn serve_authenticated_peer(
                         Duration::ZERO
                     }
                     .min(min_interval)
-                    .min(Duration::from_millis(12));
+                    .min(Duration::from_millis(6));
                     let chunks: Vec<&[bytes::Bytes]> = datagrams.chunks(4).collect();
                     let num_chunks = chunks.len().max(1) as u32;
                     let step = pace_window / num_chunks;

@@ -1,3 +1,4 @@
+pub mod qad;
 pub mod socket;
 pub mod ws;
 
@@ -61,6 +62,8 @@ pub struct RelayServerConfig {
     pub queue_depth: usize,
     pub tcp_notsent_lowat: u32,
     pub socket_buf_kb: usize,
+    pub qad_enabled: bool,
+    pub qad_bind: Option<SocketAddr>,
 }
 
 impl Default for RelayServerConfig {
@@ -70,6 +73,8 @@ impl Default for RelayServerConfig {
             queue_depth: 512,
             tcp_notsent_lowat: 131_072,
             socket_buf_kb: 0,
+            qad_enabled: true,
+            qad_bind: None,
         }
     }
 }
@@ -82,6 +87,7 @@ pub struct RelayStats {
     pub bytes_forwarded: AtomicU64,
     pub packets_dropped: AtomicU64,
     pub auth_failures: AtomicU64,
+    pub qad_connections: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,6 +291,8 @@ struct ServerShared {
     epoch: Instant,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
+    qad_port: Option<u16>,
+    qad_cert_blake3: Option<String>,
 }
 
 /// Running handle to the zero-copy relay server.
@@ -292,6 +300,7 @@ pub struct RelayServer {
     local_addr: SocketAddr,
     shared: ServerShared,
     accept_task: Option<tokio::task::JoinHandle<()>>,
+    qad: Option<qad::QadServer>,
 }
 
 impl RelayServer {
@@ -299,14 +308,30 @@ impl RelayServer {
         let listener = socket::bind_tcp_listener(config.http_bind, config.socket_buf_kb)
             .with_context(|| format!("failed to bind relay TCP listener on {}", config.http_bind))?;
         let local_addr = listener.local_addr()?;
+        let stats = Arc::new(RelayStats::default());
+        let qad = if config.qad_enabled {
+            let qad_bind = config.qad_bind.unwrap_or_else(|| {
+                let port = if config.http_bind.port() == 0 {
+                    0
+                } else {
+                    local_addr.port()
+                };
+                SocketAddr::new(local_addr.ip(), port)
+            });
+            Some(qad::QadServer::spawn(qad_bind, stats.clone())?)
+        } else {
+            None
+        };
 
         let shared = ServerShared {
             config,
             registry: Arc::new(ClientRegistry::default()),
-            stats: Arc::new(RelayStats::default()),
+            stats,
             epoch: Instant::now(),
             shutdown: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
+            qad_port: qad.as_ref().map(|q| q.local_addr().port()),
+            qad_cert_blake3: qad.as_ref().map(|q| q.cert_blake3_hex().to_string()),
         };
 
         let task_shared = shared.clone();
@@ -318,11 +343,20 @@ impl RelayServer {
             local_addr,
             shared,
             accept_task: Some(accept_task),
+            qad,
         })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    pub fn qad_addr(&self) -> Option<SocketAddr> {
+        self.qad.as_ref().map(qad::QadServer::local_addr)
+    }
+
+    pub fn qad_cert_blake3_hex(&self) -> Option<&str> {
+        self.qad.as_ref().map(qad::QadServer::cert_blake3_hex)
     }
 
     pub fn stats(&self) -> &Arc<RelayStats> {
@@ -333,6 +367,9 @@ impl RelayServer {
         self.shared.shutdown.store(true, Ordering::Release);
         self.shared.shutdown_notify.notify_waiters();
         self.shared.registry.shutdown_all();
+        if let Some(qad) = self.qad.take() {
+            qad.shutdown().await;
+        }
         if let Some(handle) = self.accept_task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         }
@@ -531,12 +568,22 @@ async fn handle_connection(
                         .await?;
                 }
                 "/healthz" => {
+                    let qad_port_json = shared
+                        .qad_port
+                        .map_or_else(|| "null".to_string(), |p| p.to_string());
+                    let qad_cert_json = shared
+                        .qad_cert_blake3
+                        .as_deref()
+                        .map_or_else(|| "null".to_string(), |h| format!("\"{h}\""));
                     let body = format!(
-                        "{{\"status\":\"ok\",\"mode\":\"zero-copy-passthrough\",\"active_clients\":{},\"packets_forwarded\":{},\"bytes_forwarded\":{},\"packets_dropped\":{}}}",
+                        "{{\"status\":\"ok\",\"mode\":\"zero-copy-passthrough\",\"active_clients\":{},\"packets_forwarded\":{},\"bytes_forwarded\":{},\"packets_dropped\":{},\"qad_connections\":{},\"qad_port\":{},\"qad_cert_blake3\":{}}}",
                         shared.stats.active_clients.load(Ordering::Relaxed),
                         shared.stats.packets_forwarded.load(Ordering::Relaxed),
                         shared.stats.bytes_forwarded.load(Ordering::Relaxed),
                         shared.stats.packets_dropped.load(Ordering::Relaxed),
+                        shared.stats.qad_connections.load(Ordering::Relaxed),
+                        qad_port_json,
+                        qad_cert_json,
                     );
                     let len_str = body.len().to_string();
                     ws::write_http_response(
@@ -1373,6 +1420,17 @@ mod tests {
         assert!(
             text.contains("\"mode\":\"zero-copy-passthrough\""),
             "resp:\n{text}"
+        );
+        let qad_port = srv.qad_addr().expect("qad listener enabled").port();
+        let qad_hash = srv.qad_cert_blake3_hex().expect("qad cert blake3");
+        assert_eq!(qad_hash.len(), 64);
+        assert!(
+            text.contains(&format!("\"qad_port\":{qad_port}")),
+            "expected qad_port={qad_port} in:\n{text}"
+        );
+        assert!(
+            text.contains(&format!("\"qad_cert_blake3\":\"{qad_hash}\"")),
+            "expected qad_cert_blake3={qad_hash} in:\n{text}"
         );
 
         srv.shutdown().await.unwrap();

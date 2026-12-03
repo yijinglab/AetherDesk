@@ -11,19 +11,33 @@ use anyhow::Context;
 use bytes::Bytes;
 use iroh::{
     endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream},
+    tls::CaTlsConfig,
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
 };
+use iroh_relay::RelayQuicConfig;
 use parking_lot::RwLock;
+use rustls::{
+    client::{
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        WebPkiServerVerifier,
+    },
+    pki_types::{CertificateDer, ServerName, UnixTime},
+    DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
+};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{net::TcpStream, task::JoinSet};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    task::JoinSet,
+};
 use url::Url;
 
 /// Parsed incoming unreliable datagram multiplexed over the QUIC connection.
@@ -66,11 +80,25 @@ fn is_ula_v6(v6: &std::net::Ipv6Addr) -> bool {
     (v6.segments()[0] & 0xfe00) == 0xfc00
 }
 
+/// Virtual-LAN / Tailscale / Headscale / EasyTier CGNAT-range overlay IPv4 (`100.64.0.0/10`).
+fn is_overlay_vpn_v4(v4: &std::net::Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    oct[0] == 100 && (64..=127).contains(&oct[1])
+}
+
+/// Tailscale unique-local IPv6 mesh prefix (`fd7a:115c:a1e0::/48`).
+fn is_tailscale_v6(v6: &std::net::Ipv6Addr) -> bool {
+    let seg = v6.segments();
+    seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0
+}
+
 /// HUD label for a direct path given the peer's socket address.
 fn direct_path_label(sock: &SocketAddr) -> &'static str {
     match sock.ip() {
+        IpAddr::V4(v4) if is_overlay_vpn_v4(&v4) => "VPN-Direct",
         IpAddr::V4(v4) if is_private_v4(&v4) || v4.is_loopback() => "LAN",
         IpAddr::V4(_) => "P2P",
+        IpAddr::V6(v6) if is_tailscale_v6(&v6) => "VPN-Direct",
         IpAddr::V6(v6) if is_ula_v6(&v6) || v6.is_loopback() => "LAN",
         IpAddr::V6(_) => "P2P-v6",
     }
@@ -101,6 +129,26 @@ fn same_lan(local: &SocketAddr, remote: &SocketAddr) -> bool {
             }
             !l.is_unspecified() && l.segments()[..4] == r.segments()[..4]
         }
+        _ => false,
+    }
+}
+
+/// Overlay / virtual-LAN reachability check (Tailscale `100.64.0.0/10` or `fd7a:115c:a1e0::/48`,
+/// plus cross-subnet ZeroTier/WireGuard `10/8` or `172.16/12` meshes not matched by [`same_lan`]).
+fn same_overlay_vpn(local: &SocketAddr, remote: &SocketAddr) -> bool {
+    match (local.ip(), remote.ip()) {
+        (IpAddr::V4(l), IpAddr::V4(r)) => {
+            if is_overlay_vpn_v4(&l) && is_overlay_vpn_v4(&r) {
+                return true;
+            }
+            let (lo, ro) = (l.octets(), r.octets());
+            (lo[0] == 10 && ro[0] == 10)
+                || ((16..=31).contains(&lo[1])
+                    && lo[0] == 172
+                    && ro[0] == 172
+                    && (16..=31).contains(&ro[1]))
+        }
+        (IpAddr::V6(l), IpAddr::V6(r)) => is_tailscale_v6(&l) && is_tailscale_v6(&r),
         _ => false,
     }
 }
@@ -156,16 +204,16 @@ pub fn public_candidate_summary(addrs: impl IntoIterator<Item = SocketAddr>) -> 
 /// QUIC NAT traversal has no local IP path to promote.
 async fn bind_relay_only_endpoint(
     identity: &DeviceIdentity,
-    relay: &RelayUrl,
+    relay_cfg: RelayConfig,
+    pinned_qad_certs: &PinnedQadCerts,
 ) -> anyhow::Result<Endpoint> {
     Endpoint::builder(presets::Minimal)
         .secret_key(SecretKey::from_bytes(&identity.secret_bytes()))
         .transport_config(build_quic_transport_config())
         .alpns(vec![AETHER_ALPN.to_vec()])
+        .ca_tls_config(build_ca_tls_config(pinned_qad_certs))
         .clear_ip_transports()
-        .relay_mode(RelayMode::Custom(RelayMap::from_iter([
-            relay_config_for_url(relay),
-        ])))
+        .relay_mode(RelayMode::Custom(RelayMap::from_iter([relay_cfg])))
         .bind()
         .await
         .context("failed to bind relay-only endpoint")
@@ -195,11 +243,12 @@ pub fn active_path_stats(conn: &Connection) -> Option<ActivePathStats> {
     })
 }
 
-/// Candidate ordering: private LAN IPv4, LAN IPv6 (ULA), global IPv6 (no NAT, best for internet
-/// P2P), then public IPv4 (NAT reflexive, needs hole punching).
+/// Candidate ordering: private LAN IPv4, overlay VPN (`100.64/10`) & ULA/Tailscale IPv6,
+/// global IPv6 (no NAT, best for internet P2P), then public IPv4 (NAT reflexive, needs hole punching).
 fn addr_priority(sock: &SocketAddr) -> u8 {
     match sock.ip() {
         IpAddr::V4(v4) if is_private_v4(&v4) => 0,
+        IpAddr::V4(v4) if is_overlay_vpn_v4(&v4) => 1,
         IpAddr::V6(v6) if is_ula_v6(&v6) => 1,
         IpAddr::V6(_) => 2,
         IpAddr::V4(_) => 3,
@@ -332,6 +381,7 @@ pub struct AetherNode {
     peer_store: KnownPeerStore,
     custom_relays: Arc<RwLock<Vec<RelayUrl>>>,
     auto_relay: Arc<RwLock<Option<RelayUrl>>>,
+    pinned_qad_certs: PinnedQadCerts,
 }
 
 /// QUIC datagram send buffer. Exported so the sender can measure how much video is queued
@@ -364,11 +414,209 @@ fn default_prod_relays() -> [RelayConfig; 4] {
     ]
 }
 
-fn relay_config_for_url(url: &RelayUrl) -> RelayConfig {
-    default_prod_relays()
-        .into_iter()
-        .find(|cfg| cfg.url == *url)
-        .unwrap_or_else(|| RelayConfig::from(url.clone()))
+#[derive(Clone, Default, Debug)]
+struct PinnedQadCerts {
+    by_server_name: Arc<RwLock<HashMap<String, [u8; 32]>>>,
+}
+
+impl PinnedQadCerts {
+    fn insert(&self, server_name: String, blake3_hash: [u8; 32]) {
+        self.by_server_name.write().insert(server_name, blake3_hash);
+    }
+
+    fn get(&self, server_name: &str) -> Option<[u8; 32]> {
+        self.by_server_name.read().get(server_name).copied()
+    }
+}
+
+fn relay_url_pin_key(url: &RelayUrl) -> Option<String> {
+    match url.host()? {
+        url::Host::Domain(name) => Some(name.trim_end_matches('.').to_ascii_lowercase()),
+        url::Host::Ipv4(ip) => Some(ip.to_string()),
+        url::Host::Ipv6(ip) => Some(ip.to_string()),
+    }
+}
+
+fn server_name_pin_key(server_name: &ServerName<'_>) -> String {
+    server_name
+        .to_str()
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+#[derive(Debug)]
+struct PinnedOrWebPkiVerifier {
+    pinned: PinnedQadCerts,
+    webpki: Arc<WebPkiServerVerifier>,
+    crypto_provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl PinnedOrWebPkiVerifier {
+    fn new(
+        pinned: PinnedQadCerts,
+        crypto_provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> std::io::Result<Self> {
+        let root_store = Arc::new(RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        });
+        let webpki = WebPkiServerVerifier::builder_with_provider(root_store, crypto_provider.clone())
+            .build()
+            .map_err(std::io::Error::other)?;
+        Ok(Self {
+            pinned,
+            webpki,
+            crypto_provider,
+        })
+    }
+}
+
+impl ServerCertVerifier for PinnedOrWebPkiVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        let key = server_name_pin_key(server_name);
+        if let Some(expected) = self.pinned.get(&key) {
+            let actual = *blake3::hash(end_entity.as_ref()).as_bytes();
+            if actual == expected {
+                return Ok(ServerCertVerified::assertion());
+            }
+            return Err(RustlsError::InvalidCertificate(
+                rustls::CertificateError::BadSignature,
+            ));
+        }
+        self.webpki.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.crypto_provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.crypto_provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.crypto_provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn build_ca_tls_config(pinned: &PinnedQadCerts) -> CaTlsConfig {
+    let pinned = pinned.clone();
+    CaTlsConfig::custom_server_cert_verifier(Arc::new(move |crypto_provider| {
+        let verifier: Arc<dyn ServerCertVerifier> = Arc::new(PinnedOrWebPkiVerifier::new(
+            pinned.clone(),
+            crypto_provider,
+        )?);
+        Ok(verifier)
+    }))
+}
+
+#[derive(Deserialize)]
+struct RelayHealthzQad {
+    qad_port: Option<u16>,
+    qad_cert_blake3: Option<String>,
+}
+
+async fn resolve_relay_config(url: &RelayUrl, pinned: &PinnedQadCerts) -> RelayConfig {
+    if let Some(prod) = default_prod_relays().into_iter().find(|cfg| cfg.url == *url) {
+        return prod;
+    }
+    let Ok(parsed) = Url::parse(url.as_str()) else {
+        return RelayConfig::from(url.clone());
+    };
+    if parsed.scheme() != "http" {
+        return RelayConfig::from(url.clone());
+    }
+    let Some(host) = parsed.host() else {
+        return RelayConfig::from(url.clone());
+    };
+    let connect_host = match &host {
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => ip.to_string(),
+        url::Host::Domain(d) => d.trim_end_matches('.').to_string(),
+    };
+    let host_header = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.'))
+        .unwrap_or(connect_host.as_str());
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let probe = async {
+        let mut stream = TcpStream::connect((connect_host.as_str(), port)).await?;
+        let req = format!(
+            "GET /healthz HTTP/1.1\r\nHost: {host_header}:{port}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await?;
+        let mut buf = Vec::with_capacity(1024);
+        let mut limited = stream.take(16 * 1024);
+        limited.read_to_end(&mut buf).await?;
+        anyhow::Ok(buf)
+    };
+    let Ok(Ok(raw)) = tokio::time::timeout(Duration::from_millis(800), probe).await else {
+        tracing::debug!("QAD metadata probe to {url}healthz timed out or failed; using default relay config");
+        return RelayConfig::from(url.clone());
+    };
+    let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return RelayConfig::from(url.clone());
+    };
+    let first_line = raw[..sep].split(|&b| b == b'\n').next().unwrap_or_default();
+    if !first_line.windows(4).any(|w| w == b" 200") {
+        return RelayConfig::from(url.clone());
+    }
+    let body = &raw[sep + 4..];
+    let Ok(healthz) = serde_json::from_slice::<RelayHealthzQad>(body) else {
+        return RelayConfig::from(url.clone());
+    };
+    if let (Some(qad_port), Some(cert_hex)) = (healthz.qad_port, healthz.qad_cert_blake3) {
+        if qad_port > 0 {
+            if let Ok(digest) = hex::decode(cert_hex.trim()) {
+                if let Ok(arr) = <[u8; 32]>::try_from(digest.as_slice()) {
+                    if let Some(pin_key) = relay_url_pin_key(url) {
+                        pinned.insert(pin_key, arr);
+                        tracing::info!(
+                            "resolved QAD for relay {url}: udp_port={qad_port} cert_blake3={:.16}..",
+                            cert_hex.trim()
+                        );
+                        return RelayConfig::new(url.clone(), Some(RelayQuicConfig::new(qad_port)));
+                    }
+                }
+            }
+        }
+    }
+    tracing::debug!("relay {url} has no QAD endpoint enabled in /healthz");
+    RelayConfig::new(url.clone(), None)
 }
 
 /// Probes all 4 regional n0 relays (`use1-1`, `usw1-1`, `euc1-1`, `aps1-1`) concurrently over TCP:443
@@ -476,10 +724,12 @@ impl AetherNode {
     ) -> anyhow::Result<Self> {
         let secret_key = SecretKey::from_bytes(&identity.secret_bytes());
         let transport_cfg = build_quic_transport_config();
+        let pinned_qad_certs = PinnedQadCerts::default();
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(secret_key)
             .transport_config(transport_cfg)
-            .alpns(vec![AETHER_ALPN.to_vec()]);
+            .alpns(vec![AETHER_ALPN.to_vec()])
+            .ca_tls_config(build_ca_tls_config(&pinned_qad_certs));
 
         let mut initial_relays = Vec::new();
         let mut initial_auto_relay = None;
@@ -491,7 +741,7 @@ impl AetherNode {
         {
             let relay_url = RelayUrl::from_str(relay_str)
                 .with_context(|| format!("invalid custom relay URL: {relay_str}"))?;
-            let cfg = relay_config_for_url(&relay_url);
+            let cfg = resolve_relay_config(&relay_url, &pinned_qad_certs).await;
             initial_relays.push(relay_url);
             builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter([cfg])));
         } else if is_viewer {
@@ -524,6 +774,7 @@ impl AetherNode {
             peer_store: KnownPeerStore::default(),
             custom_relays: Arc::new(RwLock::new(initial_relays)),
             auto_relay: Arc::new(RwLock::new(initial_auto_relay)),
+            pinned_qad_certs,
         };
 
         if !is_viewer {
@@ -552,6 +803,7 @@ impl AetherNode {
             peer_store: KnownPeerStore::default(),
             custom_relays: Arc::new(RwLock::new(Vec::new())),
             auto_relay: Arc::new(RwLock::new(None)),
+            pinned_qad_certs: PinnedQadCerts::default(),
         })
     }
 
@@ -596,11 +848,9 @@ impl AetherNode {
         if let Some(url_str) = trimmed {
             let relay_url = RelayUrl::from_str(url_str)
                 .with_context(|| format!("invalid custom relay URL: {url_str}"))?;
+            let cfg = resolve_relay_config(&relay_url, &self.pinned_qad_certs).await;
             self.endpoint
-                .insert_relay(
-                    relay_url.clone(),
-                    Arc::new(relay_config_for_url(&relay_url)),
-                )
+                .insert_relay(relay_url.clone(), Arc::new(cfg))
                 .await;
 
             for old in to_remove {
@@ -793,9 +1043,9 @@ impl AetherNode {
         local
     }
 
-    /// Dials only the host candidates that share a link with one of this endpoint's interfaces.
-    /// Returns `None` quickly when no candidate is on the local network or the dial fails within
-    /// 800ms (e.g. both sides use 192.168.1.0/24 but on different physical networks).
+    /// Dials direct local / virtual-LAN candidates in two fast tiers before touching a relay:
+    /// Tier 1 races same-subnet physical LAN candidates (600ms); Tier 2 races shared Tailscale /
+    /// ZeroTier / WireGuard overlay candidates (650ms). Returns `None` quickly if unreachable.
     async fn try_same_lan_direct(&self, target: &EndpointAddr) -> Option<Connection> {
         let local = self.local_ip_addrs().await;
         let lan: Vec<SocketAddr> = target
@@ -803,26 +1053,59 @@ impl AetherNode {
             .copied()
             .filter(|remote| local.iter().any(|l| same_lan(l, remote)))
             .collect();
-        if lan.is_empty() {
+        if !lan.is_empty() {
+            let mut lan_addr = EndpointAddr::new(target.id);
+            for sock in &lan {
+                lan_addr = lan_addr.with_ip_addr(*sock);
+            }
+            match tokio::time::timeout(
+                Duration::from_millis(600),
+                self.endpoint.connect(lan_addr, AETHER_ALPN),
+            )
+            .await
+            {
+                Ok(Ok(conn)) => return Some(conn),
+                Ok(Err(err)) => {
+                    tracing::info!("same-LAN direct dial to {lan:?} failed ({err:#})");
+                }
+                Err(_) => {
+                    tracing::info!("same-LAN direct dial to {lan:?} timed out");
+                }
+            }
+        }
+
+        let overlay: Vec<SocketAddr> = target
+            .ip_addrs()
+            .copied()
+            .filter(|remote| !lan.contains(remote) && local.iter().any(|l| same_overlay_vpn(l, remote)))
+            .collect();
+        if overlay.is_empty() {
             return None;
         }
-        let mut lan_addr = EndpointAddr::new(target.id);
-        for sock in &lan {
-            lan_addr = lan_addr.with_ip_addr(*sock);
+        let mut overlay_addr = EndpointAddr::new(target.id);
+        for sock in &overlay {
+            overlay_addr = overlay_addr.with_ip_addr(*sock);
         }
         match tokio::time::timeout(
-            Duration::from_millis(800),
-            self.endpoint.connect(lan_addr, AETHER_ALPN),
+            Duration::from_millis(650),
+            self.endpoint.connect(overlay_addr, AETHER_ALPN),
         )
         .await
         {
-            Ok(Ok(conn)) => Some(conn),
+            Ok(Ok(conn)) => {
+                tracing::info!("virtual-LAN/VPN direct dial to {overlay:?} succeeded");
+                Some(conn)
+            }
             Ok(Err(err)) => {
-                tracing::info!("same-LAN direct dial to {lan:?} failed ({err:#}); using relay");
+                tracing::info!(
+                    "virtual-LAN/VPN direct dial to {overlay:?} failed ({err:#}); using relay/P2P"
+                );
                 None
             }
             Err(_) => {
-                tracing::info!("same-LAN direct dial to {lan:?} timed out; using relay");
+                tracing::info!(
+                    "virtual-LAN/VPN direct dial to {overlay:?} timed out; using relay/P2P"
+                );
                 None
             }
         }
@@ -941,9 +1224,8 @@ impl AetherNode {
                 || self.custom_relays.read().iter().any(|u| u == h_url)
                 || default_prod_relays().iter().any(|c| &c.url == h_url);
             if !known {
-                self.endpoint
-                    .insert_relay(h_url.clone(), Arc::new(relay_config_for_url(h_url)))
-                    .await;
+                let cfg = resolve_relay_config(h_url, &self.pinned_qad_certs).await;
+                self.endpoint.insert_relay(h_url.clone(), Arc::new(cfg)).await;
             }
         }
 
@@ -964,7 +1246,9 @@ impl AetherNode {
                 .clone()
                 .or_else(|| self.custom_relays.read().first().cloned())
                 .context("AETHER_FORCE_RELAY set but neither peer has a relay URL")?;
-            let relay_ep = bind_relay_only_endpoint(&self.identity, &relay_url).await?;
+            let relay_cfg = resolve_relay_config(&relay_url, &self.pinned_qad_certs).await;
+            let relay_ep =
+                bind_relay_only_endpoint(&self.identity, relay_cfg, &self.pinned_qad_certs).await?;
             for _ in 0..60 {
                 if relay_ep.addr().relay_urls().next().is_some() {
                     break;
@@ -2003,6 +2287,11 @@ mod tests {
     #[test]
     fn test_direct_path_label_classifies_lan_p2p_and_ipv6() {
         assert_eq!(direct_path_label(&"192.168.1.5:1".parse().unwrap()), "LAN");
+        assert_eq!(direct_path_label(&"100.80.1.2:1".parse().unwrap()), "VPN-Direct");
+        assert_eq!(
+            direct_path_label(&"[fd7a:115c:a1e0:ab12::1]:1".parse().unwrap()),
+            "VPN-Direct"
+        );
         assert_eq!(direct_path_label(&"203.0.113.10:1".parse().unwrap()), "P2P");
         assert_eq!(direct_path_label(&"[2408:8207::1]:1".parse().unwrap()), "P2P-v6");
         assert_eq!(direct_path_label(&"[fd00::1]:1".parse().unwrap()), "LAN");
@@ -2013,6 +2302,43 @@ mod tests {
         assert_eq!(
             socket_from_debug("Ip(10.0.0.2:7)"),
             Some("10.0.0.2:7".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn test_tailscale_and_overlay_vpn_recognition() {
+        let p = |s: &str| -> SocketAddr { s.parse().unwrap() };
+        assert!(same_overlay_vpn(&p("100.64.1.10:1"), &p("100.110.25.8:2")));
+        assert!(!same_overlay_vpn(&p("100.64.1.10:1"), &p("192.168.1.20:2")));
+        assert!(same_overlay_vpn(
+            &p("[fd7a:115c:a1e0:1::a]:1"),
+            &p("[fd7a:115c:a1e0:2::b]:2")
+        ));
+        assert!(!same_overlay_vpn(
+            &p("[fd7a:115c:a1e0:1::a]:1"),
+            &p("[fd12:3456:789a:2::b]:2")
+        ));
+        assert!(same_overlay_vpn(&p("10.144.0.2:1"), &p("10.147.8.9:2")));
+        assert!(same_overlay_vpn(&p("172.16.0.2:1"), &p("172.31.8.9:2")));
+        assert!(!same_overlay_vpn(&p("192.168.1.2:1"), &p("192.168.2.9:2")));
+
+        // Priority: Physical LAN (0) < Overlay/ULA (1) < Global IPv6 (2) < Public IPv4 (3)
+        let mixed = vec![
+            p("203.0.113.10:5000"),
+            p("[2408:8207::1]:5000"),
+            p("100.80.1.2:5000"),
+            p("[fd7a:115c:a1e0:1::1]:5000"),
+            p("192.168.1.50:5000"),
+        ];
+        assert_eq!(
+            filter_advertisable_addrs(mixed),
+            vec![
+                p("192.168.1.50:5000"),
+                p("100.80.1.2:5000"),
+                p("[fd7a:115c:a1e0:1::1]:5000"),
+                p("[2408:8207::1]:5000"),
+                p("203.0.113.10:5000"),
+            ]
         );
     }
 
@@ -2378,5 +2704,100 @@ mod tests {
         uni_reader.abort();
         vs.conn.close(0u32.into(), b"done");
         hs.conn.close(0u32.into(), b"done");
+    }
+
+    #[test]
+    fn test_qad_pinned_cert_verifier_rejects_mismatch() {
+        let cert = CertificateDer::from(b"valid-qad-cert-der".to_vec());
+        let wrong_cert = CertificateDer::from(b"tampered-qad-cert-der".to_vec());
+        let expected_hash = *blake3::hash(cert.as_ref()).as_bytes();
+
+        let pinned = PinnedQadCerts::default();
+        pinned.insert("119.91.57.197".to_string(), expected_hash);
+
+        let verifier = PinnedOrWebPkiVerifier::new(
+            pinned,
+            Arc::new(rustls::crypto::ring::default_provider()),
+        )
+        .unwrap();
+
+        let server_name = ServerName::try_from("119.91.57.197").unwrap();
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_700_000_000));
+        assert!(verifier
+            .verify_server_cert(&cert, &[], &server_name, &[], now)
+            .is_ok());
+        assert!(verifier
+            .verify_server_cert(&wrong_cert, &[], &server_name, &[], now)
+            .is_err());
+
+        let v6_url = RelayUrl::from_str("http://[2001:db8::10]:3340/").unwrap();
+        assert_eq!(relay_url_pin_key(&v6_url).as_deref(), Some("2001:db8::10"));
+        let v6_sn = ServerName::try_from("2001:db8::10").unwrap();
+        assert_eq!(server_name_pin_key(&v6_sn), "2001:db8::10");
+    }
+
+    #[tokio::test]
+    async fn test_self_hosted_relay_qad_discovers_observed_addr() {
+        use aether_relay::{RelayServer, RelayServerConfig};
+        use std::sync::atomic::Ordering;
+
+        let srv = RelayServer::spawn(RelayServerConfig {
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let expected_qad_port = srv.qad_addr().expect("QAD UDP port must be active").port();
+        assert!(expected_qad_port > 0);
+        let relay_url = format!("http://{}/", srv.local_addr());
+
+        let host_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let viewer_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let host = AetherNode::bind_host(host_id, None, Some(relay_url.clone()))
+            .await
+            .unwrap();
+        let viewer = AetherNode::bind_viewer(viewer_id, None, Some(relay_url))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            host.pinned_qad_certs
+                .get("127.0.0.1")
+                .as_ref()
+                .map(hex::encode)
+                .as_deref(),
+            srv.qad_cert_blake3_hex(),
+            "host should pin self-hosted QAD cert BLAKE3 fingerprint from /healthz"
+        );
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(host.endpoint.online(), viewer.endpoint.online());
+        })
+        .await
+        .expect("endpoints failed to register with self-hosted relay");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if srv.stats().qad_connections.load(Ordering::Relaxed) >= 1
+                && host.endpoint.addr().ip_addrs().next().is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let qad_conns = srv.stats().qad_connections.load(Ordering::Relaxed);
+        assert!(
+            qad_conns >= 1,
+            "expected self-hosted QAD UDP endpoint to accept >= 1 probe, got {qad_conns}"
+        );
+        assert!(
+            host.endpoint.addr().ip_addrs().next().is_some(),
+            "expected endpoint addr to contain discovered/local IP addresses"
+        );
+
+        host.endpoint.close().await;
+        viewer.endpoint.close().await;
+        srv.shutdown().await.unwrap();
     }
 }

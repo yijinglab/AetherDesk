@@ -13,6 +13,9 @@ mod d3d11_csc;
 mod mf_h264;
 #[cfg(target_os = "windows")]
 mod mf_h264_dec;
+#[cfg(target_os = "windows")]
+mod nvenc;
+mod nvenc_ffi;
 
 #[cfg(target_os = "windows")]
 pub use d3d11_csc::D3d11FrameInput;
@@ -54,6 +57,87 @@ fn gpu_csc_allowed() -> bool {
             .as_str(),
         "0" | "off" | "false" | "no"
     )
+}
+
+/// Direct `nvEncodeAPI64.dll` hardware encoding is preferred on NVIDIA GPUs unless `AETHER_NVENC=0`.
+#[cfg(target_os = "windows")]
+fn nvenc_allowed() -> bool {
+    !matches!(
+        std::env::var("AETHER_NVENC")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "off" | "false" | "no"
+    )
+}
+
+#[cfg(target_os = "windows")]
+enum HwEncoder {
+    Nvenc(nvenc::NvencEncoder),
+    Mf(mf_h264::MfH264Encoder),
+}
+
+#[cfg(target_os = "windows")]
+impl HwEncoder {
+    fn is_nvenc(&self) -> bool {
+        matches!(self, Self::Nvenc(_))
+    }
+
+    fn uses_d3d11_surfaces(&self) -> bool {
+        match self {
+            Self::Nvenc(_) => true,
+            Self::Mf(m) => m.uses_d3d11_surfaces(),
+        }
+    }
+
+    fn set_idr_boost(&mut self, factor: u32) {
+        match self {
+            Self::Nvenc(n) => n.set_idr_boost(factor),
+            Self::Mf(m) => m.set_idr_boost(factor),
+        }
+    }
+
+    fn set_rate(&mut self, bitrate_kbps: u32, fps: u32) {
+        match self {
+            Self::Nvenc(n) => {
+                let _ = n.reconfigure_rate(bitrate_kbps, fps);
+            }
+            Self::Mf(m) => {
+                m.set_fps(fps);
+                let _ = m.set_bitrate(bitrate_kbps);
+            }
+        }
+    }
+
+    fn encode_dxgi_surface(
+        &mut self,
+        nv12_tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        force_keyframe: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        match self {
+            Self::Nvenc(n) => n.encode_dxgi_surface(nv12_tex, force_keyframe),
+            Self::Mf(m) => m.encode_dxgi_surface(nv12_tex, force_keyframe),
+        }
+    }
+
+    fn encode_nv12(
+        &mut self,
+        nv12: &[u8],
+        force_keyframe: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        match self {
+            Self::Nvenc(_) => Err("NVENC Direct requires D3D11 surface input".to_string()),
+            Self::Mf(m) => m.encode_nv12(nv12, force_keyframe),
+        }
+    }
+
+    fn poll_pending(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
+        match self {
+            Self::Nvenc(_) => Ok(None),
+            Self::Mf(m) => m.poll_pending(),
+        }
+    }
 }
 
 const CODEC_TAG_H264_I420: u8 = 0x26;
@@ -387,14 +471,17 @@ pub struct ScreenEncoder {
     gpu_csc: Option<d3d11_csc::D3d11VideoConverter>,
     #[cfg(target_os = "windows")]
     gpu_csc_failed: bool,
-    /// Media Foundation hardware encoder (NVENC / Quick Sync / AMF), preferred over OpenH264.
+    /// Hardware encoder (Direct NVENC or Media Foundation MFT), preferred over OpenH264.
     #[cfg(target_os = "windows")]
-    hw: Option<mf_h264::MfH264Encoder>,
+    hw: Option<HwEncoder>,
     /// Raw pointer key of the `ID3D11Device` `hw` was opened with (`0` when opened in CPU mode).
     #[cfg(target_os = "windows")]
     hw_device_key: usize,
     #[cfg(target_os = "windows")]
     hw_bt709: bool,
+    /// Adapter `ID3D11Device` raw key where Direct NVENC failed; falls back to MFT on that adapter.
+    #[cfg(target_os = "windows")]
+    nvenc_failed_device_key: Option<usize>,
     /// Set after the hardware encoder failed once; the session then stays on OpenH264.
     #[cfg(target_os = "windows")]
     hw_failed: bool,
@@ -441,6 +528,8 @@ impl ScreenEncoder {
             hw_device_key: 0,
             #[cfg(target_os = "windows")]
             hw_bt709: false,
+            #[cfg(target_os = "windows")]
+            nvenc_failed_device_key: None,
             #[cfg(target_os = "windows")]
             hw_failed: false,
             #[cfg(target_os = "windows")]
@@ -578,17 +667,19 @@ impl ScreenEncoder {
         };
         if self.hw.is_some()
             && self.h264_dims == (enc_w, enc_h)
-            && self.h264_fps == self.target_fps
             && self.hw_device_key == dev_key
             && self.hw_bt709
             && self.active_codec == used_codec
         {
-            if self.significant_bitrate_shift() {
-                let target = self.target_bitrate_kbps;
+            let fps_changed = self.h264_fps != self.target_fps;
+            if fps_changed || self.significant_bitrate_shift() {
+                let target_br = self.target_bitrate_kbps;
+                let target_fps = self.target_fps;
                 if let Some(hw) = self.hw.as_mut() {
-                    hw.set_bitrate(target);
+                    hw.set_rate(target_br, u32::from(target_fps));
                 }
-                self.h264_bitrate_kbps = target;
+                self.h264_bitrate_kbps = target_br;
+                self.h264_fps = target_fps;
                 self.frames_since_reconfig = 0;
             } else {
                 self.frames_since_reconfig = self.frames_since_reconfig.saturating_add(1);
@@ -598,16 +689,75 @@ impl ScreenEncoder {
 
         // Release any previous session before opening a new one (some GPUs cap concurrent sessions).
         self.hw = None;
-        let mut open_result =
-            mf_h264::MfH264Encoder::new_with_d3d11(
+        if nvenc_allowed() && self.nvenc_failed_device_key != Some(dev_key) {
+            let mut nv_res = nvenc::NvencEncoder::new_d3d11(
+                &input.device,
                 enc_w,
                 enc_h,
                 self.target_bitrate_kbps,
                 u32::from(self.target_fps),
-                Some((&input.device, input.adapter_luid)),
-                true,
                 used_codec,
             );
+            if nv_res.is_err() && used_codec == VideoCodec::Hevc {
+                if let Ok(enc_h264) = nvenc::NvencEncoder::new_d3d11(
+                    &input.device,
+                    enc_w,
+                    enc_h,
+                    self.target_bitrate_kbps,
+                    u32::from(self.target_fps),
+                    VideoCodec::H264,
+                ) {
+                    tracing::warn!(
+                        "NVENC Direct HEVC unavailable ({}); falling back to NVENC H.264",
+                        nv_res.as_ref().err().map(String::as_str).unwrap_or_default()
+                    );
+                    self.hevc_failed = true;
+                    used_codec = VideoCodec::H264;
+                    nv_res = Ok(enc_h264);
+                }
+            }
+            match nv_res {
+                Ok(mut enc) => {
+                    enc.set_idr_boost(self.idr_boost);
+                    self.backend = format!(
+                        "NVENC Direct (VRAM zero-copy, {} P1 ULL)",
+                        used_codec.label()
+                    );
+                    tracing::info!(
+                        "hardware {} encoder NVENC Direct at {enc_w}x{enc_h} {}fps",
+                        used_codec.label(),
+                        self.target_fps,
+                    );
+                    self.active_codec = used_codec;
+                    self.hw = Some(HwEncoder::Nvenc(enc));
+                    self.hw_device_key = dev_key;
+                    self.hw_bt709 = true;
+                    self.h264 = None;
+                    self.h264_dims = (enc_w, enc_h);
+                    self.h264_fps = self.target_fps;
+                    self.h264_bitrate_kbps = self.target_bitrate_kbps;
+                    self.frames_since_reconfig = 0;
+                    self.force_next_idr = true;
+                    return true;
+                }
+                Err(err) => {
+                    tracing::info!(
+                        "NVENC Direct unavailable ({err}); trying Media Foundation MFT"
+                    );
+                    self.nvenc_failed_device_key = Some(dev_key);
+                }
+            }
+        }
+
+        let mut open_result = mf_h264::MfH264Encoder::new_with_d3d11(
+            enc_w,
+            enc_h,
+            self.target_bitrate_kbps,
+            u32::from(self.target_fps),
+            Some((&input.device, input.adapter_luid)),
+            true,
+            used_codec,
+        );
         if open_result.is_err() && used_codec == VideoCodec::Hevc {
             if let Err(err) = &open_result {
                 tracing::warn!("hardware HEVC encoder unavailable, falling back to H.264: {err}");
@@ -646,7 +796,7 @@ impl ScreenEncoder {
                 self.active_codec = used_codec;
                 let mut enc = enc;
                 enc.set_idr_boost(self.idr_boost);
-                self.hw = Some(enc);
+                self.hw = Some(HwEncoder::Mf(enc));
                 self.hw_device_key = dev_key;
                 self.hw_bt709 = true;
                 self.h264 = None;
@@ -673,16 +823,18 @@ impl ScreenEncoder {
         }
         if self.hw.is_some()
             && self.h264_dims == (enc_w, enc_h)
-            && self.h264_fps == self.target_fps
             && self.hw_device_key == 0
             && !self.hw_bt709
         {
-            if self.significant_bitrate_shift() {
+            let fps_changed = self.h264_fps != self.target_fps;
+            if fps_changed || self.significant_bitrate_shift() {
                 let target = self.target_bitrate_kbps;
+                let target_fps = self.target_fps;
                 if let Some(hw) = self.hw.as_mut() {
-                    hw.set_bitrate(target);
+                    hw.set_rate(target, u32::from(target_fps));
                 }
                 self.h264_bitrate_kbps = target;
+                self.h264_fps = target_fps;
                 self.frames_since_reconfig = 0;
             } else {
                 self.frames_since_reconfig = self.frames_since_reconfig.saturating_add(1);
@@ -733,7 +885,7 @@ impl ScreenEncoder {
                 self.active_codec = used_codec;
                 let mut enc = enc;
                 enc.set_idr_boost(self.idr_boost);
-                self.hw = Some(enc);
+                self.hw = Some(HwEncoder::Mf(enc));
                 self.hw_device_key = 0;
                 self.hw_bt709 = false;
                 self.h264 = None;
@@ -858,12 +1010,20 @@ impl ScreenEncoder {
                             return Ok(None);
                         }
                         Err(err) => {
-                            tracing::warn!(
-                                "GPU H.264 encode failed, falling back to CPU OpenH264: {err}"
-                            );
+                            let was_nvenc = self.hw.as_ref().is_some_and(HwEncoder::is_nvenc);
                             self.hw = None;
-                            self.hw_failed = true;
                             self.force_next_idr = true;
+                            if was_nvenc {
+                                tracing::warn!(
+                                    "NVENC Direct encode failed ({err}); falling back to Media Foundation MFT"
+                                );
+                                self.nvenc_failed_device_key = Some(input.device.as_raw() as usize);
+                            } else {
+                                tracing::warn!(
+                                    "GPU H.264 encode failed, falling back to CPU OpenH264: {err}"
+                                );
+                                self.hw_failed = true;
+                            }
                         }
                     }
                 }
@@ -1039,10 +1199,17 @@ impl ScreenEncoder {
                     return Ok(None);
                 }
                 Err(err) => {
-                    tracing::warn!("hardware reencode failed: {err}");
+                    let was_nvenc = self.hw.as_ref().is_some_and(HwEncoder::is_nvenc);
+                    let failed_dev = self.hw_device_key;
                     self.hw = None;
-                    self.hw_failed = true;
                     self.force_next_idr = true;
+                    if was_nvenc {
+                        tracing::warn!("NVENC Direct reencode failed ({err}); falling back to MFT");
+                        self.nvenc_failed_device_key = (failed_dev != 0).then_some(failed_dev);
+                    } else {
+                        tracing::warn!("hardware reencode failed: {err}");
+                        self.hw_failed = true;
+                    }
                     return Ok(None);
                 }
             }

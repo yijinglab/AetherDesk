@@ -8,6 +8,6 @@ RUN apk add --no-cache curl ca-certificates \
 
 FROM scratch
 COPY --from=fetcher /aether-relay /aether-relay
-EXPOSE 3340
+EXPOSE 3340/tcp 3340/udp
 ENTRYPOINT ["/aether-relay"]
 CMD ["--http-bind", "0.0.0.0:3340"]
