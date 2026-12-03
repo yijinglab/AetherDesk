@@ -10,3 +10,13 @@ services:
       - "${AETHER_SIGNAL_PORT:-8440}:8440"
     volumes:
       - ./signal-data:/data
+
+  aether-relay:
+    build:
+      context: .
+      dockerfile: Dockerfile.relay
+    image: aether-relay:latest
+    container_name: aether-relay
+    restart: unless-stopped
+    ports:
+      - "${AETHER_RELAY_PORT:-3340}:3340"

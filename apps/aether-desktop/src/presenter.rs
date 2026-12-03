@@ -4,8 +4,8 @@ use aether_input::{ClipboardBridge, InputInjector};
 use aether_media::{packetize_frame_with_fec, AbrController, AbrDecision};
 use aether_net::{HostSession, IncomingDatagram, ViewerSession};
 use aether_proto::{
-    ControlMessage, InputEvent, InputOrderer, SequencedInputFrame, CAP_CLIPBOARD_SYNC,
-    CAP_FILE_TRANSFER, CAP_INPUT_CONTROL,
+    ControlMessage, InputEvent, InputOrderer, SequencedInputFrame, CAP_AUDIO_STREAM,
+    CAP_CLIPBOARD_SYNC, CAP_FILE_TRANSFER, CAP_INPUT_CONTROL,
 };
 use parking_lot::{Condvar, Mutex};
 use std::{
@@ -155,6 +155,7 @@ pub async fn serve_authenticated_peer(
     }));
 
     let active_monitor = Arc::new(AtomicU32::new(0));
+    let active_monitor_rect = Arc::new(Mutex::new(None::<(i32, i32, i32, i32)>));
     let conn = session.conn.clone();
     let granted_caps = session.granted_caps;
     let ctrl_tx = Arc::new(tokio::sync::Mutex::new(session.ctrl_tx));
@@ -338,7 +339,6 @@ pub async fn serve_authenticated_peer(
                     guard.force_keyframe = true;
                 }
                 ControlMessage::SwitchMonitor { monitor_index } => {
-                    mon_ctrl.store(u32::from(monitor_index), Ordering::Relaxed);
                     cfg_ctrl.lock().switch_monitor = Some(monitor_index);
                 }
                 ControlMessage::StreamViewport {
@@ -436,6 +436,7 @@ pub async fn serve_authenticated_peer(
 
     let stop_input = stop_flag.clone();
     let mon_input = active_monitor.clone();
+    let rect_input = active_monitor_rect.clone();
     let notice_input = on_notice.clone();
     let ctrl_tx_input_notice = ctrl_tx.clone();
     let rt_input = tokio::runtime::Handle::current();
@@ -456,6 +457,7 @@ pub async fn serve_authenticated_peer(
                 return;
             }
             injector.set_monitor_index(mon_input.load(Ordering::Relaxed));
+            injector.set_monitor_rect(*rect_input.lock());
             for ev in events {
                 if let Err(err) = injector.inject(&ev) {
                     if last_inject_warn.elapsed() >= Duration::from_secs(4) {
@@ -555,6 +557,8 @@ pub async fn serve_authenticated_peer(
     let slot_producer = frame_slot.clone();
     let stop_cap = stop_flag.clone();
     let cfg_cap = shared_cfg.clone();
+    let mon_cap = active_monitor.clone();
+    let rect_cap = active_monitor_rect.clone();
     let ctrl_tx_cursor = ctrl_tx.clone();
     let conn_cap = conn.clone();
     let rt_cap = tokio::runtime::Handle::current();
@@ -587,6 +591,7 @@ pub async fn serve_authenticated_peer(
             stop_cap.store(true, Ordering::Relaxed);
             return;
         };
+        *rect_cap.lock() = Some(capturer.desktop_rect());
         let mut last_shape_hash = [0u8; 32];
 
         while !stop_cap.load(Ordering::Relaxed) && conn_cap.close_reason().is_none() {
@@ -595,8 +600,38 @@ pub async fn serve_authenticated_peer(
                 g.switch_monitor.take()
             };
             if let Some(mon_idx) = switch_mon {
-                let _ = capturer.switch_monitor(u32::from(mon_idx));
-                cfg_cap.lock().force_keyframe = true;
+                let total = DesktopCapturer::monitor_count().max(1);
+                let target = mon_idx % total;
+                let tx_ref = ctrl_tx_cursor.clone();
+                match capturer.switch_monitor(u32::from(target)) {
+                    Ok(()) => {
+                        mon_cap.store(u32::from(target), Ordering::Relaxed);
+                        *rect_cap.lock() = Some(capturer.desktop_rect());
+                        cfg_cap.lock().force_keyframe = true;
+                        let (w, h) = capturer.dimensions();
+                        let text = format!("Monitor {}/{} ({w}x{h})", target + 1, total);
+                        rt_cap.spawn(async move {
+                            let mut guard = tx_ref.lock().await;
+                            let _ = aether_net::write_control_msg(
+                                &mut guard,
+                                &ControlMessage::HostNotice { text },
+                            )
+                            .await;
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!("failed to switch to monitor {target}: {err:#}");
+                        let text = format!("Monitor switch failed: {err}");
+                        rt_cap.spawn(async move {
+                            let mut guard = tx_ref.lock().await;
+                            let _ = aether_net::write_control_msg(
+                                &mut guard,
+                                &ControlMessage::HostNotice { text },
+                            )
+                            .await;
+                        });
+                    }
+                }
             }
 
             let Ok(tick) = capturer.poll_next(8) else {
@@ -1032,6 +1067,20 @@ pub async fn serve_authenticated_peer(
         let _ = done_tx.send(result);
     });
 
+    // 3c. WASAPI Desktop Loopback Audio -> Opus Datagram sender (zero blocking, DTX silence suppression)
+    let audio_handle = if (granted_caps & CAP_AUDIO_STREAM) != 0 {
+        let conn_audio = conn.clone();
+        Some(aether_audio::spawn_host_audio_sender(stop_flag.clone(), move |dgram| {
+            if conn_audio.close_reason().is_some() {
+                return false;
+            }
+            let _ = conn_audio.send_datagram(dgram);
+            true
+        }))
+    } else {
+        None
+    };
+
     if let Ok(Err(err)) = done_rx.await {
         tracing::error!("encoder pipeline error: {err:#}");
     }
@@ -1043,11 +1092,14 @@ pub async fn serve_authenticated_peer(
     input_dgram_task.abort();
     file_accept_task.abort();
     conn.close(0u32.into(), b"session ended");
-    // Wait until DXGI capture, hardware encoder, and input threads exit cleanly.
+    // Wait until DXGI capture, hardware encoder, input, and audio threads exit cleanly.
     let _ = tokio::task::spawn_blocking(move || {
         let _ = cap_handle.join();
         let _ = enc_handle.join();
         let _ = input_handle.join();
+        if let Some(h) = audio_handle {
+            let _ = h.join();
+        }
     })
     .await;
     Ok(())

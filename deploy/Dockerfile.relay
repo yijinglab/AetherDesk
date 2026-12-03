@@ -1,0 +1,12 @@
+# deploy/Dockerfile.relay
+# 超轻量无状态 QUIC 加密中继镜像（基于预编译静态 musl 二进制构建 ~3MB FROM scratch 容器）
+FROM alpine:3.20 AS fetcher
+ARG RELAY_BINARY_URL=https://github.com/yijinglab/AetherDesk/releases/download/m1-latest/aether-relay-linux-x64
+RUN apk add --no-cache curl ca-certificates \
+    && curl -fSL "${RELAY_BINARY_URL}" -o /aether-relay \
+    && chmod +x /aether-relay
+
+FROM scratch
+COPY --from=fetcher /aether-relay /aether-relay
+EXPOSE 3340
+ENTRYPOINT ["/aether-relay", "--http-bind", "0.0.0.0:3340"]

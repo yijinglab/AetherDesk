@@ -83,6 +83,7 @@ pub fn relaunch_as_admin_with_args(args: &[&str]) -> anyhow::Result<bool> {
 
 pub struct InputInjector {
     active_monitor_index: u32,
+    active_monitor_rect: Option<(i32, i32, i32, i32)>,
     /// Buttons whose press was injected and not yet released.
     held_buttons: Vec<MouseButtonKind>,
     /// Keys `(scan_code, extended)` whose press was injected and not yet released.
@@ -96,6 +97,7 @@ impl InputInjector {
         enable_per_monitor_dpi_awareness();
         Ok(Self {
             active_monitor_index: 0,
+            active_monitor_rect: None,
             held_buttons: Vec::new(),
             held_keys: Vec::new(),
             last_pos: (32768, 32768),
@@ -104,6 +106,10 @@ impl InputInjector {
 
     pub fn set_monitor_index(&mut self, index: u32) {
         self.active_monitor_index = index;
+    }
+
+    pub fn set_monitor_rect(&mut self, rect: Option<(i32, i32, i32, i32)>) {
+        self.active_monitor_rect = rect;
     }
 
     pub fn inject(&mut self, event: &InputEvent) -> anyhow::Result<()> {
@@ -159,7 +165,7 @@ impl InputInjector {
     fn send(&mut self, event: &InputEvent) -> anyhow::Result<()> {
         #[cfg(target_os = "windows")]
         {
-            win_imp::inject_win32(self.active_monitor_index, event)
+            win_imp::inject_win32(self.active_monitor_index, self.active_monitor_rect, event)
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -267,15 +273,31 @@ mod win_imp {
         fresh
     }
 
-    /// Maps `(norm_x, norm_y)` (`0..=65535`) on `monitor_index` into Win32 Virtual Desktop
-    /// normalized coordinates (`0..=65535` across `SM_*VIRTUALSCREEN`) so High-DPI and multi-monitor
-    /// setups always land on the exact pixel shown in the viewer!
-    fn map_monitor_norm_to_virtual_desk(monitor_index: u32, norm_x: u16, norm_y: u16) -> (i32, i32) {
+    /// Maps `(norm_x, norm_y)` (`0..=65535`) on `monitor_index` (or exact DXGI `monitor_rect`
+    /// when supplied) into Win32 Virtual Desktop normalized coordinates (`0..=65535` across
+    /// `SM_*VIRTUALSCREEN`) so High-DPI and multi-monitor setups always land on the exact pixel
+    /// shown in the viewer!
+    fn map_monitor_norm_to_virtual_desk(
+        monitor_index: u32,
+        monitor_rect: Option<(i32, i32, i32, i32)>,
+        norm_x: u16,
+        norm_y: u16,
+    ) -> (i32, i32) {
         let layout = current_display_layout();
-        let mon_rect = layout
-            .monitors
-            .get(monitor_index as usize)
-            .copied()
+        let explicit_rect = monitor_rect.and_then(|(left, top, right, bottom)| {
+            if right > left && bottom > top {
+                Some(RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                })
+            } else {
+                None
+            }
+        });
+        let mon_rect = explicit_rect
+            .or_else(|| layout.monitors.get(monitor_index as usize).copied())
             .or_else(|| layout.monitors.first().copied())
             .unwrap_or_else(|| unsafe {
                 RECT {
@@ -299,10 +321,15 @@ mod win_imp {
         (v_dx, v_dy)
     }
 
-    pub fn inject_win32(monitor_index: u32, event: &InputEvent) -> anyhow::Result<()> {
+    pub fn inject_win32(
+        monitor_index: u32,
+        monitor_rect: Option<(i32, i32, i32, i32)>,
+        event: &InputEvent,
+    ) -> anyhow::Result<()> {
         match *event {
             InputEvent::MouseMove { norm_x, norm_y } => {
-                let (dx, dy) = map_monitor_norm_to_virtual_desk(monitor_index, norm_x, norm_y);
+                let (dx, dy) =
+                    map_monitor_norm_to_virtual_desk(monitor_index, monitor_rect, norm_x, norm_y);
                 let move_in = INPUT {
                     r#type: INPUT_MOUSE,
                     Anonymous: INPUT_0 {
@@ -340,7 +367,8 @@ mod win_imp {
                 norm_x,
                 norm_y,
             } => {
-                let (dx, dy) = map_monitor_norm_to_virtual_desk(monitor_index, norm_x, norm_y);
+                let (dx, dy) =
+                    map_monitor_norm_to_virtual_desk(monitor_index, monitor_rect, norm_x, norm_y);
                 let (btn_flag, mouse_data) = match (button, pressed) {
                     (MouseButtonKind::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
                     (MouseButtonKind::Left, false) => (MOUSEEVENTF_LEFTUP, 0),

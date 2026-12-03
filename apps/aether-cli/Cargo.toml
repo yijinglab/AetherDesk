@@ -11,17 +11,11 @@ path = "src/main.rs"
 [dependencies]
 aether-proto = { path = "../../crates/aether-proto" }
 aether-crypto = { path = "../../crates/aether-crypto" }
-aether-net = { path = "../../crates/aether-net" }
-aether-media = { path = "../../crates/aether-media" }
-aether-capture = { path = "../../crates/aether-capture" }
 aether-codec = { path = "../../crates/aether-codec" }
 aether-render = { path = "../../crates/aether-render" }
 aether-input = { path = "../../crates/aether-input" }
-tokio.workspace = true
-bytes.workspace = true
-parking_lot.workspace = true
+aether-viewer = { path = "../../crates/aether-viewer" }
 clap.workspace = true
 hex.workspace = true
-tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true

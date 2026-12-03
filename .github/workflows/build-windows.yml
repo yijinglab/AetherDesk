@@ -50,7 +50,7 @@ jobs:
       - name: Enforce MIT license purity gate
         run: cargo deny check licenses
 
-      - name: Run headless core unit tests (Proto, Crypto, Signal, Media FEC, Codec, Net)
+      - name: Run headless core unit tests (Proto, Crypto, Signal, Media FEC, Codec, Net, Audio)
         run: |
           set -o pipefail
           if ! cargo test \
@@ -59,7 +59,8 @@ jobs:
             -p aether-signal \
             -p aether-media \
             -p aether-codec \
-            -p aether-net 2>&1 | tee test_headless.log; then
+            -p aether-net \
+            -p aether-audio 2>&1 | tee test_headless.log; then
             ERR_MSG=$(grep -A 14 -E 'failures:|test result: FAILED|panicked at|error\[|error:' test_headless.log | tail -n 140 | sed ':a;N;$!ba;s/\r//g;s/%/%25/g;s/\n/%0A/g')
             echo "::error title=UnitTestDiagnostic::${ERR_MSG}"
             exit 1

@@ -307,6 +307,9 @@ impl LatestFrameQueue {
 pub enum ViewportAction {
     CycleResolution,
     ScaleChanged(DisplayScaleMode),
+    CycleMonitor,
+    SelectMonitor(u8),
+    ToggleAudioMute,
 }
 
 #[derive(Debug, Clone)]
@@ -1673,7 +1676,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 if event.repeat {
                     return;
                 }
-                // Local viewport hotkeys: Ctrl+Alt+S (scale), Ctrl+Alt+R (resolution), Ctrl+Alt+F (fullscreen).
+                // Local viewport hotkeys: Ctrl+Alt+S (scale), Ctrl+Alt+R (resolution),
+                // Ctrl+Alt+F (fullscreen), Ctrl+Alt+M / 1..9 (monitor), Ctrl+Alt+A (mute audio),
+                // Ctrl+Alt+Shift+Z (relative mouse lock).
                 if event.state == ElementState::Pressed
                     && self.modifiers.control_key()
                     && self.modifiers.alt_key()
@@ -1695,6 +1700,48 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             self.release_forwarded_input();
                             if let Some(tx) = &self.action_tx {
                                 let _ = tx.send(ViewportAction::CycleResolution);
+                            }
+                            return;
+                        }
+                        PhysicalKey::Code(KeyCode::KeyM) => {
+                            self.release_forwarded_input();
+                            if let Some(tx) = &self.action_tx {
+                                let _ = tx.send(ViewportAction::CycleMonitor);
+                            }
+                            return;
+                        }
+                        PhysicalKey::Code(KeyCode::KeyA) => {
+                            self.release_forwarded_input();
+                            if let Some(tx) = &self.action_tx {
+                                let _ = tx.send(ViewportAction::ToggleAudioMute);
+                            }
+                            return;
+                        }
+                        PhysicalKey::Code(
+                            code @ (KeyCode::Digit1
+                            | KeyCode::Digit2
+                            | KeyCode::Digit3
+                            | KeyCode::Digit4
+                            | KeyCode::Digit5
+                            | KeyCode::Digit6
+                            | KeyCode::Digit7
+                            | KeyCode::Digit8
+                            | KeyCode::Digit9),
+                        ) => {
+                            self.release_forwarded_input();
+                            let idx = match code {
+                                KeyCode::Digit1 => 0,
+                                KeyCode::Digit2 => 1,
+                                KeyCode::Digit3 => 2,
+                                KeyCode::Digit4 => 3,
+                                KeyCode::Digit5 => 4,
+                                KeyCode::Digit6 => 5,
+                                KeyCode::Digit7 => 6,
+                                KeyCode::Digit8 => 7,
+                                _ => 8,
+                            };
+                            if let Some(tx) = &self.action_tx {
+                                let _ = tx.send(ViewportAction::SelectMonitor(idx));
                             }
                             return;
                         }

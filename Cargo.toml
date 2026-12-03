@@ -11,12 +11,14 @@ members = [
     "crates/aether-codec",
     "crates/aether-render",
     "crates/aether-input",
+    "crates/aether-audio",
+    "crates/aether-viewer",
     "apps/aether-desktop",
     "apps/aether-cli",
 ]
 
 [workspace.package]
-version = "0.2.17"
+version = "0.2.18"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/yijinglab/AetherDesk"
@@ -55,10 +57,11 @@ hex = "0.4"
 iroh = "1.5"
 iroh-relay = { version = "1.5", features = ["server"] }
 
-# SIMD Forward Error Correction, Real-Time H.264 & Lossless Fallback
+# SIMD Forward Error Correction, Real-Time H.264, Opus Audio & Lossless Fallback
 reed-solomon-simd = "3.0"
 openh264 = "0.9"
 lz4_flex = "0.11"
+rusty-opus = "1.2"
 
 # Native DX12 / Vulkan / GL / WARP GPU Rendering & Windowing
 wgpu = "24.0"
@@ -78,6 +81,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_Security_Cryptography",
     "Win32_System_Com",

@@ -115,13 +115,14 @@ pub struct DxgiCapturer {
     has_captured_initial: bool,
     width: u32,
     height: u32,
+    desktop_rect: (i32, i32, i32, i32),
     epoch: Instant,
     pointer_buf: Vec<u8>,
 }
 
 impl DxgiCapturer {
     pub fn new(target_monitor_index: u32) -> anyhow::Result<Self> {
-        let (device, context, dupl, adapter_luid, width, height) =
+        let (device, context, dupl, adapter_luid, width, height, desktop_rect) =
             Self::init_pipeline(target_monitor_index)?;
         Ok(Self {
             monitor_index: target_monitor_index,
@@ -136,6 +137,7 @@ impl DxgiCapturer {
             has_captured_initial: false,
             width,
             height,
+            desktop_rect,
             epoch: Instant::now(),
             pointer_buf: Vec::with_capacity(16 * 1024),
         })
@@ -143,6 +145,10 @@ impl DxgiCapturer {
 
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    pub fn desktop_rect(&self) -> (i32, i32, i32, i32) {
+        self.desktop_rect
     }
 
     fn init_pipeline(
@@ -154,6 +160,7 @@ impl DxgiCapturer {
         LUID,
         u32,
         u32,
+        (i32, i32, i32, i32),
     )> {
         unsafe {
             let factory: IDXGIFactory1 =
@@ -247,6 +254,22 @@ impl DxgiCapturer {
                 .DuplicateOutput(&device)
                 .context("IDXGIOutput1::DuplicateOutput failed")?;
             let dupl_desc = dupl.GetDesc();
+            let desktop_rect = output1
+                .GetDesc()
+                .map(|d| {
+                    (
+                        d.DesktopCoordinates.left,
+                        d.DesktopCoordinates.top,
+                        d.DesktopCoordinates.right,
+                        d.DesktopCoordinates.bottom,
+                    )
+                })
+                .unwrap_or((
+                    0,
+                    0,
+                    dupl_desc.ModeDesc.Width as i32,
+                    dupl_desc.ModeDesc.Height as i32,
+                ));
 
             Ok((
                 device,
@@ -255,6 +278,7 @@ impl DxgiCapturer {
                 adapter_luid,
                 dupl_desc.ModeDesc.Width,
                 dupl_desc.ModeDesc.Height,
+                desktop_rect,
             ))
         }
     }
@@ -266,7 +290,7 @@ impl DxgiCapturer {
         self.ring_dims = (0, 0);
         self.staging_cache = Arc::new(Mutex::new(None));
         self.has_captured_initial = false;
-        let (device, context, dupl, adapter_luid, width, height) =
+        let (device, context, dupl, adapter_luid, width, height, desktop_rect) =
             Self::init_pipeline(self.monitor_index)?;
         self.device = device;
         self.context = context;
@@ -274,6 +298,7 @@ impl DxgiCapturer {
         self.adapter_luid = adapter_luid;
         self.width = width;
         self.height = height;
+        self.desktop_rect = desktop_rect;
         Ok(())
     }
 

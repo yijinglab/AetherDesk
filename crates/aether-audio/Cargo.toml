@@ -1,0 +1,15 @@
+[package]
+name = "aether-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aether-proto = { path = "../aether-proto" }
+rusty-opus.workspace = true
+anyhow.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true

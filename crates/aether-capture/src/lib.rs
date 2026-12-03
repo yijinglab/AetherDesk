@@ -92,6 +92,17 @@ impl DesktopCapturer {
         }
     }
 
+    pub fn desktop_rect(&self) -> (i32, i32, i32, i32) {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.desktop_rect()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            (0, 0, self.synthetic_dims.0 as i32, self.synthetic_dims.1 as i32)
+        }
+    }
+
     pub fn monitor_count() -> u8 {
         #[cfg(target_os = "windows")]
         {

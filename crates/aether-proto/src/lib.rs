@@ -31,6 +31,13 @@ pub const FLAG_YUV444: u8 = 0b0000_0100;
 pub const FLAG_SYNTHETIC: u8 = 0b0000_1000;
 pub const VIDEO_HEADER_LEN: usize = 20;
 pub const CURSOR_POS_DATAGRAM_LEN: usize = 14;
+pub const AUDIO_HEADER_LEN: usize = 11;
+
+/// Audio codec identifiers inside [`AudioDatagram`].
+pub const AUDIO_CODEC_OPUS: u8 = 0x01;
+/// Audio datagram flags.
+pub const AUDIO_FLAG_STEREO: u8 = 0b0000_0001;
+pub const AUDIO_FLAG_SILENCE: u8 = 0b0000_0010;
 
 /// Fine-grained session capability bitmasks.
 pub const CAP_VIEW_SCREEN: u32 = 1 << 0;
@@ -147,6 +154,53 @@ impl CursorPosDatagram {
             x: src.get_i32(),
             y: src.get_i32(),
             visible,
+        })
+    }
+}
+
+/// Real-time encoded audio frame carried over QUIC unreliable datagrams (`PACKET_TYPE_AUDIO`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDatagram {
+    pub flags: u8,
+    pub codec: u8,
+    pub seq: u32,
+    pub timestamp_samples: u32,
+    pub payload: Bytes,
+}
+
+impl AudioDatagram {
+    pub fn encode(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(AUDIO_HEADER_LEN + self.payload.len());
+        buf.put_u8(PACKET_TYPE_AUDIO);
+        buf.put_u8(self.flags);
+        buf.put_u8(self.codec);
+        buf.put_u32(self.seq);
+        buf.put_u32(self.timestamp_samples);
+        buf.extend_from_slice(&self.payload);
+        buf.freeze()
+    }
+
+    pub fn decode(mut src: &[u8]) -> Result<Self, ProtoError> {
+        if src.len() < AUDIO_HEADER_LEN {
+            return Err(ProtoError::Truncated {
+                expected: AUDIO_HEADER_LEN,
+                actual: src.len(),
+            });
+        }
+        let tag = src.get_u8();
+        if tag != PACKET_TYPE_AUDIO {
+            return Err(ProtoError::UnexpectedPacketType(tag));
+        }
+        let flags = src.get_u8();
+        let codec = src.get_u8();
+        let seq = src.get_u32();
+        let timestamp_samples = src.get_u32();
+        Ok(Self {
+            flags,
+            codec,
+            seq,
+            timestamp_samples,
+            payload: Bytes::copy_from_slice(src),
         })
     }
 }
@@ -1047,5 +1101,38 @@ mod tests {
         );
         assert_eq!(sanitize_filename("CON.txt").as_deref(), Some("file_CON.txt"));
         assert_eq!(sanitize_filename("..."), None);
+    }
+
+    #[test]
+    fn test_audio_datagram_roundtrip() {
+        let pkt = AudioDatagram {
+            flags: AUDIO_FLAG_STEREO,
+            codec: AUDIO_CODEC_OPUS,
+            seq: 12_345,
+            timestamp_samples: 12_345 * 960,
+            payload: Bytes::from_static(b"opus-frame-bytes"),
+        };
+        let encoded = pkt.encode();
+        assert_eq!(encoded.len(), AUDIO_HEADER_LEN + b"opus-frame-bytes".len());
+        let decoded = AudioDatagram::decode(&encoded).unwrap();
+        assert_eq!(decoded, pkt);
+
+        let silent = AudioDatagram {
+            flags: AUDIO_FLAG_STEREO | AUDIO_FLAG_SILENCE,
+            codec: AUDIO_CODEC_OPUS,
+            seq: 12_346,
+            timestamp_samples: 12_346 * 960,
+            payload: Bytes::new(),
+        };
+        let dec_silent = AudioDatagram::decode(&silent.encode()).unwrap();
+        assert_eq!(dec_silent, silent);
+
+        assert!(matches!(
+            AudioDatagram::decode(&[PACKET_TYPE_AUDIO, 0, 1]),
+            Err(ProtoError::Truncated {
+                expected: AUDIO_HEADER_LEN,
+                actual: 3
+            })
+        ));
     }
 }

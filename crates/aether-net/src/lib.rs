@@ -1,9 +1,10 @@
 use aether_crypto::{DeviceIdentity, HostPakeHandshake, ViewerPakeHandshake};
 use aether_proto::{
-    normalize_short_code, sanitize_filename, ControlMessage, CursorPosDatagram,
+    normalize_short_code, sanitize_filename, AudioDatagram, ControlMessage, CursorPosDatagram,
     FileTransferFrame, InputEvent, SequencedInputFrame, SignedNodeLease, AETHER_ALPN,
-    CAP_DEFAULT_INTERACTIVE, FILE_CHUNK_BYTES, MAX_FILE_TRANSFER_BYTES, PACKET_TYPE_CURSOR_POS,
-    PACKET_TYPE_URGENT_INPUT, PACKET_TYPE_VIDEO, PROTOCOL_VERSION, SEQUENCED_INPUT_STREAM_MAGIC,
+    CAP_DEFAULT_INTERACTIVE, FILE_CHUNK_BYTES, MAX_FILE_TRANSFER_BYTES, PACKET_TYPE_AUDIO,
+    PACKET_TYPE_CURSOR_POS, PACKET_TYPE_URGENT_INPUT, PACKET_TYPE_VIDEO, PROTOCOL_VERSION,
+    SEQUENCED_INPUT_STREAM_MAGIC,
 };
 use aether_signal::SignalClient;
 use anyhow::Context;
@@ -29,6 +30,7 @@ use url::Url;
 pub enum IncomingDatagram {
     VideoShard(Bytes),
     CursorPos(CursorPosDatagram),
+    AudioPacket(AudioDatagram),
     UrgentInput(SequencedInputFrame),
     Other(Bytes),
 }
@@ -827,11 +829,24 @@ impl AetherNode {
     }
 
     /// Resolves either an `aether://` direct ticket or a 9-digit short code (`382-910-447` / `382-910-447@server`),
-    /// dials the remote peer over QUIC, and executes the MITM-bound SPAKE2+ handshake.
+    /// dials the remote peer over QUIC, and executes the MITM-bound SPAKE2+ handshake with
+    /// default interactive capabilities.
     pub async fn connect_viewer(
         &self,
         target_query: &str,
         passcode: &str,
+    ) -> anyhow::Result<ViewerSession> {
+        self.connect_viewer_with_caps(target_query, passcode, CAP_DEFAULT_INTERACTIVE)
+            .await
+    }
+
+    /// Connects to a remote Host while requesting an explicit session capability bitmask (e.g.
+    /// omitting `CAP_AUDIO_STREAM` when audio streaming is disabled).
+    pub async fn connect_viewer_with_caps(
+        &self,
+        target_query: &str,
+        passcode: &str,
+        requested_caps: u32,
     ) -> anyhow::Result<ViewerSession> {
         let trimmed = target_query.trim();
         let now_unix = SystemTime::now()
@@ -1019,7 +1034,7 @@ impl AetherNode {
                 protocol_version: PROTOCOL_VERSION,
                 viewer_endpoint_id: self.identity.public_bytes(),
                 short_code: normalized_code.clone(),
-                requested_caps: CAP_DEFAULT_INTERACTIVE,
+                requested_caps,
             },
         )
         .await?;
@@ -1282,6 +1297,10 @@ impl ViewerSession {
             PACKET_TYPE_CURSOR_POS => {
                 let pos = CursorPosDatagram::from_bytes(&raw)?;
                 Ok(IncomingDatagram::CursorPos(pos))
+            }
+            PACKET_TYPE_AUDIO => {
+                let audio = AudioDatagram::decode(&raw)?;
+                Ok(IncomingDatagram::AudioPacket(audio))
             }
             PACKET_TYPE_URGENT_INPUT => {
                 let urgent = SequencedInputFrame::decode_urgent_datagram(&raw)?;

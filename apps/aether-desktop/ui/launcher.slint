@@ -4,7 +4,7 @@ export component MainWindow inherits Window {
     title: "AetherDesk - Decentralized Low-Latency Remote Desktop";
     min-width: 760px;
     preferred-width: 780px;
-    preferred-height: 770px;
+    preferred-height: 795px;
     background: #0d1117;
 
     init => {
@@ -33,6 +33,7 @@ export component MainWindow inherits Window {
     in-out property <int> stream-codec-index: 0;
     in-out property <int> stream-bitrate-preset-index: 0;
     in-out property <string> stream-bitrate-input: "auto";
+    in-out property <bool> audio-enabled: true;
     in property <bool> local-signal-running: false;
     in-out property <bool> auto-rotate-passcode: false;
 
@@ -329,6 +330,11 @@ export component MainWindow inherits Window {
                     CheckBox {
                         text: "Enable YUV 4:4:4 True-Color Mode";
                         checked <=> root.yuv444-enabled;
+                    }
+
+                    CheckBox {
+                        text: "Enable Remote Audio (WASAPI + Opus)";
+                        checked <=> root.audio-enabled;
                     }
 
                     Button {

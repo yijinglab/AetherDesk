@@ -18,6 +18,8 @@ aether-capture = { path = "../../crates/aether-capture" }
 aether-codec = { path = "../../crates/aether-codec" }
 aether-render = { path = "../../crates/aether-render" }
 aether-input = { path = "../../crates/aether-input" }
+aether-audio = { path = "../../crates/aether-audio" }
+aether-viewer = { path = "../../crates/aether-viewer" }
 slint.workspace = true
 axum.workspace = true
 tokio.workspace = true
