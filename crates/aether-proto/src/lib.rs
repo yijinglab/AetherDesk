@@ -50,6 +50,8 @@ pub const CAP_RELATIVE_MOUSE: u32 = 1 << 6;
 /// Indicates M2+ peer support for Trusted Ed25519 zero-passcode auth, dual-PAKE (one-time +
 /// unattended password), SendCtrlAltDel, and bidirectional file browsing/pull.
 pub const CAP_TRUSTED_AUTH: u32 = 1 << 7;
+/// Indicates Host support for Virtual-Display-Driver headless creation and dynamic resolution changes.
+pub const CAP_VIRTUAL_DISPLAY: u32 = 1 << 8;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
@@ -354,6 +356,14 @@ pub enum ControlMessage {
     },
     /// Viewer requests the Host's SYSTEM service to inject Ctrl+Alt+Del (Secure Attention Sequence).
     SendCtrlAltDel,
+    /// Viewer requests the Host's Virtual-Display-Driver monitor to switch to a specific desktop
+    /// resolution and refresh rate (dynamic client matching or manual preset). Appended last to
+    /// preserve bincode variant discriminants.
+    SetVirtualDisplayMode {
+        width: u32,
+        height: u32,
+        refresh_hz: u16,
+    },
 }
 
 impl ControlMessage {
@@ -1286,6 +1296,27 @@ mod tests {
         match decoded {
             ControlMessage::CursorShapeSelect { shape_hash } => {
                 assert_eq!(shape_hash, [0xAB; 32]);
+            }
+            other => panic!("unexpected control message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_set_virtual_display_mode_roundtrip() {
+        let msg = ControlMessage::SetVirtualDisplayMode {
+            width: 2560,
+            height: 1600,
+            refresh_hz: 90,
+        };
+        let framed = msg.encode_framed().unwrap();
+        let decoded = ControlMessage::decode_payload(&framed[4..]).unwrap();
+        match decoded {
+            ControlMessage::SetVirtualDisplayMode {
+                width,
+                height,
+                refresh_hz,
+            } => {
+                assert_eq!((width, height, refresh_hz), (2560, 1600, 90));
             }
             other => panic!("unexpected control message: {other:?}"),
         }

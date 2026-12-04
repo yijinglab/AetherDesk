@@ -115,10 +115,11 @@ impl GpuDesktopTexture {
     }
 }
 
-pub fn enumerate_monitor_count() -> u8 {
+/// Returns the true count of active DXGI display outputs (may be `0` on a headless host).
+pub fn enumerate_physical_monitor_count() -> u8 {
     unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-            return 1;
+            return 0;
         };
         let mut total: u8 = 0;
         let mut a_idx = 0u32;
@@ -130,7 +131,41 @@ pub fn enumerate_monitor_count() -> u8 {
             }
             a_idx += 1;
         }
-        total.max(1)
+        total
+    }
+}
+
+pub fn enumerate_monitor_count() -> u8 {
+    enumerate_physical_monitor_count().max(1)
+}
+
+/// Finds the flat DXGI monitor index whose `DXGI_OUTPUT_DESC.DeviceName` matches `device_name`
+/// (e.g. `\\.\DISPLAY2`).
+pub fn find_monitor_index_by_device_name(device_name: &str) -> Option<u32> {
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        let mut flat_idx = 0u32;
+        let mut a_idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(a_idx) {
+            let mut o_idx = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(o_idx) {
+                if let Ok(desc) = output.GetDesc() {
+                    let len = desc
+                        .DeviceName
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.DeviceName.len());
+                    let name = String::from_utf16_lossy(&desc.DeviceName[..len]);
+                    if name.eq_ignore_ascii_case(device_name) {
+                        return Some(flat_idx);
+                    }
+                }
+                flat_idx += 1;
+                o_idx += 1;
+            }
+            a_idx += 1;
+        }
+        None
     }
 }
 

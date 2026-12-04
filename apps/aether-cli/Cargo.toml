@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 aether-proto = { path = "../../crates/aether-proto" }
+aether-vdd = { path = "../../crates/aether-vdd" }
 aether-crypto = { path = "../../crates/aether-crypto" }
 aether-codec = { path = "../../crates/aether-codec" }
 aether-render = { path = "../../crates/aether-render" }

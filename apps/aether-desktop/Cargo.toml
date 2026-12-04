@@ -15,6 +15,7 @@ aether-signal = { path = "../../crates/aether-signal" }
 aether-net = { path = "../../crates/aether-net" }
 aether-media = { path = "../../crates/aether-media" }
 aether-capture = { path = "../../crates/aether-capture" }
+aether-vdd = { path = "../../crates/aether-vdd" }
 aether-codec = { path = "../../crates/aether-codec" }
 aether-render = { path = "../../crates/aether-render" }
 aether-input = { path = "../../crates/aether-input" }

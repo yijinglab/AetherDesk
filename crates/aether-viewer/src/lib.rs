@@ -108,12 +108,21 @@ pub fn stream_control_messages(
     } else {
         base_kbps
     };
-    vec![
+    let mut msgs = vec![
         ControlMessage::ConfigureCodec { hevc },
         ControlMessage::StreamViewport {
             max_width: plan.max_output.0,
             max_height: plan.max_output.1,
         },
+    ];
+    if plan.max_output.0 < 65_535 && plan.max_output.1 < 65_535 {
+        msgs.push(ControlMessage::SetVirtualDisplayMode {
+            width: plan.max_output.0,
+            height: plan.max_output.1,
+            refresh_hz: u16::from(init_fps.max(60)),
+        });
+    }
+    msgs.extend([
         ControlMessage::ConfigureStream {
             max_fps: init_fps,
             target_bitrate_kbps: init_kbps,
@@ -127,7 +136,8 @@ pub fn stream_control_messages(
             min_bitrate_kbps: if yuv444 { 8_000 } else { 2_000 },
             max_bitrate_kbps: if auto_bitrate { 1_000_000 } else { init_kbps },
         },
-    ]
+    ]);
+    msgs
 }
 
 fn resolve_monitor_target(

@@ -1,4 +1,4 @@
-﻿# scripts/pull-latest-exe.ps1
+# scripts/pull-latest-exe.ps1
 # 一键从 GitHub 最新正式版 Release（或指定 Tag / m1-latest 滚动预发布版）拉取云端编译可执行文件
 param(
     [string]$Repo = "yijinglab/AetherDesk",

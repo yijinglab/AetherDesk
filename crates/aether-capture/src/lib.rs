@@ -103,6 +103,18 @@ impl DesktopCapturer {
         }
     }
 
+    /// Returns the actual number of DXGI display outputs (`0` on a headless host with no monitor).
+    pub fn physical_monitor_count() -> u8 {
+        #[cfg(target_os = "windows")]
+        {
+            win_dxgi::enumerate_physical_monitor_count()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            1
+        }
+    }
+
     pub fn monitor_count() -> u8 {
         #[cfg(target_os = "windows")]
         {
@@ -111,6 +123,19 @@ impl DesktopCapturer {
         #[cfg(not(target_os = "windows"))]
         {
             1
+        }
+    }
+
+    /// Finds the flat DXGI monitor index matching a Win32 GDI device name such as `\\.\DISPLAY2`.
+    pub fn find_monitor_index_by_device_name(device_name: &str) -> Option<u32> {
+        #[cfg(target_os = "windows")]
+        {
+            win_dxgi::find_monitor_index_by_device_name(device_name)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = device_name;
+            None
         }
     }
 

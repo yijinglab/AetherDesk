@@ -1,0 +1,273 @@
+//! Pure-Rust parser and minimal-diff editor for `Virtual-Display-Driver`'s `vdd_settings.xml`.
+//!
+//! Default path on Windows: `C:\VirtualDisplayDriver\vdd_settings.xml`
+//! (overridable via the `AETHER_VDD_SETTINGS_PATH` environment variable).
+
+use crate::{VddError, VddResolution};
+use std::path::{Path, PathBuf};
+
+/// Default location of Virtual-Display-Driver's XML configuration file on Windows.
+pub const DEFAULT_VDD_SETTINGS_PATH: &str = r"C:\VirtualDisplayDriver\vdd_settings.xml";
+
+/// Resolves the active `vdd_settings.xml` path (honoring `AETHER_VDD_SETTINGS_PATH` if set).
+pub fn settings_path() -> PathBuf {
+    if let Some(custom) = std::env::var_os("AETHER_VDD_SETTINGS_PATH") {
+        if !custom.is_empty() {
+            return PathBuf::from(custom);
+        }
+    }
+    PathBuf::from(DEFAULT_VDD_SETTINGS_PATH)
+}
+
+/// Parses `<monitors>...<count>N</count>...</monitors>` from `vdd_settings.xml`.
+pub fn parse_monitor_count(xml: &str) -> Option<u32> {
+    let monitors_start = xml.find("<monitors>")?;
+    let monitors_end = xml[monitors_start..].find("</monitors>")? + monitors_start;
+    let block = &xml[monitors_start..monitors_end];
+    extract_tag_u32(block, "count")
+}
+
+/// Updates `<count>N</count>` inside `<monitors>...</monitors>`.
+pub fn set_monitor_count(xml: &str, count: u32) -> Result<String, VddError> {
+    let monitors_start = xml
+        .find("<monitors>")
+        .ok_or_else(|| VddError::XmlFormat("missing <monitors> section".into()))?;
+    let monitors_end = xml[monitors_start..]
+        .find("</monitors>")
+        .map(|off| monitors_start + off)
+        .ok_or_else(|| VddError::XmlFormat("missing </monitors> closing tag".into()))?;
+
+    let block = &xml[monitors_start..monitors_end];
+    let open_rel = block
+        .find("<count>")
+        .ok_or_else(|| VddError::XmlFormat("missing <count> inside <monitors>".into()))?;
+    let close_rel = block[open_rel..]
+        .find("</count>")
+        .map(|off| open_rel + off)
+        .ok_or_else(|| VddError::XmlFormat("missing </count> inside <monitors>".into()))?;
+
+    let value_start = monitors_start + open_rel + "<count>".len();
+    let value_end = monitors_start + close_rel;
+
+    let mut out = String::with_capacity(xml.len() + 8);
+    out.push_str(&xml[..value_start]);
+    out.push_str(&count.to_string());
+    out.push_str(&xml[value_end..]);
+    Ok(out)
+}
+
+/// Returns `true` if `mode` is already declared in `<resolutions>...</resolutions>`
+/// (either with an exact `<refresh_rate>` or covered by a `<g_refresh_rate>` in `<global>`).
+pub fn has_resolution(xml: &str, mode: VddResolution) -> bool {
+    let global_has_hz = parse_global_refresh_rates(xml).contains(&mode.refresh_hz);
+
+    let Some(res_start) = xml.find("<resolutions>") else {
+        return false;
+    };
+    let Some(res_end_rel) = xml[res_start..].find("</resolutions>") else {
+        return false;
+    };
+    let mut cursor = &xml[res_start..res_start + res_end_rel];
+
+    while let Some(item_start) = cursor.find("<resolution>") {
+        let rest = &cursor[item_start + "<resolution>".len()..];
+        let Some(item_end) = rest.find("</resolution>") else {
+            break;
+        };
+        let item = &rest[..item_end];
+        let w = extract_tag_u32(item, "width");
+        let h = extract_tag_u32(item, "height");
+        let hz = extract_tag_u32(item, "refresh_rate");
+        if w == Some(mode.width) && h == Some(mode.height) {
+            if hz == Some(mode.refresh_hz) || global_has_hz {
+                return true;
+            }
+        }
+        cursor = &rest[item_end + "</resolution>".len()..];
+    }
+    false
+}
+
+/// Ensures `mode` is present in `<resolutions>...</resolutions>` (minimal-diff insertion before
+/// `</resolutions>`). Returns `(updated_xml, changed)`.
+pub fn ensure_resolution(xml: &str, mode: VddResolution) -> Result<(String, bool), VddError> {
+    if has_resolution(xml, mode) {
+        return Ok((xml.to_string(), false));
+    }
+
+    let close_pos = xml
+        .find("</resolutions>")
+        .ok_or_else(|| VddError::XmlFormat("missing </resolutions> section".into()))?;
+
+    let entry = format!(
+        "        <resolution>\n            <width>{}</width>\n            <height>{}</height>\n            <refresh_rate>{}</refresh_rate>\n        </resolution>\n    ",
+        mode.width, mode.height, mode.refresh_hz
+    );
+
+    let mut out = String::with_capacity(xml.len() + entry.len());
+    out.push_str(&xml[..close_pos]);
+    out.push_str(&entry);
+    out.push_str(&xml[close_pos..]);
+    Ok((out, true))
+}
+
+/// Generates a minimal, upstream-compatible `vdd_settings.xml` when none exists yet.
+pub fn default_vdd_settings_xml(count: u32, gpu_name: &str, initial: VddResolution) -> String {
+    let mut xml = format!(
+        r#"<?xml version='1.0' encoding='utf-8'?>
+<vdd_settings>
+    <monitors>
+        <count>{count}</count>
+    </monitors>
+    <gpu>
+        <friendlyname>{gpu_name}</friendlyname>
+    </gpu>
+    <global>
+        <g_refresh_rate>60</g_refresh_rate>
+        <g_refresh_rate>90</g_refresh_rate>
+        <g_refresh_rate>120</g_refresh_rate>
+    </global>
+    <resolutions>
+        <resolution>
+            <width>1280</width>
+            <height>720</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>1920</width>
+            <height>1080</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>2560</width>
+            <height>1440</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>3840</width>
+            <height>2160</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+    </resolutions>
+    <logging>
+        <SendLogsThroughPipe>true</SendLogsThroughPipe>
+        <logging>false</logging>
+        <debuglogging>false</debuglogging>
+    </logging>
+    <colour>
+        <SDR10bit>false</SDR10bit>
+        <HDRPlus>false</HDRPlus>
+        <ColourFormat>RGB</ColourFormat>
+    </colour>
+    <cursor>
+        <HardwareCursor>true</HardwareCursor>
+        <CursorMaxX>128</CursorMaxX>
+        <CursorMaxY>128</CursorMaxY>
+        <AlphaCursorSupport>true</AlphaCursorSupport>
+    </cursor>
+</vdd_settings>
+"#
+    );
+    if let Ok((updated, true)) = ensure_resolution(&xml, initial) {
+        xml = updated;
+    }
+    xml
+}
+
+/// Ensures `mode` is saved in `path` on disk, creating the parent directory and a default file
+/// if necessary. Returns `true` if the file was modified.
+pub fn ensure_resolution_in_file(path: &Path, mode: VddResolution) -> Result<bool, VddError> {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let xml = default_vdd_settings_xml(1, "default", mode);
+        std::fs::write(path, xml)?;
+        return Ok(true);
+    }
+
+    let existing = std::fs::read_to_string(path)?;
+    let (updated, changed) = ensure_resolution(&existing, mode)?;
+    if changed {
+        std::fs::write(path, updated)?;
+    }
+    Ok(changed)
+}
+
+fn parse_global_refresh_rates(xml: &str) -> Vec<u32> {
+    let mut rates = Vec::new();
+    let Some(start) = xml.find("<global>") else {
+        return rates;
+    };
+    let Some(end_rel) = xml[start..].find("</global>") else {
+        return rates;
+    };
+    let mut cursor = &xml[start..start + end_rel];
+    while let Some(open) = cursor.find("<g_refresh_rate>") {
+        let rest = &cursor[open + "<g_refresh_rate>".len()..];
+        let Some(close) = rest.find("</g_refresh_rate>") else {
+            break;
+        };
+        if let Ok(val) = rest[..close].trim().parse::<u32>() {
+            rates.push(val);
+        }
+        cursor = &rest[close + "</g_refresh_rate>".len()..];
+    }
+    rates
+}
+
+fn extract_tag_u32(block: &str, tag: &str) -> Option<u32> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = block.find(&open)? + open.len();
+    let end = block[start..].find(&close)? + start;
+    block[start..end].trim().parse::<u32>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_XML: &str = r#"<?xml version='1.0' encoding='utf-8'?>
+<vdd_settings>
+    <monitors>
+        <count>1</count>
+    </monitors>
+    <global>
+        <g_refresh_rate>60</g_refresh_rate>
+        <g_refresh_rate>120</g_refresh_rate>
+    </global>
+    <resolutions>
+        <resolution>
+            <width>1920</width>
+            <height>1080</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+    </resolutions>
+</vdd_settings>"#;
+
+    #[test]
+    fn parse_and_update_monitor_count() {
+        assert_eq!(parse_monitor_count(SAMPLE_XML), Some(1));
+        let updated = set_monitor_count(SAMPLE_XML, 2).unwrap();
+        assert_eq!(parse_monitor_count(&updated), Some(2));
+    }
+
+    #[test]
+    fn detects_existing_and_inserts_custom_resolution() {
+        let fhd_60 = VddResolution::new(1920, 1080, 60).unwrap();
+        let fhd_120 = VddResolution::new(1920, 1080, 120).unwrap();
+        let custom = VddResolution::new(2560, 1600, 90).unwrap();
+
+        assert!(has_resolution(SAMPLE_XML, fhd_60));
+        assert!(has_resolution(SAMPLE_XML, fhd_120));
+        assert!(!has_resolution(SAMPLE_XML, custom));
+
+        let (updated, changed) = ensure_resolution(SAMPLE_XML, custom).unwrap();
+        assert!(changed);
+        assert!(has_resolution(&updated, custom));
+
+        let (_, changed_again) = ensure_resolution(&updated, custom).unwrap();
+        assert!(!changed_again);
+    }
+}

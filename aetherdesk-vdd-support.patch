@@ -1,0 +1,1564 @@
+diff --git a/.github/workflows/build-windows.yml b/.github/workflows/build-windows.yml
+index 80d9cbf..82ca44b 100644
+--- a/.github/workflows/build-windows.yml
++++ b/.github/workflows/build-windows.yml
+@@ -61,7 +61,8 @@ jobs:
+             -p aether-codec \
+             -p aether-net \
+             -p aether-audio \
+-            -p aether-relay 2>&1 | tee test_headless.log; then
++            -p aether-relay \
++            -p aether-vdd 2>&1 | tee test_headless.log; then
+             ERR_MSG=$(grep -A 14 -E 'failures:|test result: FAILED|panicked at|error\[|error:' test_headless.log | tail -n 140 | sed ':a;N;$!ba;s/\r//g;s/%/%25/g;s/\n/%0A/g')
+             echo "::error title=UnitTestDiagnostic::${ERR_MSG}"
+             exit 1
+diff --git a/Cargo.toml b/Cargo.toml
+index a80e4dd..9fc76f8 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -8,6 +8,7 @@ members = [
+     "crates/aether-relay",
+     "crates/aether-net",
+     "crates/aether-capture",
++    "crates/aether-vdd",
+     "crates/aether-codec",
+     "crates/aether-render",
+     "crates/aether-input",
+@@ -86,6 +87,9 @@ windows = { version = "0.58", features = [
+     "Win32_System_DataExchange",
+     "Win32_System_LibraryLoader",
+     "Win32_System_RemoteDesktop",
++    "Win32_Storage_FileSystem",
++    "Win32_System_IO",
++    "Win32_System_Pipes",
+     "Win32_System_Services",
+     "Win32_System_Threading",
+     "Win32_UI_HiDpi",
+diff --git a/apps/aether-cli/Cargo.toml b/apps/aether-cli/Cargo.toml
+index 7e268b6..837f5a9 100644
+--- a/apps/aether-cli/Cargo.toml
++++ b/apps/aether-cli/Cargo.toml
+@@ -10,6 +10,7 @@ path = "src/main.rs"
+ 
+ [dependencies]
+ aether-proto = { path = "../../crates/aether-proto" }
++aether-vdd = { path = "../../crates/aether-vdd" }
+ aether-crypto = { path = "../../crates/aether-crypto" }
+ aether-codec = { path = "../../crates/aether-codec" }
+ aether-render = { path = "../../crates/aether-render" }
+diff --git a/apps/aether-cli/src/main.rs b/apps/aether-cli/src/main.rs
+index 8ac8ee3..0bf76ca 100644
+--- a/apps/aether-cli/src/main.rs
++++ b/apps/aether-cli/src/main.rs
+@@ -3,6 +3,7 @@ use aether_crypto::{generate_6digit_passcode, DeviceIdentity};
+ use aether_input::enable_per_monitor_dpi_awareness;
+ use aether_proto::format_short_code_pretty;
+ use aether_render::DisplayScaleMode;
++use aether_vdd::{VddController, VddResolution};
+ use aether_viewer::{run_viewer_session, ViewerSessionConfig};
+ use clap::{Parser, Subcommand};
+ use std::{path::PathBuf, sync::Arc};
+@@ -55,6 +56,30 @@ enum Commands {
+         #[arg(long, default_value_t = 0)]
+         monitor: u8,
+     },
++    /// Inspect or control VirtualDrivers/Virtual-Display-Driver (MttVDD) on this host
++    Vdd {
++        #[command(subcommand)]
++        action: VddAction,
++    },
++}
++
++#[derive(Debug, Subcommand)]
++enum VddAction {
++    /// Probe driver pipe, XML config, and active virtual displays
++    Status,
++    /// Set active virtual monitor count (e.g. 1 to attach, 0 to remove)
++    Count { count: u32 },
++    /// Change the active virtual display resolution (auto-injects into vdd_settings.xml if needed)
++    SetRes {
++        width: u32,
++        height: u32,
++        #[arg(long, default_value_t = 60)]
++        hz: u32,
++    },
++    /// Pin the virtual display driver to a specific GPU friendly name
++    SetGpu { name: String },
++    /// Send RELOAD_DRIVER over the MttVDD named pipe
++    Reload,
+ }
+ 
+ fn parse_codec(raw: &str) -> Result<CodecPreference, String> {
+@@ -158,6 +183,57 @@ fn main() -> anyhow::Result<()> {
+             println!("Sample Passcode   : {}", generate_6digit_passcode());
+             Ok(())
+         }
++        Commands::Vdd { action } => {
++            let vdd = VddController::new();
++            match action {
++                VddAction::Status => {
++                    let st = vdd.probe();
++                    println!("VDD Pipe Online   : {}", st.pipe_online);
++                    println!(
++                        "Settings Path     : {} (exists={})",
++                        st.settings_path.display(),
++                        st.settings_exists
++                    );
++                    println!("Configured Count  : {:?}", st.configured_count);
++                    if st.active_displays.is_empty() {
++                        println!("Active Displays   : none");
++                    } else {
++                        for d in &st.active_displays {
++                            println!(
++                                "Active Display    : {} ({}) {}x{}@{}Hz primary={}",
++                                d.device_name,
++                                d.device_string,
++                                d.width,
++                                d.height,
++                                d.refresh_hz,
++                                d.is_primary
++                            );
++                        }
++                    }
++                }
++                VddAction::Count { count } => {
++                    vdd.set_display_count(count)?;
++                    println!("Set virtual display count to {count}");
++                }
++                VddAction::SetRes { width, height, hz } => {
++                    let mode = VddResolution::new(width, height, hz)?;
++                    let info = vdd.set_resolution(mode)?;
++                    println!(
++                        "Virtual display {} switched to {}x{}@{}Hz",
++                        info.device_name, info.width, info.height, info.refresh_hz
++                    );
++                }
++                VddAction::SetGpu { name } => {
++                    vdd.set_gpu(&name)?;
++                    println!("Assigned virtual display GPU to "{name}"");
++                }
++                VddAction::Reload => {
++                    vdd.reload_driver()?;
++                    println!("Sent RELOAD_DRIVER to MttVDD");
++                }
++            }
++            Ok(())
++        }
+         Commands::Connect {
+             target,
+             passcode,
+diff --git a/apps/aether-desktop/Cargo.toml b/apps/aether-desktop/Cargo.toml
+index f6f06c4..eb5f131 100644
+--- a/apps/aether-desktop/Cargo.toml
++++ b/apps/aether-desktop/Cargo.toml
+@@ -15,6 +15,7 @@ aether-signal = { path = "../../crates/aether-signal" }
+ aether-net = { path = "../../crates/aether-net" }
+ aether-media = { path = "../../crates/aether-media" }
+ aether-capture = { path = "../../crates/aether-capture" }
++aether-vdd = { path = "../../crates/aether-vdd" }
+ aether-codec = { path = "../../crates/aether-codec" }
+ aether-render = { path = "../../crates/aether-render" }
+ aether-input = { path = "../../crates/aether-input" }
+diff --git a/apps/aether-desktop/src/presenter.rs b/apps/aether-desktop/src/presenter.rs
+index 0fd3a9a..74df280 100644
+--- a/apps/aether-desktop/src/presenter.rs
++++ b/apps/aether-desktop/src/presenter.rs
+@@ -1,4 +1,5 @@
+ use aether_capture::{CapturedDesktopFrame, DesktopCapturer};
++use aether_vdd::{VddController, VddResolution, VirtualDisplaySessionGuard};
+ use aether_codec::{ScreenEncoder, DEFAULT_MAX_OUTPUT};
+ use aether_input::{ClipboardBridge, InputInjector};
+ use aether_media::{
+@@ -100,6 +101,8 @@ struct SharedEncoderState {
+     hevc: bool,
+     /// Largest stream size requested by the Viewer (`ControlMessage::StreamViewport`).
+     max_output: (u32, u32),
++    /// Pending virtual display resolution request (`SetVirtualDisplayMode` or client Auto match).
++    pending_vdd_mode: Option<VddResolution>,
+ }
+ 
+ /// Capacity-1 overwrite slot decoupling DXGI screen capture from network congestion.
+@@ -167,6 +170,7 @@ pub async fn serve_authenticated_peer(
+         ack_queue_us: 0,
+         hevc: false,
+         max_output: DEFAULT_MAX_OUTPUT,
++        pending_vdd_mode: None,
+     }));
+ 
+     let active_monitor = Arc::new(AtomicU32::new(0));
+@@ -400,7 +404,21 @@ pub async fn serve_authenticated_peer(
+                     max_height,
+                 } => {
+                     tracing::info!("viewer requested stream size up to {max_width}x{max_height}");
+-                    cfg_ctrl.lock().max_output = (max_width.max(2), max_height.max(2));
++                    let mut g = cfg_ctrl.lock();
++                    g.max_output = (max_width.max(2), max_height.max(2));
++                    if max_width < 65_535 && max_height < 65_535 {
++                        let hz = u32::from(g.decision.max_fps).max(60);
++                        g.pending_vdd_mode = Some(VddResolution::clamped(max_width, max_height, hz));
++                    }
++                }
++                ControlMessage::SetVirtualDisplayMode {
++                    width,
++                    height,
++                    refresh_hz,
++                } => {
++                    let mode = VddResolution::clamped(width, height, u32::from(refresh_hz));
++                    tracing::info!("viewer requested virtual display mode {mode}");
++                    cfg_ctrl.lock().pending_vdd_mode = Some(mode);
+                 }
+                 ControlMessage::ClipboardText { text } => {
+                     if let Some(bridge) = &clipboard {
+@@ -647,25 +665,63 @@ pub async fn serve_authenticated_peer(
+ 
+     let cap_handle = std::thread::spawn(move || {
+         let _mmcss = MmcssGuard::games();
++        let vdd_ctrl = VddController::new();
++        let force_vdd = std::env::var("AETHER_VDD_FORCE")
++            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
++            .unwrap_or(false);
++        let physical_count = DesktopCapturer::physical_monitor_count();
++        let mut _vdd_guard: Option<VirtualDisplaySessionGuard> = None;
++        let mut initial_monitor_idx: u32 = 0;
++
++        if physical_count == 0 || force_vdd {
++            let init_mode = cfg_cap
++                .lock()
++                .pending_vdd_mode
++                .take()
++                .unwrap_or_else(|| VddResolution::clamped(1920, 1080, 60));
++            tracing::info!(
++                "headless/VDD host detected (physical_monitors={physical_count}, force_vdd={force_vdd}); bringing up virtual display {init_mode}"
++            );
++            match vdd_ctrl.ensure_headless_display(init_mode) {
++                Ok(guard) => {
++                    if let Some(idx) =
++                        DesktopCapturer::find_monitor_index_by_device_name(&guard.device_name)
++                    {
++                        initial_monitor_idx = idx;
++                    }
++                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
++                        text: format!("Virtual display active ({init_mode})"),
++                    });
++                    _vdd_guard = Some(guard);
++                }
++                Err(err) => {
++                    tracing::warn!("failed to bring up Virtual-Display-Driver: {err}");
++                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
++                        text: format!("Headless VDD unavailable: {err}"),
++                    });
++                }
++            }
++        }
++
+         let mut capturer = None;
+-        for attempt in 0..6 {
++        for attempt in 0..8 {
+             if stop_cap.load(Ordering::Relaxed) {
+                 return;
+             }
+-            match DesktopCapturer::open_monitor(0) {
++            match DesktopCapturer::open_monitor(initial_monitor_idx) {
+                 Ok(cap) => {
+                     capturer = Some(cap);
+                     break;
+                 }
+                 Err(err) => {
+-                    if attempt == 5 {
++                    if attempt == 7 {
+                         tracing::error!(
+                             "failed to open DXGI monitor capture after retries: {err:#}"
+                         );
+                         stop_cap.store(true, Ordering::Relaxed);
+                         return;
+                     }
+-                    std::thread::sleep(Duration::from_millis(40));
++                    std::thread::sleep(Duration::from_millis(80));
+                 }
+             }
+         }
+@@ -673,6 +729,8 @@ pub async fn serve_authenticated_peer(
+             stop_cap.store(true, Ordering::Relaxed);
+             return;
+         };
++        mon_cap.store(initial_monitor_idx, Ordering::Relaxed);
++        let mut last_applied_vdd_mode: Option<VddResolution> = None;
+         *rect_cap.lock() = Some(capturer.desktop_rect());
+         let mut cursor_pos_seq: u32 = 0;
+         let mut last_cursor_pos: Option<(i32, i32, bool)> = None;
+@@ -682,10 +740,49 @@ pub async fn serve_authenticated_peer(
+         let mut consecutive_poll_errors: u32 = 0;
+ 
+         while !stop_cap.load(Ordering::Relaxed) && conn_cap.close_reason().is_none() {
+-            let switch_mon = {
++            let (switch_mon, req_vdd_mode) = {
+                 let mut g = cfg_cap.lock();
+-                g.switch_monitor.take()
++                (g.switch_monitor.take(), g.pending_vdd_mode.take())
+             };
++            if let Some(mode) = req_vdd_mode {
++                let cur_dims = capturer.dimensions();
++                let vdd_active =
++                    _vdd_guard.is_some() || !aether_vdd::display::list_vdd_displays().is_empty();
++                if vdd_active
++                    && last_applied_vdd_mode != Some(mode)
++                    && (cur_dims.0 != mode.width || cur_dims.1 != mode.height)
++                {
++                    let res = if let Some(ref guard) = _vdd_guard {
++                        vdd_ctrl
++                            .set_resolution_for_device(&guard.device_name, mode)
++                            .map(|()| guard.device_name.clone())
++                    } else {
++                        vdd_ctrl.set_resolution(mode).map(|d| d.device_name)
++                    };
++                    match res {
++                        Ok(dev_name) => {
++                            last_applied_vdd_mode = Some(mode);
++                            let target_idx =
++                                DesktopCapturer::find_monitor_index_by_device_name(&dev_name)
++                                    .unwrap_or_else(|| mon_cap.load(Ordering::Relaxed));
++                            if let Err(err) = capturer.switch_monitor(target_idx) {
++                                tracing::warn!("reopen DXGI after VDD resize failed: {err:#}");
++                            } else {
++                                mon_cap.store(target_idx, Ordering::Relaxed);
++                                *rect_cap.lock() = Some(capturer.desktop_rect());
++                                cfg_cap.lock().force_keyframe = true;
++                                last_cursor_pos = None;
++                                let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
++                                    text: format!("Virtual display resized to {mode}"),
++                                });
++                            }
++                        }
++                        Err(err) => {
++                            tracing::warn!("VDD resolution change to {mode} failed: {err}");
++                        }
++                    }
++                }
++            }
+             if let Some(mon_idx) = switch_mon {
+                 let total = DesktopCapturer::monitor_count().max(1);
+                 let target = mon_idx % total;
+diff --git a/crates/aether-capture/src/lib.rs b/crates/aether-capture/src/lib.rs
+index 1483e2f..a6e2fbb 100644
+--- a/crates/aether-capture/src/lib.rs
++++ b/crates/aether-capture/src/lib.rs
+@@ -103,6 +103,18 @@ impl DesktopCapturer {
+         }
+     }
+ 
++    /// Returns the actual number of DXGI display outputs (`0` on a headless host with no monitor).
++    pub fn physical_monitor_count() -> u8 {
++        #[cfg(target_os = "windows")]
++        {
++            win_dxgi::enumerate_physical_monitor_count()
++        }
++        #[cfg(not(target_os = "windows"))]
++        {
++            1
++        }
++    }
++
+     pub fn monitor_count() -> u8 {
+         #[cfg(target_os = "windows")]
+         {
+@@ -114,6 +126,19 @@ impl DesktopCapturer {
+         }
+     }
+ 
++    /// Finds the flat DXGI monitor index matching a Win32 GDI device name such as `\\.\DISPLAY2`.
++    pub fn find_monitor_index_by_device_name(device_name: &str) -> Option<u32> {
++        #[cfg(target_os = "windows")]
++        {
++            win_dxgi::find_monitor_index_by_device_name(device_name)
++        }
++        #[cfg(not(target_os = "windows"))]
++        {
++            let _ = device_name;
++            None
++        }
++    }
++
+     /// Queries primary display pixel resolution without creating an `IDXGIOutputDuplication` handle,
+     /// avoiding single-process DXGI duplication conflicts with active screen-sharing sessions.
+     pub fn primary_screen_dimensions() -> (u32, u32) {
+diff --git a/crates/aether-capture/src/win_dxgi.rs b/crates/aether-capture/src/win_dxgi.rs
+index 30f7715..ad45d2a 100644
+--- a/crates/aether-capture/src/win_dxgi.rs
++++ b/crates/aether-capture/src/win_dxgi.rs
+@@ -115,10 +115,11 @@ impl GpuDesktopTexture {
+     }
+ }
+ 
+-pub fn enumerate_monitor_count() -> u8 {
++/// Returns the true count of active DXGI display outputs (may be `0` on a headless host).
++pub fn enumerate_physical_monitor_count() -> u8 {
+     unsafe {
+         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+-            return 1;
++            return 0;
+         };
+         let mut total: u8 = 0;
+         let mut a_idx = 0u32;
+@@ -130,7 +131,41 @@ pub fn enumerate_monitor_count() -> u8 {
+             }
+             a_idx += 1;
+         }
+-        total.max(1)
++        total
++    }
++}
++
++pub fn enumerate_monitor_count() -> u8 {
++    enumerate_physical_monitor_count().max(1)
++}
++
++/// Finds the flat DXGI monitor index whose `DXGI_OUTPUT_DESC.DeviceName` matches `device_name`
++/// (e.g. `\\.\DISPLAY2`).
++pub fn find_monitor_index_by_device_name(device_name: &str) -> Option<u32> {
++    unsafe {
++        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
++        let mut flat_idx = 0u32;
++        let mut a_idx = 0u32;
++        while let Ok(adapter) = factory.EnumAdapters1(a_idx) {
++            let mut o_idx = 0u32;
++            while let Ok(output) = adapter.EnumOutputs(o_idx) {
++                if let Ok(desc) = output.GetDesc() {
++                    let len = desc
++                        .DeviceName
++                        .iter()
++                        .position(|&c| c == 0)
++                        .unwrap_or(desc.DeviceName.len());
++                    let name = String::from_utf16_lossy(&desc.DeviceName[..len]);
++                    if name.eq_ignore_ascii_case(device_name) {
++                        return Some(flat_idx);
++                    }
++                }
++                flat_idx += 1;
++                o_idx += 1;
++            }
++            a_idx += 1;
++        }
++        None
+     }
+ }
+ 
+diff --git a/crates/aether-proto/src/lib.rs b/crates/aether-proto/src/lib.rs
+index c897b1a..0c7caae 100644
+--- a/crates/aether-proto/src/lib.rs
++++ b/crates/aether-proto/src/lib.rs
+@@ -50,6 +50,8 @@ pub const CAP_RELATIVE_MOUSE: u32 = 1 << 6;
+ /// Indicates M2+ peer support for Trusted Ed25519 zero-passcode auth, dual-PAKE (one-time +
+ /// unattended password), SendCtrlAltDel, and bidirectional file browsing/pull.
+ pub const CAP_TRUSTED_AUTH: u32 = 1 << 7;
++/// Indicates Host support for Virtual-Display-Driver headless creation and dynamic resolution changes.
++pub const CAP_VIRTUAL_DISPLAY: u32 = 1 << 8;
+ pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
+     | CAP_INPUT_CONTROL
+     | CAP_CLIPBOARD_SYNC
+@@ -354,6 +356,14 @@ pub enum ControlMessage {
+     },
+     /// Viewer requests the Host's SYSTEM service to inject Ctrl+Alt+Del (Secure Attention Sequence).
+     SendCtrlAltDel,
++    /// Viewer requests the Host's Virtual-Display-Driver monitor to switch to a specific desktop
++    /// resolution and refresh rate (dynamic client matching or manual preset). Appended last to
++    /// preserve bincode variant discriminants.
++    SetVirtualDisplayMode {
++        width: u32,
++        height: u32,
++        refresh_hz: u16,
++    },
+ }
+ 
+ impl ControlMessage {
+@@ -1291,6 +1301,27 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn test_set_virtual_display_mode_roundtrip() {
++        let msg = ControlMessage::SetVirtualDisplayMode {
++            width: 2560,
++            height: 1600,
++            refresh_hz: 90,
++        };
++        let framed = msg.encode_framed().unwrap();
++        let decoded = ControlMessage::decode_payload(&framed[4..]).unwrap();
++        match decoded {
++            ControlMessage::SetVirtualDisplayMode {
++                width,
++                height,
++                refresh_hz,
++            } => {
++                assert_eq!((width, height, refresh_hz), (2560, 1600, 90));
++            }
++            other => panic!("unexpected control message: {other:?}"),
++        }
++    }
++
+     #[test]
+     fn test_normalize_cursor_coord_bounds() {
+         assert_eq!(normalize_cursor_coord(0, 1920), 0);
+diff --git a/crates/aether-vdd/Cargo.toml b/crates/aether-vdd/Cargo.toml
+new file mode 100644
+index 0000000..0546c10
+--- /dev/null
++++ b/crates/aether-vdd/Cargo.toml
+@@ -0,0 +1,14 @@
++[package]
++name = "aether-vdd"
++version.workspace = true
++edition.workspace = true
++license.workspace = true
++repository.workspace = true
++description = "Rust controller for VirtualDrivers/Virtual-Display-Driver (MttVDD) Named Pipe, XML config, and Windows display modes"
++
++[dependencies]
++thiserror.workspace = true
++tracing.workspace = true
++
++[target.'cfg(target_os = "windows")'.dependencies]
++windows.workspace = true
+diff --git a/crates/aether-vdd/src/display.rs b/crates/aether-vdd/src/display.rs
+new file mode 100644
+index 0000000..ff1f68d
+--- /dev/null
++++ b/crates/aether-vdd/src/display.rs
+@@ -0,0 +1,247 @@
++//! Windows GDI display enumeration and live resolution switching for Virtual-Display-Driver.
++
++use crate::{VddError, VddResolution};
++
++/// Metadata for an active Virtual-Display-Driver monitor reported by Windows GDI.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct VddDisplayInfo {
++    /// Win32 GDI device name, e.g. `\\.\DISPLAY2`.
++    pub device_name: String,
++    /// Adapter/monitor friendly string, e.g. `VDD by MTT`.
++    pub device_string: String,
++    /// Current horizontal resolution in pixels.
++    pub width: u32,
++    /// Current vertical resolution in pixels.
++    pub height: u32,
++    /// Current refresh rate in Hz.
++    pub refresh_hz: u32,
++    /// Whether this virtual display is currently the primary Windows monitor.
++    pub is_primary: bool,
++}
++
++/// Returns `true` if a Windows `DISPLAY_DEVICEW.DeviceString` belongs to
++/// `VirtualDrivers/Virtual-Display-Driver` (`MttVDD`).
++pub fn is_vdd_device_string(device_string: &str) -> bool {
++    let lower = device_string.to_ascii_lowercase();
++    lower.contains("vdd by mtt")
++        || lower.contains("virtual display driver")
++        || lower.contains("mttvdd")
++        || lower.contains("iddcx")
++}
++
++/// Lists all currently attached `Virtual-Display-Driver` displays.
++#[cfg(target_os = "windows")]
++pub fn list_vdd_displays() -> Vec<VddDisplayInfo> {
++    use windows::core::PCWSTR;
++    use windows::Win32::Graphics::Gdi::{
++        EnumDisplayDevicesW, EnumDisplaySettingsExW, DEVMODEW, DISPLAY_DEVICEW,
++        DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE,
++        ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
++    };
++
++    let mut out = Vec::new();
++    let mut dev_idx = 0u32;
++
++    loop {
++        let mut dd = DISPLAY_DEVICEW {
++            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
++            ..Default::default()
++        };
++        let ok = unsafe { EnumDisplayDevicesW(PCWSTR::null(), dev_idx, &mut dd, 0) }.as_bool();
++        if !ok {
++            break;
++        }
++        dev_idx += 1;
++
++        if (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0 {
++            continue;
++        }
++
++        let dev_name = utf16_cstr_to_string(&dd.DeviceName);
++        let dev_string = utf16_cstr_to_string(&dd.DeviceString);
++        if !is_vdd_device_string(&dev_string) {
++            continue;
++        }
++
++        let mut dm = DEVMODEW {
++            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
++            ..Default::default()
++        };
++        let wide_name: Vec<u16> = dev_name.encode_utf16().chain(std::iter::once(0)).collect();
++        let has_mode = unsafe {
++            EnumDisplaySettingsExW(
++                PCWSTR(wide_name.as_ptr()),
++                ENUM_CURRENT_SETTINGS,
++                &mut dm,
++                ENUM_DISPLAY_SETTINGS_FLAGS(0),
++            )
++        }
++        .as_bool();
++
++        let (width, height, refresh_hz) = if has_mode {
++            (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency)
++        } else {
++            (0, 0, 0)
++        };
++
++        out.push(VddDisplayInfo {
++            device_name: dev_name,
++            device_string: dev_string,
++            width,
++            height,
++            refresh_hz,
++            is_primary: (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0,
++        });
++    }
++
++    out
++}
++
++#[cfg(not(target_os = "windows"))]
++pub fn list_vdd_displays() -> Vec<VddDisplayInfo> {
++    Vec::new()
++}
++
++/// Checks whether `device_name` currently advertises `mode` in Windows' display mode table.
++#[cfg(target_os = "windows")]
++pub fn supports_mode(device_name: &str, mode: VddResolution) -> bool {
++    use windows::core::PCWSTR;
++    use windows::Win32::Graphics::Gdi::{
++        EnumDisplaySettingsExW, DEVMODEW, ENUM_DISPLAY_SETTINGS_FLAGS,
++        ENUM_DISPLAY_SETTINGS_MODE,
++    };
++
++    let wide_name: Vec<u16> = device_name
++        .encode_utf16()
++        .chain(std::iter::once(0))
++        .collect();
++    let mut mode_idx = 0u32;
++
++    loop {
++        let mut dm = DEVMODEW {
++            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
++            ..Default::default()
++        };
++        let ok = unsafe {
++            EnumDisplaySettingsExW(
++                PCWSTR(wide_name.as_ptr()),
++                ENUM_DISPLAY_SETTINGS_MODE(mode_idx),
++                &mut dm,
++                ENUM_DISPLAY_SETTINGS_FLAGS(0),
++            )
++        }
++        .as_bool();
++        if !ok {
++            break;
++        }
++        mode_idx += 1;
++
++        if dm.dmPelsWidth == mode.width
++            && dm.dmPelsHeight == mode.height
++            && (dm.dmDisplayFrequency == mode.refresh_hz || mode.refresh_hz == 0)
++        {
++            return true;
++        }
++    }
++    false
++}
++
++#[cfg(not(target_os = "windows"))]
++pub fn supports_mode(_device_name: &str, _mode: VddResolution) -> bool {
++    false
++}
++
++/// Applies `mode` to `device_name` via `ChangeDisplaySettingsExW`.
++#[cfg(target_os = "windows")]
++pub fn apply_display_mode(device_name: &str, mode: VddResolution) -> Result<(), VddError> {
++    use windows::core::PCWSTR;
++    use windows::Win32::Graphics::Gdi::{
++        ChangeDisplaySettingsExW, EnumDisplaySettingsExW, CDS_UPDATEREGISTRY, DEVMODEW,
++        DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
++        ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
++    };
++
++    let wide_name: Vec<u16> = device_name
++        .encode_utf16()
++        .chain(std::iter::once(0))
++        .collect();
++
++    let mut dm = DEVMODEW {
++        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
++        ..Default::default()
++    };
++    let ok = unsafe {
++        EnumDisplaySettingsExW(
++            PCWSTR(wide_name.as_ptr()),
++            ENUM_CURRENT_SETTINGS,
++            &mut dm,
++            ENUM_DISPLAY_SETTINGS_FLAGS(0),
++        )
++    }
++    .as_bool();
++    if !ok {
++        return Err(VddError::DisplayModeFailed(format!(
++            "EnumDisplaySettingsExW failed for {device_name}"
++        )));
++    }
++
++    dm.dmPelsWidth = mode.width;
++    dm.dmPelsHeight = mode.height;
++    dm.dmDisplayFrequency = mode.refresh_hz;
++    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
++
++    let res = unsafe {
++        ChangeDisplaySettingsExW(
++            PCWSTR(wide_name.as_ptr()),
++            Some(&dm),
++            None,
++            CDS_UPDATEREGISTRY,
++            None,
++        )
++    };
++    if res == DISP_CHANGE_SUCCESSFUL {
++        return Ok(());
++    }
++
++    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
++    let res2 = unsafe {
++        ChangeDisplaySettingsExW(
++            PCWSTR(wide_name.as_ptr()),
++            Some(&dm),
++            None,
++            CDS_UPDATEREGISTRY,
++            None,
++        )
++    };
++    if res2 == DISP_CHANGE_SUCCESSFUL {
++        return Ok(());
++    }
++
++    Err(VddError::DisplayModeFailed(format!(
++        "ChangeDisplaySettingsExW({device_name}, {mode}) returned {:?}",
++        res2
++    )))
++}
++
++#[cfg(not(target_os = "windows"))]
++pub fn apply_display_mode(_device_name: &str, _mode: VddResolution) -> Result<(), VddError> {
++    Err(VddError::UnsupportedPlatform)
++}
++
++#[cfg(target_os = "windows")]
++fn utf16_cstr_to_string(buf: &[u16]) -> String {
++    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
++    String::from_utf16_lossy(&buf[..len])
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn matches_upstream_vdd_device_names() {
++        assert!(is_vdd_device_string("VDD by MTT"));
++        assert!(is_vdd_device_string("Virtual Display Driver (HDR)"));
++        assert!(!is_vdd_device_string("NVIDIA GeForce RTX 4090"));
++    }
++}
+diff --git a/crates/aether-vdd/src/lib.rs b/crates/aether-vdd/src/lib.rs
+new file mode 100644
+index 0000000..fc5c1d2
+--- /dev/null
++++ b/crates/aether-vdd/src/lib.rs
+@@ -0,0 +1,317 @@
++//! High-level Rust controller for [VirtualDrivers/Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (`MttVDD`).
++
++pub mod display;
++pub mod pipe;
++pub mod xml;
++
++pub use display::VddDisplayInfo;
++pub use pipe::{PipeCommand, VDD_PIPE_NAME};
++
++use std::{
++    fmt,
++    path::PathBuf,
++    time::{Duration, Instant},
++};
++use thiserror::Error;
++
++/// Validated virtual display mode (`width x height @ refresh_hz`).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct VddResolution {
++    pub width: u32,
++    pub height: u32,
++    pub refresh_hz: u32,
++}
++
++impl VddResolution {
++    pub const MIN_WIDTH: u32 = 640;
++    pub const MAX_WIDTH: u32 = 7680;
++    pub const MIN_HEIGHT: u32 = 480;
++    pub const MAX_HEIGHT: u32 = 4320;
++    pub const MIN_HZ: u32 = 24;
++    pub const MAX_HZ: u32 = 240;
++
++    pub fn new(width: u32, height: u32, refresh_hz: u32) -> Result<Self, VddError> {
++        if !(Self::MIN_WIDTH..=Self::MAX_WIDTH).contains(&width)
++            || !(Self::MIN_HEIGHT..=Self::MAX_HEIGHT).contains(&height)
++        {
++            return Err(VddError::InvalidResolution(format!(
++                "{width}x{height} out of supported range ({}x{}..={}x{})",
++                Self::MIN_WIDTH,
++                Self::MIN_HEIGHT,
++                Self::MAX_WIDTH,
++                Self::MAX_HEIGHT
++            )));
++        }
++        let hz = if refresh_hz == 0 {
++            60
++        } else {
++            refresh_hz.clamp(Self::MIN_HZ, Self::MAX_HZ)
++        };
++        Ok(Self {
++            width: width & !1,
++            height: height & !1,
++            refresh_hz: hz,
++        })
++    }
++
++    pub fn clamped(width: u32, height: u32, refresh_hz: u32) -> Self {
++        let w = width.clamp(Self::MIN_WIDTH, Self::MAX_WIDTH) & !1;
++        let h = height.clamp(Self::MIN_HEIGHT, Self::MAX_HEIGHT) & !1;
++        let hz = if refresh_hz == 0 {
++            60
++        } else {
++            refresh_hz.clamp(Self::MIN_HZ, Self::MAX_HZ)
++        };
++        Self {
++            width: w,
++            height: h,
++            refresh_hz: hz,
++        }
++    }
++}
++
++impl fmt::Display for VddResolution {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "{}x{}@{}Hz", self.width, self.height, self.refresh_hz)
++    }
++}
++
++#[derive(Debug, Error)]
++pub enum VddError {
++    #[error("Virtual-Display-Driver is only supported on Windows")]
++    UnsupportedPlatform,
++    #[error("Virtual-Display-Driver named pipe is unavailable ({0}); install driver from https://github.com/VirtualDrivers/Virtual-Display-Driver/releases")]
++    PipeUnavailable(String),
++    #[error("Virtual-Display-Driver pipe I/O error: {0}")]
++    PipeIo(String),
++    #[error("Invalid virtual display resolution: {0}")]
++    InvalidResolution(String),
++    #[error("vdd_settings.xml format error: {0}")]
++    XmlFormat(String),
++    #[error("I/O error accessing vdd_settings.xml: {0}")]
++    Io(#[from] std::io::Error),
++    #[error("Timed out waiting for virtual display to become ready: {0}")]
++    Timeout(String),
++    #[error("No active Virtual-Display-Driver monitor found")]
++    NoVirtualDisplay,
++    #[error("Failed to apply display mode: {0}")]
++    DisplayModeFailed(String),
++}
++
++#[derive(Debug, Clone)]
++pub struct VddStatus {
++    pub pipe_online: bool,
++    pub settings_path: PathBuf,
++    pub settings_exists: bool,
++    pub configured_count: Option<u32>,
++    pub active_displays: Vec<VddDisplayInfo>,
++}
++
++pub struct VirtualDisplaySessionGuard {
++    controller: VddController,
++    pub device_name: String,
++    created_by_session: bool,
++    previous_mode: Option<VddResolution>,
++}
++
++impl VirtualDisplaySessionGuard {
++    pub fn created_by_session(&self) -> bool {
++        self.created_by_session
++    }
++}
++
++impl Drop for VirtualDisplaySessionGuard {
++    fn drop(&mut self) {
++        if self.created_by_session {
++            tracing::info!(
++                "tearing down session-created virtual display {}",
++                self.device_name
++            );
++            if let Err(err) = self.controller.set_display_count(0) {
++                tracing::warn!("failed to tear down virtual display on session end: {err}");
++            }
++        } else if let Some(prev) = self.previous_mode {
++            tracing::info!(
++                "restoring virtual display {} to {prev}",
++                self.device_name
++            );
++            let _ = display::apply_display_mode(&self.device_name, prev);
++        }
++    }
++}
++
++#[derive(Debug, Clone)]
++pub struct VddController {
++    settings_path: PathBuf,
++}
++
++impl Default for VddController {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl VddController {
++    pub fn new() -> Self {
++        Self {
++            settings_path: xml::settings_path(),
++        }
++    }
++
++    pub fn with_settings_path(settings_path: PathBuf) -> Self {
++        Self { settings_path }
++    }
++
++    pub fn probe(&self) -> VddStatus {
++        let pipe_online = pipe::send_command(&PipeCommand::Ping, true)
++            .map(|reply| reply.contains("PONG"))
++            .unwrap_or(false);
++        let settings_exists = self.settings_path.exists();
++        let configured_count = std::fs::read_to_string(&self.settings_path)
++            .ok()
++            .and_then(|s| xml::parse_monitor_count(&s));
++        let active_displays = display::list_vdd_displays();
++
++        VddStatus {
++            pipe_online,
++            settings_path: self.settings_path.clone(),
++            settings_exists,
++            configured_count,
++            active_displays,
++        }
++    }
++
++    pub fn ping(&self) -> Result<bool, VddError> {
++        let reply = pipe::send_command(&PipeCommand::Ping, true)?;
++        Ok(reply.contains("PONG"))
++    }
++
++    pub fn set_display_count(&self, count: u32) -> Result<(), VddError> {
++        let _ = pipe::send_command(&PipeCommand::SetDisplayCount(count), false)?;
++        Ok(())
++    }
++
++    pub fn set_gpu(&self, friendly_name: &str) -> Result<(), VddError> {
++        let _ = pipe::send_command(&PipeCommand::SetGpu(friendly_name.to_string()), false)?;
++        Ok(())
++    }
++
++    pub fn reload_driver(&self) -> Result<(), VddError> {
++        let _ = pipe::send_command(&PipeCommand::ReloadDriver, false)?;
++        Ok(())
++    }
++
++    pub fn ensure_headless_display(
++        &self,
++        initial_mode: VddResolution,
++    ) -> Result<VirtualDisplaySessionGuard, VddError> {
++        if let Some(existing) = display::list_vdd_displays().into_iter().next() {
++            let prev =
++                VddResolution::new(existing.width, existing.height, existing.refresh_hz).ok();
++            let device_name = existing.device_name.clone();
++            if existing.width != initial_mode.width || existing.height != initial_mode.height {
++                let _ = self.set_resolution_for_device(&device_name, initial_mode);
++            }
++            return Ok(VirtualDisplaySessionGuard {
++                controller: self.clone(),
++                device_name,
++                created_by_session: false,
++                previous_mode: prev,
++            });
++        }
++
++        let _ = self.ping()?;
++        let _ = xml::ensure_resolution_in_file(&self.settings_path, initial_mode)?;
++        self.set_display_count(1)?;
++
++        let vdd = self.wait_for_vdd_display(Duration::from_secs(5))?;
++        if vdd.width != initial_mode.width || vdd.height != initial_mode.height {
++            let _ = self.set_resolution_for_device(&vdd.device_name, initial_mode);
++        }
++
++        Ok(VirtualDisplaySessionGuard {
++            controller: self.clone(),
++            device_name: vdd.device_name,
++            created_by_session: true,
++            previous_mode: None,
++        })
++    }
++
++    pub fn set_resolution(&self, mode: VddResolution) -> Result<VddDisplayInfo, VddError> {
++        let vdd = display::list_vdd_displays()
++            .into_iter()
++            .next()
++            .ok_or(VddError::NoVirtualDisplay)?;
++        self.set_resolution_for_device(&vdd.device_name, mode)?;
++        let updated = display::list_vdd_displays()
++            .into_iter()
++            .find(|d| d.device_name == vdd.device_name)
++            .unwrap_or(VddDisplayInfo {
++                width: mode.width,
++                height: mode.height,
++                refresh_hz: mode.refresh_hz,
++                ..vdd
++            });
++        Ok(updated)
++    }
++
++    pub fn set_resolution_for_device(
++        &self,
++        device_name: &str,
++        mode: VddResolution,
++    ) -> Result<(), VddError> {
++        if display::supports_mode(device_name, mode) {
++            return display::apply_display_mode(device_name, mode);
++        }
++
++        tracing::info!(
++            "injecting custom resolution {mode} into {} and reloading VDD",
++            self.settings_path.display()
++        );
++        let _ = xml::ensure_resolution_in_file(&self.settings_path, mode)?;
++        self.reload_driver()?;
++
++        let deadline = Instant::now() + Duration::from_secs(5);
++        let mut target_device = device_name.to_string();
++        while Instant::now() < deadline {
++            if let Some(d) = display::list_vdd_displays().into_iter().next() {
++                target_device = d.device_name;
++                if display::supports_mode(&target_device, mode) {
++                    return display::apply_display_mode(&target_device, mode);
++                }
++            }
++            std::thread::sleep(Duration::from_millis(120));
++        }
++
++        display::apply_display_mode(&target_device, mode)
++    }
++
++    fn wait_for_vdd_display(&self, timeout: Duration) -> Result<VddDisplayInfo, VddError> {
++        let deadline = Instant::now() + timeout;
++        while Instant::now() < deadline {
++            if let Some(d) = display::list_vdd_displays().into_iter().next() {
++                return Ok(d);
++            }
++            std::thread::sleep(Duration::from_millis(120));
++        }
++        Err(VddError::Timeout(
++            "Virtual-Display-Driver monitor did not appear in Windows GDI".into(),
++        ))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn resolution_validation_and_clamping() {
++        let r = VddResolution::new(2561, 1441, 60).unwrap();
++        assert_eq!((r.width, r.height, r.refresh_hz), (2560, 1440, 60));
++
++        assert!(VddResolution::new(320, 240, 60).is_err());
++
++        let c = VddResolution::clamped(100, 9999, 0);
++        assert_eq!((c.width, c.height, c.refresh_hz), (640, 4320, 60));
++    }
++}
+diff --git a/crates/aether-vdd/src/pipe.rs b/crates/aether-vdd/src/pipe.rs
+new file mode 100644
+index 0000000..c6ac4fe
+--- /dev/null
++++ b/crates/aether-vdd/src/pipe.rs
+@@ -0,0 +1,146 @@
++//! Named Pipe client for `VirtualDrivers/Virtual-Display-Driver` (`MttVDD`).
++//!
++//! Upstream server (`MttVDD/Driver.cpp`):
++//! - Pipe name: `\\.\pipe\MTTVirtualDisplayPipe`
++//! - Mode: `PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT`
++//! - Wire format: UTF-16LE `wchar_t` command string (e.g. `PING`, `SETDISPLAYCOUNT 1`,
++//!   `RELOAD_DRIVER`, `SETGPU "NVIDIA GeForce RTX 4090"`).
++
++use crate::VddError;
++
++/// Exact Named Pipe path exposed by `MttVDD/Driver.cpp`.
++pub const VDD_PIPE_NAME: &str = r"\\.\pipe\MTTVirtualDisplayPipe";
++
++/// Commands understood by `MttVDD/Driver.cpp::HandleClient`.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum PipeCommand {
++    Ping,
++    ReloadDriver,
++    SetDisplayCount(u32),
++    SetGpu(String),
++    GetSettings,
++}
++
++impl PipeCommand {
++    /// Formats the command exactly as matched by `wcsncmp` in `MttVDD/Driver.cpp`.
++    pub fn to_wire_string(&self) -> String {
++        match self {
++            Self::Ping => "PING".to_string(),
++            Self::ReloadDriver => "RELOAD_DRIVER".to_string(),
++            Self::SetDisplayCount(n) => format!("SETDISPLAYCOUNT {n}"),
++            // Upstream `SETGPU` strips the first and last characters (`substr(1, size - 2)`),
++            // so the GPU friendly name MUST be enclosed in double quotes.
++            Self::SetGpu(name) => format!("SETGPU \"{name}\""),
++            Self::GetSettings => "GETSETTINGS".to_string(),
++        }
++    }
++
++    /// Encodes the command as UTF-16LE bytes (without trailing NUL, matching `Driver.cpp` which
++    /// NUL-terminates `buffer[bytesRead / sizeof(wchar_t)] = L'\0'`).
++    pub fn encode_utf16le(&self) -> Vec<u8> {
++        let wire = self.to_wire_string();
++        let mut bytes = Vec::with_capacity(wire.len() * 2);
++        for unit in wire.encode_utf16() {
++            bytes.extend_from_slice(&unit.to_le_bytes());
++        }
++        bytes
++    }
++}
++
++/// Sends a command to `\\.\pipe\MTTVirtualDisplayPipe` and optionally reads a short reply.
++#[cfg(target_os = "windows")]
++pub fn send_command(cmd: &PipeCommand, read_reply: bool) -> Result<String, VddError> {
++    use windows::core::PCWSTR;
++    use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
++    use windows::Win32::Storage::FileSystem::{
++        CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE,
++        OPEN_EXISTING,
++    };
++    use windows::Win32::System::Pipes::WaitNamedPipeW;
++
++    struct HandleGuard(HANDLE);
++    impl Drop for HandleGuard {
++        fn drop(&mut self) {
++            unsafe {
++                let _ = CloseHandle(self.0);
++            }
++        }
++    }
++
++    let wide_pipe: Vec<u16> = VDD_PIPE_NAME
++        .encode_utf16()
++        .chain(std::iter::once(0))
++        .collect();
++
++    unsafe {
++        let _ = WaitNamedPipeW(PCWSTR(wide_pipe.as_ptr()), 1500);
++
++        let handle = CreateFileW(
++            PCWSTR(wide_pipe.as_ptr()),
++            (GENERIC_READ | GENERIC_WRITE).0,
++            FILE_SHARE_NONE,
++            None,
++            OPEN_EXISTING,
++            FILE_FLAGS_AND_ATTRIBUTES(0),
++            None,
++        )
++        .map_err(|e| VddError::PipeUnavailable(format!("{VDD_PIPE_NAME}: {e}")))?;
++        let _guard = HandleGuard(handle);
++
++        let payload = cmd.encode_utf16le();
++        let mut written = 0u32;
++        WriteFile(handle, Some(&payload), Some(&mut written), None)
++            .map_err(|e| VddError::PipeIo(format!("WriteFile({}): {e}", cmd.to_wire_string())))?;
++
++        if !read_reply {
++            return Ok(String::new());
++        }
++
++        let mut buf = [0u8; 512];
++        let mut read = 0u32;
++        match ReadFile(handle, Some(&mut buf), Some(&mut read), None) {
++            Ok(()) if read > 0 => {
++                let slice = &buf[..read as usize];
++                Ok(String::from_utf8_lossy(slice)
++                    .trim_end_matches('\0')
++                    .trim()
++                    .to_string())
++            }
++            Ok(()) => Ok(String::new()),
++            Err(e) => Err(VddError::PipeIo(format!(
++                "ReadFile({}): {e}",
++                cmd.to_wire_string()
++            ))),
++        }
++    }
++}
++
++#[cfg(not(target_os = "windows"))]
++pub fn send_command(_cmd: &PipeCommand, _read_reply: bool) -> Result<String, VddError> {
++    Err(VddError::UnsupportedPlatform)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn wire_strings_match_upstream_driver_cpp() {
++        assert_eq!(PipeCommand::Ping.to_wire_string(), "PING");
++        assert_eq!(PipeCommand::ReloadDriver.to_wire_string(), "RELOAD_DRIVER");
++        assert_eq!(
++            PipeCommand::SetDisplayCount(1).to_wire_string(),
++            "SETDISPLAYCOUNT 1"
++        );
++        assert_eq!(
++            PipeCommand::SetGpu("NVIDIA RTX 4090".into()).to_wire_string(),
++            "SETGPU \"NVIDIA RTX 4090\""
++        );
++    }
++
++    #[test]
++    fn utf16le_encoding_has_expected_bytes() {
++        let bytes = PipeCommand::Ping.encode_utf16le();
++        assert_eq!(bytes, vec![b'P', 0, b'I', 0, b'N', 0, b'G', 0]);
++    }
++}
+diff --git a/crates/aether-vdd/src/xml.rs b/crates/aether-vdd/src/xml.rs
+new file mode 100644
+index 0000000..b4c45e9
+--- /dev/null
++++ b/crates/aether-vdd/src/xml.rs
+@@ -0,0 +1,273 @@
++//! Pure-Rust parser and minimal-diff editor for `Virtual-Display-Driver`'s `vdd_settings.xml`.
++//!
++//! Default path on Windows: `C:\VirtualDisplayDriver\vdd_settings.xml`
++//! (overridable via the `AETHER_VDD_SETTINGS_PATH` environment variable).
++
++use crate::{VddError, VddResolution};
++use std::path::{Path, PathBuf};
++
++/// Default location of Virtual-Display-Driver's XML configuration file on Windows.
++pub const DEFAULT_VDD_SETTINGS_PATH: &str = r"C:\VirtualDisplayDriver\vdd_settings.xml";
++
++/// Resolves the active `vdd_settings.xml` path (honoring `AETHER_VDD_SETTINGS_PATH` if set).
++pub fn settings_path() -> PathBuf {
++    if let Some(custom) = std::env::var_os("AETHER_VDD_SETTINGS_PATH") {
++        if !custom.is_empty() {
++            return PathBuf::from(custom);
++        }
++    }
++    PathBuf::from(DEFAULT_VDD_SETTINGS_PATH)
++}
++
++/// Parses `<monitors>...<count>N</count>...</monitors>` from `vdd_settings.xml`.
++pub fn parse_monitor_count(xml: &str) -> Option<u32> {
++    let monitors_start = xml.find("<monitors>")?;
++    let monitors_end = xml[monitors_start..].find("</monitors>")? + monitors_start;
++    let block = &xml[monitors_start..monitors_end];
++    extract_tag_u32(block, "count")
++}
++
++/// Updates `<count>N</count>` inside `<monitors>...</monitors>`.
++pub fn set_monitor_count(xml: &str, count: u32) -> Result<String, VddError> {
++    let monitors_start = xml
++        .find("<monitors>")
++        .ok_or_else(|| VddError::XmlFormat("missing <monitors> section".into()))?;
++    let monitors_end = xml[monitors_start..]
++        .find("</monitors>")
++        .map(|off| monitors_start + off)
++        .ok_or_else(|| VddError::XmlFormat("missing </monitors> closing tag".into()))?;
++
++    let block = &xml[monitors_start..monitors_end];
++    let open_rel = block
++        .find("<count>")
++        .ok_or_else(|| VddError::XmlFormat("missing <count> inside <monitors>".into()))?;
++    let close_rel = block[open_rel..]
++        .find("</count>")
++        .map(|off| open_rel + off)
++        .ok_or_else(|| VddError::XmlFormat("missing </count> inside <monitors>".into()))?;
++
++    let value_start = monitors_start + open_rel + "<count>".len();
++    let value_end = monitors_start + close_rel;
++
++    let mut out = String::with_capacity(xml.len() + 8);
++    out.push_str(&xml[..value_start]);
++    out.push_str(&count.to_string());
++    out.push_str(&xml[value_end..]);
++    Ok(out)
++}
++
++/// Returns `true` if `mode` is already declared in `<resolutions>...</resolutions>`
++/// (either with an exact `<refresh_rate>` or covered by a `<g_refresh_rate>` in `<global>`).
++pub fn has_resolution(xml: &str, mode: VddResolution) -> bool {
++    let global_has_hz = parse_global_refresh_rates(xml).contains(&mode.refresh_hz);
++
++    let Some(res_start) = xml.find("<resolutions>") else {
++        return false;
++    };
++    let Some(res_end_rel) = xml[res_start..].find("</resolutions>") else {
++        return false;
++    };
++    let mut cursor = &xml[res_start..res_start + res_end_rel];
++
++    while let Some(item_start) = cursor.find("<resolution>") {
++        let rest = &cursor[item_start + "<resolution>".len()..];
++        let Some(item_end) = rest.find("</resolution>") else {
++            break;
++        };
++        let item = &rest[..item_end];
++        let w = extract_tag_u32(item, "width");
++        let h = extract_tag_u32(item, "height");
++        let hz = extract_tag_u32(item, "refresh_rate");
++        if w == Some(mode.width) && h == Some(mode.height) {
++            if hz == Some(mode.refresh_hz) || global_has_hz {
++                return true;
++            }
++        }
++        cursor = &rest[item_end + "</resolution>".len()..];
++    }
++    false
++}
++
++/// Ensures `mode` is present in `<resolutions>...</resolutions>` (minimal-diff insertion before
++/// `</resolutions>`). Returns `(updated_xml, changed)`.
++pub fn ensure_resolution(xml: &str, mode: VddResolution) -> Result<(String, bool), VddError> {
++    if has_resolution(xml, mode) {
++        return Ok((xml.to_string(), false));
++    }
++
++    let close_pos = xml
++        .find("</resolutions>")
++        .ok_or_else(|| VddError::XmlFormat("missing </resolutions> section".into()))?;
++
++    let entry = format!(
++        "        <resolution>\n            <width>{}</width>\n            <height>{}</height>\n            <refresh_rate>{}</refresh_rate>\n        </resolution>\n    ",
++        mode.width, mode.height, mode.refresh_hz
++    );
++
++    let mut out = String::with_capacity(xml.len() + entry.len());
++    out.push_str(&xml[..close_pos]);
++    out.push_str(&entry);
++    out.push_str(&xml[close_pos..]);
++    Ok((out, true))
++}
++
++/// Generates a minimal, upstream-compatible `vdd_settings.xml` when none exists yet.
++pub fn default_vdd_settings_xml(count: u32, gpu_name: &str, initial: VddResolution) -> String {
++    let mut xml = format!(
++        r#"<?xml version='1.0' encoding='utf-8'?>
++<vdd_settings>
++    <monitors>
++        <count>{count}</count>
++    </monitors>
++    <gpu>
++        <friendlyname>{gpu_name}</friendlyname>
++    </gpu>
++    <global>
++        <g_refresh_rate>60</g_refresh_rate>
++        <g_refresh_rate>90</g_refresh_rate>
++        <g_refresh_rate>120</g_refresh_rate>
++    </global>
++    <resolutions>
++        <resolution>
++            <width>1280</width>
++            <height>720</height>
++            <refresh_rate>60</refresh_rate>
++        </resolution>
++        <resolution>
++            <width>1920</width>
++            <height>1080</height>
++            <refresh_rate>60</refresh_rate>
++        </resolution>
++        <resolution>
++            <width>2560</width>
++            <height>1440</height>
++            <refresh_rate>60</refresh_rate>
++        </resolution>
++        <resolution>
++            <width>3840</width>
++            <height>2160</height>
++            <refresh_rate>60</refresh_rate>
++        </resolution>
++    </resolutions>
++    <logging>
++        <SendLogsThroughPipe>true</SendLogsThroughPipe>
++        <logging>false</logging>
++        <debuglogging>false</debuglogging>
++    </logging>
++    <colour>
++        <SDR10bit>false</SDR10bit>
++        <HDRPlus>false</HDRPlus>
++        <ColourFormat>RGB</ColourFormat>
++    </colour>
++    <cursor>
++        <HardwareCursor>true</HardwareCursor>
++        <CursorMaxX>128</CursorMaxX>
++        <CursorMaxY>128</CursorMaxY>
++        <AlphaCursorSupport>true</AlphaCursorSupport>
++    </cursor>
++</vdd_settings>
++"#
++    );
++    if let Ok((updated, true)) = ensure_resolution(&xml, initial) {
++        xml = updated;
++    }
++    xml
++}
++
++/// Ensures `mode` is saved in `path` on disk, creating the parent directory and a default file
++/// if necessary. Returns `true` if the file was modified.
++pub fn ensure_resolution_in_file(path: &Path, mode: VddResolution) -> Result<bool, VddError> {
++    if !path.exists() {
++        if let Some(parent) = path.parent() {
++            std::fs::create_dir_all(parent)?;
++        }
++        let xml = default_vdd_settings_xml(1, "default", mode);
++        std::fs::write(path, xml)?;
++        return Ok(true);
++    }
++
++    let existing = std::fs::read_to_string(path)?;
++    let (updated, changed) = ensure_resolution(&existing, mode)?;
++    if changed {
++        std::fs::write(path, updated)?;
++    }
++    Ok(changed)
++}
++
++fn parse_global_refresh_rates(xml: &str) -> Vec<u32> {
++    let mut rates = Vec::new();
++    let Some(start) = xml.find("<global>") else {
++        return rates;
++    };
++    let Some(end_rel) = xml[start..].find("</global>") else {
++        return rates;
++    };
++    let mut cursor = &xml[start..start + end_rel];
++    while let Some(open) = cursor.find("<g_refresh_rate>") {
++        let rest = &cursor[open + "<g_refresh_rate>".len()..];
++        let Some(close) = rest.find("</g_refresh_rate>") else {
++            break;
++        };
++        if let Ok(val) = rest[..close].trim().parse::<u32>() {
++            rates.push(val);
++        }
++        cursor = &rest[close + "</g_refresh_rate>".len()..];
++    }
++    rates
++}
++
++fn extract_tag_u32(block: &str, tag: &str) -> Option<u32> {
++    let open = format!("<{tag}>");
++    let close = format!("</{tag}>");
++    let start = block.find(&open)? + open.len();
++    let end = block[start..].find(&close)? + start;
++    block[start..end].trim().parse::<u32>().ok()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const SAMPLE_XML: &str = r#"<?xml version='1.0' encoding='utf-8'?>
++<vdd_settings>
++    <monitors>
++        <count>1</count>
++    </monitors>
++    <global>
++        <g_refresh_rate>60</g_refresh_rate>
++        <g_refresh_rate>120</g_refresh_rate>
++    </global>
++    <resolutions>
++        <resolution>
++            <width>1920</width>
++            <height>1080</height>
++            <refresh_rate>60</refresh_rate>
++        </resolution>
++    </resolutions>
++</vdd_settings>"#;
++
++    #[test]
++    fn parse_and_update_monitor_count() {
++        assert_eq!(parse_monitor_count(SAMPLE_XML), Some(1));
++        let updated = set_monitor_count(SAMPLE_XML, 2).unwrap();
++        assert_eq!(parse_monitor_count(&updated), Some(2));
++    }
++
++    #[test]
++    fn detects_existing_and_inserts_custom_resolution() {
++        let fhd_60 = VddResolution::new(1920, 1080, 60).unwrap();
++        let fhd_120 = VddResolution::new(1920, 1080, 120).unwrap();
++        let custom = VddResolution::new(2560, 1600, 90).unwrap();
++
++        assert!(has_resolution(SAMPLE_XML, fhd_60));
++        assert!(has_resolution(SAMPLE_XML, fhd_120));
++        assert!(!has_resolution(SAMPLE_XML, custom));
++
++        let (updated, changed) = ensure_resolution(SAMPLE_XML, custom).unwrap();
++        assert!(changed);
++        assert!(has_resolution(&updated, custom));
++
++        let (_, changed_again) = ensure_resolution(&updated, custom).unwrap();
++        assert!(!changed_again);
++    }
++}
+diff --git a/crates/aether-viewer/src/lib.rs b/crates/aether-viewer/src/lib.rs
+index ac89fa2..9cd9490 100644
+--- a/crates/aether-viewer/src/lib.rs
++++ b/crates/aether-viewer/src/lib.rs
+@@ -108,12 +108,21 @@ pub fn stream_control_messages(
+     } else {
+         base_kbps
+     };
+-    vec![
++    let mut msgs = vec![
+         ControlMessage::ConfigureCodec { hevc },
+         ControlMessage::StreamViewport {
+             max_width: plan.max_output.0,
+             max_height: plan.max_output.1,
+         },
++    ];
++    if plan.max_output.0 < 65_535 && plan.max_output.1 < 65_535 {
++        msgs.push(ControlMessage::SetVirtualDisplayMode {
++            width: plan.max_output.0,
++            height: plan.max_output.1,
++            refresh_hz: u16::from(init_fps.max(60)),
++        });
++    }
++    msgs.extend([
+         ControlMessage::ConfigureStream {
+             max_fps: init_fps,
+             target_bitrate_kbps: init_kbps,
+@@ -127,7 +136,8 @@ pub fn stream_control_messages(
+             min_bitrate_kbps: if yuv444 { 8_000 } else { 2_000 },
+             max_bitrate_kbps: if auto_bitrate { 1_000_000 } else { init_kbps },
+         },
+-    ]
++    ]);
++    msgs
+ }
+ 
+ fn resolve_monitor_target(

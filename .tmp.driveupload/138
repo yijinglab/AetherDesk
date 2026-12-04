@@ -1,0 +1,22 @@
+[package]
+name = "aether-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aether-cli"
+path = "src/main.rs"
+
+[dependencies]
+aether-proto = { path = "../../crates/aether-proto" }
+aether-vdd = { path = "../../crates/aether-vdd" }
+aether-crypto = { path = "../../crates/aether-crypto" }
+aether-codec = { path = "../../crates/aether-codec" }
+aether-render = { path = "../../crates/aether-render" }
+aether-input = { path = "../../crates/aether-input" }
+aether-viewer = { path = "../../crates/aether-viewer" }
+clap.workspace = true
+hex.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true

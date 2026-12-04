@@ -3,6 +3,7 @@ use aether_crypto::{generate_6digit_passcode, DeviceIdentity};
 use aether_input::enable_per_monitor_dpi_awareness;
 use aether_proto::format_short_code_pretty;
 use aether_render::DisplayScaleMode;
+use aether_vdd::{VddController, VddResolution};
 use aether_viewer::{run_viewer_session, ViewerSessionConfig};
 use clap::{Parser, Subcommand};
 use std::{path::PathBuf, sync::Arc};
@@ -55,6 +56,30 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         monitor: u8,
     },
+    /// Inspect or control VirtualDrivers/Virtual-Display-Driver (MttVDD) on this host
+    Vdd {
+        #[command(subcommand)]
+        action: VddAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum VddAction {
+    /// Probe driver pipe, XML config, and active virtual displays
+    Status,
+    /// Set active virtual monitor count (e.g. 1 to attach, 0 to remove)
+    Count { count: u32 },
+    /// Change the active virtual display resolution (auto-injects into vdd_settings.xml if needed)
+    SetRes {
+        width: u32,
+        height: u32,
+        #[arg(long, default_value_t = 60)]
+        hz: u32,
+    },
+    /// Pin the virtual display driver to a specific GPU friendly name
+    SetGpu { name: String },
+    /// Send RELOAD_DRIVER over the MttVDD named pipe
+    Reload,
 }
 
 fn parse_codec(raw: &str) -> Result<CodecPreference, String> {
@@ -156,6 +181,57 @@ fn main() -> anyhow::Result<()> {
             );
             println!("Public EndpointId : {}", hex::encode(identity.public_bytes()));
             println!("Sample Passcode   : {}", generate_6digit_passcode());
+            Ok(())
+        }
+        Commands::Vdd { action } => {
+            let vdd = VddController::new();
+            match action {
+                VddAction::Status => {
+                    let st = vdd.probe();
+                    println!("VDD Pipe Online   : {}", st.pipe_online);
+                    println!(
+                        "Settings Path     : {} (exists={})",
+                        st.settings_path.display(),
+                        st.settings_exists
+                    );
+                    println!("Configured Count  : {:?}", st.configured_count);
+                    if st.active_displays.is_empty() {
+                        println!("Active Displays   : none");
+                    } else {
+                        for d in &st.active_displays {
+                            println!(
+                                "Active Display    : {} ({}) {}x{}@{}Hz primary={}",
+                                d.device_name,
+                                d.device_string,
+                                d.width,
+                                d.height,
+                                d.refresh_hz,
+                                d.is_primary
+                            );
+                        }
+                    }
+                }
+                VddAction::Count { count } => {
+                    vdd.set_display_count(count)?;
+                    println!("Set virtual display count to {count}");
+                }
+                VddAction::SetRes { width, height, hz } => {
+                    let mode = VddResolution::new(width, height, hz)?;
+                    let info = vdd.set_resolution(mode)?;
+                    println!(
+                        "Virtual display {} switched to {}x{}@{}Hz",
+                        info.device_name, info.width, info.height, info.refresh_hz
+                    );
+                }
+                VddAction::SetGpu { name } => {
+                    vdd.set_gpu(&name)?;
+                    println!("Assigned virtual display GPU to "{name}"");
+                }
+                VddAction::Reload => {
+                    vdd.reload_driver()?;
+                    println!("Sent RELOAD_DRIVER to MttVDD");
+                }
+            }
             Ok(())
         }
         Commands::Connect {

@@ -1,4 +1,5 @@
 use aether_capture::{CapturedDesktopFrame, DesktopCapturer};
+use aether_vdd::{VddController, VddResolution, VirtualDisplaySessionGuard};
 use aether_codec::{ScreenEncoder, DEFAULT_MAX_OUTPUT};
 use aether_input::{ClipboardBridge, InputInjector};
 use aether_media::{
@@ -100,6 +101,8 @@ struct SharedEncoderState {
     hevc: bool,
     /// Largest stream size requested by the Viewer (`ControlMessage::StreamViewport`).
     max_output: (u32, u32),
+    /// Pending virtual display resolution request (`SetVirtualDisplayMode` or client Auto match).
+    pending_vdd_mode: Option<VddResolution>,
 }
 
 /// Capacity-1 overwrite slot decoupling DXGI screen capture from network congestion.
@@ -167,6 +170,7 @@ pub async fn serve_authenticated_peer(
         ack_queue_us: 0,
         hevc: false,
         max_output: DEFAULT_MAX_OUTPUT,
+        pending_vdd_mode: None,
     }));
 
     let active_monitor = Arc::new(AtomicU32::new(0));
@@ -400,7 +404,21 @@ pub async fn serve_authenticated_peer(
                     max_height,
                 } => {
                     tracing::info!("viewer requested stream size up to {max_width}x{max_height}");
-                    cfg_ctrl.lock().max_output = (max_width.max(2), max_height.max(2));
+                    let mut g = cfg_ctrl.lock();
+                    g.max_output = (max_width.max(2), max_height.max(2));
+                    if max_width < 65_535 && max_height < 65_535 {
+                        let hz = u32::from(g.decision.max_fps).max(60);
+                        g.pending_vdd_mode = Some(VddResolution::clamped(max_width, max_height, hz));
+                    }
+                }
+                ControlMessage::SetVirtualDisplayMode {
+                    width,
+                    height,
+                    refresh_hz,
+                } => {
+                    let mode = VddResolution::clamped(width, height, u32::from(refresh_hz));
+                    tracing::info!("viewer requested virtual display mode {mode}");
+                    cfg_ctrl.lock().pending_vdd_mode = Some(mode);
                 }
                 ControlMessage::ClipboardText { text } => {
                     if let Some(bridge) = &clipboard {
@@ -647,25 +665,63 @@ pub async fn serve_authenticated_peer(
 
     let cap_handle = std::thread::spawn(move || {
         let _mmcss = MmcssGuard::games();
+        let vdd_ctrl = VddController::new();
+        let force_vdd = std::env::var("AETHER_VDD_FORCE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let physical_count = DesktopCapturer::physical_monitor_count();
+        let mut _vdd_guard: Option<VirtualDisplaySessionGuard> = None;
+        let mut initial_monitor_idx: u32 = 0;
+
+        if physical_count == 0 || force_vdd {
+            let init_mode = cfg_cap
+                .lock()
+                .pending_vdd_mode
+                .take()
+                .unwrap_or_else(|| VddResolution::clamped(1920, 1080, 60));
+            tracing::info!(
+                "headless/VDD host detected (physical_monitors={physical_count}, force_vdd={force_vdd}); bringing up virtual display {init_mode}"
+            );
+            match vdd_ctrl.ensure_headless_display(init_mode) {
+                Ok(guard) => {
+                    if let Some(idx) =
+                        DesktopCapturer::find_monitor_index_by_device_name(&guard.device_name)
+                    {
+                        initial_monitor_idx = idx;
+                    }
+                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                        text: format!("Virtual display active ({init_mode})"),
+                    });
+                    _vdd_guard = Some(guard);
+                }
+                Err(err) => {
+                    tracing::warn!("failed to bring up Virtual-Display-Driver: {err}");
+                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                        text: format!("Headless VDD unavailable: {err}"),
+                    });
+                }
+            }
+        }
+
         let mut capturer = None;
-        for attempt in 0..6 {
+        for attempt in 0..8 {
             if stop_cap.load(Ordering::Relaxed) {
                 return;
             }
-            match DesktopCapturer::open_monitor(0) {
+            match DesktopCapturer::open_monitor(initial_monitor_idx) {
                 Ok(cap) => {
                     capturer = Some(cap);
                     break;
                 }
                 Err(err) => {
-                    if attempt == 5 {
+                    if attempt == 7 {
                         tracing::error!(
                             "failed to open DXGI monitor capture after retries: {err:#}"
                         );
                         stop_cap.store(true, Ordering::Relaxed);
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(40));
+                    std::thread::sleep(Duration::from_millis(80));
                 }
             }
         }
@@ -673,6 +729,8 @@ pub async fn serve_authenticated_peer(
             stop_cap.store(true, Ordering::Relaxed);
             return;
         };
+        mon_cap.store(initial_monitor_idx, Ordering::Relaxed);
+        let mut last_applied_vdd_mode: Option<VddResolution> = None;
         *rect_cap.lock() = Some(capturer.desktop_rect());
         let mut cursor_pos_seq: u32 = 0;
         let mut last_cursor_pos: Option<(i32, i32, bool)> = None;
@@ -682,10 +740,49 @@ pub async fn serve_authenticated_peer(
         let mut consecutive_poll_errors: u32 = 0;
 
         while !stop_cap.load(Ordering::Relaxed) && conn_cap.close_reason().is_none() {
-            let switch_mon = {
+            let (switch_mon, req_vdd_mode) = {
                 let mut g = cfg_cap.lock();
-                g.switch_monitor.take()
+                (g.switch_monitor.take(), g.pending_vdd_mode.take())
             };
+            if let Some(mode) = req_vdd_mode {
+                let cur_dims = capturer.dimensions();
+                let vdd_active =
+                    _vdd_guard.is_some() || !aether_vdd::display::list_vdd_displays().is_empty();
+                if vdd_active
+                    && last_applied_vdd_mode != Some(mode)
+                    && (cur_dims.0 != mode.width || cur_dims.1 != mode.height)
+                {
+                    let res = if let Some(ref guard) = _vdd_guard {
+                        vdd_ctrl
+                            .set_resolution_for_device(&guard.device_name, mode)
+                            .map(|()| guard.device_name.clone())
+                    } else {
+                        vdd_ctrl.set_resolution(mode).map(|d| d.device_name)
+                    };
+                    match res {
+                        Ok(dev_name) => {
+                            last_applied_vdd_mode = Some(mode);
+                            let target_idx =
+                                DesktopCapturer::find_monitor_index_by_device_name(&dev_name)
+                                    .unwrap_or_else(|| mon_cap.load(Ordering::Relaxed));
+                            if let Err(err) = capturer.switch_monitor(target_idx) {
+                                tracing::warn!("reopen DXGI after VDD resize failed: {err:#}");
+                            } else {
+                                mon_cap.store(target_idx, Ordering::Relaxed);
+                                *rect_cap.lock() = Some(capturer.desktop_rect());
+                                cfg_cap.lock().force_keyframe = true;
+                                last_cursor_pos = None;
+                                let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                                    text: format!("Virtual display resized to {mode}"),
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!("VDD resolution change to {mode} failed: {err}");
+                        }
+                    }
+                }
+            }
             if let Some(mon_idx) = switch_mon {
                 let total = DesktopCapturer::monitor_count().max(1);
                 let target = mon_idx % total;
