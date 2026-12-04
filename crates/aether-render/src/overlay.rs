@@ -109,6 +109,14 @@ impl OverlayState {
                 return Some(h.action.clone());
             }
         }
+        None
+    }
+
+    pub fn point_over_ui(&self, px: f64, py: f64) -> bool {
+        self.hit_test(px, py).is_some()
+    }
+}
+
 pub struct OverlayRenderer {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -294,7 +302,6 @@ impl OverlayRenderer {
         rpass.draw(0..3, 0..1);
     }
 
-    }
     fn rasterize(&mut self, w: u32, h: u32, state: &mut OverlayState, show_bar: bool) {
         self.pixels.fill(0);
         state.hits.clear();
@@ -584,18 +591,3 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     return textureSample(overlay_tex, overlay_samp, in.uv);
 }
 "#;
-
-        }
-        x += (FONT_W + 1) * scale;
-    }
-}
-
-            }
-        }
-    }
-}
-
-    pub fn point_over_ui(&self, px: f64, py: f64) -> bool {
-        self.hit_test(px, py).is_some()
-    }
-}
