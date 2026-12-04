@@ -225,7 +225,7 @@ fn main() -> anyhow::Result<()> {
                 }
                 VddAction::SetGpu { name } => {
                     vdd.set_gpu(&name)?;
-                    println!("Assigned virtual display GPU to "{name}"");
+                    println!("Assigned virtual display GPU to \"{name}\"");
                 }
                 VddAction::Reload => {
                     vdd.reload_driver()?;
