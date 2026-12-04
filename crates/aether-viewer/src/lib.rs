@@ -5,7 +5,7 @@ use aether_codec::{
 use aether_crypto::DeviceIdentity;
 use aether_input::ClipboardBridge;
 use aether_media::FrameReassembler;
-use aether_net::{AetherNode, DualPathInputSender, IncomingDatagram, ViewerSession};
+use aether_net::{AetherNode, DualPathInputSender, IncomingDatagram, QuicConnection, ViewerSession};
 use aether_proto::{
     summarize_target_label, ControlMessage, InputEvent, CAP_AUDIO_STREAM, CAP_CLIPBOARD_SYNC,
     CAP_DEFAULT_INTERACTIVE, CAP_FILE_TRANSFER,
@@ -145,10 +145,10 @@ fn resolve_monitor_target(
             }
         }
         ViewportAction::SelectMonitor(idx) => {
-            if idx >= total {
-                Err(format!("Monitor {} unavailable ({total} total)", idx + 1))
+            if *idx >= total {
+                Err(format!("Monitor {} unavailable ({total} total)", *idx + 1))
             } else {
-                Ok(idx)
+                Ok(*idx)
             }
         }
         _ => Err("Unsupported monitor action".to_string()),
@@ -457,7 +457,7 @@ struct SessionExitState {
 
 fn handle_file_overlay_action(
     action: ViewportAction,
-    conn_files: &iroh::endpoint::Connection,
+    conn_files: &QuicConnection,
     proxy: &ViewportProxy,
 ) {
     match action {
@@ -543,7 +543,7 @@ async fn handle_viewport_action(
     action: ViewportAction,
     out: &UnboundedSender<ControlMessage>,
     input_tx_ctrl: &UnboundedSender<InputEvent>,
-    conn_files: &iroh::endpoint::Connection,
+    conn_files: &QuicConnection,
     proxy: &ViewportProxy,
     resolution: &Arc<Mutex<StreamResolution>>,
     scale_mode: &Arc<Mutex<DisplayScaleMode>>,
@@ -692,7 +692,7 @@ async fn drive_viewport_controls(
     action_rx: &mut UnboundedReceiver<ViewportAction>,
     out: UnboundedSender<ControlMessage>,
     input_tx_ctrl: UnboundedSender<InputEvent>,
-    conn_files: iroh::endpoint::Connection,
+    conn_files: QuicConnection,
     proxy: ViewportProxy,
     resolution: Arc<Mutex<StreamResolution>>,
     scale_mode: Arc<Mutex<DisplayScaleMode>>,

@@ -17,6 +17,7 @@ use iroh::{
     tls::CaTlsConfig,
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
 };
+pub use iroh::endpoint::Connection as QuicConnection;
 use iroh_relay::RelayQuicConfig;
 use parking_lot::RwLock;
 use rustls::{
