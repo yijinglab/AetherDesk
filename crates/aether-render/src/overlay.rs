@@ -451,6 +451,11 @@ impl OverlayRenderer {
                     },
                 });
                 row_y += 24;
+            }
+        }
+    }
+}
+
 fn fill_rect(buf: &mut [u8], w: u32, h: u32, x: u32, y: u32, rw: u32, rh: u32, c: [u8; 4]) {
     let x1 = (x + rw).min(w);
     let y1 = (y + rh).min(h);
@@ -494,6 +499,11 @@ fn draw_text(buf: &mut [u8], w: u32, h: u32, mut x: u32, y: u32, text: &str, sca
                     );
                 }
             }
+        }
+        x += (FONT_W + 1) * scale;
+    }
+}
+
 fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch {
         'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
