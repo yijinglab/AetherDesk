@@ -131,7 +131,7 @@ pub fn stream_control_messages(
 }
 
 fn resolve_monitor_target(
-    action: ViewportAction,
+    action: &ViewportAction,
     current: u8,
     monitor_count: u8,
 ) -> Result<u8, String> {
@@ -192,9 +192,14 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         CAP_DEFAULT_INTERACTIVE & !CAP_AUDIO_STREAM
     };
 
-    let (session, initial_plan, start_monitor) = rt.block_on(async {
-        let node =
-            AetherNode::bind_viewer(config.identity, config.signal_url, relay_clean).await?;
+    // Initial connection (fail-fast if target/passcode is wrong on first connect).
+    let (first_session, first_plan, first_monitor) = rt.block_on(async {
+        let node = AetherNode::bind_viewer(
+            config.identity.clone(),
+            config.signal_url.clone(),
+            relay_clean.clone(),
+        )
+        .await?;
         let mut s = node
             .connect_viewer_with_caps(&config.target, &config.passcode, requested_caps)
             .await?;
@@ -219,35 +224,130 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         Ok::<(ViewerSession, StreamPlan, u8), anyhow::Error>((s, plan, start_mon))
     })?;
 
-    let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
-    let (file_tx, file_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
-    let (size_tx, size_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
-    let (action_tx, action_rx) = tokio::sync::mpsc::unbounded_channel::<ViewportAction>();
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
+    let (file_tx, mut file_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (size_tx, mut size_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
+    let (action_tx, mut action_rx) = tokio::sync::mpsc::unbounded_channel::<ViewportAction>();
     let latest_frame = LatestFrameQueue::default();
-    // Filled by the network task once the input sender exists; read on the UI thread.
     let fast_move: FastMoveSlot = Arc::new(std::sync::OnceLock::new());
-    let init_w = session.desktop_width;
-    let init_h = session.desktop_height;
+    let init_w = first_session.desktop_width;
+    let init_h = first_session.desktop_height;
     let title = format!("AetherDesk - {short_label}");
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let shutdown_net = shutdown_flag.clone();
+}
 
-    let setup = ViewerStreamSetup {
-        resolution: config.resolution,
-        initial_scale: config.scale,
-        yuv444: config.yuv444,
-        hevc,
-        audio_enabled: config.audio_enabled,
-        start_monitor,
-        initial_note: codec_note.map(str::to_string),
-        fps,
-        bitrate_mbps,
-        initial_plan,
-        latest_frame: latest_frame.clone(),
-        fast_move: fast_move.clone(),
-        file_rx,
-        size_rx,
-        action_rx,
-    };
-    let net_handle = rt.spawn(run_viewer_streams(session, proxy, input_rx, setup));
+    let proxy_net = proxy.clone();
+    let latest_net = latest_frame.clone();
+    let fast_net = fast_move.clone();
+    let initial_note = codec_note.map(str::to_string);
+    let net_handle = rt.spawn(async move {
+        let mut cur_res = config.resolution;
+        let mut cur_scale = config.scale;
+        let mut cur_monitor = first_monitor;
+        let mut first_bundle = Some((first_session, first_plan));
+        let mut attempt: u32 = 0;
+
+        while !shutdown_net.load(Ordering::Relaxed) {
+            let (session, initial_plan) = if let Some((s, p)) = first_bundle.take() {
+                attempt = 0;
+                (s, p)
+            } else {
+                attempt += 1;
+                if attempt > 6 {
+                    let _ = proxy_net.send_event(ViewportEvent::SetOverlayStatus(Some(
+                        "DISCONNECTED (RECONNECT TIMED OUT)".into(),
+                    )));
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let _ = proxy_net.send_event(ViewportEvent::CloseSession);
+                    break;
+                }
+                let backoff = Duration::from_secs((1u64 << (attempt - 1).min(3)).min(8));
+                let _ = proxy_net.send_event(ViewportEvent::SetOverlayStatus(Some(format!(
+                    "LINK LOST - RECONNECTING IN {}S (ATTEMPT {attempt}/6)...",
+                    backoff.as_secs()
+                ))));
+                tokio::time::sleep(backoff).await;
+                if shutdown_net.load(Ordering::Relaxed) {
+                    break;
+                }
+                let dial = async {
+                    let node = AetherNode::bind_viewer(
+                        config.identity.clone(),
+                        config.signal_url.clone(),
+                        relay_clean.clone(),
+                    )
+                    .await?;
+                    let mut s = node
+                        .connect_viewer_with_caps(&config.target, &config.passcode, requested_caps)
+                        .await?;
+                    let plan = cur_res.plan((s.desktop_width, s.desktop_height), None, plan_fps);
+                    for msg in stream_control_messages(plan, fps, bitrate_mbps, config.yuv444, hevc)
+                    {
+                        s.send_control(&msg).await?;
+                    }
+                    let mon_total = s.monitor_count.max(1);
+                    cur_monitor = cur_monitor % mon_total;
+                    if cur_monitor > 0 {
+                        s.send_control(&ControlMessage::SwitchMonitor {
+                            monitor_index: cur_monitor,
+                        })
+                        .await?;
+                    }
+                    Ok::<(ViewerSession, StreamPlan), anyhow::Error>((s, plan))
+                }
+                .await;
+                match dial {
+                    Ok((s, p)) => {
+                        attempt = 0;
+                        let _ = proxy_net.send_event(ViewportEvent::SetOverlayStatus(None));
+                        (s, p)
+                    }
+                    Err(err) => {
+                        tracing::warn!("auto-reconnect attempt {attempt} failed: {err:#}");
+                        continue;
+                    }
+                }
+            };
+
+            let exit_state = run_viewer_streams(
+                session,
+                proxy_net.clone(),
+                &mut input_rx,
+                &mut file_rx,
+                &mut size_rx,
+                &mut action_rx,
+                ViewerStreamConfig {
+                    resolution: cur_res,
+                    initial_scale: cur_scale,
+                    yuv444: config.yuv444,
+                    hevc,
+                    audio_enabled: config.audio_enabled,
+                    start_monitor: cur_monitor,
+                    initial_note: if attempt == 0 {
+                        initial_note.clone()
+                    } else {
+                        Some("Reconnected".into())
+                    },
+                    fps,
+                    bitrate_mbps,
+                    initial_plan,
+                    latest_frame: latest_net.clone(),
+                    fast_move: fast_net.clone(),
+                },
+            )
+            .await;
+
+            cur_res = exit_state.resolution;
+            cur_scale = exit_state.scale;
+            cur_monitor = exit_state.monitor;
+            if !exit_state.should_reconnect || shutdown_net.load(Ordering::Relaxed) {
+                let _ = proxy_net.send_event(ViewportEvent::CloseSession);
+                break;
+            }
+        }
+    });
+
     let res = run_viewport_blocking(
         event_loop,
         title,
@@ -263,10 +363,10 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
             fast_move,
         },
     );
+    shutdown_flag.store(true, Ordering::Relaxed);
     net_handle.abort();
     res
 }
-
 struct DecodeQueueState {
     items: VecDeque<(u32, Bytes)>,
     closed: bool,
@@ -333,7 +433,7 @@ impl Drop for DecodeQueueGuard {
     }
 }
 
-struct ViewerStreamSetup {
+struct ViewerStreamConfig {
     resolution: StreamResolution,
     initial_scale: DisplayScaleMode,
     yuv444: bool,
@@ -347,17 +447,256 @@ struct ViewerStreamSetup {
     latest_frame: LatestFrameQueue,
     /// Slot the input task fills with the UI-thread mouse fast path once the session is up.
     fast_move: FastMoveSlot,
-    file_rx: UnboundedReceiver<PathBuf>,
-    size_rx: UnboundedReceiver<(u32, u32)>,
-    action_rx: UnboundedReceiver<ViewportAction>,
+}
+
+struct SessionExitState {
+    resolution: StreamResolution,
+    scale: DisplayScaleMode,
+    monitor: u8,
+    should_reconnect: bool,
+}
+
+fn handle_file_overlay_action(
+    action: ViewportAction,
+    conn_files: &iroh::endpoint::Connection,
+    proxy: &ViewportProxy,
+) {
+    match action {
+        ViewportAction::ListRemoteDir(path) => {
+            let conn = conn_files.clone();
+            let px = proxy.clone();
+            tokio::spawn(async move {
+                match aether_net::list_remote_dir(&conn, path).await {
+                    Ok(aether_proto::FileTransferFrame::ListDirResponse {
+                        ok,
+                        resolved_path,
+                        parent_path,
+                        entries,
+                        error,
+                    }) => {
+                        let _ = px.send_event(ViewportEvent::RemoteDirListing {
+                            ok,
+                            resolved_path,
+                            parent_path,
+                            entries,
+                            error,
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let _ = px.send_event(ViewportEvent::RemoteDirListing {
+                            ok: false,
+                            resolved_path: String::new(),
+                            parent_path: None,
+                            entries: Vec::new(),
+                            error: Some(format!("{err}")),
+                        });
+                    }
+                }
+            });
+        }
+        ViewportAction::PullRemoteFile(remote_path) => {
+            let conn = conn_files.clone();
+            let px = proxy.clone();
+            let dl_dir = std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("Downloads")
+                .join("AetherDesk");
+            tokio::spawn(async move {
+                let mut last_pct = u64::MAX;
+                let res =
+                    aether_net::pull_remote_file(&conn, &remote_path, &dl_dir, |done, total| {
+                        let pct = if total == 0 { 100 } else { done * 100 / total };
+                        if pct != last_pct && (pct % 10 == 0 || pct == 100) {
+                            last_pct = pct;
+                            let _ = px.send_event(ViewportEvent::FileTransferStatus(format!(
+                                "Pulling {pct}%..."
+                            )));
+                        }
+                    })
+                    .await;
+                match res {
+                    Ok(rf) => {
+                        let name = rf
+                            .saved_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let _ = px.send_event(ViewportEvent::FileTransferStatus(format!(
+                            "Saved {name} to Downloads/AetherDesk"
+                        )));
+                    }
+                    Err(err) => {
+                        let _ = px.send_event(ViewportEvent::FileTransferStatus(format!(
+                            "Pull failed: {err}"
+                        )));
+                    }
+                }
+            });
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_viewport_action(
+    action: ViewportAction,
+    out: &UnboundedSender<ControlMessage>,
+    input_tx_ctrl: &UnboundedSender<InputEvent>,
+    conn_files: &iroh::endpoint::Connection,
+    proxy: &ViewportProxy,
+    resolution: &Arc<Mutex<StreamResolution>>,
+    scale_mode: &Arc<Mutex<DisplayScaleMode>>,
+    host: (u32, u32),
+    yuv444: bool,
+    hevc: bool,
+    fps: u8,
+    bitrate_mbps: u32,
+    last: &mut StreamPlan,
+    last_window: Option<(u32, u32)>,
+    pending_resize: &mut Option<tokio::time::Instant>,
+    monitor_count: u8,
+    active_monitor: &Arc<AtomicU8>,
+    audio_handle: &Option<Arc<ViewerAudioHandle>>,
+    audio_muted: &Arc<AtomicBool>,
+    scale_label: &Arc<Mutex<String>>,
+    hud_note: &Arc<Mutex<Option<(String, Instant)>>>,
+    hud_notify: &Arc<Notify>,
+) -> bool {
+    let plan_fps = if fps == 0 { 30 } else { fps };
+    let sync_toolbar = |res: StreamResolution, scale: DisplayScaleMode, mon: u8, muted: bool| {
+        let _ = proxy.send_event(ViewportEvent::UpdateToolbarState {
+            resolution_label: res.label().to_string(),
+            scale_label: scale.short_label().to_string(),
+            monitor_label: format!("Mon {}", mon + 1),
+            audio_muted: muted,
+            show_stats: false,
+        });
+    };
+    match action {
+        ViewportAction::CycleResolution => {
+            let next_res = {
+                let mut g = resolution.lock();
+                *g = g.next();
+                *g
+            };
+            *pending_resize = None;
+            let plan = next_res.plan(host, last_window, plan_fps);
+            *last = plan;
+            for msg in stream_control_messages(plan, fps, bitrate_mbps, yuv444, hevc) {
+                if out.send(msg).is_err() {
+                    return false;
+                }
+            }
+            *hud_note.lock() = Some((
+                format!("Res: {} ({}x{})", next_res.label(), plan.output.0, plan.output.1),
+                Instant::now(),
+            ));
+            sync_toolbar(
+                next_res,
+                *scale_mode.lock(),
+                active_monitor.load(Ordering::Relaxed),
+                audio_muted.load(Ordering::Relaxed),
+            );
+            hud_notify.notify_one();
+        }
+        ViewportAction::ScaleChanged(mode) => {
+            *scale_mode.lock() = mode;
+            *scale_label.lock() = mode.short_label().to_string();
+            *hud_note.lock() = Some((format!("Scale: {}", mode.short_label()), Instant::now()));
+            sync_toolbar(
+                *resolution.lock(),
+                mode,
+                active_monitor.load(Ordering::Relaxed),
+                audio_muted.load(Ordering::Relaxed),
+            );
+            hud_notify.notify_one();
+        }
+        ViewportAction::CycleMonitor | ViewportAction::SelectMonitor(_) => {
+            let cur = active_monitor.load(Ordering::Relaxed);
+            match resolve_monitor_target(&action, cur, monitor_count) {
+                Ok(next) => {
+                    active_monitor.store(next, Ordering::Relaxed);
+                    if out
+                        .send(ControlMessage::SwitchMonitor {
+                            monitor_index: next,
+                        })
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    *hud_note.lock() = Some((
+                        format!("Monitor {}/{}", next + 1, monitor_count.max(1)),
+                        Instant::now(),
+                    ));
+                    sync_toolbar(
+                        *resolution.lock(),
+                        *scale_mode.lock(),
+                        next,
+                        audio_muted.load(Ordering::Relaxed),
+                    );
+                }
+                Err(msg) => {
+                    *hud_note.lock() = Some((msg, Instant::now()));
+                }
+            }
+            hud_notify.notify_one();
+        }
+        ViewportAction::ToggleAudioMute => {
+            if let Some(ref audio) = audio_handle {
+                let muted = audio.toggle_muted();
+                audio_muted.store(muted, Ordering::Relaxed);
+                *hud_note.lock() = Some((
+                    if muted { "Audio: Muted" } else { "Audio: On" }.to_string(),
+                    Instant::now(),
+                ));
+                sync_toolbar(
+                    *resolution.lock(),
+                    *scale_mode.lock(),
+                    active_monitor.load(Ordering::Relaxed),
+                    muted,
+                );
+            } else {
+                *hud_note.lock() = Some((
+                    "Audio disabled for this session".to_string(),
+                    Instant::now(),
+                ));
+            }
+            hud_notify.notify_one();
+        }
+        ViewportAction::SendCtrlAltDel => {
+            let _ = out.send(ControlMessage::SendCtrlAltDel);
+            *hud_note.lock() = Some(("Sent Ctrl+Alt+Del".into(), Instant::now()));
+            hud_notify.notify_one();
+        }
+        ViewportAction::SendCombo("win") => {
+            let _ = input_tx_ctrl.send(InputEvent::KeyScanCode {
+                scan_code: 0x5B,
+                extended: true,
+                pressed: true,
+            });
+            let _ = input_tx_ctrl.send(InputEvent::KeyScanCode {
+                scan_code: 0x5B,
+                extended: true,
+                pressed: false,
+            });
+        }
+        other => handle_file_overlay_action(other, conn_files, proxy),
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn drive_viewport_controls(
-    mut size_rx: UnboundedReceiver<(u32, u32)>,
-    mut action_rx: UnboundedReceiver<ViewportAction>,
+    size_rx: &mut UnboundedReceiver<(u32, u32)>,
+    action_rx: &mut UnboundedReceiver<ViewportAction>,
     out: UnboundedSender<ControlMessage>,
-    mut resolution: StreamResolution,
+    input_tx_ctrl: UnboundedSender<InputEvent>,
+    conn_files: iroh::endpoint::Connection,
+    proxy: ViewportProxy,
+    resolution: Arc<Mutex<StreamResolution>>,
+    scale_mode: Arc<Mutex<DisplayScaleMode>>,
     host: (u32, u32),
     yuv444: bool,
     hevc: bool,
@@ -376,6 +715,14 @@ async fn drive_viewport_controls(
     let mut last_window: Option<(u32, u32)> = None;
     let mut pending_resize: Option<tokio::time::Instant> = None;
 
+    let _ = proxy.send_event(ViewportEvent::UpdateToolbarState {
+        resolution_label: resolution.lock().label().to_string(),
+        scale_label: scale_mode.lock().short_label().to_string(),
+        monitor_label: format!("Mon {}", active_monitor.load(Ordering::Relaxed) + 1),
+        audio_muted: audio_muted.load(Ordering::Relaxed),
+        show_stats: false,
+    });
+
     loop {
         let sleep_fut = async {
             if let Some(deadline) = pending_resize {
@@ -392,15 +739,16 @@ async fn drive_viewport_controls(
                 };
                 let delay_ms = if last_window.is_none() { 120 } else { 350 };
                 last_window = Some(size);
-                if resolution.follows_window() {
+                if resolution.lock().follows_window() {
                     pending_resize =
                         Some(tokio::time::Instant::now() + Duration::from_millis(delay_ms));
                 }
             }
             _ = sleep_fut, if pending_resize.is_some() => {
                 pending_resize = None;
-                if resolution.follows_window() {
-                    let plan = resolution.plan(host, last_window, plan_fps);
+                let cur_res = *resolution.lock();
+                if cur_res.follows_window() {
+                    let plan = cur_res.plan(host, last_window, plan_fps);
                     if plan.output != last.output {
                         last = plan;
                         for msg in stream_control_messages(plan, fps, bitrate_mbps, yuv444, hevc) {
@@ -415,66 +763,33 @@ async fn drive_viewport_controls(
                 let Some(action) = maybe_action else {
                     break;
                 };
-                match action {
-                    ViewportAction::CycleResolution => {
-                        resolution = resolution.next();
-                        pending_resize = None;
-                        let plan = resolution.plan(host, last_window, plan_fps);
-                        last = plan;
-                        for msg in stream_control_messages(plan, fps, bitrate_mbps, yuv444, hevc) {
-                            if out.send(msg).is_err() {
-                                return;
-                            }
-                        }
-                        *hud_note.lock() = Some((
-                            format!("Res: {} ({}x{})", resolution.label(), plan.output.0, plan.output.1),
-                            Instant::now(),
-                        ));
-                        hud_notify.notify_one();
-                    }
-                    ViewportAction::ScaleChanged(mode) => {
-                        *scale_label.lock() = mode.short_label().to_string();
-                        *hud_note.lock() = Some((
-                            format!("Scale: {}", mode.short_label()),
-                            Instant::now(),
-                        ));
-                        hud_notify.notify_one();
-                    }
-                    ViewportAction::CycleMonitor | ViewportAction::SelectMonitor(_) => {
-                        let cur = active_monitor.load(Ordering::Relaxed);
-                        match resolve_monitor_target(action, cur, monitor_count) {
-                            Ok(next) => {
-                                active_monitor.store(next, Ordering::Relaxed);
-                                if out.send(ControlMessage::SwitchMonitor { monitor_index: next }).is_err() {
-                                    return;
-                                }
-                                *hud_note.lock() = Some((
-                                    format!("Monitor {}/{}", next + 1, monitor_count.max(1)),
-                                    Instant::now(),
-                                ));
-                            }
-                            Err(msg) => {
-                                *hud_note.lock() = Some((msg, Instant::now()));
-                            }
-                        }
-                        hud_notify.notify_one();
-                    }
-                    ViewportAction::ToggleAudioMute => {
-                        if let Some(ref audio) = audio_handle {
-                            let muted = audio.toggle_muted();
-                            audio_muted.store(muted, Ordering::Relaxed);
-                            *hud_note.lock() = Some((
-                                if muted { "Audio: Muted" } else { "Audio: On" }.to_string(),
-                                Instant::now(),
-                            ));
-                        } else {
-                            *hud_note.lock() = Some((
-                                "Audio disabled for this session".to_string(),
-                                Instant::now(),
-                            ));
-                        }
-                        hud_notify.notify_one();
-                    }
+                if !handle_viewport_action(
+                    action,
+                    &out,
+                    &input_tx_ctrl,
+                    &conn_files,
+                    &proxy,
+                    &resolution,
+                    &scale_mode,
+                    host,
+                    yuv444,
+                    hevc,
+                    fps,
+                    bitrate_mbps,
+                    &mut last,
+                    last_window,
+                    &mut pending_resize,
+                    monitor_count,
+                    &active_monitor,
+                    &audio_handle,
+                    &audio_muted,
+                    &scale_label,
+                    &hud_note,
+                    &hud_notify,
+                )
+                .await
+                {
+                    return;
                 }
             }
         }
@@ -484,25 +799,32 @@ async fn drive_viewport_controls(
 async fn run_viewer_streams(
     session: ViewerSession,
     proxy: ViewportProxy,
-    mut input_rx: UnboundedReceiver<InputEvent>,
-    setup: ViewerStreamSetup,
-) {
+    input_rx: &mut UnboundedReceiver<InputEvent>,
+    file_rx: &mut UnboundedReceiver<PathBuf>,
+    size_rx: &mut UnboundedReceiver<(u32, u32)>,
+    action_rx: &mut UnboundedReceiver<ViewportAction>,
+    setup: ViewerStreamConfig,
+) -> SessionExitState {
     let epoch = Instant::now();
     let granted_caps = session.granted_caps;
     let monitor_count = session.monitor_count.max(1);
     let active_monitor = Arc::new(AtomicU8::new(setup.start_monitor));
+    let resolution_state = Arc::new(Mutex::new(setup.resolution));
+    let scale_state = Arc::new(Mutex::new(setup.initial_scale));
     let relay_forced_fb = session.relay_forced;
     let nat_summary_fb = session.nat_summary.clone();
-    let file_rx = setup.file_rx;
     let conn_dgram = session.conn.clone();
     let conn_reliable = session.conn.clone();
     let conn_files = session.conn.clone();
+    let conn_ctrl_files = session.conn.clone();
     let conn_decode = session.conn.clone();
     let conn_hud = session.conn.clone();
     let proxy_decode = proxy.clone();
     let proxy_stats = proxy.clone();
+    let proxy_ctrl = proxy.clone();
     let mut ctrl_tx = session.ctrl_tx;
     let (ctrl_out_tx, mut ctrl_out_rx) = tokio::sync::mpsc::unbounded_channel::<ControlMessage>();
+    let (input_ctrl_tx, mut input_ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
     let transfer_note = Arc::new(Mutex::new(
         setup.initial_note.map(|note| (note, Instant::now())),
     ));
@@ -537,33 +859,24 @@ async fn run_viewer_streams(
         None
     };
 
-    let viewport_task = tokio::spawn(drive_viewport_controls(
-        setup.size_rx,
-        setup.action_rx,
-        ctrl_out_tx.clone(),
-        setup.resolution,
-        (session.desktop_width, session.desktop_height),
-        setup.yuv444,
-        setup.hevc,
-        setup.fps,
-        setup.bitrate_mbps,
-        setup.initial_plan,
-        monitor_count,
-        active_monitor.clone(),
-        audio_handle.clone(),
-        audio_muted.clone(),
-        scale_label.clone(),
-        transfer_note.clone(),
-        hud_notify.clone(),
-    ));
+    let res_ctrl = resolution_state.clone();
+    let scale_ctrl = scale_state.clone();
+    let mon_ctrl = active_monitor.clone();
+    let audio_ctrl = audio_handle.clone();
+    let muted_ctrl = audio_muted.clone();
+    let scale_lbl_ctrl = scale_label.clone();
+    let note_ctrl = transfer_note.clone();
+    let notify_ctrl = hud_notify.clone();
+    let ctrl_out_ctrl = ctrl_out_tx.clone();
+    let yuv_ctrl = setup.yuv444;
+    let hevc_ctrl = setup.hevc;
+    let fps_ctrl = setup.fps;
+    let br_ctrl = setup.bitrate_mbps;
+    let plan_ctrl = setup.initial_plan;
+    let host_dims = (session.desktop_width, session.desktop_height);
 
     let note_files = transfer_note.clone();
-    let file_task = tokio::spawn(aether_net::run_file_upload_queue(
-        conn_files,
-        file_rx,
-        (granted_caps & CAP_FILE_TRANSFER) != 0,
-        move |status| *note_files.lock() = Some((status, Instant::now())),
-    ));
+    let file_allowed = (granted_caps & CAP_FILE_TRANSFER) != 0;
 
     let decode_queue = BoundedDecodeQueue::new();
     let _decode_guard = DecodeQueueGuard(decode_queue.clone());
@@ -1173,8 +1486,6 @@ async fn run_viewer_streams(
                     let Some(first) = maybe else {
                         break;
                     };
-                    // Drain whatever queued up while the previous batch was being sent, then
-                    // merge adjacent motion events (order around clicks/keys is preserved).
                     let mut batch = vec![first];
                     while batch.len() < 512 {
                         match input_rx.try_recv() {
@@ -1189,6 +1500,11 @@ async fn run_viewer_streams(
                                 return;
                             }
                         }
+                    }
+                }
+                maybe_ctrl_ev = input_ctrl_rx.recv() => {
+                    if let Some(ev) = maybe_ctrl_ev {
+                        let _ = input_sender.send(ev).await;
                     }
                 }
                 _ = settle_tick.tick() => {
@@ -1208,79 +1524,142 @@ async fn run_viewer_streams(
         }
     });
 
-    // 5. Reliable control stream receiver
+    // 5. Reliable control stream receiver + in-session file/viewport control multiplexing
     let mut ctrl_rx = session.ctrl_rx;
-    while let Ok(msg) = aether_net::read_control_msg(&mut ctrl_rx).await {
-        match msg {
-            ControlMessage::VideoFrameReliable {
-                frame_seq, payload, ..
-            } => {
-                decode_queue.push(frame_seq, Bytes::from(payload));
+    let mut host_disconnect_reason: Option<String> = None;
+    let mut ctrl_fut = Box::pin(drive_viewport_controls(
+        size_rx,
+        action_rx,
+        ctrl_out_ctrl,
+        input_ctrl_tx,
+        conn_ctrl_files,
+        proxy_ctrl,
+        res_ctrl,
+        scale_ctrl,
+        host_dims,
+        yuv_ctrl,
+        hevc_ctrl,
+        fps_ctrl,
+        br_ctrl,
+        plan_ctrl,
+        monitor_count,
+        mon_ctrl,
+        audio_ctrl,
+        muted_ctrl,
+        scale_lbl_ctrl,
+        note_ctrl,
+        notify_ctrl,
+    ));
+    let mut upload_fut = Box::pin(async {
+        while let Some(path) = file_rx.recv().await {
+            let label = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            if !file_allowed {
+                *note_files.lock() = Some((format!("File transfer not permitted ({label})"), Instant::now()));
+                continue;
             }
-            ControlMessage::Pong { echo_ts_us } => {
-                let now_us = epoch.elapsed().as_micros() as u64;
-                let rtt = now_us.saturating_sub(echo_ts_us) as u32;
-                latest_rtt_us.store(rtt, Ordering::Relaxed);
+            let note_up = note_files.clone();
+            let mut last_pct = u64::MAX;
+            let res = aether_net::send_file(&conn_files, &path, |sent, total| {
+                let pct = if total == 0 { 100 } else { sent * 100 / total };
+                if pct != last_pct {
+                    last_pct = pct;
+                    *note_up.lock() = Some((format!("Uploading {label} {pct}%"), Instant::now()));
+                }
+            })
+            .await;
+            match res {
+                Ok(saved) => *note_files.lock() = Some((format!("Sent {label} ({saved})"), Instant::now())),
+                Err(err) => *note_files.lock() = Some((format!("Upload failed: {err}"), Instant::now())),
             }
-            ControlMessage::CursorShape {
-                shape_hash,
-                hotspot_x,
-                hotspot_y,
-                width,
-                height,
-                rgba_pixels,
-            } => {
-                let _ = proxy.send_event(ViewportEvent::UpdateCursorShape {
-                    shape_hash,
-                    rgba: rgba_pixels,
-                    width,
-                    height,
-                    hotspot_x,
-                    hotspot_y,
-                });
-            }
-            ControlMessage::CursorShapeSelect { shape_hash } => {
-                let _ = proxy.send_event(ViewportEvent::SelectCursorShape { shape_hash });
-            }
-            ControlMessage::ClipboardText { text } => {
-                if let Some(bridge) = &clipboard {
-                    bridge.apply_remote(text);
+        }
+    });
+
+    loop {
+        tokio::select! {
+            _ = &mut ctrl_fut => break,
+            _ = &mut upload_fut => break,
+            msg_res = aether_net::read_control_msg(&mut ctrl_rx) => {
+                let Ok(msg) = msg_res else {
+                    break;
+                };
+                match msg {
+                    ControlMessage::Disconnect { reason } => {
+                        host_disconnect_reason = Some(reason);
+                        break;
+                    }
+                    ControlMessage::VideoFrameReliable {
+                        frame_seq, payload, ..
+                    } => {
+                        decode_queue.push(frame_seq, Bytes::from(payload));
+                    }
+                    ControlMessage::Pong { echo_ts_us } => {
+                        let now_us = epoch.elapsed().as_micros() as u64;
+                        let rtt = now_us.saturating_sub(echo_ts_us) as u32;
+                        latest_rtt_us.store(rtt, Ordering::Relaxed);
+                    }
+                    ControlMessage::CursorShape {
+                        shape_hash,
+                        hotspot_x,
+                        hotspot_y,
+                        width,
+                        height,
+                        rgba_pixels,
+                    } => {
+                        let _ = proxy.send_event(ViewportEvent::UpdateCursorShape {
+                            shape_hash,
+                            rgba: rgba_pixels,
+                            width,
+                            height,
+                            hotspot_x,
+                            hotspot_y,
+                        });
+                    }
+                    ControlMessage::CursorShapeSelect { shape_hash } => {
+                        let _ = proxy.send_event(ViewportEvent::SelectCursorShape { shape_hash });
+                    }
+                    ControlMessage::ClipboardText { text } => {
+                        if let Some(bridge) = &clipboard {
+                            bridge.apply_remote(text);
+                        }
+                    }
+                    ControlMessage::HostNotice { text } => {
+                        *transfer_note.lock() = Some((text, Instant::now()));
+                        hud_notify.notify_one();
+                    }
+                    ControlMessage::HostTelemetry {
+                        encode_latency_us,
+                        encoded_fps,
+                        local_drops,
+                        host_pipeline_us,
+                        encoder_label,
+                    } => {
+                        *host_telemetry.lock() = HostTelemetrySnapshot {
+                            encode_us: encode_latency_us,
+                            encoded_fps,
+                            drops: local_drops,
+                            pipeline_us: host_pipeline_us,
+                            encoder: encoder_label,
+                        };
+                    }
+                    _ => {}
                 }
             }
-            ControlMessage::HostNotice { text } => {
-                *transfer_note.lock() = Some((text, Instant::now()));
-                hud_notify.notify_one();
-            }
-            ControlMessage::HostTelemetry {
-                encode_latency_us,
-                encoded_fps,
-                local_drops,
-                host_pipeline_us,
-                encoder_label,
-            } => {
-                *host_telemetry.lock() = HostTelemetrySnapshot {
-                    encode_us: encode_latency_us,
-                    encoded_fps,
-                    drops: local_drops,
-                    pipeline_us: host_pipeline_us,
-                    encoder: encoder_label,
-                };
-            }
-            _ => {}
         }
     }
 
+    drop(ctrl_fut);
+    drop(upload_fut);
     drop(clipboard);
     if let Some(ref audio) = audio_handle {
         audio.signal_stop();
     }
-    viewport_task.abort();
-    file_task.abort();
     input_send_task.abort();
     feedback_task.abort();
     reliable_video_task.abort();
     dgram_task.abort();
-    let _ = viewport_task.await;
     let _ = dgram_task.await;
     decode_queue.close();
     let audio_join = audio_handle.and_then(|arc_h| Arc::try_unwrap(arc_h).ok());
@@ -1291,6 +1670,14 @@ async fn run_viewer_streams(
         }
     })
     .await;
+
+    let should_reconnect = host_disconnect_reason.is_none();
+    SessionExitState {
+        resolution: *resolution_state.lock(),
+        scale: *scale_state.lock(),
+        monitor: active_monitor.load(Ordering::Relaxed),
+        should_reconnect,
+    }
 }
 
 #[cfg(test)]
@@ -1300,22 +1687,22 @@ mod tests {
     #[test]
     fn test_resolve_monitor_target_cycle_and_bounds() {
         assert_eq!(
-            resolve_monitor_target(ViewportAction::CycleMonitor, 0, 1),
+            resolve_monitor_target(&ViewportAction::CycleMonitor, 0, 1),
             Err("Single monitor (1/1)".to_string())
         );
         assert_eq!(
-            resolve_monitor_target(ViewportAction::CycleMonitor, 0, 3),
+            resolve_monitor_target(&ViewportAction::CycleMonitor, 0, 3),
             Ok(1)
         );
         assert_eq!(
-            resolve_monitor_target(ViewportAction::CycleMonitor, 2, 3),
+            resolve_monitor_target(&ViewportAction::CycleMonitor, 2, 3),
             Ok(0)
         );
         assert_eq!(
-            resolve_monitor_target(ViewportAction::SelectMonitor(1), 0, 2),
+            resolve_monitor_target(&ViewportAction::SelectMonitor(1), 0, 2),
             Ok(1)
         );
-        assert!(resolve_monitor_target(ViewportAction::SelectMonitor(2), 0, 2).is_err());
+        assert!(resolve_monitor_target(&ViewportAction::SelectMonitor(2), 0, 2).is_err());
     }
 
     #[test]

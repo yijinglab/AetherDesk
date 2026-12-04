@@ -407,6 +407,23 @@ pub async fn serve_authenticated_peer(
                         bridge.apply_remote(text);
                     }
                 }
+                ControlMessage::SendCtrlAltDel => {
+                    let ok = aether_input::send_ctrl_alt_del();
+                    let notice_txt = if ok {
+                        "Dispatched Ctrl+Alt+Del (SAS)".to_string()
+                    } else {
+                        "Ctrl+Alt+Del requires AetherDesk Service (SYSTEM)".to_string()
+                    };
+                    let tx_ref = ctrl_tx_pong.clone();
+                    tokio::spawn(async move {
+                        let mut guard = tx_ref.lock().await;
+                        let _ = aether_net::write_control_msg(
+                            &mut guard,
+                            &ControlMessage::HostNotice { text: notice_txt },
+                        )
+                        .await;
+                    });
+                }
                 ControlMessage::Disconnect { .. } => break,
                 _ => {}
             }
@@ -583,8 +600,8 @@ pub async fn serve_authenticated_peer(
             let dir = dest_dir.clone();
             let notice = notice_files.clone();
             tokio::spawn(async move {
-                match aether_net::receive_file(tx, rx, &dir, files_allowed).await {
-                    Ok(received) => {
+                match aether_net::handle_host_file_stream(tx, rx, &dir, files_allowed).await {
+                    Ok(Some(received)) => {
                         let name = received
                             .saved_path
                             .file_name()
@@ -597,9 +614,10 @@ pub async fn serve_authenticated_peer(
                         );
                         let _ = notice.send(format!("Received file {name} (Downloads\\AetherDesk)"));
                     }
+                    Ok(None) => {}
                     Err(err) => {
-                        tracing::warn!("incoming file transfer failed: {err:#}");
-                        let _ = notice.send(format!("Incoming file transfer failed: {err}"));
+                        tracing::warn!("file/browse stream failed: {err:#}");
+                        let _ = notice.send(format!("File transfer/browse failed: {err}"));
                     }
                 }
             });

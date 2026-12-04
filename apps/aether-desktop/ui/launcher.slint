@@ -1,10 +1,23 @@
-import { Button, LineEdit, CheckBox, ComboBox, AboutSlint, VerticalBox, HorizontalBox, Palette } from "std-widgets.slint";
+import { Button, LineEdit, CheckBox, ComboBox, AboutSlint, VerticalBox, HorizontalBox, Palette, ScrollView } from "std-widgets.slint";
+
+export struct KnownPeerItem {
+    short-code: string,
+    alias: string,
+    favorite: bool,
+    status: string,
+}
+
+export struct TrustedPeerItem {
+    endpoint-id: string,
+    short-code: string,
+    alias: string,
+}
 
 export component MainWindow inherits Window {
     title: "AetherDesk - Decentralized Low-Latency Remote Desktop";
-    min-width: 760px;
-    preferred-width: 780px;
-    preferred-height: 795px;
+    min-width: 780px;
+    preferred-width: 860px;
+    preferred-height: 920px;
     background: #0d1117;
 
     init => {
@@ -13,11 +26,20 @@ export component MainWindow inherits Window {
 
     in property <string> app-version: "";
     in property <string> local-short-code: "--- --- ---";
+    in property <string> local-endpoint-id: "";
     in property <string> local-passcode: "------";
     in property <string> direct-ticket: "";
     in property <string> status-text: "Initializing P2P QUIC Endpoint...";
     in property <string> active-sharing-banner: "";
     in property <bool> is-elevated: false;
+    in property <bool> service-installed: false;
+    in property <bool> unattended-enabled: false;
+    in-out property <bool> minimize-to-tray: true;
+    in-out property <string> unattended-passcode-input: "";
+    in-out property <string> trust-pubkey-input: "";
+    in-out property <string> trust-alias-input: "";
+    in property <[KnownPeerItem]> known-peers: [];
+    in property <[TrustedPeerItem]> trusted-peers: [];
     in-out property <string> remote-target-input: "";
     in-out property <string> remote-passcode-input: "";
     in-out property <string> signal-url-input: "http://127.0.0.1:8440";
@@ -45,6 +67,16 @@ export component MainWindow inherits Window {
     callback start-embedded-signal();
     callback disconnect-active-sharing();
     callback elevate-host();
+    callback save-unattended-passcode(string);
+    callback clear-unattended-passcode();
+    callback add-trusted-peer(string, string);
+    callback revoke-trusted-peer(string);
+    callback toggle-service-install();
+    callback toggle-minimize-to-tray(bool);
+    callback select-known-peer(string);
+    callback toggle-peer-favorite(string, bool);
+    callback update-peer-alias(string, string);
+    callback remove-known-peer(string);
 
     VerticalBox {
         padding: 20px;
@@ -171,6 +203,93 @@ export component MainWindow inherits Window {
                     Button {
                         text: "Re-Publish Lease to Signal";
                         clicked => { root.apply-signal-url(root.signal-url-input, root.relay-url-input); }
+                    }
+
+                    LineEdit {
+                        text: root.local-endpoint-id;
+                        read-only: true;
+                        placeholder-text: "Public Ed25519 EndpointId (share for Trusted Whitelist)";
+                    }
+
+                    // Unattended Fixed Password + Tray + Windows Service
+                    HorizontalBox {
+                        padding: 0px;
+                        spacing: 6px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            input-type: password;
+                            placeholder-text: root.unattended-enabled ? "Unattended password active (enter new to change)" : "Set persistent unattended password (DPAPI)";
+                            text <=> root.unattended-passcode-input;
+                        }
+                        Button {
+                            text: "Save";
+                            clicked => { root.save-unattended-passcode(root.unattended-passcode-input); }
+                        }
+                        if root.unattended-enabled : Button {
+                            text: "Clear";
+                            clicked => { root.clear-unattended-passcode(); }
+                        }
+                    }
+
+                    HorizontalBox {
+                        padding: 0px;
+                        spacing: 8px;
+                        CheckBox {
+                            text: "Minimize to System Tray";
+                            checked <=> root.minimize-to-tray;
+                            toggled => { root.toggle-minimize-to-tray(self.checked); }
+                        }
+                        Button {
+                            text: root.service-installed ? "Uninstall Win Service" : "Install SYSTEM Service";
+                            clicked => { root.toggle-service-install(); }
+                        }
+                    }
+
+                    // Trusted Controllers Whitelist (Ed25519)
+                    Text {
+                        text: "Trusted Controllers (" + root.trusted-peers.length + " zero-code whitelist)";
+                        font-size: 12px;
+                        color: #8b949e;
+                    }
+                    HorizontalBox {
+                        padding: 0px;
+                        spacing: 6px;
+                        LineEdit {
+                            horizontal-stretch: 2;
+                            placeholder-text: "Viewer Ed25519 hex";
+                            text <=> root.trust-pubkey-input;
+                        }
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "Alias";
+                            text <=> root.trust-alias-input;
+                        }
+                        Button {
+                            text: "Trust";
+                            clicked => { root.add-trusted-peer(root.trust-pubkey-input, root.trust-alias-input); }
+                        }
+                    }
+                    if root.trusted-peers.length > 0 : ScrollView {
+                        height: 68px;
+                        VerticalLayout {
+                            spacing: 4px;
+                            for tp in root.trusted-peers : HorizontalBox {
+                                padding: 0px;
+                                spacing: 6px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: (tp.alias == "" ? tp.short-code : tp.alias + " (" + tp.short-code + ")");
+                                    color: #c9d1d9;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Button {
+                                    text: "Revoke";
+                                    clicked => { root.revoke-trusted-peer(tp.endpoint-id); }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -350,6 +469,61 @@ export component MainWindow inherits Window {
                                 root.stream-fps-index,
                                 root.stream-bitrate-input
                             );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Recent & Favorite Peers Address Book (known_peers.json)
+        if root.known-peers.length > 0 : Rectangle {
+            background: #161b22;
+            border-color: #30363d;
+            border-width: 1px;
+            border-radius: 8px;
+
+            VerticalBox {
+                padding: 10px;
+                spacing: 6px;
+                Text {
+                    text: "Recent & Favorite Devices (" + root.known-peers.length + ")";
+                    color: #c9d1d9;
+                    font-size: 13px;
+                    font-weight: 600;
+                }
+                ScrollView {
+                    height: 92px;
+                    VerticalLayout {
+                        spacing: 4px;
+                        for peer in root.known-peers : HorizontalBox {
+                            padding: 0px;
+                            spacing: 6px;
+                            Button {
+                                text: peer.favorite ? "★" : "☆";
+                                clicked => { root.toggle-peer-favorite(peer.short-code, !peer.favorite); }
+                            }
+                            LineEdit {
+                                width: 130px;
+                                placeholder-text: "Alias";
+                                text: peer.alias;
+                                accepted(val) => { root.update-peer-alias(peer.short-code, val); }
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: peer.short-code + (peer.status == "" ? "" : " • " + peer.status);
+                                color: #58a6ff;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Button {
+                                text: "Connect";
+                                clicked => { root.select-known-peer(peer.short-code); }
+                            }
+                            Button {
+                                text: "×";
+                                clicked => { root.remove-known-peer(peer.short-code); }
+                            }
                         }
                     }
                 }

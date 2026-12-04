@@ -1,0 +1,408 @@
+//! Windows System Tray icon (with Show / Quit context menu) and SYSTEM Windows Service
+//! (`AetherDeskSvc`) for unattended lock-screen / Winlogon / UAC Secure Desktop access.
+
+#[cfg(target_os = "windows")]
+mod win_impl {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::core::{w, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Security::{
+        DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TokenPrimary, TokenSessionId,
+        TOKEN_ALL_ACCESS,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
+        OpenServiceW, RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
+        StartServiceW, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ACCEPT_SESSIONCHANGE,
+        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+        SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN,
+        SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+        SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
+        SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, TerminateProcess,
+        WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
+        STARTUPINFOW,
+    };
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+        GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+        TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, IDI_APPLICATION, MF_STRING, MSG,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    };
+
+    const SERVICE_NAME_STR: &str = "AetherDeskSvc";
+    const WM_TRAY_CALLBACK: u32 = WM_APP + 42;
+    const CMD_SHOW_WINDOW: usize = 1001;
+    const CMD_QUIT_APP: usize = 1002;
+
+    static SERVICE_STOPPED_FLAG: AtomicBool = AtomicBool::new(false);
+    static mut STATUS_HANDLE: SERVICE_STATUS_HANDLE = SERVICE_STATUS_HANDLE(std::ptr::null_mut());
+    static mut TRAY_SHOW_CB: Option<Box<dyn Fn() + Send + Sync>> = None;
+    static mut TRAY_QUIT_CB: Option<Box<dyn Fn() + Send + Sync>> = None;
+
+    fn wide_null(s: &str) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub fn spawn_system_tray(
+        on_show: impl Fn() + Send + Sync + 'static,
+        on_quit: impl Fn() + Send + Sync + 'static,
+    ) {
+        unsafe {
+            TRAY_SHOW_CB = Some(Box::new(on_show));
+            TRAY_QUIT_CB = Some(Box::new(on_quit));
+        }
+        std::thread::spawn(|| unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let class_name = w!("AetherDeskTrayWindow");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(tray_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                class_name,
+                w!("AetherDesk Tray"),
+                WS_OVERLAPPEDWINDOW,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                100,
+                100,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+
+            let mut nid = NOTIFYICONDATAW::default();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = 1;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = WM_TRAY_CALLBACK;
+            nid.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+            let tip = wide_null("AetherDesk - Remote Desktop Host");
+            let copy_len = tip.len().min(nid.szTip.len());
+            nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        });
+    }
+    unsafe extern "system" fn tray_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_TRAY_CALLBACK => {
+                let ev = (lparam.0 & 0xFFFF) as u32;
+                if ev == WM_LBUTTONDBLCLK {
+                    if let Some(ref cb) = TRAY_SHOW_CB {
+                        cb();
+                    }
+                } else if ev == WM_RBUTTONUP {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    if let Ok(hmenu) = CreatePopupMenu() {
+                        let _ = AppendMenuW(hmenu, MF_STRING, CMD_SHOW_WINDOW, w!("Show AetherDesk"));
+                        let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT_APP, w!("Quit AetherDesk"));
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ = TrackPopupMenu(
+                            hmenu,
+                            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+                            pt.x,
+                            pt.y,
+                            0,
+                            hwnd,
+                            None,
+                        );
+                        let _ = DestroyMenu(hmenu);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                match wparam.0 & 0xFFFF {
+                    CMD_SHOW_WINDOW => {
+                        if let Some(ref cb) = TRAY_SHOW_CB {
+                            cb();
+                        }
+                    }
+                    CMD_QUIT_APP => {
+                        if let Some(ref cb) = TRAY_QUIT_CB {
+                            cb();
+                        }
+                        PostQuitMessage(0);
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    pub fn install_and_start_service() -> anyhow::Result<()> {
+        unsafe {
+            let exe = std::env::current_exe()?;
+            let bin_path = format!("\"{}\" --service", exe.display());
+            let bin_w = wide_null(&bin_path);
+            let name_w = wide_null(SERVICE_NAME_STR);
+            let disp_w = wide_null("AetherDesk Unattended Host Service");
+
+            let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)?;
+            let svc = match OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ALL_ACCESS) {
+                Ok(h) => h,
+                Err(_) => CreateServiceW(
+                    scm,
+                    PCWSTR(name_w.as_ptr()),
+                    PCWSTR(disp_w.as_ptr()),
+                    SERVICE_ALL_ACCESS,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    PCWSTR(bin_w.as_ptr()),
+                    PCWSTR::null(),
+                    None,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                )?,
+            };
+            let start_res = StartServiceW(svc, None);
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+            if let Err(e) = start_res {
+                if e.code().0 as u32 != 0x8007_0420 {
+                    return Err(e.into());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    pub fn uninstall_service() -> anyhow::Result<()> {
+        unsafe {
+            let name_w = wide_null(SERVICE_NAME_STR);
+            let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)?;
+            if let Ok(svc) = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ALL_ACCESS) {
+                let mut status = SERVICE_STATUS::default();
+                let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
+                let _ = DeleteService(svc);
+                let _ = CloseServiceHandle(svc);
+            }
+            let _ = CloseServiceHandle(scm);
+            Ok(())
+        }
+    }
+
+    pub fn is_service_installed() -> bool {
+        unsafe {
+            let name_w = wide_null(SERVICE_NAME_STR);
+            let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+                return false;
+            };
+            let installed = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_STATUS)
+                .map(|h| {
+                    let _ = CloseServiceHandle(h);
+                    true
+                })
+                .unwrap_or(false);
+            let _ = CloseServiceHandle(scm);
+            installed
+        }
+    }
+
+
+    pub fn run_windows_service_dispatcher() -> anyhow::Result<()> {
+        unsafe {
+            let mut name_w = wide_null(SERVICE_NAME_STR);
+            let table = [
+                SERVICE_TABLE_ENTRYW {
+                    lpServiceName: PWSTR(name_w.as_mut_ptr()),
+                    lpServiceProc: Some(service_main),
+                },
+                SERVICE_TABLE_ENTRYW::default(),
+            ];
+            StartServiceCtrlDispatcherW(table.as_ptr())?;
+            Ok(())
+        }
+    }
+
+    unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
+        let name_w = wide_null(SERVICE_NAME_STR);
+        let Ok(handle) =
+            RegisterServiceCtrlHandlerExW(PCWSTR(name_w.as_ptr()), Some(service_ctrl_handler), None)
+        else {
+            return;
+        };
+        STATUS_HANDLE = handle;
+        report_service_status(SERVICE_START_PENDING, 0, 3000);
+        report_service_status(SERVICE_RUNNING, 0, 0);
+
+        let mut last_session_id = u32::MAX;
+        let mut child_handle: Option<HANDLE> = None;
+
+        while !SERVICE_STOPPED_FLAG.load(Ordering::Relaxed) {
+            let active_sid = WTSGetActiveConsoleSessionId();
+            let child_alive = child_handle.is_some_and(|h| {
+                WaitForSingleObject(h, 0).0 == windows::Win32::Foundation::WAIT_TIMEOUT.0
+            });
+
+            if active_sid != 0xFFFF_FFFF && (!child_alive || active_sid != last_session_id) {
+                if let Some(h) = child_handle.take() {
+                    let _ = TerminateProcess(h, 0);
+                    let _ = CloseHandle(h);
+                }
+                if let Some(h) = spawn_system_host_in_session(active_sid) {
+                    child_handle = Some(h);
+                    last_session_id = active_sid;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+
+        if let Some(h) = child_handle.take() {
+            let _ = TerminateProcess(h, 0);
+            let _ = CloseHandle(h);
+        }
+        report_service_status(SERVICE_STOPPED, 0, 0);
+    }
+
+    unsafe extern "system" fn service_ctrl_handler(
+        control: u32,
+        _event_type: u32,
+        _event_data: *mut c_void,
+        _context: *mut c_void,
+    ) -> u32 {
+        match control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                SERVICE_STOPPED_FLAG.store(true, Ordering::Relaxed);
+                report_service_status(SERVICE_STOP_PENDING, 0, 3000);
+            }
+            SERVICE_CONTROL_SESSIONCHANGE | SERVICE_CONTROL_INTERROGATE => {}
+            _ => {}
+        }
+        0
+    }
+    unsafe fn report_service_status(
+        state: SERVICE_STATUS_CURRENT_STATE,
+        exit_code: u32,
+        wait_hint: u32,
+    ) {
+        let status = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: state,
+            dwControlsAccepted: SERVICE_ACCEPT_STOP
+                | SERVICE_ACCEPT_SHUTDOWN
+                | SERVICE_ACCEPT_SESSIONCHANGE,
+            dwWin32ExitCode: exit_code,
+            dwServiceSpecificExitCode: 0,
+            dwCheckPoint: 0,
+            dwWaitHint: wait_hint,
+        };
+        let _ = SetServiceStatus(STATUS_HANDLE, &status);
+    }
+
+    /// Clones the LocalSystem token into the active console session (including Winlogon / UAC
+    /// Secure Desktop) and launches `--headless-host` so DXGI capture & SendSAS work on Lock Screen!
+    unsafe fn spawn_system_host_in_session(session_id: u32) -> Option<HANDLE> {
+        let exe = std::env::current_exe().ok()?;
+        let mut cur_token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut cur_token).ok()?;
+        let mut dup_token = HANDLE::default();
+        let dup_res = DuplicateTokenEx(
+            cur_token,
+            TOKEN_ALL_ACCESS,
+            None,
+            SecurityIdentification,
+            TokenPrimary,
+            &mut dup_token,
+        );
+        let _ = CloseHandle(cur_token);
+        dup_res.ok()?;
+
+        let sid = session_id;
+        if SetTokenInformation(
+            dup_token,
+            TokenSessionId,
+            (&sid as *const u32) as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_err()
+        {
+            let _ = CloseHandle(dup_token);
+            return None;
+        }
+
+        let mut cmd_w = wide_null(&format!("\"{}\" --headless-host", exe.display()));
+        let mut desktop_w = wide_null("winsta0\\default");
+        let mut si = STARTUPINFOW::default();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.lpDesktop = PWSTR(desktop_w.as_mut_ptr());
+        let mut pi = PROCESS_INFORMATION::default();
+        let ok = CreateProcessAsUserW(
+            Some(dup_token),
+            PCWSTR::null(),
+            Some(PWSTR(cmd_w.as_mut_ptr())),
+            None,
+            None,
+            false,
+            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            None,
+            PCWSTR::null(),
+            &si,
+            &mut pi,
+        );
+        let _ = CloseHandle(dup_token);
+        if ok.is_ok() {
+            let _ = CloseHandle(pi.hThread);
+            Some(pi.hProcess)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod win_impl {
+    pub fn spawn_system_tray(_on_show: impl Fn() + Send + Sync + 'static, _on_quit: impl Fn() + Send + Sync + 'static) {}
+    pub fn install_and_start_service() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
+    pub fn uninstall_service() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
+    pub fn is_service_installed() -> bool { false }
+    pub fn run_windows_service_dispatcher() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
+}
+
+pub use win_impl::{
+    install_and_start_service, is_service_installed, run_windows_service_dispatcher,
+    spawn_system_tray, uninstall_service,
+};
+

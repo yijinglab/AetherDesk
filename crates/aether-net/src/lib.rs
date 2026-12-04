@@ -1,10 +1,13 @@
-use aether_crypto::{DeviceIdentity, HostPakeHandshake, ViewerPakeHandshake};
+use aether_crypto::{
+    generate_auth_nonce, sign_trusted_auth_challenge, verify_trusted_auth_response, DeviceIdentity,
+    HostPakeHandshake, TrustedPeerStore, ViewerPakeHandshake,
+};
 use aether_proto::{
     normalize_short_code, sanitize_filename, AudioDatagram, ControlMessage, CursorPosDatagram,
-    FileTransferFrame, InputEvent, SequencedInputFrame, SignedNodeLease, AETHER_ALPN,
-    CAP_DEFAULT_INTERACTIVE, FILE_CHUNK_BYTES, MAX_FILE_TRANSFER_BYTES, PACKET_TYPE_AUDIO,
-    PACKET_TYPE_CURSOR_POS, PACKET_TYPE_URGENT_INPUT, PACKET_TYPE_VIDEO, PROTOCOL_VERSION,
-    SEQUENCED_INPUT_STREAM_MAGIC,
+    FileTransferFrame, InputEvent, RemoteDirEntry, SequencedInputFrame, SignedNodeLease,
+    AETHER_ALPN, CAP_DEFAULT_INTERACTIVE, CAP_TRUSTED_AUTH, FILE_CHUNK_BYTES,
+    MAX_FILE_TRANSFER_BYTES, PACKET_TYPE_AUDIO, PACKET_TYPE_CURSOR_POS, PACKET_TYPE_URGENT_INPUT,
+    PACKET_TYPE_VIDEO, PROTOCOL_VERSION, SEQUENCED_INPUT_STREAM_MAGIC,
 };
 use aether_signal::SignalClient;
 use anyhow::Context;
@@ -323,10 +326,17 @@ pub struct KnownPeerRecord {
     pub home_relay_url: Option<String>,
     pub direct_addrs: Vec<SocketAddr>,
     pub updated_at_unix: u64,
+    #[serde(default)]
+    pub alias: String,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub last_status: String,
 }
 
 /// Persistent local known-peer directory enabling zero-downtime reconnection by 9-digit short code
-/// even if the `aether-signal` server container is offline or unreachable.
+/// even if the `aether-signal` server container is offline or unreachable, as well as a visual
+/// Recent / Favorites address book.
 #[derive(Debug, Clone)]
 pub struct KnownPeerStore {
     file_path: PathBuf,
@@ -348,17 +358,76 @@ impl KnownPeerStore {
         Self { file_path }
     }
 
-    pub fn remember(&self, record: KnownPeerRecord) {
+    pub fn remember(&self, mut record: KnownPeerRecord) {
         let mut map = self.load_all();
-        map.insert(record.short_code.clone(), record);
-        if let Some(parent) = self.file_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
+        if let Some(prev) = map.get(&record.short_code) {
+            if record.alias.is_empty() {
+                record.alias = prev.alias.clone();
+            }
+            if !record.favorite {
+                record.favorite = prev.favorite;
+            }
+            if record.last_status.is_empty() {
+                record.last_status = prev.last_status.clone();
             }
         }
-        if let Ok(json) = serde_json::to_vec_pretty(&map) {
-            let _ = std::fs::write(&self.file_path, json);
+        map.insert(record.short_code.clone(), record);
+        self.save_all(&map);
+    }
+
+    pub fn list(&self) -> Vec<KnownPeerRecord> {
+        let mut items: Vec<KnownPeerRecord> = self.load_all().into_values().collect();
+        items.sort_by(|a, b| {
+            b.favorite
+                .cmp(&a.favorite)
+                .then_with(|| b.updated_at_unix.cmp(&a.updated_at_unix))
+        });
+        items
+    }
+
+    pub fn set_alias_and_favorite(&self, short_code: &str, alias: Option<String>, favorite: Option<bool>) -> bool {
+        let Ok(norm) = normalize_short_code(short_code) else {
+            return false;
+        };
+        let mut map = self.load_all();
+        let Some(rec) = map.get_mut(&norm) else {
+            return false;
+        };
+        if let Some(a) = alias {
+            rec.alias = a.trim().to_string();
         }
+        if let Some(f) = favorite {
+            rec.favorite = f;
+        }
+        self.save_all(&map);
+        true
+    }
+
+    pub fn update_status(&self, short_code: &str, status: &str) {
+        let Ok(norm) = normalize_short_code(short_code) else {
+            return;
+        };
+        let mut map = self.load_all();
+        if let Some(rec) = map.get_mut(&norm) {
+            rec.last_status = status.to_string();
+            rec.updated_at_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            self.save_all(&map);
+        }
+    }
+
+    pub fn remove(&self, short_code: &str) -> bool {
+        let Ok(norm) = normalize_short_code(short_code) else {
+            return false;
+        };
+        let mut map = self.load_all();
+        let removed = map.remove(&norm).is_some();
+        if removed {
+            self.save_all(&map);
+        }
+        Ok::<bool, std::convert::Infallible>(removed).unwrap_or(false)
     }
 
     pub fn lookup(&self, raw_short_code: &str) -> Option<KnownPeerRecord> {
@@ -372,6 +441,17 @@ impl KnownPeerStore {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
+    }
+
+    fn save_all(&self, map: &BTreeMap<String, KnownPeerRecord>) {
+        if let Some(parent) = self.file_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        if let Ok(json) = serde_json::to_vec_pretty(map) {
+            let _ = std::fs::write(&self.file_path, json);
+        }
     }
 }
 
@@ -886,6 +966,10 @@ impl AetherNode {
         &self.endpoint
     }
 
+    pub fn peer_store(&self) -> &KnownPeerStore {
+        &self.peer_store
+    }
+
     pub fn endpoint_id(&self) -> EndpointId {
         self.endpoint.id()
     }
@@ -1148,6 +1232,9 @@ impl AetherNode {
                 home_relay_url: ep_addr.relay_urls().next().map(|u| u.to_string()),
                 direct_addrs: filter_advertisable_addrs(ep_addr.ip_addrs().copied()),
                 updated_at_unix: now_unix,
+                alias: String::new(),
+                favorite: false,
+                last_status: String::new(),
             });
             (ep_addr, code, candidate)
         } else {
@@ -1161,6 +1248,9 @@ impl AetherNode {
                             home_relay_url: lease.home_relay_url,
                             direct_addrs: filter_advertisable_addrs(lease.direct_addrs),
                             updated_at_unix: now_unix,
+                            alias: String::new(),
+                            favorite: false,
+                            last_status: String::new(),
                         };
                         self.peer_store.remember(rec.clone());
                         rec
@@ -1314,21 +1404,86 @@ impl AetherNode {
         let _ = ctrl_tx.set_priority(20);
         let normalized_code = normalize_short_code(&short_code)?;
 
-        // 1. Send Hello
+        // 1. Send Hello (advertise CAP_TRUSTED_AUTH so M2+ hosts can offer TrustedAuthChallenge or DualPakeChallenge)
         write_control_msg(
             &mut ctrl_tx,
             &ControlMessage::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 viewer_endpoint_id: self.identity.public_bytes(),
                 short_code: normalized_code.clone(),
-                requested_caps,
+                requested_caps: requested_caps | CAP_TRUSTED_AUTH,
             },
         )
         .await?;
 
-        // 2. Read Spake2Challenge
+        // 2. Read Challenge (TrustedAuthChallenge, DualPakeChallenge, or legacy Spake2Challenge)
         let challenge = read_control_msg(&mut ctrl_rx).await?;
-        let pake_msg_b = match challenge {
+        let mut trusted_verifier: Option<()> = None;
+        let mut legacy_verifier = None;
+        let mut dual_verifiers = None;
+
+        match challenge {
+            ControlMessage::TrustedAuthChallenge {
+                host_endpoint_id,
+                nonce,
+            } => {
+                if host_endpoint_id != host_pubkey {
+                    anyhow::bail!("host endpoint_id mismatch in TrustedAuthChallenge");
+                }
+                let signature = sign_trusted_auth_challenge(
+                    self.identity.signing_key(),
+                    &host_pubkey,
+                    &normalized_code,
+                    &nonce,
+                )?;
+                write_control_msg(
+                    &mut ctrl_tx,
+                    &ControlMessage::TrustedAuthResponse { signature },
+                )
+                .await?;
+                trusted_verifier = Some(());
+            }
+            ControlMessage::DualPakeChallenge {
+                host_endpoint_id,
+                temp_msg_b,
+                unattended_msg_b,
+            } => {
+                if host_endpoint_id != host_pubkey {
+                    anyhow::bail!("host endpoint_id mismatch in DualPakeChallenge");
+                }
+                let temp_pake = ViewerPakeHandshake::initiate(
+                    passcode,
+                    &self.identity.public_bytes(),
+                    &host_pubkey,
+                    &normalized_code,
+                )?;
+                let (temp_msg_a, temp_confirm_mac, temp_verifier) =
+                    temp_pake.complete_challenge(&temp_msg_b)?;
+                let (unattended_msg_a, unattended_confirm_mac, unatt_verifier) =
+                    if let Some(ref msg_b) = unattended_msg_b {
+                        let u_pake = ViewerPakeHandshake::initiate(
+                            passcode,
+                            &self.identity.public_bytes(),
+                            &host_pubkey,
+                            &normalized_code,
+                        )?;
+                        let (ma, mac, v) = u_pake.complete_challenge(msg_b)?;
+                        (Some(ma), Some(mac), Some(v))
+                    } else {
+                        (None, None, None)
+                    };
+                write_control_msg(
+                    &mut ctrl_tx,
+                    &ControlMessage::DualPakeResponse {
+                        temp_msg_a,
+                        temp_confirm_mac,
+                        unattended_msg_a,
+                        unattended_confirm_mac,
+                    },
+                )
+                .await?;
+                dual_verifiers = Some((temp_verifier, unatt_verifier));
+            }
             ControlMessage::Spake2Challenge {
                 host_endpoint_id,
                 pake_msg_b,
@@ -1336,7 +1491,23 @@ impl AetherNode {
                 if host_endpoint_id != host_pubkey {
                     anyhow::bail!("host endpoint_id mismatch in SPAKE2 challenge");
                 }
-                pake_msg_b
+                let viewer_pake = ViewerPakeHandshake::initiate(
+                    passcode,
+                    &self.identity.public_bytes(),
+                    &host_pubkey,
+                    &normalized_code,
+                )?;
+                let (pake_msg_a, client_confirm_mac, verifier) =
+                    viewer_pake.complete_challenge(&pake_msg_b)?;
+                write_control_msg(
+                    &mut ctrl_tx,
+                    &ControlMessage::Spake2Response {
+                        pake_msg_a,
+                        client_confirm_mac,
+                    },
+                )
+                .await?;
+                legacy_verifier = Some(verifier);
             }
             ControlMessage::AuthResult {
                 accepted: false,
@@ -1346,26 +1517,7 @@ impl AetherNode {
                 anyhow::bail!("host rejected handshake: {}", reason.unwrap_or_default());
             }
             other => anyhow::bail!("unexpected handshake message: {other:?}"),
-        };
-
-        // 3. Complete Viewer SPAKE2+ exchange
-        let viewer_pake = ViewerPakeHandshake::initiate(
-            passcode,
-            &self.identity.public_bytes(),
-            &host_pubkey,
-            &normalized_code,
-        )?;
-        let (pake_msg_a, client_confirm_mac, verifier) =
-            viewer_pake.complete_challenge(&pake_msg_b)?;
-
-        write_control_msg(
-            &mut ctrl_tx,
-            &ControlMessage::Spake2Response {
-                pake_msg_a,
-                client_confirm_mac,
-            },
-        )
-        .await?;
+        }
 
         // 4. Read AuthResult & verify host confirmation MAC
         let auth_res = read_control_msg(&mut ctrl_rx).await?;
@@ -1379,9 +1531,21 @@ impl AetherNode {
                 monitor_count,
                 ..
             } => {
-                let _audit_key = verifier
-                    .verify_host_mac(&server_confirm_mac)
-                    .context("host confirmation MAC verification failed")?;
+                if trusted_verifier.is_some() {
+                    // Trusted Ed25519 challenge-response already verified TLS peer + signature.
+                } else if let Some((temp_v, unatt_v)) = dual_verifiers {
+                    let temp_ok = temp_v.verify_host_mac(&server_confirm_mac).is_ok();
+                    let unatt_ok = unatt_v
+                        .map(|v| v.verify_host_mac(&server_confirm_mac).is_ok())
+                        .unwrap_or(false);
+                    if !temp_ok && !unatt_ok {
+                        anyhow::bail!("host confirmation MAC verification failed");
+                    }
+                } else if let Some(verifier) = legacy_verifier {
+                    let _audit_key = verifier
+                        .verify_host_mac(&server_confirm_mac)
+                        .context("host confirmation MAC verification failed")?;
+                }
 
                 if let Some(rec) = cache_candidate {
                     self.peer_store.remember(rec);
@@ -1427,6 +1591,28 @@ impl AetherNode {
         desktop_height: u32,
         monitor_count: u8,
     ) -> anyhow::Result<Option<HostSession>> {
+        self.accept_host_session_with_auth(
+            active_passcode,
+            None,
+            None,
+            desktop_width,
+            desktop_height,
+            monitor_count,
+        )
+        .await
+    }
+
+    /// Accepts and authenticates an incoming Viewer using trusted Ed25519 whitelist, dual SPAKE2+,
+    /// or legacy single-SPAKE2+.
+    pub async fn accept_host_session_with_auth(
+        &self,
+        active_passcode: Arc<RwLock<String>>,
+        unattended_passcode: Option<Arc<RwLock<Option<String>>>>,
+        trusted_peers: Option<Arc<TrustedPeerStore>>,
+        desktop_width: u32,
+        desktop_height: u32,
+        monitor_count: u8,
+    ) -> anyhow::Result<Option<HostSession>> {
         let Some(incoming) = self.endpoint.accept().await else {
             return Ok(None);
         };
@@ -1458,7 +1644,54 @@ impl AetherNode {
             _ => anyhow::bail!("expected Hello message on BiStream #0"),
         };
 
+        let supports_m2_auth = (requested_caps & CAP_TRUSTED_AUTH) != 0;
+        let is_trusted = supports_m2_auth
+            && trusted_peers
+                .as_ref()
+                .is_some_and(|store| store.is_trusted_bytes(&viewer_endpoint_id));
+
+        if is_trusted {
+            return self
+                .complete_trusted_host_auth(
+                    conn,
+                    ctrl_tx,
+                    ctrl_rx,
+                    viewer_endpoint_id,
+                    short_code,
+                    requested_caps,
+                    desktop_width,
+                    desktop_height,
+                    monitor_count,
+                )
+                .await
+                .map(Some);
+        }
+
         let pass_snapshot = active_passcode.read().clone();
+        let unatt_snapshot = unattended_passcode
+            .as_ref()
+            .and_then(|u| u.read().clone())
+            .filter(|s| !s.trim().is_empty());
+
+        if supports_m2_auth && unatt_snapshot.is_some() {
+            return self
+                .complete_dual_pake_host_auth(
+                    conn,
+                    ctrl_tx,
+                    ctrl_rx,
+                    viewer_endpoint_id,
+                    short_code,
+                    requested_caps,
+                    &pass_snapshot,
+                    unatt_snapshot.as_deref().unwrap_or_default(),
+                    desktop_width,
+                    desktop_height,
+                    monitor_count,
+                )
+                .await
+                .map(Some);
+        }
+
         let host_pake = HostPakeHandshake::start_challenge(
             &pass_snapshot,
             &viewer_endpoint_id,
@@ -1486,7 +1719,7 @@ impl AetherNode {
 
         match host_pake.verify_viewer_response(&pake_msg_a, &client_confirm_mac) {
             Ok((server_confirm_mac, _audit_key)) => {
-                let granted_caps = requested_caps & CAP_DEFAULT_INTERACTIVE;
+                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -1519,6 +1752,169 @@ impl AetherNode {
                 .await;
                 Err(err.into())
             }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_trusted_host_auth(
+        &self,
+        conn: Connection,
+        mut ctrl_tx: SendStream,
+        mut ctrl_rx: RecvStream,
+        viewer_endpoint_id: [u8; 32],
+        short_code: String,
+        requested_caps: u32,
+        desktop_width: u32,
+        desktop_height: u32,
+        monitor_count: u8,
+    ) -> anyhow::Result<HostSession> {
+        let nonce = generate_auth_nonce();
+        write_control_msg(
+            &mut ctrl_tx,
+            &ControlMessage::TrustedAuthChallenge {
+                host_endpoint_id: self.identity.public_bytes(),
+                nonce,
+            },
+        )
+        .await?;
+        let resp = read_control_msg(&mut ctrl_rx).await?;
+        let signature = match resp {
+            ControlMessage::TrustedAuthResponse { signature } => signature,
+            _ => anyhow::bail!("expected TrustedAuthResponse from trusted viewer"),
+        };
+        match verify_trusted_auth_response(
+            &viewer_endpoint_id,
+            &self.identity.public_bytes(),
+            &short_code,
+            &nonce,
+            &signature,
+        ) {
+            Ok(()) => {
+                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH);
+                write_control_msg(
+                    &mut ctrl_tx,
+                    &ControlMessage::AuthResult {
+                        accepted: true,
+                        server_confirm_mac: [0u8; 32],
+                        granted_caps,
+                        desktop_width,
+                        desktop_height,
+                        monitor_count,
+                        reason: None,
+                    },
+                )
+                .await?;
+                let viewer_id = conn.remote_id();
+                Ok(HostSession {
+                    conn,
+                    ctrl_tx,
+                    ctrl_rx,
+                    viewer_id,
+                    granted_caps,
+                })
+            }
+            Err(err) => {
+                send_auth_rejection_and_flush(
+                    &conn,
+                    &mut ctrl_tx,
+                    "trusted device signature verification failed",
+                )
+                .await;
+                Err(err.into())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_dual_pake_host_auth(
+        &self,
+        conn: Connection,
+        mut ctrl_tx: SendStream,
+        mut ctrl_rx: RecvStream,
+        viewer_endpoint_id: [u8; 32],
+        short_code: String,
+        requested_caps: u32,
+        temp_pass: &str,
+        unatt_pass: &str,
+        desktop_width: u32,
+        desktop_height: u32,
+        monitor_count: u8,
+    ) -> anyhow::Result<HostSession> {
+        let temp_pake = HostPakeHandshake::start_challenge(
+            temp_pass,
+            &viewer_endpoint_id,
+            &self.identity.public_bytes(),
+            &short_code,
+        )?;
+        let unatt_pake = HostPakeHandshake::start_challenge(
+            unatt_pass,
+            &viewer_endpoint_id,
+            &self.identity.public_bytes(),
+            &short_code,
+        )?;
+        write_control_msg(
+            &mut ctrl_tx,
+            &ControlMessage::DualPakeChallenge {
+                host_endpoint_id: self.identity.public_bytes(),
+                temp_msg_b: temp_pake.outbound_msg_b.clone(),
+                unattended_msg_b: Some(unatt_pake.outbound_msg_b.clone()),
+            },
+        )
+        .await?;
+        let resp = read_control_msg(&mut ctrl_rx).await?;
+        let (temp_msg_a, temp_mac, unatt_msg_a, unatt_mac) = match resp {
+            ControlMessage::DualPakeResponse {
+                temp_msg_a,
+                temp_confirm_mac,
+                unattended_msg_a,
+                unattended_confirm_mac,
+            } => (
+                temp_msg_a,
+                temp_confirm_mac,
+                unattended_msg_a,
+                unattended_confirm_mac,
+            ),
+            _ => anyhow::bail!("expected DualPakeResponse from viewer"),
+        };
+        let temp_res = temp_pake.verify_viewer_response(&temp_msg_a, &temp_mac);
+        let unatt_res = match (unatt_msg_a, unatt_mac) {
+            (Some(ma), Some(mac)) => Some(unatt_pake.verify_viewer_response(&ma, &mac)),
+            _ => None,
+        };
+        let server_confirm_mac = match (temp_res, unatt_res) {
+            (Ok((mac, _)), _) | (_, Some(Ok((mac, _)))) => Some(mac),
+            _ => None,
+        };
+        if let Some(server_confirm_mac) = server_confirm_mac {
+            let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH);
+            write_control_msg(
+                &mut ctrl_tx,
+                &ControlMessage::AuthResult {
+                    accepted: true,
+                    server_confirm_mac,
+                    granted_caps,
+                    desktop_width,
+                    desktop_height,
+                    monitor_count,
+                    reason: None,
+                },
+            )
+            .await?;
+            let viewer_id = conn.remote_id();
+            Ok(HostSession {
+                conn,
+                ctrl_tx,
+                ctrl_rx,
+                viewer_id,
+                granted_caps,
+            })
+        } else {
+            send_auth_rejection_and_flush(
+                &conn,
+                &mut ctrl_tx,
+                "invalid verification code or unattended password",
+            )
+            .await;
+            anyhow::bail!("dual SPAKE2+ verification failed");
         }
     }
 }
@@ -2107,22 +2503,396 @@ pub struct ReceivedFile {
 /// The offered name is sanitized, data is written to a `.aetherpart` file in `dest_dir`, and the
 /// BLAKE3 hash is checked before the file is renamed to a name that never overwrites an existing file.
 /// When `allowed` is false the offer is declined.
+pub async fn handle_host_file_stream(
+    mut tx: SendStream,
+    mut rx: RecvStream,
+    dest_dir: &Path,
+    allowed: bool,
+) -> anyhow::Result<Option<ReceivedFile>> {
+    match read_file_frame(&mut rx).await? {
+        FileTransferFrame::Offer {
+            file_name,
+            file_size,
+            blake3_hash,
+        } => {
+            let received =
+                receive_offered_file(tx, rx, dest_dir, allowed, file_name, file_size, blake3_hash)
+                    .await?;
+            Ok(Some(received))
+        }
+        FileTransferFrame::ListDirRequest { path } => {
+            if !allowed {
+                let _ = write_file_frame(
+                    &mut tx,
+                    &FileTransferFrame::ListDirResponse {
+                        ok: false,
+                        resolved_path: String::new(),
+                        parent_path: None,
+                        entries: Vec::new(),
+                        error: Some("file transfer is not permitted for this session".into()),
+                    },
+                )
+                .await;
+                let _ = tx.finish();
+                return Ok(None);
+            }
+            let resp = build_dir_listing_response(path.as_deref()).await;
+            let _ = write_file_frame(&mut tx, &resp).await;
+            let _ = tx.finish();
+            Ok(None)
+        }
+        FileTransferFrame::PullRequest { remote_path } => {
+            if !allowed {
+                decline_file(&mut tx, "file transfer is not permitted for this session").await;
+                return Ok(None);
+            }
+            stream_requested_file(tx, rx, Path::new(&remote_path)).await?;
+            Ok(None)
+        }
+        _ => anyhow::bail!("unexpected initial frame on file stream"),
+    }
+}
+
+/// Lists remote directory entries via a dedicated low-priority BiStream.
+pub async fn list_remote_dir(
+    conn: &Connection,
+    path: Option<String>,
+) -> anyhow::Result<FileTransferFrame> {
+    let (mut tx, mut rx) = conn
+        .open_bi()
+        .await
+        .context("failed to open remote browse stream")?;
+    let _ = tx.set_priority(-10);
+    write_file_frame(&mut tx, &FileTransferFrame::ListDirRequest { path }).await?;
+    let _ = tx.finish();
+    let resp = read_file_frame(&mut rx).await?;
+    Ok(resp)
+}
+
+/// Pulls (downloads) a file from the Host into `local_dest_dir` with BLAKE3 verification.
+pub async fn pull_remote_file(
+    conn: &Connection,
+    remote_path: &str,
+    local_dest_dir: &Path,
+    mut on_progress: impl FnMut(u64, u64) + Send,
+) -> anyhow::Result<ReceivedFile> {
+    use tokio::io::AsyncWriteExt;
+
+    let (mut tx, mut rx) = conn
+        .open_bi()
+        .await
+        .context("failed to open file pull stream")?;
+    let _ = tx.set_priority(-10);
+    write_file_frame(
+        &mut tx,
+        &FileTransferFrame::PullRequest {
+            remote_path: remote_path.to_string(),
+        },
+    )
+    .await?;
+
+    let (file_name, file_size, blake3_hash) = match read_file_frame(&mut rx).await? {
+        FileTransferFrame::Offer {
+            file_name,
+            file_size,
+            blake3_hash,
+        } => (file_name, file_size, blake3_hash),
+        FileTransferFrame::Accept {
+            accepted: false,
+            reason,
+        } => {
+            anyhow::bail!(
+                "remote host declined pull: {}",
+                reason.unwrap_or_else(|| "unavailable".into())
+            );
+        }
+        _ => anyhow::bail!("expected Offer in response to PullRequest"),
+    };
+
+    let safe_name = sanitize_filename(&file_name).context("invalid remote file name")?;
+    if file_size > MAX_FILE_TRANSFER_BYTES {
+        decline_file(&mut tx, "file exceeds transfer limit").await;
+        anyhow::bail!("{safe_name} exceeds transfer limit");
+    }
+    tokio::fs::create_dir_all(local_dest_dir).await?;
+    let (part_path, mut part_file) =
+        create_unique_file(local_dest_dir, &format!("{safe_name}.aetherpart")).await?;
+
+    write_file_frame(
+        &mut tx,
+        &FileTransferFrame::Accept {
+            accepted: true,
+            reason: None,
+        },
+    )
+    .await?;
+    let _ = tx.finish();
+
+    let mut hasher = blake3::Hasher::new();
+    let mut received = 0u64;
+    on_progress(0, file_size);
+    let transfer: anyhow::Result<()> = async {
+        while received < file_size {
+            match read_file_frame(&mut rx).await? {
+                FileTransferFrame::Chunk { data } => {
+                    let len = data.len() as u64;
+                    if len == 0 || received + len > file_size {
+                        anyhow::bail!("chunk exceeds announced file size");
+                    }
+                    hasher.update(&data);
+                    part_file.write_all(&data).await?;
+                    received += len;
+                    on_progress(received, file_size);
+                }
+                _ => anyhow::bail!("unexpected frame during file pull"),
+            }
+        }
+        part_file.flush().await?;
+        Ok(())
+    }
+    .await;
+    drop(part_file);
+
+    match transfer {
+        Ok(()) if *hasher.finalize().as_bytes() == blake3_hash => {
+            let (final_path, placeholder) = create_unique_file(local_dest_dir, &safe_name).await?;
+            drop(placeholder);
+            tokio::fs::rename(&part_path, &final_path).await?;
+            Ok(ReceivedFile {
+                saved_path: final_path,
+                bytes: received,
+            })
+        }
+        Ok(()) => {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            anyhow::bail!("BLAKE3 hash mismatch while pulling {safe_name}");
+        }
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            Err(err)
+        }
+    }
+}
+
+async fn stream_requested_file(
+    mut tx: SendStream,
+    mut rx: RecvStream,
+    path: &Path,
+) -> anyhow::Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_default();
+    if file_name.is_empty() {
+        decline_file(&mut tx, "invalid file path").await;
+        return Ok(());
+    }
+    let meta = match tokio::fs::metadata(path).await {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            decline_file(&mut tx, "file not found or not a regular file").await;
+            return Ok(());
+        }
+    };
+    let file_size = meta.len();
+    if file_size > MAX_FILE_TRANSFER_BYTES {
+        decline_file(&mut tx, "file exceeds transfer size limit").await;
+        return Ok(());
+    }
+    let hash_path = path.to_path_buf();
+    let blake3_hash = tokio::task::spawn_blocking(move || -> std::io::Result<[u8; 32]> {
+        let mut hasher = blake3::Hasher::new();
+        let mut f = std::fs::File::open(&hash_path)?;
+        std::io::copy(&mut f, &mut hasher)?;
+        Ok(*hasher.finalize().as_bytes())
+    })
+    .await??;
+
+    write_file_frame(
+        &mut tx,
+        &FileTransferFrame::Offer {
+            file_name,
+            file_size,
+            blake3_hash,
+        },
+    )
+    .await?;
+
+    match read_file_frame(&mut rx).await? {
+        FileTransferFrame::Accept { accepted: true, .. } => {}
+        _ => {
+            let _ = tx.finish();
+            return Ok(());
+        }
+    }
+
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut buf = vec![0u8; FILE_CHUNK_BYTES];
+    let mut sent = 0u64;
+    while sent < file_size {
+        let want = (file_size - sent).min(FILE_CHUNK_BYTES as u64) as usize;
+        let n = file.read(&mut buf[..want]).await?;
+        if n == 0 {
+            break;
+        }
+        write_file_frame(
+            &mut tx,
+            &FileTransferFrame::Chunk {
+                data: buf[..n].to_vec(),
+            },
+        )
+        .await?;
+        sent += n as u64;
+    }
+    let _ = tx.finish();
+    Ok(())
+}
+
+async fn build_dir_listing_response(requested: Option<&str>) -> FileTransferFrame {
+    let req_owned = requested.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        let default_home = || -> PathBuf {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("C:\\"))
+        };
+
+        if matches!(req_owned.as_deref(), Some("")) {
+            let mut entries = Vec::new();
+            #[cfg(target_os = "windows")]
+            {
+                for letter in b'A'..=b'Z' {
+                    let root = format!("{}:\\", letter as char);
+                    if Path::new(&root).exists() {
+                        entries.push(RemoteDirEntry {
+                            name: root.clone(),
+                            path: root,
+                            is_dir: true,
+                            size: 0,
+                            modified_unix: 0,
+                        });
+                    }
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                entries.push(RemoteDirEntry {
+                    name: "/".into(),
+                    path: "/".into(),
+                    is_dir: true,
+                    size: 0,
+                    modified_unix: 0,
+                });
+            }
+            return FileTransferFrame::ListDirResponse {
+                ok: true,
+                resolved_path: "This PC".into(),
+                parent_path: None,
+                entries,
+                error: None,
+            };
+        }
+
+        let target = match req_owned.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => PathBuf::from(p),
+            None => default_home(),
+        };
+
+        let read_dir = match std::fs::read_dir(&target) {
+            Ok(rd) => rd,
+            Err(err) => {
+                return FileTransferFrame::ListDirResponse {
+                    ok: false,
+                    resolved_path: target.display().to_string(),
+                    parent_path: target.parent().map(|p| p.display().to_string()),
+                    entries: Vec::new(),
+                    error: Some(format!("{err}")),
+                };
+            }
+        };
+
+        let mut entries = Vec::new();
+        for item in read_dir.flatten().take(500) {
+            let path = item.path();
+            let name = item.file_name().to_string_lossy().into_owned();
+            let meta = match item.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let modified_unix = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            entries.push(RemoteDirEntry {
+                name,
+                path: path.display().to_string(),
+                is_dir: meta.is_dir(),
+                size: if meta.is_file() { meta.len() } else { 0 },
+                modified_unix,
+            });
+        }
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+        let parent_path = target
+            .parent()
+            .map(|p| p.display().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(String::new()));
+        FileTransferFrame::ListDirResponse {
+            ok: true,
+            resolved_path: target.display().to_string(),
+            parent_path,
+            entries,
+            error: None,
+        }
+    })
+    .await
+    .unwrap_or_else(|e| FileTransferFrame::ListDirResponse {
+        ok: false,
+        resolved_path: String::new(),
+        parent_path: None,
+        entries: Vec::new(),
+        error: Some(format!("browse task failed: {e}")),
+    })
+}
+
 pub async fn receive_file(
     mut tx: SendStream,
     mut rx: RecvStream,
     dest_dir: &Path,
     allowed: bool,
 ) -> anyhow::Result<ReceivedFile> {
-    use tokio::io::AsyncWriteExt;
-
     let FileTransferFrame::Offer {
         file_name,
         file_size,
         blake3_hash,
     } = read_file_frame(&mut rx).await?
     else {
+        decline_file(&mut tx, "expected a file Offer as the first frame").await;
         anyhow::bail!("expected a file Offer as the first frame");
     };
+    receive_offered_file(tx, rx, dest_dir, allowed, file_name, file_size, blake3_hash).await
+}
+
+async fn receive_offered_file(
+    mut tx: SendStream,
+    mut rx: RecvStream,
+    dest_dir: &Path,
+    allowed: bool,
+    file_name: String,
+    file_size: u64,
+    blake3_hash: [u8; 32],
+) -> anyhow::Result<ReceivedFile> {
+    use tokio::io::AsyncWriteExt;
 
     if !allowed {
         decline_file(&mut tx, "file transfer is not permitted for this session").await;
@@ -2469,6 +3239,9 @@ mod tests {
             home_relay_url: Some("https://relay.example.org".into()),
             direct_addrs: vec!["192.168.1.20:54321".parse().unwrap()],
             updated_at_unix: 1_700_000_000,
+            alias: "Workstation".into(),
+            favorite: true,
+            last_status: "Online".into(),
         };
         store.remember(rec.clone());
         let formatted_query = aether_proto::format_short_code_pretty(&code);

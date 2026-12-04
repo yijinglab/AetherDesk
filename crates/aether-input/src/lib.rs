@@ -27,7 +27,20 @@ pub fn is_process_elevated() -> bool {
     }
 }
 
-/// Relaunches the current executable with the Windows UAC elevation prompt (`runas`) so `SendInput`
+    /// Injects Windows Secure Attention Sequence (`Ctrl+Alt+Del`) when running in a privileged
+    /// SYSTEM context (`sas.dll` `SendSAS`). Returns `true` if SAS was dispatched.
+    pub fn send_ctrl_alt_del() -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            win_imp::send_sas()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    /// Relaunches the current executable with the Windows UAC elevation prompt (`runas`) so `SendInput`
 /// can interact with Administrator windows (Task Manager, elevated terminals, installers).
 pub fn relaunch_as_admin() -> anyhow::Result<bool> {
     relaunch_as_admin_with_args(&[])
@@ -536,5 +549,23 @@ mod win_imp {
             }
         }
         Ok(())
+    }
+
+    pub fn send_sas() -> bool {
+        use windows::core::{s, PCSTR};
+        use windows::Win32::Foundation::BOOL;
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+
+        unsafe {
+            let Ok(hmod) = LoadLibraryA(s!("sas.dll")) else {
+                return false;
+            };
+            let Some(proc) = GetProcAddress(hmod, PCSTR(b"SendSAS\0".as_ptr())) else {
+                return false;
+            };
+            let send_sas_fn: extern "system" fn(BOOL) = std::mem::transmute(proc);
+            send_sas_fn(BOOL(0));
+            true
+        }
     }
 }

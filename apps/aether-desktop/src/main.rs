@@ -1,14 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod presenter;
+mod service_tray;
 mod viewer_worker;
 
 use aether_capture::DesktopCapturer;
-use aether_crypto::{generate_6digit_passcode, DeviceIdentity};
+use aether_crypto::{
+    generate_6digit_passcode, DeviceIdentity, TrustedPeerStore, UnattendedPasscodeStore,
+};
 use aether_input::{
     enable_per_monitor_dpi_awareness, is_process_elevated, relaunch_as_admin_with_args,
 };
-use aether_net::AetherNode;
+use aether_net::{AetherNode, KnownPeerStore};
 use aether_proto::format_short_code_pretty;
 use aether_signal::{build_signal_router, SignalServerState};
 use parking_lot::{Mutex, RwLock};
@@ -63,25 +66,60 @@ mod win_timer {
 
 slint::include_modules!();
 
-fn identity_key_path() -> PathBuf {
+fn app_data_dir(machine_scope: bool) -> PathBuf {
+    if machine_scope {
+        let base = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("C:\\ProgramData"));
+        return base.join("AetherDesk");
+    }
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("AetherDesk").join("device_identity.dpapi")
+    base.join("AetherDesk")
+}
+
+fn identity_key_path() -> PathBuf {
+    app_data_dir(false).join("device_identity.dpapi")
 }
 
 fn settings_file_path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("AetherDesk").join("signal_url.txt")
+    app_data_dir(false).join("signal_url.txt")
 }
 
 fn relay_settings_file_path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("AetherDesk").join("relay_url.txt")
+    app_data_dir(false).join("relay_url.txt")
+}
+
+fn trusted_peers_path(machine_scope: bool) -> PathBuf {
+    app_data_dir(machine_scope).join("trusted_peers.json")
+}
+
+fn unattended_passcode_path(machine_scope: bool) -> PathBuf {
+    app_data_dir(machine_scope).join("unattended_passcode.dpapi")
+}
+
+fn machine_identity_key_path() -> PathBuf {
+    app_data_dir(true).join("device_identity.dpapi")
+}
+
+fn minimize_tray_settings_path() -> PathBuf {
+    app_data_dir(false).join("minimize_to_tray.txt")
+}
+
+fn load_saved_minimize_to_tray() -> bool {
+    std::fs::read_to_string(minimize_tray_settings_path())
+        .ok()
+        .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        .unwrap_or(true)
+}
+
+fn save_minimize_to_tray(enabled: bool) {
+    let path = minimize_tray_settings_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, if enabled { "1" } else { "0" });
 }
 
 fn load_saved_signal_url() -> Option<String> {
@@ -200,6 +238,9 @@ async fn apply_signal_and_relay_live(
 ) {
     save_signal_url_locally(&url_str);
     save_relay_url_locally(&relay_str);
+    let _ = std::fs::create_dir_all(app_data_dir(true));
+    let _ = std::fs::write(app_data_dir(true).join("signal_url.txt"), url_str.trim());
+    let _ = std::fs::write(app_data_dir(true).join("relay_url.txt"), relay_str.trim());
     if let Err(err) = node.set_custom_relay(Some(relay_str.clone())).await {
         let msg = format!("Invalid relay URL: {err}");
         let _ = slint::invoke_from_event_loop(move || {
@@ -240,9 +281,332 @@ async fn apply_signal_and_relay_live(
     }
 }
 
+fn refresh_known_peers_ui(ui: &MainWindow, store: &KnownPeerStore) {
+    let items: Vec<KnownPeerItem> = store
+        .list()
+        .into_iter()
+        .map(|p| KnownPeerItem {
+            short_code: format_short_code_pretty(&p.short_code).into(),
+            alias: p.alias.into(),
+            favorite: p.favorite,
+            status: p.last_status.into(),
+        })
+        .collect();
+    ui.set_known_peers(slint::ModelRc::new(slint::VecModel::from(items)));
+}
+
+fn refresh_trusted_peers_ui(ui: &MainWindow, store: &TrustedPeerStore) {
+    let items: Vec<TrustedPeerItem> = store
+        .list()
+        .into_iter()
+        .map(|t| TrustedPeerItem {
+            endpoint_id: t.endpoint_id_hex.into(),
+            short_code: format_short_code_pretty(&t.short_code).into(),
+            alias: t.alias.into(),
+        })
+        .collect();
+    ui.set_trusted_peers(slint::ModelRc::new(slint::VecModel::from(items)));
+}
+
+/// Headless SYSTEM-session host worker spawned by the Windows Service (`AetherDeskSvc`)
+/// to serve Lock Screen / Winlogon / UAC Secure Desktop sessions without GUI.
+fn run_headless_service_host() -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let identity = Arc::new(DeviceIdentity::load_or_create_with_scope(
+        &machine_identity_key_path(),
+        true,
+    )?);
+    let trusted_store = Arc::new(TrustedPeerStore::with_path(trusted_peers_path(true)));
+    let unattended_store = UnattendedPasscodeStore::with_path(unattended_passcode_path(true), true);
+    let active_passcode = Arc::new(RwLock::new(generate_6digit_passcode()));
+    let unattended_passcode = Arc::new(RwLock::new(unattended_store.load()));
+
+    let sig_url = std::fs::read_to_string(app_data_dir(true).join("signal_url.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let relay_url = std::fs::read_to_string(app_data_dir(true).join("relay_url.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    rt.block_on(async move {
+        let node = AetherNode::bind(identity, sig_url, relay_url).await?;
+        let active_session: Arc<Mutex<Option<ActiveHostSession>>> = Arc::new(Mutex::new(None));
+        let session_seq = Arc::new(AtomicU64::new(0));
+        loop {
+            let (dw, dh) = DesktopCapturer::primary_screen_dimensions();
+            let mon_cnt = DesktopCapturer::monitor_count();
+            match node
+                .accept_host_session_with_auth(
+                    active_passcode.clone(),
+                    Some(unattended_passcode.clone()),
+                    Some(trusted_store.clone()),
+                    dw,
+                    dh,
+                    mon_cnt,
+                )
+                .await
+            {
+                Ok(Some(host_session)) => {
+                    let prev_sess = { active_session.lock().clone() };
+                    if let Some(prev) = prev_sess {
+                        prev.stop_flag.store(true, Ordering::Relaxed);
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                        while !prev.finished.load(Ordering::Acquire) {
+                            let notified = prev.done_notify.notified();
+                            if prev.finished.load(Ordering::Acquire)
+                                || tokio::time::timeout_at(deadline, notified).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    let my_id = session_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    let stop_flag = Arc::new(AtomicBool::new(false));
+                    let finished = Arc::new(AtomicBool::new(false));
+                    let done_notify = Arc::new(tokio::sync::Notify::new());
+                    *active_session.lock() = Some(ActiveHostSession {
+                        id: my_id,
+                        stop_flag: stop_flag.clone(),
+                        finished: finished.clone(),
+                        done_notify: done_notify.clone(),
+                    });
+                    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+                    let active_done = active_session.clone();
+                    let seq_done = session_seq.clone();
+                    tokio::spawn(async move {
+                        let _ = presenter::serve_authenticated_peer(host_session, stop_flag, tx).await;
+                        finished.store(true, Ordering::Release);
+                        done_notify.notify_waiters();
+                        if seq_done.load(Ordering::Acquire) == my_id {
+                            let mut g = active_done.lock();
+                            if g.as_ref().is_some_and(|s| s.id == my_id) {
+                                *g = None;
+                            }
+                        }
+                    });
+                }
+                Ok(None) => break,
+                Err(err) => tracing::warn!("service host rejected session: {err:#}"),
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+}
+
+fn setup_tray_and_m2_callbacks(
+    ui: &MainWindow,
+    unattended_store: Arc<UnattendedPasscodeStore>,
+    unattended_passcode: Arc<RwLock<Option<String>>>,
+    trusted_store: Arc<TrustedPeerStore>,
+    known_peers_store: Arc<KnownPeerStore>,
+    minimize_to_tray: Arc<AtomicBool>,
+) {
+    let ui_show = ui.as_weak();
+    let ui_quit = ui.as_weak();
+    service_tray::spawn_system_tray(
+        move || {
+            let u = ui_show.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = u.upgrade() {
+                    let _ = w.show();
+                }
+            });
+        },
+        move || {
+            let u = ui_quit.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = u.upgrade() {
+                    let _ = w.hide();
+                }
+                let _ = slint::quit_event_loop();
+            });
+        },
+    );
+
+    let min_flag = minimize_to_tray.clone();
+    ui.window().on_close_requested(move || {
+        if min_flag.load(Ordering::Relaxed) {
+            slint::CloseRequestResponse::HideWindow
+        } else {
+            let _ = slint::quit_event_loop();
+            slint::CloseRequestResponse::HideWindow
+        }
+    });
+
+    ui.on_toggle_minimize_to_tray(move |enabled| {
+        minimize_to_tray.store(enabled, Ordering::Relaxed);
+        save_minimize_to_tray(enabled);
+    });
+
+    let unatt_ref = unattended_passcode.clone();
+    let ui_save = ui.as_weak();
+    ui.on_save_unattended_passcode(move |pwd| {
+        let trimmed = pwd.to_string().trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        match unattended_store.save(&trimmed) {
+            Ok(()) => {
+                *unatt_ref.write() = Some(trimmed.clone());
+                let _ = UnattendedPasscodeStore::with_path(unattended_passcode_path(true), true)
+                    .save(&trimmed);
+                if let Some(w) = ui_save.upgrade() {
+                    w.set_unattended_enabled(true);
+                    w.set_unattended_passcode_input("".into());
+                    w.set_status_text("Unattended password saved (DPAPI sealed)".into());
+                }
+            }
+            Err(err) => {
+                if let Some(w) = ui_save.upgrade() {
+                    w.set_status_text(format!("Failed to save unattended password: {err}").into());
+                }
+            }
+        }
+    });
+
+    let ui_clr = ui.as_weak();
+    let unatt_clr_store = UnattendedPasscodeStore::with_path(unattended_passcode_path(false), false);
+    ui.on_clear_unattended_passcode(move || {
+        let _ = unatt_clr_store.clear();
+        let _ = UnattendedPasscodeStore::with_path(unattended_passcode_path(true), true).clear();
+        *unattended_passcode.write() = None;
+        if let Some(w) = ui_clr.upgrade() {
+            w.set_unattended_enabled(false);
+            w.set_status_text("Unattended password cleared".into());
+        }
+    });
+
+    setup_peer_and_service_callbacks(ui, trusted_store, known_peers_store);
+}
+
+fn setup_peer_and_service_callbacks(
+    ui: &MainWindow,
+    trusted_store: Arc<TrustedPeerStore>,
+    known_peers_store: Arc<KnownPeerStore>,
+) {
+    let ts_add = trusted_store.clone();
+    let ui_add = ui.as_weak();
+    ui.on_add_trusted_peer(move |hex_id, alias| {
+        match ts_add.trust_hex(&hex_id.to_string(), alias.to_string()) {
+            Ok(entry) => {
+                let _ = TrustedPeerStore::with_path(trusted_peers_path(true))
+                    .trust_hex(&hex_id.to_string(), alias.to_string());
+                if let Some(w) = ui_add.upgrade() {
+                    refresh_trusted_peers_ui(&w, &ts_add);
+                    w.set_trust_pubkey_input("".into());
+                    w.set_trust_alias_input("".into());
+                    w.set_status_text(
+                        format!(
+                            "Trusted controller added ({})",
+                            format_short_code_pretty(&entry.short_code)
+                        )
+                        .into(),
+                    );
+                }
+            }
+            Err(err) => {
+                if let Some(w) = ui_add.upgrade() {
+                    w.set_status_text(format!("Invalid EndpointId hex: {err}").into());
+                }
+            }
+        }
+    });
+
+    let ui_rev = ui.as_weak();
+    ui.on_revoke_trusted_peer(move |hex_id| {
+        let _ = trusted_store.revoke(&hex_id.to_string());
+        let _ = TrustedPeerStore::with_path(trusted_peers_path(true)).revoke(&hex_id.to_string());
+        if let Some(w) = ui_rev.upgrade() {
+            refresh_trusted_peers_ui(&w, &trusted_store);
+            w.set_status_text("Revoked trusted controller".into());
+        }
+    });
+
+    let ui_svc = ui.as_weak();
+    ui.on_toggle_service_install(move || {
+        let res = if service_tray::is_service_installed() {
+            service_tray::uninstall_service()
+        } else {
+            service_tray::install_and_start_service()
+        };
+        if let Some(w) = ui_svc.upgrade() {
+            match res {
+                Ok(()) => {
+                    let now_inst = service_tray::is_service_installed();
+                    w.set_service_installed(now_inst);
+                    w.set_status_text(
+                        if now_inst {
+                            "SYSTEM Service (AetherDeskSvc) installed & running"
+                        } else {
+                            "SYSTEM Service uninstalled"
+                        }
+                        .into(),
+                    );
+                }
+                Err(err) => {
+                    w.set_status_text(
+                        format!("Service operation failed (run as Admin): {err}").into(),
+                    );
+                }
+            }
+        }
+    });
+
+    let ui_sel = ui.as_weak();
+    ui.on_select_known_peer(move |code| {
+        if let Some(w) = ui_sel.upgrade() {
+            w.set_remote_target_input(code);
+        }
+    });
+
+    let kp_fav = known_peers_store.clone();
+    let ui_fav = ui.as_weak();
+    ui.on_toggle_peer_favorite(move |code, fav| {
+        kp_fav.set_alias_and_favorite(&code.to_string(), None, Some(fav));
+        if let Some(w) = ui_fav.upgrade() {
+            refresh_known_peers_ui(&w, &kp_fav);
+        }
+    });
+
+    let kp_al = known_peers_store.clone();
+    let ui_al = ui.as_weak();
+    ui.on_update_peer_alias(move |code, alias| {
+        kp_al.set_alias_and_favorite(&code.to_string(), Some(alias.to_string()), None);
+        if let Some(w) = ui_al.upgrade() {
+            refresh_known_peers_ui(&w, &kp_al);
+        }
+    });
+
+    let ui_rm = ui.as_weak();
+    ui.on_remove_known_peer(move |code| {
+        known_peers_store.remove(&code.to_string());
+        if let Some(w) = ui_rm.upgrade() {
+            refresh_known_peers_ui(&w, &known_peers_store);
+        }
+    });
+}
+
 fn main() -> anyhow::Result<()> {
     let _timer_guard = win_timer::HighResTimerGuard::enable_1ms();
     enable_per_monitor_dpi_awareness();
+
+    if std::env::args().any(|a| a == "--service") {
+        return service_tray::run_windows_service_dispatcher();
+    }
+    if std::env::args().any(|a| a == "--headless-host") {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "info".into()),
+            )
+            .init();
+        return run_headless_service_host();
+    }
 
     // Dedicated child process entrypoint for isolated wgpu + winit remote session viewport
     if std::env::args().any(|a| a == "--internal-viewer") {
@@ -276,9 +640,17 @@ fn main() -> anyhow::Result<()> {
         .build()?;
 
     let identity = Arc::new(DeviceIdentity::load_or_create(&identity_key_path())?);
+    let trusted_store = Arc::new(TrustedPeerStore::with_path(trusted_peers_path(false)));
+    let unattended_store = Arc::new(UnattendedPasscodeStore::with_path(
+        unattended_passcode_path(false),
+        false,
+    ));
+    let unattended_passcode = Arc::new(RwLock::new(unattended_store.load()));
+    let known_peers_store = Arc::new(KnownPeerStore::default());
     let active_passcode = Arc::new(RwLock::new(generate_6digit_passcode()));
     let auto_rotate_initial = load_saved_auto_rotate_passcode();
     let auto_rotate_passcode = Arc::new(AtomicBool::new(auto_rotate_initial));
+    let minimize_to_tray = Arc::new(AtomicBool::new(load_saved_minimize_to_tray()));
     let active_session: Arc<Mutex<Option<ActiveHostSession>>> = Arc::new(Mutex::new(None));
     let session_seq = Arc::new(AtomicU64::new(0));
     let shared_node: Arc<RwLock<Option<AetherNode>>> = Arc::new(RwLock::new(None));
@@ -286,15 +658,30 @@ fn main() -> anyhow::Result<()> {
     let ui = MainWindow::new()?;
     ui.set_app_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
     ui.set_is_elevated(is_process_elevated());
+    ui.set_service_installed(service_tray::is_service_installed());
+    ui.set_unattended_enabled(unattended_passcode.read().is_some());
+    ui.set_minimize_to_tray(minimize_to_tray.load(Ordering::Relaxed));
     ui.set_local_short_code(format_short_code_pretty(identity.short_code()).into());
+    ui.set_local_endpoint_id(hex::encode(identity.public_bytes()).into());
     ui.set_local_passcode(active_passcode.read().as_str().into());
     ui.set_auto_rotate_passcode(auto_rotate_initial);
+    refresh_known_peers_ui(&ui, &known_peers_store);
+    refresh_trusted_peers_ui(&ui, &trusted_store);
     if let Some(saved_url) = load_saved_signal_url() {
         ui.set_signal_url_input(saved_url.into());
     }
     if let Some(saved_relay) = load_saved_relay_url() {
         ui.set_relay_url_input(saved_relay.into());
     }
+
+    setup_tray_and_m2_callbacks(
+        &ui,
+        unattended_store.clone(),
+        unattended_passcode.clone(),
+        trusted_store.clone(),
+        known_peers_store.clone(),
+        minimize_to_tray.clone(),
+    );
 
     // 0. Optional one-click UAC elevation so Host can inject input into Administrator windows
     ui.on_elevate_host(|| {
@@ -493,6 +880,19 @@ fn main() -> anyhow::Result<()> {
                         });
                     },
                 );
+                // Refresh address book after spawn in case target was newly added/updated
+                let kp_refresh = known_peers_store.clone();
+                let ui_kp = ui_weak.clone();
+                let target_clone = target.to_string();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    kp_refresh.update_status(&target_clone, "Connected");
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = ui_kp.upgrade() {
+                            refresh_known_peers_ui(&w, &kp_refresh);
+                        }
+                    });
+                });
             },
         );
     }
@@ -501,6 +901,8 @@ fn main() -> anyhow::Result<()> {
     {
         let id_boot = identity.clone();
         let pass_boot = active_passcode.clone();
+        let unatt_boot = unattended_passcode.clone();
+        let trust_boot = trusted_store.clone();
         let sess_holder = active_session.clone();
         let sess_seq_boot = session_seq.clone();
         let auto_rot_boot = auto_rotate_passcode.clone();
@@ -587,7 +989,14 @@ fn main() -> anyhow::Result<()> {
                 let mon_cnt = DesktopCapturer::monitor_count();
 
                 match node
-                    .accept_host_session(pass_boot.clone(), dw, dh, mon_cnt)
+                    .accept_host_session_with_auth(
+                        pass_boot.clone(),
+                        Some(unatt_boot.clone()),
+                        Some(trust_boot.clone()),
+                        dw,
+                        dh,
+                        mon_cnt,
+                    )
                     .await
                 {
                     Ok(Some(host_session)) => {
@@ -690,6 +1099,6 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    ui.run()?;
+    slint::run_event_loop_until_quit()?;
     Ok(())
 }

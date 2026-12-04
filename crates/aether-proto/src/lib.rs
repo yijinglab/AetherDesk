@@ -47,6 +47,9 @@ pub const CAP_FILE_TRANSFER: u32 = 1 << 3;
 pub const CAP_AUDIO_STREAM: u32 = 1 << 4;
 pub const CAP_PRIVACY_SCREEN: u32 = 1 << 5;
 pub const CAP_RELATIVE_MOUSE: u32 = 1 << 6;
+/// Indicates M2+ peer support for Trusted Ed25519 zero-passcode auth, dual-PAKE (one-time +
+/// unattended password), SendCtrlAltDel, and bidirectional file browsing/pull.
+pub const CAP_TRUSTED_AUTH: u32 = 1 << 7;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
@@ -326,6 +329,31 @@ pub enum ControlMessage {
     CursorShapeSelect {
         shape_hash: [u8; 32],
     },
+    /// Host challenges a whitelisted Viewer to prove possession of its Ed25519 identity key.
+    TrustedAuthChallenge {
+        host_endpoint_id: [u8; 32],
+        nonce: [u8; 32],
+    },
+    /// Viewer signature over `(host_endpoint_id, viewer_endpoint_id, short_code, nonce)`.
+    TrustedAuthResponse {
+        signature: Vec<u8>,
+    },
+    /// Host sends challenges for both the dynamic 6-digit code and an optional persistent
+    /// unattended password so the Viewer can authenticate with either in a single round-trip.
+    DualPakeChallenge {
+        host_endpoint_id: [u8; 32],
+        temp_msg_b: Vec<u8>,
+        unattended_msg_b: Option<Vec<u8>>,
+    },
+    /// Viewer's SPAKE2+ response to `DualPakeChallenge`.
+    DualPakeResponse {
+        temp_msg_a: Vec<u8>,
+        temp_confirm_mac: [u8; 32],
+        unattended_msg_a: Option<Vec<u8>>,
+        unattended_confirm_mac: Option<[u8; 32]>,
+    },
+    /// Viewer requests the Host's SYSTEM service to inject Ctrl+Alt+Del (Secure Attention Sequence).
+    SendCtrlAltDel,
 }
 
 impl ControlMessage {
@@ -717,6 +745,16 @@ pub const MAX_FILE_TRANSFER_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Largest clipboard text synchronized in one `ControlMessage::ClipboardText` (1 MiB of UTF-8).
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
 
+/// Metadata for a single file or directory returned by `FileTransferFrame::ListDirResponse`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDirEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_unix: u64,
+}
+
 /// Framed messages exchanged over dedicated low-priority dynamic QUIC BiStreams for BLAKE3-verified file transfer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FileTransferFrame {
@@ -736,6 +774,22 @@ pub enum FileTransferFrame {
         ok: bool,
         saved_name: String,
         error: Option<String>,
+    },
+    /// Viewer requests a directory listing (`None` = default home/user folder, `""` = drive roots).
+    ListDirRequest {
+        path: Option<String>,
+    },
+    /// Host response with resolved directory entries.
+    ListDirResponse {
+        ok: bool,
+        resolved_path: String,
+        parent_path: Option<String>,
+        entries: Vec<RemoteDirEntry>,
+        error: Option<String>,
+    },
+    /// Viewer requests to download (`pull`) a file from the Host (`Host` responds with `Offer`).
+    PullRequest {
+        remote_path: String,
     },
 }
 

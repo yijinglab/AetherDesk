@@ -137,12 +137,31 @@ pub fn run_isolated_viewer_from_stdin() -> anyhow::Result<()> {
     std::io::stdin().read_to_end(&mut raw_stdin)?;
     let spec: ViewerLaunchSpec = serde_json::from_slice(&raw_stdin)?;
 
+    let identity = Arc::new(DeviceIdentity::load_or_create(&identity_key_path())?);
+    run_isolated_viewer_inner(spec, identity)
+}
+
+pub fn run_isolated_viewer_from_stdin_with_identity(identity: Arc<DeviceIdentity>) -> anyhow::Result<()> {
+    let mut raw_stdin = Vec::new();
+    std::io::stdin().read_to_end(&mut raw_stdin)?;
+    let spec: ViewerLaunchSpec = serde_json::from_slice(&raw_stdin)?;
+    run_isolated_viewer_inner(spec, identity)
+}
+
+fn identity_key_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    base.join("AetherDesk").join("device_identity.dpapi")
+}
+
+fn run_isolated_viewer_inner(spec: ViewerLaunchSpec, identity: Arc<DeviceIdentity>) -> anyhow::Result<()> {
     run_viewer_session(ViewerSessionConfig {
         target: spec.target,
         passcode: spec.passcode,
         signal_url: Some(spec.signal_url),
         relay_url: spec.relay_url,
-        identity: Arc::new(DeviceIdentity::generate_ephemeral()),
+        identity,
         resolution: StreamResolution::parse(&spec.resolution).unwrap_or_default(),
         scale: DisplayScaleMode::parse(&spec.scale).unwrap_or_default(),
         codec: CodecPreference::parse(&spec.codec).unwrap_or_default(),
