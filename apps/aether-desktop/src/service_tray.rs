@@ -370,9 +370,9 @@ mod win_impl {
         si.lpDesktop = PWSTR(desktop_w.as_mut_ptr());
         let mut pi = PROCESS_INFORMATION::default();
         let ok = CreateProcessAsUserW(
-            Some(dup_token),
+            dup_token,
             PCWSTR::null(),
-            Some(PWSTR(cmd_w.as_mut_ptr())),
+            PWSTR(cmd_w.as_mut_ptr()),
             None,
             None,
             false,
