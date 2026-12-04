@@ -246,7 +246,6 @@ impl OverlayRenderer {
         (tex, bg)
     }
 
-        None
     pub fn prepare_and_draw<'a>(
         &'a mut self,
         device: &wgpu::Device,
