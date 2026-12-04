@@ -8,6 +8,7 @@
 //! 2. **CPU NV12 fallback (`encode_nv12`)**: feeds system-memory `NV12` buffers when no D3D11
 //!    device is supplied or when a hybrid-GPU system encodes on a separate adapter.
 
+use crate::rate_plan::{choose_mf_rate_control, MfRateControl};
 use crate::VideoCodec;
 use std::{
     collections::VecDeque,
@@ -156,6 +157,8 @@ pub struct MfH264Encoder {
     /// Profile and level the encoder actually signalled in its SPS (H.264 only). Requesting High
     /// via `MF_MT_MPEG2_PROFILE` can succeed while the hardware still emits Constrained Baseline.
     stream_profile: Option<crate::h264_sps::H264Profile>,
+    /// Rate-control mode the driver accepted (see [`choose_mf_rate_control`]).
+    rate_control: MfRateControl,
     /// B-frame count / low-latency mode as read back from the driver after configuration.
     b_frames: Option<u32>,
     low_latency: Option<bool>,
@@ -381,8 +384,18 @@ impl MfH264Encoder {
         let max_bitrate_bps = (u64::from(bitrate_kbps) * 2_000).min(u64::from(u32::MAX)) as u32;
         let vbv_bytes = compute_vbv_bytes(width, height, bitrate_bps, fps);
         let codec_api: Option<ICodecAPI> = transform.cast().ok();
+        let requested_rc = choose_mf_rate_control(
+            &name,
+            std::env::var("AETHER_MF_RATE_CONTROL").ok().as_deref(),
+        );
         if let Some(api) = &codec_api {
-            Self::apply_low_latency_codec_api(api, bitrate_bps, max_bitrate_bps, vbv_bytes);
+            Self::apply_low_latency_codec_api(
+                api,
+                bitrate_bps,
+                max_bitrate_bps,
+                vbv_bytes,
+                requested_rc,
+            );
         }
 
         let matrix = if bt709 {
@@ -449,8 +462,15 @@ impl MfH264Encoder {
 
         // Many hardware MFT drivers (notably NVIDIA) reset ICodecAPI attributes during SetInputType,
         // so re-apply low-latency properties and read back driver-confirmed values afterward.
+        let mut applied_rc = requested_rc;
         if let Some(api) = &codec_api {
-            Self::apply_low_latency_codec_api(api, bitrate_bps, max_bitrate_bps, vbv_bytes);
+            applied_rc = Self::apply_low_latency_codec_api(
+                api,
+                bitrate_bps,
+                max_bitrate_bps,
+                vbv_bytes,
+                requested_rc,
+            );
         }
         let b_frames = codec_api.as_ref().and_then(|api| {
             api.GetValue(&CODECAPI_AVEncMPVDefaultBPictureCount)
@@ -500,6 +520,7 @@ impl MfH264Encoder {
             ready: VecDeque::new(),
             parameter_sets: Vec::new(),
             stream_profile: None,
+            rate_control: applied_rc,
             b_frames,
             low_latency,
             codec,
@@ -513,25 +534,46 @@ impl MfH264Encoder {
         bitrate_bps: u32,
         max_bitrate_bps: u32,
         vbv_bytes: u32,
-    ) {
+        rate_control: MfRateControl,
+    ) -> MfRateControl {
         let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
-        if api
-            .SetValue(
-                &CODECAPI_AVEncCommonRateControlMode,
-                &VARIANT::from(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32),
-            )
-            .is_err()
-            && api
+        // Try the requested mode first, then fall back through the others; report what was accepted.
+        let order = match rate_control {
+            MfRateControl::PeakConstrainedVbr => [
+                MfRateControl::PeakConstrainedVbr,
+                MfRateControl::LowDelayVbr,
+                MfRateControl::Cbr,
+            ],
+            MfRateControl::LowDelayVbr => [
+                MfRateControl::LowDelayVbr,
+                MfRateControl::PeakConstrainedVbr,
+                MfRateControl::Cbr,
+            ],
+            MfRateControl::Cbr => [
+                MfRateControl::Cbr,
+                MfRateControl::LowDelayVbr,
+                MfRateControl::PeakConstrainedVbr,
+            ],
+        };
+        let mut applied = MfRateControl::Cbr;
+        for mode in order {
+            let value = match mode {
+                MfRateControl::LowDelayVbr => eAVEncCommonRateControlMode_LowDelayVBR.0,
+                MfRateControl::PeakConstrainedVbr => {
+                    eAVEncCommonRateControlMode_PeakConstrainedVBR.0
+                }
+                MfRateControl::Cbr => eAVEncCommonRateControlMode_CBR.0,
+            };
+            if api
                 .SetValue(
                     &CODECAPI_AVEncCommonRateControlMode,
-                    &VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32),
+                    &VARIANT::from(value as u32),
                 )
-                .is_err()
-        {
-            let _ = api.SetValue(
-                &CODECAPI_AVEncCommonRateControlMode,
-                &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
-            );
+                .is_ok()
+            {
+                applied = mode;
+                break;
+            }
         }
         let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate_bps));
         let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bitrate_bps));
@@ -539,8 +581,10 @@ impl MfH264Encoder {
         let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
         let _ = api.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &VARIANT::from(1u32));
         let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(3600u32));
-        // Fastest encoder preset (QualityVsSpeed 0 maps to NVENC P1 / QSV TU7 / AMF speed).
+        // Fastest encoder preset (QualityVsSpeed 0 maps to NVENC P1 / QSV TU7 / AMF speed). The AMD MFT
+        // ignores this knob (identical output at 0 and 100 in measurements), so it only matters elsewhere.
         let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(0u32));
+        applied
     }
 
     unsafe fn video_type(
@@ -680,7 +724,7 @@ impl MfH264Encoder {
             Some(false) => "OFF",
             None => "?",
         };
-        format!("B={b} LL={ll}")
+        format!("B={b} LL={ll} RC={}", self.rate_control.label())
     }
 
     /// Encodes one VRAM-resident `NV12` `ID3D11Texture2D` without copying pixels through CPU RAM.

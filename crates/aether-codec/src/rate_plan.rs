@@ -10,6 +10,59 @@
 //! * [`NvencProfile::Safe`]: the previous conservative CBR configuration, used if the driver
 //!   rejects the quality profile at encoder initialization.
 
+/// Whether a Media Foundation H.264 encoder's friendly name identifies an AMD (VCE/VCN) MFT.
+pub fn is_amd_mft(friendly_name: &str) -> bool {
+    let lower = friendly_name.to_ascii_lowercase();
+    lower.contains("amd") || lower.contains("radeon")
+}
+
+/// Rate-control mode requested from a Media Foundation encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MfRateControl {
+    LowDelayVbr,
+    PeakConstrainedVbr,
+    Cbr,
+}
+
+impl MfRateControl {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LowDelayVbr => "ldVBR",
+            Self::PeakConstrainedVbr => "pcVBR",
+            Self::Cbr => "CBR",
+        }
+    }
+
+    /// Parses `AETHER_MF_RATE_CONTROL` (`ld_vbr`, `pc_vbr`, `cbr`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ld_vbr" | "ldvbr" | "lowdelay" => Some(Self::LowDelayVbr),
+            "pc_vbr" | "pcvbr" | "peak" => Some(Self::PeakConstrainedVbr),
+            "cbr" => Some(Self::Cbr),
+            _ => None,
+        }
+    }
+}
+
+/// Chooses the rate-control mode for an MFT.
+///
+/// Measured on an AMD RX 480 (VCE 3.4) through the real Media Foundation MFT on dense, fully
+/// redrawn dark-terminal text, with identical mean/peak/VBV settings, `PeakConstrainedVBR`
+/// spent *fewer* bits than `LowDelayVBR` for *better* quality (9 Mbps: 8.8 Mbps at SSIM 0.890 vs
+/// 9.1 Mbps at 0.879; 5 Mbps: 4.8 vs 5.1 Mbps at 0.865 vs 0.861). Other vendors keep
+/// `LowDelayVBR` because no equivalent measurement exists for them. `override_raw` (the
+/// `AETHER_MF_RATE_CONTROL` variable) wins over both.
+pub fn choose_mf_rate_control(friendly_name: &str, override_raw: Option<&str>) -> MfRateControl {
+    if let Some(forced) = override_raw.and_then(MfRateControl::parse) {
+        return forced;
+    }
+    if is_amd_mft(friendly_name) {
+        MfRateControl::PeakConstrainedVbr
+    } else {
+        MfRateControl::LowDelayVbr
+    }
+}
+
 /// QP limits for intra and inter-predicted pictures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QpLimits {
@@ -144,6 +197,48 @@ mod tests {
 
     const W: u32 = 3840;
     const H: u32 = 2160;
+
+    #[test]
+    fn test_amd_mft_gets_peak_constrained_vbr_and_others_keep_low_delay() {
+        assert_eq!(
+            choose_mf_rate_control("AMDh264Encoder", None),
+            MfRateControl::PeakConstrainedVbr
+        );
+        assert_eq!(
+            choose_mf_rate_control("AMD H.264 Encoder MFT", None),
+            MfRateControl::PeakConstrainedVbr
+        );
+        assert_eq!(
+            choose_mf_rate_control("NVIDIA H.264 Encoder MFT", None),
+            MfRateControl::LowDelayVbr
+        );
+        assert_eq!(
+            choose_mf_rate_control("Intel\u{ae} Quick Sync Video H.264 Encoder MFT", None),
+            MfRateControl::LowDelayVbr
+        );
+    }
+
+    #[test]
+    fn test_environment_override_wins_and_bad_values_are_ignored() {
+        assert_eq!(
+            choose_mf_rate_control("AMDh264Encoder", Some("ld_vbr")),
+            MfRateControl::LowDelayVbr
+        );
+        assert_eq!(
+            choose_mf_rate_control("NVIDIA H.264 Encoder MFT", Some(" PC_VBR ")),
+            MfRateControl::PeakConstrainedVbr
+        );
+        assert_eq!(
+            choose_mf_rate_control("AMDh264Encoder", Some("cbr")),
+            MfRateControl::Cbr
+        );
+        assert_eq!(
+            choose_mf_rate_control("AMDh264Encoder", Some("turbo")),
+            MfRateControl::PeakConstrainedVbr,
+            "an unknown override must not disable the default"
+        );
+        assert_eq!(MfRateControl::PeakConstrainedVbr.label(), "pcVBR");
+    }
 
     #[test]
     fn test_only_configuration_errors_trigger_the_safe_retry() {

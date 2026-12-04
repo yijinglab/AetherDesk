@@ -31,11 +31,15 @@ const DELIVERY_HEADROOM: f32 = 0.85;
 /// Lowest bitrate a *measured* capacity may push the encoder to. Below the normal floor on purpose:
 /// a blocky picture at low latency beats a sharp one that is two seconds old.
 const MEASURED_CAPACITY_FLOOR_KBPS: u32 = 600;
-/// Relay paths start here instead of the generic 8 Mbps: a relay's egress is usually the
-/// narrowest hop and the first seconds are when its queue is still empty and fastest to overflow.
-const RELAY_START_KBPS: u32 = 4_000;
-/// Ceiling for relay-forwarded streams.
-const RELAY_MAX_KBPS: u32 = 12_000;
+/// Relay paths start here. A relay's egress used to be the narrowest hop, but the relay now drops
+/// stale packets (120 ms head-drop) so an overshoot costs a brief loss spike instead of seconds of
+/// queue, and the delivery-rate cap pulls the bitrate back to the measured capacity within ~1 s.
+const RELAY_START_KBPS: u32 = 8_000;
+/// Ceiling for relay-forwarded streams. Dense, fully redrawn text (a fast-scrolling terminal) needs
+/// roughly 8-11 Mbps at 1574x884 to stay legible (measured: QP 34 = 8.1 Mbps, QP 30 = 11.2 Mbps), so
+/// the old 12 Mbps ceiling left no burst headroom. The encoder is VBR: a static desktop does not
+/// spend the target, so a high target costs nothing while idle.
+const RELAY_MAX_KBPS: u32 = 30_000;
 fn next_fps_tier(current: u8, max_fps: u8) -> u8 {
     let next = if current < 30 {
         30
@@ -293,18 +297,19 @@ impl AbrController {
         // WAN/Relay links stay snappy without queue buildup while LAN still gets crystal-clear streams.
         let effective_max_bitrate = if self.auto_bitrate {
             // LAN (Wi-Fi 150Mbps links deliver ~70-90Mbps of goodput), internet P2P, then relay.
-            let mut path_cap: u32 = if is_clean_lan {
+            // A relay ceiling does not depend on RTT: how much it can carry is a property of the
+            // relay's bandwidth, which the delay/loss/delivery-rate loop discovers, not of distance.
+            let path_cap: u32 = if !is_direct {
+                RELAY_MAX_KBPS
+            } else if is_clean_lan {
                 80_000
-            } else if is_direct && baseline_rtt_us < 35_000 {
+            } else if baseline_rtt_us < 35_000 {
                 40_000
             } else if baseline_rtt_us < 60_000 {
                 20_000
             } else {
                 12_000
             };
-            if !is_direct {
-                path_cap = path_cap.min(RELAY_MAX_KBPS);
-            }
             self.max_bitrate_kbps
                 .min(path_cap)
                 .max(self.min_bitrate_kbps)
@@ -643,16 +648,36 @@ mod tests {
     }
 
     #[test]
-    fn test_relay_session_starts_below_the_generic_8_mbps() {
+    fn test_relay_session_starts_at_the_relay_start_rate() {
         let t0 = Instant::now();
         let mut abr = AbrController::new(8_000, 60);
-        abr.set_auto_negotiation(true, true, 30, 60, 1_500, 20_000);
+        abr.set_auto_negotiation(true, true, 30, 60, 1_500, 1_000_000);
+        // Even a quiet, clean first sample must not jump far past the start rate: one ramp step is
+        // x1.30 + 400, so 12 Mbps is a generous bound that still catches a regression to the cap.
         let d = abr.on_path_sample_at(t0, 0, 1_000, 40_000, false);
         assert!(
-            d.target_bitrate_kbps < 8_000,
-            "relay start must be conservative, got {}",
+            d.target_bitrate_kbps >= RELAY_START_KBPS && d.target_bitrate_kbps <= 12_000,
+            "relay start jumped to {} kbps",
             d.target_bitrate_kbps
         );
+    }
+
+    #[test]
+    fn test_relay_ceiling_does_not_depend_on_rtt_and_reaches_the_relay_cap() {
+        // A clean relay should be allowed to climb to RELAY_MAX_KBPS whether it is 25 ms or 140 ms
+        // away; the old RTT tiers capped a 25 ms relay at 12-20 Mbps for no reason.
+        for rtt_us in [25_000u32, 90_000, 140_000] {
+            let t0 = Instant::now();
+            let mut abr = AbrController::new(8_000, 60);
+            abr.set_auto_negotiation(false, true, 30, 60, 1_500, 1_000_000);
+            let mut last = 0;
+            for i in 0..400u64 {
+                last = abr
+                    .on_path_sample_at(t0 + ms(1_000 * i), 0, 1_000, rtt_us, false)
+                    .target_bitrate_kbps;
+            }
+            assert_eq!(last, RELAY_MAX_KBPS, "rtt {rtt_us} us stopped at {last} kbps");
+        }
     }
 
     #[test]
