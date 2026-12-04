@@ -34,7 +34,7 @@ const MEASURED_CAPACITY_FLOOR_KBPS: u32 = 600;
 /// Relay paths start here. A relay's egress used to be the narrowest hop, but the relay now drops
 /// stale packets (120 ms head-drop) so an overshoot costs a brief loss spike instead of seconds of
 /// queue, and the delivery-rate cap pulls the bitrate back to the measured capacity within ~1 s.
-const RELAY_START_KBPS: u32 = 10_000;
+const RELAY_START_KBPS: u32 = 8_000;
 /// Ceiling for relay-forwarded streams. Dense, fully redrawn 2K/4K60 scrolling text needs 35-60 Mbps
 /// headroom over a 100 Mbps relay. The encoder is VBR: a static desktop does not spend the target,
 /// so a high ceiling costs nothing while idle.
