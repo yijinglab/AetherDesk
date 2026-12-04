@@ -2,11 +2,14 @@ use crate::{CaptureTick, CapturedDesktopFrame, CursorShapeData, CursorUpdate};
 use anyhow::Context;
 use bytes::{Bytes, BytesMut};
 use std::{
-    sync::{Arc, Mutex},
-    time::Instant,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 use windows::{
-    core::Interface,
+    core::{Interface, HRESULT},
     Win32::{
         Foundation::{BOOL, LUID},
         Graphics::{
@@ -32,10 +35,29 @@ use windows::{
     },
 };
 
-/// Number of VRAM textures in the capture ring: `AcquireNextFrame` copies into one slot while
-/// `VideoProcessorBlt` consumes the previous slot on the same D3D11 device context. Keeping 2
-/// slots instead of 4 saves ~40–66 MB on integrated GPUs at 2.8K/4K without contention.
-const GPU_RING_SLOTS: usize = 2;
+/// Number of VRAM textures in the capture ring. Using 6 reference-counted (`Arc`) slots prevents
+/// `CopyResource` from ever overwriting a texture still queued in `LatestFrameSlot`, `VideoProcessorBlt`,
+/// or a slow integrated GPU command buffer (~25-45 ms encode under load).
+const GPU_RING_SLOTS: usize = 6;
+
+const DXGI_ERROR_INVALID_CALL_HR: HRESULT = HRESULT(0x887A0001u32 as i32);
+const DXGI_ERROR_NOT_CURRENTLY_AVAILABLE_HR: HRESULT = HRESULT(0x887A0022u32 as i32);
+const DXGI_ERROR_SESSION_DISCONNECTED_HR: HRESULT = HRESULT(0x887A0028u32 as i32);
+const E_ACCESSDENIED_HR: HRESULT = HRESULT(0x80070005u32 as i32);
+
+static NEXT_DEVICE_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// RAII guard ensuring `IDXGIOutputDuplication::ReleaseFrame` is always invoked once
+/// `AcquireNextFrame` succeeds, even if texture casting or staging readback returns `Err`.
+struct FrameReleaseGuard(IDXGIOutputDuplication);
+
+impl Drop for FrameReleaseGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.ReleaseFrame();
+        }
+    }
+}
 
 struct D3d11LockGuard(Option<ID3D11Multithread>);
 
@@ -66,8 +88,9 @@ impl Drop for D3d11LockGuard {
 pub struct GpuDesktopTexture {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
-    pub texture: ID3D11Texture2D,
+    pub texture: Arc<ID3D11Texture2D>,
     pub adapter_luid: LUID,
+    pub device_generation: u64,
     staging_cache: Arc<Mutex<Option<ID3D11Texture2D>>>,
 }
 
@@ -79,7 +102,16 @@ impl GpuDesktopTexture {
             .staging_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        unsafe { read_texture_to_cpu(&self.device, &self.context, &self.texture, &mut cache, width, height) }
+        unsafe {
+            read_texture_to_cpu(
+                &self.device,
+                &self.context,
+                &self.texture,
+                &mut cache,
+                width,
+                height,
+            )
+        }
     }
 }
 
@@ -106,9 +138,10 @@ pub struct DxgiCapturer {
     monitor_index: u32,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    dupl: IDXGIOutputDuplication,
+    device_generation: u64,
+    dupl: Option<IDXGIOutputDuplication>,
     adapter_luid: LUID,
-    gpu_ring: [Option<ID3D11Texture2D>; GPU_RING_SLOTS],
+    gpu_ring: [Option<Arc<ID3D11Texture2D>>; GPU_RING_SLOTS],
     ring_cursor: usize,
     ring_dims: (u32, u32),
     staging_cache: Arc<Mutex<Option<ID3D11Texture2D>>>,
@@ -125,11 +158,13 @@ impl DxgiCapturer {
     pub fn new(target_monitor_index: u32) -> anyhow::Result<Self> {
         let (device, context, dupl, adapter_luid, width, height, desktop_rect) =
             Self::init_pipeline(target_monitor_index)?;
+        let device_generation = NEXT_DEVICE_GEN.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             monitor_index: target_monitor_index,
             device,
             context,
-            dupl,
+            device_generation,
+            dupl: Some(dupl),
             adapter_luid,
             gpu_ring: Default::default(),
             ring_cursor: 0,
@@ -153,6 +188,77 @@ impl DxgiCapturer {
         self.desktop_rect
     }
 
+    unsafe fn find_monitor_output(
+        target_monitor_index: u32,
+    ) -> anyhow::Result<(IDXGIAdapter1, IDXGIOutput1)> {
+        let factory: IDXGIFactory1 =
+            CreateDXGIFactory1().context("CreateDXGIFactory1 failed")?;
+
+        let mut current_flat_idx = 0u32;
+        let mut a_idx = 0u32;
+        let mut selected: Option<(IDXGIAdapter1, IDXGIOutput1)> = None;
+
+        'outer: loop {
+            let adapter = match factory.EnumAdapters1(a_idx) {
+                Ok(adp) => adp,
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(e) => return Err(e.into()),
+            };
+
+            let mut o_idx = 0u32;
+            loop {
+                match adapter.EnumOutputs(o_idx) {
+                    Ok(output) => {
+                        if current_flat_idx == target_monitor_index || selected.is_none() {
+                            let out1: IDXGIOutput1 = output.cast()?;
+                            selected = Some((adapter.clone(), out1));
+                            if current_flat_idx == target_monitor_index {
+                                break 'outer;
+                            }
+                        }
+                        current_flat_idx += 1;
+                        o_idx += 1;
+                    }
+                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            a_idx += 1;
+        }
+
+        selected.context("no active display output found on any DXGI adapter")
+    }
+
+    fn query_output_geometry(
+        output1: &IDXGIOutput1,
+        dupl: &IDXGIOutputDuplication,
+    ) -> (u32, u32, (i32, i32, i32, i32)) {
+        unsafe {
+            let dupl_desc = dupl.GetDesc();
+            let desktop_rect = output1
+                .GetDesc()
+                .map(|d| {
+                    (
+                        d.DesktopCoordinates.left,
+                        d.DesktopCoordinates.top,
+                        d.DesktopCoordinates.right,
+                        d.DesktopCoordinates.bottom,
+                    )
+                })
+                .unwrap_or((
+                    0,
+                    0,
+                    dupl_desc.ModeDesc.Width as i32,
+                    dupl_desc.ModeDesc.Height as i32,
+                ));
+            (
+                dupl_desc.ModeDesc.Width,
+                dupl_desc.ModeDesc.Height,
+                desktop_rect,
+            )
+        }
+    }
+
     fn init_pipeline(
         target_monitor_index: u32,
     ) -> anyhow::Result<(
@@ -165,43 +271,7 @@ impl DxgiCapturer {
         (i32, i32, i32, i32),
     )> {
         unsafe {
-            let factory: IDXGIFactory1 =
-                CreateDXGIFactory1().context("CreateDXGIFactory1 failed")?;
-
-            let mut current_flat_idx = 0u32;
-            let mut a_idx = 0u32;
-            let mut selected: Option<(IDXGIAdapter1, IDXGIOutput1)> = None;
-
-            'outer: loop {
-                let adapter = match factory.EnumAdapters1(a_idx) {
-                    Ok(adp) => adp,
-                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
-                    Err(e) => return Err(e.into()),
-                };
-
-                let mut o_idx = 0u32;
-                loop {
-                    match adapter.EnumOutputs(o_idx) {
-                        Ok(output) => {
-                            if current_flat_idx == target_monitor_index || selected.is_none() {
-                                let out1: IDXGIOutput1 = output.cast()?;
-                                selected = Some((adapter.clone(), out1));
-                                if current_flat_idx == target_monitor_index {
-                                    break 'outer;
-                                }
-                            }
-                            current_flat_idx += 1;
-                            o_idx += 1;
-                        }
-                        Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                a_idx += 1;
-            }
-
-            let (adapter1, output1) =
-                selected.context("no active display output found on any DXGI adapter")?;
+            let (adapter1, output1) = Self::find_monitor_output(target_monitor_index)?;
             let adapter_luid = adapter1
                 .GetDesc1()
                 .map(|d| d.AdapterLuid)
@@ -255,65 +325,143 @@ impl DxgiCapturer {
             let dupl = output1
                 .DuplicateOutput(&device)
                 .context("IDXGIOutput1::DuplicateOutput failed")?;
-            let dupl_desc = dupl.GetDesc();
-            let desktop_rect = output1
-                .GetDesc()
-                .map(|d| {
-                    (
-                        d.DesktopCoordinates.left,
-                        d.DesktopCoordinates.top,
-                        d.DesktopCoordinates.right,
-                        d.DesktopCoordinates.bottom,
-                    )
-                })
-                .unwrap_or((
-                    0,
-                    0,
-                    dupl_desc.ModeDesc.Width as i32,
-                    dupl_desc.ModeDesc.Height as i32,
-                ));
+            let (w, h, desktop_rect) = Self::query_output_geometry(&output1, &dupl);
 
-            Ok((
-                device,
-                context,
-                dupl,
-                adapter_luid,
-                dupl_desc.ModeDesc.Width,
-                dupl_desc.ModeDesc.Height,
-                desktop_rect,
-            ))
+            Ok((device, context, dupl, adapter_luid, w, h, desktop_rect))
         }
     }
 
-    fn recover_duplication(&mut self) -> anyhow::Result<()> {
-        tracing::info!("DXGI duplication lost (mode switch / TDR / UAC); re-initializing...");
+    fn is_transient_dupl_error(code: HRESULT) -> bool {
+        code == E_ACCESSDENIED_HR
+            || code == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE_HR
+            || code == DXGI_ERROR_SESSION_DISCONNECTED_HR
+            || code == DXGI_ERROR_ACCESS_LOST
+    }
+
+    /// Re-acquires `IDXGIOutputDuplication` on the *existing* `ID3D11Device` (`ACCESS_LOST` /
+    /// dynamic refresh rate switch / UAC prompt / fullscreen transition). Preserving `self.device`
+    /// keeps downstream Intel QSV / AMD AMF / NVENC hardware encoders bound to the same device so
+    /// zero-copy VRAM textures never become cross-device invalid.
+    fn reacquire_duplication_same_device(&mut self) -> anyhow::Result<()> {
+        self.dupl = None;
+        self.has_captured_initial = false;
+        self.last_hotspot = (0, 0);
+
+        unsafe {
+            if self.device.GetDeviceRemovedReason().is_err() {
+                return self.rebuild_device_pipeline();
+            }
+
+            let (adapter1, output1) = match Self::find_monitor_output(self.monitor_index) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tracing::debug!(
+                        "display output temporarily unavailable during mode switch: {err:#}"
+                    );
+                    std::thread::sleep(Duration::from_millis(25));
+                    return Ok(());
+                }
+            };
+            let new_luid = adapter1
+                .GetDesc1()
+                .map(|d| d.AdapterLuid)
+                .unwrap_or_default();
+            if new_luid.LowPart != self.adapter_luid.LowPart
+                || new_luid.HighPart != self.adapter_luid.HighPart
+            {
+                tracing::info!("monitor moved to a different GPU adapter; rebuilding D3D11 device");
+                return self.rebuild_device_pipeline();
+            }
+
+            let new_dupl = {
+                let _lock = D3d11LockGuard::acquire(&self.device);
+                output1.DuplicateOutput(&self.device)
+            };
+            match new_dupl {
+                Ok(dupl) => {
+                    let (w, h, desktop_rect) = Self::query_output_geometry(&output1, &dupl);
+                    if self.ring_dims != (w, h) {
+                        self.gpu_ring = Default::default();
+                        self.ring_cursor = 0;
+                        self.ring_dims = (0, 0);
+                    }
+                    self.width = w;
+                    self.height = h;
+                    self.desktop_rect = desktop_rect;
+                    self.dupl = Some(dupl);
+                    tracing::info!(
+                        "DXGI output duplication re-acquired on existing D3D11Device ({w}x{h})"
+                    );
+                    Ok(())
+                }
+                Err(e)
+                    if e.code() == DXGI_ERROR_DEVICE_REMOVED
+                        || e.code() == DXGI_ERROR_DEVICE_RESET =>
+                {
+                    self.rebuild_device_pipeline()
+                }
+                Err(e) if Self::is_transient_dupl_error(e.code()) => {
+                    tracing::debug!(
+                        "DuplicateOutput transiently unavailable ({e}); retrying on next tick"
+                    );
+                    std::thread::sleep(Duration::from_millis(25));
+                    Ok(())
+                }
+                Err(e) => Err(e).context("IDXGIOutput1::DuplicateOutput on existing device failed"),
+            }
+        }
+    }
+
+    /// Rebuilds the entire `ID3D11Device` + `IDXGIOutputDuplication` pipeline after a genuine GPU
+    /// TDR (`DXGI_ERROR_DEVICE_REMOVED` / `DXGI_ERROR_DEVICE_RESET`), bumping `device_generation`
+    /// so downstream hardware encoders cleanly rebind to the new device.
+    fn rebuild_device_pipeline(&mut self) -> anyhow::Result<()> {
+        tracing::warn!("D3D11 device removed/reset (TDR); rebuilding full capture D3D11Device...");
+        self.dupl = None;
         self.gpu_ring = Default::default();
         self.ring_cursor = 0;
         self.ring_dims = (0, 0);
         self.staging_cache = Arc::new(Mutex::new(None));
         self.has_captured_initial = false;
         self.last_hotspot = (0, 0);
-        let (device, context, dupl, adapter_luid, width, height, desktop_rect) =
-            Self::init_pipeline(self.monitor_index)?;
-        self.device = device;
-        self.context = context;
-        self.dupl = dupl;
-        self.adapter_luid = adapter_luid;
-        self.width = width;
-        self.height = height;
-        self.desktop_rect = desktop_rect;
-        Ok(())
+
+        match Self::init_pipeline(self.monitor_index) {
+            Ok((device, context, dupl, adapter_luid, width, height, desktop_rect)) => {
+                self.device = device;
+                self.context = context;
+                self.device_generation = NEXT_DEVICE_GEN.fetch_add(1, Ordering::Relaxed);
+                self.dupl = Some(dupl);
+                self.adapter_luid = adapter_luid;
+                self.width = width;
+                self.height = height;
+                self.desktop_rect = desktop_rect;
+                Ok(())
+            }
+            Err(err) => {
+                tracing::warn!("D3D11 pipeline rebuild deferred ({err:#}); retrying shortly");
+                std::thread::sleep(Duration::from_millis(40));
+                Ok(())
+            }
+        }
     }
 
     pub fn poll_next(&mut self, timeout_ms: u32) -> anyhow::Result<CaptureTick> {
+        if self.dupl.is_none() {
+            self.reacquire_duplication_same_device()?;
+            if self.dupl.is_none() {
+                return Ok(CaptureTick {
+                    frame: None,
+                    cursor: None,
+                });
+            }
+        }
+
         unsafe {
+            let dupl = self.dupl.as_ref().expect("dupl checked Some").clone();
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource_opt: Option<IDXGIResource> = None;
 
-            match self
-                .dupl
-                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource_opt)
-            {
+            match dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource_opt) {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     return Ok(CaptureTick {
@@ -323,10 +471,19 @@ impl DxgiCapturer {
                 }
                 Err(e)
                     if e.code() == DXGI_ERROR_ACCESS_LOST
-                        || e.code() == DXGI_ERROR_DEVICE_REMOVED
+                        || e.code() == DXGI_ERROR_INVALID_CALL_HR =>
+                {
+                    self.reacquire_duplication_same_device()?;
+                    return Ok(CaptureTick {
+                        frame: None,
+                        cursor: None,
+                    });
+                }
+                Err(e)
+                    if e.code() == DXGI_ERROR_DEVICE_REMOVED
                         || e.code() == DXGI_ERROR_DEVICE_RESET =>
                 {
-                    self.recover_duplication()?;
+                    self.rebuild_device_pipeline()?;
                     return Ok(CaptureTick {
                         frame: None,
                         cursor: None,
@@ -334,6 +491,10 @@ impl DxgiCapturer {
                 }
                 Err(e) => return Err(e.into()),
             }
+
+            // Guarantee `ReleaseFrame()` runs on every exit path, preventing permanent
+            // `DXGI_ERROR_INVALID_CALL` deadlocks if texture copy or staging readback fails.
+            let _release_guard = FrameReleaseGuard(dupl);
 
             let captured_at = Instant::now();
             let timestamp_us = captured_at.duration_since(self.epoch).as_micros() as u64;
@@ -370,11 +531,21 @@ impl DxgiCapturer {
                 || frame_info.AccumulatedFrames > 0
             {
                 if let Some(res) = resource_opt {
-                    let src_tex: ID3D11Texture2D = res.cast()?;
-                    let captured =
-                        self.capture_desktop_texture(&src_tex, captured_at, timestamp_us)?;
-                    self.has_captured_initial = true;
-                    Some(captured)
+                    match res
+                        .cast::<ID3D11Texture2D>()
+                        .map_err(anyhow::Error::from)
+                        .and_then(|src_tex| {
+                            self.capture_desktop_texture(&src_tex, captured_at, timestamp_us)
+                        }) {
+                        Ok(captured) => {
+                            self.has_captured_initial = true;
+                            Some(captured)
+                        }
+                        Err(err) => {
+                            tracing::debug!("transient desktop texture capture error: {err:#}");
+                            None
+                        }
+                    }
                 } else {
                     None
                 }
@@ -382,50 +553,71 @@ impl DxgiCapturer {
                 None
             };
 
-            let _ = self.dupl.ReleaseFrame();
             Ok(CaptureTick { frame, cursor })
         }
     }
 
-    unsafe fn ensure_gpu_ring_slot(&mut self, src_desc: &D3D11_TEXTURE2D_DESC) -> Option<ID3D11Texture2D> {
+    unsafe fn create_ring_texture(&self, src_desc: &D3D11_TEXTURE2D_DESC) -> Option<Arc<ID3D11Texture2D>> {
+        let _lock = D3d11LockGuard::acquire(&self.device);
+        let mut desc = *src_desc;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
+        desc.CPUAccessFlags = 0;
+        desc.MiscFlags = 0;
+
+        let mut tex: Option<ID3D11Texture2D> = None;
+        if self
+            .device
+            .CreateTexture2D(&desc, None, Some(&mut tex))
+            .is_err()
+        {
+            desc.BindFlags = 0;
+            if self
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .is_err()
+            {
+                return None;
+            }
+        }
+        tex.map(Arc::new)
+    }
+
+    unsafe fn ensure_gpu_ring_slot(
+        &mut self,
+        src_desc: &D3D11_TEXTURE2D_DESC,
+    ) -> Option<Arc<ID3D11Texture2D>> {
         if self.ring_dims != (src_desc.Width, src_desc.Height) {
             self.gpu_ring = Default::default();
             self.ring_cursor = 0;
             self.ring_dims = (src_desc.Width, src_desc.Height);
         }
 
-        let slot_idx = self.ring_cursor % GPU_RING_SLOTS;
-        self.ring_cursor = self.ring_cursor.wrapping_add(1);
-
-        if self.gpu_ring[slot_idx].is_none() {
-            let mut desc = *src_desc;
-            desc.MipLevels = 1;
-            desc.ArraySize = 1;
-            desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.BindFlags =
-                (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
-            desc.CPUAccessFlags = 0;
-            desc.MiscFlags = 0;
-
-            let mut tex: Option<ID3D11Texture2D> = None;
-            if self
-                .device
-                .CreateTexture2D(&desc, None, Some(&mut tex))
-                .is_err()
-            {
-                desc.BindFlags = 0;
-                if self
-                    .device
-                    .CreateTexture2D(&desc, None, Some(&mut tex))
-                    .is_err()
-                {
-                    return None;
+        // Scan the ring for a slot not currently held by `LatestFrameSlot` or the encoder thread
+        // (`Arc::strong_count == 1`), or an uninitialized slot (`None`).
+        for offset in 0..GPU_RING_SLOTS {
+            let slot_idx = self.ring_cursor.wrapping_add(offset) % GPU_RING_SLOTS;
+            match &self.gpu_ring[slot_idx] {
+                Some(existing) if Arc::strong_count(existing) == 1 => {
+                    self.ring_cursor = slot_idx.wrapping_add(1);
+                    return Some(existing.clone());
+                }
+                Some(_) => continue,
+                None => {
+                    let allocated = self.create_ring_texture(src_desc)?;
+                    self.gpu_ring[slot_idx] = Some(allocated.clone());
+                    self.ring_cursor = slot_idx.wrapping_add(1);
+                    return Some(allocated);
                 }
             }
-            self.gpu_ring[slot_idx] = tex;
         }
 
-        self.gpu_ring[slot_idx].clone()
+        // All ring slots are still referenced downstream; allocate an overflow texture rather than
+        // overwriting an in-flight surface and causing tearing/macroblock corruption.
+        self.ring_cursor = self.ring_cursor.wrapping_add(1);
+        self.create_ring_texture(src_desc)
     }
 
     unsafe fn capture_desktop_texture(
@@ -442,16 +634,19 @@ impl DxgiCapturer {
         if let Some(ring_tex) = self.ensure_gpu_ring_slot(&src_desc) {
             {
                 let _lock = D3d11LockGuard::acquire(&self.device);
-                let dst_res: ID3D11Resource = ring_tex.cast()?;
+                let dst_res: ID3D11Resource = ring_tex.as_ref().cast()?;
                 let src_res: ID3D11Resource = src_tex.cast()?;
+                // Do NOT call `self.context.Flush()` here: downstream `VideoProcessorBlt` or staging
+                // `CopyResource` executes on the exact same `ID3D11DeviceContext` in strict FIFO
+                // order, and per-frame capture flushes stall Intel iGPU command submission queues.
                 self.context.CopyResource(&dst_res, &src_res);
-                self.context.Flush();
             }
             let gpu_handle = GpuDesktopTexture {
                 device: self.device.clone(),
                 context: self.context.clone(),
                 texture: ring_tex,
                 adapter_luid: self.adapter_luid,
+                device_generation: self.device_generation,
                 staging_cache: self.staging_cache.clone(),
             };
             return Ok(CapturedDesktopFrame {
@@ -491,12 +686,12 @@ impl DxgiCapturer {
     }
 
     unsafe fn read_pointer_shape(&mut self, required_bytes: usize) -> Option<CursorShapeData> {
+        let dupl = self.dupl.as_ref()?;
         self.pointer_buf.resize(required_bytes, 0);
         let mut actual_size = 0u32;
         let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
 
-        if self
-            .dupl
+        if dupl
             .GetFramePointerShape(
                 required_bytes as u32,
                 self.pointer_buf.as_mut_ptr() as *mut std::ffi::c_void,

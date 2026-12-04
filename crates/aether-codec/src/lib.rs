@@ -540,9 +540,15 @@ pub struct ScreenEncoder {
     /// Hardware encoder (Direct NVENC or Media Foundation MFT), preferred over OpenH264.
     #[cfg(target_os = "windows")]
     hw: Option<HwEncoder>,
-    /// Raw pointer key of the `ID3D11Device` `hw` was opened with (`0` when opened in CPU mode).
+    /// Raw pointer key and monotonic generation of the `ID3D11Device` `hw` was opened with.
     #[cfg(target_os = "windows")]
     hw_device_key: usize,
+    #[cfg(target_os = "windows")]
+    hw_device_gen: u64,
+    #[cfg(target_os = "windows")]
+    last_seen_device_gen: u64,
+    #[cfg(target_os = "windows")]
+    hw_mft_recoveries: u8,
     #[cfg(target_os = "windows")]
     hw_bt709: bool,
     /// Adapter `ID3D11Device` raw key where Direct NVENC failed; falls back to MFT on that adapter.
@@ -597,6 +603,12 @@ impl ScreenEncoder {
             hw: None,
             #[cfg(target_os = "windows")]
             hw_device_key: 0,
+            #[cfg(target_os = "windows")]
+            hw_device_gen: 0,
+            #[cfg(target_os = "windows")]
+            last_seen_device_gen: 0,
+            #[cfg(target_os = "windows")]
+            hw_mft_recoveries: 0,
             #[cfg(target_os = "windows")]
             hw_bt709: false,
             #[cfg(target_os = "windows")]
@@ -744,6 +756,27 @@ impl ScreenEncoder {
     ) -> bool {
         use windows::core::Interface;
 
+        if input.device_generation != 0 && input.device_generation != self.last_seen_device_gen {
+            if self.last_seen_device_gen != 0 {
+                tracing::info!(
+                    "capture D3D11Device rebuilt (gen {} -> {}); resetting GPU video pipeline",
+                    self.last_seen_device_gen,
+                    input.device_generation
+                );
+            }
+            self.last_seen_device_gen = input.device_generation;
+            self.gpu_csc = None;
+            self.hw = None;
+            self.last_d3d11_surface = None;
+            self.hw_failed = false;
+            self.gpu_csc_failed = false;
+            self.hevc_failed = false;
+            self.nvenc_failed_device_key = None;
+            self.nvenc_direct_bgra_failed = false;
+            self.hw_mft_recoveries = 0;
+            self.force_next_idr = true;
+        }
+
         if self.hw_failed
             || !hardware_encoding_allowed()
             || self.gpu_csc_failed
@@ -752,16 +785,23 @@ impl ScreenEncoder {
             return false;
         }
 
-        let csc_matches = self
-            .gpu_csc
-            .as_ref()
-            .is_some_and(|c| c.matches(&input.device, input.width, input.height, enc_w, enc_h));
+        let csc_matches = self.gpu_csc.as_ref().is_some_and(|c| {
+            c.matches(
+                &input.device,
+                input.device_generation,
+                input.width,
+                input.height,
+                enc_w,
+                enc_h,
+            )
+        });
         if !csc_matches {
             self.gpu_csc = None;
             self.last_d3d11_surface = None;
             match d3d11_csc::D3d11VideoConverter::new(
                 &input.device,
                 &input.context,
+                input.device_generation,
                 input.width,
                 input.height,
                 enc_w,
@@ -787,6 +827,7 @@ impl ScreenEncoder {
         if self.hw.is_some()
             && self.h264_dims == (enc_w, enc_h)
             && self.hw_device_key == dev_key
+            && self.hw_device_gen == input.device_generation
             && self.hw_bt709
             && self.active_codec == used_codec
         {
@@ -803,6 +844,9 @@ impl ScreenEncoder {
             } else {
                 self.h264_fps = self.target_fps;
                 self.frames_since_reconfig = self.frames_since_reconfig.saturating_add(1);
+                if self.frames_since_reconfig >= 120 {
+                    self.hw_mft_recoveries = 0;
+                }
             }
             return true;
         }
@@ -854,6 +898,7 @@ impl ScreenEncoder {
                     self.active_codec = used_codec;
                     self.hw = Some(HwEncoder::Nvenc(enc));
                     self.hw_device_key = dev_key;
+                    self.hw_device_gen = input.device_generation;
                     self.hw_bt709 = true;
                     self.h264 = None;
                     self.h264_dims = (enc_w, enc_h);
@@ -921,6 +966,7 @@ impl ScreenEncoder {
                 enc.set_idr_boost(self.idr_boost);
                 self.hw = Some(HwEncoder::Mf(enc));
                 self.hw_device_key = dev_key;
+                self.hw_device_gen = input.device_generation;
                 self.hw_bt709 = true;
                 self.h264 = None;
                 self.h264_dims = (enc_w, enc_h);
@@ -1010,6 +1056,7 @@ impl ScreenEncoder {
                 enc.set_idr_boost(self.idr_boost);
                 self.hw = Some(HwEncoder::Mf(enc));
                 self.hw_device_key = 0;
+                self.hw_device_gen = 0;
                 self.hw_bt709 = false;
                 self.h264 = None;
                 self.h264_dims = (enc_w, enc_h);
@@ -1181,9 +1228,17 @@ impl ScreenEncoder {
                                 );
                                 self.nvenc_failed_device_key =
                                     Some(windows::core::Interface::as_raw(&input.device) as usize);
+                            } else if self.hw_mft_recoveries < 3 {
+                                self.hw_mft_recoveries += 1;
+                                self.gpu_csc = None;
+                                tracing::warn!(
+                                    "GPU MFT encode stalled/failed ({err}); resetting hardware session ({}/3)",
+                                    self.hw_mft_recoveries
+                                );
+                                return Ok(None);
                             } else {
                                 tracing::warn!(
-                                    "GPU H.264 encode failed, falling back to CPU OpenH264: {err}"
+                                    "GPU H.264 encode failed repeatedly, falling back to CPU OpenH264: {err}"
                                 );
                                 self.hw_failed = true;
                             }
@@ -1373,8 +1428,15 @@ impl ScreenEncoder {
                     if was_nvenc {
                         tracing::warn!("NVENC Direct reencode failed ({err}); falling back to MFT");
                         self.nvenc_failed_device_key = (failed_dev != 0).then_some(failed_dev);
+                    } else if self.hw_mft_recoveries < 3 {
+                        self.hw_mft_recoveries += 1;
+                        self.gpu_csc = None;
+                        tracing::warn!(
+                            "hardware reencode stalled/failed ({err}); resetting MFT session ({}/3)",
+                            self.hw_mft_recoveries
+                        );
                     } else {
-                        tracing::warn!("hardware reencode failed: {err}");
+                        tracing::warn!("hardware reencode failed repeatedly: {err}");
                         self.hw_failed = true;
                     }
                     return Ok(None);

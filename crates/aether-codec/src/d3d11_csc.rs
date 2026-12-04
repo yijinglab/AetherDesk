@@ -26,17 +26,22 @@ use windows::{
                 D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
                 D3D11_VPOV_DIMENSION_TEXTURE2D,
             },
-            Dxgi::Common::{
-                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_NV12, DXGI_RATIONAL,
-                DXGI_SAMPLE_DESC,
+            Dxgi::{
+                Common::{
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_NV12, DXGI_RATIONAL,
+                    DXGI_SAMPLE_DESC,
+                },
+                IDXGIDevice,
             },
         },
     },
 };
 
-/// 3-frame NV12 output surface ring (one in MFT, one in `VideoProcessorBlt`, one spare).
-const NV12_POOL_LEN: usize = 3;
+/// 6-frame NV12 output surface ring so async hardware MFTs (Intel QSV / AMD AMF, which hold 2-3
+/// input surfaces in flight) plus `last_d3d11_surface` never collide with `VideoProcessorBlt`.
+const NV12_POOL_LEN: usize = 6;
+const NVIDIA_PCI_VENDOR_ID: u32 = 0x10DE;
 
 /// Captured desktop VRAM texture plus the multithread-protected D3D11 device on the same adapter.
 #[derive(Clone, Debug)]
@@ -45,6 +50,7 @@ pub struct D3d11FrameInput {
     pub context: ID3D11DeviceContext,
     pub texture: ID3D11Texture2D,
     pub adapter_luid: LUID,
+    pub device_generation: u64,
     pub width: u32,
     pub height: u32,
 }
@@ -74,6 +80,7 @@ impl Drop for D3d11LockGuard<'_> {
 
 pub(crate) struct D3d11VideoConverter {
     device_key: usize,
+    device_generation: u64,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     multithread: Option<ID3D11Multithread>,
@@ -94,6 +101,7 @@ impl D3d11VideoConverter {
     pub fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
+        device_generation: u64,
         src_w: u32,
         src_h: u32,
         dst_w: u32,
@@ -107,6 +115,15 @@ impl D3d11VideoConverter {
             if let Some(ref mt) = multithread {
                 let _ = mt.SetMultithreadProtected(BOOL(1));
             }
+            let _lock = D3d11LockGuard::acquire(multithread.as_ref());
+
+            let is_nvidia = device
+                .cast::<IDXGIDevice>()
+                .ok()
+                .and_then(|d| d.GetAdapter().ok())
+                .and_then(|a| a.GetDesc().ok())
+                .is_some_and(|desc| desc.VendorId == NVIDIA_PCI_VENDOR_ID);
+
             let video_device: ID3D11VideoDevice = device
                 .cast()
                 .map_err(|e| format!("ID3D11Device -> ID3D11VideoDevice: {e}"))?;
@@ -138,85 +155,80 @@ impl D3d11VideoConverter {
                 .CreateVideoProcessor(&enumerator, 0)
                 .map_err(|e| format!("CreateVideoProcessor: {e}"))?;
 
-            {
-                let _lock = D3d11LockGuard::acquire(multithread.as_ref());
-                // Disable driver video post-processing filters (denoise / skin-tone / edge ringing)
-                // so desktop text remains sharp.
-                video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
-                video_context.VideoProcessorSetStreamFrameFormat(
+            // Disable driver video post-processing filters (denoise / skin-tone / edge ringing)
+            // so desktop text remains sharp.
+            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            video_context.VideoProcessorSetStreamFrameFormat(
+                &processor,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+
+            // Legacy bitfield: RGB Full (0..255) -> YCbCr BT.709 Studio (16..235).
+            let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: 2 << 4,
+            };
+            let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: (1 << 2) | (1 << 4),
+            };
+            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+            video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+
+            if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
+                vc1.VideoProcessorSetStreamColorSpace1(
                     &processor,
                     0,
-                    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                 );
-
-                // Legacy bitfield: RGB Full (0..255) -> YCbCr BT.709 Studio (16..235).
-                let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                    _bitfield: 2 << 4,
-                };
-                let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                    _bitfield: (1 << 2) | (1 << 4),
-                };
-                video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
-                video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
-
-                if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
-                    vc1.VideoProcessorSetStreamColorSpace1(
-                        &processor,
-                        0,
-                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-                    );
-                    vc1.VideoProcessorSetOutputColorSpace1(
-                        &processor,
-                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-                    );
-                }
-
-                let src_rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: src_w as i32,
-                    bottom: src_h as i32,
-                };
-                let dst_rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: dst_w as i32,
-                    bottom: dst_h as i32,
-                };
-                video_context.VideoProcessorSetStreamSourceRect(
+                vc1.VideoProcessorSetOutputColorSpace1(
                     &processor,
-                    0,
-                    true,
-                    Some(&src_rect),
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
                 );
-                video_context.VideoProcessorSetStreamDestRect(
-                    &processor,
-                    0,
-                    true,
-                    Some(&dst_rect),
-                );
-                video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
             }
+
+            let src_rect = RECT {
+                left: 0,
+                top: 0,
+                right: src_w as i32,
+                bottom: src_h as i32,
+            };
+            let dst_rect = RECT {
+                left: 0,
+                top: 0,
+                right: dst_w as i32,
+                bottom: dst_h as i32,
+            };
+            video_context.VideoProcessorSetStreamSourceRect(
+                &processor,
+                0,
+                true,
+                Some(&src_rect),
+            );
+            video_context.VideoProcessorSetStreamDestRect(
+                &processor,
+                0,
+                true,
+                Some(&dst_rect),
+            );
+            video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
 
             let mut nv12_pool = Vec::with_capacity(NV12_POOL_LEN);
             for _ in 0..NV12_POOL_LEN {
-                let tex = Self::create_nv12_surface(device, dst_w, dst_h)?;
-                let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                    },
-                };
-                let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
-                video_device
-                    .CreateVideoProcessorOutputView(&tex, &enumerator, &out_desc, Some(&mut out_view))
-                    .map_err(|e| format!("CreateVideoProcessorOutputView: {e}"))?;
-                let out_view = out_view.ok_or("VideoProcessorOutputView is None")?;
+                let (tex, out_view) = Self::create_nv12_surface_and_view(
+                    device,
+                    &video_device,
+                    &enumerator,
+                    dst_w,
+                    dst_h,
+                    is_nvidia,
+                )?;
                 nv12_pool.push((tex, out_view));
             }
+            drop(_lock);
 
             Ok(Self {
                 device_key: device.as_raw() as usize,
+                device_generation,
                 device: device.clone(),
                 context: context.clone(),
                 multithread,
@@ -239,23 +251,47 @@ impl D3d11VideoConverter {
         self.last_output.clone()
     }
 
-    pub fn matches(&self, device: &ID3D11Device, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> bool {
-        self.device_key == (device.as_raw() as usize)
+    pub fn matches(
+        &self,
+        device: &ID3D11Device,
+        device_generation: u64,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> bool {
+        self.device_generation == device_generation
+            && self.device_key == (device.as_raw() as usize)
             && self.src_dims == (src_w, src_h)
             && self.dst_dims == (dst_w & !1, dst_h & !1)
     }
 
-    unsafe fn create_nv12_surface(
+    unsafe fn create_nv12_surface_and_view(
         device: &ID3D11Device,
+        video_device: &ID3D11VideoDevice,
+        enumerator: &ID3D11VideoProcessorEnumerator,
         width: u32,
         height: u32,
-    ) -> Result<ID3D11Texture2D, String> {
-        let bind_candidates = [
-            // NVENC D3D11 interop requires RENDER_TARGET | SHADER_RESOURCE (without VIDEO_ENCODER) on NVIDIA drivers.
-            (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-            (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
-            D3D11_BIND_RENDER_TARGET.0 as u32,
-        ];
+        is_nvidia: bool,
+    ) -> Result<(ID3D11Texture2D, ID3D11VideoProcessorOutputView), String> {
+        // Intel QSV / AMD AMF MFTs bind `D3D11_BIND_VIDEO_ENCODER` surfaces directly to the hardware
+        // VDEnc/VCN engine without a hidden internal `ImmediateContext` VPP copy; NVIDIA Direct NVENC
+        // requires `RENDER_TARGET | SHADER_RESOURCE` (without `VIDEO_ENCODER`).
+        let rt_sr = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
+        let rt_ve = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32;
+        let bind_candidates = if is_nvidia {
+            [rt_sr, rt_ve, D3D11_BIND_RENDER_TARGET.0 as u32]
+        } else {
+            [rt_ve, rt_sr, D3D11_BIND_RENDER_TARGET.0 as u32]
+        };
+
+        let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+
         for bind_flags in bind_candidates {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: width,
@@ -275,11 +311,21 @@ impl D3d11VideoConverter {
             let mut tex: Option<ID3D11Texture2D> = None;
             if device.CreateTexture2D(&desc, None, Some(&mut tex)).is_ok() {
                 if let Some(t) = tex {
-                    return Ok(t);
+                    let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
+                    if video_device
+                        .CreateVideoProcessorOutputView(&t, enumerator, &out_desc, Some(&mut out_view))
+                        .is_ok()
+                    {
+                        if let Some(v) = out_view {
+                            return Ok((t, v));
+                        }
+                    }
                 }
             }
         }
-        Err(format!("CreateTexture2D(NV12 {width}x{height}) failed"))
+        Err(format!(
+            "CreateTexture2D + VideoProcessorOutputView(NV12 {width}x{height}) failed"
+        ))
     }
 
     /// Converts and scales `src_tex` (`BGRA`) into the next `NV12` surface in the VRAM ring.
@@ -296,7 +342,7 @@ impl D3d11VideoConverter {
             let in_view = if let Some((_, cached)) = self.input_views.get(&src_key) {
                 cached.clone()
             } else {
-                if self.input_views.len() >= 8 {
+                if self.input_views.len() >= 16 {
                     self.input_views.clear();
                 }
                 let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {

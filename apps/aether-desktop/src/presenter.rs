@@ -644,6 +644,8 @@ pub async fn serve_authenticated_peer(
         let mut last_shape_hash = [0u8; 32];
         let mut known_shapes: VecDeque<[u8; 32]> = VecDeque::with_capacity(32);
 
+        let mut consecutive_poll_errors: u32 = 0;
+
         while !stop_cap.load(Ordering::Relaxed) && conn_cap.close_reason().is_none() {
             let switch_mon = {
                 let mut g = cfg_cap.lock();
@@ -670,8 +672,22 @@ pub async fn serve_authenticated_peer(
                 }
             }
 
-            let Ok(tick) = capturer.poll_next(8) else {
-                break;
+            let tick = match capturer.poll_next(8) {
+                Ok(tick) => {
+                    consecutive_poll_errors = 0;
+                    tick
+                }
+                Err(err) => {
+                    consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
+                    tracing::warn!(
+                        "DXGI poll_next error ({consecutive_poll_errors}/25): {err:#}"
+                    );
+                    if consecutive_poll_errors >= 25 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
             };
 
             if let Some(cur) = tick.cursor {
@@ -1096,12 +1112,15 @@ pub async fn serve_authenticated_peer(
                     let enc_start = Instant::now();
                     #[cfg(target_os = "windows")]
                     let encoded = if !yuv444 {
+                        // Borrow `gpu_texture` without dropping `desktop` until encoding completes
+                        // so `Arc::strong_count` on the ring texture stays > 1 throughout CSC/encode.
                         if let Some(gpu) = desktop.gpu_texture.clone() {
                             let input = aether_codec::D3d11FrameInput {
                                 device: gpu.device,
                                 context: gpu.context,
-                                texture: gpu.texture,
+                                texture: (*gpu.texture).clone(),
                                 adapter_luid: gpu.adapter_luid,
+                                device_generation: gpu.device_generation,
                                 width: desktop.width,
                                 height: desktop.height,
                             };

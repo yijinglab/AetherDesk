@@ -151,6 +151,7 @@ pub struct MfH264Encoder {
     provides_samples: bool,
     output_buffer_size: u32,
     need_input: u32,
+    no_input_since: Option<Instant>,
     frame_index: i64,
     ready: VecDeque<(Vec<u8>, bool)>,
     parameter_sets: Vec<u8>,
@@ -516,6 +517,7 @@ impl MfH264Encoder {
             provides_samples,
             output_buffer_size,
             need_input: 0,
+            no_input_since: None,
             frame_index: 0,
             ready: VecDeque::new(),
             parameter_sets: Vec::new(),
@@ -782,8 +784,16 @@ impl MfH264Encoder {
         }
 
         if !self.pump_events(|enc| enc.need_input > 0, NEED_INPUT_TIMEOUT)? {
+            let since = *self.no_input_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(800) {
+                return Err(format!(
+                    "{}: hardware encoder stalled waiting for METransformNeedInput (>800ms)",
+                    self.name
+                ));
+            }
             return Ok(self.take_ready());
         }
+        self.no_input_since = None;
 
         let sample = MFCreateSample().map_err(|e| hr_err("MFCreateSample", e))?;
         sample
@@ -829,32 +839,37 @@ impl MfH264Encoder {
         let start = Instant::now();
         let deadline = start + timeout;
         loop {
+            // Drain all immediately available MFT events before checking `done(self)` so queued
+            // `METransformHaveOutput` samples are never stranded behind `METransformNeedInput`
+            // (which would exhaust Intel QSV's internal output sample pool and stall `NeedInput`).
+            loop {
+                match self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                    Ok(event) => {
+                        let kind = event.GetType().map_err(|e| hr_err("event GetType", e))?;
+                        if kind == METransformNeedInput.0 as u32 {
+                            self.need_input += 1;
+                        } else if kind == METransformHaveOutput.0 as u32 {
+                            self.collect_output()?;
+                        }
+                    }
+                    Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                    Err(err) => return Err(hr_err("GetEvent", err)),
+                }
+            }
+
             if done(self) {
                 return Ok(true);
             }
-            match self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
-                Ok(event) => {
-                    let kind = event.GetType().map_err(|e| hr_err("event GetType", e))?;
-                    if kind == METransformNeedInput.0 as u32 {
-                        self.need_input += 1;
-                    } else if kind == METransformHaveOutput.0 as u32 {
-                        self.collect_output()?;
-                    }
-                }
-                Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                    if Instant::now() >= deadline {
-                        return Ok(false);
-                    }
-                    // Spin-yield during the first 3ms so GPU NVENC/QSV/AMF completion never stalls
-                    // on OS timer sleep latency; fall back to 1ms sleep only if hardware takes longer.
-                    if start.elapsed() < Duration::from_millis(3) {
-                        std::hint::spin_loop();
-                        std::thread::yield_now();
-                    } else {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                }
-                Err(err) => return Err(hr_err("GetEvent", err)),
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            // Spin-yield during the first 3ms so GPU NVENC/QSV/AMF completion never stalls
+            // on OS timer sleep latency; fall back to 1ms sleep only if hardware takes longer.
+            if start.elapsed() < Duration::from_millis(3) {
+                std::hint::spin_loop();
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
     }
