@@ -43,6 +43,7 @@ struct AssemblySlot {
     parities: Vec<Option<Bytes>>,
     received_total: usize,
     completed: bool,
+    completed_frame: Option<ReassembledFrame>,
 }
 
 pub struct FrameReassembler {
@@ -144,6 +145,7 @@ impl FrameReassembler {
             parities: vec![None; parity_m],
             received_total: 0,
             completed: false,
+            completed_frame: None,
         });
 
         if slot.completed || payload.len() != slot.shard_size {
@@ -185,11 +187,41 @@ impl FrameReassembler {
         self.missing_shards_window += missing_orig_count;
 
         let frame = Self::reconstruct_frame(hdr.frame_seq, slot)?;
-        self.highest_emitted_seq = Some(hdr.frame_seq);
 
-        // Account for any skipped incomplete older frames before pruning them
+        let has_older_incomplete = self
+            .slots
+            .iter()
+            .any(|(&seq, s)| seq < hdr.frame_seq && !s.completed);
+        let in_order = self
+            .highest_emitted_seq
+            .map_or(true, |e| hdr.frame_seq <= e.saturating_add(1));
+        let gap_too_wide = self
+            .slots
+            .keys()
+            .next()
+            .is_some_and(|&oldest| hdr.frame_seq.saturating_sub(oldest) >= 3);
+
+        // Hold an out-of-order small P-frame briefly when the immediately preceding big frame is
+        // still assembling inside the window, preventing 1-frame UDP reordering from killing it.
+        if !frame.is_keyframe && !in_order && has_older_incomplete && !gap_too_wide {
+            if let Some(s) = self.slots.get_mut(&hdr.frame_seq) {
+                s.completed_frame = Some(frame);
+            }
+            self.evict_overflow_slots();
+            return Ok(None);
+        }
+
+        Ok(Some(self.emit_frame_and_prune(frame)))
+    }
+
+    /// Emits `frame`, drains any contiguous completed frames right after it, and prunes older
+    /// incomplete slots while accounting for their missing shards.
+    fn emit_frame_and_prune(&mut self, frame: ReassembledFrame) -> ReassembledFrame {
+        let seq = frame.frame_seq;
+        self.highest_emitted_seq = Some(seq);
+
         for (&old_seq, old_slot) in &self.slots {
-            if old_seq < hdr.frame_seq && !old_slot.completed {
+            if old_seq < seq && !old_slot.completed {
                 let missed = old_slot
                     .data_shards
                     .saturating_sub(old_slot.received_total) as u64;
@@ -197,8 +229,39 @@ impl FrameReassembler {
                 self.missing_shards_window += missed.max(1);
             }
         }
-        self.slots.retain(|&seq, _| seq > hdr.frame_seq);
-        Ok(Some(frame))
+        self.slots.retain(|&s, _| s > seq);
+        frame
+    }
+
+    /// Drains any buffered out-of-order completed frames (called when a frame finishes in-order
+    /// or when a brief reorder grace timer expires in the receiver).
+    pub fn drain_ready_frames(&mut self, flush_gaps: bool) -> Vec<ReassembledFrame> {
+        let mut out = Vec::new();
+        loop {
+            let next_ready_seq = if flush_gaps {
+                self.slots
+                    .iter()
+                    .find_map(|(&seq, s)| s.completed_frame.as_ref().map(|_| seq))
+            } else if let Some(emitted) = self.highest_emitted_seq {
+                let next = emitted.saturating_add(1);
+                self.slots
+                    .get(&next)
+                    .and_then(|s| s.completed_frame.as_ref().map(|_| next))
+            } else {
+                self.slots
+                    .iter()
+                    .find_map(|(&seq, s)| s.completed_frame.as_ref().map(|_| seq))
+            };
+            let Some(seq) = next_ready_seq else {
+                break;
+            };
+            if let Some(mut slot) = self.slots.remove(&seq) {
+                if let Some(frame) = slot.completed_frame.take() {
+                    out.push(self.emit_frame_and_prune(frame));
+                }
+            }
+        }
+        out
     }
 
     fn reconstruct_frame(seq: u32, slot: &AssemblySlot) -> Result<ReassembledFrame, MediaError> {
@@ -252,11 +315,13 @@ impl FrameReassembler {
     fn evict_overflow_slots(&mut self) {
         while self.slots.len() > self.max_window_frames {
             if let Some((&oldest_seq, oldest_slot)) = self.slots.iter().next() {
-                let missed = oldest_slot
-                    .data_shards
-                    .saturating_sub(oldest_slot.received_total) as u64;
-                self.expected_shards_window += oldest_slot.data_shards as u64;
-                self.missing_shards_window += missed.max(1);
+                if !oldest_slot.completed {
+                    let missed = oldest_slot
+                        .data_shards
+                        .saturating_sub(oldest_slot.received_total) as u64;
+                    self.expected_shards_window += oldest_slot.data_shards as u64;
+                    self.missing_shards_window += missed.max(1);
+                }
                 self.slots.remove(&oldest_seq);
             }
         }
@@ -303,5 +368,41 @@ mod tests {
             }
         }
         assert_eq!(worst, 0, "a clean path reported queuing delay across the wrap");
+    }
+
+    #[test]
+    fn test_small_out_of_order_pframe_waits_for_in_flight_big_frame() {
+        use crate::packetizer::packetize_frame_with_fec;
+        let mut r = FrameReassembler::new(8);
+
+        // Emit frame 1 first so highest_emitted_seq = 1.
+        let f1 = packetize_frame_with_fec(b"kf1", 1, 1, 1000, true, false, false, 1200, 0.0).unwrap();
+        assert_eq!(r.push_datagram(f1[0].clone()).unwrap().unwrap().frame_seq, 1);
+
+        // Frame 2 is a multi-shard P-frame; shard 0 arrives, shard 1 is slightly delayed.
+        let big_payload = vec![0xABu8; 2_500];
+        let f2 = packetize_frame_with_fec(&big_payload, 1, 2, 2000, false, false, false, 1200, 0.0).unwrap();
+        assert!(f2.len() >= 2);
+        assert!(r.push_datagram(f2[0].clone()).unwrap().is_none());
+
+        // Frame 3 (tiny 1-shard P-frame) arrives before frame 2's last shard.
+        let f3 = packetize_frame_with_fec(b"tiny3", 1, 3, 3000, false, false, false, 1200, 0.0).unwrap();
+        assert!(
+            r.push_datagram(f3[0].clone()).unwrap().is_none(),
+            "small frame 3 must wait briefly instead of pruning in-flight frame 2"
+        );
+
+        // Frame 2's delayed shard arrives -> frame 2 emits, then drain_ready_frames(false) yields frame 3 in order!
+        for d in f2.into_iter().skip(1) {
+            if let Some(frame2) = r.push_datagram(d).unwrap() {
+                assert_eq!(frame2.frame_seq, 2);
+                assert_eq!(frame2.bitstream.as_ref(), big_payload.as_slice());
+            }
+        }
+        let drained = r.drain_ready_frames(false);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].frame_seq, 3);
+        assert_eq!(drained[0].bitstream.as_ref(), b"tiny3");
+        assert_eq!(r.snapshot_and_decay_stats().loss_rate_permille, 0);
     }
 }

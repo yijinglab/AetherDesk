@@ -99,7 +99,7 @@ pub fn stream_control_messages(
     let auto_bitrate = bitrate_mbps == 0;
     let init_fps = if auto_fps { 30 } else { fps };
     let base_kbps = if auto_bitrate {
-        8_000
+        plan.bitrate_kbps.clamp(8_000, 25_000)
     } else {
         bitrate_mbps.clamp(1, 1000).saturating_mul(1_000)
     };
@@ -676,7 +676,8 @@ async fn run_viewer_streams(
             }
             if decode_queue_worker.take_overflow() {
                 awaiting_recovery_keyframe = true;
-                if last_pli_at.elapsed() >= Duration::from_millis(120) {
+                pending.clear();
+                if last_pli_at.elapsed() >= Duration::from_millis(100) {
                     last_pli_at = Instant::now();
                     pli_decode.store(true, Ordering::Relaxed);
                     notify_decode.notify_one();
@@ -700,6 +701,16 @@ async fn run_viewer_streams(
                         last_decoded_seq = seq;
                         pending.retain(|&s, _| s > last_decoded_seq);
                     }
+                } else if awaiting_recovery_keyframe {
+                    // Reject broken-chain P-frames while awaiting IDR recovery so corrupted motion
+                    // vectors never smear black blocks across text, and advance credit ACK window.
+                    ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
+                    if last_pli_at.elapsed() >= Duration::from_millis(100) {
+                        last_pli_at = Instant::now();
+                        pli_decode.store(true, Ordering::Relaxed);
+                        notify_decode.notify_one();
+                    }
+                    skip_drain = true;
                 } else if seq <= last_decoded_seq {
                     skip_drain = true;
                 } else if last_decoded_seq == 0 || seq > last_decoded_seq + 1 {
@@ -712,7 +723,7 @@ async fn run_viewer_streams(
                         awaiting_recovery_keyframe = true;
                         ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
                         pending.clear();
-                        if last_pli_at.elapsed() >= Duration::from_millis(120) {
+                        if last_pli_at.elapsed() >= Duration::from_millis(100) {
                             last_pli_at = Instant::now();
                             pli_decode.store(true, Ordering::Relaxed);
                             notify_decode.notify_one();
@@ -764,7 +775,7 @@ async fn run_viewer_streams(
                     let timeout = if last_decoded_seq == 0 {
                         Duration::from_millis(2_000)
                     } else if is_direct {
-                        Duration::from_millis(8)
+                        Duration::from_millis(12)
                     } else {
                         Duration::from_millis(40)
                     };
@@ -773,9 +784,14 @@ async fn run_viewer_streams(
                         let max_pending = pending.keys().next_back().copied().unwrap_or(oldest_seq);
                         ack_seq_decode.fetch_max(max_pending, Ordering::Relaxed);
                         pending.clear();
+                        if last_pli_at.elapsed() >= Duration::from_millis(100) {
+                            last_pli_at = Instant::now();
+                            pli_decode.store(true, Ordering::Relaxed);
+                            notify_decode.notify_one();
+                        }
                     }
                 }
-                if awaiting_recovery_keyframe && last_pli_at.elapsed() >= Duration::from_millis(250)
+                if awaiting_recovery_keyframe && last_pli_at.elapsed() >= Duration::from_millis(120)
                 {
                     last_pli_at = Instant::now();
                     pli_decode.store(true, Ordering::Relaxed);
@@ -797,12 +813,34 @@ async fn run_viewer_streams(
         // Optional raw capture of what arrives (after FEC reassembly, before decoding); see
         // `aether_codec::dump`.
         let mut viewer_dump = aether_codec::dump::BitstreamDump::from_env("viewer");
-        let mut reassembler = FrameReassembler::new(4);
+        let mut reassembler = FrameReassembler::new(8);
         let mut last_cursor_seq = 0u32;
-        let mut decay_interval = tokio::time::interval(Duration::from_secs(1));
+        let mut decay_interval = tokio::time::interval(Duration::from_millis(120));
         decay_interval.tick().await;
+        let mut gap_flush_deadline: Option<tokio::time::Instant> = None;
+
+        let push_reassembled = |assembled: aether_media::ReassembledFrame, now_us: u32, reassembler: &mut FrameReassembler| {
+            if assembled.is_keyframe {
+                rx_kf_dgram.fetch_add(1, Ordering::Relaxed);
+            }
+            if !assembled.is_synthetic {
+                reassembler.update_arrival_clock(now_us, assembled.capture_ts_us);
+            }
+            if let Some(dump) = viewer_dump.as_mut() {
+                dump.write_packet(&assembled.bitstream);
+            }
+            decode_q_dgram.push(assembled.frame_seq, assembled.bitstream);
+        };
 
         loop {
+            let gap_sleep = async {
+                if let Some(deadline) = gap_flush_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
             tokio::select! {
                 dgram_res = ViewerSession::next_datagram(&conn_dgram) => {
                     let Ok(dgram) = dgram_res else {
@@ -813,16 +851,13 @@ async fn run_viewer_streams(
                             let now_us = epoch.elapsed().as_micros() as u32;
                             rx_bytes_dgram.fetch_add(raw.len() as u64, Ordering::Relaxed);
                             if let Ok(Some(assembled)) = reassembler.push_datagram(raw) {
-                                if assembled.is_keyframe {
-                                    rx_kf_dgram.fetch_add(1, Ordering::Relaxed);
+                                push_reassembled(assembled, now_us, &mut reassembler);
+                                for ready in reassembler.drain_ready_frames(false) {
+                                    push_reassembled(ready, now_us, &mut reassembler);
                                 }
-                                if !assembled.is_synthetic {
-                                    reassembler.update_arrival_clock(now_us, assembled.capture_ts_us);
-                                }
-                                if let Some(dump) = viewer_dump.as_mut() {
-                                    dump.write_packet(&assembled.bitstream);
-                                }
-                                decode_q_dgram.push(assembled.frame_seq, assembled.bitstream);
+                                gap_flush_deadline = None;
+                            } else if gap_flush_deadline.is_none() {
+                                gap_flush_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(15));
                             }
                         }
                         IncomingDatagram::CursorPos(pos) => {
@@ -846,6 +881,13 @@ async fn run_viewer_streams(
                             }
                         }
                         _ => {}
+                    }
+                }
+                _ = gap_sleep, if gap_flush_deadline.is_some() => {
+                    gap_flush_deadline = None;
+                    let now_us = epoch.elapsed().as_micros() as u32;
+                    for ready in reassembler.drain_ready_frames(true) {
+                        push_reassembled(ready, now_us, &mut reassembler);
                     }
                 }
                 _ = decay_interval.tick() => {

@@ -38,9 +38,10 @@ use windows::{
     },
 };
 
-/// 6-frame NV12 output surface ring so async hardware MFTs (Intel QSV / AMD AMF, which hold 2-3
-/// input surfaces in flight) plus `last_d3d11_surface` never collide with `VideoProcessorBlt`.
-const NV12_POOL_LEN: usize = 6;
+/// 8-frame NV12 output surface ring (allocated lazily) so async hardware MFTs (Intel QSV / AMD
+/// AMF, which hold 2-4 input surfaces in flight) plus `last_d3d11_surface` never collide with
+/// `VideoProcessorBlt`, while avoiding unnecessary upfront UMA memory allocation.
+const NV12_POOL_LEN: usize = 8;
 const NVIDIA_PCI_VENDOR_ID: u32 = 0x10DE;
 
 /// Captured desktop VRAM texture plus the multithread-protected D3D11 device on the same adapter.
@@ -90,7 +91,8 @@ pub(crate) struct D3d11VideoConverter {
     processor: ID3D11VideoProcessor,
     src_dims: (u32, u32),
     dst_dims: (u32, u32),
-    nv12_pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    is_nvidia: bool,
+    nv12_pool: Vec<Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>>,
     pool_cursor: usize,
     last_output: Option<ID3D11Texture2D>,
     nv12_staging: Option<ID3D11Texture2D>,
@@ -213,7 +215,10 @@ impl D3d11VideoConverter {
             video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
 
             let mut nv12_pool = Vec::with_capacity(NV12_POOL_LEN);
-            for _ in 0..NV12_POOL_LEN {
+            nv12_pool.resize_with(NV12_POOL_LEN, || None);
+            // Pre-allocate only the first 2 surfaces at init; remaining ring slots up to
+            // `NV12_POOL_LEN` are allocated on demand so steady-state UMA memory stays compact.
+            for slot in nv12_pool.iter_mut().take(2) {
                 let (tex, out_view) = Self::create_nv12_surface_and_view(
                     device,
                     &video_device,
@@ -222,7 +227,7 @@ impl D3d11VideoConverter {
                     dst_h,
                     is_nvidia,
                 )?;
-                nv12_pool.push((tex, out_view));
+                *slot = Some((tex, out_view));
             }
             drop(_lock);
 
@@ -238,6 +243,7 @@ impl D3d11VideoConverter {
                 processor,
                 src_dims: (src_w, src_h),
                 dst_dims: (dst_w, dst_h),
+                is_nvidia,
                 nv12_pool,
                 pool_cursor: 0,
                 last_output: None,
@@ -332,13 +338,27 @@ impl D3d11VideoConverter {
     pub fn convert(&mut self, src_tex: &ID3D11Texture2D) -> Result<ID3D11Texture2D, String> {
         let slot_idx = self.pool_cursor % self.nv12_pool.len();
         self.pool_cursor = self.pool_cursor.wrapping_add(1);
-        let (out_tex, out_view) = &self.nv12_pool[slot_idx];
-        let out_tex = out_tex.clone();
-        let out_view = out_view.clone();
         let src_key = src_tex.as_raw() as usize;
 
         unsafe {
             let _lock = D3d11LockGuard::acquire(self.multithread.as_ref());
+            if self.nv12_pool[slot_idx].is_none() {
+                let pair = Self::create_nv12_surface_and_view(
+                    &self.device,
+                    &self.video_device,
+                    &self.enumerator,
+                    self.dst_dims.0,
+                    self.dst_dims.1,
+                    self.is_nvidia,
+                )?;
+                self.nv12_pool[slot_idx] = Some(pair);
+            }
+            let (out_tex, out_view) = self.nv12_pool[slot_idx]
+                .as_ref()
+                .expect("nv12 pool slot initialized");
+            let out_tex = out_tex.clone();
+            let out_view = out_view.clone();
+
             let in_view = if let Some((_, cached)) = self.input_views.get(&src_key) {
                 cached.clone()
             } else {

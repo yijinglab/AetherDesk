@@ -210,6 +210,12 @@ pub async fn serve_authenticated_peer(
     let ctrl_tx_pong = ctrl_tx.clone();
     let sent_times_ctrl = frame_sent_times.clone();
     let conn_ctrl = conn.clone();
+    /// Estimated total bytes of video frames acknowledged while the path was actively loaded.
+    /// Shared so `ctrl_task` skips feeding app-limited idle VBR rates into `AbrController`.
+    let latest_sent_seq = Arc::new(AtomicU32::new(0));
+    let link_saturated_hint = Arc::new(AtomicBool::new(false));
+    let latest_sent_ctrl = latest_sent_seq.clone();
+    let saturated_ctrl = link_saturated_hint.clone();
     let mut ctrl_rx = session.ctrl_rx;
     let ctrl_task = tokio::spawn(async move {
         let mut abr = AbrController::new(8_000, 30);
@@ -254,7 +260,8 @@ pub async fn serve_authenticated_peer(
                         .filter(|&r| r > 0)
                         .unwrap_or(measured_rtt_us);
                     let is_direct = path_stats.as_ref().map(|s| s.is_direct).unwrap_or(true);
-                    if backlog_ctrl.swap(false, Ordering::Relaxed) {
+                    let had_backlog = backlog_ctrl.swap(false, Ordering::Relaxed);
+                    if had_backlog {
                         abr.note_sender_backlog();
                     }
                     // Floor of the send->ACK time over 30 s (a real sliding minimum, so a standing
@@ -268,10 +275,20 @@ pub async fn serve_authenticated_peer(
                     } else {
                         (0, 0)
                     };
-                    // Measured link capacity: steers a congested encoder straight to what the path
-                    // actually delivers instead of walking down in fixed steps.
+                    // Measured link capacity: only feed ABR when the sender was genuinely pushing
+                    // traffic or hitting queue/in-flight limits; idle VBR frames (1-5 Mbps while
+                    // reading static text) are app-limited and must not poison `measured_cap`.
+                    let in_flight_now = latest_sent_ctrl
+                        .load(Ordering::Relaxed)
+                        .saturating_sub(highest_frame_seq);
+                    let path_loaded = had_backlog
+                        || saturated_ctrl.swap(false, Ordering::Relaxed)
+                        || in_flight_now >= 3;
                     if let Some(kbps) = delivery.kbps(Instant::now()) {
-                        abr.note_delivery_rate(kbps);
+                        let target_now = cfg_ctrl.lock().decision.target_bitrate_kbps;
+                        if path_loaded || kbps >= (target_now * 60 / 100) {
+                            abr.note_delivery_rate(kbps);
+                        }
                     }
                     // The viewer's one-way estimate is the primary signal; the host-measured ACK
                     // delay is a backstop for a deep queue it might miss.
@@ -748,6 +765,8 @@ pub async fn serve_authenticated_peer(
     // discarded them and requested yet another keyframe (a self-sustaining latency spike).
     let stop_enc = stop_flag.clone();
     let sender_backlog = sender_backlogged.clone();
+    let latest_sent_enc = latest_sent_seq;
+    let saturated_enc = link_saturated_hint;
     let ctrl_tx_fallback = ctrl_tx.clone();
     let sent_times_enc = frame_sent_times.clone();
     let conn_enc = conn.clone();
@@ -942,10 +961,20 @@ pub async fn serve_authenticated_peer(
                 // P-frame reference chain intact and the latest-frame slot keeps the newest desktop.
                 let queued_bytes = aether_net::DATAGRAM_SEND_BUFFER_BYTES
                     .saturating_sub(conn_enc.datagram_send_buffer_space());
-                let queue_budget = aether_media::send_queue_budget_bytes(
+                let base_budget = aether_media::send_queue_budget_bytes(
                     state_snap.decision.target_bitrate_kbps,
                     state_snap.decision.max_fps,
                 );
+                // Give 2K/4K VBR scroll bursts ~2x frame headroom (160 KiB floor on direct LAN)
+                // so a single sharp scroll frame does not stall the encoder into backlog backoff.
+                let queue_budget = if low_rtt_direct {
+                    base_budget.saturating_mul(2).max(160 * 1024)
+                } else {
+                    base_budget.saturating_mul(2)
+                };
+                if queued_bytes >= queue_budget / 2 {
+                    saturated_enc.store(true, Ordering::Relaxed);
+                }
                 if queued_bytes > queue_budget {
                     // A burst that drains in a few ms (keyframe, scroll) only skips frames. Only a
                     // backlog that *persists* is congestion: back ABR off and release the QP cap.
@@ -1182,6 +1211,7 @@ pub async fn serve_authenticated_peer(
                 };
                 let seq = frame_seq;
                 frame_seq = frame_seq.wrapping_add(1);
+                latest_sent_enc.store(seq, Ordering::Relaxed);
                 encoded_count = encoded_count.saturating_add(1);
                 total_encoded_frames = total_encoded_frames.saturating_add(1);
                 last_frame_sent = Instant::now();

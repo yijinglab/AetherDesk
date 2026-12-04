@@ -32,14 +32,13 @@ use windows::{
             MFStartup, MFTEnum2, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
             MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonBufferSize,
             CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
-            CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
-            CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
-            CODECAPI_AVEncCommonQualityVsSpeed,
-            CODECAPI_AVEncVideoMaxNumRefFrame, CODECAPI_AVLowLatencyMode,
-            METransformHaveOutput, METransformNeedInput, MFMediaType_Video,
-            MFSampleExtension_CleanPoint, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-            MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID,
-            MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
+            CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+            CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
+            CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMaxNumRefFrame,
+            CODECAPI_AVEncVideoMaxQP, CODECAPI_AVLowLatencyMode, METransformHaveOutput,
+            METransformNeedInput, MFMediaType_Video, MFSampleExtension_CleanPoint,
+            MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFSTARTUP_LITE,
+            MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
             MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
             MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
             MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
@@ -64,8 +63,16 @@ const OUTPUT_TIMEOUT: Duration = Duration::from_millis(40);
 fn compute_vbv_bytes(width: u32, height: u32, bitrate_bps: u32, fps: u32) -> u32 {
     let rc_fps = u64::from(fps.clamp(15, 60));
     let pixel_floor =
-        (u64::from(width) * u64::from(height) / 6).clamp(192 * 1024, 2 * 1024 * 1024);
-    ((u64::from(bitrate_bps) / 8 / rc_fps) * 4).clamp(pixel_floor, 8 * 1024 * 1024) as u32
+        (u64::from(width) * u64::from(height) / 5).clamp(256 * 1024, 3 * 1024 * 1024);
+    ((u64::from(bitrate_bps) / 8 / rc_fps) * 6).clamp(pixel_floor, 16 * 1024 * 1024) as u32
+}
+
+fn mf_quality_vs_speed() -> u32 {
+    std::env::var("AETHER_MF_QUALITY_VS_SPEED")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|v| v.min(100))
+        .unwrap_or(40)
 }
 
 fn hr_err(context: &str, err: windows::core::Error) -> String {
@@ -76,7 +83,7 @@ pub(crate) fn ensure_media_foundation() -> Result<(), String> {
     static STARTED: OnceLock<Result<(), String>> = OnceLock::new();
     STARTED
         .get_or_init(|| unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| hr_err("MFStartup", e))
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).map_err(|e| hr_err("MFStartup", e))
         })
         .clone()
 }
@@ -151,6 +158,7 @@ pub struct MfH264Encoder {
     provides_samples: bool,
     output_buffer_size: u32,
     need_input: u32,
+    consecutive_stalls: u32,
     no_input_since: Option<Instant>,
     frame_index: i64,
     ready: VecDeque<(Vec<u8>, bool)>,
@@ -392,10 +400,12 @@ impl MfH264Encoder {
         if let Some(api) = &codec_api {
             Self::apply_low_latency_codec_api(
                 api,
+                codec,
                 bitrate_bps,
                 max_bitrate_bps,
                 vbv_bytes,
                 requested_rc,
+                false,
             );
         }
 
@@ -467,10 +477,12 @@ impl MfH264Encoder {
         if let Some(api) = &codec_api {
             applied_rc = Self::apply_low_latency_codec_api(
                 api,
+                codec,
                 bitrate_bps,
                 max_bitrate_bps,
                 vbv_bytes,
                 requested_rc,
+                false,
             );
         }
         let b_frames = codec_api.as_ref().and_then(|api| {
@@ -517,6 +529,7 @@ impl MfH264Encoder {
             provides_samples,
             output_buffer_size,
             need_input: 0,
+            consecutive_stalls: 0,
             no_input_since: None,
             frame_index: 0,
             ready: VecDeque::new(),
@@ -533,10 +546,12 @@ impl MfH264Encoder {
 
     unsafe fn apply_low_latency_codec_api(
         api: &ICodecAPI,
+        codec: VideoCodec,
         bitrate_bps: u32,
         max_bitrate_bps: u32,
         vbv_bytes: u32,
         rate_control: MfRateControl,
+        qp_cap_released: bool,
     ) -> MfRateControl {
         let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
         // Try the requested mode first, then fall back through the others; report what was accepted.
@@ -582,10 +597,18 @@ impl MfH264Encoder {
         let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
         let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
         let _ = api.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &VARIANT::from(1u32));
-        let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(3600u32));
-        // Fastest encoder preset (QualityVsSpeed 0 maps to NVENC P1 / QSV TU7 / AMF speed). The AMD MFT
-        // ignores this knob (identical output at 0 and 100 in measurements), so it only matters elsewhere.
-        let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(0u32));
+        let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(300u32));
+        if codec == VideoCodec::H264 {
+            let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
+        }
+        let max_qp = if qp_cap_released { 51u32 } else { 35u32 };
+        let _ = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(max_qp));
+        // Balanced quality/speed (40/100) avoids Intel QSV TU7 / extreme fast-mode macroblocking
+        // on 2K/4K scrolling text while keeping hardware encode time well within the 60fps budget.
+        let _ = api.SetValue(
+            &CODECAPI_AVEncCommonQualityVsSpeed,
+            &VARIANT::from(mf_quality_vs_speed()),
+        );
         applied
     }
 
@@ -684,6 +707,16 @@ impl MfH264Encoder {
     /// Retained for API parity with [`crate::nvenc::NvencEncoder`]; MFT keeps fixed VBV limits
     /// because runtime VBV changes flush the NVIDIA MFT pipeline.
     pub fn set_idr_boost(&mut self, _factor: u32) {}
+
+    /// Releases (`true`) or restores (`false`) the MaxQP sharpness floor (`35` -> `51`).
+    pub fn set_qp_cap_released(&mut self, released: bool) {
+        if let Some(api) = &self.codec_api {
+            let max_qp = if released { 51u32 } else { 35u32 };
+            unsafe {
+                let _ = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(max_qp));
+            }
+        }
+    }
 
     /// Remembers the profile/level the encoder really produced and logs it once. A hardware MFT can
     /// accept a High output type and still emit Constrained Baseline; that is invisible unless the
@@ -784,15 +817,17 @@ impl MfH264Encoder {
         }
 
         if !self.pump_events(|enc| enc.need_input > 0, NEED_INPUT_TIMEOUT)? {
+            self.consecutive_stalls = self.consecutive_stalls.saturating_add(1);
             let since = *self.no_input_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= Duration::from_millis(800) {
+            if self.consecutive_stalls >= 30 || since.elapsed() >= Duration::from_millis(800) {
                 return Err(format!(
-                    "{}: hardware encoder stalled waiting for METransformNeedInput (>800ms)",
-                    self.name
+                    "{}: hardware encoder stalled waiting for METransformNeedInput ({} stalls / >800ms)",
+                    self.name, self.consecutive_stalls
                 ));
             }
             return Ok(self.take_ready());
         }
+        self.consecutive_stalls = 0;
         self.no_input_since = None;
 
         let sample = MFCreateSample().map_err(|e| hr_err("MFCreateSample", e))?;

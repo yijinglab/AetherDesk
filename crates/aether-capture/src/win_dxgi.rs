@@ -35,10 +35,10 @@ use windows::{
     },
 };
 
-/// Number of VRAM textures in the capture ring. Using 6 reference-counted (`Arc`) slots prevents
-/// `CopyResource` from ever overwriting a texture still queued in `LatestFrameSlot`, `VideoProcessorBlt`,
-/// or a slow integrated GPU command buffer (~25-45 ms encode under load).
-const GPU_RING_SLOTS: usize = 6;
+/// Number of VRAM textures in the capture ring. Using 4 reference-counted (`Arc`) slots allocated
+/// lazily keeps integrated-GPU unified memory low (~42 MB steady-state at 2.8K) while preventing
+/// `CopyResource` from overwriting a texture still held in `LatestFrameSlot` or `VideoProcessorBlt`.
+const GPU_RING_SLOTS: usize = 4;
 
 const DXGI_ERROR_INVALID_CALL_HR: HRESULT = HRESULT(0x887A0001u32 as i32);
 const DXGI_ERROR_NOT_CURRENTLY_AVAILABLE_HR: HRESULT = HRESULT(0x887A0022u32 as i32);

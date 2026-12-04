@@ -34,12 +34,11 @@ const MEASURED_CAPACITY_FLOOR_KBPS: u32 = 600;
 /// Relay paths start here. A relay's egress used to be the narrowest hop, but the relay now drops
 /// stale packets (120 ms head-drop) so an overshoot costs a brief loss spike instead of seconds of
 /// queue, and the delivery-rate cap pulls the bitrate back to the measured capacity within ~1 s.
-const RELAY_START_KBPS: u32 = 8_000;
-/// Ceiling for relay-forwarded streams. Dense, fully redrawn text (a fast-scrolling terminal) needs
-/// roughly 8-11 Mbps at 1574x884 to stay legible (measured: QP 34 = 8.1 Mbps, QP 30 = 11.2 Mbps), so
-/// the old 12 Mbps ceiling left no burst headroom. The encoder is VBR: a static desktop does not
-/// spend the target, so a high target costs nothing while idle.
-const RELAY_MAX_KBPS: u32 = 30_000;
+const RELAY_START_KBPS: u32 = 10_000;
+/// Ceiling for relay-forwarded streams. Dense, fully redrawn 2K/4K60 scrolling text needs 35-60 Mbps
+/// headroom over a 100 Mbps relay. The encoder is VBR: a static desktop does not spend the target,
+/// so a high ceiling costs nothing while idle.
+const RELAY_MAX_KBPS: u32 = 65_000;
 fn next_fps_tier(current: u8, max_fps: u8) -> u8 {
     let next = if current < 30 {
         30
@@ -185,8 +184,8 @@ impl AbrController {
         self.min_bitrate_kbps = clamped_min_br;
         self.max_bitrate_kbps = clamped_max_br;
         if auto_bitrate {
-            // Start safely at 8 Mbps so cold-start uplinks never spike into 800ms+ bufferbloat.
-            self.current_bitrate_kbps = 8_000u32.clamp(clamped_min_br, clamped_max_br);
+            // Start at 12 Mbps so 2K/4K opening keyframes are crisp without choking slow cold-start links.
+            self.current_bitrate_kbps = 12_000u32.clamp(clamped_min_br, clamped_max_br);
         } else {
             self.current_bitrate_kbps = clamped_max_br;
         }

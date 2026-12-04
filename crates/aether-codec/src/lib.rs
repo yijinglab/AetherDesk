@@ -146,8 +146,9 @@ impl HwEncoder {
     }
 
     fn set_qp_cap_released(&mut self, released: bool) {
-        if let Self::Nvenc(n) = self {
-            n.set_qp_cap_released(released);
+        match self {
+            Self::Nvenc(n) => n.set_qp_cap_released(released),
+            Self::Mf(m) => m.set_qp_cap_released(released),
         }
     }
 
@@ -964,6 +965,7 @@ impl ScreenEncoder {
                 self.active_codec = used_codec;
                 let mut enc = enc;
                 enc.set_idr_boost(self.idr_boost);
+                enc.set_qp_cap_released(self.qp_cap_released);
                 self.hw = Some(HwEncoder::Mf(enc));
                 self.hw_device_key = dev_key;
                 self.hw_device_gen = input.device_generation;
@@ -1054,6 +1056,7 @@ impl ScreenEncoder {
                 self.active_codec = used_codec;
                 let mut enc = enc;
                 enc.set_idr_boost(self.idr_boost);
+                enc.set_qp_cap_released(self.qp_cap_released);
                 self.hw = Some(HwEncoder::Mf(enc));
                 self.hw_device_key = 0;
                 self.hw_device_gen = 0;
