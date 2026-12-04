@@ -224,7 +224,8 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         Ok::<(ViewerSession, StreamPlan, u8), anyhow::Error>((s, plan, start_mon))
     })?;
 
-    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
+    let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
+    let input_rx_shared = Arc::new(tokio::sync::Mutex::new(input_rx));
     let (file_tx, mut file_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
     let (size_tx, mut size_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
     let (action_tx, mut action_rx) = tokio::sync::mpsc::unbounded_channel::<ViewportAction>();
@@ -312,7 +313,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
             let exit_state = run_viewer_streams(
                 session,
                 proxy_net.clone(),
-                &mut input_rx,
+                input_rx_shared.clone(),
                 &mut file_rx,
                 &mut size_rx,
                 &mut action_rx,
@@ -798,7 +799,7 @@ async fn drive_viewport_controls(
 async fn run_viewer_streams(
     session: ViewerSession,
     proxy: ViewportProxy,
-    input_rx: &mut UnboundedReceiver<InputEvent>,
+    input_rx: Arc<tokio::sync::Mutex<UnboundedReceiver<InputEvent>>>,
     file_rx: &mut UnboundedReceiver<PathBuf>,
     size_rx: &mut UnboundedReceiver<(u32, u32)>,
     action_rx: &mut UnboundedReceiver<ViewportAction>,
@@ -1468,6 +1469,7 @@ async fn run_viewer_streams(
             .set(Box::new(move |x, y| fast_for_ui.send_move(x, y)));
     }
     let input_send_task = tokio::spawn(async move {
+        let mut input_rx = input_rx.lock().await;
         let _ = input_sender
             .send(InputEvent::MouseMove {
                 norm_x: 32768,
@@ -1671,10 +1673,13 @@ async fn run_viewer_streams(
     .await;
 
     let should_reconnect = host_disconnect_reason.is_none();
+    let res_out = *resolution_state.lock();
+    let scale_out = *scale_state.lock();
+    let mon_out = active_monitor.load(Ordering::Relaxed);
     SessionExitState {
-        resolution: *resolution_state.lock(),
-        scale: *scale_state.lock(),
-        monitor: active_monitor.load(Ordering::Relaxed),
+        resolution: res_out,
+        scale: scale_out,
+        monitor: mon_out,
         should_reconnect,
     }
 }
