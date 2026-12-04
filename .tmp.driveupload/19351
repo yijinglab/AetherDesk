@@ -134,12 +134,42 @@ pub fn default_vdd_settings_xml(count: u32, gpu_name: &str, initial: VddResoluti
             <refresh_rate>60</refresh_rate>
         </resolution>
         <resolution>
+            <width>1366</width>
+            <height>768</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>1600</width>
+            <height>900</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
             <width>1920</width>
             <height>1080</height>
             <refresh_rate>60</refresh_rate>
         </resolution>
         <resolution>
+            <width>1920</width>
+            <height>1200</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
             <width>2560</width>
+            <height>1440</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>2560</width>
+            <height>1600</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>2880</width>
+            <height>1800</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>3440</width>
             <height>1440</height>
             <refresh_rate>60</refresh_rate>
         </resolution>
@@ -149,6 +179,11 @@ pub fn default_vdd_settings_xml(count: u32, gpu_name: &str, initial: VddResoluti
             <refresh_rate>60</refresh_rate>
         </resolution>
     </resolutions>
+    <iddcx>
+        <D3D12SwapChain>false</D3D12SwapChain>
+        <VirtualI2c>false</VirtualI2c>
+        <StaticDesktopReencodeFrameCount>0</StaticDesktopReencodeFrameCount>
+    </iddcx>
     <logging>
         <SendLogsThroughPipe>true</SendLogsThroughPipe>
         <logging>false</logging>
@@ -188,6 +223,101 @@ pub fn ensure_resolution_in_file(path: &Path, mode: VddResolution) -> Result<boo
 
     let existing = std::fs::read_to_string(path)?;
     let (updated, changed) = ensure_resolution(&existing, mode)?;
+    if changed {
+        std::fs::write(path, updated)?;
+    }
+    Ok(changed)
+}
+
+
+/// Parses `<gpu>...<friendlyname>...</friendlyname>...</gpu>` from `vdd_settings.xml`.
+pub fn parse_gpu_friendly_name(xml: &str) -> Option<String> {
+    let gpu_start = xml.find("<gpu>")?;
+    let gpu_end = xml[gpu_start..].find("</gpu>")? + gpu_start;
+    let block = &xml[gpu_start..gpu_end];
+    let open = block.find("<friendlyname>")? + "<friendlyname>".len();
+    let close = block[open..].find("</friendlyname>")? + open;
+    Some(block[open..close].trim().to_string())
+}
+
+/// Updates `<friendlyname>...</friendlyname>` inside `<gpu>...</gpu>`.
+pub fn set_gpu_friendly_name(xml: &str, friendly_name: &str) -> Result<String, VddError> {
+    let gpu_start = xml
+        .find("<gpu>")
+        .ok_or_else(|| VddError::XmlFormat("missing <gpu> section".into()))?;
+    let gpu_end = xml[gpu_start..]
+        .find("</gpu>")
+        .map(|off| gpu_start + off)
+        .ok_or_else(|| VddError::XmlFormat("missing </gpu> closing tag".into()))?;
+    let block = &xml[gpu_start..gpu_end];
+    let open_rel = block
+        .find("<friendlyname>")
+        .ok_or_else(|| VddError::XmlFormat("missing <friendlyname> inside <gpu>".into()))?;
+    let close_rel = block[open_rel..]
+        .find("</friendlyname>")
+        .map(|off| open_rel + off)
+        .ok_or_else(|| VddError::XmlFormat("missing </friendlyname> inside <gpu>".into()))?;
+
+    let val_start = gpu_start + open_rel + "<friendlyname>".len();
+    let val_end = gpu_start + close_rel;
+    let mut out = String::with_capacity(xml.len() + friendly_name.len());
+    out.push_str(&xml[..val_start]);
+    out.push_str(friendly_name);
+    out.push_str(&xml[val_end..]);
+    Ok(out)
+}
+
+/// Disables `<D3D12SwapChain>true</D3D12SwapChain>` if present (improves stability on older GPUs).
+pub fn disable_d3d12_swapchain(xml: &str) -> (String, bool) {
+    if xml.contains("<D3D12SwapChain>true</D3D12SwapChain>") {
+        (
+            xml.replace(
+                "<D3D12SwapChain>true</D3D12SwapChain>",
+                "<D3D12SwapChain>false</D3D12SwapChain>",
+            ),
+            true,
+        )
+    } else {
+        (xml.to_string(), false)
+    }
+}
+
+/// Writes `<monitors><count>N</count></monitors>` directly to `path`.
+pub fn set_monitor_count_in_file(path: &Path, count: u32) -> Result<(), VddError> {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let xml = default_vdd_settings_xml(count, "default", VddResolution::clamped(1920, 1080, 60));
+        std::fs::write(path, xml)?;
+        return Ok(());
+    }
+    let existing = std::fs::read_to_string(path)?;
+    let updated = set_monitor_count(&existing, count)?;
+    std::fs::write(path, updated)?;
+    Ok(())
+}
+
+/// Writes `<gpu><friendlyname>...</friendlyname></gpu>` (and disables D3D12SwapChain if enabled).
+pub fn set_gpu_in_file(path: &Path, friendly_name: &str) -> Result<bool, VddError> {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let xml = default_vdd_settings_xml(1, friendly_name, VddResolution::clamped(1920, 1080, 60));
+        std::fs::write(path, xml)?;
+        return Ok(true);
+    }
+    let existing = std::fs::read_to_string(path)?;
+    let cur = parse_gpu_friendly_name(&existing);
+    let mut updated = if cur.as_deref() != Some(friendly_name) {
+        set_gpu_friendly_name(&existing, friendly_name)?
+    } else {
+        existing.clone()
+    };
+    let (updated2, d3d_changed) = disable_d3d12_swapchain(&updated);
+    updated = updated2;
+    let changed = updated != existing || d3d_changed;
     if changed {
         std::fs::write(path, updated)?;
     }

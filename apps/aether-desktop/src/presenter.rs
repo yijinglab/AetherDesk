@@ -103,6 +103,8 @@ struct SharedEncoderState {
     max_output: (u32, u32),
     /// Pending virtual display resolution request (`SetVirtualDisplayMode` or client Auto match).
     pending_vdd_mode: Option<VddResolution>,
+    /// Pending virtual display DPI percentage (`Some(0)` = auto, `Some(100..=400)` = manual).
+    pending_vdd_dpi: Option<u16>,
 }
 
 /// Capacity-1 overwrite slot decoupling DXGI screen capture from network congestion.
@@ -171,6 +173,7 @@ pub async fn serve_authenticated_peer(
         hevc: false,
         max_output: DEFAULT_MAX_OUTPUT,
         pending_vdd_mode: None,
+        pending_vdd_dpi: None,
     }));
 
     let active_monitor = Arc::new(AtomicU32::new(0));
@@ -419,6 +422,10 @@ pub async fn serve_authenticated_peer(
                     let mode = VddResolution::clamped(width, height, u32::from(refresh_hz));
                     tracing::info!("viewer requested virtual display mode {mode}");
                     cfg_ctrl.lock().pending_vdd_mode = Some(mode);
+                }
+                ControlMessage::SetVirtualDisplayDpi { dpi_percent } => {
+                    tracing::info!("viewer requested virtual display DPI {dpi_percent}%");
+                    cfg_ctrl.lock().pending_vdd_dpi = Some(dpi_percent);
                 }
                 ControlMessage::ClipboardText { text } => {
                     if let Some(bridge) = &clipboard {
@@ -740,9 +747,14 @@ pub async fn serve_authenticated_peer(
         let mut consecutive_poll_errors: u32 = 0;
 
         while !stop_cap.load(Ordering::Relaxed) && conn_cap.close_reason().is_none() {
-            let (switch_mon, req_vdd_mode) = {
+            let (switch_mon, req_vdd_mode, req_vdd_dpi, viewer_max_w) = {
                 let mut g = cfg_cap.lock();
-                (g.switch_monitor.take(), g.pending_vdd_mode.take())
+                (
+                    g.switch_monitor.take(),
+                    g.pending_vdd_mode.take(),
+                    g.pending_vdd_dpi.take(),
+                    g.max_output.0,
+                )
             };
             if let Some(mode) = req_vdd_mode {
                 let cur_dims = capturer.dimensions();
@@ -780,6 +792,32 @@ pub async fn serve_authenticated_peer(
                         Err(err) => {
                             tracing::warn!("VDD resolution change to {mode} failed: {err}");
                         }
+                    }
+                }
+            }
+            if let Some(dpi_req) = req_vdd_dpi {
+                let target_pct = if dpi_req == 0 {
+                    let host_w = capturer.dimensions().0;
+                    let client_w = if viewer_max_w < 65_535 { viewer_max_w } else { host_w };
+                    aether_vdd::dpi::compute_auto_dpi_percent(host_w, client_w)
+                } else {
+                    aether_vdd::dpi::snap_dpi_percent(u32::from(dpi_req))
+                };
+                let dpi_res = if let Some(ref guard) = _vdd_guard {
+                    vdd_ctrl
+                        .set_dpi_for_device(&guard.device_name, target_pct)
+                        .map(|applied| (guard.device_name.clone(), applied))
+                } else {
+                    vdd_ctrl.set_dpi(target_pct)
+                };
+                match dpi_res {
+                    Ok((_, applied)) => {
+                        let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                            text: format!("Virtual display DPI set to {applied}%"),
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!("VDD DPI change to {target_pct}% failed: {err}");
                     }
                 }
             }

@@ -78,7 +78,11 @@ enum VddAction {
     },
     /// Pin the virtual display driver to a specific GPU friendly name
     SetGpu { name: String },
-    /// Send RELOAD_DRIVER over the MttVDD named pipe
+    /// Automatically detect the best physical GPU (excluding virtual adapters) and bind it in XML
+    AutoGpu,
+    /// Change the active virtual display DPI scale (100..=400, no logoff required)
+    SetDpi { percent: u32 },
+    /// Safely restart the Virtual Display Driver PnP device to reload vdd_settings.xml
     Reload,
 }
 
@@ -195,6 +199,14 @@ fn main() -> anyhow::Result<()> {
                         st.settings_exists
                     );
                     println!("Configured Count  : {:?}", st.configured_count);
+                    println!("Configured GPU    : {:?}", st.configured_gpu);
+                    if let Some(gpu) = &st.detected_physical_gpu {
+                        println!(
+                            "Detected Best GPU : {} ({} MiB VRAM)",
+                            gpu.friendly_name,
+                            gpu.dedicated_vram_bytes / (1024 * 1024)
+                        );
+                    }
                     if st.active_displays.is_empty() {
                         println!("Active Displays   : none");
                     } else {
@@ -225,11 +237,21 @@ fn main() -> anyhow::Result<()> {
                 }
                 VddAction::SetGpu { name } => {
                     vdd.set_gpu(&name)?;
-                    println!("Assigned virtual display GPU to \"{name}\"");
+                    println!("Assigned virtual display GPU to \"{name}\" and restarted device");
+                }
+                VddAction::AutoGpu => {
+                    match vdd.ensure_physical_gpu_bound(true)? {
+                        Some(name) => println!("Bound virtual display to physical GPU \"{name}\""),
+                        None => println!("No physical AMD/Intel/NVIDIA GPU detected via DXGI"),
+                    }
+                }
+                VddAction::SetDpi { percent } => {
+                    let (dev, applied) = vdd.set_dpi(percent)?;
+                    println!("Virtual display {dev} DPI set to {applied}%");
                 }
                 VddAction::Reload => {
                     vdd.reload_driver()?;
-                    println!("Sent RELOAD_DRIVER to MttVDD");
+                    println!("Restarted Virtual Display Driver PnP device");
                 }
             }
             Ok(())

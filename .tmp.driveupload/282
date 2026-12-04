@@ -364,6 +364,12 @@ pub enum ControlMessage {
         height: u32,
         refresh_hz: u16,
     },
+    /// Viewer requests the Host's virtual display to apply a DPI scale percentage (`100..=400`,
+    /// or `0` to auto-compute from host width / client viewport width). Appended last to preserve
+    /// bincode variant discriminants.
+    SetVirtualDisplayDpi {
+        dpi_percent: u16,
+    },
 }
 
 impl ControlMessage {

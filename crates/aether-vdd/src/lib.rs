@@ -1,10 +1,14 @@
 //! High-level Rust controller for [VirtualDrivers/Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (`MttVDD`).
 
 pub mod display;
+pub mod dpi;
+pub mod gpu;
 pub mod pipe;
+pub mod pnp;
 pub mod xml;
 
 pub use display::VddDisplayInfo;
+pub use gpu::PhysicalGpuInfo;
 pub use pipe::{PipeCommand, VDD_PIPE_NAME};
 
 use std::{
@@ -96,6 +100,10 @@ pub enum VddError {
     NoVirtualDisplay,
     #[error("Failed to apply display mode: {0}")]
     DisplayModeFailed(String),
+    #[error("Windows PnP device control failed (requires Administrator): {0}")]
+    PnpControl(String),
+    #[error("Failed to query or apply display DPI: {0}")]
+    DpiFailed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +112,8 @@ pub struct VddStatus {
     pub settings_path: PathBuf,
     pub settings_exists: bool,
     pub configured_count: Option<u32>,
+    pub configured_gpu: Option<String>,
+    pub detected_physical_gpu: Option<PhysicalGpuInfo>,
     pub active_displays: Vec<VddDisplayInfo>,
 }
 
@@ -112,6 +122,7 @@ pub struct VirtualDisplaySessionGuard {
     pub device_name: String,
     created_by_session: bool,
     previous_mode: Option<VddResolution>,
+    previous_dpi_percent: Option<u32>,
 }
 
 impl VirtualDisplaySessionGuard {
@@ -130,12 +141,19 @@ impl Drop for VirtualDisplaySessionGuard {
             if let Err(err) = self.controller.set_display_count(0) {
                 tracing::warn!("failed to tear down virtual display on session end: {err}");
             }
-        } else if let Some(prev) = self.previous_mode {
-            tracing::info!(
-                "restoring virtual display {} to {prev}",
-                self.device_name
-            );
-            let _ = display::apply_display_mode(&self.device_name, prev);
+        } else {
+            if let Some(prev) = self.previous_mode {
+                tracing::info!("restoring virtual display {} to {prev}", self.device_name);
+                let _ = display::apply_display_mode(&self.device_name, prev);
+            }
+            if let Some(prev_dpi) = self.previous_dpi_percent {
+                tracing::info!(
+                    "restoring virtual display {} DPI to {}%",
+                    self.device_name,
+                    prev_dpi
+                );
+                let _ = dpi::set_dpi_percent(&self.device_name, prev_dpi);
+            }
         }
     }
 }
@@ -167,9 +185,10 @@ impl VddController {
             .map(|reply| reply.contains("PONG"))
             .unwrap_or(false);
         let settings_exists = self.settings_path.exists();
-        let configured_count = std::fs::read_to_string(&self.settings_path)
-            .ok()
-            .and_then(|s| xml::parse_monitor_count(&s));
+        let xml_raw = std::fs::read_to_string(&self.settings_path).ok();
+        let configured_count = xml_raw.as_deref().and_then(xml::parse_monitor_count);
+        let configured_gpu = xml_raw.as_deref().and_then(xml::parse_gpu_friendly_name);
+        let detected_physical_gpu = gpu::best_physical_gpu();
         let active_displays = display::list_vdd_displays();
 
         VddStatus {
@@ -177,6 +196,8 @@ impl VddController {
             settings_path: self.settings_path.clone(),
             settings_exists,
             configured_count,
+            configured_gpu,
+            detected_physical_gpu,
             active_displays,
         }
     }
@@ -186,19 +207,66 @@ impl VddController {
         Ok(reply.contains("PONG"))
     }
 
+    /// Updates `<monitors><count>` in `vdd_settings.xml` and restarts the PnP device safely
+    /// (avoiding upstream `MttVDD` pipe `ReloadDriver(hPipe)` UMDF Code 43 crashes).
     pub fn set_display_count(&self, count: u32) -> Result<(), VddError> {
-        let _ = pipe::send_command(&PipeCommand::SetDisplayCount(count), false)?;
-        Ok(())
+        xml::set_monitor_count_in_file(&self.settings_path, count)?;
+        pnp::restart_vdd_device()
     }
 
+    /// Updates `<gpu><friendlyname>` in `vdd_settings.xml` and restarts the PnP device safely.
     pub fn set_gpu(&self, friendly_name: &str) -> Result<(), VddError> {
-        let _ = pipe::send_command(&PipeCommand::SetGpu(friendly_name.to_string()), false)?;
-        Ok(())
+        let _ = xml::set_gpu_in_file(&self.settings_path, friendly_name)?;
+        pnp::restart_vdd_device()
     }
 
+    /// Detects the best real physical GPU (excluding virtual adapters like GameViewer) and binds
+    /// it in `vdd_settings.xml` (restarting the device if the XML changed).
+    pub fn ensure_physical_gpu_bound(&self, restart_if_changed: bool) -> Result<Option<String>, VddError> {
+        let Some(best) = gpu::best_physical_gpu() else {
+            return Ok(None);
+        };
+        let cur = std::fs::read_to_string(&self.settings_path)
+            .ok()
+            .and_then(|s| xml::parse_gpu_friendly_name(&s));
+        let needs_update = match cur.as_deref() {
+            None => true,
+            Some(s) => {
+                let lower = s.to_ascii_lowercase();
+                lower.is_empty()
+                    || lower == "default"
+                    || lower.contains("virtual")
+                    || lower.contains("gameviewer")
+            }
+        };
+        if needs_update {
+            let changed = xml::set_gpu_in_file(&self.settings_path, &best.friendly_name)?;
+            if changed && restart_if_changed {
+                pnp::restart_vdd_device()?;
+            }
+        }
+        Ok(Some(best.friendly_name))
+    }
+
+    /// Safely restarts the `Virtual Display Driver` PnP device to reload `vdd_settings.xml`.
     pub fn reload_driver(&self) -> Result<(), VddError> {
-        let _ = pipe::send_command(&PipeCommand::ReloadDriver, false)?;
-        Ok(())
+        pnp::restart_vdd_device()
+    }
+
+    /// Sets the DPI scale percentage (`100..=400`, snapped to valid Windows steps) on the first
+    /// active Virtual-Display-Driver monitor without logging off.
+    pub fn set_dpi(&self, target_percent: u32) -> Result<(String, u32), VddError> {
+        let vdd = display::list_vdd_displays()
+            .into_iter()
+            .next()
+            .ok_or(VddError::NoVirtualDisplay)?;
+        let applied = dpi::set_dpi_percent(&vdd.device_name, target_percent)?;
+        Ok((vdd.device_name, applied))
+    }
+
+    /// Sets the DPI scale percentage on a specific GDI display device name.
+    pub fn set_dpi_for_device(&self, device_name: &str, target_percent: u32) -> Result<u32, VddError> {
+        dpi::set_dpi_percent(device_name, target_percent)
     }
 
     pub fn ensure_headless_display(
@@ -212,15 +280,17 @@ impl VddController {
             if existing.width != initial_mode.width || existing.height != initial_mode.height {
                 let _ = self.set_resolution_for_device(&device_name, initial_mode);
             }
+            let prev_dpi = dpi::get_dpi_percent(&device_name).ok();
             return Ok(VirtualDisplaySessionGuard {
                 controller: self.clone(),
                 device_name,
                 created_by_session: false,
                 previous_mode: prev,
+                previous_dpi_percent: prev_dpi,
             });
         }
 
-        let _ = self.ping()?;
+        let _ = self.ensure_physical_gpu_bound(false);
         let _ = xml::ensure_resolution_in_file(&self.settings_path, initial_mode)?;
         self.set_display_count(1)?;
 
@@ -234,6 +304,7 @@ impl VddController {
             device_name: vdd.device_name,
             created_by_session: true,
             previous_mode: None,
+            previous_dpi_percent: None,
         })
     }
 

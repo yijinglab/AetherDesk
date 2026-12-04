@@ -1,0 +1,1071 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 9fc76f8..1be854f 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -73,6 +73,7 @@ arboard = { version = "3.4", default-features = false }
+ 
+ # Windows 10/11 Native Platform Bindings (DXGI / D3D11 / MediaFoundation / SendInput / DPAPI)
+ windows = { version = "0.58", features = [
++    "Win32_Devices_Display",
+     "Win32_Foundation",
+     "Win32_Graphics_Direct3D",
+     "Win32_Graphics_Direct3D11",
+diff --git a/apps/aether-cli/src/main.rs b/apps/aether-cli/src/main.rs
+index efbfe90..5a35611 100644
+--- a/apps/aether-cli/src/main.rs
++++ b/apps/aether-cli/src/main.rs
+@@ -78,7 +78,11 @@ enum VddAction {
+     },
+     /// Pin the virtual display driver to a specific GPU friendly name
+     SetGpu { name: String },
+-    /// Send RELOAD_DRIVER over the MttVDD named pipe
++    /// Automatically detect the best physical GPU (excluding virtual adapters) and bind it in XML
++    AutoGpu,
++    /// Change the active virtual display DPI scale (100..=400, no logoff required)
++    SetDpi { percent: u32 },
++    /// Safely restart the Virtual Display Driver PnP device to reload vdd_settings.xml
+     Reload,
+ }
+ 
+@@ -195,6 +199,14 @@ fn main() -> anyhow::Result<()> {
+                         st.settings_exists
+                     );
+                     println!("Configured Count  : {:?}", st.configured_count);
++                    println!("Configured GPU    : {:?}", st.configured_gpu);
++                    if let Some(gpu) = &st.detected_physical_gpu {
++                        println!(
++                            "Detected Best GPU : {} ({} MiB VRAM)",
++                            gpu.friendly_name,
++                            gpu.dedicated_vram_bytes / (1024 * 1024)
++                        );
++                    }
+                     if st.active_displays.is_empty() {
+                         println!("Active Displays   : none");
+                     } else {
+@@ -225,11 +237,21 @@ fn main() -> anyhow::Result<()> {
+                 }
+                 VddAction::SetGpu { name } => {
+                     vdd.set_gpu(&name)?;
+-                    println!("Assigned virtual display GPU to \"{name}\"");
++                    println!("Assigned virtual display GPU to \"{name}\" and restarted device");
++                }
++                VddAction::AutoGpu => {
++                    match vdd.ensure_physical_gpu_bound(true)? {
++                        Some(name) => println!("Bound virtual display to physical GPU \"{name}\""),
++                        None => println!("No physical AMD/Intel/NVIDIA GPU detected via DXGI"),
++                    }
++                }
++                VddAction::SetDpi { percent } => {
++                    let (dev, applied) = vdd.set_dpi(percent)?;
++                    println!("Virtual display {dev} DPI set to {applied}%");
+                 }
+                 VddAction::Reload => {
+                     vdd.reload_driver()?;
+-                    println!("Sent RELOAD_DRIVER to MttVDD");
++                    println!("Restarted Virtual Display Driver PnP device");
+                 }
+             }
+             Ok(())
+diff --git a/apps/aether-desktop/src/presenter.rs b/apps/aether-desktop/src/presenter.rs
+index 74df280..7371b08 100644
+--- a/apps/aether-desktop/src/presenter.rs
++++ b/apps/aether-desktop/src/presenter.rs
+@@ -103,6 +103,8 @@ struct SharedEncoderState {
+     max_output: (u32, u32),
+     /// Pending virtual display resolution request (`SetVirtualDisplayMode` or client Auto match).
+     pending_vdd_mode: Option<VddResolution>,
++    /// Pending virtual display DPI percentage (`Some(0)` = auto, `Some(100..=400)` = manual).
++    pending_vdd_dpi: Option<u16>,
+ }
+ 
+ /// Capacity-1 overwrite slot decoupling DXGI screen capture from network congestion.
+@@ -171,6 +173,7 @@ pub async fn serve_authenticated_peer(
+         hevc: false,
+         max_output: DEFAULT_MAX_OUTPUT,
+         pending_vdd_mode: None,
++        pending_vdd_dpi: None,
+     }));
+ 
+     let active_monitor = Arc::new(AtomicU32::new(0));
+@@ -420,6 +423,10 @@ pub async fn serve_authenticated_peer(
+                     tracing::info!("viewer requested virtual display mode {mode}");
+                     cfg_ctrl.lock().pending_vdd_mode = Some(mode);
+                 }
++                ControlMessage::SetVirtualDisplayDpi { dpi_percent } => {
++                    tracing::info!("viewer requested virtual display DPI {dpi_percent}%");
++                    cfg_ctrl.lock().pending_vdd_dpi = Some(dpi_percent);
++                }
+                 ControlMessage::ClipboardText { text } => {
+                     if let Some(bridge) = &clipboard {
+                         bridge.apply_remote(text);
+@@ -740,9 +747,14 @@ pub async fn serve_authenticated_peer(
+         let mut consecutive_poll_errors: u32 = 0;
+ 
+         while !stop_cap.load(Ordering::Relaxed) && conn_cap.close_reason().is_none() {
+-            let (switch_mon, req_vdd_mode) = {
++            let (switch_mon, req_vdd_mode, req_vdd_dpi, viewer_max_w) = {
+                 let mut g = cfg_cap.lock();
+-                (g.switch_monitor.take(), g.pending_vdd_mode.take())
++                (
++                    g.switch_monitor.take(),
++                    g.pending_vdd_mode.take(),
++                    g.pending_vdd_dpi.take(),
++                    g.max_output.0,
++                )
+             };
+             if let Some(mode) = req_vdd_mode {
+                 let cur_dims = capturer.dimensions();
+@@ -783,6 +795,32 @@ pub async fn serve_authenticated_peer(
+                     }
+                 }
+             }
++            if let Some(dpi_req) = req_vdd_dpi {
++                let target_pct = if dpi_req == 0 {
++                    let host_w = capturer.dimensions().0;
++                    let client_w = if viewer_max_w < 65_535 { viewer_max_w } else { host_w };
++                    aether_vdd::dpi::compute_auto_dpi_percent(host_w, client_w)
++                } else {
++                    aether_vdd::dpi::snap_dpi_percent(u32::from(dpi_req))
++                };
++                let dpi_res = if let Some(ref guard) = _vdd_guard {
++                    vdd_ctrl
++                        .set_dpi_for_device(&guard.device_name, target_pct)
++                        .map(|applied| (guard.device_name.clone(), applied))
++                } else {
++                    vdd_ctrl.set_dpi(target_pct)
++                };
++                match dpi_res {
++                    Ok((_, applied)) => {
++                        let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
++                            text: format!("Virtual display DPI set to {applied}%"),
++                        });
++                    }
++                    Err(err) => {
++                        tracing::warn!("VDD DPI change to {target_pct}% failed: {err}");
++                    }
++                }
++            }
+             if let Some(mon_idx) = switch_mon {
+                 let total = DesktopCapturer::monitor_count().max(1);
+                 let target = mon_idx % total;
+diff --git a/crates/aether-proto/src/lib.rs b/crates/aether-proto/src/lib.rs
+index 0c7caae..a32aa71 100644
+--- a/crates/aether-proto/src/lib.rs
++++ b/crates/aether-proto/src/lib.rs
+@@ -364,6 +364,12 @@ pub enum ControlMessage {
+         height: u32,
+         refresh_hz: u16,
+     },
++    /// Viewer requests the Host's virtual display to apply a DPI scale percentage (`100..=400`,
++    /// or `0` to auto-compute from host width / client viewport width). Appended last to preserve
++    /// bincode variant discriminants.
++    SetVirtualDisplayDpi {
++        dpi_percent: u16,
++    },
+ }
+ 
+ impl ControlMessage {
+diff --git a/crates/aether-vdd/src/dpi.rs b/crates/aether-vdd/src/dpi.rs
+new file mode 100644
+index 0000000..cdb60d8
+--- /dev/null
++++ b/crates/aether-vdd/src/dpi.rs
+@@ -0,0 +1,241 @@
++//! Instant, no-logoff per-monitor DPI scaling via Windows `DisplayConfigGetDeviceInfo` (-3)
++//! and `DisplayConfigSetDeviceInfo` (-4), plus automatic host/client scale computation.
++
++use crate::VddError;
++
++/// Standard Windows DPI scale percentage steps.
++pub const DPI_SCALE_STEPS: &[u32] = &[100, 125, 150, 175, 200, 225, 250, 300, 350, 400];
++
++/// Snaps an arbitrary percentage to the nearest valid Windows DPI step (`100..=400`).
++pub fn snap_dpi_percent(percent: u32) -> u32 {
++    let clamped = percent.clamp(100, 400);
++    *DPI_SCALE_STEPS
++        .iter()
++        .min_by_key(|&&step| step.abs_diff(clamped))
++        .unwrap_or(&100)
++}
++
++/// Computes the ideal host DPI scale percentage when streaming a host display of `host_width`
++/// physical pixels into a client viewport of `client_logical_width` pixels.
++///
++/// Example: `3840` (4K host) -> `1920` (1080p client) => `200%`.
++pub fn compute_auto_dpi_percent(host_width: u32, client_logical_width: u32) -> u32 {
++    if host_width == 0 || client_logical_width == 0 {
++        return 100;
++    }
++    let raw = ((host_width as f64 / client_logical_width as f64) * 100.0).round() as u32;
++    snap_dpi_percent(raw)
++}
++
++/// Computes the Windows relative DPI scale value (`i32`) for `target_percent` given the
++/// `min_scale_rel` returned by `DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE (-3)`.
++///
++/// In Windows' undocumented DPI API, `min_scale_rel` is the negative offset from the OS
++/// recommended scale down to 100% (`DPI_SCALE_STEPS[0]`), so `recommended_idx = (-min_scale_rel)`.
++pub fn target_percent_to_relative_scale(
++    target_percent: u32,
++    min_scale_rel: i32,
++    max_scale_rel: i32,
++) -> i32 {
++    let snapped = snap_dpi_percent(target_percent);
++    let target_idx = DPI_SCALE_STEPS
++        .iter()
++        .position(|&s| s == snapped)
++        .unwrap_or(0) as i32;
++    let recommended_idx = -min_scale_rel;
++    let rel = target_idx - recommended_idx;
++    rel.clamp(min_scale_rel, max_scale_rel)
++}
++
++/// Converts `(min_scale_rel, cur_scale_rel)` back to a human-readable DPI percentage.
++pub fn relative_scale_to_percent(min_scale_rel: i32, cur_scale_rel: i32) -> u32 {
++    let idx = (cur_scale_rel - min_scale_rel).max(0) as usize;
++    DPI_SCALE_STEPS
++        .get(idx)
++        .copied()
++        .unwrap_or(*DPI_SCALE_STEPS.last().unwrap_or(&100))
++}
++
++#[cfg(target_os = "windows")]
++mod win_dpi {
++    use super::*;
++    use windows::Win32::Devices::Display::{
++        DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes,
++        QueryDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
++        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
++        DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
++    };
++    use windows::Win32::Foundation::{ERROR_SUCCESS, LUID};
++
++    const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
++    const DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE: i32 = -4;
++
++    #[repr(C)]
++    struct DisplayConfigSourceDpiScaleGet {
++        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
++        min_scale_rel: i32,
++        cur_scale_rel: i32,
++        max_scale_rel: i32,
++    }
++
++    #[repr(C)]
++    struct DisplayConfigSourceDpiScaleSet {
++        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
++        scale_rel: i32,
++    }
++
++    fn find_source_id_for_device(device_name: &str) -> Result<(LUID, u32), VddError> {
++        unsafe {
++            let mut path_count = 0u32;
++            let mut mode_count = 0u32;
++            if GetDisplayConfigBufferSizes(
++                QDC_ONLY_ACTIVE_PATHS,
++                &mut path_count,
++                &mut mode_count,
++            ) != ERROR_SUCCESS
++            {
++                return Err(VddError::DpiFailed(
++                    "GetDisplayConfigBufferSizes failed".into(),
++                ));
++            }
++            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
++            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
++            if QueryDisplayConfig(
++                QDC_ONLY_ACTIVE_PATHS,
++                &mut path_count,
++                paths.as_mut_ptr(),
++                &mut mode_count,
++                modes.as_mut_ptr(),
++                None,
++            ) != ERROR_SUCCESS
++            {
++                return Err(VddError::DpiFailed("QueryDisplayConfig failed".into()));
++            }
++            paths.truncate(path_count as usize);
++
++            for path in &paths {
++                let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
++                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
++                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
++                        size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
++                        adapterId: path.sourceInfo.adapterId,
++                        id: path.sourceInfo.id,
++                    },
++                    ..Default::default()
++                };
++                if DisplayConfigGetDeviceInfo(&mut src_name.header) == 0 {
++                    let len = src_name
++                        .viewGdiDeviceName
++                        .iter()
++                        .position(|&c| c == 0)
++                        .unwrap_or(src_name.viewGdiDeviceName.len());
++                    let gdi = String::from_utf16_lossy(&src_name.viewGdiDeviceName[..len]);
++                    if gdi.eq_ignore_ascii_case(device_name) {
++                        return Ok((path.sourceInfo.adapterId, path.sourceInfo.id));
++                    }
++                }
++            }
++        }
++        Err(VddError::DpiFailed(format!(
++            "active DisplayConfig source not found for {device_name}"
++        )))
++    }
++
++    fn query_dpi_scale(adapter_id: LUID, source_id: u32) -> Result<(i32, i32, i32), VddError> {
++        let mut req = DisplayConfigSourceDpiScaleGet {
++            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
++                r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE),
++                size: std::mem::size_of::<DisplayConfigSourceDpiScaleGet>() as u32,
++                adapterId: adapter_id,
++                id: source_id,
++            },
++            min_scale_rel: 0,
++            cur_scale_rel: 0,
++            max_scale_rel: 0,
++        };
++        let rc = unsafe { DisplayConfigGetDeviceInfo(&mut req.header) };
++        if rc != 0 {
++            return Err(VddError::DpiFailed(format!(
++                "DisplayConfigGetDeviceInfo(GET_DPI_SCALE) returned {rc}"
++            )));
++        }
++        Ok((req.min_scale_rel, req.cur_scale_rel, req.max_scale_rel))
++    }
++
++    pub fn get_dpi_percent(device_name: &str) -> Result<u32, VddError> {
++        let (adapter_id, source_id) = find_source_id_for_device(device_name)?;
++        let (min_rel, cur_rel, _) = query_dpi_scale(adapter_id, source_id)?;
++        Ok(relative_scale_to_percent(min_rel, cur_rel))
++    }
++
++    pub fn set_dpi_percent(device_name: &str, target_percent: u32) -> Result<u32, VddError> {
++        let (adapter_id, source_id) = find_source_id_for_device(device_name)?;
++        let (min_rel, _, max_rel) = query_dpi_scale(adapter_id, source_id)?;
++        let scale_rel = target_percent_to_relative_scale(target_percent, min_rel, max_rel);
++        let req = DisplayConfigSourceDpiScaleSet {
++            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
++                r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE),
++                size: std::mem::size_of::<DisplayConfigSourceDpiScaleSet>() as u32,
++                adapterId: adapter_id,
++                id: source_id,
++            },
++            scale_rel,
++        };
++        let rc = unsafe { DisplayConfigSetDeviceInfo(&req.header) };
++        if rc != 0 {
++            return Err(VddError::DpiFailed(format!(
++                "DisplayConfigSetDeviceInfo(SET_DPI_SCALE) returned {rc}"
++            )));
++        }
++        Ok(relative_scale_to_percent(min_rel, scale_rel))
++    }
++}
++
++/// Reads the current DPI scale percentage (e.g. `100`, `150`, `200`) for `device_name`.
++pub fn get_dpi_percent(device_name: &str) -> Result<u32, VddError> {
++    #[cfg(target_os = "windows")]
++    {
++        win_dpi::get_dpi_percent(device_name)
++    }
++    #[cfg(not(target_os = "windows"))]
++    {
++        let _ = device_name;
++        Err(VddError::UnsupportedPlatform)
++    }
++}
++
++/// Applies a new DPI scale percentage (snapped to Windows' valid step table) without logging off.
++pub fn set_dpi_percent(device_name: &str, target_percent: u32) -> Result<u32, VddError> {
++    #[cfg(target_os = "windows")]
++    {
++        win_dpi::set_dpi_percent(device_name, target_percent)
++    }
++    #[cfg(not(target_os = "windows"))]
++    {
++        let _ = (device_name, target_percent);
++        Err(VddError::UnsupportedPlatform)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn snaps_and_computes_auto_dpi() {
++        assert_eq!(compute_auto_dpi_percent(3840, 1920), 200);
++        assert_eq!(compute_auto_dpi_percent(2560, 1920), 125);
++        assert_eq!(compute_auto_dpi_percent(1920, 1920), 100);
++        assert_eq!(snap_dpi_percent(160), 150);
++        assert_eq!(snap_dpi_percent(500), 400);
++    }
++
++    #[test]
++    fn converts_relative_dpi_scale_accurately() {
++        // Suppose Windows recommends 150% (index 2): min_rel = -2 (100%), max_rel = 4 (300%).
++        assert_eq!(target_percent_to_relative_scale(100, -2, 4), -2);
++        assert_eq!(target_percent_to_relative_scale(150, -2, 4), 0);
++        assert_eq!(target_percent_to_relative_scale(200, -2, 4), 2);
++        assert_eq!(relative_scale_to_percent(-2, 2), 200);
++    }
++}
+diff --git a/crates/aether-vdd/src/gpu.rs b/crates/aether-vdd/src/gpu.rs
+new file mode 100644
+index 0000000..5c5f57b
+--- /dev/null
++++ b/crates/aether-vdd/src/gpu.rs
+@@ -0,0 +1,144 @@
++//! DXGI physical GPU enumeration to bind Virtual-Display-Driver to a real hardware GPU
++//! (filtering out Microsoft Basic Render Driver, GameViewer, and other virtual display adapters).
++
++/// Hardware GPU PCI Vendor IDs.
++pub const VENDOR_AMD: u32 = 0x1002;
++pub const VENDOR_NVIDIA: u32 = 0x10DE;
++pub const VENDOR_INTEL: u32 = 0x8086;
++
++/// Metadata for a candidate hardware GPU adapter discovered via DXGI.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct PhysicalGpuInfo {
++    pub friendly_name: String,
++    pub vendor_id: u32,
++    pub dedicated_vram_bytes: u64,
++}
++
++/// Returns `true` if a DXGI adapter looks like a real AMD/Intel/NVIDIA hardware GPU
++/// rather than a software or virtual display adapter (such as GameViewer or MttVDD).
++pub fn is_real_hardware_gpu(description: &str, vendor_id: u32, is_software: bool) -> bool {
++    if is_software {
++        return false;
++    }
++    if !matches!(vendor_id, VENDOR_AMD | VENDOR_NVIDIA | VENDOR_INTEL) {
++        return false;
++    }
++    let lower = description.to_ascii_lowercase();
++    if lower.is_empty()
++        || lower.contains("virtual")
++        || lower.contains("gameviewer")
++        || lower.contains("mttvdd")
++        || lower.contains("vdd by mtt")
++        || lower.contains("iddcx")
++        || lower.contains("microsoft basic")
++        || lower.contains("parsec")
++        || lower.contains("sudovda")
++    {
++        return false;
++    }
++    true
++}
++
++/// Selects the best physical GPU from a list (preferring largest dedicated VRAM).
++pub fn pick_best_physical_gpu(mut gpus: Vec<PhysicalGpuInfo>) -> Option<PhysicalGpuInfo> {
++    gpus.sort_by(|a, b| b.dedicated_vram_bytes.cmp(&a.dedicated_vram_bytes));
++    gpus.into_iter().next()
++}
++
++/// Enumerates real physical GPUs via DXGI (`IDXGIFactory1::EnumAdapters1`).
++#[cfg(target_os = "windows")]
++pub fn list_physical_gpus() -> Vec<PhysicalGpuInfo> {
++    use windows::Win32::Graphics::Dxgi::{
++        CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
++    };
++
++    let mut out = Vec::new();
++    unsafe {
++        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
++            return out;
++        };
++        let mut idx = 0u32;
++        loop {
++            let adapter = match factory.EnumAdapters1(idx) {
++                Ok(a) => a,
++                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
++                Err(_) => break,
++            };
++            idx += 1;
++
++            let Ok(desc) = adapter.GetDesc1() else {
++                continue;
++            };
++            let len = desc
++                .Description
++                .iter()
++                .position(|&c| c == 0)
++                .unwrap_or(desc.Description.len());
++            let name = String::from_utf16_lossy(&desc.Description[..len]).trim().to_string();
++            let is_sw = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
++
++            if is_real_hardware_gpu(&name, desc.VendorId, is_sw) {
++                out.push(PhysicalGpuInfo {
++                    friendly_name: name,
++                    vendor_id: desc.VendorId,
++                    dedicated_vram_bytes: desc.DedicatedVideoMemory as u64,
++                });
++            }
++        }
++    }
++    out
++}
++
++#[cfg(not(target_os = "windows"))]
++pub fn list_physical_gpus() -> Vec<PhysicalGpuInfo> {
++    Vec::new()
++}
++
++/// Returns the best detected physical hardware GPU (largest dedicated VRAM), if any.
++pub fn best_physical_gpu() -> Option<PhysicalGpuInfo> {
++    pick_best_physical_gpu(list_physical_gpus())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn filters_virtual_and_picks_discrete_gpu() {
++        assert!(!is_real_hardware_gpu(
++            "GameViewer Virtual Display Adapter",
++            VENDOR_AMD,
++            false
++        ));
++        assert!(!is_real_hardware_gpu(
++            "Virtual Display Driver",
++            VENDOR_INTEL,
++            false
++        ));
++        assert!(!is_real_hardware_gpu(
++            "Microsoft Basic Render Driver",
++            0x1414,
++            true
++        ));
++        assert!(is_real_hardware_gpu(
++            "Radeon (TM) RX 480 Graphics",
++            VENDOR_AMD,
++            false
++        ));
++
++        let best = pick_best_physical_gpu(vec![
++            PhysicalGpuInfo {
++                friendly_name: "Intel(R) UHD Graphics 630".into(),
++                vendor_id: VENDOR_INTEL,
++                dedicated_vram_bytes: 128 * 1024 * 1024,
++            },
++            PhysicalGpuInfo {
++                friendly_name: "Radeon (TM) RX 480 Graphics".into(),
++                vendor_id: VENDOR_AMD,
++                dedicated_vram_bytes: 8 * 1024 * 1024 * 1024,
++            },
++        ])
++        .unwrap();
++        assert_eq!(best.friendly_name, "Radeon (TM) RX 480 Graphics");
++    }
++}
+diff --git a/crates/aether-vdd/src/lib.rs b/crates/aether-vdd/src/lib.rs
+index fc5c1d2..050f4e8 100644
+--- a/crates/aether-vdd/src/lib.rs
++++ b/crates/aether-vdd/src/lib.rs
+@@ -1,10 +1,14 @@
+ //! High-level Rust controller for [VirtualDrivers/Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (`MttVDD`).
+ 
+ pub mod display;
++pub mod dpi;
++pub mod gpu;
+ pub mod pipe;
++pub mod pnp;
+ pub mod xml;
+ 
+ pub use display::VddDisplayInfo;
++pub use gpu::PhysicalGpuInfo;
+ pub use pipe::{PipeCommand, VDD_PIPE_NAME};
+ 
+ use std::{
+@@ -96,6 +100,10 @@ pub enum VddError {
+     NoVirtualDisplay,
+     #[error("Failed to apply display mode: {0}")]
+     DisplayModeFailed(String),
++    #[error("Windows PnP device control failed (requires Administrator): {0}")]
++    PnpControl(String),
++    #[error("Failed to query or apply display DPI: {0}")]
++    DpiFailed(String),
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -104,6 +112,8 @@ pub struct VddStatus {
+     pub settings_path: PathBuf,
+     pub settings_exists: bool,
+     pub configured_count: Option<u32>,
++    pub configured_gpu: Option<String>,
++    pub detected_physical_gpu: Option<PhysicalGpuInfo>,
+     pub active_displays: Vec<VddDisplayInfo>,
+ }
+ 
+@@ -112,6 +122,7 @@ pub struct VirtualDisplaySessionGuard {
+     pub device_name: String,
+     created_by_session: bool,
+     previous_mode: Option<VddResolution>,
++    previous_dpi_percent: Option<u32>,
+ }
+ 
+ impl VirtualDisplaySessionGuard {
+@@ -130,12 +141,19 @@ impl Drop for VirtualDisplaySessionGuard {
+             if let Err(err) = self.controller.set_display_count(0) {
+                 tracing::warn!("failed to tear down virtual display on session end: {err}");
+             }
+-        } else if let Some(prev) = self.previous_mode {
+-            tracing::info!(
+-                "restoring virtual display {} to {prev}",
+-                self.device_name
+-            );
+-            let _ = display::apply_display_mode(&self.device_name, prev);
++        } else {
++            if let Some(prev) = self.previous_mode {
++                tracing::info!("restoring virtual display {} to {prev}", self.device_name);
++                let _ = display::apply_display_mode(&self.device_name, prev);
++            }
++            if let Some(prev_dpi) = self.previous_dpi_percent {
++                tracing::info!(
++                    "restoring virtual display {} DPI to {}%",
++                    self.device_name,
++                    prev_dpi
++                );
++                let _ = dpi::set_dpi_percent(&self.device_name, prev_dpi);
++            }
+         }
+     }
+ }
+@@ -167,9 +185,10 @@ impl VddController {
+             .map(|reply| reply.contains("PONG"))
+             .unwrap_or(false);
+         let settings_exists = self.settings_path.exists();
+-        let configured_count = std::fs::read_to_string(&self.settings_path)
+-            .ok()
+-            .and_then(|s| xml::parse_monitor_count(&s));
++        let xml_raw = std::fs::read_to_string(&self.settings_path).ok();
++        let configured_count = xml_raw.as_deref().and_then(xml::parse_monitor_count);
++        let configured_gpu = xml_raw.as_deref().and_then(xml::parse_gpu_friendly_name);
++        let detected_physical_gpu = gpu::best_physical_gpu();
+         let active_displays = display::list_vdd_displays();
+ 
+         VddStatus {
+@@ -177,6 +196,8 @@ impl VddController {
+             settings_path: self.settings_path.clone(),
+             settings_exists,
+             configured_count,
++            configured_gpu,
++            detected_physical_gpu,
+             active_displays,
+         }
+     }
+@@ -186,19 +207,66 @@ impl VddController {
+         Ok(reply.contains("PONG"))
+     }
+ 
++    /// Updates `<monitors><count>` in `vdd_settings.xml` and restarts the PnP device safely
++    /// (avoiding upstream `MttVDD` pipe `ReloadDriver(hPipe)` UMDF Code 43 crashes).
+     pub fn set_display_count(&self, count: u32) -> Result<(), VddError> {
+-        let _ = pipe::send_command(&PipeCommand::SetDisplayCount(count), false)?;
+-        Ok(())
++        xml::set_monitor_count_in_file(&self.settings_path, count)?;
++        pnp::restart_vdd_device()
+     }
+ 
++    /// Updates `<gpu><friendlyname>` in `vdd_settings.xml` and restarts the PnP device safely.
+     pub fn set_gpu(&self, friendly_name: &str) -> Result<(), VddError> {
+-        let _ = pipe::send_command(&PipeCommand::SetGpu(friendly_name.to_string()), false)?;
+-        Ok(())
++        let _ = xml::set_gpu_in_file(&self.settings_path, friendly_name)?;
++        pnp::restart_vdd_device()
+     }
+ 
++    /// Detects the best real physical GPU (excluding virtual adapters like GameViewer) and binds
++    /// it in `vdd_settings.xml` (restarting the device if the XML changed).
++    pub fn ensure_physical_gpu_bound(&self, restart_if_changed: bool) -> Result<Option<String>, VddError> {
++        let Some(best) = gpu::best_physical_gpu() else {
++            return Ok(None);
++        };
++        let cur = std::fs::read_to_string(&self.settings_path)
++            .ok()
++            .and_then(|s| xml::parse_gpu_friendly_name(&s));
++        let needs_update = match cur.as_deref() {
++            None => true,
++            Some(s) => {
++                let lower = s.to_ascii_lowercase();
++                lower.is_empty()
++                    || lower == "default"
++                    || lower.contains("virtual")
++                    || lower.contains("gameviewer")
++            }
++        };
++        if needs_update {
++            let changed = xml::set_gpu_in_file(&self.settings_path, &best.friendly_name)?;
++            if changed && restart_if_changed {
++                pnp::restart_vdd_device()?;
++            }
++        }
++        Ok(Some(best.friendly_name))
++    }
++
++    /// Safely restarts the `Virtual Display Driver` PnP device to reload `vdd_settings.xml`.
+     pub fn reload_driver(&self) -> Result<(), VddError> {
+-        let _ = pipe::send_command(&PipeCommand::ReloadDriver, false)?;
+-        Ok(())
++        pnp::restart_vdd_device()
++    }
++
++    /// Sets the DPI scale percentage (`100..=400`, snapped to valid Windows steps) on the first
++    /// active Virtual-Display-Driver monitor without logging off.
++    pub fn set_dpi(&self, target_percent: u32) -> Result<(String, u32), VddError> {
++        let vdd = display::list_vdd_displays()
++            .into_iter()
++            .next()
++            .ok_or(VddError::NoVirtualDisplay)?;
++        let applied = dpi::set_dpi_percent(&vdd.device_name, target_percent)?;
++        Ok((vdd.device_name, applied))
++    }
++
++    /// Sets the DPI scale percentage on a specific GDI display device name.
++    pub fn set_dpi_for_device(&self, device_name: &str, target_percent: u32) -> Result<u32, VddError> {
++        dpi::set_dpi_percent(device_name, target_percent)
+     }
+ 
+     pub fn ensure_headless_display(
+@@ -212,15 +280,17 @@ impl VddController {
+             if existing.width != initial_mode.width || existing.height != initial_mode.height {
+                 let _ = self.set_resolution_for_device(&device_name, initial_mode);
+             }
++            let prev_dpi = dpi::get_dpi_percent(&device_name).ok();
+             return Ok(VirtualDisplaySessionGuard {
+                 controller: self.clone(),
+                 device_name,
+                 created_by_session: false,
+                 previous_mode: prev,
++                previous_dpi_percent: prev_dpi,
+             });
+         }
+ 
+-        let _ = self.ping()?;
++        let _ = self.ensure_physical_gpu_bound(false);
+         let _ = xml::ensure_resolution_in_file(&self.settings_path, initial_mode)?;
+         self.set_display_count(1)?;
+ 
+@@ -234,6 +304,7 @@ impl VddController {
+             device_name: vdd.device_name,
+             created_by_session: true,
+             previous_mode: None,
++            previous_dpi_percent: None,
+         })
+     }
+ 
+diff --git a/crates/aether-vdd/src/pnp.rs b/crates/aether-vdd/src/pnp.rs
+new file mode 100644
+index 0000000..5746ad1
+--- /dev/null
++++ b/crates/aether-vdd/src/pnp.rs
+@@ -0,0 +1,141 @@
++//! Safe Windows PnP device restart for `VirtualDrivers/Virtual-Display-Driver` (`MttVDD`).
++//!
++//! Upstream `MttVDD/Driver.cpp::ReloadDriver(HANDLE hPipe)` mistakenly passes the Win32 named
++//! pipe `HANDLE` into `WdfObjectGet_IndirectDeviceContextWrapper(hPipe)`, which crashes
++//! `WUDFHost.exe` and leaves the virtual display adapter in Device Manager Code 43.
++//!
++//! Instead of sending pipe commands that invoke `ReloadDriver`, we edit `vdd_settings.xml`
++//! directly and restart/enable/disable the display device via Windows' built-in `pnputil.exe`.
++
++use crate::VddError;
++
++/// Parses `pnputil /enum-devices /class Display` output and returns the first Instance ID
++/// matching `Virtual Display Driver` / `MttVDD`.
++pub fn parse_vdd_instance_id(output: &str) -> Option<String> {
++    let mut current_id: Option<String> = None;
++
++    for raw_line in output.lines() {
++        let line = raw_line.trim();
++        if line.is_empty() {
++            current_id = None;
++            continue;
++        }
++        if let Some((key, val)) = line.split_once(':') {
++            let val = val.trim();
++            let key_lower = key.to_ascii_lowercase();
++            if key_lower.contains("instance id") || key.contains("实例 ID") || key.contains("实例ID")
++            {
++                current_id = Some(val.to_string());
++                continue;
++            }
++            let val_lower = val.to_ascii_lowercase();
++            if current_id.is_some()
++                && (val_lower.contains("virtual display driver")
++                    || val_lower.contains("mttvdd")
++                    || val_lower.contains("vdd by mtt"))
++            {
++                return current_id;
++            }
++        }
++    }
++    None
++}
++
++#[cfg(target_os = "windows")]
++pub fn find_vdd_instance_id() -> Result<String, VddError> {
++    use std::os::windows::process::CommandExt;
++    use std::process::Command;
++
++    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
++    let out = Command::new("pnputil")
++        .args(["/enum-devices", "/class", "Display"])
++        .creation_flags(CREATE_NO_WINDOW)
++        .output()
++        .map_err(|e| VddError::PnpControl(format!("failed to run pnputil: {e}")))?;
++
++    let stdout = String::from_utf8_lossy(&out.stdout);
++    parse_vdd_instance_id(&stdout).ok_or_else(|| {
++        VddError::PnpControl(
++            "Virtual Display Driver device not found in Display class (install MttVDD first)".into(),
++        )
++    })
++}
++
++#[cfg(not(target_os = "windows"))]
++pub fn find_vdd_instance_id() -> Result<String, VddError> {
++    Err(VddError::UnsupportedPlatform)
++}
++
++#[cfg(target_os = "windows")]
++pub fn restart_vdd_device() -> Result<(), VddError> {
++    use std::os::windows::process::CommandExt;
++    use std::process::Command;
++
++    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
++    let instance_id = find_vdd_instance_id()?;
++
++    let restart = Command::new("pnputil")
++        .args(["/restart-device", &instance_id])
++        .creation_flags(CREATE_NO_WINDOW)
++        .output()
++        .map_err(|e| VddError::PnpControl(format!("pnputil /restart-device failed: {e}")))?;
++    if restart.status.success() {
++        return Ok(());
++    }
++
++    let _ = Command::new("pnputil")
++        .args(["/disable-device", &instance_id])
++        .creation_flags(CREATE_NO_WINDOW)
++        .output();
++    std::thread::sleep(std::time::Duration::from_millis(250));
++    let enable = Command::new("pnputil")
++        .args(["/enable-device", &instance_id])
++        .creation_flags(CREATE_NO_WINDOW)
++        .output()
++        .map_err(|e| VddError::PnpControl(format!("pnputil /enable-device failed: {e}")))?;
++    if enable.status.success() {
++        Ok(())
++    } else {
++        Err(VddError::PnpControl(format!(
++            "pnputil /enable-device {} failed: {}",
++            instance_id,
++            String::from_utf8_lossy(&enable.stdout).trim()
++        )))
++    }
++}
++
++#[cfg(not(target_os = "windows"))]
++pub fn restart_vdd_device() -> Result<(), VddError> {
++    Err(VddError::UnsupportedPlatform)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parses_english_and_chinese_pnputil_output() {
++        let en = r#"
++Microsoft PnP Utility
++
++Instance ID:                PCI\VEN_1002&DEV_67DF\4&1234
++Device Description:         Radeon (TM) RX 480 Graphics
++Class Name:                 Display
++
++Instance ID:                ROOT\DISPLAY\0001
++Device Description:         Virtual Display Driver
++Class Name:                 Display
++Status:                     Problem (Code 43)
++"#;
++        assert_eq!(parse_vdd_instance_id(en).as_deref(), Some(r"ROOT\DISPLAY\0001"));
++
++        let zh = r#"
++Microsoft PnP 实用程序
++
++实例 ID:                ROOT\DISPLAY\0002
++设备描述:               Virtual Display Driver
++类名:                   Display
++"#;
++        assert_eq!(parse_vdd_instance_id(zh).as_deref(), Some(r"ROOT\DISPLAY\0002"));
++    }
++}
+diff --git a/crates/aether-vdd/src/xml.rs b/crates/aether-vdd/src/xml.rs
+index b4c45e9..7b430db 100644
+--- a/crates/aether-vdd/src/xml.rs
++++ b/crates/aether-vdd/src/xml.rs
+@@ -133,22 +133,57 @@ pub fn default_vdd_settings_xml(count: u32, gpu_name: &str, initial: VddResoluti
+             <height>720</height>
+             <refresh_rate>60</refresh_rate>
+         </resolution>
++        <resolution>
++            <width>1366</width>
++            <height>768</height>
++            <refresh_rate>60</refresh_rate>
++        </resolution>
++        <resolution>
++            <width>1600</width>
++            <height>900</height>
++            <refresh_rate>60</refresh_rate>
++        </resolution>
+         <resolution>
+             <width>1920</width>
+             <height>1080</height>
+             <refresh_rate>60</refresh_rate>
+         </resolution>
++        <resolution>
++            <width>1920</width>
++            <height>1200</height>
++            <refresh_rate>60</refresh_rate>
++        </resolution>
+         <resolution>
+             <width>2560</width>
+             <height>1440</height>
+             <refresh_rate>60</refresh_rate>
+         </resolution>
++        <resolution>
++            <width>2560</width>
++            <height>1600</height>
++            <refresh_rate>60</refresh_rate>
++        </resolution>
++        <resolution>
++            <width>2880</width>
++            <height>1800</height>
++            <refresh_rate>60</refresh_rate>
++        </resolution>
++        <resolution>
++            <width>3440</width>
++            <height>1440</height>
++            <refresh_rate>60</refresh_rate>
++        </resolution>
+         <resolution>
+             <width>3840</width>
+             <height>2160</height>
+             <refresh_rate>60</refresh_rate>
+         </resolution>
+     </resolutions>
++    <iddcx>
++        <D3D12SwapChain>false</D3D12SwapChain>
++        <VirtualI2c>false</VirtualI2c>
++        <StaticDesktopReencodeFrameCount>0</StaticDesktopReencodeFrameCount>
++    </iddcx>
+     <logging>
+         <SendLogsThroughPipe>true</SendLogsThroughPipe>
+         <logging>false</logging>
+@@ -194,6 +229,101 @@ pub fn ensure_resolution_in_file(path: &Path, mode: VddResolution) -> Result<boo
+     Ok(changed)
+ }
+ 
++
++/// Parses `<gpu>...<friendlyname>...</friendlyname>...</gpu>` from `vdd_settings.xml`.
++pub fn parse_gpu_friendly_name(xml: &str) -> Option<String> {
++    let gpu_start = xml.find("<gpu>")?;
++    let gpu_end = xml[gpu_start..].find("</gpu>")? + gpu_start;
++    let block = &xml[gpu_start..gpu_end];
++    let open = block.find("<friendlyname>")? + "<friendlyname>".len();
++    let close = block[open..].find("</friendlyname>")? + open;
++    Some(block[open..close].trim().to_string())
++}
++
++/// Updates `<friendlyname>...</friendlyname>` inside `<gpu>...</gpu>`.
++pub fn set_gpu_friendly_name(xml: &str, friendly_name: &str) -> Result<String, VddError> {
++    let gpu_start = xml
++        .find("<gpu>")
++        .ok_or_else(|| VddError::XmlFormat("missing <gpu> section".into()))?;
++    let gpu_end = xml[gpu_start..]
++        .find("</gpu>")
++        .map(|off| gpu_start + off)
++        .ok_or_else(|| VddError::XmlFormat("missing </gpu> closing tag".into()))?;
++    let block = &xml[gpu_start..gpu_end];
++    let open_rel = block
++        .find("<friendlyname>")
++        .ok_or_else(|| VddError::XmlFormat("missing <friendlyname> inside <gpu>".into()))?;
++    let close_rel = block[open_rel..]
++        .find("</friendlyname>")
++        .map(|off| open_rel + off)
++        .ok_or_else(|| VddError::XmlFormat("missing </friendlyname> inside <gpu>".into()))?;
++
++    let val_start = gpu_start + open_rel + "<friendlyname>".len();
++    let val_end = gpu_start + close_rel;
++    let mut out = String::with_capacity(xml.len() + friendly_name.len());
++    out.push_str(&xml[..val_start]);
++    out.push_str(friendly_name);
++    out.push_str(&xml[val_end..]);
++    Ok(out)
++}
++
++/// Disables `<D3D12SwapChain>true</D3D12SwapChain>` if present (improves stability on older GPUs).
++pub fn disable_d3d12_swapchain(xml: &str) -> (String, bool) {
++    if xml.contains("<D3D12SwapChain>true</D3D12SwapChain>") {
++        (
++            xml.replace(
++                "<D3D12SwapChain>true</D3D12SwapChain>",
++                "<D3D12SwapChain>false</D3D12SwapChain>",
++            ),
++            true,
++        )
++    } else {
++        (xml.to_string(), false)
++    }
++}
++
++/// Writes `<monitors><count>N</count></monitors>` directly to `path`.
++pub fn set_monitor_count_in_file(path: &Path, count: u32) -> Result<(), VddError> {
++    if !path.exists() {
++        if let Some(parent) = path.parent() {
++            std::fs::create_dir_all(parent)?;
++        }
++        let xml = default_vdd_settings_xml(count, "default", VddResolution::clamped(1920, 1080, 60));
++        std::fs::write(path, xml)?;
++        return Ok(());
++    }
++    let existing = std::fs::read_to_string(path)?;
++    let updated = set_monitor_count(&existing, count)?;
++    std::fs::write(path, updated)?;
++    Ok(())
++}
++
++/// Writes `<gpu><friendlyname>...</friendlyname></gpu>` (and disables D3D12SwapChain if enabled).
++pub fn set_gpu_in_file(path: &Path, friendly_name: &str) -> Result<bool, VddError> {
++    if !path.exists() {
++        if let Some(parent) = path.parent() {
++            std::fs::create_dir_all(parent)?;
++        }
++        let xml = default_vdd_settings_xml(1, friendly_name, VddResolution::clamped(1920, 1080, 60));
++        std::fs::write(path, xml)?;
++        return Ok(true);
++    }
++    let existing = std::fs::read_to_string(path)?;
++    let cur = parse_gpu_friendly_name(&existing);
++    let mut updated = if cur.as_deref() != Some(friendly_name) {
++        set_gpu_friendly_name(&existing, friendly_name)?
++    } else {
++        existing.clone()
++    };
++    let (updated2, d3d_changed) = disable_d3d12_swapchain(&updated);
++    updated = updated2;
++    let changed = updated != existing || d3d_changed;
++    if changed {
++        std::fs::write(path, updated)?;
++    }
++    Ok(changed)
++}
++
+ fn parse_global_refresh_rates(xml: &str) -> Vec<u32> {
+     let mut rates = Vec::new();
+     let Some(start) = xml.find("<global>") else {
