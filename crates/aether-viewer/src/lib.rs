@@ -235,7 +235,6 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     let title = format!("AetherDesk - {short_label}");
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let shutdown_net = shutdown_flag.clone();
-}
 
     let proxy_net = proxy.clone();
     let latest_net = latest_frame.clone();
