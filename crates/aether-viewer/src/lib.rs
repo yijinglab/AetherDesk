@@ -99,7 +99,12 @@ pub fn stream_control_messages(
     let auto_bitrate = bitrate_mbps == 0;
     let init_fps = if auto_fps { 30 } else { fps };
     let base_kbps = if auto_bitrate {
-        plan.bitrate_kbps.clamp(8_000, 25_000)
+        let h264_target = plan.bitrate_kbps.clamp(8_000, 25_000);
+        if hevc {
+            aether_codec::rate_plan::hevc_target_bitrate_kbps(h264_target)
+        } else {
+            h264_target
+        }
     } else {
         bitrate_mbps.clamp(1, 1000).saturating_mul(1_000)
     };

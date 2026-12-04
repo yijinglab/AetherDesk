@@ -10,6 +10,22 @@
 //! * [`NvencProfile::Safe`]: the previous conservative CBR configuration, used if the driver
 //!   rejects the quality profile at encoder initialization.
 
+/// Scales an H.264 target bitrate down to an equivalent-quality H.265/HEVC budget (~35% savings),
+/// lowering both WAN bandwidth usage and QUIC datagram serialization latency.
+pub fn hevc_target_bitrate_kbps(h264_kbps: u32) -> u32 {
+    ((u64::from(h264_kbps) * 65) / 100)
+        .max(1_500)
+        .min(u64::from(h264_kbps)) as u32
+}
+
+/// Computes the Media Foundation peak bitrate (`CODECAPI_AVEncCommonMaxBitRate`).
+/// HEVC uses a tighter 1.4x peak ceiling (vs 2.0x for H.264) to avoid oversized burst frames
+/// that inflate QUIC queuing delay on high-res 2K/4K virtual displays.
+pub fn mf_peak_bitrate_bps(bitrate_bps: u32, is_hevc: bool) -> u32 {
+    let mult_num = if is_hevc { 14 } else { 20 };
+    ((u64::from(bitrate_bps) * mult_num) / 10).min(u64::from(u32::MAX)) as u32
+}
+
 /// Whether a Media Foundation H.264 encoder's friendly name identifies an AMD (VCE/VCN) MFT.
 pub fn is_amd_mft(friendly_name: &str) -> bool {
     let lower = friendly_name.to_ascii_lowercase();
@@ -197,6 +213,14 @@ mod tests {
 
     const W: u32 = 3840;
     const H: u32 = 2160;
+
+    #[test]
+    fn test_hevc_bitrate_savings_and_tighter_peak() {
+        assert_eq!(hevc_target_bitrate_kbps(10_000), 6_500);
+        assert_eq!(hevc_target_bitrate_kbps(2_000), 1_500);
+        assert_eq!(mf_peak_bitrate_bps(10_000_000, true), 14_000_000);
+        assert_eq!(mf_peak_bitrate_bps(10_000_000, false), 20_000_000);
+    }
 
     #[test]
     fn test_amd_mft_gets_peak_constrained_vbr_and_others_keep_low_delay() {

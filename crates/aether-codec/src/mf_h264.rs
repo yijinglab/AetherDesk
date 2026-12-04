@@ -8,7 +8,7 @@
 //! 2. **CPU NV12 fallback (`encode_nv12`)**: feeds system-memory `NV12` buffers when no D3D11
 //!    device is supplied or when a hybrid-GPU system encodes on a separate adapter.
 
-use crate::rate_plan::{choose_mf_rate_control, MfRateControl};
+use crate::rate_plan::{choose_mf_rate_control, mf_peak_bitrate_bps, MfRateControl};
 use crate::VideoCodec;
 use std::{
     collections::VecDeque,
@@ -264,7 +264,7 @@ impl MfH264Encoder {
                 }
             }
 
-            Err(format!("no usable hardware H.264 encoder: {}", errors.join("; ")))
+            Err(format!("no usable hardware {} encoder: {}", codec.label(), errors.join("; ")))
         }
     }
 
@@ -390,7 +390,7 @@ impl MfH264Encoder {
         };
 
         let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(u64::from(u32::MAX)) as u32;
-        let max_bitrate_bps = (u64::from(bitrate_kbps) * 2_000).min(u64::from(u32::MAX)) as u32;
+        let max_bitrate_bps = mf_peak_bitrate_bps(bitrate_bps, codec == VideoCodec::Hevc);
         let vbv_bytes = compute_vbv_bytes(width, height, bitrate_bps, fps);
         let codec_api: Option<ICodecAPI> = transform.cast().ok();
         let requested_rc = choose_mf_rate_control(
@@ -448,10 +448,16 @@ impl MfH264Encoder {
                 }
             }
             VideoCodec::Hevc => {
-                out_type
-                    .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32)
-                    .map_err(|e| hr_err("MF_MT_MPEG2_PROFILE", e))?;
-                set_ok = transform.SetOutputType(0, &out_type, 0).is_ok();
+                let _ = out_type
+                    .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32);
+                if transform.SetOutputType(0, &out_type, 0).is_ok() {
+                    set_ok = true;
+                } else {
+                    // Some AMD (VCE/VCN) and Intel QSV HEVC MFTs reject an explicit
+                    // MF_MT_MPEG2_PROFILE attribute before SetOutputType; strip and retry.
+                    let _ = out_type.DeleteItem(&MF_MT_MPEG2_PROFILE);
+                    set_ok = transform.SetOutputType(0, &out_type, 0).is_ok();
+                }
             }
         }
         if !set_ok {
@@ -597,7 +603,8 @@ impl MfH264Encoder {
         let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
         let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
         let _ = api.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &VARIANT::from(1u32));
-        let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(300u32));
+        let gop_frames = if codec == VideoCodec::Hevc { 600u32 } else { 300u32 };
+        let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(gop_frames));
         if codec == VideoCodec::H264 {
             let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
         }
@@ -691,7 +698,7 @@ impl MfH264Encoder {
     /// Changes the target bitrate without re-creating the encoder (where the driver supports it).
     pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> bool {
         let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(u64::from(u32::MAX)) as u32;
-        let max_bitrate_bps = (u64::from(bitrate_kbps) * 2_000).min(u64::from(u32::MAX)) as u32;
+        let max_bitrate_bps = mf_peak_bitrate_bps(bitrate_bps, self.codec == VideoCodec::Hevc);
         let vbv_bytes = compute_vbv_bytes(self.width, self.height, bitrate_bps, self.fps);
         let Some(api) = &self.codec_api else {
             return false;

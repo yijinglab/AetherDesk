@@ -26,8 +26,11 @@ use windows::{
         Media::MediaFoundation::{
             ICodecAPI, IMF2DBuffer, IMF2DBuffer2, IMFDXGIBuffer, IMFDXGIDeviceManager,
             IMFMediaBuffer, IMFSample, IMFTransform, MF2DBuffer_LockFlags_Read,
-            MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-            CLSID_MSH264DecoderMFT, CLSID_MSH265DecoderMFT, CODECAPI_AVLowLatencyMode,
+            IMFActivate, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
+            MFCreateSample, MFTEnumEx, CLSID_MSH264DecoderMFT, CLSID_MSH265DecoderMFT,
+            CODECAPI_AVLowLatencyMode, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ASYNCMFT,
+            MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+            MFT_REGISTER_TYPE_INFO,
             MFMediaType_Video, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
             MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
             MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
@@ -81,6 +84,54 @@ pub struct MfH264Decoder {
 unsafe impl Send for MfH264Decoder {}
 
 impl MfH264Decoder {
+    unsafe fn open_fallback_hevc_decoder() -> Result<IMFTransform, String> {
+        use windows::Win32::System::Com::CoTaskMemFree;
+        let input = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_HEVC,
+        };
+        let output = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_NV12,
+        };
+        let flags = MFT_ENUM_FLAG_HARDWARE
+            | MFT_ENUM_FLAG_SYNCMFT
+            | MFT_ENUM_FLAG_ASYNCMFT
+            | MFT_ENUM_FLAG_SORTANDFILTER;
+        let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count = 0u32;
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            flags,
+            Some(&input as *const _),
+            Some(&output as *const _),
+            &mut list,
+            &mut count,
+        )
+        .map_err(|e| hr_err("MFTEnumEx(HEVC decoder)", e))?;
+        if list.is_null() || count == 0 {
+            if !list.is_null() {
+                CoTaskMemFree(Some(list as *const _));
+            }
+            return Err("no registered HEVC decoder MFT found".into());
+        }
+        let slots = std::slice::from_raw_parts_mut(list, count as usize);
+        let mut activates = Vec::with_capacity(count as usize);
+        for s in slots.iter_mut() {
+            if let Some(a) = s.take() {
+                activates.push(a);
+            }
+        }
+        CoTaskMemFree(Some(list as *const _));
+        for act in activates {
+            if let Ok(t) = act.ActivateObject::<IMFTransform>() {
+                return Ok(t);
+            }
+            let _ = act.ShutdownObject();
+        }
+        Err("registered HEVC decoder MFTs failed to activate".into())
+    }
+
     /// Whether the Microsoft HEVC decoder MFT can be created (requires the HEVC Video Extension
     /// on some Windows editions). Cached for the process lifetime.
     pub fn hevc_available() -> bool {
@@ -104,8 +155,26 @@ impl MfH264Decoder {
                 VideoCodec::H264 => &CLSID_MSH264DecoderMFT,
                 VideoCodec::Hevc => &CLSID_MSH265DecoderMFT,
             };
-            let transform: IMFTransform = CoCreateInstance(clsid, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| hr_err(&format!("create Microsoft {} decoder", codec.label()), e))?;
+            let transform: IMFTransform = match CoCreateInstance(clsid, None, CLSCTX_INPROC_SERVER)
+            {
+                Ok(t) => t,
+                Err(ms_err) if codec == VideoCodec::Hevc => {
+                    // Fallback when Microsoft Store "HEVC Video Extensions" is not installed:
+                    // probe any OEM/GPU-registered hardware HEVC decoder MFT.
+                    Self::open_fallback_hevc_decoder().map_err(|fb_err| {
+                        format!(
+                            "{}; fallback MFT: {fb_err}",
+                            hr_err("create Microsoft HEVC decoder", ms_err)
+                        )
+                    })?
+                }
+                Err(e) => {
+                    return Err(hr_err(
+                        &format!("create Microsoft {} decoder", codec.label()),
+                        e,
+                    ));
+                }
+            };
             let attrs = transform
                 .GetAttributes()
                 .map_err(|e| hr_err("GetAttributes", e))?;
