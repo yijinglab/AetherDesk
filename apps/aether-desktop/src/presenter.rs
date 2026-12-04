@@ -774,6 +774,7 @@ pub async fn serve_authenticated_peer(
                     match res {
                         Ok(dev_name) => {
                             last_applied_vdd_mode = Some(mode);
+                            std::thread::sleep(Duration::from_millis(250));
                             let target_idx =
                                 DesktopCapturer::find_monitor_index_by_device_name(&dev_name)
                                     .unwrap_or_else(|| mon_cap.load(Ordering::Relaxed));

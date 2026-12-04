@@ -1,0 +1,110 @@
+diff --git a/apps/aether-desktop/src/presenter.rs b/apps/aether-desktop/src/presenter.rs
+index 7371b08..83c9d49 100644
+--- a/apps/aether-desktop/src/presenter.rs
++++ b/apps/aether-desktop/src/presenter.rs
+@@ -774,6 +774,7 @@ pub async fn serve_authenticated_peer(
+                     match res {
+                         Ok(dev_name) => {
+                             last_applied_vdd_mode = Some(mode);
++                            std::thread::sleep(Duration::from_millis(250));
+                             let target_idx =
+                                 DesktopCapturer::find_monitor_index_by_device_name(&dev_name)
+                                     .unwrap_or_else(|| mon_cap.load(Ordering::Relaxed));
+diff --git a/crates/aether-capture/src/win_dxgi.rs b/crates/aether-capture/src/win_dxgi.rs
+index ad45d2a..c170b08 100644
+--- a/crates/aether-capture/src/win_dxgi.rs
++++ b/crates/aether-capture/src/win_dxgi.rs
+@@ -187,6 +187,7 @@ pub struct DxgiCapturer {
+     epoch: Instant,
+     pointer_buf: Vec<u8>,
+     last_hotspot: (i32, i32),
++    consecutive_reacquires: u32,
+ }
+ 
+ impl DxgiCapturer {
+@@ -212,6 +213,7 @@ impl DxgiCapturer {
+             epoch: Instant::now(),
+             pointer_buf: Vec::with_capacity(16 * 1024),
+             last_hotspot: (0, 0),
++            consecutive_reacquires: 0,
+         })
+     }
+ 
+@@ -366,6 +368,27 @@ impl DxgiCapturer {
+         }
+     }
+ 
++    /// Re-attaches the DXGI capture thread to the active Windows input desktop (handles
++    /// UAC, Winlogon, and virtual display mode switches where `AcquireNextFrame` otherwise
++    /// loops on `DXGI_ERROR_ACCESS_LOST`).
++    fn rebind_thread_to_input_desktop() {
++        #[link(name = "user32")]
++        extern "system" {
++            fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
++            fn SetThreadDesktop(h_desktop: isize) -> i32;
++            fn CloseDesktop(h_desktop: isize) -> i32;
++        }
++        const DESKTOP_READOBJECTS: u32 = 0x0001;
++        const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
++        unsafe {
++            let hdesk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS | DESKTOP_SWITCHDESKTOP);
++            if hdesk != 0 {
++                let _ = SetThreadDesktop(hdesk);
++                let _ = CloseDesktop(hdesk);
++            }
++        }
++    }
++
+     fn is_transient_dupl_error(code: HRESULT) -> bool {
+         code == E_ACCESSDENIED_HR
+             || code == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE_HR
+@@ -460,6 +483,7 @@ impl DxgiCapturer {
+         self.has_captured_initial = false;
+         self.last_hotspot = (0, 0);
+ 
++        Self::rebind_thread_to_input_desktop();
+         match Self::init_pipeline(self.monitor_index) {
+             Ok((device, context, dupl, adapter_luid, width, height, desktop_rect)) => {
+                 self.device = device;
+@@ -497,8 +521,11 @@ impl DxgiCapturer {
+             let mut resource_opt: Option<IDXGIResource> = None;
+ 
+             match dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource_opt) {
+-                Ok(()) => {}
++                Ok(()) => {
++                    self.consecutive_reacquires = 0;
++                }
+                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
++                    self.consecutive_reacquires = 0;
+                     return Ok(CaptureTick {
+                         frame: None,
+                         cursor: None,
+@@ -508,7 +535,27 @@ impl DxgiCapturer {
+                     if e.code() == DXGI_ERROR_ACCESS_LOST
+                         || e.code() == DXGI_ERROR_INVALID_CALL_HR =>
+                 {
+-                    self.reacquire_duplication_same_device()?;
++                    self.consecutive_reacquires = self.consecutive_reacquires.saturating_add(1);
++                    let attempt = self.consecutive_reacquires;
++                    if attempt <= 3 || attempt % 20 == 0 {
++                        tracing::warn!(
++                            "DXGI AcquireNextFrame failed ({:?}, consecutive={attempt}); recovering...",
++                            e.code()
++                        );
++                    }
++                    // Drop the stale duplication handle BEFORE re-acquiring or rebuilding.
++                    drop(dupl);
++                    Self::rebind_thread_to_input_desktop();
++                    if attempt <= 2 {
++                        std::thread::sleep(Duration::from_millis(50));
++                        self.reacquire_duplication_same_device()?;
++                    } else {
++                        // Escalate to a full D3D11Device + IDXGIFactory1 rebuild so IddCx virtual
++                        // display mode switches never get stuck in a 1.5ms same-device reacquire loop.
++                        let backoff_ms = (attempt.min(10) as u64) * 80;
++                        std::thread::sleep(Duration::from_millis(backoff_ms));
++                        self.rebuild_device_pipeline()?;
++                    }
+                     return Ok(CaptureTick {
+                         frame: None,
+                         cursor: None,
