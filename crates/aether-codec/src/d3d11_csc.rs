@@ -340,7 +340,7 @@ impl D3d11VideoConverter {
         self.pool_cursor = self.pool_cursor.wrapping_add(1);
         let src_key = src_tex.as_raw() as usize;
 
-        unsafe {
+        let out_tex = unsafe {
             let _lock = D3d11LockGuard::acquire(self.multithread.as_ref());
             if self.nv12_pool[slot_idx].is_none() {
                 let pair = Self::create_nv12_surface_and_view(
@@ -403,7 +403,8 @@ impl D3d11VideoConverter {
 
             // Submit the blit command buffer before an external engine (NVENC / AMF / QSV) reads `out_tex`.
             self.context.Flush();
-        }
+            out_tex
+        };
         self.last_output = Some(out_tex.clone());
         Ok(out_tex)
     }
