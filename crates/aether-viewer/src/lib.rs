@@ -819,7 +819,7 @@ async fn run_viewer_streams(
         decay_interval.tick().await;
         let mut gap_flush_deadline: Option<tokio::time::Instant> = None;
 
-        let push_reassembled = |assembled: aether_media::ReassembledFrame, now_us: u32, reassembler: &mut FrameReassembler| {
+        let mut push_reassembled = |assembled: aether_media::ReassembledFrame, now_us: u32, reassembler: &mut FrameReassembler| {
             if assembled.is_keyframe {
                 rx_kf_dgram.fetch_add(1, Ordering::Relaxed);
             }
