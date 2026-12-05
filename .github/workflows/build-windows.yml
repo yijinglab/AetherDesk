@@ -147,22 +147,21 @@ jobs:
           rustup toolchain install nightly --profile minimal --component rust-src
           rustup default stable
 
-      - name: Install llvm, clang, libelf-dev and musl-tools
+      - name: Install musl-tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang llvm libelf-dev pkg-config musl-tools
+          sudo apt-get install -y --no-install-recommends pkg-config musl-tools
 
-      - name: Restore Rust cache (including bpf-linker)
+      - name: Install prebuilt bpf-linker (static musl, no system libLLVM required)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: bpf-linker
+
+      - name: Restore Rust cache
         uses: Swatinem/rust-cache@v2
         with:
           key: linux-relay-xdp
           cache-on-failure: true
-
-      - name: Install bpf-linker
-        run: |
-          if ! command -v bpf-linker >/dev/null 2>&1; then
-            cargo install bpf-linker --locked
-          fi
 
       - name: Build Aya XDP eBPF bytecode and static musl aether-relay-xdp-linux-x64
         run: |
