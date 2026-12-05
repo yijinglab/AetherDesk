@@ -477,6 +477,11 @@ impl UdpRelayTable {
             .store((self.routes.len() / 2) as u64, Ordering::Relaxed);
     }
 
+    /// Returns the peer direction's `session_id` for a registered session half.
+    pub fn peer_session_id(&self, session_id: u64) -> Option<u64> {
+        self.routes.get(&session_id).map(|e| e.peer_session_id)
+    }
+
     /// Renews a session pair's TTL by `ttl` from now. Returns `true` if found.
     pub fn renew_session(&self, session_id: u64, ttl: Option<Duration>) -> bool {
         let Some(entry) = self.routes.get(&session_id) else {
@@ -1162,4 +1167,29 @@ mod tests {
 
         server.shutdown();
     }
+    #[test]
+    fn ebpf_common_siphash24_matches_userspace_for_all_lengths() {
+        let secret = [
+            0x01u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+            0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+        ];
+        let k0 = u64::from_le_bytes(secret[0..8].try_into().unwrap());
+        let k1 = u64::from_le_bytes(secret[8..16].try_into().unwrap());
+        let session_id = 0x1122_3344_5566_7788u64;
+        let seq = 0x99aa_bbcc_ddee_ff01u64;
+
+        let full_payload: Vec<u8> = (0u8..40).map(|i| i.wrapping_mul(37).wrapping_add(13)).collect();
+        for len in 0..=full_payload.len() {
+            let payload = &full_payload[..len];
+            let expected = compute_packet_mac(&secret, session_id, seq, payload);
+            let mut prefix = [0u8; 16];
+            let plen = payload.len().min(16);
+            prefix[..plen].copy_from_slice(&payload[..plen]);
+            let actual = aether_ebpf_common::siphash24_header_and_prefix(
+                k0, k1, session_id, seq, &prefix, plen,
+            );
+            assert_eq!(actual, expected, "SipHash-2-4 mismatch at payload len={len}");
+        }
+    }
+
 }

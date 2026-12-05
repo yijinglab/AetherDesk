@@ -5,6 +5,7 @@ members = [
     "crates/aether-crypto",
     "crates/aether-media",
     "crates/aether-signal",
+    "crates/aether-ebpf-common",
     "crates/aether-relay",
     "crates/aether-net",
     "crates/aether-capture",
@@ -17,6 +18,7 @@ members = [
     "apps/aether-desktop",
     "apps/aether-cli",
 ]
+exclude = ["crates/aether-ebpf"]
 
 [workspace.package]
 version = "0.2.30"

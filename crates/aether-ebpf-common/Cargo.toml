@@ -1,0 +1,13 @@
+[package]
+name = "aether-ebpf-common"
+version = "0.2.30"
+edition = "2021"
+license = "MIT"
+description = "Shared no_std ABI types and verifier-safe SipHash-2-4 between AetherDesk XDP eBPF and userspace aether-relay"
+
+[features]
+default = []
+user = ["dep:aya"]
+
+[dependencies]
+aya = { version = "0.13", optional = true }

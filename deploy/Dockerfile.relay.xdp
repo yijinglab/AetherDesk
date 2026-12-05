@@ -1,0 +1,38 @@
+# deploy/Dockerfile.relay.xdp
+# 纯 Rust Aya eBPF/XDP 内核驱动层零拷贝转发镜像（支持 Native DRV_MODE -> Generic SKB_MODE -> 用户态 recvmmsg 三级自动降级）
+# 在仓库根目录执行：docker build -f deploy/Dockerfile.relay.xdp -t aether-relay:xdp .
+FROM rust:1.85-bookworm AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        clang \
+        llvm \
+        libelf-dev \
+        pkg-config \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup toolchain install nightly --profile minimal --component rust-src \
+    && cargo install bpf-linker --locked
+
+WORKDIR /src
+COPY . .
+
+# Step 1: 编译内核态 Aya XDP eBPF 字节码 (bpfel-unknown-none)
+RUN cargo +nightly build \
+        --manifest-path crates/aether-ebpf/Cargo.toml \
+        --target bpfel-unknown-none \
+        -Z build-std=core \
+        --release
+
+# Step 2: 编译用户态 aether-relay（内嵌 eBPF 字节码 + Fat-LTO + 原生指令集）
+ARG TARGET_CPU=native
+RUN AETHER_EBPF_OBJ=/src/crates/aether-ebpf/target/bpfel-unknown-none/release/aether-ebpf \
+    RUSTFLAGS="-C target-cpu=${TARGET_CPU}" \
+    cargo build --profile release-relay --features xdp -p aether-relay --bin aether-relay
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /src/target/release-relay/aether-relay /aether-relay
+EXPOSE 3340/tcp 3340/udp 3478/udp
+ENTRYPOINT ["/aether-relay"]
+CMD ["--http-bind", "0.0.0.0:3340", "--udp-relay-bind", "0.0.0.0:3478", "--xdp-iface", "auto"]

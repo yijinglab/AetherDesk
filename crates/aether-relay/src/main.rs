@@ -55,6 +55,10 @@ struct Args {
     /// Optional Bearer token required for POST/DELETE /udp/session control-plane calls
     #[arg(long, env = "AETHER_RELAY_CONTROL_TOKEN")]
     udp_control_token: Option<String>,
+
+    /// Optional Linux network interface for Aya eBPF/XDP zero-copy forwarding ("eth0", "auto", or omit to disable)
+    #[arg(long, env = "AETHER_RELAY_XDP_IFACE")]
+    xdp_iface: Option<String>,
 }
 
 async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
@@ -97,6 +101,7 @@ async fn main() -> anyhow::Result<()> {
         udp_sock_buf_mb: args.udp_sock_buf_mb,
         udp_session_mbps: args.udp_session_mbps,
         udp_control_token: args.udp_control_token,
+        xdp_iface: args.xdp_iface,
     };
 
     let server = RelayServer::spawn(cfg.clone()).await?;
@@ -121,6 +126,14 @@ async fn main() -> anyhow::Result<()> {
             server.udp_relay_workers(),
             cfg.udp_sock_buf_mb,
             cfg.udp_session_mbps,
+        );
+    }
+
+    if let Some((iface, mode)) = server.xdp_status() {
+        tracing::info!(
+            "AetherDesk XDP kernel data plane active on iface={} (mode={})",
+            iface,
+            mode,
         );
     }
 

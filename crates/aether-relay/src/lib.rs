@@ -1,6 +1,7 @@
 pub mod qad;
 pub mod socket;
 pub mod udp_relay;
+pub mod xdp_loader;
 pub mod ws;
 
 use anyhow::Context;
@@ -77,6 +78,8 @@ pub struct RelayServerConfig {
     pub udp_sock_buf_mb: usize,
     pub udp_session_mbps: u64,
     pub udp_control_token: Option<String>,
+    /// Optional network interface name (`"eth0"`, `"auto"`, or `None` to disable) for Aya XDP acceleration.
+    pub xdp_iface: Option<String>,
 }
 
 impl Default for RelayServerConfig {
@@ -94,6 +97,7 @@ impl Default for RelayServerConfig {
             udp_sock_buf_mb: 16,
             udp_session_mbps: udp_relay::DEFAULT_SESSION_RATE_MBPS,
             udp_control_token: None,
+            xdp_iface: None,
         }
     }
 }
@@ -315,6 +319,7 @@ struct ServerShared {
     udp_relay_port: Option<u16>,
     udp_relay_workers: usize,
     udp_relay_table: Option<Arc<udp_relay::UdpRelayTable>>,
+    xdp: Option<Arc<xdp_loader::XdpAccelerator>>,
 }
 
 /// Running handle to the zero-copy relay server.
@@ -360,6 +365,33 @@ impl RelayServer {
             None
         };
 
+        let xdp = match (
+            udp_relay.as_ref().map(|u| u.local_addr().port()),
+            config.xdp_iface.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            (Some(udp_port), Some(iface_spec)) => {
+                match xdp_loader::XdpAccelerator::try_attach(iface_spec, udp_port) {
+                    Ok(acc) => {
+                        tracing::info!(
+                            "AetherDesk Aya eBPF/XDP attached on '{}' (mode={}, udp_port={})",
+                            acc.iface(),
+                            acc.mode().as_str(),
+                            udp_port,
+                        );
+                        Some(Arc::new(acc))
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "AetherDesk Aya eBPF/XDP attach skipped on '{}' ({err:#}); falling back to user-space SO_REUSEPORT recvmmsg",
+                            iface_spec,
+                        );
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+
         let shared = ServerShared {
             config,
             registry: Arc::new(ClientRegistry::default()),
@@ -372,6 +404,7 @@ impl RelayServer {
             udp_relay_port: udp_relay.as_ref().map(|u| u.local_addr().port()),
             udp_relay_workers: udp_relay.as_ref().map_or(0, udp_relay::UdpRelayServer::worker_count),
             udp_relay_table: udp_relay.as_ref().map(|u| Arc::clone(u.table())),
+            xdp,
         };
 
         let task_shared = shared.clone();
@@ -410,6 +443,13 @@ impl RelayServer {
 
     pub fn udp_relay_table(&self) -> Option<&Arc<udp_relay::UdpRelayTable>> {
         self.shared.udp_relay_table.as_ref()
+    }
+
+    pub fn xdp_status(&self) -> Option<(&str, &str)> {
+        self.shared
+            .xdp
+            .as_ref()
+            .map(|x| (x.iface(), x.mode().as_str()))
     }
 
     pub fn stats(&self) -> &Arc<RelayStats> {
@@ -639,7 +679,13 @@ async fn handle_connection(
                 .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("id=")))
                 .and_then(|v| v.parse::<u64>().ok());
             if head.method == "DELETE" {
+                let peer_id = query_id.and_then(|id| table.peer_session_id(id));
                 let removed = query_id.is_some_and(|id| table.remove_session(id));
+                if removed {
+                    if let (Some(id), Some(xdp)) = (query_id, shared.xdp.as_ref()) {
+                        xdp.remove_session(id, peer_id);
+                    }
+                }
                 let body = format!(r#"{{"removed":{removed}}}"#);
                 let len_str = body.len().to_string();
                 ws::write_http_response(
@@ -655,7 +701,13 @@ async fn handle_connection(
                 )
                 .await?;
             } else if let Some(id) = query_id {
+                let peer_id = table.peer_session_id(id);
                 let renewed = table.renew_session(id, None);
+                if renewed {
+                    if let Some(xdp) = shared.xdp.as_ref() {
+                        xdp.renew_session(id, peer_id, udp_relay::DEFAULT_SESSION_TTL.as_secs());
+                    }
+                }
                 let body = format!(r#"{{"renewed":{renewed}}}"#);
                 let len_str = body.len().to_string();
                 ws::write_http_response(
@@ -672,6 +724,9 @@ async fn handle_connection(
                 .await?;
             } else {
                 let pair = table.allocate_session_pair(None, None);
+                if let Some(xdp) = shared.xdp.as_ref() {
+                    xdp.insert_session_pair(&pair);
+                }
                 let mut secret_hex = String::with_capacity(32);
                 for b in pair.secret {
                     use std::fmt::Write;
@@ -766,8 +821,22 @@ async fn handle_connection(
                         } else {
                             (0, 0, 0, 0, 0, 0)
                         };
+                    let (xdp_mode_json, xdp_iface_json, xdp_totals) =
+                        if let Some(xdp) = shared.xdp.as_ref() {
+                            (
+                                format!("\"{}\"", xdp.mode().as_str()),
+                                format!("\"{}\"", xdp.iface()),
+                                xdp.read_totals(),
+                            )
+                        } else {
+                            (
+                                "\"off\"".to_string(),
+                                "null".to_string(),
+                                aether_ebpf_common::XdpRelayCounters::default(),
+                            )
+                        };
                     let body = format!(
-                        "{{\"status\":\"ok\",\"mode\":\"zero-copy-passthrough\",\"active_clients\":{},\"packets_forwarded\":{},\"bytes_forwarded\":{},\"packets_dropped\":{},\"qad_connections\":{},\"qad_port\":{},\"qad_cert_blake3\":{},\"udp_relay_port\":{},\"udp_workers\":{},\"udp_active_sessions\":{},\"udp_packets_forwarded\":{},\"udp_bytes_forwarded\":{},\"udp_dropped_auth\":{},\"udp_dropped_replay\":{},\"udp_dropped_ratelimit\":{}}}",
+                        "{{\"status\":\"ok\",\"mode\":\"zero-copy-passthrough\",\"active_clients\":{},\"packets_forwarded\":{},\"bytes_forwarded\":{},\"packets_dropped\":{},\"qad_connections\":{},\"qad_port\":{},\"qad_cert_blake3\":{},\"udp_relay_port\":{},\"udp_workers\":{},\"udp_active_sessions\":{},\"udp_packets_forwarded\":{},\"udp_bytes_forwarded\":{},\"udp_dropped_auth\":{},\"udp_dropped_replay\":{},\"udp_dropped_ratelimit\":{},\"xdp_mode\":{},\"xdp_iface\":{},\"xdp_packets_forwarded\":{},\"xdp_bytes_forwarded\":{}}}",
                         shared.stats.active_clients.load(Ordering::Relaxed),
                         shared.stats.packets_forwarded.load(Ordering::Relaxed),
                         shared.stats.bytes_forwarded.load(Ordering::Relaxed),
@@ -778,11 +847,15 @@ async fn handle_connection(
                         udp_port_json,
                         shared.udp_relay_workers,
                         udp_sessions,
-                        udp_pkts,
-                        udp_bytes,
-                        udp_drop_auth,
-                        udp_drop_replay,
+                        udp_pkts.saturating_add(xdp_totals.packets_forwarded),
+                        udp_bytes.saturating_add(xdp_totals.bytes_forwarded),
+                        udp_drop_auth.saturating_add(xdp_totals.dropped_auth),
+                        udp_drop_replay.saturating_add(xdp_totals.dropped_replay),
                         udp_drop_rate,
+                        xdp_mode_json,
+                        xdp_iface_json,
+                        xdp_totals.packets_forwarded,
+                        xdp_totals.bytes_forwarded,
                     );
                     let len_str = body.len().to_string();
                     ws::write_http_response(

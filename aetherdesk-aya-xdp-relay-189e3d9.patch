@@ -1,0 +1,1385 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 0caaae3..10884e1 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -5,6 +5,7 @@ members = [
+     "crates/aether-crypto",
+     "crates/aether-media",
+     "crates/aether-signal",
++    "crates/aether-ebpf-common",
+     "crates/aether-relay",
+     "crates/aether-net",
+     "crates/aether-capture",
+@@ -17,6 +18,7 @@ members = [
+     "apps/aether-desktop",
+     "apps/aether-cli",
+ ]
++exclude = ["crates/aether-ebpf"]
+ 
+ [workspace.package]
+ version = "0.2.30"
+diff --git a/crates/aether-ebpf-common/Cargo.toml b/crates/aether-ebpf-common/Cargo.toml
+new file mode 100644
+index 0000000..4b0286d
+--- /dev/null
++++ b/crates/aether-ebpf-common/Cargo.toml
+@@ -0,0 +1,13 @@
++[package]
++name = "aether-ebpf-common"
++version = "0.2.30"
++edition = "2021"
++license = "MIT"
++description = "Shared no_std ABI types and verifier-safe SipHash-2-4 between AetherDesk XDP eBPF and userspace aether-relay"
++
++[features]
++default = []
++user = ["dep:aya"]
++
++[dependencies]
++aya = { version = "0.13", optional = true }
+diff --git a/crates/aether-ebpf-common/src/lib.rs b/crates/aether-ebpf-common/src/lib.rs
+new file mode 100644
+index 0000000..12fb739
+--- /dev/null
++++ b/crates/aether-ebpf-common/src/lib.rs
+@@ -0,0 +1,217 @@
++#![no_std]
++
++/// Fixed signed header length for AetherDesk raw UDP fast-path packets:
++/// `session_id (8B BE) || seq (8B BE) || siphash24_trunc (8B BE)`.
++pub const UDP_RELAY_HEADER_LEN: usize = 24;
++
++/// Number of leading payload bytes covered by the SipHash-2-4 MAC.
++pub const MAC_PAYLOAD_PREFIX_LEN: usize = 16;
++
++/// Maximum number of unidirectional session halves stored in the XDP BPF HashMap.
++/// Supports up to 8,192 simultaneous bidirectional relay sessions.
++pub const XDP_MAX_SESSIONS: u32 = 16_384;
++
++/// Default sliding session TTL in nanoseconds (60 seconds).
++pub const XDP_SESSION_TTL_NS: u64 = 60_000_000_000;
++
++/// Per-direction session state stored in the kernel `SESSION_MAP` (`HashMap<u64, XdpSessionEntry>`).
++///
++/// Layout is strictly 8-byte aligned with explicit trailing padding so `aya::Pod`
++/// has zero uninitialized padding bytes.
++#[repr(C)]
++#[derive(Clone, Copy, Debug)]
++pub struct XdpSessionEntry {
++    /// Peer direction's `session_id` key in `SESSION_MAP`.
++    pub peer_session_id: u64,
++    /// SipHash-2-4 key word 0 (`u64::from_le_bytes(secret[0..8])`).
++    pub k0: u64,
++    /// SipHash-2-4 key word 1 (`u64::from_le_bytes(secret[8..16])`).
++    pub k1: u64,
++    /// Kernel `CLOCK_MONOTONIC` expiry timestamp in nanoseconds (0 = no expiry).
++    pub expires_at_ns: u64,
++    /// Highest authenticated packet sequence number observed for this half.
++    pub max_seq: u64,
++    /// 64-packet sliding anti-replay bitmask relative to `max_seq`.
++    pub replay_mask: u64,
++    /// Learned sender IPv4 address in network byte order (0 = unknown).
++    pub src_ip_be: u32,
++    /// Learned sender UDP port in network byte order (0 = unknown).
++    pub src_port_be: u16,
++    /// Learned sender L2 source MAC (next-hop gateway MAC in cloud VPC).
++    pub src_mac: [u8; 6],
++    /// Local NIC L2 MAC observed as destination on ingress (used as L2 src on `XDP_TX`).
++    pub dst_mac: [u8; 6],
++    /// 1 once `src_ip_be`, `src_port_be`, `src_mac`, and `dst_mac` have been learned.
++    pub addr_learned: u8,
++    /// Explicit zero padding to 72-byte multiple of 8.
++    pub _pad: [u8; 5],
++}
++
++const _: () = assert!(core::mem::size_of::<XdpSessionEntry>() == 72);
++
++impl XdpSessionEntry {
++    #[inline(always)]
++    pub const fn new(peer_session_id: u64, secret: &[u8; 16], expires_at_ns: u64) -> Self {
++        let k0 = u64::from_le_bytes([
++            secret[0], secret[1], secret[2], secret[3], secret[4], secret[5], secret[6], secret[7],
++        ]);
++        let k1 = u64::from_le_bytes([
++            secret[8], secret[9], secret[10], secret[11], secret[12], secret[13], secret[14],
++            secret[15],
++        ]);
++        Self {
++            peer_session_id,
++            k0,
++            k1,
++            expires_at_ns,
++            max_seq: 0,
++            replay_mask: 0,
++            src_ip_be: 0,
++            src_port_be: 0,
++            src_mac: [0; 6],
++            dst_mac: [0; 6],
++            addr_learned: 0,
++            _pad: [0; 5],
++        }
++    }
++}
++
++/// Lock-free per-CPU counters stored in `STATS_MAP` (`PerCpuArray<XdpRelayCounters>`).
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub struct XdpRelayCounters {
++    pub packets_forwarded: u64,
++    pub bytes_forwarded: u64,
++    pub dropped_auth: u64,
++    pub dropped_replay: u64,
++    pub dropped_no_peer: u64,
++    pub dropped_expired: u64,
++}
++
++const _: () = assert!(core::mem::size_of::<XdpRelayCounters>() == 48);
++
++#[cfg(feature = "user")]
++unsafe impl aya::Pod for XdpSessionEntry {}
++
++#[cfg(feature = "user")]
++unsafe impl aya::Pod for XdpRelayCounters {}
++
++// ---------------------------------------------------------------------------
++// Loop-free, eBPF Verifier-safe SipHash-2-4 (bit-for-bit identical to udp_relay)
++// ---------------------------------------------------------------------------
++
++#[inline(always)]
++fn sip_round(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
++    *v0 = v0.wrapping_add(*v1);
++    *v1 = v1.rotate_left(13) ^ *v0;
++    *v0 = v0.rotate_left(32);
++    *v2 = v2.wrapping_add(*v3);
++    *v3 = v3.rotate_left(16) ^ *v2;
++    *v0 = v0.wrapping_add(*v3);
++    *v3 = v3.rotate_left(21) ^ *v0;
++    *v2 = v2.wrapping_add(*v1);
++    *v1 = v1.rotate_left(17) ^ *v2;
++    *v2 = v2.rotate_left(32);
++}
++
++#[inline(always)]
++fn sip_compress(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64, m: u64) {
++    *v3 ^= m;
++    sip_round(v0, v1, v2, v3);
++    sip_round(v0, v1, v2, v3);
++    *v0 ^= m;
++}
++
++#[inline(always)]
++fn pack_le_tail(bytes: &[u8; 8], len: usize) -> u64 {
++    let mut b = 0u64;
++    if len > 0 {
++        b |= bytes[0] as u64;
++    }
++    if len > 1 {
++        b |= (bytes[1] as u64) << 8;
++    }
++    if len > 2 {
++        b |= (bytes[2] as u64) << 16;
++    }
++    if len > 3 {
++        b |= (bytes[3] as u64) << 24;
++    }
++    if len > 4 {
++        b |= (bytes[4] as u64) << 32;
++    }
++    if len > 5 {
++        b |= (bytes[5] as u64) << 40;
++    }
++    if len > 6 {
++        b |= (bytes[6] as u64) << 48;
++    }
++    b
++}
++
++/// Computes the exact 8-byte truncated SipHash-2-4 MAC over
++/// `session_id (8B BE) || seq (8B BE) || prefix[..min(16, prefix_len)]`.
++///
++/// Fully unrolled with zero dynamic loops so the Linux eBPF Verifier accepts it
++/// in bounded instruction count.
++#[inline(always)]
++pub fn siphash24_header_and_prefix(
++    k0: u64,
++    k1: u64,
++    session_id: u64,
++    seq: u64,
++    prefix: &[u8; 16],
++    prefix_len: usize,
++) -> u64 {
++    let plen = if prefix_len > MAC_PAYLOAD_PREFIX_LEN {
++        MAC_PAYLOAD_PREFIX_LEN
++    } else {
++        prefix_len
++    };
++    let total_len = 16usize + plen;
++
++    let mut v0 = 0x736f_6d65_7073_6575u64 ^ k0;
++    let mut v1 = 0x646f_7261_6e64_6f6du64 ^ k1;
++    let mut v2 = 0x6c79_6765_6e65_7261u64 ^ k0;
++    let mut v3 = 0x7465_6462_7974_6573u64 ^ k1;
++
++    // Word 0: session_id in wire big-endian bytes, interpreted as little-endian u64.
++    let m0 = u64::from_le_bytes(session_id.to_be_bytes());
++    sip_compress(&mut v0, &mut v1, &mut v2, &mut v3, m0);
++
++    // Word 1: seq in wire big-endian bytes, interpreted as little-endian u64.
++    let m1 = u64::from_le_bytes(seq.to_be_bytes());
++    sip_compress(&mut v0, &mut v1, &mut v2, &mut v3, m1);
++
++    let lo = [
++        prefix[0], prefix[1], prefix[2], prefix[3], prefix[4], prefix[5], prefix[6], prefix[7],
++    ];
++    let hi = [
++        prefix[8], prefix[9], prefix[10], prefix[11], prefix[12], prefix[13], prefix[14],
++        prefix[15],
++    ];
++
++    let b = if plen == 16 {
++        let m2 = u64::from_le_bytes(lo);
++        sip_compress(&mut v0, &mut v1, &mut v2, &mut v3, m2);
++        let m3 = u64::from_le_bytes(hi);
++        sip_compress(&mut v0, &mut v1, &mut v2, &mut v3, m3);
++        ((total_len & 0xff) as u64) << 56
++    } else if plen >= 8 {
++        let m2 = u64::from_le_bytes(lo);
++        sip_compress(&mut v0, &mut v1, &mut v2, &mut v3, m2);
++        (((total_len & 0xff) as u64) << 56) | pack_le_tail(&hi, plen - 8)
++    } else {
++        (((total_len & 0xff) as u64) << 56) | pack_le_tail(&lo, plen)
++    };
++
++    sip_compress(&mut v0, &mut v1, &mut v2, &mut v3, b);
++
++    v2 ^= 0xff;
++    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
++    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
++    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
++    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
++
++    v0 ^ v1 ^ v2 ^ v3
++}
+diff --git a/crates/aether-ebpf/Cargo.toml b/crates/aether-ebpf/Cargo.toml
+new file mode 100644
+index 0000000..17fe574
+--- /dev/null
++++ b/crates/aether-ebpf/Cargo.toml
+@@ -0,0 +1,36 @@
++[package]
++name = "aether-ebpf"
++version = "0.2.30"
++edition = "2021"
++license = "MIT"
++publish = false
++
++[dependencies]
++aya-ebpf = "0.1.1"
++aether-ebpf-common = { path = "../aether-ebpf-common" }
++
++[[bin]]
++name = "aether-ebpf"
++path = "src/main.rs"
++
++[profile.dev]
++opt-level = 3
++debug = false
++debug-assertions = false
++overflow-checks = false
++lto = true
++panic = "abort"
++incremental = false
++codegen-units = 1
++rpath = false
++
++[profile.release]
++lto = true
++panic = "abort"
++codegen-units = 1
++opt-level = 3
++debug = false
++debug-assertions = false
++overflow-checks = false
++incremental = false
++rpath = false
+diff --git a/crates/aether-ebpf/src/main.rs b/crates/aether-ebpf/src/main.rs
+new file mode 100644
+index 0000000..d861ac4
+--- /dev/null
++++ b/crates/aether-ebpf/src/main.rs
+@@ -0,0 +1,333 @@
++#![no_std]
++#![no_main]
++
++use aether_ebpf_common::{
++    siphash24_header_and_prefix, XdpRelayCounters, XdpSessionEntry, UDP_RELAY_HEADER_LEN,
++    XDP_MAX_SESSIONS, XDP_SESSION_TTL_NS,
++};
++use aya_ebpf::{
++    bindings::xdp_action,
++    helpers::bpf_ktime_get_ns,
++    macros::{map, xdp},
++    maps::{Array, HashMap, PerCpuArray},
++    programs::XdpContext,
++};
++
++const ETH_HDR_LEN: usize = 14;
++const IPV4_HDR_LEN: usize = 20;
++const UDP_HDR_LEN: usize = 8;
++const TOTAL_L2_L3_L4_LEN: usize = ETH_HDR_LEN + IPV4_HDR_LEN + UDP_HDR_LEN; // 42
++const MIN_RELAY_PKT_LEN: usize = TOTAL_L2_L3_L4_LEN + UDP_RELAY_HEADER_LEN; // 66
++
++const ETH_P_IP_BE: u16 = 0x0800u16.to_be();
++const IPPROTO_UDP: u8 = 17;
++/// DSCP Expedited Forwarding (EF = 46, shifted << 2 = 0xB8).
++const DSCP_EF_TOS: u8 = 0xB8;
++
++/// Active unidirectional session halves keyed by `session_id` (host u64).
++#[map(name = "SESSION_MAP")]
++static SESSION_MAP: HashMap<u64, XdpSessionEntry> =
++    HashMap::<u64, XdpSessionEntry>::with_max_entries(XDP_MAX_SESSIONS, 0);
++
++/// Single-slot config map storing the active UDP relay port (host byte order, e.g. 3478).
++#[map(name = "CONFIG_PORT")]
++static CONFIG_PORT: Array<u32> = Array::<u32>::with_max_entries(1, 0);
++
++/// Lock-free per-CPU traffic and drop counters exported to `/healthz`.
++#[map(name = "STATS_MAP")]
++static STATS_MAP: PerCpuArray<XdpRelayCounters> = PerCpuArray::<XdpRelayCounters>::with_max_entries(1, 0);
++
++#[inline(always)]
++fn bump_stat<F: FnOnce(&mut XdpRelayCounters)>(f: F) {
++    if let Some(ptr) = STATS_MAP.get_ptr_mut(0) {
++        unsafe { f(&mut *ptr) };
++    }
++}
++
++#[inline(always)]
++unsafe fn read_u16_unaligned(ptr: *const u8) -> u16 {
++    core::ptr::read_unaligned(ptr as *const u16)
++}
++
++#[inline(always)]
++unsafe fn read_u32_unaligned(ptr: *const u8) -> u32 {
++    core::ptr::read_unaligned(ptr as *const u32)
++}
++
++#[inline(always)]
++unsafe fn read_u64_be(ptr: *const u8) -> u64 {
++    let mut b = [0u8; 8];
++    b[0] = *ptr;
++    b[1] = *ptr.add(1);
++    b[2] = *ptr.add(2);
++    b[3] = *ptr.add(3);
++    b[4] = *ptr.add(4);
++    b[5] = *ptr.add(5);
++    b[6] = *ptr.add(6);
++    b[7] = *ptr.add(7);
++    u64::from_be_bytes(b)
++}
++
++/// Computes RFC 791 IPv4 20-byte header checksum (with checksum field at bytes 10..12 zeroed).
++#[inline(always)]
++unsafe fn ipv4_checksum_20(ip: *const u8) -> u16 {
++    let mut sum: u32 = 0;
++    sum += read_u16_unaligned(ip.add(0)) as u32;
++    sum += read_u16_unaligned(ip.add(2)) as u32;
++    sum += read_u16_unaligned(ip.add(4)) as u32;
++    sum += read_u16_unaligned(ip.add(6)) as u32;
++    sum += read_u16_unaligned(ip.add(8)) as u32;
++    // bytes 10..12 are the checksum field itself (treated as 0)
++    sum += read_u16_unaligned(ip.add(12)) as u32;
++    sum += read_u16_unaligned(ip.add(14)) as u32;
++    sum += read_u16_unaligned(ip.add(16)) as u32;
++    sum += read_u16_unaligned(ip.add(18)) as u32;
++
++    sum = (sum & 0xffff) + (sum >> 16);
++    sum = (sum & 0xffff) + (sum >> 16);
++    !(sum as u16)
++}
++
++/// Unrolled verifier-safe read of up to 16 leading payload bytes for SipHash-2-4 MAC verification.
++#[inline(always)]
++unsafe fn read_prefix_16(payload: usize, data_end: usize) -> ([u8; 16], usize) {
++    let mut buf = [0u8; 16];
++    let mut len = 0usize;
++
++    macro_rules! read_byte {
++        ($i:expr) => {
++            if payload + $i < data_end {
++                buf[$i] = *((payload + $i) as *const u8);
++                len = $i + 1;
++            }
++        };
++    }
++
++    read_byte!(0);
++    read_byte!(1);
++    read_byte!(2);
++    read_byte!(3);
++    read_byte!(4);
++    read_byte!(5);
++    read_byte!(6);
++    read_byte!(7);
++    read_byte!(8);
++    read_byte!(9);
++    read_byte!(10);
++    read_byte!(11);
++    read_byte!(12);
++    read_byte!(13);
++    read_byte!(14);
++    read_byte!(15);
++
++    (buf, len)
++}
++
++#[xdp]
++pub fn aether_xdp_relay(ctx: XdpContext) -> u32 {
++    match try_aether_xdp_relay(ctx) {
++        Ok(action) => action,
++        Err(()) => xdp_action::XDP_PASS,
++    }
++}
++
++#[inline(always)]
++fn try_aether_xdp_relay(ctx: XdpContext) -> Result<u32, ()> {
++    let data = ctx.data();
++    let data_end = ctx.data_end();
++
++    // Fast pass-through for packets shorter than L2 + IPv4 + UDP (42B).
++    if data + TOTAL_L2_L3_L4_LEN > data_end {
++        return Ok(xdp_action::XDP_PASS);
++    }
++
++    // Read configured relay UDP port (0 = disabled).
++    let relay_port_host = match CONFIG_PORT.get(0) {
++        Some(&p) if p > 0 && p <= 65535 => p as u16,
++        _ => return Ok(xdp_action::XDP_PASS),
++    };
++    let relay_port_be = relay_port_host.to_be();
++
++    unsafe {
++        let eth = data as *mut u8;
++        // Only accelerate IPv4; IPv6/ARP/VLAN pass untouched to the Linux stack.
++        let eth_type_be = read_u16_unaligned(eth.add(12));
++        if eth_type_be != ETH_P_IP_BE {
++            return Ok(xdp_action::XDP_PASS);
++        }
++
++        let ip = eth.add(ETH_HDR_LEN);
++        let ver_ihl = *ip;
++        // Standard 20-byte IPv4 header without options.
++        if ver_ihl != 0x45 {
++            return Ok(xdp_action::XDP_PASS);
++        }
++        // Pass fragmented IPv4 packets to kernel reassembly + userspace fallback.
++        let frag_off_be = read_u16_unaligned(ip.add(6));
++        if (u16::from_be(frag_off_be) & 0x3fff) != 0 {
++            return Ok(xdp_action::XDP_PASS);
++        }
++        // Only intercept UDP.
++        if *ip.add(9) != IPPROTO_UDP {
++            return Ok(xdp_action::XDP_PASS);
++        }
++
++        let udp = ip.add(IPV4_HDR_LEN);
++        let udp_dst_be = read_u16_unaligned(udp.add(2));
++        if udp_dst_be != relay_port_be {
++            return Ok(xdp_action::XDP_PASS);
++        }
++
++        // Packet is destined to our UDP relay port (e.g., 3478/udp).
++        if data + MIN_RELAY_PKT_LEN > data_end {
++            bump_stat(|s| s.dropped_auth += 1);
++            return Ok(xdp_action::XDP_DROP);
++        }
++
++        let hdr = udp.add(UDP_HDR_LEN);
++        let session_id = read_u64_be(hdr.add(0));
++        let seq = read_u64_be(hdr.add(8));
++        let pkt_mac = read_u64_be(hdr.add(16));
++
++        let Some(entry_ptr) = SESSION_MAP.get_ptr_mut(&session_id) else {
++            bump_stat(|s| s.dropped_auth += 1);
++            return Ok(xdp_action::XDP_DROP);
++        };
++        let entry = &mut *entry_ptr;
++
++        // 1. Expiry check + automatic sliding 60s TTL renewal on active traffic.
++        let now_ns = bpf_ktime_get_ns();
++        if entry.expires_at_ns != 0 {
++            if now_ns > entry.expires_at_ns {
++                bump_stat(|s| s.dropped_expired += 1);
++                return Ok(xdp_action::XDP_DROP);
++            }
++            if entry.expires_at_ns - now_ns < (XDP_SESSION_TTL_NS / 2) {
++                entry.expires_at_ns = now_ns + XDP_SESSION_TTL_NS;
++            }
++        }
++
++        // 2. SipHash-2-4 authentication over session_id || seq || payload[..min(16, len)].
++        let (prefix, prefix_len) = read_prefix_16(data + MIN_RELAY_PKT_LEN, data_end);
++        let expected_mac =
++            siphash24_header_and_prefix(entry.k0, entry.k1, session_id, seq, &prefix, prefix_len);
++        if expected_mac != pkt_mac {
++            bump_stat(|s| s.dropped_auth += 1);
++            return Ok(xdp_action::XDP_DROP);
++        }
++
++        // 3. 64-packet sliding anti-replay window.
++        if seq == 0 {
++            bump_stat(|s| s.dropped_replay += 1);
++            return Ok(xdp_action::XDP_DROP);
++        }
++        if entry.max_seq == 0 {
++            entry.max_seq = seq;
++            entry.replay_mask = 1;
++        } else if seq > entry.max_seq {
++            let shift = seq - entry.max_seq;
++            if shift >= 64 {
++                entry.replay_mask = 1;
++            } else {
++                entry.replay_mask = (entry.replay_mask << shift) | 1;
++            }
++            entry.max_seq = seq;
++        } else {
++            let diff = entry.max_seq - seq;
++            if diff >= 64 {
++                bump_stat(|s| s.dropped_replay += 1);
++                return Ok(xdp_action::XDP_DROP);
++            }
++            let bit = 1u64 << diff;
++            if (entry.replay_mask & bit) != 0 {
++                bump_stat(|s| s.dropped_replay += 1);
++                return Ok(xdp_action::XDP_DROP);
++            }
++            entry.replay_mask |= bit;
++        }
++
++        // 4. Authenticated NAT return-routability learning (source IP/port + L2 MACs).
++        let src_ip_be = read_u32_unaligned(ip.add(12));
++        let local_ip_be = read_u32_unaligned(ip.add(16));
++        let src_port_be = read_u16_unaligned(udp.add(0));
++
++        entry.src_ip_be = src_ip_be;
++        entry.src_port_be = src_port_be;
++        entry.dst_mac = [
++            *eth.add(0),
++            *eth.add(1),
++            *eth.add(2),
++            *eth.add(3),
++            *eth.add(4),
++            *eth.add(5),
++        ];
++        entry.src_mac = [
++            *eth.add(6),
++            *eth.add(7),
++            *eth.add(8),
++            *eth.add(9),
++            *eth.add(10),
++            *eth.add(11),
++        ];
++        entry.addr_learned = 1;
++
++        let peer_id = entry.peer_session_id;
++
++        // 5. Look up peer direction to obtain its learned IP/port/MAC.
++        let Some(peer_ptr) = SESSION_MAP.get_ptr(&peer_id) else {
++            bump_stat(|s| s.dropped_no_peer += 1);
++            return Ok(xdp_action::XDP_DROP);
++        };
++        let peer = &*peer_ptr;
++        if peer.addr_learned == 0 || peer.src_ip_be == 0 || peer.src_port_be == 0 {
++            bump_stat(|s| s.dropped_no_peer += 1);
++            return Ok(xdp_action::XDP_DROP);
++        }
++
++        let peer_ip_be = peer.src_ip_be;
++        let peer_port_be = peer.src_port_be;
++        let peer_dst_mac = peer.src_mac;
++        let our_src_mac = peer.dst_mac;
++
++        // 6. Zero-copy in-place header rewrite (L2 MAC + L3 IPv4/DSCP/csum + L4 UDP).
++        // L2: dst = peer's ingress src_mac (VPC gateway), src = our NIC MAC.
++        *eth.add(0) = peer_dst_mac[0];
++        *eth.add(1) = peer_dst_mac[1];
++        *eth.add(2) = peer_dst_mac[2];
++        *eth.add(3) = peer_dst_mac[3];
++        *eth.add(4) = peer_dst_mac[4];
++        *eth.add(5) = peer_dst_mac[5];
++        *eth.add(6) = our_src_mac[0];
++        *eth.add(7) = our_src_mac[1];
++        *eth.add(8) = our_src_mac[2];
++        *eth.add(9) = our_src_mac[3];
++        *eth.add(10) = our_src_mac[4];
++        *eth.add(11) = our_src_mac[5];
++
++        // L3: DSCP EF, TTL=64, src=local_ip, dst=peer_ip, recompute IPv4 header checksum.
++        *ip.add(1) = DSCP_EF_TOS;
++        *ip.add(8) = 64;
++        core::ptr::write_unaligned(ip.add(12) as *mut u32, local_ip_be);
++        core::ptr::write_unaligned(ip.add(16) as *mut u32, peer_ip_be);
++        let csum = ipv4_checksum_20(ip);
++        core::ptr::write_unaligned(ip.add(10) as *mut u16, csum);
++
++        // L4: src_port = 3478, dst_port = peer_port, checksum = 0 (RFC 768 valid for IPv4 UDP).
++        core::ptr::write_unaligned(udp.add(0) as *mut u16, relay_port_be);
++        core::ptr::write_unaligned(udp.add(2) as *mut u16, peer_port_be);
++        core::ptr::write_unaligned(udp.add(6) as *mut u16, 0u16);
++
++        let wire_payload_bytes = (data_end - (data + TOTAL_L2_L3_L4_LEN)) as u64;
++        bump_stat(|s| {
++            s.packets_forwarded += 1;
++            s.bytes_forwarded += wire_payload_bytes;
++        });
++
++        Ok(xdp_action::XDP_TX)
++    }
++}
++
++#[panic_handler]
++fn panic(_info: &core::panic::PanicInfo) -> ! {
++    unsafe { core::hint::unreachable_unchecked() }
++}
+diff --git a/crates/aether-relay/Cargo.toml b/crates/aether-relay/Cargo.toml
+index 0a7d1bc..1520d20 100644
+--- a/crates/aether-relay/Cargo.toml
++++ b/crates/aether-relay/Cargo.toml
+@@ -12,7 +12,12 @@ path = "src/lib.rs"
+ name = "aether-relay"
+ path = "src/main.rs"
+ 
++[features]
++default = []
++xdp = ["dep:aya", "aether-ebpf-common/user"]
++
+ [dependencies]
++aether-ebpf-common = { path = "../aether-ebpf-common" }
+ tokio.workspace = true
+ bytes.workspace = true
+ dashmap.workspace = true
+@@ -30,6 +35,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
+ 
+ [target.'cfg(target_os = "linux")'.dependencies]
+ libc = "0.2"
++aya = { version = "0.13", optional = true }
+ 
+ [dev-dependencies]
+ iroh.workspace = true
+diff --git a/crates/aether-relay/build.rs b/crates/aether-relay/build.rs
+new file mode 100644
+index 0000000..3521462
+--- /dev/null
++++ b/crates/aether-relay/build.rs
+@@ -0,0 +1,88 @@
++//! Build script for `aether-relay`.
++//!
++//! When built WITHOUT the `xdp` Cargo feature (default for Windows, macOS, and standard
++//! Linux musl builds), this script is a complete no-op and requires neither nightly Rust
++//! nor `bpf-linker`.
++//!
++//! When built WITH `--features xdp` on Linux:
++//! - If `AETHER_EBPF_OBJ` is set, copies the prebuilt eBPF ELF binary into `$OUT_DIR/aether-ebpf`.
++//! - Otherwise, compiles `../aether-ebpf` with `cargo +nightly --target bpfel-unknown-none -Z build-std=core --release`.
++
++use std::env;
++use std::fs;
++use std::path::{Path, PathBuf};
++use std::process::Command;
++
++fn main() {
++    println!("cargo:rerun-if-env-changed=AETHER_EBPF_OBJ");
++    println!("cargo:rerun-if-changed=../aether-ebpf/src/main.rs");
++    println!("cargo:rerun-if-changed=../aether-ebpf/Cargo.toml");
++    println!("cargo:rerun-if-changed=../aether-ebpf-common/src/lib.rs");
++
++    if env::var_os("CARGO_FEATURE_XDP").is_none() {
++        return;
++    }
++
++    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
++    if target_os != "linux" {
++        return;
++    }
++
++    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
++    let dst = out_dir.join("aether-ebpf");
++
++    if let Some(prebuilt) = env::var_os("AETHER_EBPF_OBJ") {
++        let src = PathBuf::from(prebuilt);
++        fs::copy(&src, &dst).unwrap_or_else(|e| {
++            panic!(
++                "failed to copy prebuilt eBPF object from {} to {}: {e}",
++                src.display(),
++                dst.display()
++            )
++        });
++        return;
++    }
++
++    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
++    let ebpf_dir = manifest_dir.join("../aether-ebpf");
++    let ebpf_manifest = ebpf_dir.join("Cargo.toml");
++    let ebpf_target_dir = out_dir.join("ebpf-target");
++
++    let status = Command::new("cargo")
++        .args([
++            "+nightly",
++            "build",
++            "--manifest-path",
++            ebpf_manifest.to_str().expect("valid utf-8 manifest path"),
++            "--target",
++            "bpfel-unknown-none",
++            "-Z",
++            "build-std=core",
++            "--release",
++            "--target-dir",
++            ebpf_target_dir.to_str().expect("valid utf-8 target dir"),
++        ])
++        // Clear host rustflags (e.g. -C target-cpu=native) so bpfel compilation stays clean.
++        .env_remove("RUSTFLAGS")
++        .env_remove("CARGO_ENCODED_RUSTFLAGS")
++        .status()
++        .expect("failed to invoke `cargo +nightly` to build aether-ebpf (install nightly + rust-src + bpf-linker)");
++
++    if !status.success() {
++        panic!("building aether-ebpf failed with status {status}");
++    }
++
++    let built = ebpf_target_dir.join("bpfel-unknown-none/release/aether-ebpf");
++    assert!(
++        Path::new(&built).exists(),
++        "expected compiled eBPF object at {}",
++        built.display()
++    );
++    fs::copy(&built, &dst).unwrap_or_else(|e| {
++        panic!(
++            "failed to copy compiled eBPF object from {} to {}: {e}",
++            built.display(),
++            dst.display()
++        )
++    });
++}
+diff --git a/crates/aether-relay/src/lib.rs b/crates/aether-relay/src/lib.rs
+index cfb8978..f67f848 100644
+--- a/crates/aether-relay/src/lib.rs
++++ b/crates/aether-relay/src/lib.rs
+@@ -1,6 +1,7 @@
+ pub mod qad;
+ pub mod socket;
+ pub mod udp_relay;
++pub mod xdp_loader;
+ pub mod ws;
+ 
+ use anyhow::Context;
+@@ -77,6 +78,8 @@ pub struct RelayServerConfig {
+     pub udp_sock_buf_mb: usize,
+     pub udp_session_mbps: u64,
+     pub udp_control_token: Option<String>,
++    /// Optional network interface name (`"eth0"`, `"auto"`, or `None` to disable) for Aya XDP acceleration.
++    pub xdp_iface: Option<String>,
+ }
+ 
+ impl Default for RelayServerConfig {
+@@ -94,6 +97,7 @@ impl Default for RelayServerConfig {
+             udp_sock_buf_mb: 16,
+             udp_session_mbps: udp_relay::DEFAULT_SESSION_RATE_MBPS,
+             udp_control_token: None,
++            xdp_iface: None,
+         }
+     }
+ }
+@@ -315,6 +319,7 @@ struct ServerShared {
+     udp_relay_port: Option<u16>,
+     udp_relay_workers: usize,
+     udp_relay_table: Option<Arc<udp_relay::UdpRelayTable>>,
++    xdp: Option<Arc<xdp_loader::XdpAccelerator>>,
+ }
+ 
+ /// Running handle to the zero-copy relay server.
+@@ -360,6 +365,33 @@ impl RelayServer {
+             None
+         };
+ 
++        let xdp = match (
++            udp_relay.as_ref().map(|u| u.local_addr().port()),
++            config.xdp_iface.as_deref().map(str::trim).filter(|s| !s.is_empty()),
++        ) {
++            (Some(udp_port), Some(iface_spec)) => {
++                match xdp_loader::XdpAccelerator::try_attach(iface_spec, udp_port) {
++                    Ok(acc) => {
++                        tracing::info!(
++                            "AetherDesk Aya eBPF/XDP attached on '{}' (mode={}, udp_port={})",
++                            acc.iface(),
++                            acc.mode().as_str(),
++                            udp_port,
++                        );
++                        Some(Arc::new(acc))
++                    }
++                    Err(err) => {
++                        tracing::warn!(
++                            "AetherDesk Aya eBPF/XDP attach skipped on '{}' ({err:#}); falling back to user-space SO_REUSEPORT recvmmsg",
++                            iface_spec,
++                        );
++                        None
++                    }
++                }
++            }
++            _ => None,
++        };
++
+         let shared = ServerShared {
+             config,
+             registry: Arc::new(ClientRegistry::default()),
+@@ -372,6 +404,7 @@ impl RelayServer {
+             udp_relay_port: udp_relay.as_ref().map(|u| u.local_addr().port()),
+             udp_relay_workers: udp_relay.as_ref().map_or(0, udp_relay::UdpRelayServer::worker_count),
+             udp_relay_table: udp_relay.as_ref().map(|u| Arc::clone(u.table())),
++            xdp,
+         };
+ 
+         let task_shared = shared.clone();
+@@ -412,6 +445,13 @@ impl RelayServer {
+         self.shared.udp_relay_table.as_ref()
+     }
+ 
++    pub fn xdp_status(&self) -> Option<(&str, &str)> {
++        self.shared
++            .xdp
++            .as_ref()
++            .map(|x| (x.iface(), x.mode().as_str()))
++    }
++
+     pub fn stats(&self) -> &Arc<RelayStats> {
+         &self.shared.stats
+     }
+@@ -639,7 +679,13 @@ async fn handle_connection(
+                 .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("id=")))
+                 .and_then(|v| v.parse::<u64>().ok());
+             if head.method == "DELETE" {
++                let peer_id = query_id.and_then(|id| table.peer_session_id(id));
+                 let removed = query_id.is_some_and(|id| table.remove_session(id));
++                if removed {
++                    if let (Some(id), Some(xdp)) = (query_id, shared.xdp.as_ref()) {
++                        xdp.remove_session(id, peer_id);
++                    }
++                }
+                 let body = format!(r#"{{"removed":{removed}}}"#);
+                 let len_str = body.len().to_string();
+                 ws::write_http_response(
+@@ -655,7 +701,13 @@ async fn handle_connection(
+                 )
+                 .await?;
+             } else if let Some(id) = query_id {
++                let peer_id = table.peer_session_id(id);
+                 let renewed = table.renew_session(id, None);
++                if renewed {
++                    if let Some(xdp) = shared.xdp.as_ref() {
++                        xdp.renew_session(id, peer_id, udp_relay::DEFAULT_SESSION_TTL.as_secs());
++                    }
++                }
+                 let body = format!(r#"{{"renewed":{renewed}}}"#);
+                 let len_str = body.len().to_string();
+                 ws::write_http_response(
+@@ -672,6 +724,9 @@ async fn handle_connection(
+                 .await?;
+             } else {
+                 let pair = table.allocate_session_pair(None, None);
++                if let Some(xdp) = shared.xdp.as_ref() {
++                    xdp.insert_session_pair(&pair);
++                }
+                 let mut secret_hex = String::with_capacity(32);
+                 for b in pair.secret {
+                     use std::fmt::Write;
+@@ -766,8 +821,22 @@ async fn handle_connection(
+                         } else {
+                             (0, 0, 0, 0, 0, 0)
+                         };
++                    let (xdp_mode_json, xdp_iface_json, xdp_totals) =
++                        if let Some(xdp) = shared.xdp.as_ref() {
++                            (
++                                format!("\"{}\"", xdp.mode().as_str()),
++                                format!("\"{}\"", xdp.iface()),
++                                xdp.read_totals(),
++                            )
++                        } else {
++                            (
++                                "\"off\"".to_string(),
++                                "null".to_string(),
++                                aether_ebpf_common::XdpRelayCounters::default(),
++                            )
++                        };
+                     let body = format!(
+-                        "{{\"status\":\"ok\",\"mode\":\"zero-copy-passthrough\",\"active_clients\":{},\"packets_forwarded\":{},\"bytes_forwarded\":{},\"packets_dropped\":{},\"qad_connections\":{},\"qad_port\":{},\"qad_cert_blake3\":{},\"udp_relay_port\":{},\"udp_workers\":{},\"udp_active_sessions\":{},\"udp_packets_forwarded\":{},\"udp_bytes_forwarded\":{},\"udp_dropped_auth\":{},\"udp_dropped_replay\":{},\"udp_dropped_ratelimit\":{}}}",
++                        "{{\"status\":\"ok\",\"mode\":\"zero-copy-passthrough\",\"active_clients\":{},\"packets_forwarded\":{},\"bytes_forwarded\":{},\"packets_dropped\":{},\"qad_connections\":{},\"qad_port\":{},\"qad_cert_blake3\":{},\"udp_relay_port\":{},\"udp_workers\":{},\"udp_active_sessions\":{},\"udp_packets_forwarded\":{},\"udp_bytes_forwarded\":{},\"udp_dropped_auth\":{},\"udp_dropped_replay\":{},\"udp_dropped_ratelimit\":{},\"xdp_mode\":{},\"xdp_iface\":{},\"xdp_packets_forwarded\":{},\"xdp_bytes_forwarded\":{}}}",
+                         shared.stats.active_clients.load(Ordering::Relaxed),
+                         shared.stats.packets_forwarded.load(Ordering::Relaxed),
+                         shared.stats.bytes_forwarded.load(Ordering::Relaxed),
+@@ -778,11 +847,15 @@ async fn handle_connection(
+                         udp_port_json,
+                         shared.udp_relay_workers,
+                         udp_sessions,
+-                        udp_pkts,
+-                        udp_bytes,
+-                        udp_drop_auth,
+-                        udp_drop_replay,
++                        udp_pkts.saturating_add(xdp_totals.packets_forwarded),
++                        udp_bytes.saturating_add(xdp_totals.bytes_forwarded),
++                        udp_drop_auth.saturating_add(xdp_totals.dropped_auth),
++                        udp_drop_replay.saturating_add(xdp_totals.dropped_replay),
+                         udp_drop_rate,
++                        xdp_mode_json,
++                        xdp_iface_json,
++                        xdp_totals.packets_forwarded,
++                        xdp_totals.bytes_forwarded,
+                     );
+                     let len_str = body.len().to_string();
+                     ws::write_http_response(
+diff --git a/crates/aether-relay/src/main.rs b/crates/aether-relay/src/main.rs
+index e59ca0f..64afa81 100644
+--- a/crates/aether-relay/src/main.rs
++++ b/crates/aether-relay/src/main.rs
+@@ -55,6 +55,10 @@ struct Args {
+     /// Optional Bearer token required for POST/DELETE /udp/session control-plane calls
+     #[arg(long, env = "AETHER_RELAY_CONTROL_TOKEN")]
+     udp_control_token: Option<String>,
++
++    /// Optional Linux network interface for Aya eBPF/XDP zero-copy forwarding ("eth0", "auto", or omit to disable)
++    #[arg(long, env = "AETHER_RELAY_XDP_IFACE")]
++    xdp_iface: Option<String>,
+ }
+ 
+ async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
+@@ -97,6 +101,7 @@ async fn main() -> anyhow::Result<()> {
+         udp_sock_buf_mb: args.udp_sock_buf_mb,
+         udp_session_mbps: args.udp_session_mbps,
+         udp_control_token: args.udp_control_token,
++        xdp_iface: args.xdp_iface,
+     };
+ 
+     let server = RelayServer::spawn(cfg.clone()).await?;
+@@ -124,6 +129,14 @@ async fn main() -> anyhow::Result<()> {
+         );
+     }
+ 
++    if let Some((iface, mode)) = server.xdp_status() {
++        tracing::info!(
++            "AetherDesk XDP kernel data plane active on iface={} (mode={})",
++            iface,
++            mode,
++        );
++    }
++
+     wait_for_shutdown_signal().await?;
+     tracing::info!("Shutting down aether-relay...");
+     server.shutdown().await?;
+diff --git a/crates/aether-relay/src/udp_relay.rs b/crates/aether-relay/src/udp_relay.rs
+index 580881a..5eaccc4 100644
+--- a/crates/aether-relay/src/udp_relay.rs
++++ b/crates/aether-relay/src/udp_relay.rs
+@@ -477,6 +477,11 @@ impl UdpRelayTable {
+             .store((self.routes.len() / 2) as u64, Ordering::Relaxed);
+     }
+ 
++    /// Returns the peer direction's `session_id` for a registered session half.
++    pub fn peer_session_id(&self, session_id: u64) -> Option<u64> {
++        self.routes.get(&session_id).map(|e| e.peer_session_id)
++    }
++
+     /// Renews a session pair's TTL by `ttl` from now. Returns `true` if found.
+     pub fn renew_session(&self, session_id: u64, ttl: Option<Duration>) -> bool {
+         let Some(entry) = self.routes.get(&session_id) else {
+@@ -1162,4 +1167,29 @@ mod tests {
+ 
+         server.shutdown();
+     }
++    #[test]
++    fn ebpf_common_siphash24_matches_userspace_for_all_lengths() {
++        let secret = [
++            0x01u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
++            0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
++        ];
++        let k0 = u64::from_le_bytes(secret[0..8].try_into().unwrap());
++        let k1 = u64::from_le_bytes(secret[8..16].try_into().unwrap());
++        let session_id = 0x1122_3344_5566_7788u64;
++        let seq = 0x99aa_bbcc_ddee_ff01u64;
++
++        let full_payload: Vec<u8> = (0u8..40).map(|i| i.wrapping_mul(37).wrapping_add(13)).collect();
++        for len in 0..=full_payload.len() {
++            let payload = &full_payload[..len];
++            let expected = compute_packet_mac(&secret, session_id, seq, payload);
++            let mut prefix = [0u8; 16];
++            let plen = payload.len().min(16);
++            prefix[..plen].copy_from_slice(&payload[..plen]);
++            let actual = aether_ebpf_common::siphash24_header_and_prefix(
++                k0, k1, session_id, seq, &prefix, plen,
++            );
++            assert_eq!(actual, expected, "SipHash-2-4 mismatch at payload len={len}");
++        }
++    }
++
+ }
+diff --git a/crates/aether-relay/src/xdp_loader.rs b/crates/aether-relay/src/xdp_loader.rs
+new file mode 100644
+index 0000000..d142f0d
+--- /dev/null
++++ b/crates/aether-relay/src/xdp_loader.rs
+@@ -0,0 +1,271 @@
++//! Aya eBPF/XDP kernel-driver accelerator for `aether-relay` (`3478/udp`).
++//!
++//! Provides a 3-tier automatic attachment strategy:
++//! 1. `XdpFlags::DRV_MODE` (native NIC driver zero-copy XDP_TX)
++//! 2. `XdpFlags::SKB_MODE` (generic kernel SKB fallback for virtio/cloud NICs without native XDP)
++//! 3. Caller falls back seamlessly to user-space `SO_REUSEPORT` `recvmmsg`/`sendmmsg` if attach fails.
++
++use aether_ebpf_common::XdpRelayCounters;
++use crate::udp_relay::UdpSessionPair;
++
++/// Active XDP attachment mode reported via `/healthz`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum XdpAttachMode {
++    DriverNative,
++    GenericSkb,
++}
++
++impl XdpAttachMode {
++    pub fn as_str(self) -> &'static str {
++        match self {
++            Self::DriverNative => "drv",
++            Self::GenericSkb => "skb",
++        }
++    }
++}
++
++#[cfg(all(target_os = "linux", feature = "xdp"))]
++mod imp {
++    use super::*;
++    use aether_ebpf_common::XdpSessionEntry;
++    use anyhow::{anyhow, Context};
++    use aya::maps::{Array, HashMap as BpfHashMap, PerCpuArray};
++    use aya::programs::{Xdp, XdpFlags};
++    use aya::{include_bytes_aligned, Ebpf};
++    use parking_lot::Mutex;
++
++    fn monotonic_now_ns() -> u64 {
++        let mut ts = libc::timespec {
++            tv_sec: 0,
++            tv_nsec: 0,
++        };
++        let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
++        if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
++            (ts.tv_sec as u64)
++                .saturating_mul(1_000_000_000)
++                .saturating_add(ts.tv_nsec as u64)
++        } else {
++            0
++        }
++    }
++
++    fn raise_memlock_rlimit() {
++        let rlim = libc::rlimit {
++            rlim_cur: libc::RLIM_INFINITY,
++            rlim_max: libc::RLIM_INFINITY,
++        };
++        unsafe {
++            let _ = libc::setrlimit(libc::RLIMIT_MEMLOCK, &rlim);
++        }
++    }
++
++    /// Resolves `"auto"` by reading `/proc/net/route` for the default-gateway interface
++    /// (destination `00000000`), falling back to `"eth0"`.
++    fn resolve_iface(iface_spec: &str) -> String {
++        let trimmed = iface_spec.trim();
++        if !trimmed.eq_ignore_ascii_case("auto") {
++            return trimmed.to_string();
++        }
++        if let Ok(content) = std::fs::read_to_string("/proc/net/route") {
++            for line in content.lines().skip(1) {
++                let mut cols = line.split_whitespace();
++                let iface = cols.next();
++                let dest = cols.next();
++                if let (Some(name), Some("00000000")) = (iface, dest) {
++                    return name.to_string();
++                }
++            }
++        }
++        "eth0".to_string()
++    }
++
++    pub struct XdpAccelerator {
++        iface: String,
++        mode: XdpAttachMode,
++        ebpf: Mutex<Ebpf>,
++    }
++
++    impl XdpAccelerator {
++        pub fn try_attach(iface_spec: &str, udp_port: u16) -> anyhow::Result<Self> {
++            raise_memlock_rlimit();
++            let iface = resolve_iface(iface_spec);
++
++            let mut ebpf = Ebpf::load(include_bytes_aligned!(concat!(
++                env!("OUT_DIR"),
++                "/aether-ebpf"
++            )))
++            .context("failed to load aether-ebpf ELF into kernel")?;
++
++            // Configure listening UDP port before attaching so first packets are immediately handled.
++            {
++                let mut cfg_port: Array<_, u32> = Array::try_from(
++                    ebpf.map_mut("CONFIG_PORT")
++                        .ok_or_else(|| anyhow!("missing CONFIG_PORT map in aether-ebpf"))?,
++                )?;
++                cfg_port.set(0, udp_port as u32, 0)?;
++            }
++
++            let program: &mut Xdp = ebpf
++                .program_mut("aether_xdp_relay")
++                .ok_or_else(|| anyhow!("missing aether_xdp_relay XDP program"))?
++                .try_into()?;
++            program.load().context("kernel verifier rejected aether_xdp_relay")?;
++
++            let mode = match program.attach(&iface, XdpFlags::DRV_MODE) {
++                Ok(_) => XdpAttachMode::DriverNative,
++                Err(drv_err) => {
++                    tracing::warn!(
++                        "XDP DRV_MODE attach on '{}' failed ({drv_err}); falling back to SKB_MODE",
++                        iface
++                    );
++                    program
++                        .attach(&iface, XdpFlags::SKB_MODE)
++                        .with_context(|| {
++                            format!(
++                                "failed to attach XDP in both DRV_MODE and SKB_MODE on '{iface}'"
++                            )
++                        })?;
++                    XdpAttachMode::GenericSkb
++                }
++            };
++
++            Ok(Self {
++                iface,
++                mode,
++                ebpf: Mutex::new(ebpf),
++            })
++        }
++
++        pub fn mode(&self) -> XdpAttachMode {
++            self.mode
++        }
++
++        pub fn iface(&self) -> &str {
++            &self.iface
++        }
++
++        pub fn insert_session_pair(&self, pair: &UdpSessionPair) {
++            let now_ns = monotonic_now_ns();
++            let exp_ns = if now_ns > 0 {
++                now_ns.saturating_add(pair.ttl_secs.saturating_mul(1_000_000_000))
++            } else {
++                0
++            };
++            let entry_a = XdpSessionEntry::new(pair.session_b_to_a, &pair.secret, exp_ns);
++            let entry_b = XdpSessionEntry::new(pair.session_a_to_b, &pair.secret, exp_ns);
++
++            let mut ebpf = self.ebpf.lock();
++            let Some(map) = ebpf.map_mut("SESSION_MAP") else {
++                return;
++            };
++            if let Ok(mut sessions) = BpfHashMap::<_, u64, XdpSessionEntry>::try_from(map) {
++                if let Err(e) = sessions.insert(pair.session_a_to_b, entry_a, 0) {
++                    tracing::warn!("XDP SESSION_MAP insert A failed: {e}");
++                }
++                if let Err(e) = sessions.insert(pair.session_b_to_a, entry_b, 0) {
++                    tracing::warn!("XDP SESSION_MAP insert B failed: {e}");
++                }
++            }
++        }
++
++        pub fn renew_session(&self, session_id: u64, peer_session_id: Option<u64>, ttl_secs: u64) {
++            let now_ns = monotonic_now_ns();
++            if now_ns == 0 {
++                return;
++            }
++            let new_exp_ns = now_ns.saturating_add(ttl_secs.saturating_mul(1_000_000_000));
++            let mut ebpf = self.ebpf.lock();
++            let Some(map) = ebpf.map_mut("SESSION_MAP") else {
++                return;
++            };
++            if let Ok(mut sessions) = BpfHashMap::<_, u64, XdpSessionEntry>::try_from(map) {
++                for id in [Some(session_id), peer_session_id].into_iter().flatten() {
++                    if let Ok(mut entry) = sessions.get(&id, 0) {
++                        entry.expires_at_ns = new_exp_ns;
++                        let _ = sessions.insert(id, entry, 0);
++                    }
++                }
++            }
++        }
++
++        pub fn remove_session(&self, session_id: u64, peer_session_id: Option<u64>) {
++            let mut ebpf = self.ebpf.lock();
++            let Some(map) = ebpf.map_mut("SESSION_MAP") else {
++                return;
++            };
++            if let Ok(mut sessions) = BpfHashMap::<_, u64, XdpSessionEntry>::try_from(map) {
++                let _ = sessions.remove(&session_id);
++                if let Some(peer_id) = peer_session_id {
++                    let _ = sessions.remove(&peer_id);
++                }
++            }
++        }
++
++        pub fn read_totals(&self) -> XdpRelayCounters {
++            let mut total = XdpRelayCounters::default();
++            let ebpf = self.ebpf.lock();
++            let Some(map) = ebpf.map("STATS_MAP") else {
++                return total;
++            };
++            if let Ok(stats) = PerCpuArray::<_, XdpRelayCounters>::try_from(map) {
++                if let Ok(per_cpu) = stats.get(&0, 0) {
++                    for c in per_cpu.iter() {
++                        total.packets_forwarded =
++                            total.packets_forwarded.saturating_add(c.packets_forwarded);
++                        total.bytes_forwarded =
++                            total.bytes_forwarded.saturating_add(c.bytes_forwarded);
++                        total.dropped_auth = total.dropped_auth.saturating_add(c.dropped_auth);
++                        total.dropped_replay =
++                            total.dropped_replay.saturating_add(c.dropped_replay);
++                        total.dropped_no_peer =
++                            total.dropped_no_peer.saturating_add(c.dropped_no_peer);
++                        total.dropped_expired =
++                            total.dropped_expired.saturating_add(c.dropped_expired);
++                    }
++                }
++            }
++            total
++        }
++    }
++}
++
++#[cfg(not(all(target_os = "linux", feature = "xdp")))]
++mod imp {
++    use super::*;
++
++    pub struct XdpAccelerator;
++
++    impl XdpAccelerator {
++        pub fn try_attach(_iface_spec: &str, _udp_port: u16) -> anyhow::Result<Self> {
++            anyhow::bail!(
++                "aether-relay was built without the `xdp` Linux feature (rebuild with `--features xdp`)"
++            )
++        }
++
++        pub fn mode(&self) -> XdpAttachMode {
++            XdpAttachMode::GenericSkb
++        }
++
++        pub fn iface(&self) -> &str {
++            ""
++        }
++
++        pub fn insert_session_pair(&self, _pair: &UdpSessionPair) {}
++
++        pub fn renew_session(
++            &self,
++            _session_id: u64,
++            _peer_session_id: Option<u64>,
++            _ttl_secs: u64,
++        ) {
++        }
++
++        pub fn remove_session(&self, _session_id: u64, _peer_session_id: Option<u64>) {}
++
++        pub fn read_totals(&self) -> XdpRelayCounters {
++            XdpRelayCounters::default()
++        }
++    }
++}
++
++pub use imp::XdpAccelerator;
+diff --git a/deploy/Dockerfile.relay.xdp b/deploy/Dockerfile.relay.xdp
+new file mode 100644
+index 0000000..52ea81c
+--- /dev/null
++++ b/deploy/Dockerfile.relay.xdp
+@@ -0,0 +1,38 @@
++# deploy/Dockerfile.relay.xdp
++# 纯 Rust Aya eBPF/XDP 内核驱动层零拷贝转发镜像（支持 Native DRV_MODE -> Generic SKB_MODE -> 用户态 recvmmsg 三级自动降级）
++# 在仓库根目录执行：docker build -f deploy/Dockerfile.relay.xdp -t aether-relay:xdp .
++FROM rust:1.85-bookworm AS builder
++
++RUN apt-get update && apt-get install -y --no-install-recommends \
++        clang \
++        llvm \
++        libelf-dev \
++        pkg-config \
++        ca-certificates \
++    && rm -rf /var/lib/apt/lists/* \
++    && rustup toolchain install nightly --profile minimal --component rust-src \
++    && cargo install bpf-linker --locked
++
++WORKDIR /src
++COPY . .
++
++# Step 1: 编译内核态 Aya XDP eBPF 字节码 (bpfel-unknown-none)
++RUN cargo +nightly build \
++        --manifest-path crates/aether-ebpf/Cargo.toml \
++        --target bpfel-unknown-none \
++        -Z build-std=core \
++        --release
++
++# Step 2: 编译用户态 aether-relay（内嵌 eBPF 字节码 + Fat-LTO + 原生指令集）
++ARG TARGET_CPU=native
++RUN AETHER_EBPF_OBJ=/src/crates/aether-ebpf/target/bpfel-unknown-none/release/aether-ebpf \
++    RUSTFLAGS="-C target-cpu=${TARGET_CPU}" \
++    cargo build --profile release-relay --features xdp -p aether-relay --bin aether-relay
++
++FROM debian:bookworm-slim
++RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
++    && rm -rf /var/lib/apt/lists/*
++COPY --from=builder /src/target/release-relay/aether-relay /aether-relay
++EXPOSE 3340/tcp 3340/udp 3478/udp
++ENTRYPOINT ["/aether-relay"]
++CMD ["--http-bind", "0.0.0.0:3340", "--udp-relay-bind", "0.0.0.0:3478", "--xdp-iface", "auto"]
+diff --git a/deploy/docker-compose.xdp.yml b/deploy/docker-compose.xdp.yml
+new file mode 100644
+index 0000000..31acd8c
+--- /dev/null
++++ b/deploy/docker-compose.xdp.yml
+@@ -0,0 +1,37 @@
++# deploy/docker-compose.xdp.yml
++# 使用 --network=host + 最小化 eBPF 权限（BPF/NET_ADMIN/PERFMON/SYS_RESOURCE）运行 XDP 零拷贝中继。
++# 启动命令（在仓库根目录执行）：
++#   docker compose -f deploy/docker-compose.xdp.yml up -d --build
++services:
++  aether-relay-xdp:
++    build:
++      context: ..
++      dockerfile: deploy/Dockerfile.relay.xdp
++    image: aether-relay:xdp
++    container_name: aether-relay
++    network_mode: host
++    restart: unless-stopped
++    cap_add:
++      - BPF
++      - NET_ADMIN
++      - PERFMON
++      - SYS_RESOURCE
++    volumes:
++      - /sys/kernel/btf/vmlinux:/sys/kernel/btf/vmlinux:ro
++    environment:
++      RUST_LOG: "${RUST_LOG:-info}"
++      AETHER_RELAY_HTTP_BIND: "0.0.0.0:${AETHER_RELAY_PORT:-3340}"
++      AETHER_RELAY_UDP_BIND: "0.0.0.0:${AETHER_RELAY_UDP_PORT:-3478}"
++      AETHER_RELAY_UDP_WORKERS: "${AETHER_RELAY_UDP_WORKERS:-0}"
++      AETHER_RELAY_UDP_SOCK_BUF_MB: "${AETHER_RELAY_UDP_SOCK_BUF_MB:-16}"
++      AETHER_RELAY_UDP_SESSION_MBPS: "${AETHER_RELAY_UDP_SESSION_MBPS:-120}"
++      AETHER_RELAY_CONTROL_TOKEN: "${AETHER_RELAY_CONTROL_TOKEN:-}"
++      # 设为 "auto" 自动识别默认路由网卡（如 eth0）；设为空字符串 "" 则仅使用用户态 recvmmsg
++      AETHER_RELAY_XDP_IFACE: "${AETHER_RELAY_XDP_IFACE:-auto}"
++    ulimits:
++      nofile:
++        soft: 65536
++        hard: 65536
++      memlock:
++        soft: -1
++        hard: -1

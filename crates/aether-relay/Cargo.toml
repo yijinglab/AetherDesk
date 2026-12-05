@@ -12,7 +12,12 @@ path = "src/lib.rs"
 name = "aether-relay"
 path = "src/main.rs"
 
+[features]
+default = []
+xdp = ["dep:aya", "aether-ebpf-common/user"]
+
 [dependencies]
+aether-ebpf-common = { path = "../aether-ebpf-common" }
 tokio.workspace = true
 bytes.workspace = true
 dashmap.workspace = true
@@ -30,6 +35,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+aya = { version = "0.13", optional = true }
 
 [dev-dependencies]
 iroh.workspace = true

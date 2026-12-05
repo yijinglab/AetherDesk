@@ -1,0 +1,37 @@
+# deploy/docker-compose.xdp.yml
+# 使用 --network=host + 最小化 eBPF 权限（BPF/NET_ADMIN/PERFMON/SYS_RESOURCE）运行 XDP 零拷贝中继。
+# 启动命令（在仓库根目录执行）：
+#   docker compose -f deploy/docker-compose.xdp.yml up -d --build
+services:
+  aether-relay-xdp:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.relay.xdp
+    image: aether-relay:xdp
+    container_name: aether-relay
+    network_mode: host
+    restart: unless-stopped
+    cap_add:
+      - BPF
+      - NET_ADMIN
+      - PERFMON
+      - SYS_RESOURCE
+    volumes:
+      - /sys/kernel/btf/vmlinux:/sys/kernel/btf/vmlinux:ro
+    environment:
+      RUST_LOG: "${RUST_LOG:-info}"
+      AETHER_RELAY_HTTP_BIND: "0.0.0.0:${AETHER_RELAY_PORT:-3340}"
+      AETHER_RELAY_UDP_BIND: "0.0.0.0:${AETHER_RELAY_UDP_PORT:-3478}"
+      AETHER_RELAY_UDP_WORKERS: "${AETHER_RELAY_UDP_WORKERS:-0}"
+      AETHER_RELAY_UDP_SOCK_BUF_MB: "${AETHER_RELAY_UDP_SOCK_BUF_MB:-16}"
+      AETHER_RELAY_UDP_SESSION_MBPS: "${AETHER_RELAY_UDP_SESSION_MBPS:-120}"
+      AETHER_RELAY_CONTROL_TOKEN: "${AETHER_RELAY_CONTROL_TOKEN:-}"
+      # 设为 "auto" 自动识别默认路由网卡（如 eth0）；设为空字符串 "" 则仅使用用户态 recvmmsg
+      AETHER_RELAY_XDP_IFACE: "${AETHER_RELAY_XDP_IFACE:-auto}"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+      memlock:
+        soft: -1
+        hard: -1
