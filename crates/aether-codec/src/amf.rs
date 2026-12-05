@@ -521,6 +521,31 @@ impl AmfEncoder {
         texture: &ID3D11Texture2D,
         force_idr: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        // Hard-cap in-flight frames inside AMF's hardware queue to <= 2:
+        // 1. Keeps VCE/VCN 100% fed with async overlap (frame N encoding while N+1 submits),
+        // 2. Prevents 15-frame (250-500 ms) input queue buildup that causes sluggish window drag,
+        // 3. Prevents AMF_INPUT_FULL (25) and guarantees NV12 ring textures (8 slots) never collide.
+        const MAX_IN_FLIGHT: u64 = 2;
+        if self.frames_submitted.saturating_sub(self.frames_emitted) >= MAX_IN_FLIGHT {
+            if let Some(pkt) = self.try_recv_encoded()? {
+                return Ok(Some(pkt));
+            }
+            if let Some(rx) = self.output_rx.as_ref() {
+                match rx.recv_timeout(Duration::from_millis(4)) {
+                    Ok(Ok(pkt)) => {
+                        self.frames_emitted = self.frames_emitted.saturating_add(1);
+                        return Ok(Some(pkt));
+                    }
+                    Ok(Err(err)) => return Err(err),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                    | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Ok(None);
+                    }
+                }
+            }
+            return Ok(None);
+        }
+
         let submit_tex = self.open_for_encode_device(texture)?;
         unsafe {
             let mut surface: *mut AMFSurface = std::ptr::null_mut();
@@ -571,7 +596,7 @@ impl AmfEncoder {
             let t0 = Instant::now();
             // Submit current frame without ever touching QueryOutput on this thread:
             // the dedicated `amf-query-out` thread drains finished bitstreams continuously.
-            let submit_deadline = Instant::now() + Duration::from_millis(35);
+            let submit_deadline = Instant::now() + Duration::from_millis(12);
             let mut input_full_retries = 0u32;
             loop {
                 let rc = ((*(*self.encoder).pVtbl).SubmitInput)(
@@ -582,11 +607,18 @@ impl AmfEncoder {
                     self.frames_submitted = self.frames_submitted.saturating_add(1);
                     break;
                 }
-                if rc == AMF_INPUT_FULL && Instant::now() < submit_deadline {
-                    input_full_retries += 1;
-                    std::thread::yield_now();
-                    std::thread::sleep(Duration::from_millis(1));
-                    continue;
+                if rc == AMF_INPUT_FULL {
+                    if Instant::now() < submit_deadline {
+                        input_full_retries += 1;
+                        std::thread::yield_now();
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    // AMF_INPUT_FULL (25) is normal backpressure when the GPU hardware is at
+                    // 100% peak encode throughput — NEVER treat it as a fatal error or fall back
+                    // to CPU OpenH264! Cleanly drop this excess frame and drain any ready packet.
+                    let _ = ((*(*surface).pVtbl).Release)(surface);
+                    return self.try_recv_encoded();
                 }
                 let _ = ((*(*surface).pVtbl).Release)(surface);
                 return Err(format!("AMF SubmitInput failed: {rc}"));
@@ -597,10 +629,11 @@ impl AmfEncoder {
             let completed_pkt = self.try_recv_encoded()?;
             if self.frames_submitted % 60 == 1 {
                 tracing::info!(
-                    "AMF {} async: submit={:.1}ms full_retries={} (submitted={}, emitted={})",
+                    "AMF {} async: submit={:.1}ms full_retries={} in_flight={} (submitted={}, emitted={})",
                     self.codec.label(),
                     submit_us as f64 / 1000.0,
                     input_full_retries,
+                    self.frames_submitted.saturating_sub(self.frames_emitted),
                     self.frames_submitted,
                     self.frames_emitted,
                 );
