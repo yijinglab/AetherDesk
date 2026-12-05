@@ -216,7 +216,7 @@ pub async fn serve_authenticated_peer(
             let chosen_relay = aether_net::udp_fastpath::select_fastest_relay_node(&candidates)
                 .await
                 .unwrap_or(active_relay);
-            let ctrl_token = std::env::var("AETHER_RELAY_CONTROL_TOKEN").ok();
+            let ctrl_token = crate::load_saved_relay_control_token();
             let alloc = match aether_net::udp_fastpath::allocate_udp_relay_session(
                 &chosen_relay,
                 ctrl_token.as_deref(),

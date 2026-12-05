@@ -44,6 +44,7 @@ export component MainWindow inherits Window {
     in-out property <string> remote-passcode-input: "";
     in-out property <string> signal-url-input: "http://127.0.0.1:8440";
     in-out property <string> relay-url-input: "";
+    in-out property <string> relay-token-input: "";
     in-out property <bool> yuv444-enabled: false;
     // 0 = Native (follow host), 1 = Auto (match window), 2 = 2160p, 3 = 1440p, 4 = 1080p, 5 = 720p
     in-out property <int> stream-resolution-index: 1;
@@ -64,6 +65,7 @@ export component MainWindow inherits Window {
     callback connect-remote(string, string, bool, int, int, int, string);
     callback apply-signal-url(string, string);
     callback settings-edited(string, string);
+    callback save-relay-token(string);
     callback start-embedded-signal();
     callback disconnect-active-sharing();
     callback elevate-host();
@@ -588,6 +590,35 @@ export component MainWindow inherits Window {
                     Button {
                         text: "Apply Now";
                         clicked => { root.apply-signal-url(root.signal-url-input, root.relay-url-input); }
+                    }
+                }
+
+                HorizontalBox {
+                    spacing: 10px;
+
+                    Text {
+                        text: "Relay Token:";
+                        color: #8b949e;
+                        font-size: 12px;
+                        min-width: 84px;
+                        vertical-alignment: center;
+                    }
+
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        input-type: password;
+                        placeholder-text: "UDP relay control token (optional; empty = no auth)";
+                        text <=> root.relay-token-input;
+                        accepted => { root.save-relay-token(root.relay-token-input); }
+                        edited => { root.save-relay-token(root.relay-token-input); }
+                    }
+
+                    if root.relay-token-input != "" : Button {
+                        text: "Clear";
+                        clicked => {
+                            root.relay-token-input = "";
+                            root.save-relay-token("");
+                        }
                     }
                 }
             }

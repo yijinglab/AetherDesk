@@ -158,6 +158,32 @@ fn save_relay_url_locally(url: &str) {
     let _ = std::fs::write(path, url.trim());
 }
 
+fn relay_token_settings_file_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("AetherDesk").join("relay_control_token.txt")
+}
+
+pub(crate) fn load_saved_relay_control_token() -> Option<String> {
+    if let Ok(raw) = std::fs::read_to_string(relay_token_settings_file_path()) {
+        let trimmed = raw.trim().to_string();
+        return if trimmed.is_empty() { None } else { Some(trimmed) };
+    }
+    std::env::var("AETHER_RELAY_CONTROL_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn save_relay_control_token_locally(token: &str) {
+    let path = relay_token_settings_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, token.trim());
+}
+
 fn auto_rotate_settings_file_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -673,6 +699,12 @@ fn main() -> anyhow::Result<()> {
     if let Some(saved_relay) = load_saved_relay_url() {
         ui.set_relay_url_input(saved_relay.into());
     }
+    if let Some(saved_token) = load_saved_relay_control_token() {
+        ui.set_relay_token_input(saved_token.into());
+    }
+    ui.on_save_relay_token(move |tok| {
+        save_relay_control_token_locally(tok.as_str());
+    });
 
     setup_tray_and_m2_callbacks(
         &ui,
