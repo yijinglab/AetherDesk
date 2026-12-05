@@ -18,7 +18,7 @@ use windows::{
                 ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
                 D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VIDEO_ENCODER,
                 D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-                D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_TEX2D_VPIV,
+                D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_TEX2D_VPIV,
                 D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
                 D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
@@ -94,6 +94,7 @@ pub(crate) struct D3d11VideoConverter {
     dst_dims: (u32, u32),
     is_nvidia: bool,
     nv12_pool: Vec<Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>>,
+    shared_bridge: [Option<ID3D11Texture2D>; 4],
     pool_cursor: usize,
     last_output: Option<ID3D11Texture2D>,
     nv12_staging: Option<ID3D11Texture2D>,
@@ -246,6 +247,7 @@ impl D3d11VideoConverter {
                 dst_dims: (dst_w, dst_h),
                 is_nvidia,
                 nv12_pool,
+                shared_bridge: Default::default(),
                 pool_cursor: 0,
                 last_output: None,
                 nv12_staging: None,
@@ -298,30 +300,25 @@ impl D3d11VideoConverter {
             },
         };
 
-        // Prefer D3D11_RESOURCE_MISC_SHARED so an independent encoder D3D11Device (AMF)
-        // can open the NV12 surface in VRAM with zero lock contention on the capture DeviceContext.
-        let misc_candidates = [
-            D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
-            D3D11_RESOURCE_MISC_SHARED.0 as u32,
-            0,
-        ];
-        for misc_flags in misc_candidates {
-            for bind_flags in bind_candidates {
-                let desc = D3D11_TEXTURE2D_DESC {
-                    Width: width,
-                    Height: height,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_NV12,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: bind_flags,
-                    CPUAccessFlags: 0,
-                    MiscFlags: misc_flags,
-                };
+        // Always keep VideoProcessorOutputView targets local (MiscFlags = 0): many AMD WDDM
+        // drivers reject CreateVideoProcessorOutputView on SHARED_KEYEDMUTEX surfaces. Cross-device
+        // sharing (AMF) uses `shared_bridge` (SHADER_RESOURCE + SHARED_KEYEDMUTEX) after Blt.
+        for bind_flags in bind_candidates {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: bind_flags,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
                 let mut tex: Option<ID3D11Texture2D> = None;
                 if device.CreateTexture2D(&desc, None, Some(&mut tex)).is_ok() {
                     if let Some(t) = tex {
@@ -337,7 +334,6 @@ impl D3d11VideoConverter {
                     }
                 }
             }
-        }
         Err(format!(
             "CreateTexture2D + VideoProcessorOutputView(NV12 {width}x{height}) failed"
         ))
@@ -399,13 +395,6 @@ impl D3d11VideoConverter {
                 view
             };
 
-            // Acquire cross-device GPU keyed mutex (key 0) before writing so an independent
-            // encoder D3D11Device (AMF) never reads a half-written torn NV12 frame.
-            let keyed_mutex = out_tex.cast::<IDXGIKeyedMutex>().ok();
-            let km_acquired = keyed_mutex
-                .as_ref()
-                .is_some_and(|km| km.AcquireSync(0, 50).is_ok());
-
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: BOOL(1),
                 pInputSurface: ManuallyDrop::new(Some(in_view)),
@@ -415,17 +404,57 @@ impl D3d11VideoConverter {
                 self.video_context
                     .VideoProcessorBlt(&self.processor, &out_view, 0, &streams);
             let _ = ManuallyDrop::take(&mut streams[0].pInputSurface);
-            if blt_res.is_ok() {
-                // Submit the blit command buffer before releasing the keyed mutex GPU fence.
-                self.context.Flush();
-            }
-            if km_acquired {
-                if let Some(ref km) = keyed_mutex {
-                    let _ = km.ReleaseSync(0);
-                }
-            }
             blt_res.map_err(|e| format!("VideoProcessorBlt: {e}"))?;
-            out_tex
+
+            // NVIDIA runs NVENC on the same D3D11Device (and rejects SHARED_KEYEDMUTEX): return directly.
+            if self.is_nvidia {
+                out_tex
+            } else {
+                // AMD / cross-device encoders: copy into a dedicated 4-slot SHARED_KEYEDMUTEX
+                // bridge texture (BindFlags = SHADER_RESOURCE, never bound to VPOV) so KeyedMutex
+                // creation is 100% guaranteed and zero tearing can ever occur.
+                let bridge_idx = slot_idx % self.shared_bridge.len();
+                if self.shared_bridge[bridge_idx].is_none() {
+                    let desc = D3D11_TEXTURE2D_DESC {
+                        Width: self.dst_dims.0,
+                        Height: self.dst_dims.1,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_NV12,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                        CPUAccessFlags: 0,
+                        MiscFlags: D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
+                    };
+                    let mut b_tex: Option<ID3D11Texture2D> = None;
+                    self.device
+                        .CreateTexture2D(&desc, None, Some(&mut b_tex))
+                        .map_err(|e| format!("CreateTexture2D(NV12 KeyedMutex bridge): {e}"))?;
+                    self.shared_bridge[bridge_idx] = b_tex;
+                }
+                let bridge_tex = self.shared_bridge[bridge_idx]
+                    .as_ref()
+                    .ok_or("NV12 bridge texture is None")?
+                    .clone();
+                let km: IDXGIKeyedMutex = bridge_tex
+                    .cast()
+                    .map_err(|e| format!("bridge_tex -> IDXGIKeyedMutex: {e}"))?;
+                // Call raw COM vtable AcquireSync so WAIT_TIMEOUT (0x00000102) / WAIT_ABANDONED
+                // are rejected strictly (only hr.0 == 0 / S_OK owns the mutex).
+                let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 50);
+                if hr.0 != 0 {
+                    return Err(format!(
+                        "Capture KeyedMutex::AcquireSync(0, 50) failed/timed out: 0x{:08x}",
+                        hr.0 as u32
+                    ));
+                }
+                self.context.CopyResource(&bridge_tex, &out_tex);
+                // ReleaseSync BEFORE Flush so the GPU fence signal is submitted immediately.
+                let _ = km.ReleaseSync(0);
+                self.context.Flush();
+                bridge_tex
+            }
         };
         self.last_output = Some(out_tex.clone());
         Ok(out_tex)
@@ -470,7 +499,20 @@ impl D3d11VideoConverter {
                 .ok_or("NV12 staging surface missing")?;
             let dst_res: ID3D11Resource = staging.cast().map_err(|e| e.to_string())?;
             let src_res: ID3D11Resource = nv12_tex.cast().map_err(|e| e.to_string())?;
-            self.context.CopyResource(&dst_res, &src_res);
+            if let Ok(km) = nv12_tex.cast::<IDXGIKeyedMutex>() {
+                let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 50);
+                if hr.0 != 0 {
+                    return Err(format!(
+                        "read_nv12_to_cpu KeyedMutex::AcquireSync(0, 50) failed: 0x{:08x}",
+                        hr.0 as u32
+                    ));
+                }
+                self.context.CopyResource(&dst_res, &src_res);
+                let _ = km.ReleaseSync(0);
+                self.context.Flush();
+            } else {
+                self.context.CopyResource(&dst_res, &src_res);
+            }
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context

@@ -48,8 +48,12 @@ unsafe extern "system" fn on_video_sequence(
     let f = &*fmt;
     let disp_w = (f.display_area.right - f.display_area.left).max(2) as u32;
     let disp_h = (f.display_area.bottom - f.display_area.top).max(2) as u32;
-    let coded_w = f.coded_width.max(disp_w);
-    let coded_h = f.coded_height.max(disp_h);
+    // NVDEC post-proc NV12 surfaces require even width/height alignment; align explicitly so
+    // `uv_offset = pitch * state.coded_height` never drifts across odd display crops.
+    let target_w = ((disp_w + 1) & !1).max(2);
+    let target_h = ((disp_h + 1) & !1).max(2);
+    let coded_w = f.coded_width.max(target_w);
+    let coded_h = f.coded_height.max(target_h);
     let num_surfaces = (u32::from(f.min_num_decode_surfaces).max(4) + 2).min(20);
 
     if !state.decoder.is_null() {
@@ -79,15 +83,15 @@ unsafe extern "system" fn on_video_sequence(
         },
         OutputFormat: CUDA_VIDEO_SURFACE_NV12,
         DeinterlaceMode: CUDA_VIDEO_DEINTERLACE_WEAVE,
-        ulTargetWidth: disp_w,
-        ulTargetHeight: disp_h,
+        ulTargetWidth: target_w,
+        ulTargetHeight: target_h,
         ulNumOutputSurfaces: 2,
         vidLock: state.ctx_lock,
         target_rect: CudaRectI16 {
             left: 0,
             top: 0,
-            right: disp_w as i16,
-            bottom: disp_h as i16,
+            right: target_w as i16,
+            bottom: target_h as i16,
         },
         ..Default::default()
     };
@@ -102,9 +106,9 @@ unsafe extern "system" fn on_video_sequence(
     }
 
     state.decoder = dec;
-    state.width = disp_w;
-    state.height = disp_h;
-    state.coded_height = disp_h;
+    state.width = target_w;
+    state.height = target_h;
+    state.coded_height = target_h;
     num_surfaces as i32
 }
 
@@ -303,7 +307,8 @@ impl NvdecDecoder {
                 },
                 ulMaxNumDecodeSurfaces: 8,
                 ulClockRate: 10_000_000,
-                ulErrorThreshold: 100,
+                // Drop corrupted/incomplete macroblock frames instead of displaying torn error-concealed blocks.
+                ulErrorThreshold: 0,
                 // Zero display delay for ultra-low-latency live desktop streaming (no B-frames).
                 ulMaxDisplayDelay: 0,
                 pUserData: (&mut *state as *mut ParserCallbackState) as *mut c_void,

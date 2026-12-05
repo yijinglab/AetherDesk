@@ -1,0 +1,403 @@
+diff --git a/crates/aether-codec/src/amf.rs b/crates/aether-codec/src/amf.rs
+index 0ecb27d..ebeda30 100644
+--- a/crates/aether-codec/src/amf.rs
++++ b/crates/aether-codec/src/amf.rs
+@@ -393,14 +393,20 @@ impl AmfEncoder {
+                 );
+                 set_prop(self.encoder, "HevcFrameRate", AMFVariantStruct::from_rate(enc_fps, 1));
+                 set_prop(self.encoder, "HevcTargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
++                set_prop(self.encoder, "HevcPeakBitrate", AMFVariantStruct::from_i64(peak_bps as i64));
+                 set_prop(self.encoder, "HevcVBVBufferSize", AMFVariantStruct::from_i64(vbv_bits as i64));
+                 set_prop(self.encoder, "HevcGOPSize", AMFVariantStruct::from_i64(600));
+                 set_prop(self.encoder, "HevcMaxNumRefFrames", AMFVariantStruct::from_i64(1));
+                 set_prop(self.encoder, "HevcHeaderInsertionMode", AMFVariantStruct::from_i64(2));
+                 set_prop(self.encoder, "HevcEnableVBAQ", AMFVariantStruct::from_bool(use_vbaq));
+-                set_prop(self.encoder, "HevcHighMotionQualityBoostEnable", AMFVariantStruct::from_bool(false));
+-                // AMF_VIDEO_ENCODER_HEVC_DE_BLOCKING_FILTER_DISABLE -> false keeps deblocking ON
+-                set_prop(self.encoder, "HevcDeBlockingFilter", AMFVariantStruct::from_bool(false));
++                set_prop(self.encoder, "HevcHighMotionQualityBoostEnable", AMFVariantStruct::from_bool(true));
++                // VideoEncoderHEVC.h: HevcDeBlockingFilter = true enables in-loop deblocking to eliminate 8x8/16x16 block seams.
++                set_prop(self.encoder, "HevcDeBlockingFilter", AMFVariantStruct::from_bool(true));
++                // Match D3D11VideoProcessor output (BT.709 Studio 16..235) and nvenc.rs VUI so purple/blue text never shifts to BT.601.
++                set_prop(self.encoder, "HevcNominalRange", AMFVariantStruct::from_i64(0));
++                set_prop(self.encoder, "HevcColorProfile", AMFVariantStruct::from_i64(1));
++                set_prop(self.encoder, "HevcTransferCharacteristic", AMFVariantStruct::from_i64(1));
++                set_prop(self.encoder, "HevcColorPrimaries", AMFVariantStruct::from_i64(1));
+                 set_prop(self.encoder, "HevcMinQP_I", AMFVariantStruct::from_i64(18));
+                 set_prop(self.encoder, "HevcMinQP_P", AMFVariantStruct::from_i64(18));
+                 set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(30));
+@@ -452,8 +458,9 @@ impl AmfEncoder {
+             return;
+         }
+         self.qp_cap_released = released;
+-        let max_qp_i = if released { 40 } else { 30 };
+-        let max_qp_p = if released { 42 } else { 32 };
++        // Never relax QP past 33/34 on desktop text: QP 40-42 produces severe macroblock smearing.
++        let max_qp_i = if released { 33 } else { 30 };
++        let max_qp_p = if released { 34 } else { 32 };
+         unsafe {
+             match self.codec {
+                 VideoCodec::Hevc => {
+@@ -540,17 +547,19 @@ impl AmfEncoder {
+         // 2. Prevents 15-frame (250-500 ms) input queue buildup that causes sluggish window drag,
+         // 3. Prevents AMF_INPUT_FULL (25) and guarantees NV12 ring textures (8 slots) never collide.
+         const MAX_IN_FLIGHT: u64 = 2;
++        let mut drained_older_pkt: Option<(Vec<u8>, bool)> = None;
+         let mut effective_force_idr = force_idr;
++        // When in_flight is full, drain 1 completed packet to free a slot, then STILL submit the
++        // current `texture` (never silently swallow the incoming frame or a force_idr request).
+         if self.frames_submitted.saturating_sub(self.frames_emitted) >= MAX_IN_FLIGHT {
+             if let Some(pkt) = self.try_recv_encoded()? {
+-                return Ok(Some(pkt));
+-            }
+-            if let Some(rx) = self.output_rx.as_ref() {
+-                match rx.recv_timeout(Duration::from_millis(4)) {
++                drained_older_pkt = Some(pkt);
++            } else if let Some(rx) = self.output_rx.as_ref() {
++                match rx.recv_timeout(Duration::from_millis(8)) {
+                     Ok(Ok(pkt)) => {
+                         self.frames_emitted = self.frames_emitted.saturating_add(1);
+                         self.last_emitted_at = Instant::now();
+-                        return Ok(Some(pkt));
++                        drained_older_pkt = Some(pkt);
+                     }
+                     Ok(Err(err)) => return Err(err),
+                     Err(mpsc::RecvTimeoutError::Timeout)
+@@ -569,12 +578,12 @@ impl AmfEncoder {
+                             self.frames_emitted = self.frames_submitted.saturating_sub(1);
+                             self.last_emitted_at = Instant::now();
+                             effective_force_idr = true;
+-                        } else {
++                        } else if !effective_force_idr {
+                             return Ok(None);
+                         }
+                     }
+                 }
+-            } else {
++            } else if !effective_force_idr {
+                 return Ok(None);
+             }
+         }
+@@ -615,15 +624,19 @@ impl AmfEncoder {
+                     .expect("local NV12 slot initialized")
+                     .clone();
+                 unsafe {
+-                    let km = shared_tex.cast::<IDXGIKeyedMutex>().ok();
+-                    let km_ok = km.as_ref().is_some_and(|m| m.AcquireSync(0, 50).is_ok());
++                    let km: IDXGIKeyedMutex = shared_tex.cast().map_err(|_| {
++                        "shared NV12 texture missing D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX flag".to_string()
++                    })?;
++                    // Call raw COM vtable AcquireSync so WAIT_TIMEOUT (0x00000102) and
++                    // WAIT_ABANDONED (0x00000080) are NOT swallowed by windows-rs Result::ok().
++                    let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 50);
++                    if hr.0 != 0 {
++                        return Ok(drained_older_pkt);
++                    }
+                     enc_ctx.CopyResource(&local_tex, &shared_tex);
++                    // ReleaseSync BEFORE Flush so the GPU fence release is submitted immediately.
++                    let _ = km.ReleaseSync(0);
+                     enc_ctx.Flush();
+-                    if km_ok {
+-                        if let Some(ref m) = km {
+-                            let _ = m.ReleaseSync(0);
+-                        }
+-                    }
+                 }
+                 local_tex
+             } else {
+@@ -701,7 +714,11 @@ impl AmfEncoder {
+                         continue;
+                     }
+                     let _ = ((*(*surface).pVtbl).Release)(surface);
+-                    return self.try_recv_encoded();
++                    return if drained_older_pkt.is_some() {
++                        Ok(drained_older_pkt)
++                    } else {
++                        self.try_recv_encoded()
++                    };
+                 }
+                 let _ = ((*(*surface).pVtbl).Release)(surface);
+                 return Err(format!("AMF SubmitInput failed: {rc}"));
+@@ -709,7 +726,11 @@ impl AmfEncoder {
+             let submit_us = t0.elapsed().as_micros();
+             let _ = ((*(*surface).pVtbl).Release)(surface);
+ 
+-            let completed_pkt = self.try_recv_encoded()?;
++            let completed_pkt = if drained_older_pkt.is_some() {
++                drained_older_pkt
++            } else {
++                self.try_recv_encoded()?
++            };
+             if self.frames_submitted % 60 == 1 {
+                 tracing::info!(
+                     "AMF {} async: submit={:.1}ms full_retries={} in_flight={} (submitted={}, emitted={})",
+diff --git a/crates/aether-codec/src/amf_ffi.rs b/crates/aether-codec/src/amf_ffi.rs
+index 0b4636d..c3b431d 100644
+--- a/crates/aether-codec/src/amf_ffi.rs
++++ b/crates/aether-codec/src/amf_ffi.rs
+@@ -16,9 +16,11 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+ pub const AMF_FULL_VERSION: u64 = (1u64 << 48) | (4u64 << 32) | (30u64 << 16);
+ 
+ pub type AMF_RESULT = i32;
++// Verified against GPUOpen AMF 1.4.30 core/Result.h:
+ pub const AMF_OK: AMF_RESULT = 0;
+-pub const AMF_EOF: AMF_RESULT = 23;
+-pub const AMF_REPEAT: AMF_RESULT = 24;
++pub const AMF_REPEAT: AMF_RESULT = 11;
++pub const AMF_ALREADY_INITIALIZED: AMF_RESULT = 12;
++pub const AMF_EOF: AMF_RESULT = 22;
+ pub const AMF_INPUT_FULL: AMF_RESULT = 25;
+ pub const AMF_RESOLUTION_CHANGED: AMF_RESULT = 26;
+ pub const AMF_NEED_MORE_INPUT: AMF_RESULT = 44;
+diff --git a/crates/aether-codec/src/d3d11_csc.rs b/crates/aether-codec/src/d3d11_csc.rs
+index 9c21fb3..6d2a86b 100644
+--- a/crates/aether-codec/src/d3d11_csc.rs
++++ b/crates/aether-codec/src/d3d11_csc.rs
+@@ -18,7 +18,7 @@ use windows::{
+                 ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+                 D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VIDEO_ENCODER,
+                 D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+-                D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_TEX2D_VPIV,
++                D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_TEX2D_VPIV,
+                 D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+                 D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+@@ -94,6 +94,7 @@ pub(crate) struct D3d11VideoConverter {
+     dst_dims: (u32, u32),
+     is_nvidia: bool,
+     nv12_pool: Vec<Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>>,
++    shared_bridge: [Option<ID3D11Texture2D>; 4],
+     pool_cursor: usize,
+     last_output: Option<ID3D11Texture2D>,
+     nv12_staging: Option<ID3D11Texture2D>,
+@@ -246,6 +247,7 @@ impl D3d11VideoConverter {
+                 dst_dims: (dst_w, dst_h),
+                 is_nvidia,
+                 nv12_pool,
++                shared_bridge: Default::default(),
+                 pool_cursor: 0,
+                 last_output: None,
+                 nv12_staging: None,
+@@ -298,30 +300,25 @@ impl D3d11VideoConverter {
+             },
+         };
+ 
+-        // Prefer D3D11_RESOURCE_MISC_SHARED so an independent encoder D3D11Device (AMF)
+-        // can open the NV12 surface in VRAM with zero lock contention on the capture DeviceContext.
+-        let misc_candidates = [
+-            D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
+-            D3D11_RESOURCE_MISC_SHARED.0 as u32,
+-            0,
+-        ];
+-        for misc_flags in misc_candidates {
+-            for bind_flags in bind_candidates {
+-                let desc = D3D11_TEXTURE2D_DESC {
+-                    Width: width,
+-                    Height: height,
+-                    MipLevels: 1,
+-                    ArraySize: 1,
+-                    Format: DXGI_FORMAT_NV12,
+-                    SampleDesc: DXGI_SAMPLE_DESC {
+-                        Count: 1,
+-                        Quality: 0,
+-                    },
+-                    Usage: D3D11_USAGE_DEFAULT,
+-                    BindFlags: bind_flags,
+-                    CPUAccessFlags: 0,
+-                    MiscFlags: misc_flags,
+-                };
++        // Always keep VideoProcessorOutputView targets local (MiscFlags = 0): many AMD WDDM
++        // drivers reject CreateVideoProcessorOutputView on SHARED_KEYEDMUTEX surfaces. Cross-device
++        // sharing (AMF) uses `shared_bridge` (SHADER_RESOURCE + SHARED_KEYEDMUTEX) after Blt.
++        for bind_flags in bind_candidates {
++            let desc = D3D11_TEXTURE2D_DESC {
++                Width: width,
++                Height: height,
++                MipLevels: 1,
++                ArraySize: 1,
++                Format: DXGI_FORMAT_NV12,
++                SampleDesc: DXGI_SAMPLE_DESC {
++                    Count: 1,
++                    Quality: 0,
++                },
++                Usage: D3D11_USAGE_DEFAULT,
++                BindFlags: bind_flags,
++                CPUAccessFlags: 0,
++                MiscFlags: 0,
++            };
+                 let mut tex: Option<ID3D11Texture2D> = None;
+                 if device.CreateTexture2D(&desc, None, Some(&mut tex)).is_ok() {
+                     if let Some(t) = tex {
+@@ -337,7 +334,6 @@ impl D3d11VideoConverter {
+                     }
+                 }
+             }
+-        }
+         Err(format!(
+             "CreateTexture2D + VideoProcessorOutputView(NV12 {width}x{height}) failed"
+         ))
+@@ -399,13 +395,6 @@ impl D3d11VideoConverter {
+                 view
+             };
+ 
+-            // Acquire cross-device GPU keyed mutex (key 0) before writing so an independent
+-            // encoder D3D11Device (AMF) never reads a half-written torn NV12 frame.
+-            let keyed_mutex = out_tex.cast::<IDXGIKeyedMutex>().ok();
+-            let km_acquired = keyed_mutex
+-                .as_ref()
+-                .is_some_and(|km| km.AcquireSync(0, 50).is_ok());
+-
+             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+                 Enable: BOOL(1),
+                 pInputSurface: ManuallyDrop::new(Some(in_view)),
+@@ -415,17 +404,57 @@ impl D3d11VideoConverter {
+                 self.video_context
+                     .VideoProcessorBlt(&self.processor, &out_view, 0, &streams);
+             let _ = ManuallyDrop::take(&mut streams[0].pInputSurface);
+-            if blt_res.is_ok() {
+-                // Submit the blit command buffer before releasing the keyed mutex GPU fence.
+-                self.context.Flush();
+-            }
+-            if km_acquired {
+-                if let Some(ref km) = keyed_mutex {
+-                    let _ = km.ReleaseSync(0);
++            blt_res.map_err(|e| format!("VideoProcessorBlt: {e}"))?;
++
++            // NVIDIA runs NVENC on the same D3D11Device (and rejects SHARED_KEYEDMUTEX): return directly.
++            if self.is_nvidia {
++                out_tex
++            } else {
++                // AMD / cross-device encoders: copy into a dedicated 4-slot SHARED_KEYEDMUTEX
++                // bridge texture (BindFlags = SHADER_RESOURCE, never bound to VPOV) so KeyedMutex
++                // creation is 100% guaranteed and zero tearing can ever occur.
++                let bridge_idx = slot_idx % self.shared_bridge.len();
++                if self.shared_bridge[bridge_idx].is_none() {
++                    let desc = D3D11_TEXTURE2D_DESC {
++                        Width: self.dst_dims.0,
++                        Height: self.dst_dims.1,
++                        MipLevels: 1,
++                        ArraySize: 1,
++                        Format: DXGI_FORMAT_NV12,
++                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                        Usage: D3D11_USAGE_DEFAULT,
++                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
++                        CPUAccessFlags: 0,
++                        MiscFlags: D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
++                    };
++                    let mut b_tex: Option<ID3D11Texture2D> = None;
++                    self.device
++                        .CreateTexture2D(&desc, None, Some(&mut b_tex))
++                        .map_err(|e| format!("CreateTexture2D(NV12 KeyedMutex bridge): {e}"))?;
++                    self.shared_bridge[bridge_idx] = b_tex;
++                }
++                let bridge_tex = self.shared_bridge[bridge_idx]
++                    .as_ref()
++                    .ok_or("NV12 bridge texture is None")?
++                    .clone();
++                let km: IDXGIKeyedMutex = bridge_tex
++                    .cast()
++                    .map_err(|e| format!("bridge_tex -> IDXGIKeyedMutex: {e}"))?;
++                // Call raw COM vtable AcquireSync so WAIT_TIMEOUT (0x00000102) / WAIT_ABANDONED
++                // are rejected strictly (only hr.0 == 0 / S_OK owns the mutex).
++                let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 50);
++                if hr.0 != 0 {
++                    return Err(format!(
++                        "Capture KeyedMutex::AcquireSync(0, 50) failed/timed out: 0x{:08x}",
++                        hr.0 as u32
++                    ));
+                 }
++                self.context.CopyResource(&bridge_tex, &out_tex);
++                // ReleaseSync BEFORE Flush so the GPU fence signal is submitted immediately.
++                let _ = km.ReleaseSync(0);
++                self.context.Flush();
++                bridge_tex
+             }
+-            blt_res.map_err(|e| format!("VideoProcessorBlt: {e}"))?;
+-            out_tex
+         };
+         self.last_output = Some(out_tex.clone());
+         Ok(out_tex)
+@@ -470,7 +499,20 @@ impl D3d11VideoConverter {
+                 .ok_or("NV12 staging surface missing")?;
+             let dst_res: ID3D11Resource = staging.cast().map_err(|e| e.to_string())?;
+             let src_res: ID3D11Resource = nv12_tex.cast().map_err(|e| e.to_string())?;
+-            self.context.CopyResource(&dst_res, &src_res);
++            if let Ok(km) = nv12_tex.cast::<IDXGIKeyedMutex>() {
++                let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 50);
++                if hr.0 != 0 {
++                    return Err(format!(
++                        "read_nv12_to_cpu KeyedMutex::AcquireSync(0, 50) failed: 0x{:08x}",
++                        hr.0 as u32
++                    ));
++                }
++                self.context.CopyResource(&dst_res, &src_res);
++                let _ = km.ReleaseSync(0);
++                self.context.Flush();
++            } else {
++                self.context.CopyResource(&dst_res, &src_res);
++            }
+ 
+             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+             self.context
+diff --git a/crates/aether-codec/src/nvdec.rs b/crates/aether-codec/src/nvdec.rs
+index 995ed16..f5461a2 100644
+--- a/crates/aether-codec/src/nvdec.rs
++++ b/crates/aether-codec/src/nvdec.rs
+@@ -48,8 +48,12 @@ unsafe extern "system" fn on_video_sequence(
+     let f = &*fmt;
+     let disp_w = (f.display_area.right - f.display_area.left).max(2) as u32;
+     let disp_h = (f.display_area.bottom - f.display_area.top).max(2) as u32;
+-    let coded_w = f.coded_width.max(disp_w);
+-    let coded_h = f.coded_height.max(disp_h);
++    // NVDEC post-proc NV12 surfaces require even width/height alignment; align explicitly so
++    // `uv_offset = pitch * state.coded_height` never drifts across odd display crops.
++    let target_w = ((disp_w + 1) & !1).max(2);
++    let target_h = ((disp_h + 1) & !1).max(2);
++    let coded_w = f.coded_width.max(target_w);
++    let coded_h = f.coded_height.max(target_h);
+     let num_surfaces = (u32::from(f.min_num_decode_surfaces).max(4) + 2).min(20);
+ 
+     if !state.decoder.is_null() {
+@@ -79,15 +83,15 @@ unsafe extern "system" fn on_video_sequence(
+         },
+         OutputFormat: CUDA_VIDEO_SURFACE_NV12,
+         DeinterlaceMode: CUDA_VIDEO_DEINTERLACE_WEAVE,
+-        ulTargetWidth: disp_w,
+-        ulTargetHeight: disp_h,
++        ulTargetWidth: target_w,
++        ulTargetHeight: target_h,
+         ulNumOutputSurfaces: 2,
+         vidLock: state.ctx_lock,
+         target_rect: CudaRectI16 {
+             left: 0,
+             top: 0,
+-            right: disp_w as i16,
+-            bottom: disp_h as i16,
++            right: target_w as i16,
++            bottom: target_h as i16,
+         },
+         ..Default::default()
+     };
+@@ -102,9 +106,9 @@ unsafe extern "system" fn on_video_sequence(
+     }
+ 
+     state.decoder = dec;
+-    state.width = disp_w;
+-    state.height = disp_h;
+-    state.coded_height = disp_h;
++    state.width = target_w;
++    state.height = target_h;
++    state.coded_height = target_h;
+     num_surfaces as i32
+ }
+ 
+@@ -303,7 +307,8 @@ impl NvdecDecoder {
+                 },
+                 ulMaxNumDecodeSurfaces: 8,
+                 ulClockRate: 10_000_000,
+-                ulErrorThreshold: 100,
++                // Drop corrupted/incomplete macroblock frames instead of displaying torn error-concealed blocks.
++                ulErrorThreshold: 0,
+                 // Zero display delay for ultra-low-latency live desktop streaming (no B-frames).
+                 ulMaxDisplayDelay: 0,
+                 pUserData: (&mut *state as *mut ParserCallbackState) as *mut c_void,

@@ -393,14 +393,20 @@ impl AmfEncoder {
                 );
                 set_prop(self.encoder, "HevcFrameRate", AMFVariantStruct::from_rate(enc_fps, 1));
                 set_prop(self.encoder, "HevcTargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
+                set_prop(self.encoder, "HevcPeakBitrate", AMFVariantStruct::from_i64(peak_bps as i64));
                 set_prop(self.encoder, "HevcVBVBufferSize", AMFVariantStruct::from_i64(vbv_bits as i64));
                 set_prop(self.encoder, "HevcGOPSize", AMFVariantStruct::from_i64(600));
                 set_prop(self.encoder, "HevcMaxNumRefFrames", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "HevcHeaderInsertionMode", AMFVariantStruct::from_i64(2));
                 set_prop(self.encoder, "HevcEnableVBAQ", AMFVariantStruct::from_bool(use_vbaq));
-                set_prop(self.encoder, "HevcHighMotionQualityBoostEnable", AMFVariantStruct::from_bool(false));
-                // AMF_VIDEO_ENCODER_HEVC_DE_BLOCKING_FILTER_DISABLE -> false keeps deblocking ON
-                set_prop(self.encoder, "HevcDeBlockingFilter", AMFVariantStruct::from_bool(false));
+                set_prop(self.encoder, "HevcHighMotionQualityBoostEnable", AMFVariantStruct::from_bool(true));
+                // VideoEncoderHEVC.h: HevcDeBlockingFilter = true enables in-loop deblocking to eliminate 8x8/16x16 block seams.
+                set_prop(self.encoder, "HevcDeBlockingFilter", AMFVariantStruct::from_bool(true));
+                // Match D3D11VideoProcessor output (BT.709 Studio 16..235) and nvenc.rs VUI so purple/blue text never shifts to BT.601.
+                set_prop(self.encoder, "HevcNominalRange", AMFVariantStruct::from_i64(0));
+                set_prop(self.encoder, "HevcColorProfile", AMFVariantStruct::from_i64(1));
+                set_prop(self.encoder, "HevcTransferCharacteristic", AMFVariantStruct::from_i64(1));
+                set_prop(self.encoder, "HevcColorPrimaries", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "HevcMinQP_I", AMFVariantStruct::from_i64(18));
                 set_prop(self.encoder, "HevcMinQP_P", AMFVariantStruct::from_i64(18));
                 set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(30));
@@ -452,8 +458,9 @@ impl AmfEncoder {
             return;
         }
         self.qp_cap_released = released;
-        let max_qp_i = if released { 40 } else { 30 };
-        let max_qp_p = if released { 42 } else { 32 };
+        // Never relax QP past 33/34 on desktop text: QP 40-42 produces severe macroblock smearing.
+        let max_qp_i = if released { 33 } else { 30 };
+        let max_qp_p = if released { 34 } else { 32 };
         unsafe {
             match self.codec {
                 VideoCodec::Hevc => {
@@ -540,17 +547,19 @@ impl AmfEncoder {
         // 2. Prevents 15-frame (250-500 ms) input queue buildup that causes sluggish window drag,
         // 3. Prevents AMF_INPUT_FULL (25) and guarantees NV12 ring textures (8 slots) never collide.
         const MAX_IN_FLIGHT: u64 = 2;
+        let mut drained_older_pkt: Option<(Vec<u8>, bool)> = None;
         let mut effective_force_idr = force_idr;
+        // When in_flight is full, drain 1 completed packet to free a slot, then STILL submit the
+        // current `texture` (never silently swallow the incoming frame or a force_idr request).
         if self.frames_submitted.saturating_sub(self.frames_emitted) >= MAX_IN_FLIGHT {
             if let Some(pkt) = self.try_recv_encoded()? {
-                return Ok(Some(pkt));
-            }
-            if let Some(rx) = self.output_rx.as_ref() {
-                match rx.recv_timeout(Duration::from_millis(4)) {
+                drained_older_pkt = Some(pkt);
+            } else if let Some(rx) = self.output_rx.as_ref() {
+                match rx.recv_timeout(Duration::from_millis(8)) {
                     Ok(Ok(pkt)) => {
                         self.frames_emitted = self.frames_emitted.saturating_add(1);
                         self.last_emitted_at = Instant::now();
-                        return Ok(Some(pkt));
+                        drained_older_pkt = Some(pkt);
                     }
                     Ok(Err(err)) => return Err(err),
                     Err(mpsc::RecvTimeoutError::Timeout)
@@ -569,12 +578,12 @@ impl AmfEncoder {
                             self.frames_emitted = self.frames_submitted.saturating_sub(1);
                             self.last_emitted_at = Instant::now();
                             effective_force_idr = true;
-                        } else {
+                        } else if !effective_force_idr {
                             return Ok(None);
                         }
                     }
                 }
-            } else {
+            } else if !effective_force_idr {
                 return Ok(None);
             }
         }
@@ -615,15 +624,19 @@ impl AmfEncoder {
                     .expect("local NV12 slot initialized")
                     .clone();
                 unsafe {
-                    let km = shared_tex.cast::<IDXGIKeyedMutex>().ok();
-                    let km_ok = km.as_ref().is_some_and(|m| m.AcquireSync(0, 50).is_ok());
-                    enc_ctx.CopyResource(&local_tex, &shared_tex);
-                    enc_ctx.Flush();
-                    if km_ok {
-                        if let Some(ref m) = km {
-                            let _ = m.ReleaseSync(0);
-                        }
+                    let km: IDXGIKeyedMutex = shared_tex.cast().map_err(|_| {
+                        "shared NV12 texture missing D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX flag".to_string()
+                    })?;
+                    // Call raw COM vtable AcquireSync so WAIT_TIMEOUT (0x00000102) and
+                    // WAIT_ABANDONED (0x00000080) are NOT swallowed by windows-rs Result::ok().
+                    let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 50);
+                    if hr.0 != 0 {
+                        return Ok(drained_older_pkt);
                     }
+                    enc_ctx.CopyResource(&local_tex, &shared_tex);
+                    // ReleaseSync BEFORE Flush so the GPU fence release is submitted immediately.
+                    let _ = km.ReleaseSync(0);
+                    enc_ctx.Flush();
                 }
                 local_tex
             } else {
@@ -701,7 +714,11 @@ impl AmfEncoder {
                         continue;
                     }
                     let _ = ((*(*surface).pVtbl).Release)(surface);
-                    return self.try_recv_encoded();
+                    return if drained_older_pkt.is_some() {
+                        Ok(drained_older_pkt)
+                    } else {
+                        self.try_recv_encoded()
+                    };
                 }
                 let _ = ((*(*surface).pVtbl).Release)(surface);
                 return Err(format!("AMF SubmitInput failed: {rc}"));
@@ -709,7 +726,11 @@ impl AmfEncoder {
             let submit_us = t0.elapsed().as_micros();
             let _ = ((*(*surface).pVtbl).Release)(surface);
 
-            let completed_pkt = self.try_recv_encoded()?;
+            let completed_pkt = if drained_older_pkt.is_some() {
+                drained_older_pkt
+            } else {
+                self.try_recv_encoded()?
+            };
             if self.frames_submitted % 60 == 1 {
                 tracing::info!(
                     "AMF {} async: submit={:.1}ms full_retries={} in_flight={} (submitted={}, emitted={})",

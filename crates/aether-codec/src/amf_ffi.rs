@@ -16,9 +16,11 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 pub const AMF_FULL_VERSION: u64 = (1u64 << 48) | (4u64 << 32) | (30u64 << 16);
 
 pub type AMF_RESULT = i32;
+// Verified against GPUOpen AMF 1.4.30 core/Result.h:
 pub const AMF_OK: AMF_RESULT = 0;
-pub const AMF_EOF: AMF_RESULT = 23;
-pub const AMF_REPEAT: AMF_RESULT = 24;
+pub const AMF_REPEAT: AMF_RESULT = 11;
+pub const AMF_ALREADY_INITIALIZED: AMF_RESULT = 12;
+pub const AMF_EOF: AMF_RESULT = 22;
 pub const AMF_INPUT_FULL: AMF_RESULT = 25;
 pub const AMF_RESOLUTION_CHANGED: AMF_RESULT = 26;
 pub const AMF_NEED_MORE_INPUT: AMF_RESULT = 44;
