@@ -4,11 +4,14 @@
 
 use crate::amf_ffi::{
     wide_z, AMFBuffer, AMFComponent, AMFContext, AMFData, AMFSurface, AMFVariantStruct,
-    AmfRuntime, AMF_DX11_0, AMF_INPUT_FULL, AMF_MEMORY_HOST, AMF_OK, AMF_REPEAT, AMF_SURFACE_NV12,
+    AmfRuntime, AMF_DX11_0, AMF_EOF, AMF_INPUT_FULL, AMF_MEMORY_HOST, AMF_OK, AMF_REPEAT,
+    AMF_SURFACE_NV12,
 };
 use crate::rate_plan::{mf_peak_bitrate_bps, single_frame_vbv_bits};
 use crate::{copy_strided_plane_into, ChromaMode, DecodedYuvPlanes, VideoCodec};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
@@ -59,7 +62,28 @@ fn check_amd_device(device: &ID3D11Device) -> Result<(), String> {
     Ok(())
 }
 
-/// Zero-copy D3D11 -> AMD AMF hardware encoder (`AMFVideoEncoderHW_HEVC` / `AMFVideoEncoderVCE_AVC`).
+#[derive(Clone, Copy)]
+struct SendEncoderPtr(*mut AMFComponent);
+unsafe impl Send for SendEncoderPtr {}
+
+unsafe fn extract_amf_packet(out_data: *mut AMFData, codec: VideoCodec) -> Option<(Vec<u8>, bool)> {
+    let buf = out_data as *mut AMFBuffer;
+    let size = ((*(*buf).pVtbl).GetSize)(buf);
+    let ptr = ((*(*buf).pVtbl).GetNative)(buf) as *const u8;
+    let mut payload = Vec::new();
+    if !ptr.is_null() && size > 0 {
+        payload.extend_from_slice(std::slice::from_raw_parts(ptr, size));
+    }
+    let _ = ((*(*buf).pVtbl).Release)(buf);
+    if payload.is_empty() {
+        return None;
+    }
+    let is_key = is_annexb_keyframe(&payload, codec);
+    Some((payload, is_key))
+}
+
+/// Zero-copy D3D11 -> AMD AMF hardware encoder (`AMFVideoEncoderHW_HEVC` / `AMFVideoEncoderVCE_AVC`)
+/// with a dedicated background `QueryOutput` thread so `SubmitInput` never blocks on output polling.
 pub struct AmfEncoder {
     context: *mut AMFContext,
     encoder: *mut AMFComponent,
@@ -71,12 +95,28 @@ pub struct AmfEncoder {
     frames_submitted: u64,
     frames_emitted: u64,
     qp_cap_released: bool,
+    applied_bitrate_bps: u64,
+    last_rate_update: Instant,
+    output_rx: Option<mpsc::Receiver<Result<(Vec<u8>, bool), String>>>,
+    stop_flag: Arc<AtomicBool>,
+    query_thread: Option<JoinHandle<()>>,
 }
 
 unsafe impl Send for AmfEncoder {}
 
 impl Drop for AmfEncoder {
     fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        unsafe {
+            if !self.encoder.is_null() {
+                // Wake any QueryOutput(timeout=16ms) call immediately before joining.
+                let _ = ((*(*self.encoder).pVtbl).Flush)(self.encoder);
+            }
+        }
+        if let Some(handle) = self.query_thread.take() {
+            let _ = handle.join();
+        }
+        self.output_rx = None;
         unsafe {
             if !self.encoder.is_null() {
                 let _ = ((*(*self.encoder).pVtbl).Terminate)(self.encoder);
@@ -135,17 +175,23 @@ impl AmfEncoder {
                 ));
             }
 
-            let enc = Self {
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let mut enc = Self {
                 context,
                 encoder,
                 _d3d_device: device.clone(),
                 width,
                 height,
                 codec,
-                label: format!("AMD AMF Direct (VRAM zero-copy, {} ULL)", codec.label()),
+                label: format!("AMD AMF Direct (VRAM zero-copy, {} ULL async)", codec.label()),
                 frames_submitted: 0,
                 frames_emitted: 0,
                 qp_cap_released: false,
+                applied_bitrate_bps: 0,
+                last_rate_update: Instant::now(),
+                output_rx: None,
+                stop_flag: Arc::clone(&stop_flag),
+                query_thread: None,
             };
 
             enc.configure_properties(bitrate_kbps, fps);
@@ -163,6 +209,52 @@ impl AmfEncoder {
                 ));
             }
 
+            let (output_tx, output_rx) = mpsc::channel::<Result<(Vec<u8>, bool), String>>();
+            let enc_ptr = SendEncoderPtr(enc.encoder);
+            let query_handle = std::thread::Builder::new()
+                .name("amf-query-out".into())
+                .spawn(move || {
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        let t_q = Instant::now();
+                        let mut out_data: *mut AMFData = std::ptr::null_mut();
+                        let rc = ((*(*enc_ptr.0).pVtbl).QueryOutput)(enc_ptr.0, &mut out_data);
+                        if rc == AMF_OK && !out_data.is_null() {
+                            if let Some(pkt) = extract_amf_packet(out_data, codec) {
+                                if output_tx.send(Ok(pkt)).is_err() {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        if rc == AMF_EOF {
+                            break;
+                        }
+                        if rc == AMF_REPEAT || rc == AMF_OK {
+                            // On Polaris (RX 480 VCE 3.4) where QueryTimeout is ignored,
+                            // QueryOutput returns AMF_REPEAT immediately; sleep 1 ms off the
+                            // submit thread instead of busy-spinning.
+                            if t_q.elapsed() < Duration::from_micros(500) {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            continue;
+                        }
+                        if stop_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if output_tx
+                            .send(Err(format!("AMF QueryOutput failed: {rc}")))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                })
+                .map_err(|e| format!("failed to spawn AMF QueryOutput thread: {e}"))?;
+
+            enc.output_rx = Some(output_rx);
+            enc.query_thread = Some(query_handle);
+
             Ok(enc)
         }
     }
@@ -175,7 +267,7 @@ impl AmfEncoder {
         }
     }
 
-    unsafe fn configure_properties(&self, bitrate_kbps: u32, fps: u32) {
+    unsafe fn configure_properties(&mut self, bitrate_kbps: u32, fps: u32) {
         let capped_kbps = if self.codec == VideoCodec::Hevc {
             bitrate_kbps.clamp(1_500, 45_000)
         } else {
@@ -194,6 +286,11 @@ impl AmfEncoder {
             self.height,
         ));
         let vbv_bits = (bitrate_bps / 2).clamp(min_vbv.max(4_000_000), 32_000_000);
+        // VBAQ sharpens desktop text under PEAK_CONSTRAINED_VBR, but on Polaris (RX 480)
+        // at 4K its extra GPU compute pass cuts throughput below 30 fps. Enable up to 2K.
+        let use_vbaq = self.width < 3840;
+        self.applied_bitrate_bps = bitrate_bps;
+        self.last_rate_update = Instant::now();
 
         match self.codec {
             VideoCodec::Hevc => {
@@ -203,9 +300,11 @@ impl AmfEncoder {
                 set_prop(self.encoder, "HevcEnablePreAnalysis", AMFVariantStruct::from_bool(false));
                 set_prop(self.encoder, "HevcRateControlPreAnalysisEnable", AMFVariantStruct::from_bool(false));
                 set_prop(self.encoder, "HevcRateControlSkipFrameEnable", AMFVariantStruct::from_bool(false));
-                set_prop(self.encoder, "HevcQueryTimeout", AMFVariantStruct::from_i64(0));
-                // 1 = LATENCY_CONSTRAINED_VBR in VideoEncoderHEVC.h
-                set_prop(self.encoder, "HevcRateControlMethod", AMFVariantStruct::from_i64(1));
+                // 16 ms hardware fence timeout for the dedicated background QueryOutput thread
+                // (VCN/RDNA sleeps on HW interrupt; Polaris ignores and uses 1 ms bg backoff).
+                set_prop(self.encoder, "HevcQueryTimeout", AMFVariantStruct::from_i64(16));
+                // 2 = PEAK_CONSTRAINED_VBR in VideoEncoderHEVC.h (supports VBAQ + PeakBitrate).
+                set_prop(self.encoder, "HevcRateControlMethod", AMFVariantStruct::from_i64(2));
                 set_prop(
                     self.encoder,
                     "HevcFrameSize",
@@ -218,14 +317,15 @@ impl AmfEncoder {
                 set_prop(self.encoder, "HevcGOPSize", AMFVariantStruct::from_i64(600));
                 set_prop(self.encoder, "HevcMaxNumRefFrames", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "HevcHeaderInsertionMode", AMFVariantStruct::from_i64(2));
-                set_prop(self.encoder, "HevcEnableVBAQ", AMFVariantStruct::from_bool(true));
+                set_prop(self.encoder, "HevcEnableVBAQ", AMFVariantStruct::from_bool(use_vbaq));
+                set_prop(self.encoder, "HevcHighMotionQualityBoostEnable", AMFVariantStruct::from_bool(false));
                 // AMF_VIDEO_ENCODER_HEVC_DE_BLOCKING_FILTER_DISABLE -> false keeps deblocking ON
                 set_prop(self.encoder, "HevcDeBlockingFilter", AMFVariantStruct::from_bool(false));
                 set_prop(self.encoder, "HevcMinQP_I", AMFVariantStruct::from_i64(18));
                 set_prop(self.encoder, "HevcMinQP_P", AMFVariantStruct::from_i64(18));
                 set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(34));
-                set_prop(self.encoder, "HevcMaxQP_P", AMFVariantStruct::from_i64(36));
-                if self.width >= 3840 {
+                set_prop(self.encoder, "HevcMaxQP_P", AMFVariantStruct::from_i64(34));
+                if self.width >= 2560 {
                     set_prop(self.encoder, "HevcQuarterPixel", AMFVariantStruct::from_bool(false));
                 }
             }
@@ -236,9 +336,9 @@ impl AmfEncoder {
                 set_prop(self.encoder, "EnablePreAnalysis", AMFVariantStruct::from_bool(false));
                 set_prop(self.encoder, "RateControlPreanalysisEnable", AMFVariantStruct::from_bool(false));
                 set_prop(self.encoder, "RateControlSkipFrameEnable", AMFVariantStruct::from_bool(false));
-                set_prop(self.encoder, "QueryTimeout", AMFVariantStruct::from_i64(0));
-                // 3 = LATENCY_CONSTRAINED_VBR in VideoEncoderVCE.h
-                set_prop(self.encoder, "RateControlMethod", AMFVariantStruct::from_i64(3));
+                set_prop(self.encoder, "QueryTimeout", AMFVariantStruct::from_i64(16));
+                // 2 = PEAK_CONSTRAINED_VBR in VideoEncoderVCE.h (supports VBAQ + PeakBitrate).
+                set_prop(self.encoder, "RateControlMethod", AMFVariantStruct::from_i64(2));
                 set_prop(
                     self.encoder,
                     "FrameSize",
@@ -251,11 +351,12 @@ impl AmfEncoder {
                 set_prop(self.encoder, "BPicturesPattern", AMFVariantStruct::from_i64(0));
                 set_prop(self.encoder, "IDRPeriod", AMFVariantStruct::from_i64(300));
                 set_prop(self.encoder, "MaxNumRefFrames", AMFVariantStruct::from_i64(1));
-                set_prop(self.encoder, "EnableVBAQ", AMFVariantStruct::from_bool(true));
+                set_prop(self.encoder, "EnableVBAQ", AMFVariantStruct::from_bool(use_vbaq));
+                set_prop(self.encoder, "HighMotionQualityBoostEnable", AMFVariantStruct::from_bool(false));
                 set_prop(self.encoder, "DeBlockingFilter", AMFVariantStruct::from_bool(true));
                 set_prop(self.encoder, "MinQP", AMFVariantStruct::from_i64(18));
                 set_prop(self.encoder, "MaxQP", AMFVariantStruct::from_i64(34));
-                if self.width >= 3840 {
+                if self.width >= 2560 {
                     set_prop(self.encoder, "QuarterPixel", AMFVariantStruct::from_bool(false));
                 }
             }
@@ -286,29 +387,32 @@ impl AmfEncoder {
         }
     }
 
-    pub fn reconfigure_bitrate(&mut self, bitrate_kbps: u32, fps: u32) -> Result<(), String> {
+    pub fn reconfigure_bitrate(&mut self, bitrate_kbps: u32, _fps: u32) -> Result<(), String> {
         let capped_kbps = if self.codec == VideoCodec::Hevc {
             bitrate_kbps.clamp(1_500, 45_000)
         } else {
             bitrate_kbps.clamp(1_500, 60_000)
         };
         let bitrate_bps = u64::from(capped_kbps) * 1_000;
-        let peak_bps = u64::from(mf_peak_bitrate_bps(
-            bitrate_bps.min(u64::from(u32::MAX)) as u32,
-            self.codec == VideoCodec::Hevc,
-        ));
-        let enc_fps = self.effective_rc_fps(fps);
+        // Throttle dynamic rate changes (deadband >=15%, interval >=2.5s) and never touch
+        // init-only PeakBitrate (returns AMF_ALREADY_INITIALIZED=12) or FrameRate (forces
+        // 65-200 ms VCE pipeline stall on Polaris).
+        let delta = self.applied_bitrate_bps.abs_diff(bitrate_bps);
+        if self.applied_bitrate_bps > 0
+            && (delta * 100 < self.applied_bitrate_bps * 15
+                || self.last_rate_update.elapsed() < Duration::from_millis(2500))
+        {
+            return Ok(());
+        }
+        self.applied_bitrate_bps = bitrate_bps;
+        self.last_rate_update = Instant::now();
         unsafe {
             match self.codec {
                 VideoCodec::Hevc => {
                     set_prop(self.encoder, "HevcTargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
-                    set_prop(self.encoder, "HevcPeakBitrate", AMFVariantStruct::from_i64(peak_bps as i64));
-                    set_prop(self.encoder, "HevcFrameRate", AMFVariantStruct::from_rate(enc_fps, 1));
                 }
                 VideoCodec::H264 => {
                     set_prop(self.encoder, "TargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
-                    set_prop(self.encoder, "PeakBitrate", AMFVariantStruct::from_i64(peak_bps as i64));
-                    set_prop(self.encoder, "FrameRate", AMFVariantStruct::from_rate(enc_fps, 1));
                 }
             }
         }
@@ -367,11 +471,10 @@ impl AmfEncoder {
             }
 
             let t0 = Instant::now();
-            // 1. Non-blocking FIFO drain of any already-completed previous frame (0 ms stall).
-            let mut completed_pkt = self.try_query_output()?;
-
-            // 2. Submit current frame (d3d11_csc already flushed under ID3D11Multithread lock).
+            // Submit current frame without ever touching QueryOutput on this thread:
+            // the dedicated `amf-query-out` thread drains finished bitstreams continuously.
             let submit_deadline = Instant::now() + Duration::from_millis(35);
+            let mut input_full_retries = 0u32;
             loop {
                 let rc = ((*(*self.encoder).pVtbl).SubmitInput)(
                     self.encoder,
@@ -382,12 +485,7 @@ impl AmfEncoder {
                     break;
                 }
                 if rc == AMF_INPUT_FULL && Instant::now() < submit_deadline {
-                    if completed_pkt.is_none() {
-                        completed_pkt = self.try_query_output()?;
-                        if completed_pkt.is_some() {
-                            continue;
-                        }
-                    }
+                    input_full_retries += 1;
                     std::thread::yield_now();
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
@@ -395,67 +493,41 @@ impl AmfEncoder {
                 let _ = ((*(*surface).pVtbl).Release)(surface);
                 return Err(format!("AMF SubmitInput failed: {rc}"));
             }
+            let submit_us = t0.elapsed().as_micros();
             let _ = ((*(*surface).pVtbl).Release)(surface);
 
-            // 3. One immediate non-blocking probe after SubmitInput — never sleep-wait here!
-            if completed_pkt.is_none() {
-                completed_pkt = self.try_query_output()?;
-            }
-            if completed_pkt.is_some() {
-                self.frames_emitted = self.frames_emitted.saturating_add(1);
-                if self.frames_emitted % 60 == 1 {
-                    tracing::info!(
-                        "AMF {} zero-wait: {:.1}ms (submitted={}, emitted={})",
-                        self.codec.label(),
-                        t0.elapsed().as_micros() as f64 / 1000.0,
-                        self.frames_submitted,
-                        self.frames_emitted,
-                    );
-                }
+            let completed_pkt = self.try_recv_encoded()?;
+            if self.frames_submitted % 60 == 1 {
+                tracing::info!(
+                    "AMF {} async: submit={:.1}ms full_retries={} (submitted={}, emitted={})",
+                    self.codec.label(),
+                    submit_us as f64 / 1000.0,
+                    input_full_retries,
+                    self.frames_submitted,
+                    self.frames_emitted,
+                );
             }
             Ok(completed_pkt)
         }
     }
 
-    /// Non-blocking drain of any in-flight encoded frame from AMF's async hardware queue.
+    /// Non-blocking drain of any completed encoded frame from the background `QueryOutput` thread.
     pub fn poll_pending(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
-        let pkt = unsafe { self.try_query_output()? };
-        if pkt.is_some() {
-            self.frames_emitted = self.frames_emitted.saturating_add(1);
-            if self.frames_emitted % 60 == 1 {
-                tracing::info!(
-                    "AMF {} poll_pending emitted (submitted={}, emitted={})",
-                    self.codec.label(),
-                    self.frames_submitted,
-                    self.frames_emitted,
-                );
-            }
-        }
-        Ok(pkt)
+        self.try_recv_encoded()
     }
 
-    unsafe fn try_query_output(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
-        let mut out_data: *mut AMFData = std::ptr::null_mut();
-        let rc = ((*(*self.encoder).pVtbl).QueryOutput)(self.encoder, &mut out_data);
-        if rc == AMF_OK && !out_data.is_null() {
-            let buf = out_data as *mut AMFBuffer;
-            let size = ((*(*buf).pVtbl).GetSize)(buf);
-            let ptr = ((*(*buf).pVtbl).GetNative)(buf) as *const u8;
-            let mut payload = Vec::new();
-            if !ptr.is_null() && size > 0 {
-                payload.extend_from_slice(std::slice::from_raw_parts(ptr, size));
-            }
-            let _ = ((*(*buf).pVtbl).Release)(buf);
-            if payload.is_empty() {
-                return Ok(None);
-            }
-            let is_key = is_annexb_keyframe(&payload, self.codec);
-            return Ok(Some((payload, is_key)));
-        }
-        if rc == AMF_REPEAT {
+    fn try_recv_encoded(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
+        let Some(rx) = self.output_rx.as_ref() else {
             return Ok(None);
+        };
+        match rx.try_recv() {
+            Ok(Ok(pkt)) => {
+                self.frames_emitted = self.frames_emitted.saturating_add(1);
+                Ok(Some(pkt))
+            }
+            Ok(Err(err)) => Err(err),
+            Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => Ok(None),
         }
-        Err(format!("AMF QueryOutput failed: {rc}"))
     }
 }
 
