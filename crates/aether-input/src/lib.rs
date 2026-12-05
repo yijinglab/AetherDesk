@@ -207,12 +207,15 @@ mod win_imp {
         Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO},
         UI::{
             Input::KeyboardAndMouse::{
-                SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
+                MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+                KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+                KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC_EX, MOUSEEVENTF_ABSOLUTE,
                 MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
                 MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
                 MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
                 MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
+                VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN,
+                VK_NEXT, VK_NUMLOCK, VK_PRIOR, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RWIN, VK_UP,
             },
             WindowsAndMessaging::{
                 GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
@@ -471,19 +474,30 @@ mod win_imp {
                 extended,
                 pressed,
             } => {
+                let sc = scan_code & 0xFF;
+                let is_ext = extended || matches!(sc, 0x5B | 0x5C | 0x5D);
                 let mut flags = KEYEVENTF_SCANCODE;
-                if extended {
+                if is_ext {
                     flags |= KEYEVENTF_EXTENDEDKEY;
                 }
                 if !pressed {
                     flags |= KEYEVENTF_KEYUP;
                 }
+                // Windows 10/11 Explorer requires wVk = VK_LWIN / VK_RWIN alongside
+                // KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY to reliably open Start Menu & Win+*.
+                let final_vk = if is_ext && sc == 0x5B {
+                    VK_LWIN
+                } else if is_ext && sc == 0x5C {
+                    VK_RWIN
+                } else {
+                    VIRTUAL_KEY(0)
+                };
                 send_inputs(&[INPUT {
                     r#type: INPUT_KEYBOARD,
                     Anonymous: INPUT_0 {
                         ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(0),
-                            wScan: scan_code,
+                            wVk: final_vk,
+                            wScan: sc,
                             dwFlags: flags,
                             time: 0,
                             dwExtraInfo: 0,
@@ -491,6 +505,68 @@ mod win_imp {
                     },
                 }])
             }
+        }
+    }
+
+    #[inline]
+    fn is_extended_vk(vk: u16) -> bool {
+        matches!(
+            VIRTUAL_KEY(vk),
+            VK_LWIN
+                | VK_RWIN
+                | VK_RMENU
+                | VK_RCONTROL
+                | VK_INSERT
+                | VK_DELETE
+                | VK_HOME
+                | VK_END
+                | VK_PRIOR
+                | VK_NEXT
+                | VK_LEFT
+                | VK_UP
+                | VK_RIGHT
+                | VK_DOWN
+                | VK_NUMLOCK
+                | VK_DIVIDE
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn inject_key_vk(vk: u16, is_down: bool) {
+        unsafe {
+            let vsc_ex = MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) as u16;
+            let scan_code = vsc_ex & 0xFF;
+            let has_e0_prefix = (vsc_ex & 0xFF00) == 0xE000 || is_extended_vk(vk);
+
+            let mut flags = if scan_code != 0 {
+                KEYEVENTF_SCANCODE
+            } else {
+                KEYBD_EVENT_FLAGS(0)
+            };
+            if has_e0_prefix {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if !is_down {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            let final_vk = if vk == VK_LWIN.0 || vk == VK_RWIN.0 || scan_code == 0 {
+                VIRTUAL_KEY(vk)
+            } else {
+                VIRTUAL_KEY(0)
+            };
+            let input = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: final_vk,
+                        wScan: scan_code,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            let _ = SendInput(&[input], size_of::<INPUT>() as i32);
         }
     }
 

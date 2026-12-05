@@ -1924,11 +1924,15 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
     ) {
         match event {
             WindowEvent::CloseRequested => {
+                #[cfg(target_os = "windows")]
+                win_ll_hook::uninstall();
                 self.release_forwarded_input();
                 event_loop.exit();
             }
             WindowEvent::Focused(false) => {
                 self.window_focused = false;
+                #[cfg(target_os = "windows")]
+                win_ll_hook::set_focused(false);
                 self.release_forwarded_input();
                 if self.relative_mouse {
                     self.set_relative_mouse(event_loop, false);
@@ -1937,6 +1941,8 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             }
             WindowEvent::Focused(true) => {
                 self.window_focused = true;
+                #[cfg(target_os = "windows")]
+                win_ll_hook::install_and_focus(&self.input_tx);
                 self.sync_cursor_inside_video(event_loop);
             }
             WindowEvent::Resized(new_size) => {
@@ -2239,7 +2245,29 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 {
                     use winit::platform::scancode::PhysicalKeyExtScancode;
                     if let Some(raw_sc) = event.physical_key.to_scancode() {
-                        let extended = (raw_sc & 0xE000) != 0 || raw_sc > 0x7F;
+                        let force_ext = matches!(
+                            event.physical_key,
+                            PhysicalKey::Code(
+                                KeyCode::ArrowLeft
+                                    | KeyCode::ArrowRight
+                                    | KeyCode::ArrowUp
+                                    | KeyCode::ArrowDown
+                                    | KeyCode::Insert
+                                    | KeyCode::Delete
+                                    | KeyCode::Home
+                                    | KeyCode::End
+                                    | KeyCode::PageUp
+                                    | KeyCode::PageDown
+                                    | KeyCode::SuperLeft
+                                    | KeyCode::SuperRight
+                                    | KeyCode::ControlRight
+                                    | KeyCode::AltRight
+                                    | KeyCode::NumpadDivide
+                                    | KeyCode::NumLock
+                                    | KeyCode::ContextMenu
+                            )
+                        );
+                        let extended = force_ext || (raw_sc & 0xE000) != 0 || raw_sc > 0x7F;
                         let scan_code = (raw_sc & 0xFF) as u16;
                         let pressed = event.state == ElementState::Pressed;
                         let key = (scan_code, extended);
@@ -2416,6 +2444,107 @@ mod tests {
                 "asymmetric vertical letterbox for ({sw}x{sh}): top={} bottom={bottom_gap}",
                 rect.y
             );
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_ll_hook {
+    use aether_proto::InputEvent;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicIsize, Ordering},
+        Mutex, OnceLock,
+    };
+    use tokio::sync::mpsc::UnboundedSender;
+
+    const WH_KEYBOARD_LL: i32 = 13;
+    const WM_KEYDOWN: usize = 0x0100;
+    const WM_KEYUP: usize = 0x0101;
+    const WM_SYSKEYDOWN: usize = 0x0104;
+    const WM_SYSKEYUP: usize = 0x0105;
+    const VK_LWIN: u32 = 0x5B;
+    const VK_RWIN: u32 = 0x5C;
+    const LLKHF_INJECTED: u32 = 0x10;
+
+    #[repr(C)]
+    struct KbdLlHookStruct {
+        vk_code: u32,
+        scan_code: u32,
+        flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowsHookExW(
+            id_hook: i32,
+            lpfn: unsafe extern "system" fn(i32, usize, isize) -> isize,
+            hmod: isize,
+            dw_thread_id: u32,
+        ) -> isize;
+        fn UnhookWindowsHookEx(hhk: isize) -> i32;
+        fn CallNextHookEx(hhk: isize, n_code: i32, w_param: usize, l_param: isize) -> isize;
+    }
+
+    static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
+    static FOCUSED: AtomicBool = AtomicBool::new(false);
+    static INPUT_TX: OnceLock<Mutex<Option<UnboundedSender<InputEvent>>>> = OnceLock::new();
+
+    unsafe extern "system" fn ll_kbd_proc(code: i32, w_param: usize, l_param: isize) -> isize {
+        if code >= 0 && FOCUSED.load(Ordering::Relaxed) && l_param != 0 {
+            let kb = &*(l_param as *const KbdLlHookStruct);
+            if (kb.flags & LLKHF_INJECTED) == 0 && (kb.vk_code == VK_LWIN || kb.vk_code == VK_RWIN) {
+                let pressed = matches!(w_param, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let released = matches!(w_param, WM_KEYUP | WM_SYSKEYUP);
+                if pressed || released {
+                    let scan_code = if kb.vk_code == VK_LWIN { 0x5B } else { 0x5C };
+                    if let Some(cell) = INPUT_TX.get() {
+                        if let Ok(guard) = cell.lock() {
+                            if let Some(tx) = guard.as_ref() {
+                                let _ = tx.send(InputEvent::KeyScanCode {
+                                    scan_code,
+                                    extended: true,
+                                    pressed,
+                                });
+                            }
+                        }
+                    }
+                    // Suppress local Start Menu while Viewer window is focused.
+                    return 1;
+                }
+            }
+        }
+        CallNextHookEx(0, code, w_param, l_param)
+    }
+
+    pub fn install_and_focus(tx: &UnboundedSender<InputEvent>) {
+        let cell = INPUT_TX.get_or_init(|| Mutex::new(None));
+        if let Ok(mut g) = cell.lock() {
+            *g = Some(tx.clone());
+        }
+        FOCUSED.store(true, Ordering::Relaxed);
+        if HOOK_HANDLE.load(Ordering::Relaxed) == 0 {
+            unsafe {
+                let h = SetWindowsHookExW(WH_KEYBOARD_LL, ll_kbd_proc, 0, 0);
+                if h != 0 {
+                    HOOK_HANDLE.store(h, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    pub fn set_focused(focused: bool) {
+        FOCUSED.store(focused, Ordering::Relaxed);
+    }
+
+    pub fn uninstall() {
+        FOCUSED.store(false, Ordering::Relaxed);
+        let h = HOOK_HANDLE.swap(0, Ordering::Relaxed);
+        if h != 0 {
+            unsafe {
+                let _ = UnhookWindowsHookEx(h);
+            }
         }
     }
 }
