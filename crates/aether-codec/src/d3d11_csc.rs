@@ -285,11 +285,10 @@ impl D3d11VideoConverter {
         // requires `RENDER_TARGET | SHADER_RESOURCE` (without `VIDEO_ENCODER`).
         let rt_sr = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
         let rt_ve = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32;
-        let bind_candidates = if is_nvidia {
-            [rt_sr, rt_ve, D3D11_BIND_RENDER_TARGET.0 as u32]
-        } else {
-            [rt_ve, rt_sr, D3D11_BIND_RENDER_TARGET.0 as u32]
-        };
+        // Both Direct NVENC and Direct AMD AMF require D3D11_BIND_SHADER_RESOURCE so the driver
+        // reads the NV12 surface directly without an implicit 4K GPU copy under ID3D11Multithread.
+        let _ = is_nvidia;
+        let bind_candidates = [rt_sr, rt_ve, D3D11_BIND_RENDER_TARGET.0 as u32];
 
         let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,

@@ -546,8 +546,10 @@ impl DxgiCapturer {
                     // Drop the stale duplication handle BEFORE re-acquiring or rebuilding.
                     drop(dupl);
                     Self::rebind_thread_to_input_desktop();
-                    if attempt <= 2 {
-                        std::thread::sleep(Duration::from_millis(50));
+                    if attempt == 1 {
+                        self.reacquire_duplication_same_device()?;
+                    } else if attempt == 2 {
+                        std::thread::sleep(Duration::from_millis(20));
                         self.reacquire_duplication_same_device()?;
                     } else {
                         // Escalate to a full D3D11Device + IDXGIFactory1 rebuild so IddCx virtual
@@ -621,6 +623,17 @@ impl DxgiCapturer {
                         }) {
                         Ok(captured) => {
                             self.has_captured_initial = true;
+                            if captured.width != self.width || captured.height != self.height {
+                                self.width = captured.width;
+                                self.height = captured.height;
+                                let (l, t, _, _) = self.desktop_rect;
+                                self.desktop_rect = (
+                                    l,
+                                    t,
+                                    l.saturating_add(captured.width as i32),
+                                    t.saturating_add(captured.height as i32),
+                                );
+                            }
                             Some(captured)
                         }
                         Err(err) => {

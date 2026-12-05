@@ -23,7 +23,13 @@ pub fn parse_vdd_instance_id(output: &str) -> Option<String> {
         if let Some((key, val)) = line.split_once(':') {
             let val = val.trim();
             let key_lower = key.to_ascii_lowercase();
-            if key_lower.contains("instance id") || key.contains("实例 ID") || key.contains("实例ID")
+            let val_upper = val.to_ascii_uppercase();
+            if key_lower.contains("instance id")
+                || key.contains("实例 ID")
+                || key.contains("实例ID")
+                || val_upper.starts_with(r"ROOT\DISPLAY\")
+                || val_upper.starts_with(r"ROOT\")
+                || val_upper.starts_with(r"PCI\")
             {
                 current_id = Some(val.to_string());
                 continue;
@@ -137,5 +143,12 @@ Microsoft PnP 实用程序
 类名:                   Display
 "#;
         assert_eq!(parse_vdd_instance_id(zh).as_deref(), Some(r"ROOT\DISPLAY\0002"));
+
+        // Chinese Windows GBK console output decoded via from_utf8_lossy replaces Chinese labels with U+FFFD
+        let zh_gbk_lossy = "\n\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD} ID:                PCI\\VEN_1002&DEV_67DF\\4&1234\n\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}:               Radeon (TM) RX 480 Graphics\n\n\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD} ID:                ROOT\\DISPLAY\\0001\n\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}:               Virtual Display Driver\n";
+        assert_eq!(
+            parse_vdd_instance_id(zh_gbk_lossy).as_deref(),
+            Some(r"ROOT\DISPLAY\0001")
+        );
     }
 }

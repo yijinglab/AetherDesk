@@ -738,7 +738,8 @@ pub async fn serve_authenticated_peer(
         };
         mon_cap.store(initial_monitor_idx, Ordering::Relaxed);
         let mut last_applied_vdd_mode: Option<VddResolution> = None;
-        *rect_cap.lock() = Some(capturer.desktop_rect());
+        let mut last_published_rect = capturer.desktop_rect();
+        *rect_cap.lock() = Some(last_published_rect);
         let mut cursor_pos_seq: u32 = 0;
         let mut last_cursor_pos: Option<(i32, i32, bool)> = None;
         let mut last_shape_hash = [0u8; 32];
@@ -860,6 +861,12 @@ pub async fn serve_authenticated_peer(
                     continue;
                 }
             };
+
+            let cur_rect = capturer.desktop_rect();
+            if cur_rect != last_published_rect {
+                last_published_rect = cur_rect;
+                *rect_cap.lock() = Some(cur_rect);
+            }
 
             if let Some(cur) = tick.cursor {
                 let (mon_w, mon_h) = capturer.dimensions();
@@ -1159,7 +1166,10 @@ pub async fn serve_authenticated_peer(
                 let mut pre_encoded = None;
                 let mut frame_is_synthetic = false;
                 let mut frame_captured_at: Option<Instant> = None;
-                let frame_to_encode = if let Some(desktop) = frame_slot.take_wait(Duration::from_millis(12)) {
+                let frame_to_encode = if let Ok(Some(pending)) = encoder.poll_pending_encoded() {
+                    pre_encoded = Some(pending);
+                    None
+                } else if let Some(desktop) = frame_slot.take_wait(Duration::from_millis(4)) {
                     last_yuv444_frame = if state_snap.yuv444 {
                         Some(desktop.clone())
                     } else {
@@ -1168,11 +1178,6 @@ pub async fn serve_authenticated_peer(
                     tail_flush_remaining = IDLE_TAIL_FLUSH_FRAMES;
                     last_flush_at = Instant::now();
                     Some(desktop)
-                } else if let Ok(Some(pending)) = encoder.poll_pending_encoded() {
-                    // Delayed output of a previously submitted live frame; `last_ts_us` already
-                    // holds that frame's submit timestamp.
-                    pre_encoded = Some(pending);
-                    None
                 } else if shared_cfg.lock().force_keyframe {
                     if state_snap.yuv444 {
                         if let Some(cached) = last_yuv444_frame.clone() {

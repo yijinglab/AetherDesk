@@ -227,7 +227,7 @@ impl HwEncoder {
     fn set_qp_cap_released(&mut self, released: bool) {
         match self {
             Self::Nvenc(n) => n.set_qp_cap_released(released),
-            Self::Amf(_) => {}
+            Self::Amf(a) => a.set_qp_cap_released(released),
             Self::Mf(m) => m.set_qp_cap_released(released),
         }
     }
@@ -1331,6 +1331,7 @@ impl ScreenEncoder {
                     }
                 }
             }
+            let t_csc = std::time::Instant::now();
             let csc_res = match self.gpu_csc.as_mut() {
                 Some(csc) => csc.convert(&input.texture).and_then(|tex| {
                     if !uses_d3d_surfaces {
@@ -1340,9 +1341,11 @@ impl ScreenEncoder {
                 }),
                 None => Err("GPU CSC missing".into()),
             };
+            let csc_us = t_csc.elapsed().as_micros();
 
             match csc_res {
                 Ok(nv12_tex) => {
+                    let t_hw = std::time::Instant::now();
                     let force_idr = std::mem::take(&mut self.force_next_idr);
                     let enc_res = match self.hw.as_mut() {
                         Some(hw) if uses_d3d_surfaces => {
@@ -1351,6 +1354,14 @@ impl ScreenEncoder {
                         Some(hw) => hw.encode_nv12(&self.nv12, force_idr),
                         None => Ok(None),
                     };
+                    let hw_us = t_hw.elapsed().as_micros();
+                    if self.frames_since_reconfig % 60 == 1 {
+                        tracing::info!(
+                            "GPU pipeline split ({enc_w}x{enc_h}): csc={:.1}ms hw_submit={:.1}ms",
+                            csc_us as f64 / 1000.0,
+                            hw_us as f64 / 1000.0
+                        );
+                    }
                     match enc_res {
                         Ok(Some((bitstream, is_keyframe))) => {
                             self.last_d3d11_surface = Some(nv12_tex.clone());

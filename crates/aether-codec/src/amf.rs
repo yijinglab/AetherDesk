@@ -27,7 +27,10 @@ fn get_amf_runtime() -> Result<&'static AmfRuntime, String> {
 
 unsafe fn set_prop(comp: *mut AMFComponent, name: &str, val: AMFVariantStruct) {
     let w = wide_z(name);
-    let _ = ((*(*comp).pVtbl).SetProperty)(comp, w.as_ptr(), val);
+    let rc = ((*(*comp).pVtbl).SetProperty)(comp, w.as_ptr(), val);
+    if rc != AMF_OK {
+        tracing::warn!("AMF SetProperty({name}) returned {rc}");
+    }
 }
 
 unsafe fn set_surface_prop(surf: *mut AMFSurface, name: &str, val: AMFVariantStruct) {
@@ -65,6 +68,9 @@ pub struct AmfEncoder {
     height: u32,
     codec: VideoCodec,
     label: String,
+    frames_submitted: u64,
+    frames_emitted: u64,
+    qp_cap_released: bool,
 }
 
 unsafe impl Send for AmfEncoder {}
@@ -137,6 +143,9 @@ impl AmfEncoder {
                 height,
                 codec,
                 label: format!("AMD AMF Direct (VRAM zero-copy, {} ULL)", codec.label()),
+                frames_submitted: 0,
+                frames_emitted: 0,
+                qp_cap_released: false,
             };
 
             enc.configure_properties(bitrate_kbps, fps);
@@ -158,165 +167,97 @@ impl AmfEncoder {
         }
     }
 
+    fn effective_rc_fps(&self, requested_fps: u32) -> u32 {
+        if self.width >= 3840 {
+            requested_fps.clamp(15, 30)
+        } else {
+            requested_fps.clamp(15, 120)
+        }
+    }
+
     unsafe fn configure_properties(&self, bitrate_kbps: u32, fps: u32) {
-        let bitrate_bps = u64::from(bitrate_kbps.max(500)) * 1_000;
+        let capped_kbps = if self.codec == VideoCodec::Hevc {
+            bitrate_kbps.clamp(1_500, 45_000)
+        } else {
+            bitrate_kbps.clamp(1_500, 60_000)
+        };
+        let bitrate_bps = u64::from(capped_kbps) * 1_000;
         let peak_bps = u64::from(mf_peak_bitrate_bps(
             bitrate_bps.min(u64::from(u32::MAX)) as u32,
             self.codec == VideoCodec::Hevc,
         ));
-        let vbv_bits = u64::from(single_frame_vbv_bits(
+        let enc_fps = self.effective_rc_fps(fps);
+        let min_vbv = u64::from(single_frame_vbv_bits(
             bitrate_bps.min(u64::from(u32::MAX)) as u32,
-            fps.max(15),
+            enc_fps,
             self.width,
             self.height,
         ));
-        let enc_fps = fps.clamp(15, 120);
+        let vbv_bits = (bitrate_bps / 2).clamp(min_vbv.max(4_000_000), 32_000_000);
 
         match self.codec {
             VideoCodec::Hevc => {
-                // Usage: 1 = ULTRA_LOW_LATENCY
                 set_prop(self.encoder, "HevcUsage", AMFVariantStruct::from_i64(1));
-                // QualityPreset: 10 = SPEED (crucial on RX 480 VCE 3.4 for 4K low latency)
-                set_prop(
-                    self.encoder,
-                    "HevcQualityPreset",
-                    AMFVariantStruct::from_i64(10),
-                );
-                // Enable internal zero-buffer low-latency mode & disable all lookahead pre-analysis.
-                set_prop(
-                    self.encoder,
-                    "LowLatencyInternal",
-                    AMFVariantStruct::from_bool(true),
-                );
-                set_prop(
-                    self.encoder,
-                    "HevcEnablePreAnalysis",
-                    AMFVariantStruct::from_bool(false),
-                );
-                set_prop(
-                    self.encoder,
-                    "HevcRateControlPreAnalysisEnable",
-                    AMFVariantStruct::from_bool(false),
-                );
-                set_prop(
-                    self.encoder,
-                    "HevcRateControlSkipFrameEnable",
-                    AMFVariantStruct::from_bool(false),
-                );
-                // Native GPU fence wait (8 ms) instead of 80 ms CPU sleep polling.
-                set_prop(
-                    self.encoder,
-                    "HevcQueryTimeout",
-                    AMFVariantStruct::from_i64(8),
-                );
-                // RateControlMethod: 1 = LATENCY_CONSTRAINED_VBR (zero lookahead buffering on VCE/VCN)
-                set_prop(
-                    self.encoder,
-                    "HevcRateControlMethod",
-                    AMFVariantStruct::from_i64(1),
-                );
+                set_prop(self.encoder, "HevcQualityPreset", AMFVariantStruct::from_i64(10));
+                set_prop(self.encoder, "LowLatencyInternal", AMFVariantStruct::from_bool(true));
+                set_prop(self.encoder, "HevcEnablePreAnalysis", AMFVariantStruct::from_bool(false));
+                set_prop(self.encoder, "HevcRateControlPreAnalysisEnable", AMFVariantStruct::from_bool(false));
+                set_prop(self.encoder, "HevcRateControlSkipFrameEnable", AMFVariantStruct::from_bool(false));
+                set_prop(self.encoder, "HevcQueryTimeout", AMFVariantStruct::from_i64(0));
+                // 1 = LATENCY_CONSTRAINED_VBR in VideoEncoderHEVC.h
+                set_prop(self.encoder, "HevcRateControlMethod", AMFVariantStruct::from_i64(1));
                 set_prop(
                     self.encoder,
                     "HevcFrameSize",
                     AMFVariantStruct::from_size(self.width as i32, self.height as i32),
                 );
-                set_prop(
-                    self.encoder,
-                    "HevcFrameRate",
-                    AMFVariantStruct::from_rate(enc_fps, 1),
-                );
-                set_prop(
-                    self.encoder,
-                    "HevcTargetBitrate",
-                    AMFVariantStruct::from_i64(bitrate_bps as i64),
-                );
-                set_prop(
-                    self.encoder,
-                    "HevcPeakBitrate",
-                    AMFVariantStruct::from_i64(peak_bps as i64),
-                );
-                set_prop(
-                    self.encoder,
-                    "HevcVBVBufferSize",
-                    AMFVariantStruct::from_i64(vbv_bits as i64),
-                );
+                set_prop(self.encoder, "HevcFrameRate", AMFVariantStruct::from_rate(enc_fps, 1));
+                set_prop(self.encoder, "HevcTargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
+                set_prop(self.encoder, "HevcPeakBitrate", AMFVariantStruct::from_i64(peak_bps as i64));
+                set_prop(self.encoder, "HevcVBVBufferSize", AMFVariantStruct::from_i64(vbv_bits as i64));
                 set_prop(self.encoder, "HevcGOPSize", AMFVariantStruct::from_i64(600));
-                set_prop(
-                    self.encoder,
-                    "HevcMaxNumRefFrames",
-                    AMFVariantStruct::from_i64(1),
-                );
-                // HeaderInsertionMode: 2 = IDR_ALIGNED (inject VPS/SPS/PPS before every IDR)
-                set_prop(
-                    self.encoder,
-                    "HevcHeaderInsertionMode",
-                    AMFVariantStruct::from_i64(2),
-                );
+                set_prop(self.encoder, "HevcMaxNumRefFrames", AMFVariantStruct::from_i64(1));
+                set_prop(self.encoder, "HevcHeaderInsertionMode", AMFVariantStruct::from_i64(2));
+                set_prop(self.encoder, "HevcEnableVBAQ", AMFVariantStruct::from_bool(true));
+                // AMF_VIDEO_ENCODER_HEVC_DE_BLOCKING_FILTER_DISABLE -> false keeps deblocking ON
+                set_prop(self.encoder, "HevcDeBlockingFilter", AMFVariantStruct::from_bool(false));
+                set_prop(self.encoder, "HevcMinQP_I", AMFVariantStruct::from_i64(18));
+                set_prop(self.encoder, "HevcMinQP_P", AMFVariantStruct::from_i64(18));
+                set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(34));
+                set_prop(self.encoder, "HevcMaxQP_P", AMFVariantStruct::from_i64(36));
+                if self.width >= 3840 {
+                    set_prop(self.encoder, "HevcQuarterPixel", AMFVariantStruct::from_bool(false));
+                }
             }
             VideoCodec::H264 => {
-                // Usage: 1 = ULTRA_LOW_LATENCY
                 set_prop(self.encoder, "Usage", AMFVariantStruct::from_i64(1));
-                // QualityPreset: 1 = SPEED
                 set_prop(self.encoder, "QualityPreset", AMFVariantStruct::from_i64(1));
-                set_prop(
-                    self.encoder,
-                    "LowLatencyInternal",
-                    AMFVariantStruct::from_bool(true),
-                );
-                set_prop(
-                    self.encoder,
-                    "EnablePreAnalysis",
-                    AMFVariantStruct::from_bool(false),
-                );
-                set_prop(
-                    self.encoder,
-                    "RateControlPreanalysisEnable",
-                    AMFVariantStruct::from_i64(0),
-                );
-                set_prop(
-                    self.encoder,
-                    "RateControlSkipFrameEnable",
-                    AMFVariantStruct::from_bool(false),
-                );
-                set_prop(
-                    self.encoder,
-                    "QueryTimeout",
-                    AMFVariantStruct::from_i64(8),
-                );
-                // RateControlMethod: 1 = LATENCY_CONSTRAINED_VBR
-                set_prop(
-                    self.encoder,
-                    "RateControlMethod",
-                    AMFVariantStruct::from_i64(1),
-                );
+                set_prop(self.encoder, "LowLatencyInternal", AMFVariantStruct::from_bool(true));
+                set_prop(self.encoder, "EnablePreAnalysis", AMFVariantStruct::from_bool(false));
+                set_prop(self.encoder, "RateControlPreanalysisEnable", AMFVariantStruct::from_bool(false));
+                set_prop(self.encoder, "RateControlSkipFrameEnable", AMFVariantStruct::from_bool(false));
+                set_prop(self.encoder, "QueryTimeout", AMFVariantStruct::from_i64(0));
+                // 3 = LATENCY_CONSTRAINED_VBR in VideoEncoderVCE.h
+                set_prop(self.encoder, "RateControlMethod", AMFVariantStruct::from_i64(3));
                 set_prop(
                     self.encoder,
                     "FrameSize",
                     AMFVariantStruct::from_size(self.width as i32, self.height as i32),
                 );
-                set_prop(
-                    self.encoder,
-                    "FrameRate",
-                    AMFVariantStruct::from_rate(enc_fps, 1),
-                );
-                set_prop(
-                    self.encoder,
-                    "TargetBitrate",
-                    AMFVariantStruct::from_i64(bitrate_bps as i64),
-                );
-                set_prop(
-                    self.encoder,
-                    "PeakBitrate",
-                    AMFVariantStruct::from_i64(peak_bps as i64),
-                );
-                set_prop(
-                    self.encoder,
-                    "VBVBufferSize",
-                    AMFVariantStruct::from_i64(vbv_bits as i64),
-                );
+                set_prop(self.encoder, "FrameRate", AMFVariantStruct::from_rate(enc_fps, 1));
+                set_prop(self.encoder, "TargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
+                set_prop(self.encoder, "PeakBitrate", AMFVariantStruct::from_i64(peak_bps as i64));
+                set_prop(self.encoder, "VBVBufferSize", AMFVariantStruct::from_i64(vbv_bits as i64));
                 set_prop(self.encoder, "BPicturesPattern", AMFVariantStruct::from_i64(0));
                 set_prop(self.encoder, "IDRPeriod", AMFVariantStruct::from_i64(300));
                 set_prop(self.encoder, "MaxNumRefFrames", AMFVariantStruct::from_i64(1));
+                set_prop(self.encoder, "EnableVBAQ", AMFVariantStruct::from_bool(true));
+                set_prop(self.encoder, "DeBlockingFilter", AMFVariantStruct::from_bool(true));
+                set_prop(self.encoder, "MinQP", AMFVariantStruct::from_i64(18));
+                set_prop(self.encoder, "MaxQP", AMFVariantStruct::from_i64(34));
+                if self.width >= 3840 {
+                    set_prop(self.encoder, "QuarterPixel", AMFVariantStruct::from_bool(false));
+                }
             }
         }
     }
@@ -325,47 +266,49 @@ impl AmfEncoder {
         &self.label
     }
 
+    pub fn set_qp_cap_released(&mut self, released: bool) {
+        if self.qp_cap_released == released {
+            return;
+        }
+        self.qp_cap_released = released;
+        let max_qp_i = if released { 42 } else { 34 };
+        let max_qp_p = if released { 44 } else { 36 };
+        unsafe {
+            match self.codec {
+                VideoCodec::Hevc => {
+                    set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(max_qp_i));
+                    set_prop(self.encoder, "HevcMaxQP_P", AMFVariantStruct::from_i64(max_qp_p));
+                }
+                VideoCodec::H264 => {
+                    set_prop(self.encoder, "MaxQP", AMFVariantStruct::from_i64(max_qp_p));
+                }
+            }
+        }
+    }
+
     pub fn reconfigure_bitrate(&mut self, bitrate_kbps: u32, fps: u32) -> Result<(), String> {
-        let bitrate_bps = u64::from(bitrate_kbps.max(500)) * 1_000;
+        let capped_kbps = if self.codec == VideoCodec::Hevc {
+            bitrate_kbps.clamp(1_500, 45_000)
+        } else {
+            bitrate_kbps.clamp(1_500, 60_000)
+        };
+        let bitrate_bps = u64::from(capped_kbps) * 1_000;
         let peak_bps = u64::from(mf_peak_bitrate_bps(
             bitrate_bps.min(u64::from(u32::MAX)) as u32,
             self.codec == VideoCodec::Hevc,
         ));
+        let enc_fps = self.effective_rc_fps(fps);
         unsafe {
             match self.codec {
                 VideoCodec::Hevc => {
-                    set_prop(
-                        self.encoder,
-                        "HevcTargetBitrate",
-                        AMFVariantStruct::from_i64(bitrate_bps as i64),
-                    );
-                    set_prop(
-                        self.encoder,
-                        "HevcPeakBitrate",
-                        AMFVariantStruct::from_i64(peak_bps as i64),
-                    );
-                    set_prop(
-                        self.encoder,
-                        "HevcFrameRate",
-                        AMFVariantStruct::from_rate(fps.clamp(15, 120), 1),
-                    );
+                    set_prop(self.encoder, "HevcTargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
+                    set_prop(self.encoder, "HevcPeakBitrate", AMFVariantStruct::from_i64(peak_bps as i64));
+                    set_prop(self.encoder, "HevcFrameRate", AMFVariantStruct::from_rate(enc_fps, 1));
                 }
                 VideoCodec::H264 => {
-                    set_prop(
-                        self.encoder,
-                        "TargetBitrate",
-                        AMFVariantStruct::from_i64(bitrate_bps as i64),
-                    );
-                    set_prop(
-                        self.encoder,
-                        "PeakBitrate",
-                        AMFVariantStruct::from_i64(peak_bps as i64),
-                    );
-                    set_prop(
-                        self.encoder,
-                        "FrameRate",
-                        AMFVariantStruct::from_rate(fps.clamp(15, 120), 1),
-                    );
+                    set_prop(self.encoder, "TargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
+                    set_prop(self.encoder, "PeakBitrate", AMFVariantStruct::from_i64(peak_bps as i64));
+                    set_prop(self.encoder, "FrameRate", AMFVariantStruct::from_rate(enc_fps, 1));
                 }
             }
         }
@@ -423,29 +366,29 @@ impl AmfEncoder {
                 }
             }
 
-            // Flush D3D11 CSC work immediately so the GPU encoder starts without batch delay.
-            if let Ok(ctx) = self._d3d_device.GetImmediateContext() {
-                ctx.Flush();
-            }
+            let t0 = Instant::now();
+            // 1. Non-blocking FIFO drain of any already-completed previous frame (0 ms stall).
+            let mut completed_pkt = self.try_query_output()?;
 
-            // Submit surface; if the encoder input queue is full, drain one completed output first.
-            let mut drained_before_submit: Option<(Vec<u8>, bool)> = None;
-            let submit_deadline = Instant::now() + Duration::from_millis(20);
+            // 2. Submit current frame (d3d11_csc already flushed under ID3D11Multithread lock).
+            let submit_deadline = Instant::now() + Duration::from_millis(35);
             loop {
                 let rc = ((*(*self.encoder).pVtbl).SubmitInput)(
                     self.encoder,
                     surface as *mut AMFData,
                 );
                 if rc == AMF_OK {
+                    self.frames_submitted = self.frames_submitted.saturating_add(1);
                     break;
                 }
                 if rc == AMF_INPUT_FULL && Instant::now() < submit_deadline {
-                    if drained_before_submit.is_none() {
-                        if let Ok(Some(pkt)) = self.try_query_output(force_idr) {
-                            drained_before_submit = Some(pkt);
+                    if completed_pkt.is_none() {
+                        completed_pkt = self.try_query_output()?;
+                        if completed_pkt.is_some() {
                             continue;
                         }
                     }
+                    std::thread::yield_now();
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
@@ -454,31 +397,44 @@ impl AmfEncoder {
             }
             let _ = ((*(*surface).pVtbl).Release)(surface);
 
-            if let Some(pkt) = drained_before_submit {
-                return Ok(Some(pkt));
+            // 3. One immediate non-blocking probe after SubmitInput — never sleep-wait here!
+            if completed_pkt.is_none() {
+                completed_pkt = self.try_query_output()?;
             }
-
-            // Use AMF's native QueryTimeout (8 ms) plus a short 12 ms ceiling so pipelined
-            // frames never stall for 80 ms; any in-flight frame is drained via `poll_pending`.
-            let query_deadline = Instant::now() + Duration::from_millis(12);
-            loop {
-                match self.try_query_output(force_idr)? {
-                    Some(pkt) => return Ok(Some(pkt)),
-                    None if Instant::now() < query_deadline => {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    None => return Ok(None),
+            if completed_pkt.is_some() {
+                self.frames_emitted = self.frames_emitted.saturating_add(1);
+                if self.frames_emitted % 60 == 1 {
+                    tracing::info!(
+                        "AMF {} zero-wait: {:.1}ms (submitted={}, emitted={})",
+                        self.codec.label(),
+                        t0.elapsed().as_micros() as f64 / 1000.0,
+                        self.frames_submitted,
+                        self.frames_emitted,
+                    );
                 }
             }
+            Ok(completed_pkt)
         }
     }
 
     /// Non-blocking drain of any in-flight encoded frame from AMF's async hardware queue.
     pub fn poll_pending(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
-        unsafe { self.try_query_output(false) }
+        let pkt = unsafe { self.try_query_output()? };
+        if pkt.is_some() {
+            self.frames_emitted = self.frames_emitted.saturating_add(1);
+            if self.frames_emitted % 60 == 1 {
+                tracing::info!(
+                    "AMF {} poll_pending emitted (submitted={}, emitted={})",
+                    self.codec.label(),
+                    self.frames_submitted,
+                    self.frames_emitted,
+                );
+            }
+        }
+        Ok(pkt)
     }
 
-    unsafe fn try_query_output(&mut self, force_idr: bool) -> Result<Option<(Vec<u8>, bool)>, String> {
+    unsafe fn try_query_output(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
         let mut out_data: *mut AMFData = std::ptr::null_mut();
         let rc = ((*(*self.encoder).pVtbl).QueryOutput)(self.encoder, &mut out_data);
         if rc == AMF_OK && !out_data.is_null() {
@@ -493,7 +449,7 @@ impl AmfEncoder {
             if payload.is_empty() {
                 return Ok(None);
             }
-            let is_key = force_idr || is_annexb_keyframe(&payload, self.codec);
+            let is_key = is_annexb_keyframe(&payload, self.codec);
             return Ok(Some((payload, is_key)));
         }
         if rc == AMF_REPEAT {
@@ -570,6 +526,7 @@ impl AmfDecoder {
             set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_bool(true));
             set_prop(decoder, "ReorderMode", AMFVariantStruct::from_i64(1));
             set_prop(decoder, "TimestampMode", AMFVariantStruct::from_i64(1));
+            set_prop(decoder, "SurfaceCopy", AMFVariantStruct::from_bool(false));
 
             Ok(Self {
                 context,

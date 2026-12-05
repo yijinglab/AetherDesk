@@ -256,7 +256,7 @@ mod win_imp {
         {
             let guard = mutex.lock().unwrap_or_else(|p| p.into_inner());
             if let Some((ref captured_at, ref layout)) = *guard {
-                if captured_at.elapsed() < Duration::from_secs(1) {
+                if captured_at.elapsed() < Duration::from_millis(250) {
                     return layout.clone();
                 }
             }
@@ -309,7 +309,11 @@ mod win_imp {
                 None
             }
         });
-        let mon_rect = explicit_rect
+        let mon_rect = if layout.monitors.len() == 1 {
+            Some(layout.monitors[0])
+        } else {
+            explicit_rect
+        }
             .or_else(|| layout.monitors.get(monitor_index as usize).copied())
             .or_else(|| layout.monitors.first().copied())
             .unwrap_or_else(|| unsafe {
