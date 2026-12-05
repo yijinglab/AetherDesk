@@ -16,6 +16,7 @@ path = "src/main.rs"
 tokio.workspace = true
 bytes.workspace = true
 dashmap.workspace = true
+parking_lot.workspace = true
 ed25519-dalek.workspace = true
 blake3.workspace = true
 rand.workspace = true

@@ -184,23 +184,28 @@ pub fn encode_signed_packet(
 // Lock-free primitives: Anti-Replay Window, Token Bucket, Peer Address
 // ---------------------------------------------------------------------------
 
-/// Lock-free 2048-packet WireGuard-style sliding window anti-replay filter (32 x 64-bit words).
-/// Tolerates 50+ Mbps 4K IDR bursts (200+ packets) and multi-core SO_REUSEPORT reordering.
+/// Strictly linearizable 2048-packet WireGuard-style sliding window anti-replay filter.
+/// Uses `parking_lot::Mutex` (~10 ns uncontended) so multi-core `SO_REUSEPORT` workers can
+/// never race between advancing `max_seq` and clearing newly entered 64-bit bitmap words.
 const REPLAY_WORDS: usize = 32;
 const REPLAY_WINDOW: u64 = (REPLAY_WORDS as u64) * 64;
 
+struct ReplayState {
+    max_seq: u64,
+    words: [u64; REPLAY_WORDS],
+}
+
 struct AntiReplayWindow {
-    /// Highest accepted sequence number (`0` = none yet).
-    max_seq: AtomicU64,
-    /// Ring bitmap indexed by `(seq / 64) % REPLAY_WORDS`, bit `seq % 64`.
-    words: [AtomicU64; REPLAY_WORDS],
+    state: parking_lot::Mutex<ReplayState>,
 }
 
 impl AntiReplayWindow {
     fn new() -> Self {
         Self {
-            max_seq: AtomicU64::new(0),
-            words: std::array::from_fn(|_| AtomicU64::new(0)),
+            state: parking_lot::Mutex::new(ReplayState {
+                max_seq: 0,
+                words: [0u64; REPLAY_WORDS],
+            }),
         }
     }
 
@@ -209,41 +214,33 @@ impl AntiReplayWindow {
         if seq == 0 {
             return false;
         }
-        loop {
-            let cur_max = self.max_seq.load(Ordering::Acquire);
-            if seq > cur_max {
-                if self
-                    .max_seq
-                    .compare_exchange_weak(cur_max, seq, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    let old_blk = cur_max >> 6;
-                    let new_blk = seq >> 6;
-                    let diff_blks = new_blk.saturating_sub(old_blk);
-                    if diff_blks >= REPLAY_WORDS as u64 {
-                        for w in &self.words {
-                            w.store(0, Ordering::Release);
-                        }
-                    } else if diff_blks > 0 {
-                        for b in (old_blk + 1)..=new_blk {
-                            self.words[(b as usize) % REPLAY_WORDS].store(0, Ordering::Release);
-                        }
-                    }
-                    let word_idx = ((seq >> 6) as usize) % REPLAY_WORDS;
-                    let bit = 1u64 << (seq & 63);
-                    self.words[word_idx].fetch_or(bit, Ordering::AcqRel);
-                    return true;
+        let mut st = self.state.lock();
+        if seq > st.max_seq {
+            let old_blk = st.max_seq >> 6;
+            let new_blk = seq >> 6;
+            let diff_blks = new_blk.saturating_sub(old_blk);
+            if diff_blks >= REPLAY_WORDS as u64 {
+                st.words = [0u64; REPLAY_WORDS];
+            } else if diff_blks > 0 {
+                for b in (old_blk + 1)..=new_blk {
+                    st.words[(b as usize) % REPLAY_WORDS] = 0;
                 }
-                continue;
             }
-            if cur_max - seq >= REPLAY_WINDOW {
-                return false;
-            }
+            st.max_seq = seq;
             let word_idx = ((seq >> 6) as usize) % REPLAY_WORDS;
-            let bit = 1u64 << (seq & 63);
-            let prev = self.words[word_idx].fetch_or(bit, Ordering::AcqRel);
-            return (prev & bit) == 0;
+            st.words[word_idx] |= 1u64 << (seq & 63);
+            return true;
         }
+        if st.max_seq - seq >= REPLAY_WINDOW {
+            return false;
+        }
+        let word_idx = ((seq >> 6) as usize) % REPLAY_WORDS;
+        let bit = 1u64 << (seq & 63);
+        if (st.words[word_idx] & bit) != 0 {
+            return false;
+        }
+        st.words[word_idx] |= bit;
+        true
     }
 }
 
