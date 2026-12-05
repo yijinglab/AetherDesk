@@ -1,0 +1,241 @@
+[2m2026-12-05T07:52:21.904231Z[0m [32m INFO[0m [2maether_net[0m[2m:[0m resolved QAD for relay http://47.119.147.79:3340/: udp_port=3340 cert_blake3=7226f82b2194edb2..
+[2m2026-12-05T07:52:25.385754Z[0m [32m INFO[0m [1mendpoint[0m[1m{[0m[3mid[0m[2m=[0mba4a9ad118[1m}[0m[2m:[0m[1mrelay-actor[0m[2m:[0m [2miroh::socket::transports::relay::actor[0m[2m:[0m home is now relay http://47.119.147.79:3340/, was None
+[2m2026-12-05T07:52:25.770310Z[0m [32m INFO[0m [2maether_net[0m[2m:[0m published lease: relay=Some("http://47.119.147.79:3340/") addrs=[10.0.0.1:53109, 172.21.112.1:53109, 192.168.56.1:53109, 192.168.78.99:53109, 192.168.91.1:53109, 192.168.162.1:53109, 110.53.250.196:13397]
+[2m2026-12-05T07:53:00.107669Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m Host input injector ready (dedicated OS thread, full datagram + UniStream)
+[2m2026-12-05T07:53:00.139991Z[0m [32m INFO[0m [2maether_audio::win_wasapi[0m[2m:[0m WASAPI loopback capture ready (48000 Hz, 2 ch, 32-bit float=true)
+[2m2026-12-05T07:53:00.149224Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer codec request: hevc=true
+[2m2026-12-05T07:53:00.149609Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested stream size up to 1920x1080
+[2m2026-12-05T07:53:00.149860Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested virtual display mode 1920x1080@60Hz
+[2m2026-12-05T07:53:00.150057Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer configured stream: 5200 kbps @ 30 fps (yuv444=false)
+[2m2026-12-05T07:53:00.150170Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer stream negotiation: auto_fps=true (30..=120), auto_bitrate=true (2000..=1000000 kbps)
+[2m2026-12-05T07:53:00.707916Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-05T07:53:00.713286Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (1920x1080)
+[2m2026-12-05T07:53:00.740482Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m NVENC Direct unavailable (D3D11 adapter vendor 0x1002 is not NVIDIA); trying AMD AMF / Media Foundation MFT
+[2m2026-12-05T07:53:01.029587Z[0m [33m WARN[0m [2maether_codec::amf[0m[2m:[0m AMF SetProperty(HevcEnablePreAnalysis) returned 4
+[2m2026-12-05T07:53:01.029973Z[0m [33m WARN[0m [2maether_codec::amf[0m[2m:[0m AMF SetProperty(HevcPeakBitrate) returned 3
+[2m2026-12-05T07:53:01.086182Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer codec request: hevc=true
+[2m2026-12-05T07:53:01.086508Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested stream size up to 1574x886
+[2m2026-12-05T07:53:01.086813Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested virtual display mode 1574x886@60Hz
+[2m2026-12-05T07:53:01.087130Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer configured stream: 5200 kbps @ 30 fps (yuv444=false)
+[2m2026-12-05T07:53:01.087379Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer stream negotiation: auto_fps=true (30..=120), auto_bitrate=true (2000..=1000000 kbps)
+[2m2026-12-05T07:53:01.103706Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m hardware HEVC encoder AMD AMF Direct (VRAM zero-copy, HEVC ULL async) at 1920x1080 60fps
+[2m2026-12-05T07:53:01.174963Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=20.9ms full_retries=0 (submitted=1, emitted=0)
+[2m2026-12-05T07:53:01.175308Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m video encoder: AMD AMF Direct (VRAM zero-copy, HEVC ULL async)
+[2m2026-12-05T07:53:01.580372Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-05T07:53:01.582207Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (1574x886)
+[2m2026-12-05T07:53:01.590367Z[0m [33m WARN[0m [2maether_codec[0m[2m:[0m hardware reencode stalled/failed (AMF SubmitInput failed: 25); resetting MFT session (1/3)
+[2m2026-12-05T07:53:01.605383Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m capture D3D11Device rebuilt (gen 2 -> 3); resetting GPU video pipeline
+[2m2026-12-05T07:53:01.635806Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m NVENC Direct unavailable (D3D11 adapter vendor 0x1002 is not NVIDIA); trying AMD AMF / Media Foundation MFT
+[2m2026-12-05T07:53:01.790600Z[0m [33m WARN[0m [2maether_codec::amf[0m[2m:[0m AMF SetProperty(HevcEnablePreAnalysis) returned 4
+[2m2026-12-05T07:53:01.791009Z[0m [33m WARN[0m [2maether_codec::amf[0m[2m:[0m AMF SetProperty(HevcPeakBitrate) returned 3
+[2m2026-12-05T07:53:02.120004Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m hardware HEVC encoder AMD AMF Direct (VRAM zero-copy, HEVC ULL async) at 1574x886 30fps
+[2m2026-12-05T07:53:02.178346Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=43.9ms full_retries=0 (submitted=1, emitted=0)
+[2m2026-12-05T07:53:02.257588Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x886): csc=8.1ms hw_submit=70.7ms
+[2m2026-12-05T07:53:02.749376Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x886): csc=2.8ms hw_submit=11.1ms
+[2m2026-12-05T07:53:03.258398Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x886): csc=1.3ms hw_submit=8.0ms
+[2m2026-12-05T07:53:03.622456Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x886): csc=0.6ms hw_submit=20.5ms
+[2m2026-12-05T07:53:04.649951Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x886): csc=9.9ms hw_submit=54.1ms
+[2m2026-12-05T07:53:05.304151Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer codec request: hevc=true
+[2m2026-12-05T07:53:05.312666Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested stream size up to 3840x2160
+[2m2026-12-05T07:53:05.312893Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested virtual display mode 3840x2160@60Hz
+[2m2026-12-05T07:53:05.313014Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer configured stream: 5750 kbps @ 30 fps (yuv444=false)
+[2m2026-12-05T07:53:05.313122Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer stream negotiation: auto_fps=true (30..=120), auto_bitrate=true (2000..=1000000 kbps)
+[2m2026-12-05T07:53:05.754769Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=6.7ms full_retries=0 (submitted=61, emitted=60)
+[2m2026-12-05T07:53:05.763398Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-05T07:53:05.781304Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-05T07:53:06.242538Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m capture D3D11Device rebuilt (gen 3 -> 4); resetting GPU video pipeline
+[2m2026-12-05T07:53:06.308422Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m NVENC Direct unavailable (D3D11 adapter vendor 0x1002 is not NVIDIA); trying AMD AMF / Media Foundation MFT
+[2m2026-12-05T07:53:06.627980Z[0m [33m WARN[0m [2maether_codec::amf[0m[2m:[0m AMF SetProperty(HevcEnablePreAnalysis) returned 4
+[2m2026-12-05T07:53:06.628473Z[0m [33m WARN[0m [2maether_codec::amf[0m[2m:[0m AMF SetProperty(HevcPeakBitrate) returned 3
+[2m2026-12-05T07:53:07.108981Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m hardware HEVC encoder AMD AMF Direct (VRAM zero-copy, HEVC ULL async) at 3840x2160 30fps
+[2m2026-12-05T07:53:07.154371Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=14.9ms full_retries=0 (submitted=1, emitted=0)
+[2m2026-12-05T07:53:07.366214Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=9.9ms hw_submit=115.5ms
+[2m2026-12-05T07:53:07.923355Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=27.1ms hw_submit=101.5ms
+[2m2026-12-05T07:53:08.992284Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=2.7ms hw_submit=7.6ms
+[2m2026-12-05T07:53:09.505285Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=7.9ms hw_submit=57.6ms
+[2m2026-12-05T07:53:12.414631Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=5.5ms hw_submit=34.1ms
+[2m2026-12-05T07:53:12.655209Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=133.1ms full_retries=0 (submitted=61, emitted=59)
+[2m2026-12-05T07:53:14.048457Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=8.4ms hw_submit=199.1ms
+[2m2026-12-05T07:53:16.655065Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.7ms hw_submit=7.7ms
+[2m2026-12-05T07:53:18.446435Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=14.2ms full_retries=0 (submitted=121, emitted=118)
+[2m2026-12-05T07:53:19.808486Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=12.5ms hw_submit=18.3ms
+[2m2026-12-05T07:53:20.733035Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.4ms hw_submit=36.8ms
+[2m2026-12-05T07:53:21.773547Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=8.3ms hw_submit=42.9ms
+[2m2026-12-05T07:53:21.966062Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=40.2ms full_retries=0 (submitted=181, emitted=179)
+[2m2026-12-05T07:53:22.870882Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=6.5ms hw_submit=5.5ms
+[2m2026-12-05T07:53:23.248460Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=2.6ms hw_submit=37.3ms
+[2m2026-12-05T07:53:24.225445Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=3.7ms hw_submit=11.3ms
+[2m2026-12-05T07:53:24.385038Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=14.1ms hw_submit=32.6ms
+[2m2026-12-05T07:53:25.212703Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=83.0ms full_retries=0 (submitted=241, emitted=238)
+[2m2026-12-05T07:53:25.504313Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=3.7ms hw_submit=7.0ms
+[2m2026-12-05T07:53:25.782047Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.4ms hw_submit=25.4ms
+[2m2026-12-05T07:53:26.499504Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=4.0ms hw_submit=34.3ms
+[2m2026-12-05T07:53:28.032834Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=7.0ms hw_submit=34.4ms
+[2m2026-12-05T07:53:28.584138Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=20.1ms full_retries=0 (submitted=301, emitted=300)
+[2m2026-12-05T07:53:28.865305Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.8ms hw_submit=42.2ms
+[2m2026-12-05T07:53:30.280114Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=6.3ms hw_submit=48.5ms
+[2m2026-12-05T07:53:31.635622Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=4.1ms hw_submit=38.3ms
+[2m2026-12-05T07:53:31.882170Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=109.4ms full_retries=0 (submitted=361, emitted=359)
+[2m2026-12-05T07:53:32.122362Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=13.2ms hw_submit=27.9ms
+[2m2026-12-05T07:53:32.660765Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=2.7ms hw_submit=0.2ms
+[2m2026-12-05T07:53:33.924792Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=16.0ms hw_submit=44.0ms
+[2m2026-12-05T07:53:34.797343Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=41.2ms hw_submit=9.5ms
+[2m2026-12-05T07:53:35.224713Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=9.3ms full_retries=0 (submitted=421, emitted=418)
+[2m2026-12-05T07:53:36.664150Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.1ms hw_submit=0.7ms
+[2m2026-12-05T07:53:37.249066Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.3ms hw_submit=49.1ms
+[2m2026-12-05T07:53:38.181305Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=6.9ms hw_submit=49.5ms
+[2m2026-12-05T07:53:38.497614Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=50.1ms full_retries=0 (submitted=481, emitted=477)
+[2m2026-12-05T07:53:39.195757Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.7ms hw_submit=18.9ms
+[2m2026-12-05T07:53:39.745732Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.6ms hw_submit=6.2ms
+[2m2026-12-05T07:53:40.698687Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=52.2ms hw_submit=17.6ms
+[2m2026-12-05T07:53:41.773144Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=58.7ms full_retries=0 (submitted=541, emitted=538)
+[2m2026-12-05T07:53:42.108222Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=21.6ms hw_submit=58.6ms
+[2m2026-12-05T07:53:43.034292Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.2ms hw_submit=45.8ms
+[2m2026-12-05T07:53:44.265566Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=34.0ms hw_submit=17.7ms
+[2m2026-12-05T07:53:44.926721Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=3.3ms hw_submit=47.9ms
+[2m2026-12-05T07:53:46.062580Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=22.7ms full_retries=0 (submitted=601, emitted=600)
+[2m2026-12-05T07:53:46.306809Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.2ms hw_submit=7.3ms
+[2m2026-12-05T07:53:50.047734Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=22.5ms hw_submit=167.5ms
+[2m2026-12-05T07:54:00.419156Z[0m [33m WARN[0m [2maether_desktop[0m[2m:[0m rejected incoming connection: incoming QUIC handshake failed: aborted by peer: the application or application protocol caused the connection to be closed during the handshake: aborted by peer: the application or application protocol caused the connection to be closed during the handshake
+[2m2026-12-05T07:54:00.604462Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m Host input injector ready (dedicated OS thread, full datagram + UniStream)
+[2m2026-12-05T07:54:00.604475Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer codec request: hevc=true
+[2m2026-12-05T07:54:00.604935Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested stream size up to 3840x2160
+[2m2026-12-05T07:54:00.605145Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested virtual display mode 3840x2160@60Hz
+[2m2026-12-05T07:54:00.605390Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer configured stream: 50000 kbps @ 60 fps (yuv444=false)
+[2m2026-12-05T07:54:00.605605Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer stream negotiation: auto_fps=false (60..=60), auto_bitrate=false (2000..=50000 kbps)
+[2m2026-12-05T07:54:00.624502Z[0m [32m INFO[0m [2maether_audio::win_wasapi[0m[2m:[0m WASAPI loopback capture ready (48000 Hz, 2 ch, 32-bit float=true)
+[2m2026-12-05T07:54:00.676670Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m NVENC Direct unavailable (D3D11 adapter vendor 0x1002 is not NVIDIA); trying AMD AMF / Media Foundation MFT
+[2m2026-12-05T07:54:00.955717Z[0m [33m WARN[0m [2maether_codec::amf[0m[2m:[0m AMF SetProperty(HevcEnablePreAnalysis) returned 4
+[2m2026-12-05T07:54:00.955961Z[0m [33m WARN[0m [2maether_codec::amf[0m[2m:[0m AMF SetProperty(HevcPeakBitrate) returned 3
+[2m2026-12-05T07:54:02.109080Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m hardware HEVC encoder AMD AMF Direct (VRAM zero-copy, HEVC ULL async) at 3840x2160 60fps
+[2m2026-12-05T07:54:02.302675Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=163.4ms full_retries=0 (submitted=1, emitted=0)
+[2m2026-12-05T07:54:02.303011Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m video encoder: AMD AMF Direct (VRAM zero-copy, HEVC ULL async)
+[2m2026-12-05T07:54:02.430904Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=16.5ms hw_submit=111.2ms
+[2m2026-12-05T07:54:04.475427Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=3.0ms hw_submit=7.3ms
+[2m2026-12-05T07:54:05.882099Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.1ms hw_submit=35.2ms
+[2m2026-12-05T07:54:07.325013Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=42.8ms full_retries=0 (submitted=61, emitted=58)
+[2m2026-12-05T07:54:08.033294Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=4.4ms hw_submit=28.4ms
+[2m2026-12-05T07:54:09.154613Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=8.8ms hw_submit=31.2ms
+[2m2026-12-05T07:54:10.322775Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=18.4ms full_retries=0 (submitted=121, emitted=118)
+[2m2026-12-05T07:54:10.326700Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.0ms hw_submit=22.3ms
+[2m2026-12-05T07:54:10.558803Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=24.0ms hw_submit=10.3ms
+[2m2026-12-05T07:54:11.698197Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=5.6ms hw_submit=51.7ms
+[2m2026-12-05T07:54:12.847636Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.4ms hw_submit=91.0ms
+[2m2026-12-05T07:54:13.498597Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=39.7ms full_retries=0 (submitted=181, emitted=178)
+[2m2026-12-05T07:54:14.630942Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=18.6ms hw_submit=59.6ms
+[2m2026-12-05T07:54:15.082878Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=7.5ms hw_submit=28.8ms
+[2m2026-12-05T07:54:16.085134Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.7ms hw_submit=38.0ms
+[2m2026-12-05T07:54:16.763668Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=7.5ms full_retries=0 (submitted=241, emitted=239)
+[2m2026-12-05T07:54:17.531966Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.9ms hw_submit=1.7ms
+[2m2026-12-05T07:54:18.732393Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.9ms hw_submit=29.0ms
+[2m2026-12-05T07:54:19.732750Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.8ms hw_submit=41.3ms
+[2m2026-12-05T07:54:19.794653Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 (submitted=301, emitted=297)
+[2m2026-12-05T07:54:20.198008Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.2ms hw_submit=9.4ms
+[2m2026-12-05T07:54:21.417510Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=16.5ms hw_submit=110.9ms
+[2m2026-12-05T07:54:23.268204Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=81.9ms hw_submit=116.6ms
+[2m2026-12-05T07:54:24.063703Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=12.9ms full_retries=0 (submitted=361, emitted=360)
+[2m2026-12-05T07:54:26.535871Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=14.8ms hw_submit=86.7ms
+[2m2026-12-05T07:54:29.827844Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.9ms hw_submit=81.6ms
+[2m2026-12-05T07:54:31.422087Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=172.9ms full_retries=0 (submitted=421, emitted=419)
+[2m2026-12-05T07:54:33.417412Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=17.8ms hw_submit=14.8ms
+[2m2026-12-05T07:54:33.783850Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=13.3ms hw_submit=117.2ms
+[2m2026-12-05T07:54:36.138739Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=51.9ms hw_submit=102.9ms
+[2m2026-12-05T07:54:38.251337Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=4.2ms hw_submit=105.4ms
+[2m2026-12-05T07:54:38.602730Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=84.0ms full_retries=0 (submitted=481, emitted=477)
+[2m2026-12-05T07:54:39.933618Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=46.0ms hw_submit=115.1ms
+[2m2026-12-05T07:54:41.805517Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=27.1ms hw_submit=106.1ms
+[2m2026-12-05T07:54:43.486518Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.4ms hw_submit=100.1ms
+[2m2026-12-05T07:54:45.028468Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=42.0ms full_retries=0 (submitted=541, emitted=534)
+[2m2026-12-05T07:54:55.338465Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=9.2ms hw_submit=44.7ms
+[2m2026-12-05T07:54:55.362590Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=14.2ms full_retries=0 (submitted=601, emitted=590)
+[2m2026-12-05T07:54:57.691518Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=28.4ms hw_submit=266.3ms
+[2m2026-12-05T07:54:58.838227Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.9ms hw_submit=10.2ms
+[2m2026-12-05T07:55:01.306106Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=15.1ms hw_submit=75.2ms
+[2m2026-12-05T07:55:01.451071Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=86.8ms full_retries=0 (submitted=661, emitted=658)
+[2m2026-12-05T07:55:01.714574Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=6.8ms hw_submit=25.0ms
+[2m2026-12-05T07:55:02.789434Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=2.5ms hw_submit=17.2ms
+[2m2026-12-05T07:55:05.053685Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=31.7ms hw_submit=118.8ms
+[2m2026-12-05T07:55:05.835448Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=42.1ms full_retries=0 (submitted=721, emitted=717)
+[2m2026-12-05T07:55:07.201592Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.3ms hw_submit=81.2ms
+[2m2026-12-05T07:55:09.280564Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.2ms hw_submit=43.5ms
+[2m2026-12-05T07:55:10.853695Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=16.6ms hw_submit=67.8ms
+[2m2026-12-05T07:55:13.368885Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=140.9ms full_retries=0 (submitted=781, emitted=778)
+[2m2026-12-05T07:55:13.369380Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=3.2ms hw_submit=141.4ms
+[2m2026-12-05T07:55:15.252078Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=24.2ms hw_submit=36.4ms
+[2m2026-12-05T07:55:17.232579Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=2.8ms hw_submit=142.6ms
+[2m2026-12-05T07:55:18.859351Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.8ms hw_submit=8.7ms
+[2m2026-12-05T07:55:20.761249Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=13.9ms full_retries=0 (submitted=841, emitted=838)
+[2m2026-12-05T07:55:22.480700Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.6ms hw_submit=111.0ms
+[2m2026-12-05T07:55:24.111465Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=3.8ms hw_submit=56.0ms
+[2m2026-12-05T07:55:25.157526Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=109.9ms full_retries=0 (submitted=901, emitted=897)
+[2m2026-12-05T07:55:25.879846Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.4ms hw_submit=94.5ms
+[2m2026-12-05T07:55:32.363815Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=10.0ms hw_submit=247.4ms
+[2m2026-12-05T07:55:34.062450Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=9.4ms full_retries=0 (submitted=961, emitted=959)
+[2m2026-12-05T07:55:34.283937Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=4.3ms hw_submit=16.9ms
+[2m2026-12-05T07:55:35.171483Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.3ms hw_submit=24.5ms
+[2m2026-12-05T07:55:36.813169Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=11.1ms hw_submit=62.5ms
+[2m2026-12-05T07:55:40.088356Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=26.5ms full_retries=0 (submitted=1021, emitted=1019)
+[2m2026-12-05T07:55:40.264316Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.5ms hw_submit=81.4ms
+[2m2026-12-05T07:55:42.061258Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.9ms hw_submit=13.6ms
+[2m2026-12-05T07:55:44.626028Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.7ms hw_submit=7.3ms
+[2m2026-12-05T07:55:46.325562Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=75.8ms hw_submit=126.8ms
+[2m2026-12-05T07:55:47.064953Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=227.3ms full_retries=0 (submitted=1081, emitted=1078)
+[2m2026-12-05T07:55:51.089827Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=4.3ms hw_submit=67.6ms
+[2m2026-12-05T07:55:54.351306Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.9ms hw_submit=5.7ms
+[2m2026-12-05T07:55:54.698222Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.8ms hw_submit=64.9ms
+[2m2026-12-05T07:56:02.219024Z[0m [33m WARN[0m [2maether_desktop[0m[2m:[0m rejected incoming connection: incoming QUIC handshake failed: aborted by peer: the application or application protocol caused the connection to be closed during the handshake: aborted by peer: the application or application protocol caused the connection to be closed during the handshake
+[2m2026-12-05T07:56:02.326034Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m Host input injector ready (dedicated OS thread, full datagram + UniStream)
+[2m2026-12-05T07:56:02.350248Z[0m [32m INFO[0m [2maether_audio::win_wasapi[0m[2m:[0m WASAPI loopback capture ready (48000 Hz, 2 ch, 32-bit float=true)
+[2m2026-12-05T07:56:02.370911Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer codec request: hevc=true
+[2m2026-12-05T07:56:02.371217Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested stream size up to 2560x1440
+[2m2026-12-05T07:56:02.371393Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested virtual display mode 2560x1440@60Hz
+[2m2026-12-05T07:56:02.371655Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer configured stream: 50000 kbps @ 60 fps (yuv444=false)
+[2m2026-12-05T07:56:02.371926Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer stream negotiation: auto_fps=false (60..=60), auto_bitrate=false (2000..=50000 kbps)
+[2m2026-12-05T07:56:02.888965Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-05T07:56:02.906406Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (2560x1440)
+[2m2026-12-05T07:56:02.939968Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m NVENC Direct unavailable (D3D11 adapter vendor 0x1002 is not NVIDIA); trying AMD AMF / Media Foundation MFT
+[2m2026-12-05T07:56:03.246408Z[0m [33m WARN[0m [2maether_codec::amf[0m[2m:[0m AMF SetProperty(HevcEnablePreAnalysis) returned 4
+[2m2026-12-05T07:56:03.246953Z[0m [33m WARN[0m [2maether_codec::amf[0m[2m:[0m AMF SetProperty(HevcPeakBitrate) returned 3
+[2m2026-12-05T07:56:03.820745Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m hardware HEVC encoder AMD AMF Direct (VRAM zero-copy, HEVC ULL async) at 2560x1440 60fps
+[2m2026-12-05T07:56:03.889381Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=51.3ms full_retries=0 (submitted=1, emitted=0)
+[2m2026-12-05T07:56:03.889746Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m video encoder: AMD AMF Direct (VRAM zero-copy, HEVC ULL async)
+[2m2026-12-05T07:56:04.091561Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=13.1ms hw_submit=91.7ms
+[2m2026-12-05T07:56:04.747521Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=19.0ms hw_submit=85.2ms
+[2m2026-12-05T07:56:04.909319Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=42.4ms hw_submit=50.8ms
+[2m2026-12-05T07:56:05.532573Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=6.6ms hw_submit=128.0ms
+[2m2026-12-05T07:56:06.369946Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=1.1ms hw_submit=4.3ms
+[2m2026-12-05T07:56:07.405319Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=3.5ms full_retries=0 (submitted=61, emitted=60)
+[2m2026-12-05T07:56:07.633411Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=3.5ms hw_submit=35.6ms
+[2m2026-12-05T07:56:09.567061Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=0.9ms hw_submit=9.8ms
+[2m2026-12-05T07:56:11.248572Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=3.6ms hw_submit=158.5ms
+[2m2026-12-05T07:56:11.648425Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=16.3ms full_retries=0 (submitted=121, emitted=120)
+[2m2026-12-05T07:56:11.993106Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=1.9ms hw_submit=9.8ms
+[2m2026-12-05T07:56:12.556679Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=0.9ms hw_submit=7.8ms
+[2m2026-12-05T07:56:13.265026Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=0.4ms hw_submit=30.6ms
+[2m2026-12-05T07:56:13.889142Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=43.0ms full_retries=0 (submitted=181, emitted=179)
+[2m2026-12-05T07:56:13.934867Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=0.4ms hw_submit=10.1ms
+[2m2026-12-05T07:56:14.683527Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=0.4ms hw_submit=32.3ms
+[2m2026-12-05T07:56:15.915721Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=27.4ms full_retries=0 (submitted=241, emitted=239)
+[2m2026-12-05T07:56:16.447874Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=0.9ms hw_submit=27.3ms
+[2m2026-12-05T07:56:16.715351Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=6.3ms hw_submit=35.0ms
+[2m2026-12-05T07:56:17.625639Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=12.8ms hw_submit=41.7ms
+[2m2026-12-05T07:56:18.093911Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=7.2ms full_retries=0 (submitted=301, emitted=298)
+[2m2026-12-05T07:56:18.574248Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=0.3ms hw_submit=31.5ms
+[2m2026-12-05T07:56:19.504074Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=10.4ms hw_submit=21.9ms
+[2m2026-12-05T07:56:20.264418Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=33.4ms full_retries=0 (submitted=361, emitted=359)
+[2m2026-12-05T07:56:20.695788Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=14.6ms hw_submit=15.3ms
+[2m2026-12-05T07:56:21.626903Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=0.2ms hw_submit=6.8ms
+[2m2026-12-05T07:56:22.304195Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=9.2ms full_retries=0 (submitted=421, emitted=418)
+[2m2026-12-05T07:56:22.615875Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=0.8ms hw_submit=17.9ms
+[2m2026-12-05T07:56:30.115670Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=5.9ms hw_submit=251.5ms
+[2m2026-12-05T07:56:33.131972Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=42.0ms hw_submit=42.3ms
+[2m2026-12-05T07:56:33.172864Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=7.2ms full_retries=0 (submitted=481, emitted=479)
+[2m2026-12-05T07:56:33.881739Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=16.4ms hw_submit=134.2ms
+[2m2026-12-05T07:56:36.422729Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=0.3ms hw_submit=91.3ms
+[2m2026-12-05T07:56:37.759246Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=16.0ms full_retries=0 (submitted=541, emitted=535)
+[2m2026-12-05T07:56:38.480845Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=0.3ms hw_submit=50.0ms
+[2m2026-12-05T07:56:38.949683Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=5.2ms hw_submit=35.3ms
+[2m2026-12-05T07:56:40.305319Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=0.4ms hw_submit=74.3ms
+[2m2026-12-05T07:56:41.921678Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (2560x1440): csc=3.0ms hw_submit=92.3ms
+[2m2026-12-05T07:56:43.483623Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=14.1ms full_retries=0 (submitted=601, emitted=592)
+[2m2026-12-05T07:56:51.346584Z[0m [31mERROR[0m [2miroh::socket[0m[2m:[0m Endpoint dropped without calling `Endpoint::close`. Aborting ungracefully.

@@ -9,13 +9,19 @@ use crate::amf_ffi::{
 };
 use crate::rate_plan::{mf_peak_bitrate_bps, single_frame_vbv_bits};
 use crate::{copy_strided_plane_into, ChromaMode, DecodedYuvPlanes, VideoCodec};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Foundation::BOOL;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+};
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIResource};
 
 const AMD_VENDOR_ID: u32 = 0x1002;
 
@@ -62,6 +68,55 @@ fn check_amd_device(device: &ID3D11Device) -> Result<(), String> {
     Ok(())
 }
 
+/// Creates a dedicated `ID3D11Device` on the exact same AMD `IDXGIAdapter` as the capture device
+/// so AMF's internal `ID3D11Multithread` lock never contends with DXGI capture or `VideoProcessorBlt`.
+fn create_independent_amd_device(capture_device: &ID3D11Device) -> Result<ID3D11Device, String> {
+    unsafe {
+        let dxgi: IDXGIDevice = capture_device
+            .cast()
+            .map_err(|e| format!("ID3D11Device->IDXGIDevice failed: {e}"))?;
+        let adapter = dxgi
+            .GetAdapter()
+            .map_err(|e| format!("IDXGIDevice::GetAdapter failed: {e}"))?;
+        let mut dev_opt: Option<ID3D11Device> = None;
+        let mut ctx_opt: Option<ID3D11DeviceContext> = None;
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        let res = D3D11CreateDevice(
+            Some(&adapter),
+            D3D_DRIVER_TYPE_UNKNOWN,
+            None,
+            flags,
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut dev_opt),
+            None,
+            Some(&mut ctx_opt),
+        );
+        if res.is_err() {
+            D3D11CreateDevice(
+                Some(&adapter),
+                D3D_DRIVER_TYPE_UNKNOWN,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut dev_opt),
+                None,
+                Some(&mut ctx_opt),
+            )
+            .map_err(|e| format!("D3D11CreateDevice (independent AMF device) failed: {e}"))?;
+        }
+        let dev = dev_opt.ok_or_else(|| "independent AMF D3D11Device is None".to_string())?;
+        if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+            let _ = mt.SetMultithreadProtected(BOOL(1));
+        }
+        if let Ok(dxgi_dev) = dev.cast::<IDXGIDevice>() {
+            let _ = dxgi_dev.SetGPUThreadPriority(7);
+        }
+        Ok(dev)
+    }
+}
+
 unsafe fn extract_amf_packet(out_data: *mut AMFData, codec: VideoCodec) -> Option<(Vec<u8>, bool)> {
     let buf = out_data as *mut AMFBuffer;
     let size = ((*(*buf).pVtbl).GetSize)(buf);
@@ -83,7 +138,9 @@ unsafe fn extract_amf_packet(out_data: *mut AMFData, codec: VideoCodec) -> Optio
 pub struct AmfEncoder {
     context: *mut AMFContext,
     encoder: *mut AMFComponent,
-    _d3d_device: ID3D11Device,
+    encode_device: ID3D11Device,
+    independent_device: bool,
+    shared_textures: HashMap<usize, ID3D11Texture2D>,
     width: u32,
     height: u32,
     codec: VideoCodec,
@@ -145,7 +202,18 @@ impl AmfEncoder {
                 return Err(format!("AMF CreateContext failed: {rc}"));
             }
 
-            let rc = ((*(*context).pVtbl).InitDX11)(context, device.as_raw(), AMF_DX11_0);
+            let (encode_device, independent_device) = match create_independent_amd_device(device) {
+                Ok(dev) => {
+                    tracing::info!("AMF encoder using dedicated independent D3D11Device (shared-handle zero-copy)");
+                    (dev, true)
+                }
+                Err(err) => {
+                    tracing::warn!("AMF independent D3D11Device unavailable ({err}); sharing capture device");
+                    (device.clone(), false)
+                }
+            };
+
+            let rc = ((*(*context).pVtbl).InitDX11)(context, encode_device.as_raw(), AMF_DX11_0);
             if rc != AMF_OK {
                 let _ = ((*(*context).pVtbl).Release)(context);
                 return Err(format!("AMF InitDX11 failed: {rc}"));
@@ -175,7 +243,9 @@ impl AmfEncoder {
             let mut enc = Self {
                 context,
                 encoder,
-                _d3d_device: device.clone(),
+                encode_device,
+                independent_device,
+                shared_textures: HashMap::new(),
                 width,
                 height,
                 codec,
@@ -283,9 +353,10 @@ impl AmfEncoder {
             self.height,
         ));
         let vbv_bits = (bitrate_bps / 2).clamp(min_vbv.max(4_000_000), 32_000_000);
-        // VBAQ sharpens desktop text under PEAK_CONSTRAINED_VBR, but on Polaris (RX 480)
-        // at 4K its extra GPU compute pass cuts throughput below 30 fps. Enable up to 2K.
-        let use_vbaq = self.width < 3840;
+        // Keep VBAQ OFF at all resolutions in ULL mode: on Polaris (RX 480), VBAQ launches a
+        // D3D11 compute shader on the 3D queue that stalls for 50-250 ms behind DWM window dragging
+        // and contends with VideoProcessorBlt CSC. High bitrate + MaxQP=34 + DeBlocking keeps text sharp.
+        let use_vbaq = false;
         self.applied_bitrate_bps = bitrate_bps;
         self.last_rate_update = Instant::now();
 
@@ -294,14 +365,13 @@ impl AmfEncoder {
                 set_prop(self.encoder, "HevcUsage", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "HevcQualityPreset", AMFVariantStruct::from_i64(10));
                 set_prop(self.encoder, "LowLatencyInternal", AMFVariantStruct::from_bool(true));
-                set_prop(self.encoder, "HevcEnablePreAnalysis", AMFVariantStruct::from_bool(false));
                 set_prop(self.encoder, "HevcRateControlPreAnalysisEnable", AMFVariantStruct::from_bool(false));
                 set_prop(self.encoder, "HevcRateControlSkipFrameEnable", AMFVariantStruct::from_bool(false));
-                // 16 ms hardware fence timeout for the dedicated background QueryOutput thread
-                // (VCN/RDNA sleeps on HW interrupt; Polaris ignores and uses 1 ms bg backoff).
-                set_prop(self.encoder, "HevcQueryTimeout", AMFVariantStruct::from_i64(16));
-                // 2 = PEAK_CONSTRAINED_VBR in VideoEncoderHEVC.h (supports VBAQ + PeakBitrate).
-                set_prop(self.encoder, "HevcRateControlMethod", AMFVariantStruct::from_i64(2));
+                // 0 ms non-blocking QueryOutput so the background thread never holds AMF's
+                // internal component lock against SubmitInput (bg thread sleeps 1 ms on AMF_REPEAT).
+                set_prop(self.encoder, "HevcQueryTimeout", AMFVariantStruct::from_i64(0));
+                // 1 = LATENCY_CONSTRAINED_VBR in VideoEncoderHEVC.h (native ULL mode on Polaris & RDNA).
+                set_prop(self.encoder, "HevcRateControlMethod", AMFVariantStruct::from_i64(1));
                 set_prop(
                     self.encoder,
                     "HevcFrameSize",
@@ -309,7 +379,6 @@ impl AmfEncoder {
                 );
                 set_prop(self.encoder, "HevcFrameRate", AMFVariantStruct::from_rate(enc_fps, 1));
                 set_prop(self.encoder, "HevcTargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
-                set_prop(self.encoder, "HevcPeakBitrate", AMFVariantStruct::from_i64(peak_bps as i64));
                 set_prop(self.encoder, "HevcVBVBufferSize", AMFVariantStruct::from_i64(vbv_bits as i64));
                 set_prop(self.encoder, "HevcGOPSize", AMFVariantStruct::from_i64(600));
                 set_prop(self.encoder, "HevcMaxNumRefFrames", AMFVariantStruct::from_i64(1));
@@ -333,9 +402,9 @@ impl AmfEncoder {
                 set_prop(self.encoder, "EnablePreAnalysis", AMFVariantStruct::from_bool(false));
                 set_prop(self.encoder, "RateControlPreanalysisEnable", AMFVariantStruct::from_bool(false));
                 set_prop(self.encoder, "RateControlSkipFrameEnable", AMFVariantStruct::from_bool(false));
-                set_prop(self.encoder, "QueryTimeout", AMFVariantStruct::from_i64(16));
-                // 2 = PEAK_CONSTRAINED_VBR in VideoEncoderVCE.h (supports VBAQ + PeakBitrate).
-                set_prop(self.encoder, "RateControlMethod", AMFVariantStruct::from_i64(2));
+                set_prop(self.encoder, "QueryTimeout", AMFVariantStruct::from_i64(0));
+                // 3 = LATENCY_CONSTRAINED_VBR in VideoEncoderVCE.h (native ULL mode).
+                set_prop(self.encoder, "RateControlMethod", AMFVariantStruct::from_i64(3));
                 set_prop(
                     self.encoder,
                     "FrameSize",
@@ -416,16 +485,48 @@ impl AmfEncoder {
         Ok(())
     }
 
+    fn open_for_encode_device(
+        &mut self,
+        capture_texture: &ID3D11Texture2D,
+    ) -> Result<ID3D11Texture2D, String> {
+        if !self.independent_device {
+            return Ok(capture_texture.clone());
+        }
+        let key = capture_texture.as_raw() as usize;
+        if let Some(cached) = self.shared_textures.get(&key) {
+            return Ok(cached.clone());
+        }
+        unsafe {
+            let dxgi_res: IDXGIResource = capture_texture
+                .cast()
+                .map_err(|e| format!("NV12 texture -> IDXGIResource failed: {e}"))?;
+            let shared_handle = dxgi_res
+                .GetSharedHandle()
+                .map_err(|e| format!("IDXGIResource::GetSharedHandle failed: {e}"))?;
+            let mut opened: Option<ID3D11Texture2D> = None;
+            self.encode_device
+                .OpenSharedResource(shared_handle, &mut opened)
+                .map_err(|e| format!("ID3D11Device::OpenSharedResource(NV12) failed: {e}"))?;
+            let tex = opened.ok_or_else(|| "OpenSharedResource returned None".to_string())?;
+            if self.shared_textures.len() >= 16 {
+                self.shared_textures.clear();
+            }
+            self.shared_textures.insert(key, tex.clone());
+            Ok(tex)
+        }
+    }
+
     pub fn encode_dxgi_surface(
         &mut self,
         texture: &ID3D11Texture2D,
         force_idr: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        let submit_tex = self.open_for_encode_device(texture)?;
         unsafe {
             let mut surface: *mut AMFSurface = std::ptr::null_mut();
             let rc = ((*(*self.context).pVtbl).CreateSurfaceFromDX11Native)(
                 self.context,
-                texture.as_raw(),
+                submit_tex.as_raw(),
                 &mut surface,
                 std::ptr::null_mut(),
             );

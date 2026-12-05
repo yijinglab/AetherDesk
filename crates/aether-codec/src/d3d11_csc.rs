@@ -17,7 +17,8 @@ use windows::{
                 ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
                 ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
                 D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VIDEO_ENCODER,
-                D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEX2D_VPIV,
+                D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+                D3D11_RESOURCE_MISC_SHARED, D3D11_TEX2D_VPIV,
                 D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
                 D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
@@ -297,32 +298,37 @@ impl D3d11VideoConverter {
             },
         };
 
-        for bind_flags in bind_candidates {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: bind_flags,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut tex: Option<ID3D11Texture2D> = None;
-            if device.CreateTexture2D(&desc, None, Some(&mut tex)).is_ok() {
-                if let Some(t) = tex {
-                    let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
-                    if video_device
-                        .CreateVideoProcessorOutputView(&t, enumerator, &out_desc, Some(&mut out_view))
-                        .is_ok()
-                    {
-                        if let Some(v) = out_view {
-                            return Ok((t, v));
+        // Prefer D3D11_RESOURCE_MISC_SHARED so an independent encoder D3D11Device (AMF)
+        // can open the NV12 surface in VRAM with zero lock contention on the capture DeviceContext.
+        let misc_candidates = [D3D11_RESOURCE_MISC_SHARED.0 as u32, 0];
+        for misc_flags in misc_candidates {
+            for bind_flags in bind_candidates {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: bind_flags,
+                    CPUAccessFlags: 0,
+                    MiscFlags: misc_flags,
+                };
+                let mut tex: Option<ID3D11Texture2D> = None;
+                if device.CreateTexture2D(&desc, None, Some(&mut tex)).is_ok() {
+                    if let Some(t) = tex {
+                        let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
+                        if video_device
+                            .CreateVideoProcessorOutputView(&t, enumerator, &out_desc, Some(&mut out_view))
+                            .is_ok()
+                        {
+                            if let Some(v) = out_view {
+                                return Ok((t, v));
+                            }
                         }
                     }
                 }

@@ -1024,7 +1024,10 @@ pub async fn serve_authenticated_peer(
                 let min_interval = Duration::from_micros(
                     1_000_000 / u64::from(state_snap.decision.max_fps.max(15)),
                 );
-                if frame_seq > 1 {
+                // Always check for already-encoded async hardware output BEFORE sleeping on
+                // `next_due` so pipelined frames from AMF/NVENC/QSV are sent immediately.
+                let mut pre_encoded = encoder.poll_pending_encoded().ok().flatten();
+                if pre_encoded.is_none() && frame_seq > 1 {
                     let now = Instant::now();
                     // Allow a 1/8-frame early margin so a DXGI frame that arrives slightly ahead
                     // of the deadline is not pushed a whole interval later.
@@ -1163,11 +1166,10 @@ pub async fn serve_authenticated_peer(
                 backlog_since = None;
                 backlog_active = false;
 
-                let mut pre_encoded = None;
                 let mut frame_is_synthetic = false;
                 let mut frame_captured_at: Option<Instant> = None;
-                let frame_to_encode = if let Ok(Some(pending)) = encoder.poll_pending_encoded() {
-                    pre_encoded = Some(pending);
+                let drained_async_output = pre_encoded.is_some();
+                let frame_to_encode = if pre_encoded.is_some() {
                     None
                 } else if let Some(desktop) = frame_slot.take_wait(Duration::from_millis(4)) {
                     last_yuv444_frame = if state_snap.yuv444 {
@@ -1374,12 +1376,16 @@ pub async fn serve_authenticated_peer(
                 encoded_count = encoded_count.saturating_add(1);
                 total_encoded_frames = total_encoded_frames.saturating_add(1);
                 last_frame_sent = Instant::now();
-                next_due = if next_due + min_interval < last_frame_sent {
-                    // More than one frame behind: resync instead of bursting to catch up.
-                    last_frame_sent
-                } else {
-                    next_due + min_interval
-                };
+                // Only advance the submission pacer when a new frame was actually submitted;
+                // draining a pipelined async output must never stall the next SubmitInput by
+                // an extra frame interval (which otherwise halves 60 fps to ~30 fps).
+                if !drained_async_output {
+                    next_due = if next_due + min_interval < last_frame_sent {
+                        last_frame_sent
+                    } else {
+                        next_due + min_interval
+                    };
+                }
 
                 {
                     let mut times = sent_times_enc.lock();
