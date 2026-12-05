@@ -1,0 +1,206 @@
+diff --git a/crates/aether-capture/src/win_dxgi.rs b/crates/aether-capture/src/win_dxgi.rs
+index af719fb..d48c40d 100644
+--- a/crates/aether-capture/src/win_dxgi.rs
++++ b/crates/aether-capture/src/win_dxgi.rs
+@@ -546,8 +546,10 @@ impl DxgiCapturer {
+                     // Drop the stale duplication handle BEFORE re-acquiring or rebuilding.
+                     drop(dupl);
+                     Self::rebind_thread_to_input_desktop();
+-                    if attempt <= 2 {
+-                        std::thread::sleep(Duration::from_millis(50));
++                    if attempt == 1 {
++                        self.reacquire_duplication_same_device()?;
++                    } else if attempt == 2 {
++                        std::thread::sleep(Duration::from_millis(20));
+                         self.reacquire_duplication_same_device()?;
+                     } else {
+                         // Escalate to a full D3D11Device + IDXGIFactory1 rebuild so IddCx virtual
+diff --git a/crates/aether-codec/src/amf.rs b/crates/aether-codec/src/amf.rs
+index a155564..5e089be 100644
+--- a/crates/aether-codec/src/amf.rs
++++ b/crates/aether-codec/src/amf.rs
+@@ -27,7 +27,10 @@ fn get_amf_runtime() -> Result<&'static AmfRuntime, String> {
+ 
+ unsafe fn set_prop(comp: *mut AMFComponent, name: &str, val: AMFVariantStruct) {
+     let w = wide_z(name);
+-    let _ = ((*(*comp).pVtbl).SetProperty)(comp, w.as_ptr(), val);
++    let rc = ((*(*comp).pVtbl).SetProperty)(comp, w.as_ptr(), val);
++    if rc != AMF_OK {
++        tracing::warn!("AMF SetProperty({name}) returned {rc}");
++    }
+ }
+ 
+ unsafe fn set_surface_prop(surf: *mut AMFSurface, name: &str, val: AMFVariantStruct) {
+@@ -218,11 +221,11 @@ impl AmfEncoder {
+                     "HevcQueryTimeout",
+                     AMFVariantStruct::from_i64(0),
+                 );
+-                // RateControlMethod: 3 = CBR (fastest zero-stall path on VCE 3.4 & VCN)
++                // RateControlMethod: 1 = LATENCY_CONSTRAINED_VBR (HEVC enum in VideoEncoderHEVC.h)
+                 set_prop(
+                     self.encoder,
+                     "HevcRateControlMethod",
+-                    AMFVariantStruct::from_i64(3),
++                    AMFVariantStruct::from_i64(1),
+                 );
+                 set_prop(
+                     self.encoder,
+@@ -280,7 +283,7 @@ impl AmfEncoder {
+                 set_prop(
+                     self.encoder,
+                     "RateControlPreanalysisEnable",
+-                    AMFVariantStruct::from_i64(0),
++                    AMFVariantStruct::from_bool(false),
+                 );
+                 set_prop(
+                     self.encoder,
+@@ -292,7 +295,7 @@ impl AmfEncoder {
+                     "QueryTimeout",
+                     AMFVariantStruct::from_i64(0),
+                 );
+-                // RateControlMethod: 3 = CBR
++                // RateControlMethod: 3 = LATENCY_CONSTRAINED_VBR (H.264 enum in VideoEncoderVCE.h)
+                 set_prop(
+                     self.encoder,
+                     "RateControlMethod",
+@@ -433,12 +436,11 @@ impl AmfEncoder {
+             }
+ 
+             let t0 = Instant::now();
+-            // First try a non-blocking drain of any already-completed frame from the async GPU queue
+-            // so the encoder pipeline stays 100% full without stalling between frames.
+-            let mut drained = self.try_query_output(false)?;
++            // 1. Non-blocking FIFO drain of any already-finished previous frame (0 ms stall).
++            let mut completed_pkt = self.try_query_output()?;
+ 
+-            // Submit the new surface (d3d11_csc already flushed under ID3D11Multithread lock).
+-            let submit_deadline = Instant::now() + Duration::from_millis(15);
++            // 2. Submit current frame (d3d11_csc already flushed under ID3D11Multithread lock).
++            let submit_deadline = Instant::now() + Duration::from_millis(35);
+             loop {
+                 let rc = ((*(*self.encoder).pVtbl).SubmitInput)(
+                     self.encoder,
+@@ -449,12 +451,13 @@ impl AmfEncoder {
+                     break;
+                 }
+                 if rc == AMF_INPUT_FULL && Instant::now() < submit_deadline {
+-                    if drained.is_none() {
+-                        drained = self.try_query_output(force_idr)?;
+-                        if drained.is_some() {
++                    if completed_pkt.is_none() {
++                        completed_pkt = self.try_query_output()?;
++                        if completed_pkt.is_some() {
+                             continue;
+                         }
+                     }
++                    std::thread::yield_now();
+                     std::thread::sleep(Duration::from_millis(1));
+                     continue;
+                 }
+@@ -462,56 +465,34 @@ impl AmfEncoder {
+                 return Err(format!("AMF SubmitInput failed: {rc}"));
+             }
+             let _ = ((*(*surface).pVtbl).Release)(surface);
+-            let submit_us = t0.elapsed().as_micros();
+ 
+-            if let Some(pkt) = drained {
++            // 3. One immediate non-blocking probe after SubmitInput — never sleep-wait here!
++            //    In-flight frames are drained by `HwEncoder::poll_pending` while DXGI + CSC overlap.
++            if completed_pkt.is_none() {
++                completed_pkt = self.try_query_output()?;
++            }
++            if completed_pkt.is_some() {
+                 self.frames_emitted = self.frames_emitted.saturating_add(1);
+                 if self.frames_emitted % 60 == 1 {
+                     tracing::info!(
+-                        "AMF {} pipelined: submit={:.1}ms (submitted={}, emitted={})",
++                        "AMF {} zero-wait: {:.1}ms (submitted={}, emitted={})",
+                         self.codec.label(),
+-                        submit_us as f64 / 1000.0,
++                        t0.elapsed().as_micros() as f64 / 1000.0,
+                         self.frames_submitted,
+                         self.frames_emitted,
+                     );
+                 }
+-                return Ok(Some(pkt));
+-            }
+-
+-            // If nothing was ready yet, poll briefly (up to 4 ms) for immediate completion;
+-            // otherwise return Ok(None) so the next frame pipelines immediately without stalling.
+-            let q_deadline = Instant::now() + Duration::from_millis(4);
+-            loop {
+-                match self.try_query_output(force_idr)? {
+-                    Some(pkt) => {
+-                        self.frames_emitted = self.frames_emitted.saturating_add(1);
+-                        if self.frames_emitted % 60 == 1 {
+-                            tracing::info!(
+-                                "AMF {} sync-hit: total={:.1}ms submit={:.1}ms (submitted={}, emitted={})",
+-                                self.codec.label(),
+-                                t0.elapsed().as_micros() as f64 / 1000.0,
+-                                submit_us as f64 / 1000.0,
+-                                self.frames_submitted,
+-                                self.frames_emitted,
+-                            );
+-                        }
+-                        return Ok(Some(pkt));
+-                    }
+-                    None if Instant::now() < q_deadline => {
+-                        std::thread::sleep(Duration::from_millis(1));
+-                    }
+-                    None => return Ok(None),
+-                }
+             }
++            Ok(completed_pkt)
+         }
+     }
+ 
+     /// Non-blocking drain of any in-flight encoded frame from AMF's async hardware queue.
+     pub fn poll_pending(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
+-        unsafe { self.try_query_output(false) }
++        unsafe { self.try_query_output() }
+     }
+ 
+-    unsafe fn try_query_output(&mut self, force_idr: bool) -> Result<Option<(Vec<u8>, bool)>, String> {
++    unsafe fn try_query_output(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
+         let mut out_data: *mut AMFData = std::ptr::null_mut();
+         let rc = ((*(*self.encoder).pVtbl).QueryOutput)(self.encoder, &mut out_data);
+         if rc == AMF_OK && !out_data.is_null() {
+@@ -526,7 +507,9 @@ impl AmfEncoder {
+             if payload.is_empty() {
+                 return Ok(None);
+             }
+-            let is_key = force_idr || is_annexb_keyframe(&payload, self.codec);
++            // Always derive keyframe flag from the emitted Annex-B bitstream itself so pipelined
++            // P-frames are never mislabeled when a subsequent frame requested IDR.
++            let is_key = is_annexb_keyframe(&payload, self.codec);
+             return Ok(Some((payload, is_key)));
+         }
+         if rc == AMF_REPEAT {
+@@ -603,6 +586,7 @@ impl AmfDecoder {
+             set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_bool(true));
+             set_prop(decoder, "ReorderMode", AMFVariantStruct::from_i64(1));
+             set_prop(decoder, "TimestampMode", AMFVariantStruct::from_i64(1));
++            set_prop(decoder, "SurfaceCopy", AMFVariantStruct::from_bool(false));
+ 
+             Ok(Self {
+                 context,
+diff --git a/crates/aether-codec/src/d3d11_csc.rs b/crates/aether-codec/src/d3d11_csc.rs
+index 8aeb310..3a1ca93 100644
+--- a/crates/aether-codec/src/d3d11_csc.rs
++++ b/crates/aether-codec/src/d3d11_csc.rs
+@@ -285,11 +285,10 @@ impl D3d11VideoConverter {
+         // requires `RENDER_TARGET | SHADER_RESOURCE` (without `VIDEO_ENCODER`).
+         let rt_sr = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
+         let rt_ve = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32;
+-        let bind_candidates = if is_nvidia {
+-            [rt_sr, rt_ve, D3D11_BIND_RENDER_TARGET.0 as u32]
+-        } else {
+-            [rt_ve, rt_sr, D3D11_BIND_RENDER_TARGET.0 as u32]
+-        };
++        // Both Direct NVENC and Direct AMD AMF require D3D11_BIND_SHADER_RESOURCE so the driver
++        // reads the NV12 surface directly without an implicit 4K GPU copy under ID3D11Multithread.
++        let _ = is_nvidia;
++        let bind_candidates = [rt_sr, rt_ve, D3D11_BIND_RENDER_TARGET.0 as u32];
+ 
+         let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
