@@ -710,6 +710,16 @@ mod linux_io {
                     std::mem::size_of::<libc::c_int>() as libc::socklen_t,
                 );
             }
+            // Enable 50 us Linux NAPI busy-poll when permitted to cut soft-IRQ wakeup jitter
+            // (silently ignored on kernels/containers without CAP_NET_ADMIN).
+            let busy_poll_us: libc::c_int = 50;
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_BUSY_POLL,
+                (&busy_poll_us as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
 
             let mut storage: libc::sockaddr_storage = std::mem::zeroed();
             let socklen = write_sockaddr(addr, &mut storage);

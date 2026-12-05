@@ -108,3 +108,13 @@ lto = false
 codegen-units = 16
 panic = "abort"
 strip = "symbols"
+
+# Dedicated Fat-LTO single-codegen profile for the lightweight aether-relay & aether-signal
+# server binaries (avoids OOM/slowdowns on the heavy Slint+wgpu aether-desktop CI build).
+[profile.release-relay]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

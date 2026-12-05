@@ -1705,19 +1705,32 @@ pub async fn serve_authenticated_peer(
                         }
                         true
                     };
-                    let pace_params = if !low_rtt_direct && datagrams.len() > 6 {
+                    let pace_params = if active_udp_fp.is_some() && datagrams.len() > 8 {
+                        // Raw 3478/udp has no QUIC pacer underneath: spread bursts in 8-packet
+                        // chunks across up to 5 ms (~250-350 us/chunk) to prevent ONT/ISP tail drop.
+                        Some((8usize, Duration::from_millis(5)))
+                    } else if !low_rtt_direct && datagrams.len() > 6 {
                         Some((4usize, Duration::from_millis(6)))
                     } else if low_rtt_direct && datagrams.len() > 24 {
                         Some((8usize, Duration::from_millis(2)))
                     } else {
                         None
                     };
-                    if conn_enc.datagram_send_buffer_space() < total_dgram_bytes {
+                    let quic_buf_blocked = active_udp_fp.is_none()
+                        && conn_enc.datagram_send_buffer_space() < total_dgram_bytes;
+                    if quic_buf_blocked {
                         frame_dropped = true;
                     } else if let Some((chunk_size, max_pace)) = pace_params {
                         let bitrate_bps =
                             u64::from(state_snap.decision.target_bitrate_kbps) * 1_000;
-                        // Pace at ~1.5x the target rate to avoid burst-dropping shards in small TX rings.
+                        // Pace at ~1.5x the target rate, with a 250us/chunk floor on raw UDP fast-path
+                        // so 100+ shard 4K IDR bursts never firehose home routers at line rate.
+                        let raw_udp_floor = if active_udp_fp.is_some() {
+                            let chunks_est = datagrams.len().div_ceil(chunk_size) as u64;
+                            Duration::from_micros(chunks_est.saturating_mul(250))
+                        } else {
+                            Duration::ZERO
+                        };
                         let pace_window = if bitrate_bps > 0 {
                             Duration::from_secs_f64(
                                 (total_dgram_bytes as f64 * 8.0) / (bitrate_bps as f64 * 1.5),
@@ -1725,6 +1738,7 @@ pub async fn serve_authenticated_peer(
                         } else {
                             Duration::ZERO
                         }
+                        .max(raw_udp_floor)
                         .min(min_interval)
                         .min(max_pace);
                         let chunks: Vec<&[bytes::Bytes]> = datagrams.chunks(chunk_size).collect();

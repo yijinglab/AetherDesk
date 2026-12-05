@@ -84,9 +84,9 @@ jobs:
 
       - name: Build static Linux x64 signal & relay servers (musl)
         run: |
-          cargo build --release --target x86_64-unknown-linux-musl -p aether-signal --bin aether-signal -p aether-relay --bin aether-relay
-          cp target/x86_64-unknown-linux-musl/release/aether-signal target/aether-signal-linux-x64
-          cp target/x86_64-unknown-linux-musl/release/aether-relay target/aether-relay-linux-x64
+          RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --profile release-relay --target x86_64-unknown-linux-musl -p aether-signal --bin aether-signal -p aether-relay --bin aether-relay
+          cp target/x86_64-unknown-linux-musl/release-relay/aether-signal target/aether-signal-linux-x64
+          cp target/x86_64-unknown-linux-musl/release-relay/aether-relay target/aether-relay-linux-x64
 
       - name: Upload Windows & Linux Server Release Artifacts
         uses: actions/upload-artifact@v4
