@@ -1,0 +1,99 @@
+diff --git a/crates/aether-codec/src/amf.rs b/crates/aether-codec/src/amf.rs
+index f2a0e1d..073a7c9 100644
+--- a/crates/aether-codec/src/amf.rs
++++ b/crates/aether-codec/src/amf.rs
+@@ -167,25 +167,37 @@ impl AmfEncoder {
+         }
+     }
+ 
++    fn effective_rc_fps(&self, requested_fps: u32) -> u32 {
++        // At 4K on AMD VCE/VCN, declaring 60fps to the rate controller when actual output is
++        // ~30fps cuts the per-frame bit budget in half and causes severe scrolling artifacts.
++        if self.width >= 3840 {
++            requested_fps.clamp(15, 30)
++        } else {
++            requested_fps.clamp(15, 120)
++        }
++    }
++
+     unsafe fn configure_properties(&self, bitrate_kbps: u32, fps: u32) {
+-        // Cap AMF HEVC bitrate to 30 Mbps so Polaris VCE 3.4 never stalls on huge 48+ Mbps VBV bursts.
+         let capped_kbps = if self.codec == VideoCodec::Hevc {
+-            bitrate_kbps.clamp(500, 30_000)
++            bitrate_kbps.clamp(1_500, 45_000)
+         } else {
+-            bitrate_kbps.clamp(500, 50_000)
++            bitrate_kbps.clamp(1_500, 60_000)
+         };
+         let bitrate_bps = u64::from(capped_kbps) * 1_000;
+         let peak_bps = u64::from(mf_peak_bitrate_bps(
+             bitrate_bps.min(u64::from(u32::MAX)) as u32,
+             self.codec == VideoCodec::Hevc,
+         ));
+-        let vbv_bits = u64::from(single_frame_vbv_bits(
++        let enc_fps = self.effective_rc_fps(fps);
++        // 0.5 s VBV headroom (with single-frame floor) absorbs 4K text-scroll bursts without
++        // forcing QP spikes or hardware skip-frame stalls.
++        let min_vbv = u64::from(single_frame_vbv_bits(
+             bitrate_bps.min(u64::from(u32::MAX)) as u32,
+-            fps.max(15),
++            enc_fps,
+             self.width,
+             self.height,
+         ));
+-        let enc_fps = fps.clamp(15, 120);
++        let vbv_bits = (bitrate_bps / 2).clamp(min_vbv.max(4_000_000), 32_000_000);
+ 
+         match self.codec {
+             VideoCodec::Hevc => {
+@@ -388,11 +400,17 @@ impl AmfEncoder {
+     }
+ 
+     pub fn reconfigure_bitrate(&mut self, bitrate_kbps: u32, fps: u32) -> Result<(), String> {
+-        let bitrate_bps = u64::from(bitrate_kbps.max(500)) * 1_000;
++        let capped_kbps = if self.codec == VideoCodec::Hevc {
++            bitrate_kbps.clamp(1_500, 45_000)
++        } else {
++            bitrate_kbps.clamp(1_500, 60_000)
++        };
++        let bitrate_bps = u64::from(capped_kbps) * 1_000;
+         let peak_bps = u64::from(mf_peak_bitrate_bps(
+             bitrate_bps.min(u64::from(u32::MAX)) as u32,
+             self.codec == VideoCodec::Hevc,
+         ));
++        let enc_fps = self.effective_rc_fps(fps);
+         unsafe {
+             match self.codec {
+                 VideoCodec::Hevc => {
+@@ -409,7 +427,7 @@ impl AmfEncoder {
+                     set_prop(
+                         self.encoder,
+                         "HevcFrameRate",
+-                        AMFVariantStruct::from_rate(fps.clamp(15, 120), 1),
++                        AMFVariantStruct::from_rate(enc_fps, 1),
+                     );
+                 }
+                 VideoCodec::H264 => {
+@@ -426,7 +444,7 @@ impl AmfEncoder {
+                     set_prop(
+                         self.encoder,
+                         "FrameRate",
+-                        AMFVariantStruct::from_rate(fps.clamp(15, 120), 1),
++                        AMFVariantStruct::from_rate(enc_fps, 1),
+                     );
+                 }
+             }
+diff --git a/crates/aether-viewer/src/lib.rs b/crates/aether-viewer/src/lib.rs
+index bdec8f9..c09836a 100644
+--- a/crates/aether-viewer/src/lib.rs
++++ b/crates/aether-viewer/src/lib.rs
+@@ -99,7 +99,8 @@ pub fn stream_control_messages(
+     let auto_bitrate = bitrate_mbps == 0;
+     let init_fps = if auto_fps { 30 } else { fps };
+     let base_kbps = if auto_bitrate {
+-        let h264_target = plan.bitrate_kbps.clamp(8_000, 25_000);
++        let max_init_kbps = if plan.output.0 >= 3840 { 40_000 } else { 25_000 };
++        let h264_target = plan.bitrate_kbps.clamp(8_000, max_init_kbps);
+         if hevc {
+             aether_codec::rate_plan::hevc_target_bitrate_kbps(h264_target)
+         } else {
