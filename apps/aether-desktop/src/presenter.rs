@@ -182,6 +182,124 @@ pub async fn serve_authenticated_peer(
     let granted_caps = session.granted_caps;
     let ctrl_tx = Arc::new(tokio::sync::Mutex::new(session.ctrl_tx));
     let frame_sent_times = Arc::new(Mutex::new(VecDeque::<(u32, Instant, u32)>::with_capacity(64)));
+    let udp_fastpath: Arc<Mutex<Option<Arc<aether_net::udp_fastpath::UdpFastPath>>>> =
+        Arc::new(Mutex::new(None));
+
+    // Optional ultra-fast raw UDP relay fast-path negotiator (active only on Relay paths;
+    // transparently falls back to QUIC datagrams if UDP 3478 is blocked or path upgrades to Direct).
+    let udp_fp_negotiator = {
+        let conn_fp = conn.clone();
+        let ctrl_tx_fp = ctrl_tx.clone();
+        let fp_slot = udp_fastpath.clone();
+        let stop_fp = Arc::new(AtomicBool::new(false));
+        let stop_fp_task = stop_fp.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            if stop_fp_task.load(Ordering::Relaxed) || conn_fp.close_reason().is_some() {
+                return;
+            }
+            let Some(active_relay) = aether_net::active_relay_url(&conn_fp) else {
+                return;
+            };
+            let mut candidates: Vec<String> = std::env::var("AETHER_RELAY_URLS")
+                .ok()
+                .map(|v| {
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !candidates.iter().any(|u| u == &active_relay) {
+                candidates.insert(0, active_relay.clone());
+            }
+            let chosen_relay = aether_net::udp_fastpath::select_fastest_relay_node(&candidates)
+                .await
+                .unwrap_or(active_relay);
+            let ctrl_token = std::env::var("AETHER_RELAY_CONTROL_TOKEN").ok();
+            let alloc = match aether_net::udp_fastpath::allocate_udp_relay_session(
+                &chosen_relay,
+                ctrl_token.as_deref(),
+            )
+            .await
+            {
+                Ok(a) => a,
+                Err(err) => {
+                    tracing::debug!("UDP fast-path unavailable on {chosen_relay}: {err:#}");
+                    return;
+                }
+            };
+            let mut key_seed = [0u8; 32];
+            key_seed[0..8].copy_from_slice(&alloc.session_a_to_b.to_le_bytes());
+            key_seed[8..16].copy_from_slice(&alloc.session_b_to_a.to_le_bytes());
+            key_seed[16..32].copy_from_slice(&alloc.relay_secret);
+            let e2ee_key = *blake3::hash(&key_seed).as_bytes();
+
+            let fp = match aether_net::udp_fastpath::UdpFastPath::bind(
+                alloc.relay_udp_addr,
+                alloc.session_a_to_b,
+                alloc.session_b_to_a,
+                alloc.relay_secret,
+                e2ee_key,
+            )
+            .await
+            {
+                Ok(fp) => fp,
+                Err(err) => {
+                    tracing::debug!("UDP fast-path bind failed: {err:#}");
+                    return;
+                }
+            };
+
+            let offer = ControlMessage::UdpFastPathOffer {
+                relay_udp_addr: alloc.relay_udp_addr.to_string(),
+                session_id_send: alloc.session_b_to_a,
+                session_id_recv: alloc.session_a_to_b,
+                relay_secret: alloc.relay_secret,
+                e2ee_key,
+            };
+            {
+                let mut g = ctrl_tx_fp.lock().await;
+                if aether_net::write_control_msg(&mut g, &offer).await.is_err() {
+                    return;
+                }
+            }
+            tracing::info!(
+                "UDP fast-path offered to viewer via {} (ttl={}s)",
+                alloc.relay_udp_addr,
+                alloc.ttl_secs
+            );
+            *fp_slot.lock() = Some(fp.clone());
+
+            let fp_rx = fp.clone();
+            let stop_rx = stop_fp_task.clone();
+            let rx_task = tokio::spawn(async move {
+                while !stop_rx.load(Ordering::Relaxed) {
+                    if fp_rx.recv_datagram().await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let mut punch_tick = tokio::time::interval(Duration::from_secs(1));
+            let mut renew_counter = 0u32;
+            while !stop_fp_task.load(Ordering::Relaxed) && conn_fp.close_reason().is_none() {
+                punch_tick.tick().await;
+                let _ = fp.send_punch();
+                renew_counter = renew_counter.wrapping_add(1);
+                if renew_counter % 30 == 0 {
+                    let _ = aether_net::udp_fastpath::renew_udp_relay_session(
+                        &alloc.relay_http_base,
+                        alloc.session_a_to_b,
+                        ctrl_token.as_deref(),
+                    )
+                    .await;
+                }
+            }
+            rx_task.abort();
+        });
+        (stop_fp, handle)
+    };
 
     // 0. Two-way text clipboard sync. Local changes are forwarded on BiStream #0 by a small task
     //    because the clipboard thread cannot await the async control-stream lock itself.
@@ -675,6 +793,7 @@ pub async fn serve_authenticated_peer(
     let mon_cap = active_monitor.clone();
     let rect_cap = active_monitor_rect.clone();
     let conn_cap = conn.clone();
+    let udp_fp_cap = udp_fastpath.clone();
 
     let cap_handle = std::thread::spawn(move || {
         let _mmcss = MmcssGuard::games();
@@ -898,7 +1017,13 @@ pub async fn serve_authenticated_peer(
                         visible: cur.visible,
                     }
                     .to_bytes();
-                    let _ = conn_cap.send_datagram(dgram);
+                    let sent_fp = udp_fp_cap
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|fp| fp.is_ready() && fp.try_send_datagram(&dgram));
+                    if !sent_fp {
+                        let _ = conn_cap.send_datagram(dgram);
+                    }
                 }
 
                 if let Some(shape) = cur.shape {
@@ -960,6 +1085,7 @@ pub async fn serve_authenticated_peer(
     let ctrl_tx_fallback = ctrl_tx.clone();
     let sent_times_enc = frame_sent_times.clone();
     let conn_enc = conn.clone();
+    let udp_fp_enc = udp_fastpath.clone();
     let rt_enc = tokio::runtime::Handle::current();
     let notice_enc = on_notice.clone();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<anyhow::Result<()>>();
@@ -1456,8 +1582,22 @@ pub async fn serve_authenticated_peer(
                     // Never let quinn evict the oldest queued shards: if the send buffer cannot
                     // hold this whole frame, drop it cleanly and request an IDR instead of losing
                     // an arbitrary middle shard.
+                    let active_udp_fp = if !direct_path {
+                        udp_fp_enc
+                            .lock()
+                            .as_ref()
+                            .filter(|fp| fp.is_ready())
+                            .cloned()
+                    } else {
+                        None
+                    };
                     let send_frame = |dgrams: &[bytes::Bytes]| -> bool {
                         for dgram in dgrams {
+                            if let Some(ref fp) = active_udp_fp {
+                                if fp.try_send_datagram(dgram) {
+                                    continue;
+                                }
+                            }
                             if conn_enc.datagram_send_buffer_space() < dgram.len() {
                                 return false;
                             }
@@ -1550,11 +1690,18 @@ pub async fn serve_authenticated_peer(
     // 3c. WASAPI Desktop Loopback Audio -> Opus Datagram sender (zero blocking, DTX silence suppression)
     let audio_handle = if (granted_caps & CAP_AUDIO_STREAM) != 0 {
         let conn_audio = conn.clone();
+        let udp_fp_audio = udp_fastpath.clone();
         Some(aether_audio::spawn_host_audio_sender(stop_flag.clone(), move |dgram| {
             if conn_audio.close_reason().is_some() {
                 return false;
             }
-            let _ = conn_audio.send_datagram(dgram);
+            let sent_fp = udp_fp_audio
+                .lock()
+                .as_ref()
+                .is_some_and(|fp| fp.is_ready() && fp.try_send_datagram(&dgram));
+            if !sent_fp {
+                let _ = conn_audio.send_datagram(dgram);
+            }
             true
         }))
     } else {
@@ -1566,6 +1713,8 @@ pub async fn serve_authenticated_peer(
     }
 
     stop_flag.store(true, Ordering::Relaxed);
+    udp_fp_negotiator.0.store(true, Ordering::Relaxed);
+    udp_fp_negotiator.1.abort();
     ctrl_task.abort();
     clip_fwd_task.abort();
     input_stream_task.abort();

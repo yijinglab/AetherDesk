@@ -1,0 +1,515 @@
+//! Client-side ultra-fast raw UDP passthrough data-plane channel (`aether-relay:3478/udp`)
+//! with end-to-end BLAKE3-AEAD encryption (Zero-Trust Relay) and multi-node RTT probing.
+//!
+//! Wire format sent to the relay server:
+//! ```text
+//! +------------------+------------------+------------------+-----------------------------------+
+//! | Session ID (8B)  | Packet Seq (8B)  | SipHash-2-4 (8B) | E2EE Ciphertext + 16B BLAKE3 MAC  |
+//! +------------------+------------------+------------------+-----------------------------------+
+//! ```
+//! - The relay server verifies only the outer 24-byte header using `relay_secret` and blind-forwards
+//!   the packet in `< 50 us`.
+//! - The inner payload is end-to-end encrypted & authenticated with `e2ee_key` (exchanged over the
+//!   already-encrypted QUIC TLS 1.3 control stream) so the relay server can never read desktop
+//!   video, audio, or input packets.
+
+use anyhow::{bail, Context};
+use bytes::Bytes;
+use std::{
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpStream, UdpSocket},
+};
+use url::Url;
+
+pub const UDP_RELAY_HEADER_LEN: usize = 24;
+const E2EE_TAG_LEN: usize = 16;
+const MAC_PAYLOAD_PREFIX_LEN: usize = 16;
+/// Internal keepalive/punch frame tag (never delivered to upper media layers).
+const INTERNAL_PUNCH_TAG: u8 = 0xFE;
+
+/// Session allocation returned by `POST /udp/session` on the relay's HTTP control plane.
+#[derive(Debug, Clone)]
+pub struct AllocatedUdpSession {
+    pub relay_http_base: String,
+    pub relay_udp_addr: SocketAddr,
+    pub session_a_to_b: u64,
+    pub session_b_to_a: u64,
+    pub relay_secret: [u8; 16],
+    pub ttl_secs: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Zero-dependency SipHash-2-4 (matches aether-relay::udp_relay bit-for-bit)
+// ---------------------------------------------------------------------------
+
+#[inline(always)]
+fn sip_round(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+    *v0 = v0.wrapping_add(*v1);
+    *v1 = v1.rotate_left(13) ^ *v0;
+    *v0 = v0.rotate_left(32);
+    *v2 = v2.wrapping_add(*v3);
+    *v3 = v3.rotate_left(16) ^ *v2;
+    *v0 = v0.wrapping_add(*v3);
+    *v3 = v3.rotate_left(21) ^ *v0;
+    *v2 = v2.wrapping_add(*v1);
+    *v1 = v1.rotate_left(17) ^ *v2;
+    *v2 = v2.rotate_left(32);
+}
+
+#[inline]
+fn siphash24(k0: u64, k1: u64, msg: &[u8]) -> u64 {
+    let mut v0 = 0x736f_6d65_7073_6575u64 ^ k0;
+    let mut v1 = 0x646f_7261_6e64_6f6du64 ^ k1;
+    let mut v2 = 0x6c79_6765_6e65_7261u64 ^ k0;
+    let mut v3 = 0x7465_6462_7974_6573u64 ^ k1;
+
+    let mut chunks = msg.chunks_exact(8);
+    for chunk in &mut chunks {
+        let m = u64::from_le_bytes(chunk.try_into().unwrap());
+        v3 ^= m;
+        sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+        sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= m;
+    }
+
+    let rem = chunks.remainder();
+    let mut b = ((msg.len() & 0xff) as u64) << 56;
+    for (i, &byte) in rem.iter().enumerate() {
+        b |= (byte as u64) << (i * 8);
+    }
+
+    v3 ^= b;
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    v0 ^= b;
+
+    v2 ^= 0xff;
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+#[inline]
+pub fn compute_relay_mac(secret: &[u8; 16], session_id: u64, seq: u64, payload: &[u8]) -> u64 {
+    let k0 = u64::from_le_bytes(secret[0..8].try_into().unwrap());
+    let k1 = u64::from_le_bytes(secret[8..16].try_into().unwrap());
+    let prefix_len = payload.len().min(MAC_PAYLOAD_PREFIX_LEN);
+    let mut buf = [0u8; 16 + MAC_PAYLOAD_PREFIX_LEN];
+    buf[0..8].copy_from_slice(&session_id.to_be_bytes());
+    buf[8..16].copy_from_slice(&seq.to_be_bytes());
+    buf[16..16 + prefix_len].copy_from_slice(&payload[..prefix_len]);
+    siphash24(k0, k1, &buf[..16 + prefix_len])
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Trust E2EE (BLAKE3 keyed XOF stream cipher + 16-byte keyed MAC)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn e2ee_seal_into(
+    e2ee_key: &[u8; 32],
+    session_id: u64,
+    seq: u64,
+    plaintext: &[u8],
+    out_cipher_and_tag: &mut [u8],
+) -> usize {
+    let pt_len = plaintext.len();
+    let total = pt_len + E2EE_TAG_LEN;
+    debug_assert!(out_cipher_and_tag.len() >= total);
+
+    // 1. Keystream from BLAKE3 keyed XOF bound to (session_id || seq).
+    let mut nonce = [0u8; 16];
+    nonce[0..8].copy_from_slice(&session_id.to_be_bytes());
+    nonce[8..16].copy_from_slice(&seq.to_be_bytes());
+    let mut ks_hasher = blake3::Hasher::new_keyed(e2ee_key);
+    ks_hasher.update(b"aether-udp-e2ee-ks-v1");
+    ks_hasher.update(&nonce);
+    let mut reader = ks_hasher.finalize_xof();
+    reader.fill(&mut out_cipher_and_tag[..pt_len]);
+    for (dst, &src) in out_cipher_and_tag[..pt_len].iter_mut().zip(plaintext.iter()) {
+        *dst ^= src;
+    }
+
+    // 2. Encrypt-then-MAC 16-byte tag over (nonce || ciphertext).
+    let mut mac_hasher = blake3::Hasher::new_keyed(e2ee_key);
+    mac_hasher.update(b"aether-udp-e2ee-mac-v1");
+    mac_hasher.update(&nonce);
+    mac_hasher.update(&out_cipher_and_tag[..pt_len]);
+    let tag = mac_hasher.finalize();
+    out_cipher_and_tag[pt_len..total].copy_from_slice(&tag.as_bytes()[..E2EE_TAG_LEN]);
+    total
+}
+
+#[inline]
+fn e2ee_open_in_place(
+    e2ee_key: &[u8; 32],
+    session_id: u64,
+    seq: u64,
+    cipher_and_tag: &mut [u8],
+) -> Option<usize> {
+    if cipher_and_tag.len() < E2EE_TAG_LEN {
+        return None;
+    }
+    let pt_len = cipher_and_tag.len() - E2EE_TAG_LEN;
+    let mut nonce = [0u8; 16];
+    nonce[0..8].copy_from_slice(&session_id.to_be_bytes());
+    nonce[8..16].copy_from_slice(&seq.to_be_bytes());
+
+    // 1. Verify MAC in constant time before decrypting.
+    let mut mac_hasher = blake3::Hasher::new_keyed(e2ee_key);
+    mac_hasher.update(b"aether-udp-e2ee-mac-v1");
+    mac_hasher.update(&nonce);
+    mac_hasher.update(&cipher_and_tag[..pt_len]);
+    let expected = mac_hasher.finalize();
+    let mut diff = 0u8;
+    for (a, b) in expected.as_bytes()[..E2EE_TAG_LEN]
+        .iter()
+        .zip(&cipher_and_tag[pt_len..])
+    {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return None;
+    }
+
+    // 2. XOR keystream to recover plaintext in place.
+    let mut ks_hasher = blake3::Hasher::new_keyed(e2ee_key);
+    ks_hasher.update(b"aether-udp-e2ee-ks-v1");
+    ks_hasher.update(&nonce);
+    let mut reader = ks_hasher.finalize_xof();
+    let mut ks = [0u8; 2048];
+    if pt_len <= ks.len() {
+        reader.fill(&mut ks[..pt_len]);
+        for (c, &k) in cipher_and_tag[..pt_len].iter_mut().zip(&ks[..pt_len]) {
+            *c ^= k;
+        }
+    } else {
+        let mut ks_vec = vec![0u8; pt_len];
+        reader.fill(&mut ks_vec);
+        for (c, &k) in cipher_and_tag[..pt_len].iter_mut().zip(&ks_vec) {
+            *c ^= k;
+        }
+    }
+    Some(pt_len)
+}
+
+// ---------------------------------------------------------------------------
+// Minimal HTTP/1.1 Control-Plane Client + Multi-Node Smart RTT Selection
+// ---------------------------------------------------------------------------
+
+async fn http_request_simple(
+    relay_http_url: &str,
+    method: &str,
+    path: &str,
+    bearer_token: Option<&str>,
+    timeout: Duration,
+) -> anyhow::Result<(u16, String)> {
+    let parsed = Url::parse(relay_http_url)
+        .with_context(|| format!("invalid relay URL: {relay_http_url}"))?;
+    let host = parsed
+        .host_str()
+        .context("relay URL missing host")?
+        .to_string();
+    let port = parsed.port_or_known_default().unwrap_or(3340);
+    let addr = format!("{host}:{port}");
+
+    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(&addr))
+        .await
+        .with_context(|| format!("connect timeout to relay {addr}"))??;
+    let _ = stream.set_nodelay(true);
+
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nContent-Length: 0\r\n"
+    );
+    if let Some(tok) = bearer_token.filter(|t| !t.is_empty()) {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    tokio::time::timeout(timeout, stream.write_all(req.as_bytes())).await??;
+    let mut resp_bytes = Vec::with_capacity(512);
+    let _ = tokio::time::timeout(timeout, stream.read_to_end(&mut resp_bytes)).await;
+    let resp = String::from_utf8_lossy(&resp_bytes);
+    let (head, body) = resp
+        .split_once("\r\n\r\n")
+        .unwrap_or((resp.as_ref(), ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((status, body.to_string()))
+}
+
+/// Probes candidate relay URLs concurrently (3 pings each) and returns the URL with the lowest
+/// median RTT and an active `udp_relay_port`.
+pub async fn select_fastest_relay_node(candidates: &[String]) -> Option<String> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        return Some(candidates[0].clone());
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for url in candidates.iter().cloned() {
+        set.spawn(async move {
+            let mut rtts = Vec::with_capacity(3);
+            for _ in 0..3 {
+                let t0 = Instant::now();
+                if let Ok((200, _)) =
+                    http_request_simple(&url, "GET", "/ping", None, Duration::from_millis(800))
+                        .await
+                {
+                    rtts.push(t0.elapsed());
+                }
+            }
+            if rtts.is_empty() {
+                return None;
+            }
+            rtts.sort_unstable();
+            let median = rtts[rtts.len() / 2];
+            Some((median, url))
+        });
+    }
+    let mut best: Option<(Duration, String)> = None;
+    while let Some(Ok(Some((rtt, url)))) = set.join_next().await {
+        if best.as_ref().is_none_or(|(b, _)| rtt < *b) {
+            best = Some((rtt, url));
+        }
+    }
+    best.map(|(_, u)| u)
+}
+
+/// Allocates a new paired UDP fast-path session on the relay server via `POST /udp/session`.
+pub async fn allocate_udp_relay_session(
+    relay_http_url: &str,
+    bearer_token: Option<&str>,
+) -> anyhow::Result<AllocatedUdpSession> {
+    let (status, body) = http_request_simple(
+        relay_http_url,
+        "POST",
+        "/udp/session",
+        bearer_token,
+        Duration::from_secs(2),
+    )
+    .await?;
+    if status != 200 {
+        bail!("POST /udp/session returned HTTP {status}: {body}");
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&body).context("invalid JSON from /udp/session")?;
+    let session_a_to_b = v["session_a_to_b"]
+        .as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .context("missing session_a_to_b")?;
+    let session_b_to_a = v["session_b_to_a"]
+        .as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .context("missing session_b_to_a")?;
+    let secret_hex = v["secret_hex"].as_str().context("missing secret_hex")?;
+    let secret_vec = hex::decode(secret_hex).context("invalid secret_hex")?;
+    let relay_secret: [u8; 16] = secret_vec
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("secret_hex must be 16 bytes"))?;
+    let udp_port = v["udp_port"].as_u64().context("missing udp_port")? as u16;
+    if udp_port == 0 {
+        bail!("relay reported udp_port=0 (UDP relay disabled)");
+    }
+    let ttl_secs = v["ttl_secs"].as_u64().unwrap_or(60);
+
+    let parsed = Url::parse(relay_http_url)?;
+    let host = parsed.host_str().context("relay URL missing host")?;
+    let relay_udp_addr: SocketAddr = tokio::net::lookup_host((host, udp_port))
+        .await?
+        .next()
+        .context("failed to resolve relay UDP host")?;
+
+    Ok(AllocatedUdpSession {
+        relay_http_base: relay_http_url.to_string(),
+        relay_udp_addr,
+        session_a_to_b,
+        session_b_to_a,
+        relay_secret,
+        ttl_secs,
+    })
+}
+
+/// Renews an active UDP relay session pair before its 60s TTL expires.
+pub async fn renew_udp_relay_session(
+    relay_http_url: &str,
+    session_id: u64,
+    bearer_token: Option<&str>,
+) -> bool {
+    matches!(
+        http_request_simple(
+            relay_http_url,
+            "POST",
+            &format!("/udp/session?id={session_id}"),
+            bearer_token,
+            Duration::from_secs(2),
+        )
+        .await,
+        Ok((200, _))
+    )
+}
+
+// ---------------------------------------------------------------------------
+// High-speed bidirectional E2EE UDP Fast-Path Handle
+// ---------------------------------------------------------------------------
+
+/// Bidirectional Zero-Trust E2EE raw UDP data-plane channel through `aether-relay:3478/udp`.
+pub struct UdpFastPath {
+    socket: Arc<UdpSocket>,
+    relay_addr: SocketAddr,
+    session_id_send: u64,
+    session_id_recv: u64,
+    relay_secret: [u8; 16],
+    e2ee_key: [u8; 32],
+    next_seq: AtomicU64,
+    ready: Arc<AtomicBool>,
+}
+
+impl UdpFastPath {
+    pub async fn bind(
+        relay_addr: SocketAddr,
+        session_id_send: u64,
+        session_id_recv: u64,
+        relay_secret: [u8; 16],
+        e2ee_key: [u8; 32],
+    ) -> anyhow::Result<Arc<Self>> {
+        let bind_addr: SocketAddr = match relay_addr {
+            SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
+            SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
+        };
+        let sock = UdpSocket::bind(bind_addr).await?;
+        sock.connect(relay_addr).await?;
+        let fp = Arc::new(Self {
+            socket: Arc::new(sock),
+            relay_addr,
+            session_id_send,
+            session_id_recv,
+            relay_secret,
+            e2ee_key,
+            next_seq: AtomicU64::new(1),
+            ready: Arc::new(AtomicBool::new(false)),
+        });
+        // Fire initial authenticated punch packet so the relay learns our NAT address immediately.
+        let _ = fp.send_punch();
+        Ok(fp)
+    }
+
+    pub fn relay_addr(&self) -> SocketAddr {
+        self.relay_addr
+    }
+
+    /// Returns `true` once at least one authenticated E2EE packet has been received from the peer
+    /// over the raw UDP relay (confirming bidirectional reachability through firewalls/NAT).
+    #[inline]
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    /// Sends a lightweight authenticated punch/keepalive packet to register/maintain NAT mapping.
+    pub fn send_punch(&self) -> bool {
+        self.try_send_datagram(&[INTERNAL_PUNCH_TAG])
+    }
+
+    /// Non-blocking E2EE encrypt + 24-byte SipHash sign + raw UDP send (zero heap allocation).
+    #[inline]
+    pub fn try_send_datagram(&self, plaintext: &[u8]) -> bool {
+        let total = UDP_RELAY_HEADER_LEN + plaintext.len() + E2EE_TAG_LEN;
+        if total > 1472 {
+            return false;
+        }
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let mut wire = [0u8; 1500];
+        let sealed_len = e2ee_seal_into(
+            &self.e2ee_key,
+            self.session_id_send,
+            seq,
+            plaintext,
+            &mut wire[UDP_RELAY_HEADER_LEN..],
+        );
+        let mac = compute_relay_mac(
+            &self.relay_secret,
+            self.session_id_send,
+            seq,
+            &wire[UDP_RELAY_HEADER_LEN..UDP_RELAY_HEADER_LEN + sealed_len],
+        );
+        wire[0..8].copy_from_slice(&self.session_id_send.to_be_bytes());
+        wire[8..16].copy_from_slice(&seq.to_be_bytes());
+        wire[16..24].copy_from_slice(&mac.to_be_bytes());
+        self.socket
+            .try_send(&wire[..UDP_RELAY_HEADER_LEN + sealed_len])
+            .is_ok()
+    }
+
+    /// Receives and E2EE-decrypts the next peer datagram (transparently absorbs punch packets).
+    pub async fn recv_datagram(&self) -> anyhow::Result<Bytes> {
+        let mut buf = [0u8; 2048];
+        loop {
+            let len = self.socket.recv(&mut buf).await?;
+            if len < UDP_RELAY_HEADER_LEN + E2EE_TAG_LEN {
+                continue;
+            }
+            let sid = u64::from_be_bytes(buf[0..8].try_into().unwrap());
+            if sid != self.session_id_recv {
+                continue;
+            }
+            let seq = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+            let Some(pt_len) = e2ee_open_in_place(
+                &self.e2ee_key,
+                sid,
+                seq,
+                &mut buf[UDP_RELAY_HEADER_LEN..len],
+            ) else {
+                continue;
+            };
+            if !self.ready.load(Ordering::Relaxed) {
+                self.ready.store(true, Ordering::Release);
+            }
+            if pt_len == 1 && buf[UDP_RELAY_HEADER_LEN] == INTERNAL_PUNCH_TAG {
+                continue;
+            }
+            return Ok(Bytes::copy_from_slice(
+                &buf[UDP_RELAY_HEADER_LEN..UDP_RELAY_HEADER_LEN + pt_len],
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e2ee_seal_and_open_roundtrip_and_tamper_reject() {
+        let key = [0x42u8; 32];
+        let pt = b"4k-hevc-video-shard-payload";
+        let mut buf = [0u8; 128];
+        let sealed = e2ee_seal_into(&key, 999, 7, pt, &mut buf);
+        assert_eq!(sealed, pt.len() + E2EE_TAG_LEN);
+        assert_ne!(&buf[..pt.len()], pt);
+
+        // Tamper 1 bit -> rejected
+        let mut tampered = buf;
+        tampered[3] ^= 0x01;
+        assert_eq!(e2ee_open_in_place(&key, 999, 7, &mut tampered[..sealed]), None);
+
+        // Valid open recovers exact plaintext
+        let opened = e2ee_open_in_place(&key, 999, 7, &mut buf[..sealed]).unwrap();
+        assert_eq!(&buf[..opened], pt);
+    }
+}

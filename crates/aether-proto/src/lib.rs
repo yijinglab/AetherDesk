@@ -370,6 +370,16 @@ pub enum ControlMessage {
     SetVirtualDisplayDpi {
         dpi_percent: u16,
     },
+    /// Host offers an optional ultra-fast raw UDP passthrough relay channel (`3478/udp`)
+    /// with end-to-end BLAKE3-AEAD encryption (`e2ee_key` never leaves Host/Viewer).
+    /// Appended last to preserve bincode variant discriminants.
+    UdpFastPathOffer {
+        relay_udp_addr: String,
+        session_id_send: u64,
+        session_id_recv: u64,
+        relay_secret: [u8; 16],
+        e2ee_key: [u8; 32],
+    },
 }
 
 impl ControlMessage {

@@ -1138,6 +1138,8 @@ async fn run_viewer_streams(
     let qdelay_dgram = queue_delay_shared.clone();
     let proxy_dgram_close = proxy.clone();
     let audio_dgram = audio_handle.clone();
+    let (udp_fp_tx, mut udp_fp_rx) =
+        tokio::sync::mpsc::channel::<aether_net::IncomingDatagram>(512);
     let dgram_task = tokio::spawn(async move {
         // Optional raw capture of what arrives (after FEC reassembly, before decoding); see
         // `aether_codec::dump`.
@@ -1170,12 +1172,31 @@ async fn run_viewer_streams(
                 }
             };
 
-            tokio::select! {
+            let maybe_dgram = tokio::select! {
                 dgram_res = ViewerSession::next_datagram(&conn_dgram) => {
-                    let Ok(dgram) = dgram_res else {
-                        break;
-                    };
-                    match dgram {
+                    match dgram_res {
+                        Ok(dgram) => Some(dgram),
+                        Err(_) => break,
+                    }
+                }
+                Some(fp_dgram) = udp_fp_rx.recv() => Some(fp_dgram),
+                _ = gap_sleep, if gap_flush_deadline.is_some() => {
+                    gap_flush_deadline = None;
+                    let now_us = epoch.elapsed().as_micros() as u32;
+                    for ready in reassembler.drain_ready_frames(true) {
+                        push_reassembled(ready, now_us, &mut reassembler);
+                    }
+                    None
+                }
+                _ = decay_interval.tick() => {
+                    let stats = reassembler.snapshot_and_decay_stats();
+                    loss_dgram.store(u32::from(stats.loss_rate_permille), Ordering::Relaxed);
+                    qdelay_dgram.store(stats.estimated_queuing_delay_us, Ordering::Relaxed);
+                    None
+                }
+            };
+            if let Some(dgram) = maybe_dgram {
+                match dgram {
                         IncomingDatagram::VideoShard(raw) => {
                             let now_us = epoch.elapsed().as_micros() as u32;
                             rx_bytes_dgram.fetch_add(raw.len() as u64, Ordering::Relaxed);
@@ -1210,19 +1231,6 @@ async fn run_viewer_streams(
                             }
                         }
                         _ => {}
-                    }
-                }
-                _ = gap_sleep, if gap_flush_deadline.is_some() => {
-                    gap_flush_deadline = None;
-                    let now_us = epoch.elapsed().as_micros() as u32;
-                    for ready in reassembler.drain_ready_frames(true) {
-                        push_reassembled(ready, now_us, &mut reassembler);
-                    }
-                }
-                _ = decay_interval.tick() => {
-                    let stats = reassembler.snapshot_and_decay_stats();
-                    loss_dgram.store(u32::from(stats.loss_rate_permille), Ordering::Relaxed);
-                    qdelay_dgram.store(stats.estimated_queuing_delay_us, Ordering::Relaxed);
                 }
             }
         }
@@ -1645,6 +1653,60 @@ async fn run_viewer_streams(
                     ControlMessage::HostNotice { text } => {
                         *transfer_note.lock() = Some((text, Instant::now()));
                         hud_notify.notify_one();
+                    }
+                    ControlMessage::UdpFastPathOffer {
+                        relay_udp_addr,
+                        session_id_send,
+                        session_id_recv,
+                        relay_secret,
+                        e2ee_key,
+                    } => {
+                        if let Ok(addr) = relay_udp_addr.parse::<std::net::SocketAddr>() {
+                            let tx_fp = udp_fp_tx.clone();
+                            let note_fp = transfer_note.clone();
+                            let hud_fp = hud_notify.clone();
+                            tokio::spawn(async move {
+                                let Ok(fp) = aether_net::udp_fastpath::UdpFastPath::bind(
+                                    addr,
+                                    session_id_send,
+                                    session_id_recv,
+                                    relay_secret,
+                                    e2ee_key,
+                                )
+                                .await
+                                else {
+                                    return;
+                                };
+                                tracing::info!("Viewer bound UDP fast-path to {addr}");
+                                let fp_punch = fp.clone();
+                                let punch_task = tokio::spawn(async move {
+                                    let mut tick = tokio::time::interval(Duration::from_secs(1));
+                                    loop {
+                                        tick.tick().await;
+                                        if !fp_punch.send_punch() {
+                                            break;
+                                        }
+                                    }
+                                });
+                                let mut announced = false;
+                                while let Ok(raw) = fp.recv_datagram().await {
+                                    if !announced {
+                                        announced = true;
+                                        *note_fp.lock() = Some((
+                                            format!("UDP Fast-Path active ({addr})"),
+                                            Instant::now(),
+                                        ));
+                                        hud_fp.notify_one();
+                                    }
+                                    if let Ok(dgram) = aether_net::parse_incoming_datagram(raw) {
+                                        if tx_fp.try_send(dgram).is_err() && tx_fp.is_closed() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                punch_task.abort();
+                            });
+                        }
                     }
                     ControlMessage::HostTelemetry {
                         encode_latency_us,

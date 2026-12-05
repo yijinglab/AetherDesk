@@ -1,3 +1,5 @@
+pub mod udp_fastpath;
+
 use aether_crypto::{
     generate_auth_nonce, sign_trusted_auth_challenge, verify_trusted_auth_response, DeviceIdentity,
     HostPakeHandshake, TrustedPeerStore, ViewerPakeHandshake,
@@ -248,6 +250,21 @@ pub fn active_path_stats(conn: &Connection) -> Option<ActivePathStats> {
         mode_label,
         peer_addr: sock.map(|s| s.to_string()).unwrap_or(raw_addr),
     })
+}
+
+/// Extracts the active relay HTTP(S) base URL when `conn` is currently using a relay path.
+pub fn active_relay_url(conn: &Connection) -> Option<String> {
+    let stats = active_path_stats(conn)?;
+    if stats.is_direct {
+        return None;
+    }
+    let raw = stats.peer_addr.as_str();
+    let start = raw.find("http://").or_else(|| raw.find("https://"))?;
+    let tail = &raw[start..];
+    let end = tail
+        .find(|c: char| c == ')' || c == '"' || c == '\'' || c.is_whitespace())
+        .unwrap_or(tail.len());
+    Some(tail[..end].to_string())
 }
 
 /// Candidate ordering: private LAN IPv4, overlay VPN (`100.64/10`) & ULA/Tailscale IPv6,
@@ -1973,25 +1990,7 @@ impl ViewerSession {
 
     pub async fn next_datagram(conn: &Connection) -> anyhow::Result<IncomingDatagram> {
         let raw = conn.read_datagram().await?;
-        if raw.is_empty() {
-            return Ok(IncomingDatagram::Other(raw));
-        }
-        match raw[0] {
-            PACKET_TYPE_VIDEO => Ok(IncomingDatagram::VideoShard(raw)),
-            PACKET_TYPE_CURSOR_POS => {
-                let pos = CursorPosDatagram::from_bytes(&raw)?;
-                Ok(IncomingDatagram::CursorPos(pos))
-            }
-            PACKET_TYPE_AUDIO => {
-                let audio = AudioDatagram::decode(&raw)?;
-                Ok(IncomingDatagram::AudioPacket(audio))
-            }
-            PACKET_TYPE_URGENT_INPUT => {
-                let urgent = SequencedInputFrame::decode_urgent_datagram(&raw)?;
-                Ok(IncomingDatagram::UrgentInput(urgent))
-            }
-            _ => Ok(IncomingDatagram::Other(raw)),
-        }
+        parse_incoming_datagram(raw)
     }
 }
 
@@ -3668,5 +3667,29 @@ mod tests {
         host.endpoint.close().await;
         viewer.endpoint.close().await;
         srv.shutdown().await.unwrap();
+    }
+}
+
+
+/// Decodes a raw `aether-proto` datagram frame (shared by QUIC datagrams and UDP Fast-Path).
+pub fn parse_incoming_datagram(raw: Bytes) -> anyhow::Result<IncomingDatagram> {
+    if raw.is_empty() {
+        return Ok(IncomingDatagram::Other(raw));
+    }
+    match raw[0] {
+        PACKET_TYPE_VIDEO => Ok(IncomingDatagram::VideoShard(raw)),
+        PACKET_TYPE_CURSOR_POS => {
+            let pos = CursorPosDatagram::from_bytes(&raw)?;
+            Ok(IncomingDatagram::CursorPos(pos))
+        }
+        PACKET_TYPE_AUDIO => {
+            let audio = AudioDatagram::decode(&raw)?;
+            Ok(IncomingDatagram::AudioPacket(audio))
+        }
+        PACKET_TYPE_URGENT_INPUT => {
+            let urgent = SequencedInputFrame::decode_urgent_datagram(&raw)?;
+            Ok(IncomingDatagram::UrgentInput(urgent))
+        }
+        _ => Ok(IncomingDatagram::Other(raw)),
     }
 }
