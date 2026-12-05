@@ -440,6 +440,7 @@ fn setup_tray_and_m2_callbacks(
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(w) = u.upgrade() {
                     let _ = w.show();
+                    service_tray::bring_main_window_to_front();
                 }
             });
         },
@@ -646,6 +647,12 @@ fn main() -> anyhow::Result<()> {
     // Automatically request Administrator elevation on Windows startup so Host `SendInput` never
     // freezes due to UIPI when clicking elevated apps (Task Manager, proxies, terminals, installers).
     // If the user declines the UAC prompt, fall through cleanly in non-admin mode without looping.
+    // If AetherDesk is already running in the system tray, double-clicking the executable again
+    // wakes the existing window to the foreground instead of launching a duplicate instance.
+    if service_tray::notify_existing_instance_to_show() {
+        return Ok(());
+    }
+
     #[cfg(target_os = "windows")]
     if !is_process_elevated() && !std::env::args().any(|a| a == "--no-auto-elevate") {
         if let Ok(true) = relaunch_as_admin_with_args(&["--no-auto-elevate"]) {
@@ -705,6 +712,23 @@ fn main() -> anyhow::Result<()> {
     ui.on_save_relay_token(move |tok| {
         save_relay_control_token_locally(tok.as_str());
     });
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_copy_to_clipboard(move |val| {
+            let clean = val.to_string();
+            if clean.trim().is_empty() {
+                return;
+            }
+            let copied = arboard::Clipboard::new()
+                .and_then(|mut cb| cb.set_text(clean.clone()))
+                .is_ok();
+            if copied {
+                if let Some(w) = ui_weak.upgrade() {
+                    w.set_status_text("已复制到剪贴板".into());
+                }
+            }
+        });
+    }
 
     setup_tray_and_m2_callbacks(
         &ui,
@@ -1131,6 +1155,20 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
+    // Show main window immediately on startup and force foreground Z-order above other apps.
+    ui.show()?;
+    service_tray::bring_main_window_to_front();
+    {
+        let ui_fg = ui.as_weak();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            let _ = slint::invoke_from_event_loop(move || {
+                if ui_fg.upgrade().is_some() {
+                    service_tray::bring_main_window_to_front();
+                }
+            });
+        });
+    }
     slint::run_event_loop_until_quit()?;
     Ok(())
 }

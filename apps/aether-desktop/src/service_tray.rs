@@ -6,7 +6,7 @@ mod win_impl {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows::core::{w, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::Security::{
         DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TokenPrimary, TokenSessionId,
         TOKEN_ALL_ACCESS,
@@ -24,23 +24,27 @@ mod win_impl {
         SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
     use windows::Win32::System::Threading::{
-        CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, TerminateProcess,
-        WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
-        STARTUPINFOW,
+        AttachThreadInput, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId,
+        GetCurrentThreadId, OpenProcessToken, TerminateProcess, WaitForSingleObject,
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
     };
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-        GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, IDI_APPLICATION, MF_STRING, MSG,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
-        WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW,
+        DefWindowProcW, DestroyMenu, DispatchMessageW, EnumWindows, FindWindowW, GetCursorPos,
+        GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsWindowVisible, LoadIconW,
+        PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowPos,
+        ShowWindow, TrackPopupMenu, TranslateMessage, ASFW_ANY, CW_USEDEFAULT, HWND_NOTOPMOST,
+        HWND_TOPMOST, IDI_APPLICATION, MF_STRING, MSG, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY,
+        WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
 
     const SERVICE_NAME_STR: &str = "AetherDeskSvc";
     const WM_TRAY_CALLBACK: u32 = WM_APP + 42;
+    const WM_WAKE_EXISTING: u32 = WM_APP + 43;
     const CMD_SHOW_WINDOW: usize = 1001;
     const CMD_QUIT_APP: usize = 1002;
 
@@ -48,6 +52,89 @@ mod win_impl {
     static mut STATUS_HANDLE: SERVICE_STATUS_HANDLE = SERVICE_STATUS_HANDLE(std::ptr::null_mut());
     static mut TRAY_SHOW_CB: Option<Box<dyn Fn() + Send + Sync>> = None;
     static mut TRAY_QUIT_CB: Option<Box<dyn Fn() + Send + Sync>> = None;
+    static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+    /// If an existing AetherDesk instance is already running in the system tray, asks it to
+    /// restore and jump to the foreground, returning `true` so the new process can exit cleanly.
+    pub fn notify_existing_instance_to_show() -> bool {
+        unsafe {
+            let Ok(existing) = FindWindowW(w!("AetherDeskTrayWindow"), PCWSTR::null()) else {
+                return false;
+            };
+            if existing.0.is_null() {
+                return false;
+            }
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            PostMessageW(existing, WM_WAKE_EXISTING, WPARAM(0), LPARAM(0)).is_ok()
+        }
+    }
+
+    unsafe extern "system" fn find_main_hwnd_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == GetCurrentProcessId()
+            && hwnd.0 as isize != TRAY_HWND.load(Ordering::Relaxed)
+            && IsWindowVisible(hwnd).as_bool()
+        {
+            *(lparam.0 as *mut HWND) = hwnd;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    /// Forces AetherDesk's main Slint window to restore from minimized/hidden state and rise
+    /// cleanly to the very front above all other applications on Windows 10/11.
+    pub fn bring_main_window_to_front() {
+        unsafe {
+            let mut target = HWND(std::ptr::null_mut());
+            let _ = EnumWindows(
+                Some(find_main_hwnd_proc),
+                LPARAM(&mut target as *mut HWND as isize),
+            );
+            if target.0.is_null() {
+                if let Ok(found) = FindWindowW(PCWSTR::null(), w!("AetherDesk")) {
+                    target = found;
+                }
+            }
+            if target.0.is_null() {
+                return;
+            }
+            let _ = ShowWindow(target, SW_RESTORE);
+            let fg = GetForegroundWindow();
+            let fg_tid = if !fg.0.is_null() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let cur_tid = GetCurrentThreadId();
+            let attached = fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let _ = BringWindowToTop(target);
+            let _ = SetWindowPos(
+                target,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetWindowPos(
+                target,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(target);
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+        }
+    }
 
     fn wide_null(s: &str) -> Vec<u16> {
         use std::os::windows::ffi::OsStrExt;
@@ -90,6 +177,7 @@ mod win_impl {
                 None,
             )
             .unwrap_or_default();
+            TRAY_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 
             let mut nid = NOTIFYICONDATAW::default();
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -118,9 +206,17 @@ mod win_impl {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            WM_WAKE_EXISTING => {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                if let Some(ref cb) = TRAY_SHOW_CB {
+                    cb();
+                }
+                LRESULT(0)
+            }
             WM_TRAY_CALLBACK => {
                 let ev = (lparam.0 & 0xFFFF) as u32;
                 if ev == WM_LBUTTONDBLCLK {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
                     if let Some(ref cb) = TRAY_SHOW_CB {
                         cb();
                     }
@@ -148,6 +244,7 @@ mod win_impl {
             WM_COMMAND => {
                 match wparam.0 & 0xFFFF {
                     CMD_SHOW_WINDOW => {
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
                         if let Some(ref cb) = TRAY_SHOW_CB {
                             cb();
                         }
@@ -399,10 +496,13 @@ mod win_impl {
     pub fn uninstall_service() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
     pub fn is_service_installed() -> bool { false }
     pub fn run_windows_service_dispatcher() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
+    pub fn notify_existing_instance_to_show() -> bool { false }
+    pub fn bring_main_window_to_front() {}
 }
 
 pub use win_impl::{
-    install_and_start_service, is_service_installed, run_windows_service_dispatcher,
-    spawn_system_tray, uninstall_service,
+    bring_main_window_to_front, install_and_start_service, is_service_installed,
+    notify_existing_instance_to_show, run_windows_service_dispatcher, spawn_system_tray,
+    uninstall_service,
 };
 

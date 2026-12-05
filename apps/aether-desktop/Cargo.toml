@@ -22,6 +22,7 @@ aether-input = { path = "../../crates/aether-input" }
 aether-audio = { path = "../../crates/aether-audio" }
 aether-viewer = { path = "../../crates/aether-viewer" }
 hex.workspace = true
+arboard.workspace = true
 slint.workspace = true
 axum.workspace = true
 tokio.workspace = true

@@ -13,23 +13,83 @@ export struct TrustedPeerItem {
     alias: string,
 }
 
-export component MainWindow inherits Window {
-    title: "AetherDesk - Decentralized Low-Latency Remote Desktop";
-    min-width: 780px;
-    preferred-width: 860px;
-    preferred-height: 920px;
-    background: #0d1117;
+component NavTabButton inherits Rectangle {
+    in property <string> label;
+    in property <string> icon-text;
+    in property <bool> active;
+    in property <bool> dark-mode;
+    callback clicked();
 
-    init => {
-        Palette.color-scheme = ColorScheme.dark;
+    height: 48px;
+    border-radius: 10px;
+    background: active
+        ? (dark-mode ? #1d2d4a : #dbeafe)
+        : (ta.has-hover ? (dark-mode ? #1a2130 : #e2e8f0) : transparent);
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
     }
 
+    VerticalLayout {
+        alignment: center;
+        spacing: 2px;
+        Text {
+            text: root.icon-text;
+            font-size: 14px;
+            horizontal-alignment: center;
+            color: root.active
+                ? (root.dark-mode ? #60a5fa : #2563eb)
+                : (root.dark-mode ? #94a3b8 : #64748b);
+        }
+        Text {
+            text: root.label;
+            font-size: 11px;
+            font-weight: root.active ? 600 : 500;
+            horizontal-alignment: center;
+            color: root.active
+                ? (root.dark-mode ? #60a5fa : #2563eb)
+                : (root.dark-mode ? #94a3b8 : #475569);
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "AetherDesk";
+    min-width: 780px;
+    min-height: 540px;
+    preferred-width: 860px;
+    preferred-height: 580px;
+    background: root.bg-window;
+
+    init => {
+        Palette.color-scheme = ColorScheme.light;
+    }
+
+    // Theme & navigation state (default: clean Light theme)
+    in-out property <bool> dark-mode: false;
+    in-out property <int> active-tab: 0;
+    in-out property <bool> hide-local-passcode: false;
+
+    property <color> bg-window: root.dark-mode ? #0f131b : #f8fafc;
+    property <color> bg-rail: root.dark-mode ? #0b0e14 : #f1f5f9;
+    property <color> bg-card: root.dark-mode ? #151a24 : #ffffff;
+    property <color> bg-subtle: root.dark-mode ? #0c1017 : #f1f5f9;
+    property <color> border-col: root.dark-mode ? #252d3d : #e2e8f0;
+    property <color> text-primary: root.dark-mode ? #f1f5f9 : #0f172a;
+    property <color> text-secondary: root.dark-mode ? #94a3b8 : #475569;
+    property <color> text-muted: root.dark-mode ? #64748b : #64748b;
+    property <color> accent: root.dark-mode ? #3b82f6 : #2563eb;
+    property <color> accent-soft: root.dark-mode ? #172554 : #eff6ff;
+    property <color> emerald: root.dark-mode ? #10b981 : #059669;
+    property <color> emerald-soft: root.dark-mode ? #064e3b : #ecfdf5;
+
+    // Application data properties (100% compatible with main.rs)
     in property <string> app-version: "";
     in property <string> local-short-code: "--- --- ---";
     in property <string> local-endpoint-id: "";
     in property <string> local-passcode: "------";
     in property <string> direct-ticket: "";
-    in property <string> status-text: "Initializing P2P QUIC Endpoint...";
+    in property <string> status-text: "正在初始化 P2P QUIC 节点...";
     in property <string> active-sharing-banner: "";
     in property <bool> is-elevated: false;
     in property <bool> service-installed: false;
@@ -79,564 +139,961 @@ export component MainWindow inherits Window {
     callback toggle-peer-favorite(string, bool);
     callback update-peer-alias(string, string);
     callback remove-known-peer(string);
+    callback copy-to-clipboard(string);
 
-    VerticalBox {
-        padding: 20px;
-        spacing: 14px;
+    VerticalLayout {
+        spacing: 0px;
 
-        // Top Header Bar (Fixed width stability: status text elides cleanly instead of stretching window!)
-        HorizontalBox {
-            spacing: 12px;
-            VerticalBox {
-                horizontal-stretch: 1;
-                spacing: 2px;
-                Text {
-                    text: root.app-version == "" ? "AetherDesk" : "AetherDesk " + root.app-version;
-                    font-size: 24px;
-                    font-weight: 700;
-                    color: #f0f6fc;
-                }
-                Text {
-                    text: root.status-text;
-                    font-size: 12px;
-                    color: #58a6ff;
-                    overflow: elide;
-                }
-            }
+        // Top Minimal Header Bar
+        Rectangle {
+            height: 48px;
+            background: root.bg-rail;
+            border-color: root.border-col;
+            border-width: 1px;
 
-            if !root.is-elevated : Button {
-                text: "Run as Admin (Full Control)";
-                clicked => { root.elevate-host(); }
-            }
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 10px;
+                alignment: space-between;
 
-            if root.active-sharing-banner != "" : Rectangle {
-                background: #238636;
-                border-radius: 6px;
-                HorizontalBox {
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    spacing: 10px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    horizontal-stretch: 1;
+
+                    Rectangle {
+                        width: 26px;
+                        height: 26px;
+                        border-radius: 7px;
+                        background: root.accent;
+                        y: (parent.height - self.height) / 2;
+                        Text {
+                            text: "A";
+                            color: #ffffff;
+                            font-size: 14px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
                     Text {
-                        text: root.active-sharing-banner;
-                        color: #ffffff;
-                        font-size: 12px;
+                        text: "AetherDesk";
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: root.text-primary;
                         vertical-alignment: center;
-                        max-width: 220px;
+                    }
+
+                    if root.app-version != "" : Rectangle {
+                        background: root.bg-card;
+                        border-color: root.border-col;
+                        border-width: 1px;
+                        border-radius: 5px;
+                        height: 20px;
+                        y: (parent.height - self.height) / 2;
+                        HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 6px;
+                            Text {
+                                text: root.app-version;
+                                font-size: 11px;
+                                color: root.text-muted;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: root.emerald;
+                        y: (parent.height - self.height) / 2;
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.status-text;
+                        font-size: 12px;
+                        color: root.text-secondary;
+                        vertical-alignment: center;
                         overflow: elide;
                     }
-                    Button {
-                        text: "Stop Session";
-                        clicked => { root.disconnect-active-sharing(); }
-                    }
                 }
-            }
-        }
 
-        // Main Dual-Card Grid
-        HorizontalBox {
-            spacing: 16px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
 
-            // Left Card: Allow Remote Assistance (This Desk)
-            Rectangle {
-                horizontal-stretch: 1;
-                min-width: 340px;
-                background: #161b22;
-                border-color: #30363d;
-                border-width: 1px;
-                border-radius: 10px;
-
-                VerticalBox {
-                    padding: 18px;
-                    spacing: 12px;
-
-                    Text {
-                        text: "This Desk (Share Screen)";
-                        font-size: 16px;
-                        font-weight: 600;
-                        color: #c9d1d9;
-                    }
-
-                    Text {
-                        text: "Your 9-Digit Device Code";
-                        font-size: 12px;
-                        color: #8b949e;
-                    }
-
-                    Text {
-                        text: root.local-short-code;
-                        font-size: 30px;
-                        font-weight: 700;
-                        color: #58a6ff;
-                    }
-
-                    Text {
-                        text: root.auto-rotate-passcode ? "One-Time 6-Digit Verification Code" : "6-Digit Verification Code";
-                        font-size: 12px;
-                        color: #8b949e;
-                    }
-
-                    HorizontalBox {
-                        spacing: 10px;
-                        Text {
-                            text: root.local-passcode;
-                            font-size: 24px;
-                            font-weight: 700;
-                            color: #3fb950;
-                            vertical-alignment: center;
-                        }
-                        Button {
-                            text: "Rotate";
-                            clicked => { root.refresh-passcode(); }
-                        }
-                    }
-
-                    CheckBox {
-                        text: "Auto-rotate code after session ends";
-                        checked <=> root.auto-rotate-passcode;
-                        toggled => { root.toggle-auto-rotate-passcode(self.checked); }
-                    }
-
-                    LineEdit {
-                        text: root.direct-ticket;
-                        read-only: true;
-                        placeholder-text: "Direct P2P Ticket (aether://)";
-                    }
-
-                    Button {
-                        text: "Re-Publish Lease to Signal";
-                        clicked => { root.apply-signal-url(root.signal-url-input, root.relay-url-input); }
-                    }
-
-                    LineEdit {
-                        text: root.local-endpoint-id;
-                        read-only: true;
-                        placeholder-text: "Public Ed25519 EndpointId (share for Trusted Whitelist)";
-                    }
-
-                    // Unattended Fixed Password + Tray + Windows Service
-                    HorizontalBox {
-                        padding: 0px;
-                        spacing: 6px;
-                        LineEdit {
-                            horizontal-stretch: 1;
-                            input-type: password;
-                            placeholder-text: root.unattended-enabled ? "Unattended password active (enter new to change)" : "Set persistent unattended password (DPAPI)";
-                            text <=> root.unattended-passcode-input;
-                        }
-                        Button {
-                            text: "Save";
-                            clicked => { root.save-unattended-passcode(root.unattended-passcode-input); }
-                        }
-                        if root.unattended-enabled : Button {
-                            text: "Clear";
-                            clicked => { root.clear-unattended-passcode(); }
-                        }
-                    }
-
-                    HorizontalBox {
-                        padding: 0px;
-                        spacing: 8px;
-                        CheckBox {
-                            text: "Minimize to System Tray";
-                            checked <=> root.minimize-to-tray;
-                            toggled => { root.toggle-minimize-to-tray(self.checked); }
-                        }
-                        Button {
-                            text: root.service-installed ? "Uninstall Win Service" : "Install SYSTEM Service";
-                            clicked => { root.toggle-service-install(); }
-                        }
-                    }
-
-                    // Trusted Controllers Whitelist (Ed25519)
-                    Text {
-                        text: "Trusted Controllers (" + root.trusted-peers.length + " zero-code whitelist)";
-                        font-size: 12px;
-                        color: #8b949e;
-                    }
-                    HorizontalBox {
-                        padding: 0px;
-                        spacing: 6px;
-                        LineEdit {
-                            horizontal-stretch: 2;
-                            placeholder-text: "Viewer Ed25519 hex";
-                            text <=> root.trust-pubkey-input;
-                        }
-                        LineEdit {
-                            horizontal-stretch: 1;
-                            placeholder-text: "Alias";
-                            text <=> root.trust-alias-input;
-                        }
-                        Button {
-                            text: "Trust";
-                            clicked => { root.add-trusted-peer(root.trust-pubkey-input, root.trust-alias-input); }
-                        }
-                    }
-                    if root.trusted-peers.length > 0 : ScrollView {
-                        height: 68px;
-                        VerticalLayout {
-                            spacing: 4px;
-                            for tp in root.trusted-peers : HorizontalBox {
-                                padding: 0px;
-                                spacing: 6px;
-                                Text {
-                                    horizontal-stretch: 1;
-                                    text: (tp.alias == "" ? tp.short-code : tp.alias + " (" + tp.short-code + ")");
-                                    color: #c9d1d9;
-                                    font-size: 11px;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-                                Button {
-                                    text: "Revoke";
-                                    clicked => { root.revoke-trusted-peer(tp.endpoint-id); }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Right Card: Control a Remote Desk
-            Rectangle {
-                horizontal-stretch: 1;
-                min-width: 340px;
-                background: #161b22;
-                border-color: #30363d;
-                border-width: 1px;
-                border-radius: 10px;
-
-                VerticalBox {
-                    padding: 18px;
-                    spacing: 12px;
-
-                    Text {
-                        text: "Control Remote Desk";
-                        font-size: 16px;
-                        font-weight: 600;
-                        color: #c9d1d9;
-                    }
-
-                    Text {
-                        text: "Remote 9-Digit Code or aether:// Ticket";
-                        font-size: 12px;
-                        color: #8b949e;
-                    }
-
-                    LineEdit {
-                        placeholder-text: "e.g. 382-910-447 or aether://...";
-                        text <=> root.remote-target-input;
-                    }
-
-                    Text {
-                        text: "Remote 6-Digit Verification Code";
-                        font-size: 12px;
-                        color: #8b949e;
-                    }
-
-                    LineEdit {
-                        placeholder-text: "6-digit passcode";
-                        input-type: password;
-                        text <=> root.remote-passcode-input;
-                    }
-
-                    HorizontalBox {
-                        padding: 0px;
-                        spacing: 10px;
-                        Text {
-                            text: "Stream Resolution";
-                            font-size: 12px;
-                            color: #8b949e;
-                            min-width: 108px;
-                            vertical-alignment: center;
-                        }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: ["Native (follow host)", "Auto (match window)", "2160p (4K)", "1440p (2K)", "1080p (1K)", "720p (HD)"];
-                            current-index <=> root.stream-resolution-index;
-                        }
-                    }
-
-                    HorizontalBox {
-                        padding: 0px;
-                        spacing: 10px;
-                        Text {
-                            text: "Display Scaling";
-                            font-size: 12px;
-                            color: #8b949e;
-                            min-width: 108px;
-                            vertical-alignment: center;
-                        }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: ["Fit Window (sharp)", "100% (1:1 pixel)", "150% Zoom", "Stretch Fill"];
-                            current-index <=> root.display-scale-index;
-                        }
-                    }
-
-                    HorizontalBox {
-                        padding: 0px;
-                        spacing: 10px;
-                        Text {
-                            text: "Frame Rate";
-                            font-size: 12px;
-                            color: #8b949e;
-                            min-width: 108px;
-                            vertical-alignment: center;
-                        }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: ["Auto (30-120 FPS)", "30 FPS", "60 FPS", "90 FPS", "120 FPS"];
-                            current-index <=> root.stream-fps-index;
-                        }
-                    }
-
-                    HorizontalBox {
-                        padding: 0px;
-                        spacing: 10px;
-                        Text {
-                            text: "Video Codec";
-                            font-size: 12px;
-                            color: #8b949e;
-                            min-width: 108px;
-                            vertical-alignment: center;
-                        }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: ["Auto (H.265 if supported)", "H.264 (AVC)", "H.265 (HEVC)"];
-                            current-index <=> root.stream-codec-index;
-                        }
-                    }
-
-                    HorizontalBox {
-                        padding: 0px;
-                        spacing: 8px;
-                        Text {
-                            text: "Bitrate (Mbps)";
-                            font-size: 12px;
-                            color: #8b949e;
-                            min-width: 108px;
-                            vertical-alignment: center;
-                        }
-                        ComboBox {
-                            horizontal-stretch: 1;
-                            model: ["Auto (8-1000 Mbps)", "8 Mbps", "10 Mbps", "15 Mbps", "20 Mbps", "30 Mbps", "50 Mbps", "100 Mbps", "200 Mbps", "500 Mbps", "1000 Mbps"];
-                            current-index <=> root.stream-bitrate-preset-index;
-                            selected => {
-                                if (self.current-index == 0) { root.stream-bitrate-input = "auto"; }
-                                else if (self.current-index == 1) { root.stream-bitrate-input = "8"; }
-                                else if (self.current-index == 2) { root.stream-bitrate-input = "10"; }
-                                else if (self.current-index == 3) { root.stream-bitrate-input = "15"; }
-                                else if (self.current-index == 4) { root.stream-bitrate-input = "20"; }
-                                else if (self.current-index == 5) { root.stream-bitrate-input = "30"; }
-                                else if (self.current-index == 6) { root.stream-bitrate-input = "50"; }
-                                else if (self.current-index == 7) { root.stream-bitrate-input = "100"; }
-                                else if (self.current-index == 8) { root.stream-bitrate-input = "200"; }
-                                else if (self.current-index == 9) { root.stream-bitrate-input = "500"; }
-                                else if (self.current-index == 10) { root.stream-bitrate-input = "1000"; }
-                            }
-                        }
-                        LineEdit {
-                            width: 78px;
-                            placeholder-text: "auto / 10-1000";
-                            text <=> root.stream-bitrate-input;
-                        }
-                        Text {
-                            text: "Mbps";
-                            font-size: 11px;
-                            color: #8b949e;
-                            vertical-alignment: center;
-                        }
-                    }
-
-                    CheckBox {
-                        text: "Enable YUV 4:4:4 True-Color Mode";
-                        checked <=> root.yuv444-enabled;
-                    }
-
-                    CheckBox {
-                        text: "Enable Remote Audio (WASAPI + Opus)";
-                        checked <=> root.audio-enabled;
-                    }
-
-                    Button {
-                        text: "Connect Over QUIC P2P";
-                        primary: true;
-                        clicked => {
-                            root.connect-remote(
-                                root.remote-target-input,
-                                root.remote-passcode-input,
-                                root.yuv444-enabled,
-                                root.stream-resolution-index,
-                                root.display-scale-index,
-                                root.stream-fps-index,
-                                root.stream-bitrate-input
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // Recent & Favorite Peers Address Book (known_peers.json)
-        if root.known-peers.length > 0 : Rectangle {
-            background: #161b22;
-            border-color: #30363d;
-            border-width: 1px;
-            border-radius: 8px;
-
-            VerticalBox {
-                padding: 10px;
-                spacing: 6px;
-                Text {
-                    text: "Recent & Favorite Devices (" + root.known-peers.length + ")";
-                    color: #c9d1d9;
-                    font-size: 13px;
-                    font-weight: 600;
-                }
-                ScrollView {
-                    height: 92px;
-                    VerticalLayout {
-                        spacing: 4px;
-                        for peer in root.known-peers : HorizontalBox {
-                            padding: 0px;
-                            spacing: 6px;
-                            Button {
-                                text: peer.favorite ? "★" : "☆";
-                                clicked => { root.toggle-peer-favorite(peer.short-code, !peer.favorite); }
-                            }
-                            LineEdit {
-                                width: 130px;
-                                placeholder-text: "Alias";
-                                text: peer.alias;
-                                accepted(val) => { root.update-peer-alias(peer.short-code, val); }
-                            }
+                    if root.active-sharing-banner != "" : Rectangle {
+                        background: root.emerald;
+                        border-radius: 7px;
+                        height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 6px;
+                            spacing: 8px;
                             Text {
-                                horizontal-stretch: 1;
-                                text: peer.short-code + (peer.status == "" ? "" : " • " + peer.status);
-                                color: #58a6ff;
-                                font-size: 12px;
+                                text: root.active-sharing-banner;
+                                color: #ffffff;
+                                font-size: 11px;
+                                font-weight: 600;
                                 vertical-alignment: center;
+                                max-width: 180px;
                                 overflow: elide;
                             }
                             Button {
-                                text: "Connect";
-                                clicked => { root.select-known-peer(peer.short-code); }
-                            }
-                            Button {
-                                text: "×";
-                                clicked => { root.remove-known-peer(peer.short-code); }
+                                text: "断开";
+                                clicked => { root.disconnect-active-sharing(); }
                             }
                         }
                     }
-                }
-            }
-        }
 
-        // Signal & Relay Federation Bar
-        Rectangle {
-            background: #161b22;
-            border-color: #30363d;
-            border-width: 1px;
-            border-radius: 8px;
-
-            VerticalBox {
-                padding: 10px;
-                spacing: 8px;
-
-                HorizontalBox {
-                    spacing: 10px;
-
-                    Text {
-                        text: "Signal Server:";
-                        color: #8b949e;
-                        font-size: 12px;
-                        min-width: 84px;
-                        vertical-alignment: center;
-                    }
-
-                    LineEdit {
-                        horizontal-stretch: 1;
-                        text <=> root.signal-url-input;
-                        accepted => { root.apply-signal-url(root.signal-url-input, root.relay-url-input); }
-                        edited => { root.settings-edited(root.signal-url-input, root.relay-url-input); }
+                    if !root.is-elevated : Button {
+                        text: "管理员提权";
+                        clicked => { root.elevate-host(); }
                     }
 
                     Button {
-                        text: root.local-signal-running ? "Local Signal :8440 Active" : "Start Local Signal :8440";
-                        enabled: !root.local-signal-running;
-                        clicked => { root.start-embedded-signal(); }
-                    }
-                }
-
-                HorizontalBox {
-                    spacing: 10px;
-
-                    Text {
-                        text: "Relay Server:";
-                        color: #8b949e;
-                        font-size: 12px;
-                        min-width: 84px;
-                        vertical-alignment: center;
-                    }
-
-                    LineEdit {
-                        horizontal-stretch: 1;
-                        placeholder-text: "Custom relay URL (optional rendezvous; still upgrades to P2P). Empty = default relays + P2P hole punching";
-                        text <=> root.relay-url-input;
-                        accepted => { root.apply-signal-url(root.signal-url-input, root.relay-url-input); }
-                        edited => { root.settings-edited(root.signal-url-input, root.relay-url-input); }
-                    }
-
-                    Button {
-                        text: "Apply Now";
-                        clicked => { root.apply-signal-url(root.signal-url-input, root.relay-url-input); }
-                    }
-                }
-
-                HorizontalBox {
-                    spacing: 10px;
-
-                    Text {
-                        text: "Relay Token:";
-                        color: #8b949e;
-                        font-size: 12px;
-                        min-width: 84px;
-                        vertical-alignment: center;
-                    }
-
-                    LineEdit {
-                        horizontal-stretch: 1;
-                        input-type: password;
-                        placeholder-text: "UDP relay control token (optional; empty = no auth)";
-                        text <=> root.relay-token-input;
-                        accepted => { root.save-relay-token(root.relay-token-input); }
-                        edited => { root.save-relay-token(root.relay-token-input); }
-                    }
-
-                    if root.relay-token-input != "" : Button {
-                        text: "Clear";
+                        text: root.dark-mode ? "浅色" : "暗夜";
                         clicked => {
-                            root.relay-token-input = "";
-                            root.save-relay-token("");
+                            root.dark-mode = !root.dark-mode;
+                            Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light;
                         }
                     }
                 }
             }
         }
 
-        // Mandatory Slint Royalty-Free 2.0 Attribution Footer + Encryption Badge
-        HorizontalBox {
-            alignment: space-between;
-            height: 44px;
-            Text {
-                text: "End-to-End Encrypted via TLS 1.3 + Transcript-Bound SPAKE2+ | MIT License";
-                color: #6e7681;
-                font-size: 11px;
-                vertical-alignment: center;
-                overflow: elide;
+        // Main Workspace: Left Slim Navigation Rail + Right Active Tab Pane
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 0px;
+
+            // Left Icon Rail
+            Rectangle {
+                width: 70px;
+                background: root.bg-rail;
+                border-color: root.border-col;
+                border-width: 1px;
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 6px;
+                    alignment: start;
+
+                    NavTabButton {
+                        icon-text: "⊞";
+                        label: "远程";
+                        active: root.active-tab == 0;
+                        dark-mode: root.dark-mode;
+                        clicked => { root.active-tab = 0; }
+                    }
+                    NavTabButton {
+                        icon-text: "★";
+                        label: "设备";
+                        active: root.active-tab == 1;
+                        dark-mode: root.dark-mode;
+                        clicked => { root.active-tab = 1; }
+                    }
+                    NavTabButton {
+                        icon-text: "⛨";
+                        label: "安全";
+                        active: root.active-tab == 2;
+                        dark-mode: root.dark-mode;
+                        clicked => { root.active-tab = 2; }
+                    }
+                    NavTabButton {
+                        icon-text: "⚙";
+                        label: "设置";
+                        active: root.active-tab == 3;
+                        dark-mode: root.dark-mode;
+                        clicked => { root.active-tab = 3; }
+                    }
+                }
             }
-            AboutSlint {
-                preferred-height: 38px;
+
+            // Right Content Area
+            VerticalLayout {
+                horizontal-stretch: 1;
+                padding: 18px;
+                spacing: 14px;
+
+                // ===========================================================
+                // TAB 0: 远程 (Default Home)
+                // ===========================================================
+                if root.active-tab == 0 : VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 14px;
+
+                    HorizontalLayout {
+                        spacing: 16px;
+                        vertical-stretch: 1;
+
+                        // Left Card: This Desk
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            background: root.bg-card;
+                            border-color: root.border-col;
+                            border-width: 1px;
+                            border-radius: 12px;
+
+                            VerticalLayout {
+                                padding: 18px;
+                                spacing: 12px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        Text {
+                                            text: "允许控制本机";
+                                            font-size: 15px;
+                                            font-weight: 700;
+                                            color: root.text-primary;
+                                        }
+                                        Text {
+                                            text: "将本机代码与临时密码发给对方";
+                                            font-size: 11px;
+                                            color: root.text-muted;
+                                        }
+                                    }
+                                    Rectangle {
+                                        background: root.emerald-soft;
+                                        border-radius: 10px;
+                                        height: 22px;
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            Text {
+                                                text: "可连接";
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: root.emerald;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Local 9-digit code box
+                                Rectangle {
+                                    background: root.bg-subtle;
+                                    border-color: root.border-col;
+                                    border-width: 1px;
+                                    border-radius: 10px;
+
+                                    HorizontalLayout {
+                                        padding: 12px;
+                                        spacing: 8px;
+                                        alignment: space-between;
+
+                                        VerticalLayout {
+                                            spacing: 2px;
+                                            Text {
+                                                text: "本机设备代码";
+                                                font-size: 11px;
+                                                color: root.text-muted;
+                                            }
+                                            Text {
+                                                text: root.local-short-code;
+                                                font-size: 24px;
+                                                font-weight: 700;
+                                                color: root.accent;
+                                            }
+                                        }
+                                        Button {
+                                            text: "复制";
+                                            clicked => { root.copy-to-clipboard(root.local-short-code); }
+                                        }
+                                    }
+                                }
+
+                                // Temporary 6-digit password box
+                                Rectangle {
+                                    background: root.bg-subtle;
+                                    border-color: root.border-col;
+                                    border-width: 1px;
+                                    border-radius: 10px;
+
+                                    HorizontalLayout {
+                                        padding: 12px;
+                                        spacing: 6px;
+                                        alignment: space-between;
+
+                                        VerticalLayout {
+                                            spacing: 2px;
+                                            Text {
+                                                text: root.auto-rotate-passcode ? "一次性 6 位密码" : "临时 6 位密码";
+                                                font-size: 11px;
+                                                color: root.text-muted;
+                                            }
+                                            Text {
+                                                text: root.hide-local-passcode ? "••••••" : root.local-passcode;
+                                                font-size: 20px;
+                                                font-weight: 700;
+                                                color: root.emerald;
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            Button {
+                                                text: root.hide-local-passcode ? "显示" : "隐藏";
+                                                clicked => { root.hide-local-passcode = !root.hide-local-passcode; }
+                                            }
+                                            Button {
+                                                text: "复制";
+                                                clicked => { root.copy-to-clipboard(root.local-passcode); }
+                                            }
+                                            Button {
+                                                text: "刷新";
+                                                clicked => { root.refresh-passcode(); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    CheckBox {
+                                        text: "断开后自动刷新密码";
+                                        checked <=> root.auto-rotate-passcode;
+                                        toggled => { root.toggle-auto-rotate-passcode(self.checked); }
+                                    }
+                                    Text {
+                                        text: root.unattended-enabled ? "无人值守: 开" : "无人值守: 关";
+                                        font-size: 11px;
+                                        color: root.unattended-enabled ? root.emerald : root.text-muted;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Right Card: Control Remote Desk
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            background: root.bg-card;
+                            border-color: root.border-col;
+                            border-width: 1px;
+                            border-radius: 12px;
+
+                            VerticalLayout {
+                                padding: 18px;
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    Text {
+                                        text: "控制远程设备";
+                                        font-size: 15px;
+                                        font-weight: 700;
+                                        color: root.text-primary;
+                                    }
+                                    Text {
+                                        text: "输入对方 9 位设备代码或粘贴 aether:// 票据";
+                                        font-size: 11px;
+                                        color: root.text-muted;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: "远程设备代码";
+                                        font-size: 12px;
+                                        font-weight: 500;
+                                        color: root.text-secondary;
+                                    }
+                                    LineEdit {
+                                        placeholder-text: "例如 883-405-896 或 aether://...";
+                                        text <=> root.remote-target-input;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: "连接密码";
+                                        font-size: 12px;
+                                        font-weight: 500;
+                                        color: root.text-secondary;
+                                    }
+                                    LineEdit {
+                                        placeholder-text: "6位密码/无人值守密码(白名单可留空)";
+                                        input-type: password;
+                                        text <=> root.remote-passcode-input;
+                                    }
+                                }
+
+                                Button {
+                                    text: "连接远程桌面";
+                                    primary: true;
+                                    clicked => {
+                                        root.connect-remote(
+                                            root.remote-target-input,
+                                            root.remote-passcode-input,
+                                            root.yuv444-enabled,
+                                            root.stream-resolution-index,
+                                            root.display-scale-index,
+                                            root.stream-fps-index,
+                                            root.stream-bitrate-input
+                                        );
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 8px;
+                                    CheckBox {
+                                        text: "远程音频";
+                                        checked <=> root.audio-enabled;
+                                    }
+                                    Button {
+                                        text: "画质与节点设置 →";
+                                        clicked => { root.active-tab = 3; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Bottom Compact Recent Devices Card
+                    Rectangle {
+                        background: root.bg-card;
+                        border-color: root.border-col;
+                        border-width: 1px;
+                        border-radius: 12px;
+                        height: 128px;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: "最近与常用设备 (" + root.known-peers.length + ")";
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: root.text-secondary;
+                                    vertical-alignment: center;
+                                }
+                                Button {
+                                    text: "管理全部 →";
+                                    clicked => { root.active-tab = 1; }
+                                }
+                            }
+
+                            if root.known-peers.length == 0 : Text {
+                                text: "暂无历史连接设备，连接过的设备会自动保存在这里方便一键回连。";
+                                font-size: 12px;
+                                color: root.text-muted;
+                                vertical-alignment: center;
+                            }
+
+                            if root.known-peers.length > 0 : ScrollView {
+                                vertical-stretch: 1;
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    for peer in root.known-peers : HorizontalLayout {
+                                        spacing: 8px;
+                                        Button {
+                                            text: peer.favorite ? "★" : "☆";
+                                            clicked => { root.toggle-peer-favorite(peer.short-code, !peer.favorite); }
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: (peer.alias == "" ? peer.short-code : peer.alias + " (" + peer.short-code + ")") + (peer.status == "" ? "" : " · " + peer.status);
+                                            font-size: 12px;
+                                            color: root.text-primary;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Button {
+                                            text: "填入";
+                                            clicked => { root.select-known-peer(peer.short-code); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ===========================================================
+                // TAB 1: 设备列表
+                // ===========================================================
+                if root.active-tab == 1 : VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 12px;
+
+                    Text {
+                        text: "设备列表 (" + root.known-peers.length + ")";
+                        font-size: 16px;
+                        font-weight: 700;
+                        color: root.text-primary;
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: root.bg-card;
+                        border-color: root.border-col;
+                        border-width: 1px;
+                        border-radius: 12px;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+
+                            if root.known-peers.length == 0 : Text {
+                                text: "还没有保存的设备记录。在「远程」页连接设备后将自动添加到此处。";
+                                font-size: 13px;
+                                color: root.text-muted;
+                            }
+
+                            if root.known-peers.length > 0 : ScrollView {
+                                vertical-stretch: 1;
+                                VerticalLayout {
+                                    spacing: 8px;
+                                    for peer in root.known-peers : HorizontalLayout {
+                                        spacing: 8px;
+                                        Button {
+                                            text: peer.favorite ? "★" : "☆";
+                                            clicked => { root.toggle-peer-favorite(peer.short-code, !peer.favorite); }
+                                        }
+                                        LineEdit {
+                                            width: 160px;
+                                            placeholder-text: "输入备注名回车保存";
+                                            text: peer.alias;
+                                            accepted(val) => { root.update-peer-alias(peer.short-code, val); }
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: peer.short-code + (peer.status == "" ? "" : " · " + peer.status);
+                                            color: root.accent;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Button {
+                                            text: "连接";
+                                            primary: true;
+                                            clicked => {
+                                                root.select-known-peer(peer.short-code);
+                                                root.active-tab = 0;
+                                            }
+                                        }
+                                        Button {
+                                            text: "删除";
+                                            clicked => { root.remove-known-peer(peer.short-code); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ===========================================================
+                // TAB 2: 安全与无人值守
+                // ===========================================================
+                if root.active-tab == 2 : ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 12px;
+
+                        Text {
+                            text: "安全、无人值守与系统服务";
+                            font-size: 16px;
+                            font-weight: 700;
+                            color: root.text-primary;
+                        }
+
+                        // Unattended DPAPI Password + Service
+                        HorizontalLayout {
+                            spacing: 12px;
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                background: root.bg-card;
+                                border-color: root.border-col;
+                                border-width: 1px;
+                                border-radius: 12px;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 8px;
+                                    Text {
+                                        text: root.unattended-enabled ? "无人值守固定密码（已启用 · DPAPI）" : "无人值守固定密码（未设置）";
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        color: root.text-primary;
+                                    }
+                                    LineEdit {
+                                        input-type: password;
+                                        placeholder-text: "输入新的无人值守密码";
+                                        text <=> root.unattended-passcode-input;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Button {
+                                            text: "保存密码";
+                                            primary: true;
+                                            clicked => { root.save-unattended-passcode(root.unattended-passcode-input); }
+                                        }
+                                        if root.unattended-enabled : Button {
+                                            text: "清除密码";
+                                            clicked => { root.clear-unattended-passcode(); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                background: root.bg-card;
+                                border-color: root.border-col;
+                                border-width: 1px;
+                                border-radius: 12px;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 8px;
+                                    Text {
+                                        text: "Windows 后台服务与权限";
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        color: root.text-primary;
+                                    }
+                                    Text {
+                                        text: root.service-installed ? "SYSTEM 服务已安装，支持锁屏与 UAC 界面控制。" : "安装 SYSTEM 服务后可在锁屏和 UAC 弹窗下保持控制。";
+                                        font-size: 11px;
+                                        color: root.text-muted;
+                                        wrap: word-wrap;
+                                    }
+                                    Button {
+                                        text: root.service-installed ? "卸载 SYSTEM 服务" : "安装 SYSTEM 服务";
+                                        clicked => { root.toggle-service-install(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Identity & Direct Ticket
+                        Rectangle {
+                            background: root.bg-card;
+                            border-color: root.border-col;
+                            border-width: 1px;
+                            border-radius: 12px;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 8px;
+                                Text {
+                                    text: "本机身份公钥与直连票据";
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    color: root.text-primary;
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        text: root.local-endpoint-id;
+                                        read-only: true;
+                                        placeholder-text: "Ed25519 公钥（用于白名单免密认证）";
+                                    }
+                                    Button {
+                                        text: "复制公钥";
+                                        clicked => { root.copy-to-clipboard(root.local-endpoint-id); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        text: root.direct-ticket;
+                                        read-only: true;
+                                        placeholder-text: "Direct P2P Ticket (aether://)";
+                                    }
+                                    Button {
+                                        text: "复制票据";
+                                        clicked => { root.copy-to-clipboard(root.direct-ticket); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Trusted Whitelist
+                        Rectangle {
+                            background: root.bg-card;
+                            border-color: root.border-col;
+                            border-width: 1px;
+                            border-radius: 12px;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 8px;
+                                Text {
+                                    text: "受信任控制端白名单 (" + root.trusted-peers.length + " · 免密连接)";
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    color: root.text-primary;
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    LineEdit {
+                                        horizontal-stretch: 2;
+                                        placeholder-text: "对方 Ed25519 公钥 (hex)";
+                                        text <=> root.trust-pubkey-input;
+                                    }
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        placeholder-text: "备注名";
+                                        text <=> root.trust-alias-input;
+                                    }
+                                    Button {
+                                        text: "加入白名单";
+                                        clicked => { root.add-trusted-peer(root.trust-pubkey-input, root.trust-alias-input); }
+                                    }
+                                }
+                                for tp in root.trusted-peers : HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: tp.alias == "" ? tp.short-code : tp.alias + " (" + tp.short-code + ")";
+                                        color: root.text-primary;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Button {
+                                        text: "移除";
+                                        clicked => { root.revoke-trusted-peer(tp.endpoint-id); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ===========================================================
+                // TAB 3: 网络节点与画质设置
+                // ===========================================================
+                if root.active-tab == 3 : ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 12px;
+
+                        Text {
+                            text: "网络节点、画质与托盘设置";
+                            font-size: 16px;
+                            font-weight: 700;
+                            color: root.text-primary;
+                        }
+
+                        // Signal & Relay Nodes
+                        Rectangle {
+                            background: root.bg-card;
+                            border-color: root.border-col;
+                            border-width: 1px;
+                            border-radius: 12px;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 8px;
+
+                                Text {
+                                    text: "自建信令与中继节点";
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    color: root.text-primary;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { text: "Signal 地址"; font-size: 12px; color: root.text-secondary; min-width: 82px; vertical-alignment: center; }
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        text <=> root.signal-url-input;
+                                        accepted => { root.apply-signal-url(root.signal-url-input, root.relay-url-input); }
+                                        edited => { root.settings-edited(root.signal-url-input, root.relay-url-input); }
+                                    }
+                                    Button {
+                                        text: root.local-signal-running ? "本机信令运行中" : "启动本机信令";
+                                        enabled: !root.local-signal-running;
+                                        clicked => { root.start-embedded-signal(); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { text: "Relay 地址"; font-size: 12px; color: root.text-secondary; min-width: 82px; vertical-alignment: center; }
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        placeholder-text: "自建中继 URL（如 http://ip:3340/，留空则默认打洞）";
+                                        text <=> root.relay-url-input;
+                                        accepted => { root.apply-signal-url(root.signal-url-input, root.relay-url-input); }
+                                        edited => { root.settings-edited(root.signal-url-input, root.relay-url-input); }
+                                    }
+                                    Button {
+                                        text: "应用并注册";
+                                        primary: true;
+                                        clicked => { root.apply-signal-url(root.signal-url-input, root.relay-url-input); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { text: "Relay Token"; font-size: 12px; color: root.text-secondary; min-width: 82px; vertical-alignment: center; }
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        input-type: password;
+                                        placeholder-text: "UDP/XDP 中继鉴权 Token（未设置可留空）";
+                                        text <=> root.relay-token-input;
+                                        accepted => { root.save-relay-token(root.relay-token-input); }
+                                        edited => { root.save-relay-token(root.relay-token-input); }
+                                    }
+                                    if root.relay-token-input != "" : Button {
+                                        text: "清除";
+                                        clicked => {
+                                            root.relay-token-input = "";
+                                            root.save-relay-token("");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Video Quality & Window Behavior
+                        Rectangle {
+                            background: root.bg-card;
+                            border-color: root.border-col;
+                            border-width: 1px;
+                            border-radius: 12px;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 8px;
+
+                                Text {
+                                    text: "视频编码与窗口行为";
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    color: root.text-primary;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    HorizontalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 6px;
+                                        Text { text: "分辨率"; font-size: 12px; color: root.text-secondary; min-width: 56px; vertical-alignment: center; }
+                                        ComboBox {
+                                            horizontal-stretch: 1;
+                                            model: ["原生 (跟随被控)", "自动 (匹配窗口)", "2160p (4K)", "1440p (2K)", "1080p", "720p"];
+                                            current-index <=> root.stream-resolution-index;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 6px;
+                                        Text { text: "缩放模式"; font-size: 12px; color: root.text-secondary; min-width: 56px; vertical-alignment: center; }
+                                        ComboBox {
+                                            horizontal-stretch: 1;
+                                            model: ["适应窗口 (锐利)", "100% 点对点", "150% 放大", "铺满拉伸"];
+                                            current-index <=> root.display-scale-index;
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    HorizontalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 6px;
+                                        Text { text: "帧率上限"; font-size: 12px; color: root.text-secondary; min-width: 56px; vertical-alignment: center; }
+                                        ComboBox {
+                                            horizontal-stretch: 1;
+                                            model: ["Auto (30-120 FPS)", "30 FPS", "60 FPS", "90 FPS", "120 FPS"];
+                                            current-index <=> root.stream-fps-index;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 6px;
+                                        Text { text: "编码器"; font-size: 12px; color: root.text-secondary; min-width: 56px; vertical-alignment: center; }
+                                        ComboBox {
+                                            horizontal-stretch: 1;
+                                            model: ["自动 (优先 HEVC)", "H.264 (AVC)", "H.265 (HEVC)"];
+                                            current-index <=> root.stream-codec-index;
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { text: "码率上限"; font-size: 12px; color: root.text-secondary; min-width: 56px; vertical-alignment: center; }
+                                    ComboBox {
+                                        horizontal-stretch: 1;
+                                        model: ["Auto (8-1000 Mbps)", "8 Mbps", "10 Mbps", "15 Mbps", "20 Mbps", "30 Mbps", "50 Mbps", "100 Mbps", "200 Mbps", "500 Mbps", "1000 Mbps"];
+                                        current-index <=> root.stream-bitrate-preset-index;
+                                        selected => {
+                                            if (self.current-index == 0) { root.stream-bitrate-input = "auto"; }
+                                            else if (self.current-index == 1) { root.stream-bitrate-input = "8"; }
+                                            else if (self.current-index == 2) { root.stream-bitrate-input = "10"; }
+                                            else if (self.current-index == 3) { root.stream-bitrate-input = "15"; }
+                                            else if (self.current-index == 4) { root.stream-bitrate-input = "20"; }
+                                            else if (self.current-index == 5) { root.stream-bitrate-input = "30"; }
+                                            else if (self.current-index == 6) { root.stream-bitrate-input = "50"; }
+                                            else if (self.current-index == 7) { root.stream-bitrate-input = "100"; }
+                                            else if (self.current-index == 8) { root.stream-bitrate-input = "200"; }
+                                            else if (self.current-index == 9) { root.stream-bitrate-input = "500"; }
+                                            else if (self.current-index == 10) { root.stream-bitrate-input = "1000"; }
+                                        }
+                                    }
+                                    LineEdit {
+                                        width: 80px;
+                                        placeholder-text: "auto";
+                                        text <=> root.stream-bitrate-input;
+                                    }
+                                    Text { text: "Mbps"; font-size: 11px; color: root.text-muted; vertical-alignment: center; }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    CheckBox {
+                                        text: "YUV 4:4:4 无损色度";
+                                        checked <=> root.yuv444-enabled;
+                                    }
+                                    CheckBox {
+                                        text: "开启远程音频 (Opus)";
+                                        checked <=> root.audio-enabled;
+                                    }
+                                    CheckBox {
+                                        text: "关闭窗口时最小化到托盘";
+                                        checked <=> root.minimize-to-tray;
+                                        toggled => { root.toggle-minimize-to-tray(self.checked); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Compact Footer with Mandatory Slint Royalty-Free 2.0 Attribution
+                HorizontalLayout {
+                    alignment: space-between;
+                    height: 30px;
+                    Text {
+                        text: "TLS 1.3 + SPAKE2+ 端到端加密 · MIT License";
+                        color: root.text-muted;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    AboutSlint {
+                        preferred-height: 26px;
+                    }
+                }
             }
         }
     }
