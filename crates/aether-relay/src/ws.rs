@@ -26,6 +26,7 @@ pub struct WsFrameHeader {
 pub struct HttpRequestHead {
     pub method: String,
     pub path: String,
+    pub query: Option<String>,
     pub headers: Vec<(String, String)>,
 }
 
@@ -195,7 +196,10 @@ pub async fn read_http_head(
     if !version.starts_with("HTTP/1.") {
         anyhow::bail!("unsupported HTTP version {version}");
     }
-    let path = target.split('?').next().unwrap_or(target).to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (target.to_string(), None),
+    };
 
     let mut headers = Vec::new();
     for line in lines {
@@ -211,6 +215,7 @@ pub async fn read_http_head(
     Ok(Some(HttpRequestHead {
         method,
         path,
+        query,
         headers,
     }))
 }

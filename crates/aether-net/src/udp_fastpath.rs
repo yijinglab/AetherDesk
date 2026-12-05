@@ -388,6 +388,8 @@ pub struct UdpFastPath {
     e2ee_key: [u8; 32],
     next_seq: AtomicU64,
     ready: Arc<AtomicBool>,
+    epoch: Instant,
+    last_peer_rx_ms: AtomicU64,
 }
 
 impl UdpFastPath {
@@ -413,6 +415,8 @@ impl UdpFastPath {
             e2ee_key,
             next_seq: AtomicU64::new(1),
             ready: Arc::new(AtomicBool::new(false)),
+            epoch: Instant::now(),
+            last_peer_rx_ms: AtomicU64::new(0),
         });
         // Fire initial authenticated punch packet so the relay learns our NAT address immediately.
         let _ = fp.send_punch();
@@ -427,7 +431,14 @@ impl UdpFastPath {
     /// over the raw UDP relay (confirming bidirectional reachability through firewalls/NAT).
     #[inline]
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+        if !self.ready.load(Ordering::Acquire) {
+            return false;
+        }
+        let now_ms = self.epoch.elapsed().as_millis() as u64;
+        let last_ms = self.last_peer_rx_ms.load(Ordering::Relaxed);
+        // Require a valid authenticated peer packet/punch within the last 4 s;
+        // otherwise automatically fall back to QUIC so the stream can never stall at 0 fps.
+        now_ms.saturating_sub(last_ms) < 4_000
     }
 
     /// Sends a lightweight authenticated punch/keepalive packet to register/maintain NAT mapping.
@@ -486,6 +497,8 @@ impl UdpFastPath {
             ) else {
                 continue;
             };
+            let now_ms = self.epoch.elapsed().as_millis() as u64;
+            self.last_peer_rx_ms.store(now_ms, Ordering::Relaxed);
             if !self.ready.load(Ordering::Relaxed) {
                 self.ready.store(true, Ordering::Release);
             }

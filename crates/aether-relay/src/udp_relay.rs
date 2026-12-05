@@ -32,7 +32,7 @@ pub const MAX_UDP_PACKET_LEN: usize = 2048;
 /// Default session TTL when not renewed via control plane.
 pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(60);
 /// Default per-session rate limit in Mbps (60 Mbps covers 4K 60fps bursts).
-pub const DEFAULT_SESSION_RATE_MBPS: u64 = 60;
+pub const DEFAULT_SESSION_RATE_MBPS: u64 = 120;
 /// Number of payload bytes covered by the SipHash-2-4 MAC prefix.
 const MAC_PAYLOAD_PREFIX_LEN: usize = 16;
 /// Pre-handshake unidirectional amplification ceiling (3x QUIC-style anti-amplification).
@@ -184,19 +184,23 @@ pub fn encode_signed_packet(
 // Lock-free primitives: Anti-Replay Window, Token Bucket, Peer Address
 // ---------------------------------------------------------------------------
 
-/// Lock-free 64-packet sliding window anti-replay filter (WireGuard/IPsec style).
+/// Lock-free 2048-packet WireGuard-style sliding window anti-replay filter (32 x 64-bit words).
+/// Tolerates 50+ Mbps 4K IDR bursts (200+ packets) and multi-core SO_REUSEPORT reordering.
+const REPLAY_WORDS: usize = 32;
+const REPLAY_WINDOW: u64 = (REPLAY_WORDS as u64) * 64;
+
 struct AntiReplayWindow {
     /// Highest accepted sequence number (`0` = none yet).
     max_seq: AtomicU64,
-    /// Bitmask of seen packets relative to `max_seq` (bit 0 = `max_seq`, bit k = `max_seq - k`).
-    bitmap: AtomicU64,
+    /// Ring bitmap indexed by `(seq / 64) % REPLAY_WORDS`, bit `seq % 64`.
+    words: [AtomicU64; REPLAY_WORDS],
 }
 
 impl AntiReplayWindow {
     fn new() -> Self {
         Self {
             max_seq: AtomicU64::new(0),
-            bitmap: AtomicU64::new(0),
+            words: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 
@@ -208,31 +212,36 @@ impl AntiReplayWindow {
         loop {
             let cur_max = self.max_seq.load(Ordering::Acquire);
             if seq > cur_max {
-                let shift = seq - cur_max;
                 if self
                     .max_seq
                     .compare_exchange_weak(cur_max, seq, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
-                    if shift >= 64 {
-                        self.bitmap.store(1, Ordering::Release);
-                    } else {
-                        let _ = self.bitmap.fetch_update(
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                            |bm| Some((bm << shift) | 1),
-                        );
+                    let old_blk = cur_max >> 6;
+                    let new_blk = seq >> 6;
+                    let diff_blks = new_blk.saturating_sub(old_blk);
+                    if diff_blks >= REPLAY_WORDS as u64 {
+                        for w in &self.words {
+                            w.store(0, Ordering::Release);
+                        }
+                    } else if diff_blks > 0 {
+                        for b in (old_blk + 1)..=new_blk {
+                            self.words[(b as usize) % REPLAY_WORDS].store(0, Ordering::Release);
+                        }
                     }
+                    let word_idx = ((seq >> 6) as usize) % REPLAY_WORDS;
+                    let bit = 1u64 << (seq & 63);
+                    self.words[word_idx].fetch_or(bit, Ordering::AcqRel);
                     return true;
                 }
                 continue;
             }
-            let diff = cur_max - seq;
-            if diff >= 64 {
+            if cur_max - seq >= REPLAY_WINDOW {
                 return false;
             }
-            let bit = 1u64 << diff;
-            let prev = self.bitmap.fetch_or(bit, Ordering::AcqRel);
+            let word_idx = ((seq >> 6) as usize) % REPLAY_WORDS;
+            let bit = 1u64 << (seq & 63);
+            let prev = self.words[word_idx].fetch_or(bit, Ordering::AcqRel);
             return (prev & bit) == 0;
         }
     }
@@ -352,8 +361,8 @@ struct SessionHalf {
     peer_session_id: u64,
     replay: AntiReplayWindow,
     bucket: TokenBucket,
-    /// Authenticated address of THIS sender (updated only after SipHash + anti-replay pass).
-    my_addr: AtomicPeerAddr,
+    /// Shared authenticated address of THIS sender (same Arc as peer's `peer_addr`, zero nested DashMap lookups).
+    my_addr: Arc<AtomicPeerAddr>,
     /// Shared peer address of the OTHER side (we forward validated packets here).
     peer_addr: Arc<AtomicPeerAddr>,
     /// Shared flag set once BOTH halves have sent at least one authenticated packet.
@@ -443,68 +452,7 @@ impl UdpRelayTable {
             peer_session_id: session_b_to_a,
             replay: AntiReplayWindow::new(),
             bucket: TokenBucket::new(rate_mbps, now_ms),
-            my_addr: AtomicPeerAddr::new(),
-            peer_addr: Arc::clone(&addr_b),
-            self_confirmed: Arc::clone(&conf_a),
-            peer_confirmed: Arc::clone(&conf_b),
-            bytes_received_before_confirm: AtomicU64::new(0),
-            bytes_forwarded_before_confirm: AtomicU64::new(0),
-            expires_at_ms: Arc::clone(&expires),
-        });
-        // Point `half_b.peer_addr` at `addr_a`, and bind `half_a`'s updates into `addr_a`.
-        // Store `addr_a` / `addr_b` symmetrically by sharing the exact same Arcs.
-        let half_b = Arc::new(SessionHalf {
-            secret,
-            peer_session_id: session_a_to_b,
-            replay: AntiReplayWindow::new(),
-            bucket: TokenBucket::new(rate_mbps, now_ms),
-            my_addr: AtomicPeerAddr::new(),
-            peer_addr: Arc::clone(&addr_a),
-            self_confirmed: Arc::clone(&conf_b),
-            peer_confirmed: Arc::clone(&conf_a),
-            bytes_received_before_confirm: AtomicU64::new(0),
-            bytes_forwarded_before_confirm: AtomicU64::new(0),
-            expires_at_ms: Arc::clone(&expires),
-        });
-
-        // Keep `addr_a` / `addr_b` updated via `half_a.peer_addr` / `half_b.peer_addr`:
-        // we store a pair of `Arc<AtomicPeerAddr>` by replacing `my_addr` cleanly below.
-        drop(half_a);
-        drop(half_b);
-        self.insert_pair_inner(
-            session_a_to_b,
-            session_b_to_a,
-            secret,
-            now_ms,
-            expires,
-            addr_a,
-            addr_b,
-            conf_a,
-            conf_b,
-            rate_mbps,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn insert_pair_inner(
-        &self,
-        session_a_to_b: u64,
-        session_b_to_a: u64,
-        secret: [u8; 16],
-        now_ms: u64,
-        expires: Arc<AtomicU64>,
-        addr_a: Arc<AtomicPeerAddr>,
-        addr_b: Arc<AtomicPeerAddr>,
-        conf_a: Arc<AtomicBool>,
-        conf_b: Arc<AtomicBool>,
-        rate_mbps: u64,
-    ) {
-        let half_a = Arc::new(SessionHalf {
-            secret,
-            peer_session_id: session_b_to_a,
-            replay: AntiReplayWindow::new(),
-            bucket: TokenBucket::new(rate_mbps, now_ms),
-            my_addr: AtomicPeerAddr::new(),
+            my_addr: Arc::clone(&addr_a),
             peer_addr: Arc::clone(&addr_b),
             self_confirmed: Arc::clone(&conf_a),
             peer_confirmed: Arc::clone(&conf_b),
@@ -517,15 +465,14 @@ impl UdpRelayTable {
             peer_session_id: session_a_to_b,
             replay: AntiReplayWindow::new(),
             bucket: TokenBucket::new(rate_mbps, now_ms),
-            my_addr: AtomicPeerAddr::new(),
-            peer_addr: Arc::clone(&addr_a),
-            self_confirmed: Arc::clone(&conf_b),
-            peer_confirmed: Arc::clone(&conf_a),
+            my_addr: addr_b,
+            peer_addr: addr_a,
+            self_confirmed: conf_b,
+            peer_confirmed: conf_a,
             bytes_received_before_confirm: AtomicU64::new(0),
             bytes_forwarded_before_confirm: AtomicU64::new(0),
             expires_at_ms: expires,
         });
-        let _ = (addr_a, addr_b);
         self.routes.insert(session_a_to_b, half_a);
         self.routes.insert(session_b_to_a, half_b);
         self.stats
@@ -618,13 +565,19 @@ impl UdpRelayTable {
             return None;
         }
 
-        // 3. Authenticated Return-Routability: update sender's address on the peer's forward slot.
+        // 3. Authenticated Return-Routability: `my_addr` is the exact same Arc as peer's
+        //    `peer_addr`, so this atomic store updates the peer's destination with ZERO nested
+        //    DashMap lookups (eliminating any shard RwLock deadlock with `purge_expired`).
         half.my_addr.store(src_addr);
         if !half.self_confirmed.load(Ordering::Relaxed) {
             half.self_confirmed.store(true, Ordering::Release);
         }
-        if let Some(peer_half) = self.routes.get(&half.peer_session_id) {
-            peer_half.peer_addr.store(src_addr);
+        // Sliding TTL refresh while authenticated traffic is flowing.
+        let ttl_ms = self.default_ttl.as_millis() as u64;
+        let cur_exp = half.expires_at_ms.load(Ordering::Relaxed);
+        if cur_exp.saturating_sub(now_ms) < ttl_ms / 2 {
+            half.expires_at_ms
+                .store(now_ms.saturating_add(ttl_ms), Ordering::Relaxed);
         }
 
         // 4. Per-session lock-free token bucket rate limit.

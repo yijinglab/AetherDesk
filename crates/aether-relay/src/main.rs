@@ -49,7 +49,7 @@ struct Args {
     udp_sock_buf_mb: usize,
 
     /// Per-session token-bucket bandwidth cap in Mbps (default 60 Mbps)
-    #[arg(long, env = "AETHER_RELAY_UDP_SESSION_MBPS", default_value_t = 60)]
+    #[arg(long, env = "AETHER_RELAY_UDP_SESSION_MBPS", default_value_t = 120)]
     udp_session_mbps: u64,
 
     /// Optional Bearer token required for POST/DELETE /udp/session control-plane calls

@@ -634,9 +634,9 @@ async fn handle_connection(
                 return Ok(());
             };
             let query_id = head
-                .path
-                .split_once('?')
-                .and_then(|(_, q)| q.split('&').find_map(|kv| kv.strip_prefix("id=")))
+                .query
+                .as_deref()
+                .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("id=")))
                 .and_then(|v| v.parse::<u64>().ok());
             if head.method == "DELETE" {
                 let removed = query_id.is_some_and(|id| table.remove_session(id));
@@ -1354,7 +1354,7 @@ async fn run_writer_loop(
 ) {
     let mut batch: Vec<Bytes> = Vec::with_capacity(MAX_WRITE_BATCH_FRAMES);
     let mut ping_seq: u32 = 1;
-    let mut awaiting_pong: Option<(u64, Instant)> = None;
+    let mut awaiting_pong: Option<(u64, Instant, u64)> = None;
     let mut keepalive_tick = tokio::time::interval(Duration::from_secs(5));
     keepalive_tick.tick().await;
 
@@ -1375,21 +1375,24 @@ async fn run_writer_loop(
                 None => break,
             },
             _ = keepalive_tick.tick() => {
-                if let Some((expected_tok, sent_at)) = awaiting_pong {
-                    if last_pong_token.load(Ordering::Acquire) == expected_tok {
-                        awaiting_pong = None;
-                    } else if sent_at.elapsed() >= PONG_TIMEOUT {
-                        tracing::debug!("relay client {conn_id} ping/pong timeout");
-                        break;
-                    }
-                    continue;
-                }
                 let now_ms = epoch.elapsed().as_millis() as u64;
                 let last_ms = last_rx_ms.load(Ordering::Acquire);
+                if let Some((expected_tok, sent_at, ping_sent_ms)) = awaiting_pong {
+                    if last_ms > ping_sent_ms
+                        || last_pong_token.load(Ordering::Acquire) == expected_tok
+                    {
+                        awaiting_pong = None;
+                    } else if sent_at.elapsed() >= Duration::from_secs(20) {
+                        tracing::warn!("relay client {conn_id} ping/pong timeout (20s idle); closing");
+                        break;
+                    } else {
+                        continue;
+                    }
+                }
                 if now_ms.saturating_sub(last_ms) >= PING_INTERVAL.as_millis() as u64 {
                     let token = ((conn_id & 0xFFFF_FFFF) << 32) | u64::from(ping_seq);
                     ping_seq = ping_seq.wrapping_add(1).max(1);
-                    awaiting_pong = Some((token, Instant::now()));
+                    awaiting_pong = Some((token, Instant::now(), now_ms));
                     let mut ping_payload = [0u8; 9];
                     ping_payload[0] = FRAME_PING;
                     ping_payload[1..9].copy_from_slice(&token.to_be_bytes());
