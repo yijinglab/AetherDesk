@@ -408,7 +408,6 @@ impl DxgiCapturer {
     /// zero-copy VRAM textures never become cross-device invalid.
     fn reacquire_duplication_same_device(&mut self) -> anyhow::Result<()> {
         self.dupl = None;
-        self.has_captured_initial = false;
         self.last_hotspot = (0, 0);
 
         unsafe {
@@ -616,11 +615,16 @@ impl DxgiCapturer {
                 None
             };
 
-            // 2. Always capture initial desktop frame immediately upon connection, then only when pixels update
-            let is_initial_frame = !self.has_captured_initial;
-            let frame = if is_initial_frame
-                || frame_info.LastPresentTime != 0
+            // 2. Only copy desktop pixels when DWM actually presented a frame.
+            //    Right after DuplicateOutput() / ACCESS_LOST re-acquire, the first AcquireNextFrame
+            //    often returns LastPresentTime == 0 (cursor-only init) with an all-zero BLACK texture;
+            //    capturing it causes a black flash on the viewer.
+            let allow_initial_static = !self.has_captured_initial
+                && self.reacquire_generation == 0
+                && self.epoch.elapsed() >= Duration::from_millis(80);
+            let frame = if frame_info.LastPresentTime != 0
                 || frame_info.AccumulatedFrames > 0
+                || allow_initial_static
             {
                 if let Some(res) = resource_opt {
                     match res
