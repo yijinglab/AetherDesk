@@ -1419,7 +1419,7 @@ impl AetherNode {
         }
 
         let (mut ctrl_tx, mut ctrl_rx) = conn.open_bi().await?;
-        let _ = ctrl_tx.set_priority(20);
+        let _ = ctrl_tx.set_priority(80);
         let normalized_code = normalize_short_code(&short_code)?;
 
         // 1. Send Hello (advertise CAP_TRUSTED_AUTH so M2+ hosts can offer TrustedAuthChallenge or DualPakeChallenge)
@@ -1571,7 +1571,7 @@ impl AetherNode {
 
                 // Open dedicated highest-priority unidirectional stream for low-latency peripheral input
                 let input_tx = conn.open_uni().await?;
-                let _ = input_tx.set_priority(30);
+                let _ = input_tx.set_priority(100);
 
                 Ok(ViewerSession {
                     conn,
@@ -1638,7 +1638,7 @@ impl AetherNode {
         let remote_pubkey: [u8; 32] = *conn.remote_id().as_bytes();
 
         let (mut ctrl_tx, mut ctrl_rx) = conn.accept_bi().await?;
-        let _ = ctrl_tx.set_priority(20);
+        let _ = ctrl_tx.set_priority(80);
         let hello = read_control_msg(&mut ctrl_rx).await?;
 
         let (viewer_endpoint_id, short_code, requested_caps) = match hello {
@@ -2201,7 +2201,7 @@ impl DualPathInputSender {
                     match tokio::time::timeout(STREAM_REOPEN_TIMEOUT, conn_stream.open_uni()).await
                     {
                         Ok(Ok(s)) => {
-                            let _ = s.set_priority(30);
+                            let _ = s.set_priority(100);
                             current = Some(s);
                         }
                         _ => continue,
@@ -2226,7 +2226,7 @@ impl DualPathInputSender {
                     if let Ok(Ok(mut replacement)) =
                         tokio::time::timeout(STREAM_REOPEN_TIMEOUT, conn_stream.open_uni()).await
                     {
-                        let _ = replacement.set_priority(30);
+                        let _ = replacement.set_priority(100);
                         if matches!(
                             tokio::time::timeout(
                                 STREAM_WRITE_TIMEOUT,

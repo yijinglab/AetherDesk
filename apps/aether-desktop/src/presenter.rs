@@ -667,14 +667,90 @@ pub async fn serve_authenticated_peer(
         tracing::info!("Host input injector ready (dedicated OS thread, full datagram + UniStream)");
         let mut orderer = InputOrderer::new();
         let mut last_inject_warn = Instant::now() - Duration::from_secs(10);
+        // Ghost-key & stuck-button safety tracker: auto-releases any held keys/mouse buttons
+        // if the session disconnects or goes silent for >= 1.8 s while a key/button is held.
+        let mut pressed_keys: std::collections::HashSet<(u16, bool)> =
+            std::collections::HashSet::new();
+        let mut pressed_buttons: Vec<(aether_proto::MouseButtonKind, u16, u16)> = Vec::new();
+        let mut last_input_at = Instant::now();
+        const STUCK_INPUT_RELEASE_TIMEOUT: Duration = Duration::from_millis(1800);
 
-        let mut dispatch_events = |events: Vec<InputEvent>, injector: &mut InputInjector| {
+        let release_all_held = |injector: &mut InputInjector,
+                                keys: &mut std::collections::HashSet<(u16, bool)>,
+                                buttons: &mut Vec<(aether_proto::MouseButtonKind, u16, u16)>,
+                                reason: &str| {
+            if keys.is_empty() && buttons.is_empty() {
+                return;
+            }
+            tracing::info!(
+                "auto-releasing {} held key(s) and {} mouse button(s) ({reason})",
+                keys.len(),
+                buttons.len()
+            );
+            for (scan_code, extended) in keys.drain() {
+                let _ = injector.inject(&InputEvent::KeyScanCode {
+                    scan_code,
+                    extended,
+                    pressed: false,
+                });
+            }
+            for (button, norm_x, norm_y) in buttons.drain(..) {
+                let _ = injector.inject(&InputEvent::MouseButton {
+                    button,
+                    pressed: false,
+                    norm_x,
+                    norm_y,
+                });
+            }
+        };
+
+        let mut dispatch_events = |events: Vec<InputEvent>,
+                                   injector: &mut InputInjector,
+                                   keys: &mut std::collections::HashSet<(u16, bool)>,
+                                   buttons: &mut Vec<(aether_proto::MouseButtonKind, u16, u16)>| {
             if events.is_empty() {
                 return;
             }
             injector.set_monitor_index(mon_input.load(Ordering::Relaxed));
             injector.set_monitor_rect(*rect_input.lock());
             for ev in events {
+                match ev {
+                    InputEvent::KeyScanCode {
+                        scan_code,
+                        extended,
+                        pressed: true,
+                    } => {
+                        keys.insert((scan_code, extended));
+                    }
+                    InputEvent::KeyScanCode {
+                        scan_code,
+                        extended,
+                        pressed: false,
+                    } => {
+                        keys.remove(&(scan_code, extended));
+                    }
+                    InputEvent::MouseButton {
+                        button,
+                        pressed: true,
+                        norm_x,
+                        norm_y,
+                    } => {
+                        if let Some(slot) = buttons.iter_mut().find(|(b, _, _)| *b == button) {
+                            slot.1 = norm_x;
+                            slot.2 = norm_y;
+                        } else {
+                            buttons.push((button, norm_x, norm_y));
+                        }
+                    }
+                    InputEvent::MouseButton {
+                        button,
+                        pressed: false,
+                        ..
+                    } => {
+                        buttons.retain(|(b, _, _)| *b != button);
+                    }
+                    _ => {}
+                }
                 if let Err(err) = injector.inject(&ev) {
                     if last_inject_warn.elapsed() >= Duration::from_secs(4) {
                         last_inject_warn = Instant::now();
@@ -698,10 +774,23 @@ pub async fn serve_authenticated_peer(
             }
             let (mut item, mut via_dgram) = match input_frame_rx.recv_timeout(Duration::from_millis(50))
             {
-                Ok(pair) => pair,
+                Ok(pair) => {
+                    last_input_at = Instant::now();
+                    pair
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     let expired = orderer.flush_expired(Instant::now());
-                    dispatch_events(expired, &mut injector);
+                    dispatch_events(expired, &mut injector, &mut pressed_keys, &mut pressed_buttons);
+                    if (!pressed_keys.is_empty() || !pressed_buttons.is_empty())
+                        && last_input_at.elapsed() >= STUCK_INPUT_RELEASE_TIMEOUT
+                    {
+                        release_all_held(
+                            &mut injector,
+                            &mut pressed_keys,
+                            &mut pressed_buttons,
+                            "1.8s input silence watchdog",
+                        );
+                    }
                     continue;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -719,7 +808,7 @@ pub async fn serve_authenticated_peer(
                         }
                     } else {
                         let ready = orderer.push(item, via_dgram, Instant::now());
-                        dispatch_events(ready, &mut injector);
+                        dispatch_events(ready, &mut injector, &mut pressed_keys, &mut pressed_buttons);
                         item = next;
                         via_dgram = next_dgram;
                         if !matches!(item.event, InputEvent::MouseMove { .. } | InputEvent::MouseMoveRelative { .. }) {
@@ -730,8 +819,14 @@ pub async fn serve_authenticated_peer(
             }
 
             let ready = orderer.push(item, via_dgram, Instant::now());
-            dispatch_events(ready, &mut injector);
+            dispatch_events(ready, &mut injector, &mut pressed_keys, &mut pressed_buttons);
         }
+        release_all_held(
+            &mut injector,
+            &mut pressed_keys,
+            &mut pressed_buttons,
+            "session ended",
+        );
     });
 
     // 2b. Incoming file transfers: each file arrives on its own Viewer-opened BiStream and is saved
