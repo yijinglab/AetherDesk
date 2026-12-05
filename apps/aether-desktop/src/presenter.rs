@@ -1476,6 +1476,12 @@ pub async fn serve_authenticated_peer(
                 {
                     tail_flush_remaining -= 1;
                     last_flush_at = Instant::now();
+                    // On the final settle frame (~60-80ms after scrolling stops), request a crisp
+                    // low-QP IDR refresh when the link is uncongested so any high-QP scroll blur
+                    // or terminal color residual snaps immediately to native sharpness.
+                    if tail_flush_remaining == 0 && !backlog_active && !draining {
+                        encoder.request_keyframe();
+                    }
                     if let Ok(Some(flushed)) = encoder.reencode_last_frame() {
                         frame_is_synthetic = true;
                         pre_encoded = Some(flushed);

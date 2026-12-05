@@ -18,7 +18,7 @@ use windows::{
                 ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
                 D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VIDEO_ENCODER,
                 D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-                D3D11_RESOURCE_MISC_SHARED, D3D11_TEX2D_VPIV,
+                D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_TEX2D_VPIV,
                 D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
                 D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
@@ -33,7 +33,7 @@ use windows::{
                     DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_NV12, DXGI_RATIONAL,
                     DXGI_SAMPLE_DESC,
                 },
-                IDXGIDevice,
+                IDXGIDevice, IDXGIKeyedMutex,
             },
         },
     },
@@ -300,7 +300,11 @@ impl D3d11VideoConverter {
 
         // Prefer D3D11_RESOURCE_MISC_SHARED so an independent encoder D3D11Device (AMF)
         // can open the NV12 surface in VRAM with zero lock contention on the capture DeviceContext.
-        let misc_candidates = [D3D11_RESOURCE_MISC_SHARED.0 as u32, 0];
+        let misc_candidates = [
+            D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
+            D3D11_RESOURCE_MISC_SHARED.0 as u32,
+            0,
+        ];
         for misc_flags in misc_candidates {
             for bind_flags in bind_candidates {
                 let desc = D3D11_TEXTURE2D_DESC {
@@ -395,6 +399,13 @@ impl D3d11VideoConverter {
                 view
             };
 
+            // Acquire cross-device GPU keyed mutex (key 0) before writing so an independent
+            // encoder D3D11Device (AMF) never reads a half-written torn NV12 frame.
+            let keyed_mutex = out_tex.cast::<IDXGIKeyedMutex>().ok();
+            let km_acquired = keyed_mutex
+                .as_ref()
+                .is_some_and(|km| km.AcquireSync(0, 50).is_ok());
+
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: BOOL(1),
                 pInputSurface: ManuallyDrop::new(Some(in_view)),
@@ -404,10 +415,16 @@ impl D3d11VideoConverter {
                 self.video_context
                     .VideoProcessorBlt(&self.processor, &out_view, 0, &streams);
             let _ = ManuallyDrop::take(&mut streams[0].pInputSurface);
+            if blt_res.is_ok() {
+                // Submit the blit command buffer before releasing the keyed mutex GPU fence.
+                self.context.Flush();
+            }
+            if km_acquired {
+                if let Some(ref km) = keyed_mutex {
+                    let _ = km.ReleaseSync(0);
+                }
+            }
             blt_res.map_err(|e| format!("VideoProcessorBlt: {e}"))?;
-
-            // Submit the blit command buffer before an external engine (NVENC / AMF / QSV) reads `out_tex`.
-            self.context.Flush();
             out_tex
         };
         self.last_output = Some(out_tex.clone());

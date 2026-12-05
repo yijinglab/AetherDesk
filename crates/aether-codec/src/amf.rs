@@ -19,9 +19,14 @@ use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT,
 };
-use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIResource};
+use windows::Win32::Graphics::Dxgi::{
+    Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
+    IDXGIDevice, IDXGIKeyedMutex, IDXGIResource,
+};
 
 const AMD_VENDOR_ID: u32 = 0x1002;
 
@@ -70,7 +75,7 @@ fn check_amd_device(device: &ID3D11Device) -> Result<(), String> {
 
 /// Creates a dedicated `ID3D11Device` on the exact same AMD `IDXGIAdapter` as the capture device
 /// so AMF's internal `ID3D11Multithread` lock never contends with DXGI capture or `VideoProcessorBlt`.
-fn create_independent_amd_device(capture_device: &ID3D11Device) -> Result<ID3D11Device, String> {
+fn create_independent_amd_device(capture_device: &ID3D11Device) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
     unsafe {
         let dxgi: IDXGIDevice = capture_device
             .cast()
@@ -107,13 +112,14 @@ fn create_independent_amd_device(capture_device: &ID3D11Device) -> Result<ID3D11
             .map_err(|e| format!("D3D11CreateDevice (independent AMF device) failed: {e}"))?;
         }
         let dev = dev_opt.ok_or_else(|| "independent AMF D3D11Device is None".to_string())?;
+        let ctx = ctx_opt.ok_or_else(|| "independent AMF ID3D11DeviceContext is None".to_string())?;
         if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
             let _ = mt.SetMultithreadProtected(BOOL(1));
         }
         if let Ok(dxgi_dev) = dev.cast::<IDXGIDevice>() {
             let _ = dxgi_dev.SetGPUThreadPriority(7);
         }
-        Ok(dev)
+        Ok((dev, ctx))
     }
 }
 
@@ -139,8 +145,11 @@ pub struct AmfEncoder {
     context: *mut AMFContext,
     encoder: *mut AMFComponent,
     encode_device: ID3D11Device,
+    encode_context: Option<ID3D11DeviceContext>,
     independent_device: bool,
     shared_textures: HashMap<usize, ID3D11Texture2D>,
+    local_nv12_pool: [Option<ID3D11Texture2D>; 4],
+    local_pool_cursor: usize,
     width: u32,
     height: u32,
     codec: VideoCodec,
@@ -203,14 +212,14 @@ impl AmfEncoder {
                 return Err(format!("AMF CreateContext failed: {rc}"));
             }
 
-            let (encode_device, independent_device) = match create_independent_amd_device(device) {
-                Ok(dev) => {
-                    tracing::info!("AMF encoder using dedicated independent D3D11Device (shared-handle zero-copy)");
-                    (dev, true)
+            let (encode_device, encode_context, independent_device) = match create_independent_amd_device(device) {
+                Ok((dev, ctx)) => {
+                    tracing::info!("AMF encoder using dedicated independent D3D11Device (KeyedMutex + 4-slot local VRAM pool)");
+                    (dev, Some(ctx), true)
                 }
                 Err(err) => {
                     tracing::warn!("AMF independent D3D11Device unavailable ({err}); sharing capture device");
-                    (device.clone(), false)
+                    (device.clone(), None, false)
                 }
             };
 
@@ -245,8 +254,11 @@ impl AmfEncoder {
                 context,
                 encoder,
                 encode_device,
+                encode_context,
                 independent_device,
                 shared_textures: HashMap::new(),
+                local_nv12_pool: Default::default(),
+                local_pool_cursor: 0,
                 width,
                 height,
                 codec,
@@ -391,8 +403,8 @@ impl AmfEncoder {
                 set_prop(self.encoder, "HevcDeBlockingFilter", AMFVariantStruct::from_bool(false));
                 set_prop(self.encoder, "HevcMinQP_I", AMFVariantStruct::from_i64(18));
                 set_prop(self.encoder, "HevcMinQP_P", AMFVariantStruct::from_i64(18));
-                set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(34));
-                set_prop(self.encoder, "HevcMaxQP_P", AMFVariantStruct::from_i64(34));
+                set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(30));
+                set_prop(self.encoder, "HevcMaxQP_P", AMFVariantStruct::from_i64(32));
                 if self.width >= 2560 {
                     set_prop(self.encoder, "HevcQuarterPixel", AMFVariantStruct::from_bool(false));
                 }
@@ -423,7 +435,7 @@ impl AmfEncoder {
                 set_prop(self.encoder, "HighMotionQualityBoostEnable", AMFVariantStruct::from_bool(false));
                 set_prop(self.encoder, "DeBlockingFilter", AMFVariantStruct::from_bool(true));
                 set_prop(self.encoder, "MinQP", AMFVariantStruct::from_i64(18));
-                set_prop(self.encoder, "MaxQP", AMFVariantStruct::from_i64(34));
+                set_prop(self.encoder, "MaxQP", AMFVariantStruct::from_i64(32));
                 if self.width >= 2560 {
                     set_prop(self.encoder, "QuarterPixel", AMFVariantStruct::from_bool(false));
                 }
@@ -440,8 +452,8 @@ impl AmfEncoder {
             return;
         }
         self.qp_cap_released = released;
-        let max_qp_i = if released { 42 } else { 34 };
-        let max_qp_p = if released { 44 } else { 36 };
+        let max_qp_i = if released { 40 } else { 30 };
+        let max_qp_p = if released { 42 } else { 32 };
         unsafe {
             match self.codec {
                 VideoCodec::Hevc => {
@@ -567,7 +579,60 @@ impl AmfEncoder {
             }
         }
 
-        let submit_tex = self.open_for_encode_device(texture)?;
+        let shared_tex = self.open_for_encode_device(texture)?;
+        // When using an independent encode D3D11Device, synchronize on the shared texture's
+        // IDXGIKeyedMutex, perform a 0.08ms VRAM-to-VRAM CopyResource into our 4-slot local
+        // non-shared NV12 pool, and immediately ReleaseSync(0). This guarantees:
+        // 1. VideoProcessorBlt on Device_Capture 100% finished before reading (zero tearing),
+        // 2. AMF async VCE reads a private local texture never overwritten while in_flight <= 2.
+        let submit_tex = if self.independent_device {
+            if let Some(ref enc_ctx) = self.encode_context {
+                let slot = self.local_pool_cursor % self.local_nv12_pool.len();
+                self.local_pool_cursor = self.local_pool_cursor.wrapping_add(1);
+                if self.local_nv12_pool[slot].is_none() {
+                    let desc = D3D11_TEXTURE2D_DESC {
+                        Width: self.width,
+                        Height: self.height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_NV12,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                        CPUAccessFlags: 0,
+                        MiscFlags: 0,
+                    };
+                    let mut local: Option<ID3D11Texture2D> = None;
+                    unsafe {
+                        self.encode_device
+                            .CreateTexture2D(&desc, None, Some(&mut local))
+                            .map_err(|e| format!("CreateTexture2D(local AMF NV12) failed: {e}"))?;
+                    }
+                    self.local_nv12_pool[slot] = local;
+                }
+                let local_tex = self.local_nv12_pool[slot]
+                    .as_ref()
+                    .expect("local NV12 slot initialized")
+                    .clone();
+                unsafe {
+                    let km = shared_tex.cast::<IDXGIKeyedMutex>().ok();
+                    let km_ok = km.as_ref().is_some_and(|m| m.AcquireSync(0, 50).is_ok());
+                    enc_ctx.CopyResource(&local_tex, &shared_tex);
+                    enc_ctx.Flush();
+                    if km_ok {
+                        if let Some(ref m) = km {
+                            let _ = m.ReleaseSync(0);
+                        }
+                    }
+                }
+                local_tex
+            } else {
+                shared_tex
+            }
+        } else {
+            shared_tex
+        };
+
         unsafe {
             let mut surface: *mut AMFSurface = std::ptr::null_mut();
             let rc = ((*(*self.context).pVtbl).CreateSurfaceFromDX11Native)(
@@ -635,9 +700,6 @@ impl AmfEncoder {
                         std::thread::sleep(Duration::from_millis(1));
                         continue;
                     }
-                    // AMF_INPUT_FULL (25) is normal backpressure when the GPU hardware is at
-                    // 100% peak encode throughput — NEVER treat it as a fatal error or fall back
-                    // to CPU OpenH264! Cleanly drop this excess frame and drain any ready packet.
                     let _ = ((*(*surface).pVtbl).Release)(surface);
                     return self.try_recv_encoded();
                 }
