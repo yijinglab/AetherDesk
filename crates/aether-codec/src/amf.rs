@@ -62,10 +62,6 @@ fn check_amd_device(device: &ID3D11Device) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-struct SendEncoderPtr(*mut AMFComponent);
-unsafe impl Send for SendEncoderPtr {}
-
 unsafe fn extract_amf_packet(out_data: *mut AMFData, codec: VideoCodec) -> Option<(Vec<u8>, bool)> {
     let buf = out_data as *mut AMFBuffer;
     let size = ((*(*buf).pVtbl).GetSize)(buf);
@@ -210,16 +206,17 @@ impl AmfEncoder {
             }
 
             let (output_tx, output_rx) = mpsc::channel::<Result<(Vec<u8>, bool), String>>();
-            let enc_ptr = SendEncoderPtr(enc.encoder);
+            let enc_addr = enc.encoder as usize;
             let query_handle = std::thread::Builder::new()
                 .name("amf-query-out".into())
                 .spawn(move || {
+                    let raw_enc = enc_addr as *mut AMFComponent;
                     while !stop_flag.load(Ordering::Relaxed) {
                         let t_q = Instant::now();
                         let mut out_data: *mut AMFData = std::ptr::null_mut();
-                        let rc = ((*(*enc_ptr.0).pVtbl).QueryOutput)(enc_ptr.0, &mut out_data);
+                        let rc = unsafe { ((*(*raw_enc).pVtbl).QueryOutput)(raw_enc, &mut out_data) };
                         if rc == AMF_OK && !out_data.is_null() {
-                            if let Some(pkt) = extract_amf_packet(out_data, codec) {
+                            if let Some(pkt) = unsafe { extract_amf_packet(out_data, codec) } {
                                 if output_tx.send(Ok(pkt)).is_err() {
                                     break;
                                 }
