@@ -18,6 +18,14 @@ pub mod h264_sps;
 pub mod nv12_layout;
 pub mod rate_plan;
 #[cfg(target_os = "windows")]
+mod amf;
+#[cfg(target_os = "windows")]
+mod amf_ffi;
+#[cfg(target_os = "windows")]
+mod nvdec;
+#[cfg(target_os = "windows")]
+mod nvdec_ffi;
+#[cfg(target_os = "windows")]
 mod nvenc;
 mod nvenc_ffi;
 
@@ -76,10 +84,80 @@ fn nvenc_allowed() -> bool {
     )
 }
 
+/// Direct `amfrt64.dll` hardware encoding is preferred on AMD GPUs unless `AETHER_AMF=0`.
+#[cfg(target_os = "windows")]
+fn amf_allowed() -> bool {
+    !matches!(
+        std::env::var("AETHER_AMF")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "off" | "false" | "no"
+    )
+}
+
 #[cfg(target_os = "windows")]
 enum HwEncoder {
     Nvenc(nvenc::NvencEncoder),
+    Amf(amf::AmfEncoder),
     Mf(mf_h264::MfH264Encoder),
+}
+
+#[cfg(target_os = "windows")]
+enum HwDecoder {
+    Nvdec(nvdec::NvdecDecoder),
+    Amf(amf::AmfDecoder),
+    Mf(mf_h264_dec::MfH264Decoder),
+}
+
+#[cfg(target_os = "windows")]
+impl HwDecoder {
+    /// Opens the best available hardware decoder across NVIDIA (NVDEC), AMD (AMF), and
+    /// Intel/generic Windows (Media Foundation DXVA).
+    fn open(codec: VideoCodec) -> Result<Self, String> {
+        let mut errs = Vec::new();
+        match nvdec::NvdecDecoder::new(codec) {
+            Ok(d) => return Ok(Self::Nvdec(d)),
+            Err(e) => errs.push(format!("NVDEC: {e}")),
+        }
+        if amf_allowed() {
+            match amf::AmfDecoder::new(codec) {
+                Ok(d) => return Ok(Self::Amf(d)),
+                Err(e) => errs.push(format!("AMF: {e}")),
+            }
+        }
+        match mf_h264_dec::MfH264Decoder::new(codec) {
+            Ok(d) => Ok(Self::Mf(d)),
+            Err(e) => {
+                errs.push(format!("MF: {e}"));
+                Err(errs.join("; "))
+            }
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Nvdec(d) => d.name(),
+            Self::Amf(d) => d.name(),
+            Self::Mf(d) => d.name(),
+        }
+    }
+
+    fn decode_into(
+        &mut self,
+        annexb: &[u8],
+        width: u32,
+        height: u32,
+        bt709: bool,
+        recycle: Option<DecodedYuvPlanes>,
+    ) -> Result<Option<DecodedYuvPlanes>, String> {
+        match self {
+            Self::Nvdec(d) => d.decode_into(annexb, width, height, bt709, recycle),
+            Self::Amf(d) => d.decode_into(annexb, width, height, bt709, recycle),
+            Self::Mf(d) => d.decode_into(annexb, width, height, bt709, recycle),
+        }
+    }
 }
 
 /// Opens Direct NVENC with the Quality profile (P4 + spatial AQ + VBR + QP floor); if the driver
@@ -133,7 +211,7 @@ impl HwEncoder {
 
     fn uses_d3d11_surfaces(&self) -> bool {
         match self {
-            Self::Nvenc(_) => true,
+            Self::Nvenc(_) | Self::Amf(_) => true,
             Self::Mf(m) => m.uses_d3d11_surfaces(),
         }
     }
@@ -141,6 +219,7 @@ impl HwEncoder {
     fn set_idr_boost(&mut self, factor: u32) {
         match self {
             Self::Nvenc(n) => n.set_idr_boost(factor),
+            Self::Amf(_) => {}
             Self::Mf(m) => m.set_idr_boost(factor),
         }
     }
@@ -148,6 +227,7 @@ impl HwEncoder {
     fn set_qp_cap_released(&mut self, released: bool) {
         match self {
             Self::Nvenc(n) => n.set_qp_cap_released(released),
+            Self::Amf(_) => {}
             Self::Mf(m) => m.set_qp_cap_released(released),
         }
     }
@@ -156,6 +236,9 @@ impl HwEncoder {
         match self {
             Self::Nvenc(n) => {
                 let _ = n.reconfigure_rate(bitrate_kbps, fps);
+            }
+            Self::Amf(a) => {
+                let _ = a.reconfigure_bitrate(bitrate_kbps, fps);
             }
             Self::Mf(m) => {
                 m.set_fps(fps);
@@ -171,6 +254,7 @@ impl HwEncoder {
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
         match self {
             Self::Nvenc(n) => n.encode_dxgi_surface(nv12_tex, force_keyframe),
+            Self::Amf(a) => a.encode_dxgi_surface(nv12_tex, force_keyframe),
             Self::Mf(m) => m.encode_dxgi_surface(nv12_tex, force_keyframe),
         }
     }
@@ -182,6 +266,7 @@ impl HwEncoder {
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
         match self {
             Self::Nvenc(_) => Err("NVENC Direct requires D3D11 surface input".to_string()),
+            Self::Amf(_) => Err("AMD AMF Direct requires D3D11 surface input".to_string()),
             Self::Mf(m) => m.encode_nv12(nv12, force_keyframe),
         }
     }
@@ -556,6 +641,8 @@ pub struct ScreenEncoder {
     #[cfg(target_os = "windows")]
     nvenc_failed_device_key: Option<usize>,
     #[cfg(target_os = "windows")]
+    amf_failed_device_key: Option<usize>,
+    #[cfg(target_os = "windows")]
     last_d3d11_surface: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
     #[cfg(target_os = "windows")]
     nvenc_direct_bgra_failed: bool,
@@ -614,6 +701,8 @@ impl ScreenEncoder {
             hw_bt709: false,
             #[cfg(target_os = "windows")]
             nvenc_failed_device_key: None,
+            #[cfg(target_os = "windows")]
+            amf_failed_device_key: None,
             #[cfg(target_os = "windows")]
             last_d3d11_surface: None,
             #[cfg(target_os = "windows")]
@@ -911,9 +1000,67 @@ impl ScreenEncoder {
                 }
                 Err(err) => {
                     tracing::info!(
-                        "NVENC Direct unavailable ({err}); trying Media Foundation MFT"
+                        "NVENC Direct unavailable ({err}); trying AMD AMF / Media Foundation MFT"
                     );
                     self.nvenc_failed_device_key = Some(dev_key);
+                }
+            }
+        }
+
+        if amf_allowed() && self.amf_failed_device_key != Some(dev_key) {
+            let mut amf_res = amf::AmfEncoder::new_d3d11(
+                &input.device,
+                enc_w,
+                enc_h,
+                self.target_bitrate_kbps,
+                u32::from(self.target_fps),
+                used_codec,
+            );
+            if amf_res.is_err() && used_codec == VideoCodec::Hevc {
+                if let Ok(enc_h264) = amf::AmfEncoder::new_d3d11(
+                    &input.device,
+                    enc_w,
+                    enc_h,
+                    self.target_bitrate_kbps,
+                    u32::from(self.target_fps),
+                    VideoCodec::H264,
+                ) {
+                    tracing::warn!(
+                        "AMD AMF Direct HEVC unavailable ({}); falling back to AMD AMF H.264",
+                        amf_res.as_ref().err().map(String::as_str).unwrap_or_default()
+                    );
+                    self.hevc_failed = true;
+                    used_codec = VideoCodec::H264;
+                    amf_res = Ok(enc_h264);
+                }
+            }
+            match amf_res {
+                Ok(enc) => {
+                    self.backend = enc.name().to_string();
+                    tracing::info!(
+                        "hardware {} encoder {} at {enc_w}x{enc_h} {}fps",
+                        used_codec.label(),
+                        self.backend,
+                        self.target_fps,
+                    );
+                    self.active_codec = used_codec;
+                    self.hw = Some(HwEncoder::Amf(enc));
+                    self.hw_device_key = dev_key;
+                    self.hw_device_gen = input.device_generation;
+                    self.hw_bt709 = true;
+                    self.h264 = None;
+                    self.h264_dims = (enc_w, enc_h);
+                    self.h264_fps = self.target_fps;
+                    self.h264_bitrate_kbps = self.target_bitrate_kbps;
+                    self.frames_since_reconfig = 0;
+                    self.force_next_idr = true;
+                    return true;
+                }
+                Err(err) => {
+                    tracing::info!(
+                        "AMD AMF Direct unavailable ({err}); trying Media Foundation MFT"
+                    );
+                    self.amf_failed_device_key = Some(dev_key);
                 }
             }
         }
@@ -1614,11 +1761,11 @@ fn wrap_h264_packet(
 pub struct ScreenDecoder {
     h264: Option<Decoder>,
     #[cfg(target_os = "windows")]
-    hw: Option<mf_h264_dec::MfH264Decoder>,
+    hw: Option<HwDecoder>,
     #[cfg(target_os = "windows")]
     hw_failed: bool,
     #[cfg(target_os = "windows")]
-    hw_hevc: Option<mf_h264_dec::MfH264Decoder>,
+    hw_hevc: Option<HwDecoder>,
     #[cfg(target_os = "windows")]
     hevc_failed: bool,
     /// Set after switching decoders mid-stream: P-frames are refused until the next keyframe.
@@ -1807,7 +1954,9 @@ impl ScreenDecoder {
     pub fn hevc_available() -> bool {
         #[cfg(target_os = "windows")]
         {
-            mf_h264_dec::MfH264Decoder::hevc_available()
+            nvdec::NvdecDecoder::hevc_available()
+                || (amf_allowed() && amf::AmfDecoder::hevc_available())
+                || mf_h264_dec::MfH264Decoder::hevc_available()
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -1854,7 +2003,7 @@ impl ScreenDecoder {
             return None;
         }
         if slot.is_none() {
-            match mf_h264_dec::MfH264Decoder::new(codec) {
+            match HwDecoder::open(codec) {
                 Ok(dec) => {
                     tracing::info!("{} decoder: {}", codec.label(), dec.name());
                     self.backend = dec.name().to_string();
@@ -1862,7 +2011,7 @@ impl ScreenDecoder {
                 }
                 Err(err) => {
                     tracing::warn!(
-                        "Media Foundation {} decoder unavailable: {err}",
+                        "Hardware {} decoder unavailable: {err}",
                         codec.label()
                     );
                     *failed = true;

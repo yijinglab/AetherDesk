@@ -1,0 +1,664 @@
+//! Direct AMD AMF (`amfrt64.dll`) zero-copy D3D11 hardware H.265/H.264 encoder and hardware
+//! H.265/H.264 decoder (works on AMD dGPUs like RX 480 / RX 5000-7000 and Ryzen APU iGPUs
+//! without Microsoft Store HEVC Video Extensions).
+
+use crate::amf_ffi::{
+    wide_z, AMFBuffer, AMFComponent, AMFContext, AMFData, AMFSurface, AMFVariantStruct,
+    AmfRuntime, AMF_DX11_0, AMF_INPUT_FULL, AMF_MEMORY_HOST, AMF_OK, AMF_REPEAT, AMF_SURFACE_NV12,
+};
+use crate::rate_plan::{mf_peak_bitrate_bps, single_frame_vbv_bits};
+use crate::{copy_strided_plane_into, ChromaMode, DecodedYuvPlanes, VideoCodec};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+
+const AMD_VENDOR_ID: u32 = 0x1002;
+
+static AMF_RUNTIME: OnceLock<Result<AmfRuntime, String>> = OnceLock::new();
+
+fn get_amf_runtime() -> Result<&'static AmfRuntime, String> {
+    AMF_RUNTIME
+        .get_or_init(AmfRuntime::load)
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+unsafe fn set_prop(comp: *mut AMFComponent, name: &str, val: AMFVariantStruct) {
+    let w = wide_z(name);
+    let _ = ((*(*comp).pVtbl).SetProperty)(comp, w.as_ptr(), val);
+}
+
+unsafe fn set_surface_prop(surf: *mut AMFSurface, name: &str, val: AMFVariantStruct) {
+    let w = wide_z(name);
+    let _ = ((*(*surf).pVtbl).SetProperty)(surf, w.as_ptr(), val);
+}
+
+fn check_amd_device(device: &ID3D11Device) -> Result<(), String> {
+    unsafe {
+        let dxgi: IDXGIDevice = device
+            .cast()
+            .map_err(|e| format!("ID3D11Device->IDXGIDevice failed: {e}"))?;
+        let adapter = dxgi
+            .GetAdapter()
+            .map_err(|e| format!("IDXGIDevice::GetAdapter failed: {e}"))?;
+        let desc = adapter
+            .GetDesc()
+            .map_err(|e| format!("IDXGIAdapter::GetDesc failed: {e}"))?;
+        if desc.VendorId != AMD_VENDOR_ID {
+            return Err(format!(
+                "D3D11 adapter vendor 0x{:04x} is not AMD",
+                desc.VendorId
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Zero-copy D3D11 -> AMD AMF hardware encoder (`AMFVideoEncoderHW_HEVC` / `AMFVideoEncoderVCE_AVC`).
+pub struct AmfEncoder {
+    context: *mut AMFContext,
+    encoder: *mut AMFComponent,
+    _d3d_device: ID3D11Device,
+    width: u32,
+    height: u32,
+    codec: VideoCodec,
+    label: String,
+}
+
+unsafe impl Send for AmfEncoder {}
+
+impl Drop for AmfEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.encoder.is_null() {
+                let _ = ((*(*self.encoder).pVtbl).Terminate)(self.encoder);
+                let _ = ((*(*self.encoder).pVtbl).Release)(self.encoder);
+            }
+            if !self.context.is_null() {
+                let _ = ((*(*self.context).pVtbl).Terminate)(self.context);
+                let _ = ((*(*self.context).pVtbl).Release)(self.context);
+            }
+        }
+    }
+}
+
+impl AmfEncoder {
+    pub fn new_d3d11(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        fps: u32,
+        codec: VideoCodec,
+    ) -> Result<Self, String> {
+        check_amd_device(device)?;
+        let rt = get_amf_runtime()?;
+
+        unsafe {
+            let mut context: *mut AMFContext = std::ptr::null_mut();
+            let rc = ((*(*rt.factory).pVtbl).CreateContext)(rt.factory, &mut context);
+            if rc != AMF_OK || context.is_null() {
+                return Err(format!("AMF CreateContext failed: {rc}"));
+            }
+
+            let rc = ((*(*context).pVtbl).InitDX11)(context, device.as_raw(), AMF_DX11_0);
+            if rc != AMF_OK {
+                let _ = ((*(*context).pVtbl).Release)(context);
+                return Err(format!("AMF InitDX11 failed: {rc}"));
+            }
+
+            let comp_id = match codec {
+                VideoCodec::Hevc => wide_z("AMFVideoEncoderHW_HEVC"),
+                VideoCodec::H264 => wide_z("AMFVideoEncoderVCE_AVC"),
+            };
+            let mut encoder: *mut AMFComponent = std::ptr::null_mut();
+            let rc = ((*(*rt.factory).pVtbl).CreateComponent)(
+                rt.factory,
+                context,
+                comp_id.as_ptr(),
+                &mut encoder,
+            );
+            if rc != AMF_OK || encoder.is_null() {
+                let _ = ((*(*context).pVtbl).Terminate)(context);
+                let _ = ((*(*context).pVtbl).Release)(context);
+                return Err(format!(
+                    "AMF CreateComponent({}) failed: {rc}",
+                    codec.label()
+                ));
+            }
+
+            let enc = Self {
+                context,
+                encoder,
+                _d3d_device: device.clone(),
+                width,
+                height,
+                codec,
+                label: format!("AMD AMF Direct (VRAM zero-copy, {} ULL)", codec.label()),
+            };
+
+            enc.configure_properties(bitrate_kbps, fps);
+
+            let rc = ((*(*enc.encoder).pVtbl).Init)(
+                enc.encoder,
+                AMF_SURFACE_NV12,
+                width as i32,
+                height as i32,
+            );
+            if rc != AMF_OK {
+                return Err(format!(
+                    "AMF {} Init({width}x{height}) failed: {rc}",
+                    codec.label()
+                ));
+            }
+
+            Ok(enc)
+        }
+    }
+
+    unsafe fn configure_properties(&self, bitrate_kbps: u32, fps: u32) {
+        let bitrate_bps = u64::from(bitrate_kbps.max(500)) * 1_000;
+        let peak_bps = u64::from(mf_peak_bitrate_bps(
+            bitrate_bps.min(u64::from(u32::MAX)) as u32,
+            self.codec == VideoCodec::Hevc,
+        ));
+        let vbv_bits = u64::from(single_frame_vbv_bits(
+            bitrate_bps.min(u64::from(u32::MAX)) as u32,
+            fps.max(15),
+            self.width,
+            self.height,
+        ));
+        let enc_fps = fps.clamp(15, 120);
+
+        match self.codec {
+            VideoCodec::Hevc => {
+                // Usage: 1 = ULTRA_LOW_LATENCY
+                set_prop(self.encoder, "HevcUsage", AMFVariantStruct::from_i64(1));
+                // QualityPreset: 10 = SPEED (crucial on RX 480 VCE 3.4 for 4K low latency)
+                set_prop(
+                    self.encoder,
+                    "HevcQualityPreset",
+                    AMFVariantStruct::from_i64(10),
+                );
+                // RateControlMethod: 2 = PEAK_CONSTRAINED_VBR
+                set_prop(
+                    self.encoder,
+                    "HevcRateControlMethod",
+                    AMFVariantStruct::from_i64(2),
+                );
+                set_prop(
+                    self.encoder,
+                    "HevcFrameSize",
+                    AMFVariantStruct::from_size(self.width as i32, self.height as i32),
+                );
+                set_prop(
+                    self.encoder,
+                    "HevcFrameRate",
+                    AMFVariantStruct::from_rate(enc_fps, 1),
+                );
+                set_prop(
+                    self.encoder,
+                    "HevcTargetBitrate",
+                    AMFVariantStruct::from_i64(bitrate_bps as i64),
+                );
+                set_prop(
+                    self.encoder,
+                    "HevcPeakBitrate",
+                    AMFVariantStruct::from_i64(peak_bps as i64),
+                );
+                set_prop(
+                    self.encoder,
+                    "HevcVBVBufferSize",
+                    AMFVariantStruct::from_i64(vbv_bits as i64),
+                );
+                set_prop(self.encoder, "HevcGOPSize", AMFVariantStruct::from_i64(600));
+                set_prop(
+                    self.encoder,
+                    "HevcMaxNumRefFrames",
+                    AMFVariantStruct::from_i64(1),
+                );
+                // HeaderInsertionMode: 2 = IDR_ALIGNED (inject VPS/SPS/PPS before every IDR)
+                set_prop(
+                    self.encoder,
+                    "HevcHeaderInsertionMode",
+                    AMFVariantStruct::from_i64(2),
+                );
+            }
+            VideoCodec::H264 => {
+                // Usage: 1 = ULTRA_LOW_LATENCY
+                set_prop(self.encoder, "Usage", AMFVariantStruct::from_i64(1));
+                // QualityPreset: 1 = SPEED
+                set_prop(self.encoder, "QualityPreset", AMFVariantStruct::from_i64(1));
+                // RateControlMethod: 2 = PEAK_CONSTRAINED_VBR
+                set_prop(
+                    self.encoder,
+                    "RateControlMethod",
+                    AMFVariantStruct::from_i64(2),
+                );
+                set_prop(
+                    self.encoder,
+                    "FrameSize",
+                    AMFVariantStruct::from_size(self.width as i32, self.height as i32),
+                );
+                set_prop(
+                    self.encoder,
+                    "FrameRate",
+                    AMFVariantStruct::from_rate(enc_fps, 1),
+                );
+                set_prop(
+                    self.encoder,
+                    "TargetBitrate",
+                    AMFVariantStruct::from_i64(bitrate_bps as i64),
+                );
+                set_prop(
+                    self.encoder,
+                    "PeakBitrate",
+                    AMFVariantStruct::from_i64(peak_bps as i64),
+                );
+                set_prop(
+                    self.encoder,
+                    "VBVBufferSize",
+                    AMFVariantStruct::from_i64(vbv_bits as i64),
+                );
+                set_prop(self.encoder, "BPicturesPattern", AMFVariantStruct::from_i64(0));
+                set_prop(self.encoder, "IDRPeriod", AMFVariantStruct::from_i64(300));
+                set_prop(self.encoder, "MaxNumRefFrames", AMFVariantStruct::from_i64(1));
+            }
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.label
+    }
+
+    pub fn reconfigure_bitrate(&mut self, bitrate_kbps: u32, fps: u32) -> Result<(), String> {
+        let bitrate_bps = u64::from(bitrate_kbps.max(500)) * 1_000;
+        let peak_bps = u64::from(mf_peak_bitrate_bps(
+            bitrate_bps.min(u64::from(u32::MAX)) as u32,
+            self.codec == VideoCodec::Hevc,
+        ));
+        unsafe {
+            match self.codec {
+                VideoCodec::Hevc => {
+                    set_prop(
+                        self.encoder,
+                        "HevcTargetBitrate",
+                        AMFVariantStruct::from_i64(bitrate_bps as i64),
+                    );
+                    set_prop(
+                        self.encoder,
+                        "HevcPeakBitrate",
+                        AMFVariantStruct::from_i64(peak_bps as i64),
+                    );
+                    set_prop(
+                        self.encoder,
+                        "HevcFrameRate",
+                        AMFVariantStruct::from_rate(fps.clamp(15, 120), 1),
+                    );
+                }
+                VideoCodec::H264 => {
+                    set_prop(
+                        self.encoder,
+                        "TargetBitrate",
+                        AMFVariantStruct::from_i64(bitrate_bps as i64),
+                    );
+                    set_prop(
+                        self.encoder,
+                        "PeakBitrate",
+                        AMFVariantStruct::from_i64(peak_bps as i64),
+                    );
+                    set_prop(
+                        self.encoder,
+                        "FrameRate",
+                        AMFVariantStruct::from_rate(fps.clamp(15, 120), 1),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn encode_dxgi_surface(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        force_idr: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        unsafe {
+            let mut surface: *mut AMFSurface = std::ptr::null_mut();
+            let rc = ((*(*self.context).pVtbl).CreateSurfaceFromDX11Native)(
+                self.context,
+                texture.as_raw(),
+                &mut surface,
+                std::ptr::null_mut(),
+            );
+            if rc != AMF_OK || surface.is_null() {
+                return Err(format!("AMF CreateSurfaceFromDX11Native failed: {rc}"));
+            }
+
+            if force_idr {
+                match self.codec {
+                    VideoCodec::Hevc => {
+                        set_surface_prop(
+                            surface,
+                            "HevcForcePictureType",
+                            AMFVariantStruct::from_i64(2), // IDR
+                        );
+                        set_surface_prop(
+                            surface,
+                            "HevcInsertHeader",
+                            AMFVariantStruct::from_bool(true),
+                        );
+                    }
+                    VideoCodec::H264 => {
+                        set_surface_prop(
+                            surface,
+                            "ForcePictureType",
+                            AMFVariantStruct::from_i64(2), // IDR
+                        );
+                        set_surface_prop(
+                            surface,
+                            "InsertSPS",
+                            AMFVariantStruct::from_bool(true),
+                        );
+                        set_surface_prop(
+                            surface,
+                            "InsertPPS",
+                            AMFVariantStruct::from_bool(true),
+                        );
+                    }
+                }
+            }
+
+            // Submit surface (retry briefly if input queue is full).
+            let submit_deadline = Instant::now() + Duration::from_millis(40);
+            loop {
+                let rc = ((*(*self.encoder).pVtbl).SubmitInput)(
+                    self.encoder,
+                    surface as *mut AMFData,
+                );
+                if rc == AMF_OK {
+                    break;
+                }
+                if rc == AMF_INPUT_FULL && Instant::now() < submit_deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                let _ = ((*(*surface).pVtbl).Release)(surface);
+                return Err(format!("AMF SubmitInput failed: {rc}"));
+            }
+            let _ = ((*(*surface).pVtbl).Release)(surface);
+
+            // Poll QueryOutput for the encoded Annex-B buffer.
+            let query_deadline = Instant::now() + Duration::from_millis(80);
+            loop {
+                let mut out_data: *mut AMFData = std::ptr::null_mut();
+                let rc = ((*(*self.encoder).pVtbl).QueryOutput)(self.encoder, &mut out_data);
+                if rc == AMF_OK && !out_data.is_null() {
+                    let buf = out_data as *mut AMFBuffer;
+                    let size = ((*(*buf).pVtbl).GetSize)(buf);
+                    let ptr = ((*(*buf).pVtbl).GetNative)(buf) as *const u8;
+                    let mut payload = Vec::new();
+                    if !ptr.is_null() && size > 0 {
+                        payload.extend_from_slice(std::slice::from_raw_parts(ptr, size));
+                    }
+                    let _ = ((*(*buf).pVtbl).Release)(buf);
+                    if payload.is_empty() {
+                        return Ok(None);
+                    }
+                    let is_key = force_idr || is_annexb_keyframe(&payload, self.codec);
+                    return Ok(Some((payload, is_key)));
+                }
+                if rc == AMF_REPEAT && Instant::now() < query_deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                if rc == AMF_REPEAT {
+                    return Ok(None);
+                }
+                return Err(format!("AMF QueryOutput failed: {rc}"));
+            }
+        }
+    }
+}
+
+/// Direct AMD AMF (`amfrt64.dll`) hardware H.265/H.264 decoder (works without MS Store HEVC extension).
+pub struct AmfDecoder {
+    context: *mut AMFContext,
+    decoder: *mut AMFComponent,
+    codec: VideoCodec,
+    initialized_dims: (u32, u32),
+    label: String,
+}
+
+unsafe impl Send for AmfDecoder {}
+
+impl Drop for AmfDecoder {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.decoder.is_null() {
+                let _ = ((*(*self.decoder).pVtbl).Terminate)(self.decoder);
+                let _ = ((*(*self.decoder).pVtbl).Release)(self.decoder);
+            }
+            if !self.context.is_null() {
+                let _ = ((*(*self.context).pVtbl).Terminate)(self.context);
+                let _ = ((*(*self.context).pVtbl).Release)(self.context);
+            }
+        }
+    }
+}
+
+impl AmfDecoder {
+    pub fn hevc_available() -> bool {
+        static AVAIL: OnceLock<bool> = OnceLock::new();
+        *AVAIL.get_or_init(|| Self::new(VideoCodec::Hevc).is_ok())
+    }
+
+    pub fn new(codec: VideoCodec) -> Result<Self, String> {
+        let rt = get_amf_runtime()?;
+        unsafe {
+            let mut context: *mut AMFContext = std::ptr::null_mut();
+            let rc = ((*(*rt.factory).pVtbl).CreateContext)(rt.factory, &mut context);
+            if rc != AMF_OK || context.is_null() {
+                return Err(format!("AMF decoder CreateContext failed: {rc}"));
+            }
+            let rc = ((*(*context).pVtbl).InitDX11)(context, std::ptr::null_mut(), AMF_DX11_0);
+            if rc != AMF_OK {
+                let _ = ((*(*context).pVtbl).Release)(context);
+                return Err(format!("AMF decoder InitDX11 failed: {rc}"));
+            }
+
+            let comp_id = match codec {
+                VideoCodec::Hevc => wide_z("AMFVideoDecoderHW_H265_HEVC"),
+                VideoCodec::H264 => wide_z("AMFVideoDecoderUVD_H264_AVC"),
+            };
+            let mut decoder: *mut AMFComponent = std::ptr::null_mut();
+            let rc = ((*(*rt.factory).pVtbl).CreateComponent)(
+                rt.factory,
+                context,
+                comp_id.as_ptr(),
+                &mut decoder,
+            );
+            if rc != AMF_OK || decoder.is_null() {
+                let _ = ((*(*context).pVtbl).Terminate)(context);
+                let _ = ((*(*context).pVtbl).Release)(context);
+                return Err(format!("AMF CreateComponent({} decoder) failed: {rc}", codec.label()));
+            }
+
+            // Low-latency decode order without DPB reordering delay.
+            set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_bool(true));
+            set_prop(decoder, "ReorderMode", AMFVariantStruct::from_i64(1));
+            set_prop(decoder, "TimestampMode", AMFVariantStruct::from_i64(1));
+
+            Ok(Self {
+                context,
+                decoder,
+                codec,
+                initialized_dims: (0, 0),
+                label: format!("AMD AMF Direct ({} HW)", codec.label()),
+            })
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.label
+    }
+
+    fn ensure_init(&mut self, width: u32, height: u32) -> Result<(), String> {
+        if self.initialized_dims == (width, height) {
+            return Ok(());
+        }
+        unsafe {
+            let rc = if self.initialized_dims == (0, 0) {
+                ((*(*self.decoder).pVtbl).Init)(
+                    self.decoder,
+                    AMF_SURFACE_NV12,
+                    width as i32,
+                    height as i32,
+                )
+            } else {
+                ((*(*self.decoder).pVtbl).ReInit)(self.decoder, width as i32, height as i32)
+            };
+            if rc != AMF_OK {
+                return Err(format!(
+                    "AMF {} decoder Init/ReInit({width}x{height}) failed: {rc}",
+                    self.codec.label()
+                ));
+            }
+        }
+        self.initialized_dims = (width, height);
+        Ok(())
+    }
+
+    pub fn decode_into(
+        &mut self,
+        annexb: &[u8],
+        width: u32,
+        height: u32,
+        bt709: bool,
+        recycle: Option<DecodedYuvPlanes>,
+    ) -> Result<Option<DecodedYuvPlanes>, String> {
+        if annexb.is_empty() {
+            return Ok(None);
+        }
+        self.ensure_init(width.max(2), height.max(2))?;
+
+        unsafe {
+            let mut buf: *mut AMFBuffer = std::ptr::null_mut();
+            let rc = ((*(*self.context).pVtbl).AllocBuffer)(
+                self.context,
+                AMF_MEMORY_HOST,
+                annexb.len(),
+                &mut buf,
+            );
+            if rc != AMF_OK || buf.is_null() {
+                return Err(format!("AMF AllocBuffer failed: {rc}"));
+            }
+            let dst = ((*(*buf).pVtbl).GetNative)(buf) as *mut u8;
+            if !dst.is_null() {
+                std::ptr::copy_nonoverlapping(annexb.as_ptr(), dst, annexb.len());
+            }
+            let rc = ((*(*self.decoder).pVtbl).SubmitInput)(self.decoder, buf as *mut AMFData);
+            let _ = ((*(*buf).pVtbl).Release)(buf);
+            if rc != AMF_OK && rc != AMF_INPUT_FULL {
+                return Err(format!("AMF decoder SubmitInput failed: {rc}"));
+            }
+
+            let deadline = Instant::now() + Duration::from_millis(25);
+            loop {
+                let mut out_data: *mut AMFData = std::ptr::null_mut();
+                let rc = ((*(*self.decoder).pVtbl).QueryOutput)(self.decoder, &mut out_data);
+                if rc == AMF_OK && !out_data.is_null() {
+                    let surf = out_data as *mut AMFSurface;
+                    let conv_rc = ((*(*surf).pVtbl).Convert)(surf, AMF_MEMORY_HOST);
+                    if conv_rc != AMF_OK {
+                        let _ = ((*(*surf).pVtbl).Release)(surf);
+                        return Err(format!("AMF surface Convert(HOST) failed: {conv_rc}"));
+                    }
+                    let y_plane_obj = ((*(*surf).pVtbl).GetPlaneAt)(surf, 0);
+                    let uv_plane_obj = ((*(*surf).pVtbl).GetPlaneAt)(surf, 1);
+                    if y_plane_obj.is_null() || uv_plane_obj.is_null() {
+                        let _ = ((*(*surf).pVtbl).Release)(surf);
+                        return Ok(None);
+                    }
+                    let w = ((*(*y_plane_obj).pVtbl).GetWidth)(y_plane_obj).max(2) as usize;
+                    let h = ((*(*y_plane_obj).pVtbl).GetHeight)(y_plane_obj).max(2) as usize;
+                    let y_pitch = ((*(*y_plane_obj).pVtbl).GetHPitch)(y_plane_obj).max(w as i32) as usize;
+                    let uv_pitch = ((*(*uv_plane_obj).pVtbl).GetHPitch)(uv_plane_obj).max(w as i32) as usize;
+                    let y_off_x = ((*(*y_plane_obj).pVtbl).GetOffsetX)(y_plane_obj).max(0) as usize;
+                    let y_off_y = ((*(*y_plane_obj).pVtbl).GetOffsetY)(y_plane_obj).max(0) as usize;
+                    let uv_off_x = ((*(*uv_plane_obj).pVtbl).GetOffsetX)(uv_plane_obj).max(0) as usize;
+                    let uv_off_y = ((*(*uv_plane_obj).pVtbl).GetOffsetY)(uv_plane_obj).max(0) as usize;
+                    let y_ptr = ((*(*y_plane_obj).pVtbl).GetNative)(y_plane_obj) as *const u8;
+                    let uv_ptr = ((*(*uv_plane_obj).pVtbl).GetNative)(uv_plane_obj) as *const u8;
+
+                    let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
+                        width: w as u32,
+                        height: h as u32,
+                        chroma: ChromaMode::Nv12,
+                        bt709,
+                        y_plane: Vec::new(),
+                        u_plane: Vec::new(),
+                        v_plane: Vec::new(),
+                    });
+                    out.width = w as u32;
+                    out.height = h as u32;
+                    out.chroma = ChromaMode::Nv12;
+                    out.bt709 = bt709;
+                    out.v_plane.clear();
+
+                    if !y_ptr.is_null() && !uv_ptr.is_null() {
+                        let y_start = y_off_y * y_pitch + y_off_x;
+                        let uv_start = uv_off_y * uv_pitch + uv_off_x;
+                        let y_slice =
+                            std::slice::from_raw_parts(y_ptr.add(y_start), h * y_pitch);
+                        let uv_slice = std::slice::from_raw_parts(
+                            uv_ptr.add(uv_start),
+                            (h / 2) * uv_pitch,
+                        );
+                        copy_strided_plane_into(y_slice, y_pitch, w, h, &mut out.y_plane);
+                        copy_strided_plane_into(uv_slice, uv_pitch, w, h / 2, &mut out.u_plane);
+                    }
+                    let _ = ((*(*surf).pVtbl).Release)(surf);
+                    return Ok(Some(out));
+                }
+                if rc == AMF_REPEAT && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                return Ok(None);
+            }
+        }
+    }
+}
+
+fn is_annexb_keyframe(data: &[u8], codec: VideoCodec) -> bool {
+    let mut i = 0usize;
+    while i + 4 <= data.len() {
+        let code_len = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            3
+        } else if i + 4 < data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        if let Some(&hdr) = data.get(i + code_len) {
+            let is_idr = match codec {
+                VideoCodec::H264 => (hdr & 0x1F) == 5,
+                VideoCodec::Hevc => matches!((hdr >> 1) & 0x3F, 19 | 20 | 21),
+            };
+            if is_idr {
+                return true;
+            }
+        }
+        i += code_len + 1;
+    }
+    false
+}
