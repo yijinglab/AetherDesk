@@ -5,10 +5,10 @@ use std::net::SocketAddr;
 #[derive(Debug, Parser)]
 #[command(
     name = "aether-relay",
-    about = "AetherDesk zero-copy stateless encrypted packet passthrough relay"
+    about = "AetherDesk zero-copy stateless encrypted packet passthrough relay (HTTP/WS + SO_REUSEPORT UDP)"
 )]
 struct Args {
-    /// Socket address to bind the relay HTTP/WebSocket forwarding listener
+    /// Socket address to bind the relay HTTP/WebSocket control & fallback forwarding listener
     #[arg(long, env = "AETHER_RELAY_HTTP_BIND", default_value = "0.0.0.0:3340")]
     http_bind: SocketAddr,
 
@@ -31,6 +31,30 @@ struct Args {
     /// Disable the embedded QUIC Address Discovery (QAD) UDP listener
     #[arg(long, env = "AETHER_RELAY_NO_QAD", default_value_t = false)]
     no_qad: bool,
+
+    /// Bind address for the ultra-fast SO_REUSEPORT raw UDP passthrough relay
+    #[arg(long, env = "AETHER_RELAY_UDP_BIND", default_value = "0.0.0.0:3478")]
+    udp_relay_bind: SocketAddr,
+
+    /// Disable the raw UDP passthrough relay data plane
+    #[arg(long, env = "AETHER_RELAY_NO_UDP_RELAY", default_value_t = false)]
+    no_udp_relay: bool,
+
+    /// Number of SO_REUSEPORT UDP worker threads (0 = auto CPU core count)
+    #[arg(long, env = "AETHER_RELAY_UDP_WORKERS", default_value_t = 0)]
+    udp_workers: usize,
+
+    /// Kernel SO_RCVBUF/SO_SNDBUF size in MiB for each UDP worker socket
+    #[arg(long, env = "AETHER_RELAY_UDP_SOCK_BUF_MB", default_value_t = 16)]
+    udp_sock_buf_mb: usize,
+
+    /// Per-session token-bucket bandwidth cap in Mbps (default 60 Mbps)
+    #[arg(long, env = "AETHER_RELAY_UDP_SESSION_MBPS", default_value_t = 60)]
+    udp_session_mbps: u64,
+
+    /// Optional Bearer token required for POST/DELETE /udp/session control-plane calls
+    #[arg(long, env = "AETHER_RELAY_CONTROL_TOKEN")]
+    udp_control_token: Option<String>,
 }
 
 async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
@@ -67,6 +91,12 @@ async fn main() -> anyhow::Result<()> {
         socket_buf_kb: args.socket_buf_kb,
         qad_enabled: !args.no_qad,
         qad_bind: args.qad_bind,
+        udp_relay_enabled: !args.no_udp_relay,
+        udp_relay_bind: args.udp_relay_bind,
+        udp_workers: args.udp_workers,
+        udp_sock_buf_mb: args.udp_sock_buf_mb,
+        udp_session_mbps: args.udp_session_mbps,
+        udp_control_token: args.udp_control_token,
     };
 
     let server = RelayServer::spawn(cfg.clone()).await?;
@@ -82,6 +112,15 @@ async fn main() -> anyhow::Result<()> {
             "AetherDesk QAD UDP discovery listening on udp://{} (cert_blake3={:.16}..)",
             qad_addr,
             cert_hash,
+        );
+    }
+    if let Some(udp_addr) = server.udp_relay_addr() {
+        tracing::info!(
+            "AetherDesk ultra-fast UDP relay listening on udp://{} (workers={}, sock_buf={}MiB, cap={}Mbps/session, SipHash-2-4 + anti-replay)",
+            udp_addr,
+            server.udp_relay_workers(),
+            cfg.udp_sock_buf_mb,
+            cfg.udp_session_mbps,
         );
     }
 

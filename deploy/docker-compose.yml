@@ -19,8 +19,15 @@ services:
     container_name: aether-relay
     network_mode: host
     restart: unless-stopped
+    environment:
+      RUST_LOG: "${RUST_LOG:-info}"
+      AETHER_RELAY_HTTP_BIND: "0.0.0.0:${AETHER_RELAY_PORT:-3340}"
+      AETHER_RELAY_UDP_BIND: "0.0.0.0:${AETHER_RELAY_UDP_PORT:-3478}"
+      AETHER_RELAY_UDP_WORKERS: "${AETHER_RELAY_UDP_WORKERS:-0}"
+      AETHER_RELAY_UDP_SOCK_BUF_MB: "${AETHER_RELAY_UDP_SOCK_BUF_MB:-16}"
+      AETHER_RELAY_UDP_SESSION_MBPS: "${AETHER_RELAY_UDP_SESSION_MBPS:-60}"
+      AETHER_RELAY_CONTROL_TOKEN: "${AETHER_RELAY_CONTROL_TOKEN:-}"
     ulimits:
       nofile:
         soft: 65536
         hard: 65536
-    command: ["--http-bind", "0.0.0.0:${AETHER_RELAY_PORT:-3340}"]

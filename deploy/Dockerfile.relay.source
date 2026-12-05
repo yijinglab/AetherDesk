@@ -1,0 +1,14 @@
+# deploy/Dockerfile.relay.source
+# 从仓库完整 Rust 源码离线编译构建超快 aether-relay 静态 musl 镜像（~3MB FROM scratch）
+# 在仓库根目录执行：docker build -f deploy/Dockerfile.relay.source -t aether-relay:local .
+FROM rust:1.85-alpine AS builder
+RUN apk add --no-cache musl-dev pkgconfig
+WORKDIR /src
+COPY . .
+RUN cargo build --release --target x86_64-unknown-linux-musl -p aether-relay --bin aether-relay
+
+FROM scratch
+COPY --from=builder /src/target/x86_64-unknown-linux-musl/release/aether-relay /aether-relay
+EXPOSE 3340/tcp 3340/udp 3478/udp
+ENTRYPOINT ["/aether-relay"]
+CMD ["--http-bind", "0.0.0.0:3340", "--udp-relay-bind", "0.0.0.0:3478"]

@@ -1,5 +1,6 @@
 pub mod qad;
 pub mod socket;
+pub mod udp_relay;
 pub mod ws;
 
 use anyhow::Context;
@@ -70,6 +71,12 @@ pub struct RelayServerConfig {
     pub socket_buf_kb: usize,
     pub qad_enabled: bool,
     pub qad_bind: Option<SocketAddr>,
+    pub udp_relay_enabled: bool,
+    pub udp_relay_bind: SocketAddr,
+    pub udp_workers: usize,
+    pub udp_sock_buf_mb: usize,
+    pub udp_session_mbps: u64,
+    pub udp_control_token: Option<String>,
 }
 
 impl Default for RelayServerConfig {
@@ -81,6 +88,12 @@ impl Default for RelayServerConfig {
             socket_buf_kb: 0,
             qad_enabled: true,
             qad_bind: None,
+            udp_relay_enabled: false,
+            udp_relay_bind: "0.0.0.0:3478".parse().expect("valid default udp bind"),
+            udp_workers: 0,
+            udp_sock_buf_mb: 16,
+            udp_session_mbps: udp_relay::DEFAULT_SESSION_RATE_MBPS,
+            udp_control_token: None,
         }
     }
 }
@@ -299,6 +312,9 @@ struct ServerShared {
     shutdown_notify: Arc<Notify>,
     qad_port: Option<u16>,
     qad_cert_blake3: Option<String>,
+    udp_relay_port: Option<u16>,
+    udp_relay_workers: usize,
+    udp_relay_table: Option<Arc<udp_relay::UdpRelayTable>>,
 }
 
 /// Running handle to the zero-copy relay server.
@@ -307,6 +323,7 @@ pub struct RelayServer {
     shared: ServerShared,
     accept_task: Option<tokio::task::JoinHandle<()>>,
     qad: Option<qad::QadServer>,
+    udp_relay: Option<udp_relay::UdpRelayServer>,
 }
 
 impl RelayServer {
@@ -329,6 +346,20 @@ impl RelayServer {
             None
         };
 
+        let udp_relay = if config.udp_relay_enabled {
+            let udp_cfg = udp_relay::UdpRelayConfig {
+                bind_addr: config.udp_relay_bind,
+                workers: config.udp_workers,
+                socket_buf_mb: config.udp_sock_buf_mb,
+                session_rate_mbps: config.udp_session_mbps,
+                session_ttl: udp_relay::DEFAULT_SESSION_TTL,
+                dscp_ef: true,
+            };
+            Some(udp_relay::UdpRelayServer::spawn(udp_cfg)?)
+        } else {
+            None
+        };
+
         let shared = ServerShared {
             config,
             registry: Arc::new(ClientRegistry::default()),
@@ -338,6 +369,9 @@ impl RelayServer {
             shutdown_notify: Arc::new(Notify::new()),
             qad_port: qad.as_ref().map(|q| q.local_addr().port()),
             qad_cert_blake3: qad.as_ref().map(|q| q.cert_blake3_hex().to_string()),
+            udp_relay_port: udp_relay.as_ref().map(|u| u.local_addr().port()),
+            udp_relay_workers: udp_relay.as_ref().map_or(0, udp_relay::UdpRelayServer::worker_count),
+            udp_relay_table: udp_relay.as_ref().map(|u| Arc::clone(u.table())),
         };
 
         let task_shared = shared.clone();
@@ -350,6 +384,7 @@ impl RelayServer {
             shared,
             accept_task: Some(accept_task),
             qad,
+            udp_relay,
         })
     }
 
@@ -365,6 +400,18 @@ impl RelayServer {
         self.qad.as_ref().map(qad::QadServer::cert_blake3_hex)
     }
 
+    pub fn udp_relay_addr(&self) -> Option<SocketAddr> {
+        self.udp_relay.as_ref().map(udp_relay::UdpRelayServer::local_addr)
+    }
+
+    pub fn udp_relay_workers(&self) -> usize {
+        self.shared.udp_relay_workers
+    }
+
+    pub fn udp_relay_table(&self) -> Option<&Arc<udp_relay::UdpRelayTable>> {
+        self.shared.udp_relay_table.as_ref()
+    }
+
     pub fn stats(&self) -> &Arc<RelayStats> {
         &self.shared.stats
     }
@@ -373,6 +420,9 @@ impl RelayServer {
         self.shared.shutdown.store(true, Ordering::Release);
         self.shared.shutdown_notify.notify_waiters();
         self.shared.registry.shutdown_all();
+        if let Some(udp) = self.udp_relay.take() {
+            udp.shutdown();
+        }
         if let Some(qad) = self.qad.take() {
             qad.shutdown().await;
         }
@@ -539,6 +589,124 @@ async fn handle_connection(
             }
         }
 
+        if (head.method == "POST" || head.method == "DELETE")
+            && (head.path == "/udp/session" || head.path.starts_with("/udp/session?"))
+        {
+            let authorized = match shared.config.udp_control_token.as_deref() {
+                None | Some("") => true,
+                Some(expected) => head
+                    .header("authorization")
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .is_some_and(|tok| tok == expected),
+            };
+            if !authorized {
+                let body = br#"{"error":"unauthorized"}"#;
+                let len_str = body.len().to_string();
+                ws::write_http_response(
+                    &mut stream,
+                    "401 Unauthorized",
+                    &[
+                        ("Content-Type", "application/json"),
+                        ("Content-Length", &len_str),
+                        ("Connection", "close"),
+                    ],
+                    body,
+                    true,
+                )
+                .await?;
+                return Ok(());
+            }
+            let Some(table) = shared.udp_relay_table.as_ref() else {
+                let body = br#"{"error":"udp_relay_disabled"}"#;
+                let len_str = body.len().to_string();
+                ws::write_http_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    &[
+                        ("Content-Type", "application/json"),
+                        ("Content-Length", &len_str),
+                        ("Connection", "close"),
+                    ],
+                    body,
+                    true,
+                )
+                .await?;
+                return Ok(());
+            };
+            let query_id = head
+                .path
+                .split_once('?')
+                .and_then(|(_, q)| q.split('&').find_map(|kv| kv.strip_prefix("id=")))
+                .and_then(|v| v.parse::<u64>().ok());
+            if head.method == "DELETE" {
+                let removed = query_id.is_some_and(|id| table.remove_session(id));
+                let body = format!(r#"{{"removed":{removed}}}"#);
+                let len_str = body.len().to_string();
+                ws::write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    &[
+                        ("Content-Type", "application/json"),
+                        ("Content-Length", &len_str),
+                        ("Connection", if close_after { "close" } else { "keep-alive" }),
+                    ],
+                    body.as_bytes(),
+                    true,
+                )
+                .await?;
+            } else if let Some(id) = query_id {
+                let renewed = table.renew_session(id, None);
+                let body = format!(r#"{{"renewed":{renewed}}}"#);
+                let len_str = body.len().to_string();
+                ws::write_http_response(
+                    &mut stream,
+                    if renewed { "200 OK" } else { "404 Not Found" },
+                    &[
+                        ("Content-Type", "application/json"),
+                        ("Content-Length", &len_str),
+                        ("Connection", if close_after { "close" } else { "keep-alive" }),
+                    ],
+                    body.as_bytes(),
+                    true,
+                )
+                .await?;
+            } else {
+                let pair = table.allocate_session_pair(None, None);
+                let mut secret_hex = String::with_capacity(32);
+                for b in pair.secret {
+                    use std::fmt::Write;
+                    let _ = write!(&mut secret_hex, "{b:02x}");
+                }
+                let udp_port = shared.udp_relay_port.unwrap_or(0);
+                let body = format!(
+                    r#"{{"session_a_to_b":"{}","session_b_to_a":"{}","secret_hex":"{}","ttl_secs":{},"udp_port":{},"header_len":{}}}"#,
+                    pair.session_a_to_b,
+                    pair.session_b_to_a,
+                    secret_hex,
+                    pair.ttl_secs,
+                    udp_port,
+                    udp_relay::UDP_RELAY_HEADER_LEN,
+                );
+                let len_str = body.len().to_string();
+                ws::write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    &[
+                        ("Content-Type", "application/json"),
+                        ("Content-Length", &len_str),
+                        ("Connection", if close_after { "close" } else { "keep-alive" }),
+                    ],
+                    body.as_bytes(),
+                    true,
+                )
+                .await?;
+            }
+            if close_after {
+                return Ok(());
+            }
+            continue;
+        }
+
         if is_get || is_head {
             match head.path.as_str() {
                 "/ping" => {
@@ -581,8 +749,25 @@ async fn handle_connection(
                         .qad_cert_blake3
                         .as_deref()
                         .map_or_else(|| "null".to_string(), |h| format!("\"{h}\""));
+                    let udp_port_json = shared
+                        .udp_relay_port
+                        .map_or_else(|| "null".to_string(), |p| p.to_string());
+                    let (udp_sessions, udp_pkts, udp_bytes, udp_drop_auth, udp_drop_replay, udp_drop_rate) =
+                        if let Some(t) = shared.udp_relay_table.as_ref() {
+                            let st = t.stats();
+                            (
+                                st.active_sessions.load(Ordering::Relaxed),
+                                st.packets_forwarded.load(Ordering::Relaxed),
+                                st.bytes_forwarded.load(Ordering::Relaxed),
+                                st.packets_dropped_auth.load(Ordering::Relaxed),
+                                st.packets_dropped_replay.load(Ordering::Relaxed),
+                                st.packets_dropped_ratelimit.load(Ordering::Relaxed),
+                            )
+                        } else {
+                            (0, 0, 0, 0, 0, 0)
+                        };
                     let body = format!(
-                        "{{\"status\":\"ok\",\"mode\":\"zero-copy-passthrough\",\"active_clients\":{},\"packets_forwarded\":{},\"bytes_forwarded\":{},\"packets_dropped\":{},\"qad_connections\":{},\"qad_port\":{},\"qad_cert_blake3\":{}}}",
+                        "{{\"status\":\"ok\",\"mode\":\"zero-copy-passthrough\",\"active_clients\":{},\"packets_forwarded\":{},\"bytes_forwarded\":{},\"packets_dropped\":{},\"qad_connections\":{},\"qad_port\":{},\"qad_cert_blake3\":{},\"udp_relay_port\":{},\"udp_workers\":{},\"udp_active_sessions\":{},\"udp_packets_forwarded\":{},\"udp_bytes_forwarded\":{},\"udp_dropped_auth\":{},\"udp_dropped_replay\":{},\"udp_dropped_ratelimit\":{}}}",
                         shared.stats.active_clients.load(Ordering::Relaxed),
                         shared.stats.packets_forwarded.load(Ordering::Relaxed),
                         shared.stats.bytes_forwarded.load(Ordering::Relaxed),
@@ -590,6 +775,14 @@ async fn handle_connection(
                         shared.stats.qad_connections.load(Ordering::Relaxed),
                         qad_port_json,
                         qad_cert_json,
+                        udp_port_json,
+                        shared.udp_relay_workers,
+                        udp_sessions,
+                        udp_pkts,
+                        udp_bytes,
+                        udp_drop_auth,
+                        udp_drop_replay,
+                        udp_drop_rate,
                     );
                     let len_str = body.len().to_string();
                     ws::write_http_response(
