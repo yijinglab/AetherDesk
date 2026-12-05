@@ -2149,13 +2149,29 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.repeat {
+                // Only suppress OS key-repeat for pure modifier keys; forward repeat presses for
+                // arrows, Backspace, Delete, and normal keys because Win32 SendInput on the Host
+                // does not generate hardware typematic auto-repeat.
+                let is_modifier_key = matches!(
+                    event.physical_key,
+                    PhysicalKey::Code(
+                        KeyCode::ControlLeft
+                            | KeyCode::ControlRight
+                            | KeyCode::ShiftLeft
+                            | KeyCode::ShiftRight
+                            | KeyCode::AltLeft
+                            | KeyCode::AltRight
+                            | KeyCode::SuperLeft
+                            | KeyCode::SuperRight
+                    )
+                );
+                if event.repeat && is_modifier_key {
                     return;
                 }
                 // Local viewport hotkeys: Ctrl+Alt+S (scale), Ctrl+Alt+R (resolution),
                 // Ctrl+Alt+F (fullscreen), Ctrl+Alt+M / 1..9 (monitor), Ctrl+Alt+A (mute audio),
                 // Ctrl+Alt+Shift+Z (relative mouse lock).
-                if event.state == ElementState::Pressed
+                if !event.repeat && event.state == ElementState::Pressed
                     && self.modifiers.control_key()
                     && self.modifiers.alt_key()
                 {
@@ -2487,9 +2503,39 @@ mod win_ll_hook {
         fn CallNextHookEx(hhk: isize, n_code: i32, w_param: usize, l_param: isize) -> isize;
     }
 
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+    }
+
     static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
     static FOCUSED: AtomicBool = AtomicBool::new(false);
+    static LWIN_HELD: AtomicBool = AtomicBool::new(false);
+    static RWIN_HELD: AtomicBool = AtomicBool::new(false);
     static INPUT_TX: OnceLock<Mutex<Option<UnboundedSender<InputEvent>>>> = OnceLock::new();
+
+    fn send_win_key(scan_code: u16, pressed: bool) {
+        if let Some(cell) = INPUT_TX.get() {
+            if let Ok(guard) = cell.lock() {
+                if let Some(tx) = guard.as_ref() {
+                    let _ = tx.send(InputEvent::KeyScanCode {
+                        scan_code,
+                        extended: true,
+                        pressed,
+                    });
+                }
+            }
+        }
+    }
+
+    fn release_held_win_keys() {
+        if LWIN_HELD.swap(false, Ordering::Relaxed) {
+            send_win_key(0x5B, false);
+        }
+        if RWIN_HELD.swap(false, Ordering::Relaxed) {
+            send_win_key(0x5C, false);
+        }
+    }
 
     unsafe extern "system" fn ll_kbd_proc(code: i32, w_param: usize, l_param: isize) -> isize {
         if code >= 0 && FOCUSED.load(Ordering::Relaxed) && l_param != 0 {
@@ -2498,17 +2544,19 @@ mod win_ll_hook {
                 let pressed = matches!(w_param, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let released = matches!(w_param, WM_KEYUP | WM_SYSKEYUP);
                 if pressed || released {
-                    let scan_code = if kb.vk_code == VK_LWIN { 0x5B } else { 0x5C };
-                    if let Some(cell) = INPUT_TX.get() {
-                        if let Ok(guard) = cell.lock() {
-                            if let Some(tx) = guard.as_ref() {
-                                let _ = tx.send(InputEvent::KeyScanCode {
-                                    scan_code,
-                                    extended: true,
-                                    pressed,
-                                });
-                            }
+                    let (scan_code, held_flag) = if kb.vk_code == VK_LWIN {
+                        (0x5B, &LWIN_HELD)
+                    } else {
+                        (0x5C, &RWIN_HELD)
+                    };
+                    if pressed {
+                        // Ignore typematic repeats while Win is held for Win+R / Win+E / Win+D.
+                        if !held_flag.swap(true, Ordering::Relaxed) {
+                            send_win_key(scan_code, true);
                         }
+                    } else {
+                        held_flag.store(false, Ordering::Relaxed);
+                        send_win_key(scan_code, false);
                     }
                     // Suppress local Start Menu while Viewer window is focused.
                     return 1;
@@ -2526,7 +2574,8 @@ mod win_ll_hook {
         FOCUSED.store(true, Ordering::Relaxed);
         if HOOK_HANDLE.load(Ordering::Relaxed) == 0 {
             unsafe {
-                let h = SetWindowsHookExW(WH_KEYBOARD_LL, ll_kbd_proc, 0, 0);
+                let hmod = GetModuleHandleW(std::ptr::null());
+                let h = SetWindowsHookExW(WH_KEYBOARD_LL, ll_kbd_proc, hmod, 0);
                 if h != 0 {
                     HOOK_HANDLE.store(h, Ordering::Relaxed);
                 }
@@ -2536,10 +2585,14 @@ mod win_ll_hook {
 
     pub fn set_focused(focused: bool) {
         FOCUSED.store(focused, Ordering::Relaxed);
+        if !focused {
+            release_held_win_keys();
+        }
     }
 
     pub fn uninstall() {
         FOCUSED.store(false, Ordering::Relaxed);
+        release_held_win_keys();
         let h = HOOK_HANDLE.swap(0, Ordering::Relaxed);
         if h != 0 {
             unsafe {

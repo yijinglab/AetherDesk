@@ -476,15 +476,21 @@ mod win_imp {
             } => {
                 let sc = scan_code & 0xFF;
                 let is_ext = extended || matches!(sc, 0x5B | 0x5C | 0x5D);
-                let mut flags = KEYEVENTF_SCANCODE;
+                let is_win_key = is_ext && matches!(sc, 0x5B | 0x5C);
+                // Per Win32 KEYBDINPUT docs, Windows IGNORES `wVk` whenever `KEYEVENTF_SCANCODE`
+                // is set. Explorer Start Menu & Win+* hotkeys on Windows 10/11 require virtual-key
+                // injection (`wVk = VK_LWIN/VK_RWIN` WITHOUT `KEYEVENTF_SCANCODE`).
+                let mut flags = if is_win_key {
+                    KEYBD_EVENT_FLAGS(0)
+                } else {
+                    KEYEVENTF_SCANCODE
+                };
                 if is_ext {
                     flags |= KEYEVENTF_EXTENDEDKEY;
                 }
                 if !pressed {
                     flags |= KEYEVENTF_KEYUP;
                 }
-                // Windows 10/11 Explorer requires wVk = VK_LWIN / VK_RWIN alongside
-                // KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY to reliably open Start Menu & Win+*.
                 let final_vk = if is_ext && sc == 0x5B {
                     VK_LWIN
                 } else if is_ext && sc == 0x5C {
@@ -538,7 +544,8 @@ mod win_imp {
             let scan_code = vsc_ex & 0xFF;
             let has_e0_prefix = (vsc_ex & 0xFF00) == 0xE000 || is_extended_vk(vk);
 
-            let mut flags = if scan_code != 0 {
+            let is_win_key = vk == VK_LWIN.0 || vk == VK_RWIN.0;
+            let mut flags = if scan_code != 0 && !is_win_key {
                 KEYEVENTF_SCANCODE
             } else {
                 KEYBD_EVENT_FLAGS(0)
