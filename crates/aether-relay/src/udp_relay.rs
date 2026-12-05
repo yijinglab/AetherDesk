@@ -890,7 +890,7 @@ mod linux_io {
                     fd,
                     rx_msgs.as_mut_ptr(),
                     BATCH_SIZE as libc::c_uint,
-                    libc::MSG_WAITFORONE,
+                    libc::MSG_WAITFORONE as _,
                     &mut ts,
                 )
             };
@@ -929,7 +929,7 @@ mod linux_io {
                             fd,
                             tx_msgs[sent..].as_mut_ptr(),
                             (tx_count - sent) as libc::c_uint,
-                            libc::MSG_DONTWAIT,
+                            libc::MSG_DONTWAIT as _,
                         )
                     };
                     if rc <= 0 {
