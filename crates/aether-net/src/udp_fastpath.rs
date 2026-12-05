@@ -30,6 +30,15 @@ use tokio::{
 use url::Url;
 
 pub const UDP_RELAY_HEADER_LEN: usize = 24;
+
+/// Generates a fresh 256-bit CSPRNG end-to-end encryption key (never shared with the relay server).
+pub fn generate_e2ee_key() -> [u8; 32] {
+    use rand::{rngs::OsRng, RngCore};
+    let mut key = [0u8; 32];
+    OsRng.fill_bytes(&mut key);
+    key
+}
+
 const E2EE_TAG_LEN: usize = 16;
 const MAC_PAYLOAD_PREFIX_LEN: usize = 16;
 /// Internal keepalive/punch frame tag (never delivered to upper media layers).

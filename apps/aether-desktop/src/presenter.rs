@@ -229,11 +229,7 @@ pub async fn serve_authenticated_peer(
                     return;
                 }
             };
-            let mut key_seed = [0u8; 32];
-            key_seed[0..8].copy_from_slice(&alloc.session_a_to_b.to_le_bytes());
-            key_seed[8..16].copy_from_slice(&alloc.session_b_to_a.to_le_bytes());
-            key_seed[16..32].copy_from_slice(&alloc.relay_secret);
-            let e2ee_key = *blake3::hash(&key_seed).as_bytes();
+            let e2ee_key = aether_net::udp_fastpath::generate_e2ee_key();
 
             let fp = match aether_net::udp_fastpath::UdpFastPath::bind(
                 alloc.relay_udp_addr,
