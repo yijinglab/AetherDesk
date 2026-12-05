@@ -406,12 +406,15 @@ pub async fn serve_authenticated_peer(
                     max_width,
                     max_height,
                 } => {
-                    tracing::info!("viewer requested stream size up to {max_width}x{max_height}");
+                    let (cw, ch) = clamp_to_4k_aspect(max_width, max_height);
+                    tracing::info!(
+                        "viewer requested stream size up to {max_width}x{max_height} (clamped {cw}x{ch})"
+                    );
                     let mut g = cfg_ctrl.lock();
-                    g.max_output = (max_width.max(2), max_height.max(2));
+                    g.max_output = (cw, ch);
                     if max_width < 65_535 && max_height < 65_535 {
                         let hz = u32::from(g.decision.max_fps).max(60);
-                        g.pending_vdd_mode = Some(VddResolution::clamped(max_width, max_height, hz));
+                        g.pending_vdd_mode = Some(VddResolution::clamped(cw, ch, hz));
                     }
                 }
                 ControlMessage::SetVirtualDisplayMode {
@@ -419,8 +422,11 @@ pub async fn serve_authenticated_peer(
                     height,
                     refresh_hz,
                 } => {
-                    let mode = VddResolution::clamped(width, height, u32::from(refresh_hz));
-                    tracing::info!("viewer requested virtual display mode {mode}");
+                    let (cw, ch) = clamp_to_4k_aspect(width, height);
+                    let mode = VddResolution::clamped(cw, ch, u32::from(refresh_hz));
+                    tracing::info!(
+                        "viewer requested virtual display mode {width}x{height}@{refresh_hz}Hz -> {mode}"
+                    );
                     cfg_ctrl.lock().pending_vdd_mode = Some(mode);
                 }
                 ControlMessage::SetVirtualDisplayDpi { dpi_percent } => {
@@ -738,6 +744,8 @@ pub async fn serve_authenticated_peer(
         };
         mon_cap.store(initial_monitor_idx, Ordering::Relaxed);
         let mut last_applied_vdd_mode: Option<VddResolution> = None;
+        let mut last_reacquire_gen = capturer.reacquire_generation();
+        let mut reacquire_settle_until: Option<Instant> = None;
         let mut last_published_rect = capturer.desktop_rect();
         *rect_cap.lock() = Some(last_published_rect);
         let mut cursor_pos_seq: u32 = 0;
@@ -862,6 +870,14 @@ pub async fn serve_authenticated_peer(
                 }
             };
 
+            let cur_reacquire_gen = capturer.reacquire_generation();
+            if cur_reacquire_gen != last_reacquire_gen {
+                last_reacquire_gen = cur_reacquire_gen;
+                // Every DXGI output duplication re-acquire (resolution switch / UAC / flicker)
+                // must force a fresh IDR + VPS/SPS/PPS and allow 80 ms for mode-switch settling.
+                cfg_cap.lock().force_keyframe = true;
+                reacquire_settle_until = Some(Instant::now() + Duration::from_millis(80));
+            }
             let cur_rect = capturer.desktop_rect();
             if cur_rect != last_published_rect {
                 last_published_rect = cur_rect;
@@ -914,6 +930,19 @@ pub async fn serve_authenticated_peer(
             }
 
             if let Some(desktop) = tick.frame {
+                // Skip transient 640x480 safe-mode frames during VDD mode-switch settle period
+                // so the encoder does not thrash/corrupt while the virtual display stabilizes.
+                let is_transient_vga = desktop.width == 640
+                    && desktop.height == 480
+                    && last_applied_vdd_mode.is_some_and(|m| m.width >= 1024);
+                let settling = reacquire_settle_until
+                    .is_some_and(|until| Instant::now() < until);
+                if is_transient_vga && settling {
+                    continue;
+                }
+                if !settling {
+                    reacquire_settle_until = None;
+                }
                 slot_producer.store(desktop);
             }
         }
@@ -1555,4 +1584,23 @@ pub async fn serve_authenticated_peer(
     })
     .await;
     Ok(())
+}
+
+/// Clamps a requested stream/virtual-display resolution proportionally into `3840x2160`
+/// (even-aligned) so HiDPI requests like `4096x2304` map directly to built-in `3840x2160`
+/// without triggering a 6-second VDD driver reload or exceeding hardware encoder limits.
+fn clamp_to_4k_aspect(width: u32, height: u32) -> (u32, u32) {
+    const MAX_W: u32 = 3840;
+    const MAX_H: u32 = 2160;
+    let w = width.max(2);
+    let h = height.max(2);
+    if w <= MAX_W && h <= MAX_H {
+        return ((w & !1).max(2), (h & !1).max(2));
+    }
+    let scale_w = MAX_W as f64 / w as f64;
+    let scale_h = MAX_H as f64 / h as f64;
+    let scale = scale_w.min(scale_h);
+    let cw = (((w as f64 * scale).round() as u32) & !1).clamp(2, MAX_W);
+    let ch = (((h as f64 * scale).round() as u32) & !1).clamp(2, MAX_H);
+    (cw, ch)
 }

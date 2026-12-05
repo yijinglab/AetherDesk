@@ -188,6 +188,7 @@ pub struct DxgiCapturer {
     pointer_buf: Vec<u8>,
     last_hotspot: (i32, i32),
     consecutive_reacquires: u32,
+    reacquire_generation: u64,
 }
 
 impl DxgiCapturer {
@@ -214,6 +215,7 @@ impl DxgiCapturer {
             pointer_buf: Vec::with_capacity(16 * 1024),
             last_hotspot: (0, 0),
             consecutive_reacquires: 0,
+            reacquire_generation: 0,
         })
     }
 
@@ -223,6 +225,10 @@ impl DxgiCapturer {
 
     pub fn desktop_rect(&self) -> (i32, i32, i32, i32) {
         self.desktop_rect
+    }
+
+    pub fn reacquire_generation(&self) -> u64 {
+        self.reacquire_generation
     }
 
     unsafe fn find_monitor_output(
@@ -447,6 +453,7 @@ impl DxgiCapturer {
                     self.height = h;
                     self.desktop_rect = desktop_rect;
                     self.dupl = Some(dupl);
+                    self.reacquire_generation = self.reacquire_generation.saturating_add(1);
                     tracing::info!(
                         "DXGI output duplication re-acquired on existing D3D11Device ({w}x{h})"
                     );
@@ -494,6 +501,7 @@ impl DxgiCapturer {
                 self.width = width;
                 self.height = height;
                 self.desktop_rect = desktop_rect;
+                self.reacquire_generation = self.reacquire_generation.saturating_add(1);
                 Ok(())
             }
             Err(err) => {

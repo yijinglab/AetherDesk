@@ -103,6 +103,17 @@ impl DesktopCapturer {
         }
     }
 
+    pub fn reacquire_generation(&self) -> u64 {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.reacquire_generation()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0
+        }
+    }
+
     /// Returns the actual number of DXGI display outputs (`0` on a headless host with no monitor).
     pub fn physical_monitor_count() -> u8 {
         #[cfg(target_os = "windows")]

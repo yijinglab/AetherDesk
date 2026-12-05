@@ -147,6 +147,7 @@ pub struct AmfEncoder {
     label: String,
     frames_submitted: u64,
     frames_emitted: u64,
+    last_emitted_at: Instant,
     qp_cap_released: bool,
     applied_bitrate_bps: u64,
     last_rate_update: Instant,
@@ -252,6 +253,7 @@ impl AmfEncoder {
                 label: format!("AMD AMF Direct (VRAM zero-copy, {} ULL async)", codec.label()),
                 frames_submitted: 0,
                 frames_emitted: 0,
+                last_emitted_at: Instant::now(),
                 qp_cap_released: false,
                 applied_bitrate_bps: 0,
                 last_rate_update: Instant::now(),
@@ -526,6 +528,7 @@ impl AmfEncoder {
         // 2. Prevents 15-frame (250-500 ms) input queue buildup that causes sluggish window drag,
         // 3. Prevents AMF_INPUT_FULL (25) and guarantees NV12 ring textures (8 slots) never collide.
         const MAX_IN_FLIGHT: u64 = 2;
+        let mut effective_force_idr = force_idr;
         if self.frames_submitted.saturating_sub(self.frames_emitted) >= MAX_IN_FLIGHT {
             if let Some(pkt) = self.try_recv_encoded()? {
                 return Ok(Some(pkt));
@@ -534,16 +537,34 @@ impl AmfEncoder {
                 match rx.recv_timeout(Duration::from_millis(4)) {
                     Ok(Ok(pkt)) => {
                         self.frames_emitted = self.frames_emitted.saturating_add(1);
+                        self.last_emitted_at = Instant::now();
                         return Ok(Some(pkt));
                     }
                     Ok(Err(err)) => return Err(err),
                     Err(mpsc::RecvTimeoutError::Timeout)
                     | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        return Ok(None);
+                        // Watchdog: if AMF silently dropped a frame during a DXGI ACCESS_LOST
+                        // mode-switch flicker (>120ms with no output), release 1 in-flight slot
+                        // and force a clean IDR so the pipeline can never permanently deadlock.
+                        if self.last_emitted_at.elapsed() >= Duration::from_millis(120) {
+                            tracing::warn!(
+                                "AMF {} in_flight watchdog reset after {}ms (submitted={}, emitted={}); forcing IDR",
+                                self.codec.label(),
+                                self.last_emitted_at.elapsed().as_millis(),
+                                self.frames_submitted,
+                                self.frames_emitted,
+                            );
+                            self.frames_emitted = self.frames_submitted.saturating_sub(1);
+                            self.last_emitted_at = Instant::now();
+                            effective_force_idr = true;
+                        } else {
+                            return Ok(None);
+                        }
                     }
                 }
+            } else {
+                return Ok(None);
             }
-            return Ok(None);
         }
 
         let submit_tex = self.open_for_encode_device(texture)?;
@@ -559,7 +580,7 @@ impl AmfEncoder {
                 return Err(format!("AMF CreateSurfaceFromDX11Native failed: {rc}"));
             }
 
-            if force_idr {
+            if effective_force_idr {
                 match self.codec {
                     VideoCodec::Hevc => {
                         set_surface_prop(
@@ -654,6 +675,7 @@ impl AmfEncoder {
         match rx.try_recv() {
             Ok(Ok(pkt)) => {
                 self.frames_emitted = self.frames_emitted.saturating_add(1);
+                self.last_emitted_at = Instant::now();
                 Ok(Some(pkt))
             }
             Ok(Err(err)) => Err(err),
