@@ -1,12 +1,14 @@
 # deploy/docker-compose.xdp.yml
-# 使用 --network=host + 最小化 eBPF 权限（BPF/NET_ADMIN/PERFMON/SYS_RESOURCE）运行 XDP 零拷贝中继。
-# 启动命令（在仓库根目录执行）：
+# 使用 alpine:3.20 单文件预编译镜像 + --network=host + 最小化 eBPF 权限运行 XDP 零拷贝中继（无需服务器编译）。
+# 启动命令（在仓库根目录或 deploy 目录均可）：
 #   docker compose -f deploy/docker-compose.xdp.yml up -d --build
 services:
   aether-relay-xdp:
     build:
-      context: ..
-      dockerfile: deploy/Dockerfile.relay.xdp
+      context: .
+      dockerfile: Dockerfile.relay.xdp
+      args:
+        RELAY_XDP_BINARY_URL: "${RELAY_XDP_BINARY_URL:-https://github.com/yijinglab/AetherDesk/releases/download/m1-latest/aether-relay-xdp-linux-x64}"
     image: aether-relay:xdp
     container_name: aether-relay
     network_mode: host
