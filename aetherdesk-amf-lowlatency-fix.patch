@@ -1,0 +1,207 @@
+diff --git a/crates/aether-codec/src/amf.rs b/crates/aether-codec/src/amf.rs
+index 7f72c0c..c83a994 100644
+--- a/crates/aether-codec/src/amf.rs
++++ b/crates/aether-codec/src/amf.rs
+@@ -182,11 +182,38 @@ impl AmfEncoder {
+                     "HevcQualityPreset",
+                     AMFVariantStruct::from_i64(10),
+                 );
+-                // RateControlMethod: 2 = PEAK_CONSTRAINED_VBR
++                // Enable internal zero-buffer low-latency mode & disable all lookahead pre-analysis.
++                set_prop(
++                    self.encoder,
++                    "LowLatencyInternal",
++                    AMFVariantStruct::from_bool(true),
++                );
++                set_prop(
++                    self.encoder,
++                    "HevcEnablePreAnalysis",
++                    AMFVariantStruct::from_bool(false),
++                );
++                set_prop(
++                    self.encoder,
++                    "HevcRateControlPreAnalysisEnable",
++                    AMFVariantStruct::from_bool(false),
++                );
++                set_prop(
++                    self.encoder,
++                    "HevcRateControlSkipFrameEnable",
++                    AMFVariantStruct::from_bool(false),
++                );
++                // Native GPU fence wait (8 ms) instead of 80 ms CPU sleep polling.
++                set_prop(
++                    self.encoder,
++                    "HevcQueryTimeout",
++                    AMFVariantStruct::from_i64(8),
++                );
++                // RateControlMethod: 1 = LATENCY_CONSTRAINED_VBR (zero lookahead buffering on VCE/VCN)
+                 set_prop(
+                     self.encoder,
+                     "HevcRateControlMethod",
+-                    AMFVariantStruct::from_i64(2),
++                    AMFVariantStruct::from_i64(1),
+                 );
+                 set_prop(
+                     self.encoder,
+@@ -231,11 +258,36 @@ impl AmfEncoder {
+                 set_prop(self.encoder, "Usage", AMFVariantStruct::from_i64(1));
+                 // QualityPreset: 1 = SPEED
+                 set_prop(self.encoder, "QualityPreset", AMFVariantStruct::from_i64(1));
+-                // RateControlMethod: 2 = PEAK_CONSTRAINED_VBR
++                set_prop(
++                    self.encoder,
++                    "LowLatencyInternal",
++                    AMFVariantStruct::from_bool(true),
++                );
++                set_prop(
++                    self.encoder,
++                    "EnablePreAnalysis",
++                    AMFVariantStruct::from_bool(false),
++                );
++                set_prop(
++                    self.encoder,
++                    "RateControlPreanalysisEnable",
++                    AMFVariantStruct::from_i64(0),
++                );
++                set_prop(
++                    self.encoder,
++                    "RateControlSkipFrameEnable",
++                    AMFVariantStruct::from_bool(false),
++                );
++                set_prop(
++                    self.encoder,
++                    "QueryTimeout",
++                    AMFVariantStruct::from_i64(8),
++                );
++                // RateControlMethod: 1 = LATENCY_CONSTRAINED_VBR
+                 set_prop(
+                     self.encoder,
+                     "RateControlMethod",
+-                    AMFVariantStruct::from_i64(2),
++                    AMFVariantStruct::from_i64(1),
+                 );
+                 set_prop(
+                     self.encoder,
+@@ -371,8 +423,14 @@ impl AmfEncoder {
+                 }
+             }
+ 
+-            // Submit surface (retry briefly if input queue is full).
+-            let submit_deadline = Instant::now() + Duration::from_millis(40);
++            // Flush D3D11 CSC work immediately so the GPU encoder starts without batch delay.
++            if let Ok(ctx) = self._d3d_device.GetImmediateContext() {
++                ctx.Flush();
++            }
++
++            // Submit surface; if the encoder input queue is full, drain one completed output first.
++            let mut drained_before_submit: Option<(Vec<u8>, bool)> = None;
++            let submit_deadline = Instant::now() + Duration::from_millis(20);
+             loop {
+                 let rc = ((*(*self.encoder).pVtbl).SubmitInput)(
+                     self.encoder,
+@@ -382,6 +440,12 @@ impl AmfEncoder {
+                     break;
+                 }
+                 if rc == AMF_INPUT_FULL && Instant::now() < submit_deadline {
++                    if drained_before_submit.is_none() {
++                        if let Ok(Some(pkt)) = self.try_query_output(force_idr) {
++                            drained_before_submit = Some(pkt);
++                            continue;
++                        }
++                    }
+                     std::thread::sleep(Duration::from_millis(1));
+                     continue;
+                 }
+@@ -390,37 +454,53 @@ impl AmfEncoder {
+             }
+             let _ = ((*(*surface).pVtbl).Release)(surface);
+ 
+-            // Poll QueryOutput for the encoded Annex-B buffer.
+-            let query_deadline = Instant::now() + Duration::from_millis(80);
++            if let Some(pkt) = drained_before_submit {
++                return Ok(Some(pkt));
++            }
++
++            // Use AMF's native QueryTimeout (8 ms) plus a short 12 ms ceiling so pipelined
++            // frames never stall for 80 ms; any in-flight frame is drained via `poll_pending`.
++            let query_deadline = Instant::now() + Duration::from_millis(12);
+             loop {
+-                let mut out_data: *mut AMFData = std::ptr::null_mut();
+-                let rc = ((*(*self.encoder).pVtbl).QueryOutput)(self.encoder, &mut out_data);
+-                if rc == AMF_OK && !out_data.is_null() {
+-                    let buf = out_data as *mut AMFBuffer;
+-                    let size = ((*(*buf).pVtbl).GetSize)(buf);
+-                    let ptr = ((*(*buf).pVtbl).GetNative)(buf) as *const u8;
+-                    let mut payload = Vec::new();
+-                    if !ptr.is_null() && size > 0 {
+-                        payload.extend_from_slice(std::slice::from_raw_parts(ptr, size));
++                match self.try_query_output(force_idr)? {
++                    Some(pkt) => return Ok(Some(pkt)),
++                    None if Instant::now() < query_deadline => {
++                        std::thread::sleep(Duration::from_millis(1));
+                     }
+-                    let _ = ((*(*buf).pVtbl).Release)(buf);
+-                    if payload.is_empty() {
+-                        return Ok(None);
+-                    }
+-                    let is_key = force_idr || is_annexb_keyframe(&payload, self.codec);
+-                    return Ok(Some((payload, is_key)));
++                    None => return Ok(None),
+                 }
+-                if rc == AMF_REPEAT && Instant::now() < query_deadline {
+-                    std::thread::sleep(Duration::from_millis(1));
+-                    continue;
+-                }
+-                if rc == AMF_REPEAT {
+-                    return Ok(None);
+-                }
+-                return Err(format!("AMF QueryOutput failed: {rc}"));
+             }
+         }
+     }
++
++    /// Non-blocking drain of any in-flight encoded frame from AMF's async hardware queue.
++    pub fn poll_pending(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
++        unsafe { self.try_query_output(false) }
++    }
++
++    unsafe fn try_query_output(&mut self, force_idr: bool) -> Result<Option<(Vec<u8>, bool)>, String> {
++        let mut out_data: *mut AMFData = std::ptr::null_mut();
++        let rc = ((*(*self.encoder).pVtbl).QueryOutput)(self.encoder, &mut out_data);
++        if rc == AMF_OK && !out_data.is_null() {
++            let buf = out_data as *mut AMFBuffer;
++            let size = ((*(*buf).pVtbl).GetSize)(buf);
++            let ptr = ((*(*buf).pVtbl).GetNative)(buf) as *const u8;
++            let mut payload = Vec::new();
++            if !ptr.is_null() && size > 0 {
++                payload.extend_from_slice(std::slice::from_raw_parts(ptr, size));
++            }
++            let _ = ((*(*buf).pVtbl).Release)(buf);
++            if payload.is_empty() {
++                return Ok(None);
++            }
++            let is_key = force_idr || is_annexb_keyframe(&payload, self.codec);
++            return Ok(Some((payload, is_key)));
++        }
++        if rc == AMF_REPEAT {
++            return Ok(None);
++        }
++        Err(format!("AMF QueryOutput failed: {rc}"))
++    }
+ }
+ 
+ /// Direct AMD AMF (`amfrt64.dll`) hardware H.265/H.264 decoder (works without MS Store HEVC extension).
+diff --git a/crates/aether-codec/src/lib.rs b/crates/aether-codec/src/lib.rs
+index 838dc31..84df25f 100644
+--- a/crates/aether-codec/src/lib.rs
++++ b/crates/aether-codec/src/lib.rs
+@@ -273,7 +273,8 @@ impl HwEncoder {
+ 
+     fn poll_pending(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
+         match self {
+-            Self::Nvenc(_) | Self::Amf(_) => Ok(None),
++            Self::Nvenc(_) => Ok(None),
++            Self::Amf(a) => a.poll_pending(),
+             Self::Mf(m) => m.poll_pending(),
+         }
+     }

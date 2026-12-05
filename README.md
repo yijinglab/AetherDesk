@@ -1,6 +1,6 @@
 # AetherDesk
 
-基于 **Rust + iroh (QUIC P2P) + Windows DXGI/D3D11 + wgpu DX12 + WASAPI/Opus** 构建的去中心化超低延迟远程桌面系统（MIT 协议开源）。
+基于 **Rust + iroh (QUIC P2P) + Windows DXGI/D3D11 + wgpu DX12 + WASAPI/Opus** 构建的超低延迟远程桌面系统。
 
 项目后续演进路线图请参阅 [ROADMAP.md](./ROADMAP.md)。
 

@@ -273,7 +273,8 @@ impl HwEncoder {
 
     fn poll_pending(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
         match self {
-            Self::Nvenc(_) | Self::Amf(_) => Ok(None),
+            Self::Nvenc(_) => Ok(None),
+            Self::Amf(a) => a.poll_pending(),
             Self::Mf(m) => m.poll_pending(),
         }
     }
