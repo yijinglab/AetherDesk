@@ -13,7 +13,7 @@ pub enum NetworkTier {
     Tier2Ipv6Direct,
     /// Tier 3: Public IPv4 STUN/QAD hole-punched P2P (<30 ms, up to 1000 Mbps).
     Tier3Ipv4P2p,
-    /// Tier 4: Self-hosted eBPF/XDP UDP fast-path relay (`3478/udp`, up to 200 Mbps).
+    /// Tier 4: Self-hosted eBPF/XDP UDP fast-path relay (`3478/udp`, up to 45 Mbps).
     Tier4XdpRelay,
     /// Tier 5: Public fallback relay (`iroh` n0 WebSocket/QUIC, capped at 15 Mbps).
     Tier5PublicRelay,
@@ -37,7 +37,7 @@ impl NetworkTier {
             Self::Tier1Lan => 1_000_000,
             Self::Tier2Ipv6Direct => 1_000_000,
             Self::Tier3Ipv4P2p => 1_000_000,
-            Self::Tier4XdpRelay => 200_000,
+            Self::Tier4XdpRelay => 45_000,
             Self::Tier5PublicRelay => 15_000,
         }
     }
@@ -956,7 +956,7 @@ mod tests {
         assert_eq!(NetworkTier::Tier1Lan.ceiling_kbps(), 1_000_000);
         assert_eq!(NetworkTier::Tier2Ipv6Direct.ceiling_kbps(), 1_000_000);
         assert_eq!(NetworkTier::Tier3Ipv4P2p.ceiling_kbps(), 1_000_000);
-        assert_eq!(NetworkTier::Tier4XdpRelay.ceiling_kbps(), 200_000);
+        assert_eq!(NetworkTier::Tier4XdpRelay.ceiling_kbps(), 45_000);
         assert_eq!(NetworkTier::Tier5PublicRelay.ceiling_kbps(), 15_000);
 
         // Tier 5 public relay must clamp auto bitrate to 15 Mbps even on clean links

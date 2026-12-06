@@ -1386,6 +1386,13 @@ pub async fn serve_authenticated_peer(
                 let sent_seq = frame_seq.saturating_sub(1);
                 let in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
                 if in_flight >= max_in_flight {
+                    if state_snap.highest_acked_seq > 0 {
+                        saturated_enc.store(true, Ordering::Relaxed);
+                        let since = *backlog_since.get_or_insert_with(Instant::now);
+                        if in_flight > max_in_flight || since.elapsed() >= aether_media::SUSTAINED_BACKLOG {
+                            sender_backlog.store(true, Ordering::Relaxed);
+                        }
+                    }
                     if state_snap.last_ack_at.elapsed() < stall_timeout {
                         maybe_send_telemetry(
                             &mut last_telemetry_at,
@@ -1718,9 +1725,6 @@ pub async fn serve_authenticated_peer(
                     if let Some(dump) = host_dump.as_mut() {
                         dump.write_packet(&encoded.payload);
                     }
-                    if encoded.is_keyframe {
-                        let _ = reliable_kf_tx.try_send((seq, ts_us, encoded.payload.clone()));
-                    }
                     let datagrams = packetize_frame_with_fec(
                         &encoded.payload,
                         1,
@@ -1745,6 +1749,12 @@ pub async fn serve_authenticated_peer(
                     } else {
                         None
                     };
+                    // Never inject 4K keyframes into the TCP 3340 QUIC control tunnel while
+                    // Tier-4 UdpFastPath (3478/udp) is active: TCP send-buffer bloat (4-8 MiB)
+                    // would otherwise stall control ACKs & Ping RTT to 1000-2000ms.
+                    if encoded.is_keyframe && active_udp_fp.is_none() {
+                        let _ = reliable_kf_tx.try_send((seq, ts_us, encoded.payload.clone()));
+                    }
                     let send_frame = |dgrams: &[bytes::Bytes]| -> bool {
                         for dgram in dgrams {
                             if let Some(ref fp) = active_udp_fp {

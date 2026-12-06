@@ -91,8 +91,10 @@ impl FrameReassembler {
         let delta = i64::from(local_now_us.wrapping_sub(capture_ts_us) as i32);
         let floor = self.one_way_floor.update(self.now_unwrapped_us, delta);
         let queuing = (delta - floor).max(0) as u32;
+        // Use EWMA instead of min() so a single small fast packet never mutes sustained
+        // bufferbloat queuing on large video frames.
         self.min_queuing_delay_us = Some(match self.min_queuing_delay_us {
-            Some(prev) => prev.min(queuing),
+            Some(prev) => (prev.saturating_mul(3).saturating_add(queuing)) / 4,
             None => queuing,
         });
     }
