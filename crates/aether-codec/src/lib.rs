@@ -1871,7 +1871,7 @@ impl ScreenEncoder {
 }
 
 /// Wraps an Annex-B H.264/HEVC access unit in the AetherDesk codec packet header.
-#[cfg(target_os = "windows")]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn wrap_h264_packet(
     width: u32,
     height: u32,
