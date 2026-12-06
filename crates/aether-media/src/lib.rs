@@ -4,7 +4,7 @@ pub mod packetizer;
 pub mod reassembler;
 pub mod windowed;
 
-pub use abr::{AbrController, AbrDecision};
+pub use abr::{AbrController, AbrDecision, NetworkTier};
 pub use budget::{send_queue_budget_bytes, MIN_SEND_QUEUE_BYTES, SUSTAINED_BACKLOG};
 pub use packetizer::{packetize_frame_with_fec, MediaError};
 pub use reassembler::{FrameReassembler, ReassembledFrame, ReceiverStatsSnapshot};

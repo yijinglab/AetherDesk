@@ -3,7 +3,7 @@ use aether_vdd::{VddController, VddResolution, VirtualDisplaySessionGuard};
 use aether_codec::{ScreenEncoder, DEFAULT_MAX_OUTPUT};
 use aether_input::{ClipboardBridge, InputInjector};
 use aether_media::{
-    packetize_frame_with_fec, AbrController, AbrDecision, DeliveryRate, WindowedMin,
+    packetize_frame_with_fec, AbrController, AbrDecision, DeliveryRate, NetworkTier, WindowedMin,
 };
 use aether_net::{HostSession, IncomingDatagram, ViewerSession};
 use aether_proto::{
@@ -25,8 +25,6 @@ use std::{
 /// Minimum and maximum unacknowledged frames in flight when computing Bandwidth-Delay Product (BDP) window.
 /// The floor must stay at 4: on a LAN the QUIC RTT is ~1-2ms, so a 2-frame window leaves no room
 /// for decode jitter and turns any single lost frame into a full pipeline stall.
-const MIN_IN_FLIGHT_FRAMES: u32 = 4;
-const MAX_IN_FLIGHT_FRAMES: u32 = 16;
 /// Standing-queue drain: when a frame's send->ACK time exceeds its 30 s floor by more than
 /// DRAIN_ENTER_US, stop sending new frames until the frames already in flight are acknowledged
 /// (the queue is then empty), and resume once the excess is below DRAIN_EXIT_US.
@@ -105,6 +103,8 @@ struct SharedEncoderState {
     pending_vdd_mode: Option<VddResolution>,
     /// Pending virtual display DPI percentage (`Some(0)` = auto, `Some(100..=400)` = manual).
     pending_vdd_dpi: Option<u16>,
+    /// Active 5-tier network path class driving ABR ceilings, BDP frame pacing & IDR boost.
+    active_tier: NetworkTier,
 }
 
 /// Capacity-1 overwrite slot decoupling DXGI screen capture from network congestion.
@@ -161,6 +161,7 @@ pub async fn serve_authenticated_peer(
             target_bitrate_kbps: 8_000,
             max_fps: 30,
             fec_redundancy_ratio: 0.08,
+            release_qp_cap: false,
         },
         yuv444: false,
         force_keyframe: true,
@@ -174,6 +175,7 @@ pub async fn serve_authenticated_peer(
         max_output: DEFAULT_MAX_OUTPUT,
         pending_vdd_mode: None,
         pending_vdd_dpi: None,
+        active_tier: NetworkTier::Tier5PublicRelay,
     }));
 
     let active_monitor = Arc::new(AtomicU32::new(0));
@@ -194,7 +196,7 @@ pub async fn serve_authenticated_peer(
         let stop_fp = Arc::new(AtomicBool::new(false));
         let stop_fp_task = stop_fp.clone();
         let handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(600)).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
             if stop_fp_task.load(Ordering::Relaxed) || conn_fp.close_reason().is_some() {
                 return;
             }
@@ -281,6 +283,11 @@ pub async fn serve_authenticated_peer(
             let mut renew_counter = 0u32;
             while !stop_fp_task.load(Ordering::Relaxed) && conn_fp.close_reason().is_none() {
                 punch_tick.tick().await;
+                if aether_net::active_path_stats(&conn_fp).is_some_and(|s| s.is_direct) {
+                    tracing::info!("P2P direct path promoted; releasing Tier-4 XDP UDP fast-path");
+                    *fp_slot.lock() = None;
+                    break;
+                }
                 let _ = fp.send_punch();
                 renew_counter = renew_counter.wrapping_add(1);
                 if renew_counter % 30 == 0 {
@@ -331,6 +338,7 @@ pub async fn serve_authenticated_peer(
     let ctrl_tx_pong = ctrl_tx.clone();
     let sent_times_ctrl = frame_sent_times.clone();
     let conn_ctrl = conn.clone();
+    let udp_fp_ctrl = udp_fastpath.clone();
     /// Estimated total bytes of video frames acknowledged while the path was actively loaded.
     /// Shared so `ctrl_task` skips feeding app-limited idle VBR rates into `AbrController`.
     let latest_sent_seq = Arc::new(AtomicU32::new(0));
@@ -381,6 +389,16 @@ pub async fn serve_authenticated_peer(
                         .filter(|&r| r > 0)
                         .unwrap_or(measured_rtt_us);
                     let is_direct = path_stats.as_ref().map(|s| s.is_direct).unwrap_or(true);
+                    let mode_label = path_stats
+                        .as_ref()
+                        .map(|s| s.mode_label)
+                        .unwrap_or("Relay");
+                    let xdp_active = udp_fp_ctrl
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|fp| fp.is_ready());
+                    let active_tier = NetworkTier::classify(is_direct, mode_label, xdp_active);
+                    abr.set_network_tier(active_tier);
                     let had_backlog = backlog_ctrl.swap(false, Ordering::Relaxed);
                     if had_backlog {
                         abr.note_sender_backlog();
@@ -406,6 +424,7 @@ pub async fn serve_authenticated_peer(
                         || saturated_ctrl.swap(false, Ordering::Relaxed)
                         || in_flight_now >= 3;
                     if let Some(kbps) = delivery.kbps(Instant::now()) {
+                        abr.note_sent_rate(kbps);
                         let target_now = cfg_ctrl.lock().decision.target_bitrate_kbps;
                         if path_loaded || kbps >= (target_now * 60 / 100) {
                             abr.note_delivery_rate(kbps);
@@ -426,6 +445,7 @@ pub async fn serve_authenticated_peer(
                     );
                     let mut guard = cfg_ctrl.lock();
                     guard.decision = decision;
+                    guard.active_tier = active_tier;
                     if measured_rtt_us > 0 {
                         guard.ack_rtt_us = if guard.ack_rtt_us == 0 {
                             measured_rtt_us
@@ -1323,11 +1343,12 @@ pub async fn serve_authenticated_peer(
                 } else if state_snap.ack_queue_us > DRAIN_ENTER_US {
                     draining = true;
                 }
+                let tier_cap = state_snap.active_tier.max_inflight_frames();
                 let max_in_flight = if draining {
                     1
                 } else {
-                    ((f32::from(state_snap.decision.max_fps.max(15)) * rtt_secs).ceil() as u32 + 2)
-                        .clamp(MIN_IN_FLIGHT_FRAMES, MAX_IN_FLIGHT_FRAMES)
+                    ((f32::from(state_snap.decision.max_fps.max(15)) * rtt_secs).ceil() as u32 + 1)
+                        .clamp(2, tier_cap)
                 };
                 // ACKs of in-flight frames legitimately take as long as the queue is deep, so the
                 // stall timeout grows with it; otherwise a deep queue would be mistaken for a dead
@@ -1348,7 +1369,7 @@ pub async fn serve_authenticated_peer(
                             host_pipeline_ewma_us,
                             &reported_backend,
                         );
-                        std::thread::sleep(Duration::from_millis(2));
+                        std::thread::sleep(Duration::from_millis(4));
                         continue;
                     }
                     // Genuine feedback stall: skip the unacknowledged frames and force one IDR so
@@ -1536,12 +1557,11 @@ pub async fn serve_authenticated_peer(
                         encoder.request_keyframe();
                     }
                     encoder.set_codec(hevc);
-                    // Sharp keyframes on direct paths; small keyframes on relay paths so an IDR
-                    // does not sit in the relay's TCP queue for hundreds of milliseconds.
-                    encoder.set_idr_boost(if direct_path { 6 } else { 2 });
-                    // Keep the sharpness floor (max QP) unless the link is persistently backed up.
-                    let qp_cap_released =
-                        qp_cap_released_until.is_some_and(|until| Instant::now() < until);
+                    // 5-tier IDR burst cap: 6x on L1 LAN, 4x on L2 IPv6, 3x on L3 P2P, 2x on L4 XDP, 1x on L5 n0.
+                    encoder.set_idr_boost(state_snap.active_tier.idr_boost());
+                    // Keep the sharpness floor (max QP) unless ABR or local backlog signals severe congestion.
+                    let qp_cap_released = state_snap.decision.release_qp_cap
+                        || qp_cap_released_until.is_some_and(|until| Instant::now() < until);
                     encoder.set_qp_cap_released(qp_cap_released);
                     encoder.set_fps(state_snap.decision.max_fps);
                     encoder.update_abr(bitrate_kbps, yuv444);

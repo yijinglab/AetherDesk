@@ -3,11 +3,86 @@ use std::time::{Duration, Instant};
 
 /// Adaptive Bitrate (ABR) & dynamic FEC controller tuned for interactive screen-content streaming
 /// (Sunshine/Moonlight-style delay-gradient bandwidth & frame-rate negotiation).
+/// Five-tier automatic network path classification driving ABR ceilings, in-flight frame windows,
+/// and keyframe burst multipliers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkTier {
+    /// Tier 1: Same-LAN mDNS/direct or overlay VPN (<1 ms, up to 1000 Mbps).
+    Tier1Lan,
+    /// Tier 2: Global public IPv6 direct P2P (<10 ms, up to 1000 Mbps).
+    Tier2Ipv6Direct,
+    /// Tier 3: Public IPv4 STUN/QAD hole-punched P2P (<30 ms, up to 1000 Mbps).
+    Tier3Ipv4P2p,
+    /// Tier 4: Self-hosted eBPF/XDP UDP fast-path relay (`3478/udp`, up to 200 Mbps).
+    Tier4XdpRelay,
+    /// Tier 5: Public fallback relay (`iroh` n0 WebSocket/QUIC, capped at 15 Mbps).
+    Tier5PublicRelay,
+}
+
+impl NetworkTier {
+    /// Classifies the active transport path into one of the five tiers.
+    pub fn classify(is_direct: bool, mode_label: &str, xdp_fastpath_active: bool) -> Self {
+        match (is_direct, mode_label, xdp_fastpath_active) {
+            (true, "LAN" | "VPN-Direct", _) => Self::Tier1Lan,
+            (true, "P2P-v6", _) => Self::Tier2Ipv6Direct,
+            (true, _, _) => Self::Tier3Ipv4P2p,
+            (false, _, true) => Self::Tier4XdpRelay,
+            (false, _, false) => Self::Tier5PublicRelay,
+        }
+    }
+
+    /// Safe physical-link ABR ceiling in kbps for this tier.
+    pub fn ceiling_kbps(self) -> u32 {
+        match self {
+            Self::Tier1Lan => 1_000_000,
+            Self::Tier2Ipv6Direct => 1_000_000,
+            Self::Tier3Ipv4P2p => 1_000_000,
+            Self::Tier4XdpRelay => 200_000,
+            Self::Tier5PublicRelay => 15_000,
+        }
+    }
+
+    /// Maximum unacknowledged in-flight frames allowed before BDP frame pacing holds capture.
+    pub fn max_inflight_frames(self) -> u32 {
+        match self {
+            Self::Tier1Lan => 2,
+            Self::Tier2Ipv6Direct => 3,
+            Self::Tier3Ipv4P2p => 3,
+            Self::Tier4XdpRelay => 4,
+            Self::Tier5PublicRelay => 3,
+        }
+    }
+
+    /// Recommended IDR burst multiplier relative to average P-frame size.
+    pub fn idr_boost(self) -> u32 {
+        match self {
+            Self::Tier1Lan => 6,
+            Self::Tier2Ipv6Direct => 4,
+            Self::Tier3Ipv4P2p => 3,
+            Self::Tier4XdpRelay => 2,
+            Self::Tier5PublicRelay => 1,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tier1Lan => "L1-LAN",
+            Self::Tier2Ipv6Direct => "L2-IPv6",
+            Self::Tier3Ipv4P2p => "L3-P2P",
+            Self::Tier4XdpRelay => "L4-XDP",
+            Self::Tier5PublicRelay => "L5-Relay",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct AbrDecision {
     pub target_bitrate_kbps: u32,
     pub max_fps: u8,
     pub fec_redundancy_ratio: f32,
+    /// True when severe congestion at low bitrate requires temporarily releasing the encoder QP
+    /// ceiling (e.g. up to QP 34) to keep latency low without triggering an IDR death spiral.
+    pub release_qp_cap: bool,
 }
 
 /// Minimum interval between consecutive ABR bitrate reductions so per-frame ACKs cannot trigger
@@ -95,6 +170,14 @@ pub struct AbrController {
     /// Set by the sender when its local QUIC datagram queue exceeded the latency budget. This is
     /// direct evidence that the path is slower than the encoder, so it backs off immediately.
     sender_backlog: bool,
+    /// Optional 5-tier network classification that dynamically clamps the ABR ceiling.
+    active_tier: Option<NetworkTier>,
+    /// EWMA-smoothed one-way queuing delay (us) to filter OS scheduling jitter.
+    smoothed_qdelay_us: u32,
+    /// Most recent observed sending/acked bitrate (kbps) used for desktop idle-freeze protection.
+    recent_sent_kbps: Option<(u32, Instant)>,
+    /// True while severe congestion at low bitrate has temporarily released the encoder QP cap.
+    congested_qp_released: bool,
 }
 
 impl AbrController {
@@ -125,6 +208,10 @@ impl AbrController {
             last_fps_down_at: None,
             congested_streak: 0,
             sender_backlog: false,
+            active_tier: None,
+            smoothed_qdelay_us: 0,
+            recent_sent_kbps: None,
+            congested_qp_released: false,
         }
     }
 
@@ -152,6 +239,9 @@ impl AbrController {
         self.last_fps_up_at = None;
         self.last_fps_down_at = None;
         self.congested_streak = 0;
+        self.smoothed_qdelay_us = 0;
+        self.recent_sent_kbps = None;
+        self.congested_qp_released = false;
     }
 
     /// Enables automatic bandwidth and/or frame-rate negotiation while keeping optional manual caps.
@@ -198,6 +288,33 @@ impl AbrController {
         self.last_fps_up_at = None;
         self.last_fps_down_at = None;
         self.congested_streak = 0;
+        self.smoothed_qdelay_us = 0;
+        self.recent_sent_kbps = None;
+        self.congested_qp_released = false;
+    }
+
+    /// Updates the active 5-tier network path classification so ABR clamps its ceiling to the
+    /// safe physical capacity of the current tier (e.g. 12 Mbps on L5 public relay, 40 Mbps on
+    /// L4 XDP relay, 100 Mbps on L1 LAN).
+    pub fn set_network_tier(&mut self, tier: NetworkTier) {
+        self.active_tier = Some(tier);
+    }
+
+    /// Records the recent actual video send/ack throughput (kbps). When a static desktop sends
+    /// less than 25% of `current_bitrate_kbps`, ABR freezes upward probing so idle periods never
+    /// inflate target bitrate blindly.
+    pub fn note_sent_rate(&mut self, kbps: u32) {
+        self.note_sent_rate_at(Instant::now(), kbps);
+    }
+
+    pub fn note_sent_rate_at(&mut self, now: Instant, kbps: u32) {
+        self.recent_sent_kbps = Some((kbps, now));
+    }
+
+    fn fresh_sent_kbps(&self, now: Instant) -> Option<u32> {
+        self.recent_sent_kbps
+            .filter(|&(_, at)| now.saturating_duration_since(at) <= DELIVERY_RATE_MAX_AGE)
+            .map(|(kbps, _)| kbps)
     }
 
     /// Records that the sender had to hold back frames because its local send queue exceeded the
@@ -298,7 +415,9 @@ impl AbrController {
             // LAN (Wi-Fi 150Mbps links deliver ~70-90Mbps of goodput), internet P2P, then relay.
             // A relay ceiling does not depend on RTT: how much it can carry is a property of the
             // relay's bandwidth, which the delay/loss/delivery-rate loop discovers, not of distance.
-            let path_cap: u32 = if !is_direct {
+            let path_cap: u32 = if let Some(tier) = self.active_tier {
+                tier.ceiling_kbps()
+            } else if !is_direct {
                 RELAY_MAX_KBPS
             } else if is_clean_lan {
                 80_000
@@ -326,16 +445,29 @@ impl AbrController {
                 .map_or(true, |t| since(t) >= RAMP_COOLDOWN);
 
         let backlog = std::mem::take(&mut self.sender_backlog);
+        // EWMA-smoothed one-way queuing delay filters single OS scheduling spikes while still
+        // reacting rapidly to sustained bufferbloat.
+        self.smoothed_qdelay_us = if self.smoothed_qdelay_us == 0 {
+            queuing_delay_us
+        } else {
+            (self.smoothed_qdelay_us.saturating_mul(3).saturating_add(queuing_delay_us)) / 4
+        };
+        let eff_qdelay_us = queuing_delay_us.max(self.smoothed_qdelay_us);
         let severe_congestion = backlog
-            || queuing_delay_us > 25_000
-            || loss_rate_permille > 35
+            || eff_qdelay_us > 25_000
+            || loss_rate_permille >= 20
             || rtt_inflation_us > 25_000;
         let moderate_congestion =
-            queuing_delay_us > 10_000 || loss_rate_permille > 10 || rtt_inflation_us > 10_000;
+            eff_qdelay_us > 10_000 || loss_rate_permille > 10 || rtt_inflation_us > 10_000;
         let clean_link = !backlog
-            && queuing_delay_us < 4_000
-            && loss_rate_permille < 3
+            && eff_qdelay_us < 8_000
+            && loss_rate_permille <= 2
             && rtt_inflation_us < 5_000;
+        // Desktop idle-freeze guard: when actual send rate is <25% of target bitrate (e.g. reading
+        // static text at 100 kbps), freeze upward probing so ABR never blinds-ramps to 100 Mbps.
+        let idle_frozen = self
+            .fresh_sent_kbps(now)
+            .is_some_and(|sent| sent.saturating_mul(4) < self.current_bitrate_kbps);
 
         if severe_congestion || moderate_congestion {
             self.congested_streak = self.congested_streak.saturating_add(1);
@@ -395,23 +527,29 @@ impl AbrController {
                 let factor = if backlog { 0.70 } else { 0.80 };
                 self.current_bitrate_kbps = backed_off(self.current_bitrate_kbps, factor);
                 self.last_backoff_at = Some(now);
+                if self.current_bitrate_kbps <= 4_000 {
+                    self.congested_qp_released = true;
+                }
             }
         } else if moderate_congestion {
             if can_backoff && backoff_confirmed {
-                self.current_bitrate_kbps = backed_off(self.current_bitrate_kbps, 0.90);
+                self.current_bitrate_kbps = backed_off(self.current_bitrate_kbps, 0.88);
                 self.last_backoff_at = Some(now);
             }
-        } else if clean_link && can_ramp {
+        } else if clean_link && can_ramp && !idle_frozen {
             // Ramp faster while far below the path ceiling so a fresh session reaches full quality
             // in ~3-4s instead of ~15s, then slow down near the ceiling to avoid overshoot.
             let factor = if self.current_bitrate_kbps.saturating_mul(2) < effective_max_bitrate {
                 1.30
             } else {
-                1.12
+                1.10
             };
             self.current_bitrate_kbps =
                 ((self.current_bitrate_kbps as f32 * factor) as u32 + 400).min(effective_max_bitrate);
             self.last_ramp_at = Some(now);
+            if self.current_bitrate_kbps >= 6_000 {
+                self.congested_qp_released = false;
+            }
         }
 
         if lan_floor_applies && self.current_bitrate_kbps < lan_floor_kbps {
@@ -423,7 +561,7 @@ impl AbrController {
 
         // 2. Dynamic FEC redundancy scaling. Direct links get a 15% floor (Wi-Fi bursts and
         //    1Gbps->Wi-Fi rate steps routinely lose 2-3 adjacent shards), relay 8%.
-        let fec_floor: f32 = if is_direct { 0.15 } else { 0.08 };
+        let fec_floor: f32 = if is_direct || severe_congestion { 0.15 } else { 0.08 };
         let fec_redundancy_ratio = if loss_rate_permille <= 5 {
             fec_floor
         } else if loss_rate_permille <= 120 {
@@ -484,6 +622,7 @@ impl AbrController {
             target_bitrate_kbps: self.current_bitrate_kbps,
             max_fps,
             fec_redundancy_ratio,
+            release_qp_cap: self.congested_qp_released,
         }
     }
 }
@@ -793,5 +932,80 @@ mod tests {
             late_deep_queue * 5 <= late_samples,
             "queue sat at its cap in {late_deep_queue}/{late_samples} samples"
         );
+    }
+
+    #[test]
+    fn test_five_tier_classification_and_ceilings() {
+        assert_eq!(NetworkTier::classify(true, "LAN", false), NetworkTier::Tier1Lan);
+        assert_eq!(NetworkTier::classify(true, "VPN-Direct", false), NetworkTier::Tier1Lan);
+        assert_eq!(NetworkTier::classify(true, "P2P-v6", false), NetworkTier::Tier2Ipv6Direct);
+        assert_eq!(NetworkTier::classify(true, "P2P", false), NetworkTier::Tier3Ipv4P2p);
+        assert_eq!(NetworkTier::classify(false, "Relay", true), NetworkTier::Tier4XdpRelay);
+        assert_eq!(NetworkTier::classify(false, "Relay", false), NetworkTier::Tier5PublicRelay);
+
+        assert_eq!(NetworkTier::Tier1Lan.ceiling_kbps(), 1_000_000);
+        assert_eq!(NetworkTier::Tier2Ipv6Direct.ceiling_kbps(), 1_000_000);
+        assert_eq!(NetworkTier::Tier3Ipv4P2p.ceiling_kbps(), 1_000_000);
+        assert_eq!(NetworkTier::Tier4XdpRelay.ceiling_kbps(), 200_000);
+        assert_eq!(NetworkTier::Tier5PublicRelay.ceiling_kbps(), 15_000);
+
+        // Tier 5 public relay must clamp auto bitrate to 15 Mbps even on clean links
+        let mut abr = AbrController::new(8_000, 60);
+        abr.set_auto_negotiation(true, true, 24, 60, 1_500, 1_000_000);
+        abr.set_network_tier(NetworkTier::Tier5PublicRelay);
+        let mut t = Instant::now();
+        let mut d = abr.on_path_sample_at(t, 0, 1_000, 35_000, false);
+        for _ in 0..10 {
+            t += Duration::from_secs(2);
+            d = abr.on_path_sample_at(t, 0, 1_000, 35_000, false);
+        }
+        assert!(d.target_bitrate_kbps <= 15_000, "Tier 5 exceeded 15 Mbps: {}", d.target_bitrate_kbps);
+    }
+
+    #[test]
+    fn test_idle_freeze_prevents_blind_ramp() {
+        let mut abr = AbrController::new(10_000, 60);
+        abr.set_auto_negotiation(false, true, 24, 60, 1_500, 80_000);
+        abr.set_network_tier(NetworkTier::Tier3Ipv4P2p);
+        let t0 = Instant::now();
+        let d0 = abr.on_path_sample_at(t0, 0, 1_000, 20_000, true);
+        let start_kbps = d0.target_bitrate_kbps;
+
+        // Static desktop sending only 150 kbps (<25% of target): bitrate must stay frozen
+        let mut t = t0;
+        let mut d = d0;
+        for _ in 0..6 {
+            t += Duration::from_secs(2);
+            abr.note_sent_rate_at(t, 150);
+            d = abr.on_path_sample_at(t, 0, 1_000, 20_000, true);
+        }
+        assert_eq!(d.target_bitrate_kbps, start_kbps);
+    }
+
+    #[test]
+    fn test_severe_congestion_releases_qp_cap_and_recovers() {
+        let mut abr = AbrController::new(4_000, 60);
+        abr.set_auto_negotiation(true, true, 24, 60, 1_500, 35_000);
+        abr.set_network_tier(NetworkTier::Tier3Ipv4P2p);
+        let mut t = Instant::now();
+        let mut d = abr.on_path_sample_at(t, 0, 1_000, 20_000, true);
+        assert!(!d.release_qp_cap);
+
+        // Sustained severe congestion drives bitrate below 4 Mbps and releases QP cap
+        for _ in 0..8 {
+            t += Duration::from_millis(450);
+            abr.note_sender_backlog();
+            d = abr.on_path_sample_at(t, 30, 50_000, 80_000, true);
+        }
+        assert!(d.release_qp_cap, "expected QP cap release at {} kbps", d.target_bitrate_kbps);
+        assert!(d.fec_redundancy_ratio >= 0.15);
+
+        // Clean active link recovers above 6 Mbps and restores tight QP cap
+        for _ in 0..10 {
+            t += Duration::from_secs(2);
+            abr.note_sent_rate_at(t, d.target_bitrate_kbps);
+            d = abr.on_path_sample_at(t, 0, 1_000, 20_000, true);
+        }
+        assert!(!d.release_qp_cap, "expected QP cap restored at {} kbps", d.target_bitrate_kbps);
     }
 }

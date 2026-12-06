@@ -1,3 +1,4 @@
+pub mod lan_discovery;
 pub mod udp_fastpath;
 
 use aether_crypto::{
@@ -110,6 +111,23 @@ fn direct_path_label(sock: &SocketAddr) -> &'static str {
         IpAddr::V6(v6) if is_tailscale_v6(&v6) => "VPN-Direct",
         IpAddr::V6(v6) if is_ula_v6(&v6) || v6.is_loopback() => "LAN",
         IpAddr::V6(_) => "P2P-v6",
+    }
+}
+
+/// Returns true for publicly routable global unicast IPv6 addresses (`2000::/3`), excluding
+/// loopback, ULA (`fc00::/7`), Tailscale, and link-local (`fe80::/10`).
+pub fn is_global_v6(sock: &SocketAddr) -> bool {
+    match sock.ip() {
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !is_ula_v6(&v6)
+                && !is_tailscale_v6(&v6)
+                && (seg0 & 0xffc0) != 0xfe80
+                && (seg0 & 0xe000) == 0x2000
+        }
+        IpAddr::V4(_) => false,
     }
 }
 
@@ -720,6 +738,27 @@ async fn resolve_relay_config(url: &RelayUrl, pinned: &PinnedQadCerts) -> RelayC
     RelayConfig::new(url.clone(), None)
 }
 
+/// Fast TCP reachability probe for a configured self-hosted (Tier 4) relay URL.
+/// Returns the measured TCP connect RTT if reachable within `timeout`, or `None` if down/blocked.
+pub async fn probe_relay_reachable(relay_url: &RelayUrl, timeout: Duration) -> Option<Duration> {
+    let parsed = Url::parse(relay_url.as_str()).ok()?;
+    let host = parsed.host_str()?.trim_end_matches('.').to_string();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs_iter = tokio::time::timeout(timeout, tokio::net::lookup_host((host.as_str(), port)))
+        .await
+        .ok()?
+        .ok()?;
+    let mut addrs: Vec<SocketAddr> = addrs_iter.collect();
+    addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+    for sock in addrs.into_iter().take(2) {
+        let start = Instant::now();
+        if let Ok(Ok(_)) = tokio::time::timeout(timeout, TcpStream::connect(sock)).await {
+            return Some(start.elapsed());
+        }
+    }
+    None
+}
+
 /// Probes all 4 regional n0 relays (`use1-1`, `usw1-1`, `euc1-1`, `aps1-1`) concurrently over TCP:443
 /// and selects the lowest-latency reachable relay for the current region.
 pub async fn probe_fastest_regional_relay() -> Option<(RelayConfig, Duration)> {
@@ -842,9 +881,35 @@ impl AetherNode {
         {
             let relay_url = RelayUrl::from_str(relay_str)
                 .with_context(|| format!("invalid custom relay URL: {relay_str}"))?;
-            let cfg = resolve_relay_config(&relay_url, &pinned_qad_certs).await;
-            initial_relays.push(relay_url);
-            builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter([cfg])));
+            if let Some(rtt) = probe_relay_reachable(&relay_url, Duration::from_millis(600)).await {
+                tracing::info!(
+                    "Tier-4 custom relay {} reachable ({:.1}ms TCP RTT)",
+                    relay_url,
+                    rtt.as_secs_f64() * 1000.0
+                );
+                let cfg = resolve_relay_config(&relay_url, &pinned_qad_certs).await;
+                initial_relays.push(relay_url);
+                builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter([cfg])));
+            } else {
+                tracing::warn!(
+                    "Tier-4 custom relay {} unreachable; automatically falling back to Tier-5 global n0 relay",
+                    relay_url
+                );
+                if is_viewer {
+                    builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter(
+                        default_prod_relays(),
+                    )));
+                } else if let Some((best_cfg, _rtt)) = probe_fastest_regional_relay().await {
+                    initial_auto_relay = Some(best_cfg.url.clone());
+                    builder =
+                        builder.relay_mode(RelayMode::Custom(RelayMap::from_iter([best_cfg])));
+                } else {
+                    // Still keep the configured relay so reconnection can succeed once it recovers
+                    let cfg = resolve_relay_config(&relay_url, &pinned_qad_certs).await;
+                    initial_relays.push(relay_url);
+                    builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter([cfg])));
+                }
+            }
         } else if is_viewer {
             // Relays act only as a rendezvous: they carry the QUIC handshake and the NAT-traversal
             // candidate exchange, after which iroh migrates the connection onto a direct UDP path
@@ -880,6 +945,12 @@ impl AetherNode {
 
         if !is_viewer {
             node.spawn_lease_heartbeat_loop();
+            let ep_lan = node.endpoint.clone();
+            lan_discovery::spawn_host_responder(
+                node.identity.short_code().to_string(),
+                hex::encode(node.identity.public_bytes()),
+                move || filter_advertisable_addrs(ep_lan.addr().ip_addrs().copied()),
+            );
         }
 
         Ok(node)
@@ -1164,7 +1235,7 @@ impl AetherNode {
                 lan_addr = lan_addr.with_ip_addr(*sock);
             }
             match tokio::time::timeout(
-                Duration::from_millis(600),
+                Duration::from_millis(150),
                 self.endpoint.connect(lan_addr, AETHER_ALPN),
             )
             .await
@@ -1192,7 +1263,7 @@ impl AetherNode {
             overlay_addr = overlay_addr.with_ip_addr(*sock);
         }
         match tokio::time::timeout(
-            Duration::from_millis(650),
+            Duration::from_millis(300),
             self.endpoint.connect(overlay_addr, AETHER_ALPN),
         )
         .await
@@ -1211,6 +1282,46 @@ impl AetherNode {
                 tracing::info!(
                     "virtual-LAN/VPN direct dial to {overlay:?} timed out; using relay/P2P"
                 );
+                None
+            }
+        }
+    }
+
+    /// Tier 2 Happy Eyeballs fast-track: dials global unicast IPv6 (`2000::/3`) candidates
+    /// directly with a 300 ms head-start window, bypassing carrier NAT444 without touching relays.
+    async fn try_global_ipv6_direct(&self, target: &EndpointAddr) -> Option<Connection> {
+        let local_has_v6 = self.local_ip_addrs().await.iter().any(is_global_v6);
+        if !local_has_v6 {
+            return None;
+        }
+        let v6_targets: Vec<SocketAddr> = target
+            .ip_addrs()
+            .copied()
+            .filter(is_global_v6)
+            .collect();
+        if v6_targets.is_empty() {
+            return None;
+        }
+        let mut v6_ep = EndpointAddr::new(target.id);
+        for sock in &v6_targets {
+            v6_ep = v6_ep.with_ip_addr(*sock);
+        }
+        match tokio::time::timeout(
+            Duration::from_millis(300),
+            self.endpoint.connect(v6_ep, AETHER_ALPN),
+        )
+        .await
+        {
+            Ok(Ok(conn)) => {
+                tracing::info!("Tier-2 global IPv6 direct dial to {v6_targets:?} succeeded");
+                Some(conn)
+            }
+            Ok(Err(err)) => {
+                tracing::debug!("Tier-2 global IPv6 direct dial failed ({err:#}); falling through");
+                None
+            }
+            Err(_) => {
+                tracing::debug!("Tier-2 global IPv6 direct dial timed out (300ms); falling through");
                 None
             }
         }
@@ -1274,7 +1385,16 @@ impl AetherNode {
                         rec
                     }
                     Err(sig_err) => {
-                        if let Some(cached) = self.peer_store.lookup(trimmed) {
+                        if let Some(lan_rec) =
+                            lan_discovery::probe_lan_peer(trimmed, Duration::from_millis(120)).await
+                        {
+                            tracing::info!(
+                                "signal server unreachable ({sig_err:#}); discovered peer {} directly on LAN",
+                                lan_rec.short_code
+                            );
+                            self.peer_store.remember(lan_rec.clone());
+                            lan_rec
+                        } else if let Some(cached) = self.peer_store.lookup(trimmed) {
                             tracing::warn!(
                                 "signal server unreachable ({sig_err:#}); falling back to cached peer {}",
                                 cached.short_code
@@ -1282,14 +1402,27 @@ impl AetherNode {
                             cached
                         } else {
                             return Err(sig_err).context(
-                                "signal resolution failed and peer is not in local known_peers cache",
+                                "signal resolution failed and peer not found via LAN discovery or local cache",
                             );
                         }
                     }
                 },
-                None => self.peer_store.lookup(trimmed).context(
-                    "no signal server configured and short code not found in local known_peers cache",
-                )?,
+                None => {
+                    if let Some(lan_rec) =
+                        lan_discovery::probe_lan_peer(trimmed, Duration::from_millis(120)).await
+                    {
+                        tracing::info!(
+                            "discovered peer {} directly via Tier-1 LAN broadcast",
+                            lan_rec.short_code
+                        );
+                        self.peer_store.remember(lan_rec.clone());
+                        lan_rec
+                    } else {
+                        self.peer_store.lookup(trimmed).context(
+                            "no signal server configured and short code not found via LAN discovery or local cache",
+                        )?
+                    }
+                }
             };
 
             let pk_bytes: [u8; 32] = hex::decode(&resolved_record.node_id_hex)?
@@ -1340,15 +1473,17 @@ impl AetherNode {
             }
         }
 
-        // 1. Same-LAN direct: fastest path, no relay, no online wait. Returns None instantly when
-        //    no host candidate shares this machine's subnet.
-        let lan_conn = if force_relay_only {
+        // Tier 1 (Same-LAN / VPN direct, 150ms) -> Tier 2 (Global IPv6 direct, 300ms).
+        // Both return None instantly when no matching candidates exist.
+        let direct_fast_conn = if force_relay_only {
             None
+        } else if let Some(conn) = self.try_same_lan_direct(&endpoint_addr).await {
+            Some(conn)
         } else {
-            self.try_same_lan_direct(&endpoint_addr).await
+            self.try_global_ipv6_direct(&endpoint_addr).await
         };
 
-        let (conn, keepalive_endpoint) = if let Some(conn) = lan_conn {
+        let (conn, keepalive_endpoint) = if let Some(conn) = direct_fast_conn {
             (conn, self.endpoint.clone())
         } else if force_relay_only {
             // Relay-only endpoint (no UDP sockets): QUIC NAT traversal has no local IP path to
