@@ -704,6 +704,9 @@ impl AmfEncoder {
                     surface as *mut AMFData,
                 );
                 if rc == AMF_OK {
+                    if self.frames_submitted == self.frames_emitted {
+                        self.last_emitted_at = Instant::now();
+                    }
                     self.frames_submitted = self.frames_submitted.saturating_add(1);
                     break;
                 }
@@ -756,14 +759,30 @@ impl AmfEncoder {
         let Some(rx) = self.output_rx.as_ref() else {
             return Ok(None);
         };
-        match rx.try_recv() {
-            Ok(Ok(pkt)) => {
-                self.frames_emitted = self.frames_emitted.saturating_add(1);
-                self.last_emitted_at = Instant::now();
-                Ok(Some(pkt))
+        let mut combined: Option<(Vec<u8>, bool)> = None;
+        loop {
+            match rx.try_recv() {
+                Ok(Ok((bytes, is_kf))) => {
+                    self.frames_emitted = self.frames_emitted.saturating_add(1);
+                    self.last_emitted_at = Instant::now();
+                    match &mut combined {
+                        None => combined = Some((bytes, is_kf)),
+                        Some((acc, acc_kf)) => {
+                            acc.extend_from_slice(&bytes);
+                            *acc_kf |= is_kf;
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    if combined.is_some() {
+                        return Ok(combined);
+                    }
+                    return Err(err);
+                }
+                Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => {
+                    return Ok(combined);
+                }
             }
-            Ok(Err(err)) => Err(err),
-            Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => Ok(None),
         }
     }
 }
