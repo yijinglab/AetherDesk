@@ -1742,13 +1742,22 @@ pub async fn serve_authenticated_peer(
                     let send_frame = |dgrams: &[bytes::Bytes]| -> bool {
                         if let Some(ref fp) = active_udp_fp {
                             for dgram in dgrams {
-                                if !fp.try_send_datagram(dgram) {
-                                    std::thread::sleep(Duration::from_micros(250));
-                                    if !fp.try_send_datagram(dgram) {
-                                        // Never leak half of an XDP frame into TCP 3340: drop
-                                        // cleanly and request an IDR instead of split-brain tearing.
-                                        return false;
+                                let mut sent = false;
+                                for attempt in 0..20 {
+                                    if fp.try_send_datagram(dgram) {
+                                        sent = true;
+                                        break;
                                     }
+                                    // Wait briefly for NIC/kernel send queue to drain; never tear
+                                    // apart a 4K IDR keyframe on a transient WSAEWOULDBLOCK.
+                                    std::thread::sleep(Duration::from_micros(if attempt < 4 {
+                                        200
+                                    } else {
+                                        800
+                                    }));
+                                }
+                                if !sent {
+                                    return false;
                                 }
                             }
                             return true;
@@ -1823,14 +1832,19 @@ pub async fn serve_authenticated_peer(
                 }
                 if frame_dropped {
                     local_drop_count += 1;
+                    // Discard any downstream async P-frames already encoded against the dropped
+                    // reference frame and break out of `frames_to_send` so corrupted P-frames
+                    // never reach the Viewer with a consecutive sequence number.
+                    while let Ok(Some(_)) = encoder.poll_pending_encoded() {}
                     encoder.request_keyframe();
                     shared_cfg.lock().force_keyframe = true;
                     if last_drop_warn.elapsed() >= Duration::from_secs(2) {
                         last_drop_warn = Instant::now();
                         tracing::warn!(
-                            "dropped {local_drop_count} video frame(s): QUIC datagram send buffer full"
+                            "dropped {local_drop_count} video frame(s): send buffer full; flushed async P-frames & forced IDR"
                         );
                     }
+                    break;
                 } else if let Some(captured_at) = frame_captured_at {
                     if total_encoded_frames > 3 {
                         let sample =

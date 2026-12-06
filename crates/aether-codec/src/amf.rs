@@ -626,9 +626,9 @@ impl AmfEncoder {
                     .clone();
                 unsafe {
                     if let Ok(km) = shared_tex.cast::<IDXGIKeyedMutex>() {
-                        // Strict Key 1 -> Key 0 ping-pong lock: only read after Capture released Key 1,
-                        // then immediately return Key 0 to Capture and Flush the copy command.
-                        let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 1, 100);
+                        // Symmetric Key 0 mutex with 8-slot local VRAM pool: never deadlocks on
+                        // skipped frames and strictly serializes Capture -> Encode VRAM copies.
+                        let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 100);
                         if hr.0 != 0 {
                             return Ok(drained_older_pkt);
                         }

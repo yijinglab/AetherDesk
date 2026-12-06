@@ -487,9 +487,10 @@ impl AbrController {
             && rtt_inflation_us < 5_000;
         // Desktop idle-freeze guard: when actual send rate is <25% of target bitrate (e.g. reading
         // static text at 100 kbps), freeze upward probing so ABR never blinds-ramps to 100 Mbps.
-        let idle_frozen = self
-            .fresh_sent_kbps(now)
-            .is_some_and(|sent| sent.saturating_mul(4) < self.current_bitrate_kbps);
+        let idle_frozen = self.current_bitrate_kbps >= 12_000
+            && self
+                .fresh_sent_kbps(now)
+                .is_some_and(|sent| sent.saturating_mul(4) < self.current_bitrate_kbps);
 
         if severe_congestion || moderate_congestion {
             self.congested_streak = self.congested_streak.saturating_add(1);
@@ -987,7 +988,7 @@ mod tests {
         abr.set_network_tier(NetworkTier::Tier5PublicRelay);
         let mut t = Instant::now();
         let mut d = abr.on_path_sample_at(t, 0, 1_000, 35_000, false);
-        for _ in 0..10 {
+        for _ in 0..14 {
             t += Duration::from_secs(2);
             d = abr.on_path_sample_at(t, 0, 1_000, 35_000, false);
         }
@@ -996,8 +997,8 @@ mod tests {
 
     #[test]
     fn test_idle_freeze_prevents_blind_ramp() {
-        let mut abr = AbrController::new(10_000, 60);
-        abr.set_auto_negotiation(false, true, 24, 60, 1_500, 80_000);
+        let mut abr = AbrController::new(15_000, 60);
+        abr.set_auto_negotiation(false, true, 24, 60, 12_000, 80_000);
         abr.set_network_tier(NetworkTier::Tier3Ipv4P2p);
         let t0 = Instant::now();
         let d0 = abr.on_path_sample_at(t0, 0, 1_000, 20_000, true);
@@ -1033,7 +1034,7 @@ mod tests {
         assert!(d.fec_redundancy_ratio >= 0.15);
 
         // Clean active link recovers above 6 Mbps and restores tight QP cap
-        for _ in 0..10 {
+        for _ in 0..14 {
             t += Duration::from_secs(2);
             abr.note_sent_rate_at(t, d.target_bitrate_kbps);
             d = abr.on_path_sample_at(t, 0, 1_000, 20_000, true);
@@ -1083,5 +1084,31 @@ mod tests {
         assert!(d.target_bitrate_kbps >= 15_000, "got {}", d.target_bitrate_kbps);
         assert_eq!(d.max_fps, 60);
         assert!(!d.release_qp_cap);
+    }
+
+    #[test]
+    fn test_low_bitrate_recovers_even_when_idle() {
+        let mut abr = AbrController::new(2_000, 60);
+        abr.set_auto_negotiation(false, true, 24, 60, 1_500, 45_000);
+        abr.set_network_tier(NetworkTier::Tier4XdpRelay);
+        // Simulate being stuck at 2 Mbps after startup congestion
+        let mut t = Instant::now();
+        for _ in 0..8 {
+            t += Duration::from_millis(450);
+            abr.note_sender_backlog();
+            let _ = abr.on_path_sample_at(t, 30, 50_000, 80_000, false);
+        }
+        // Static desktop (600 kbps) on a now-clean link must still climb out of 2 Mbps back to >=12 Mbps
+        let mut d = abr.on_path_sample_at(t, 0, 1_000, 25_000, false);
+        for _ in 0..14 {
+            t += Duration::from_secs(2);
+            abr.note_sent_rate_at(t, 600);
+            d = abr.on_path_sample_at(t, 0, 1_000, 25_000, false);
+        }
+        assert!(
+            d.target_bitrate_kbps >= 12_000,
+            "expected recovery out of 2 Mbps floor, got {}",
+            d.target_bitrate_kbps
+        );
     }
 }

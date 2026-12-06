@@ -455,13 +455,9 @@ impl D3d11VideoConverter {
                     return Ok(out_tex);
                 };
                 if let Ok(km) = bridge_tex.cast::<IDXGIKeyedMutex>() {
-                    // Strict unidirectional ping-pong lock: Capture owns Key 0 -> writes -> releases
-                    // Key 1 exclusively to Encoder. If a previously skipped frame left Key 1, reclaim
-                    // Key 1 non-blockingly so the ring can never deadlock.
-                    let mut hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 100);
-                    if hr.0 != 0 {
-                        hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 1, 0);
-                    }
+                    // Symmetric Key 0 mutex with 8-slot ring: immune to skipped-frame deadlocks
+                    // while strictly serializing Capture CopyResource before Encoder CopyResource.
+                    let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 100);
                     if hr.0 != 0 {
                         return Err(format!(
                             "Capture KeyedMutex::AcquireSync(0, 100) failed/timed out: 0x{:08x}",
@@ -469,8 +465,7 @@ impl D3d11VideoConverter {
                         ));
                     }
                     self.context.CopyResource(&bridge_tex, &out_tex);
-                    // ReleaseSync(1) BEFORE Flush so the GPU fence handoff to Encoder submits immediately.
-                    let _ = km.ReleaseSync(1);
+                    let _ = km.ReleaseSync(0);
                     self.context.Flush();
                 } else {
                     // Driver only allowed D3D11_RESOURCE_MISC_SHARED for NV12: wait on a lightweight
