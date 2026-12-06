@@ -448,8 +448,17 @@ pub fn fit_within(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) 
         .min(f64::from(max_h) / f64::from(src_h))
         .min(1.0);
     // The small epsilon keeps exact ratios (e.g. 7680 -> 4096) from rounding down by one pixel.
-    let w = ((f64::from(src_w) * scale + 1e-6).floor() as u32 & !1).max(2);
-    let h = ((f64::from(src_h) * scale + 1e-6).floor() as u32 & !1).max(2);
+    // When downscaling, align to 8-pixel multiples so hardware HEVC/H.264 CTU/macroblock & UV
+    // chroma planes never misalign (eliminates non-aligned sizes like 1574x884 causing chroma
+    // smearing/tearing), while keeping native passthrough resolutions intact (even-aligned).
+    let (w, h) = if scale < 1.0 {
+        (
+            ((f64::from(src_w) * scale + 1e-6).floor() as u32 & !7).max(16),
+            ((f64::from(src_h) * scale + 1e-6).floor() as u32 & !7).max(16),
+        )
+    } else {
+        ((src_w & !1).max(2), (src_h & !1).max(2))
+    };
     (w, h)
 }
 
@@ -2485,6 +2494,7 @@ mod tests {
         assert_eq!(fit_within(1366, 768, 1920, 1080), (1366, 768));
         assert_eq!(fit_within(2560, 1600, 1920, 1080), (1728, 1080));
         assert_eq!(fit_within(1365, 767, 3840, 2160), (1364, 766));
+        assert_eq!(fit_within(1920, 1080, 1574, 884), (1568, 880));
         assert_eq!(fit_within(7680, 4320, 9999, 9999), (4096, 2304));
     }
 
@@ -2515,7 +2525,7 @@ mod tests {
         let native = StreamResolution::Native.plan((3840, 2160), Some((1280, 720)), 60);
         assert_eq!(native.output, (3840, 2160));
         let auto = StreamResolution::Auto.plan((3840, 2160), Some((1632, 918)), 60);
-        assert_eq!(auto.output, (1632, 918));
+        assert_eq!(auto.output, (1632, 912));
         let before_window = StreamResolution::Auto.plan((3840, 2160), None, 60);
         assert_eq!(before_window.output, (1920, 1080));
         let small_host = StreamResolution::Fixed2160p.plan((1366, 768), None, 60);

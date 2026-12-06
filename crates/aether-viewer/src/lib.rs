@@ -987,7 +987,7 @@ async fn run_viewer_streams(
                 }
                 Err(_) => {
                     *awaiting_recovery = true;
-                    if last_pli_at.elapsed() >= Duration::from_millis(500) {
+                    if last_pli_at.elapsed() >= Duration::from_millis(180) {
                         *last_pli_at = Instant::now();
                         pli_one.store(true, Ordering::Relaxed);
                         notify_one.notify_one();
@@ -1006,7 +1006,7 @@ async fn run_viewer_streams(
             if decode_queue_worker.take_overflow() {
                 awaiting_recovery_keyframe = true;
                 pending.clear();
-                if last_pli_at.elapsed() >= Duration::from_millis(500) {
+                if last_pli_at.elapsed() >= Duration::from_millis(180) {
                     last_pli_at = Instant::now();
                     pli_decode.store(true, Ordering::Relaxed);
                     notify_decode.notify_one();
@@ -1034,7 +1034,7 @@ async fn run_viewer_streams(
                     // Reject broken-chain P-frames while awaiting IDR recovery so corrupted motion
                     // vectors never smear black blocks across text, and advance credit ACK window.
                     ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
-                    if last_pli_at.elapsed() >= Duration::from_millis(500) {
+                    if last_pli_at.elapsed() >= Duration::from_millis(180) {
                         last_pli_at = Instant::now();
                         pli_decode.store(true, Ordering::Relaxed);
                         notify_decode.notify_one();
@@ -1052,7 +1052,7 @@ async fn run_viewer_streams(
                         awaiting_recovery_keyframe = true;
                         ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
                         pending.clear();
-                        if last_pli_at.elapsed() >= Duration::from_millis(500) {
+                        if last_pli_at.elapsed() >= Duration::from_millis(180) {
                             last_pli_at = Instant::now();
                             pli_decode.store(true, Ordering::Relaxed);
                             notify_decode.notify_one();
@@ -1113,14 +1113,14 @@ async fn run_viewer_streams(
                         let max_pending = pending.keys().next_back().copied().unwrap_or(oldest_seq);
                         ack_seq_decode.fetch_max(max_pending, Ordering::Relaxed);
                         pending.clear();
-                        if last_pli_at.elapsed() >= Duration::from_millis(500) {
+                        if last_pli_at.elapsed() >= Duration::from_millis(180) {
                             last_pli_at = Instant::now();
                             pli_decode.store(true, Ordering::Relaxed);
                             notify_decode.notify_one();
                         }
                     }
                 }
-                if awaiting_recovery_keyframe && last_pli_at.elapsed() >= Duration::from_millis(500)
+                if awaiting_recovery_keyframe && last_pli_at.elapsed() >= Duration::from_millis(180)
                 {
                     last_pli_at = Instant::now();
                     pli_decode.store(true, Ordering::Relaxed);
@@ -1139,12 +1139,12 @@ async fn run_viewer_streams(
     let proxy_dgram_close = proxy.clone();
     let audio_dgram = audio_handle.clone();
     let (udp_fp_tx, mut udp_fp_rx) =
-        tokio::sync::mpsc::channel::<aether_net::IncomingDatagram>(512);
+        tokio::sync::mpsc::channel::<aether_net::IncomingDatagram>(2048);
     let dgram_task = tokio::spawn(async move {
         // Optional raw capture of what arrives (after FEC reassembly, before decoding); see
         // `aether_codec::dump`.
         let mut viewer_dump = aether_codec::dump::BitstreamDump::from_env("viewer");
-        let mut reassembler = FrameReassembler::new(8);
+        let mut reassembler = FrameReassembler::new(24);
         let mut last_cursor_seq = 0u32;
         let mut decay_interval = tokio::time::interval(Duration::from_millis(120));
         decay_interval.tick().await;

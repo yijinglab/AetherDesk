@@ -543,7 +543,7 @@ impl AmfEncoder {
         // 1. Keeps VCE/VCN 100% fed with async overlap (frame N encoding while N+1 submits),
         // 2. Prevents 15-frame (250-500 ms) input queue buildup that causes sluggish window drag,
         // 3. Prevents AMF_INPUT_FULL (25) and guarantees NV12 ring textures (8 slots) never collide.
-        const MAX_IN_FLIGHT: u64 = 2;
+        const MAX_IN_FLIGHT: u64 = 3;
         let mut drained_older_pkt: Option<(Vec<u8>, bool)> = None;
         let mut effective_force_idr = force_idr;
         // When in_flight is full, drain 1 completed packet to free a slot, then STILL submit the

@@ -105,7 +105,7 @@ const DELIVERY_RATE_MAX_AGE: Duration = Duration::from_millis(1_500);
 const DELIVERY_HEADROOM: f32 = 0.85;
 /// Lowest bitrate a *measured* capacity may push the encoder to. Below the normal floor on purpose:
 /// a blocky picture at low latency beats a sharp one that is two seconds old.
-const MEASURED_CAPACITY_FLOOR_KBPS: u32 = 600;
+const MEASURED_CAPACITY_FLOOR_KBPS: u32 = 1_500;
 /// Relay paths start here. A relay's egress used to be the narrowest hop, but the relay now drops
 /// stale packets (120 ms head-drop) so an overshoot costs a brief loss spike instead of seconds of
 /// queue, and the delivery-rate cap pulls the bitrate back to the measured capacity within ~1 s.
@@ -494,9 +494,19 @@ impl AbrController {
         // Measured link capacity (acknowledged video per second) with headroom. When present, a
         // back-off jumps toward it instead of stepping down 10-20% every 350 ms, and may go below
         // the normal floor: a blocky picture at low latency beats a sharp one that is seconds old.
-        let measured_cap = self
-            .fresh_delivery_kbps(now)
-            .map(|r| (r as f32 * DELIVERY_HEADROOM) as u32);
+        // Only trust `measured_cap` when the sender was genuinely saturating the link (>=65% of
+        // target bitrate), never during an app-limited idle desktop period (e.g. 250 kbps while
+        // reading text) where a sudden scroll burst would otherwise slash 4K bitrate in half.
+        let link_was_saturated = match self.fresh_sent_kbps(now) {
+            Some(sent) => sent.saturating_mul(100) >= self.current_bitrate_kbps.saturating_mul(65),
+            None => true,
+        };
+        let measured_cap = if link_was_saturated {
+            self.fresh_delivery_kbps(now)
+                .map(|r| (r as f32 * DELIVERY_HEADROOM) as u32)
+        } else {
+            None
+        };
         let floor_kbps = match measured_cap {
             Some(_) if !lan_floor_applies => MEASURED_CAPACITY_FLOOR_KBPS,
             _ => lan_floor_kbps,
@@ -1007,5 +1017,28 @@ mod tests {
             d = abr.on_path_sample_at(t, 0, 1_000, 20_000, true);
         }
         assert!(!d.release_qp_cap, "expected QP cap restored at {} kbps", d.target_bitrate_kbps);
+    }
+
+    #[test]
+    fn test_idle_delivery_rate_never_slashes_bitrate() {
+        let mut abr = AbrController::new(20_000, 60);
+        abr.set_auto_negotiation(false, true, 24, 60, 1_500, 100_000);
+        abr.set_network_tier(NetworkTier::Tier4XdpRelay);
+        let mut t = Instant::now();
+        let d0 = abr.on_path_sample_at(t, 0, 1_000, 25_000, false);
+        let start = d0.target_bitrate_kbps;
+
+        // Desktop is idle (250 kbps << 65% of target), then a scroll burst triggers backlog.
+        // measured_cap (250 kbps) must NOT slash the bitrate by 50% down to the floor!
+        t += Duration::from_millis(500);
+        abr.note_sent_rate_at(t, 250);
+        abr.note_delivery_rate_at(t, 250);
+        abr.note_sender_backlog();
+        let d1 = abr.on_path_sample_at(t, 0, 26_000, 35_000, false);
+        assert_eq!(
+            d1.target_bitrate_kbps,
+            (start as f32 * 0.70) as u32,
+            "idle delivery rate must not override gradual 0.70 backoff"
+        );
     }
 }

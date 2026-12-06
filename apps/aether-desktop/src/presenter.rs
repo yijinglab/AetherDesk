@@ -1195,6 +1195,33 @@ pub async fn serve_authenticated_peer(
     let saturated_enc = link_saturated_hint;
     let ctrl_tx_fallback = ctrl_tx.clone();
     let sent_times_enc = frame_sent_times.clone();
+    // Dedicated reliable QUIC UniStream mirror for IDR keyframes so a lost UDP shard on a
+    // recovery keyframe can NEVER deadlock the Viewer at 0fps awaiting PLI.
+    let (reliable_kf_tx, mut reliable_kf_rx) =
+        tokio::sync::mpsc::channel::<(u32, u32, bytes::Bytes)>(16);
+    let conn_rel_kf = conn.clone();
+    let stop_rel_kf = stop_flag.clone();
+    let reliable_kf_task = tokio::spawn(async move {
+        let mut uni_tx = None;
+        while let Some((frame_seq, capture_ts_us, payload)) = reliable_kf_rx.recv().await {
+            if stop_rel_kf.load(Ordering::Relaxed) || conn_rel_kf.close_reason().is_some() {
+                break;
+            }
+            if uni_tx.is_none() {
+                uni_tx = conn_rel_kf.open_uni().await.ok();
+            }
+            if let Some(ref mut stream) = uni_tx {
+                let msg = ControlMessage::VideoFrameReliable {
+                    frame_seq,
+                    capture_ts_us,
+                    payload: payload.to_vec(),
+                };
+                if aether_net::write_control_msg(stream, &msg).await.is_err() {
+                    uni_tx = None;
+                }
+            }
+        }
+    });
     let conn_enc = conn.clone();
     let udp_fp_enc = udp_fastpath.clone();
     let rt_enc = tokio::runtime::Handle::current();
@@ -1681,6 +1708,9 @@ pub async fn serve_authenticated_peer(
                     if let Some(dump) = host_dump.as_mut() {
                         dump.write_packet(&encoded.payload);
                     }
+                    if encoded.is_keyframe {
+                        let _ = reliable_kf_tx.try_send((seq, ts_us, encoded.payload.clone()));
+                    }
                     let datagrams = packetize_frame_with_fec(
                         &encoded.payload,
                         1,
@@ -1843,6 +1873,7 @@ pub async fn serve_authenticated_peer(
     stop_flag.store(true, Ordering::Relaxed);
     udp_fp_negotiator.0.store(true, Ordering::Relaxed);
     udp_fp_negotiator.1.abort();
+    reliable_kf_task.abort();
     ctrl_task.abort();
     clip_fwd_task.abort();
     input_stream_task.abort();

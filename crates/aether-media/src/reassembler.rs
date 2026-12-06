@@ -314,7 +314,18 @@ impl FrameReassembler {
 
     fn evict_overflow_slots(&mut self) {
         while self.slots.len() > self.max_window_frames {
-            if let Some((&oldest_seq, oldest_slot)) = self.slots.iter().next() {
+            // Evict the oldest non-keyframe slot first so a burst of tiny 1-shard P-frames never
+            // evicts an in-progress 4K IDR keyframe (which would otherwise stall Viewer at 0fps).
+            let victim_seq = self
+                .slots
+                .iter()
+                .find(|(_, s)| (s.flags & FLAG_KEYFRAME) == 0)
+                .or_else(|| self.slots.iter().next())
+                .map(|(&seq, _)| seq);
+            let Some(oldest_seq) = victim_seq else {
+                break;
+            };
+            if let Some(oldest_slot) = self.slots.remove(&oldest_seq) {
                 if !oldest_slot.completed {
                     let missed = oldest_slot
                         .data_shards
@@ -322,7 +333,6 @@ impl FrameReassembler {
                     self.expected_shards_window += oldest_slot.data_shards as u64;
                     self.missing_shards_window += missed.max(1);
                 }
-                self.slots.remove(&oldest_seq);
             }
         }
     }
@@ -404,5 +414,34 @@ mod tests {
         assert_eq!(drained[0].frame_seq, 3);
         assert_eq!(drained[0].bitstream.as_ref(), b"tiny3");
         assert_eq!(r.snapshot_and_decay_stats().loss_rate_permille, 0);
+    }
+
+    #[test]
+    fn test_evict_overflow_protects_incomplete_keyframe() {
+        let mut r = FrameReassembler::new(3);
+        // Push 1 of 4 shards of a keyframe (seq = 1) so it stays incomplete in slots
+        let big_idr = vec![0xABu8; 4000];
+        let idr_dgrams = crate::packetize_frame_with_fec(
+            &big_idr, 1, 1, 1000, true, false, false, 1200, 0.25,
+        )
+        .unwrap();
+        assert!(idr_dgrams.len() >= 4);
+        assert!(r.push_datagram(idr_dgrams[0].clone()).unwrap().is_none());
+
+        // Now push 1 of 2 shards for P-frames seq = 2, 3, 4, 5 to overflow max_window_frames = 3
+        let p_payload = vec![0xCDu8; 2000];
+        for seq in 2..=5u32 {
+            let p_dgrams = crate::packetize_frame_with_fec(
+                &p_payload, 1, seq, 1000 + seq * 16_000, false, false, false, 1200, 0.0,
+            )
+            .unwrap();
+            assert!(p_dgrams.len() >= 2);
+            let _ = r.push_datagram(p_dgrams[0].clone()).unwrap();
+        }
+        // Keyframe seq = 1 must still be protected in slots!
+        assert!(
+            r.slots.contains_key(&1),
+            "incomplete keyframe slot must not be evicted by newer P-frames"
+        );
     }
 }
