@@ -1774,7 +1774,10 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             Ok(win) => {
                 win.set_ime_allowed(false);
                 #[cfg(target_os = "windows")]
-                win32_viewport::harden_window_input(&win);
+                {
+                    win32_viewport::harden_window_input(&win);
+                    win_ll_hook::start_for_window(&win, &self.input_tx);
+                }
                 let win_arc = Arc::new(win);
                 match GpuVideoState::new(win_arc, self.initial_w, self.initial_h, self.scale_mode) {
                     Ok(state) => {
@@ -1942,7 +1945,12 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             WindowEvent::Focused(true) => {
                 self.window_focused = true;
                 #[cfg(target_os = "windows")]
-                win_ll_hook::install_and_focus(&self.input_tx);
+                {
+                    if let Some(gpu) = &self.gpu {
+                        win_ll_hook::start_for_window(&gpu.window, &self.input_tx);
+                    }
+                    win_ll_hook::set_focused(true);
+                }
                 self.sync_cursor_inside_video(event_loop);
             }
             WindowEvent::Resized(new_size) => {
@@ -2254,8 +2262,40 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             self.set_relative_mouse(event_loop, enable);
                             return;
                         }
+                        // Escape hatch: Ctrl+Alt+Shift+Q toggles WH_KEYBOARD_LL system-key grab
+                        // (Win / Alt+Tab / Alt+Esc / Alt+Space) so fullscreen users can always
+                        // release focus back to the local desktop.
+                        PhysicalKey::Code(KeyCode::KeyQ) if self.modifiers.shift_key() => {
+                            self.release_forwarded_input();
+                            #[cfg(target_os = "windows")]
+                            {
+                                let enabled = win_ll_hook::toggle_capture();
+                                tracing::info!(
+                                    "System key grab (Win / Alt+Tab) {}",
+                                    if enabled { "ENABLED" } else { "PAUSED (local desktop unlocked)" }
+                                );
+                            }
+                            return;
+                        }
                         _ => {}
                     }
+                }
+                #[cfg(target_os = "windows")]
+                if win_ll_hook::is_grabbing()
+                    && !self.modifiers.control_key()
+                    && matches!(
+                        event.physical_key,
+                        PhysicalKey::Code(
+                            KeyCode::SuperLeft
+                                | KeyCode::SuperRight
+                                | KeyCode::AltLeft
+                                | KeyCode::AltRight
+                        )
+                    )
+                {
+                    // Already intercepted and forwarded in exact order by the dedicated
+                    // WH_KEYBOARD_LL hook thread; skip duplicate winit event.
+                    return;
                 }
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 {
@@ -2467,19 +2507,32 @@ mod tests {
 #[cfg(target_os = "windows")]
 mod win_ll_hook {
     use aether_proto::InputEvent;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::sync::{
-        atomic::{AtomicBool, AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
         Mutex, OnceLock,
     };
     use tokio::sync::mpsc::UnboundedSender;
+    use winit::window::Window;
 
     const WH_KEYBOARD_LL: i32 = 13;
+    const HC_ACTION: i32 = 0;
+    const WM_QUIT: u32 = 0x0012;
     const WM_KEYDOWN: usize = 0x0100;
     const WM_KEYUP: usize = 0x0101;
     const WM_SYSKEYDOWN: usize = 0x0104;
     const WM_SYSKEYUP: usize = 0x0105;
+    const VK_TAB: u32 = 0x09;
+    const VK_CONTROL: i32 = 0x11;
+    const VK_MENU: u32 = 0x12;
+    const VK_ESCAPE: u32 = 0x1B;
+    const VK_SPACE: u32 = 0x20;
     const VK_LWIN: u32 = 0x5B;
     const VK_RWIN: u32 = 0x5C;
+    const VK_LCONTROL: i32 = 0xA2;
+    const VK_RCONTROL: i32 = 0xA3;
+    const VK_LMENU: u32 = 0xA4;
+    const VK_RMENU: u32 = 0xA5;
     const LLKHF_INJECTED: u32 = 0x10;
 
     #[repr(C)]
@@ -2489,6 +2542,18 @@ mod win_ll_hook {
         flags: u32,
         time: u32,
         dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
     }
 
     #[link(name = "user32")]
@@ -2501,26 +2566,37 @@ mod win_ll_hook {
         ) -> isize;
         fn UnhookWindowsHookEx(hhk: isize) -> i32;
         fn CallNextHookEx(hhk: isize, n_code: i32, w_param: usize, l_param: isize) -> isize;
+        fn GetForegroundWindow() -> isize;
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+        fn GetMessageW(lp_msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
+        fn DispatchMessageW(lp_msg: *const Msg) -> isize;
+        fn PostThreadMessageW(id_thread: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
     }
 
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+        fn GetCurrentThreadId() -> u32;
     }
 
-    static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
+    static VIEWER_HWND: AtomicIsize = AtomicIsize::new(0);
+    static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static FOCUSED: AtomicBool = AtomicBool::new(false);
+    static CAPTURE_ENABLED: AtomicBool = AtomicBool::new(true);
     static LWIN_HELD: AtomicBool = AtomicBool::new(false);
     static RWIN_HELD: AtomicBool = AtomicBool::new(false);
+    static LALT_HELD: AtomicBool = AtomicBool::new(false);
+    static RALT_HELD: AtomicBool = AtomicBool::new(false);
     static INPUT_TX: OnceLock<Mutex<Option<UnboundedSender<InputEvent>>>> = OnceLock::new();
 
-    fn send_win_key(scan_code: u16, pressed: bool) {
+    #[inline]
+    fn send_key(scan_code: u16, extended: bool, pressed: bool) {
         if let Some(cell) = INPUT_TX.get() {
             if let Ok(guard) = cell.lock() {
                 if let Some(tx) = guard.as_ref() {
                     let _ = tx.send(InputEvent::KeyScanCode {
                         scan_code,
-                        extended: true,
+                        extended,
                         pressed,
                     });
                 }
@@ -2528,75 +2604,181 @@ mod win_ll_hook {
         }
     }
 
-    fn release_held_win_keys() {
+    fn release_held_system_keys() {
         if LWIN_HELD.swap(false, Ordering::Relaxed) {
-            send_win_key(0x5B, false);
+            send_key(0x5B, true, false);
         }
         if RWIN_HELD.swap(false, Ordering::Relaxed) {
-            send_win_key(0x5C, false);
+            send_key(0x5C, true, false);
+        }
+        if LALT_HELD.swap(false, Ordering::Relaxed) {
+            send_key(0x38, false, false);
+        }
+        if RALT_HELD.swap(false, Ordering::Relaxed) {
+            send_key(0x38, true, false);
         }
     }
 
+    #[inline]
+    unsafe fn should_grab_system_keys() -> bool {
+        if !CAPTURE_ENABLED.load(Ordering::Relaxed) || !FOCUSED.load(Ordering::Relaxed) {
+            return false;
+        }
+        let target = VIEWER_HWND.load(Ordering::Acquire);
+        target != 0 && GetForegroundWindow() == target
+    }
+
+    #[inline]
+    unsafe fn is_ctrl_down() -> bool {
+        ((GetAsyncKeyState(VK_CONTROL) as u16) & 0x8000) != 0
+            || ((GetAsyncKeyState(VK_LCONTROL) as u16) & 0x8000) != 0
+            || ((GetAsyncKeyState(VK_RCONTROL) as u16) & 0x8000) != 0
+    }
+
     unsafe extern "system" fn ll_kbd_proc(code: i32, w_param: usize, l_param: isize) -> isize {
-        if code >= 0 && FOCUSED.load(Ordering::Relaxed) && l_param != 0 {
+        if code == HC_ACTION && l_param != 0 && should_grab_system_keys() {
             let kb = &*(l_param as *const KbdLlHookStruct);
-            if (kb.flags & LLKHF_INJECTED) == 0 && (kb.vk_code == VK_LWIN || kb.vk_code == VK_RWIN) {
+            // Never intercept software-injected keys (prevents feedback loop on same-PC self-test).
+            if (kb.flags & LLKHF_INJECTED) == 0 {
                 let pressed = matches!(w_param, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let released = matches!(w_param, WM_KEYUP | WM_SYSKEYUP);
                 if pressed || released {
-                    let (scan_code, held_flag) = if kb.vk_code == VK_LWIN {
-                        (0x5B, &LWIN_HELD)
-                    } else {
-                        (0x5C, &RWIN_HELD)
-                    };
-                    if pressed {
-                        // Ignore typematic repeats while Win is held for Win+R / Win+E / Win+D.
-                        if !held_flag.swap(true, Ordering::Relaxed) {
-                            send_win_key(scan_code, true);
+                    let vk = kb.vk_code;
+                    let is_win = vk == VK_LWIN || vk == VK_RWIN;
+                    if is_win {
+                        let (sc, held) = if vk == VK_LWIN {
+                            (0x5B, &LWIN_HELD)
+                        } else {
+                            (0x5C, &RWIN_HELD)
+                        };
+                        if pressed {
+                            if !held.swap(true, Ordering::Relaxed) {
+                                send_key(sc, true, true);
+                            }
+                        } else {
+                            held.store(false, Ordering::Relaxed);
+                            send_key(sc, true, false);
                         }
-                    } else {
-                        held_flag.store(false, Ordering::Relaxed);
-                        send_win_key(scan_code, false);
+                        return 1;
                     }
-                    // Suppress local Start Menu while Viewer window is focused.
-                    return 1;
+
+                    // Keep Ctrl+Alt+* local viewport hotkeys (Ctrl+Alt+S/R/F/M/A/Shift+Z/Shift+Q)
+                    // flowing to winit when Ctrl is held; otherwise intercept Alt + Alt+Tab/Esc/Space
+                    // in strict order on this hook thread so Windows Shell never steals focus.
+                    let ctrl_down = is_ctrl_down();
+                    let is_alt = vk == VK_LMENU || vk == VK_RMENU || vk == VK_MENU;
+                    if is_alt && !ctrl_down {
+                        let (extended, held) = if vk == VK_RMENU {
+                            (true, &RALT_HELD)
+                        } else {
+                            (false, &LALT_HELD)
+                        };
+                        if pressed {
+                            if !held.swap(true, Ordering::Relaxed) {
+                                send_key(0x38, extended, true);
+                            }
+                        } else {
+                            held.store(false, Ordering::Relaxed);
+                            send_key(0x38, extended, false);
+                        }
+                        return 1;
+                    }
+
+                    let alt_grabbed =
+                        LALT_HELD.load(Ordering::Relaxed) || RALT_HELD.load(Ordering::Relaxed);
+                    if alt_grabbed && !ctrl_down {
+                        let combo_sc = match vk {
+                            VK_TAB => Some(0x0Fu16),
+                            VK_ESCAPE => Some(0x01u16),
+                            VK_SPACE => Some(0x39u16),
+                            _ => None,
+                        };
+                        if let Some(sc) = combo_sc {
+                            send_key(sc, false, pressed);
+                            return 1;
+                        }
+                    }
                 }
             }
         }
         CallNextHookEx(0, code, w_param, l_param)
     }
 
-    pub fn install_and_focus(tx: &UnboundedSender<InputEvent>) {
+    pub fn start_for_window(window: &Window, tx: &UnboundedSender<InputEvent>) {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = win32.hwnd.get();
+        VIEWER_HWND.store(hwnd, Ordering::Release);
+
         let cell = INPUT_TX.get_or_init(|| Mutex::new(None));
         if let Ok(mut g) = cell.lock() {
             *g = Some(tx.clone());
         }
         FOCUSED.store(true, Ordering::Relaxed);
-        if HOOK_HANDLE.load(Ordering::Relaxed) == 0 {
-            unsafe {
-                let hmod = GetModuleHandleW(std::ptr::null());
-                let h = SetWindowsHookExW(WH_KEYBOARD_LL, ll_kbd_proc, hmod, 0);
-                if h != 0 {
-                    HOOK_HANDLE.store(h, Ordering::Relaxed);
-                }
-            }
+
+        if HOOK_THREAD_ID.load(Ordering::Acquire) != 0 {
+            return;
         }
+
+        let _ = std::thread::Builder::new()
+            .name("viewer-kbd-hook".into())
+            .spawn(move || unsafe {
+                let tid = GetCurrentThreadId();
+                HOOK_THREAD_ID.store(tid, Ordering::Release);
+                let hmod = GetModuleHandleW(std::ptr::null());
+                let hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_kbd_proc, hmod, 0);
+                if hook == 0 {
+                    tracing::warn!("SetWindowsHookExW(WH_KEYBOARD_LL) failed; Win/Alt+Tab grab inactive");
+                    HOOK_THREAD_ID.store(0, Ordering::Release);
+                    return;
+                }
+                let mut msg = Msg::default();
+                while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                    if msg.message == WM_QUIT {
+                        break;
+                    }
+                    DispatchMessageW(&msg);
+                }
+                let _ = UnhookWindowsHookEx(hook);
+                HOOK_THREAD_ID.store(0, Ordering::Release);
+            });
+    }
+
+    pub fn is_grabbing() -> bool {
+        CAPTURE_ENABLED.load(Ordering::Relaxed)
+            && FOCUSED.load(Ordering::Relaxed)
+            && HOOK_THREAD_ID.load(Ordering::Acquire) != 0
+    }
+
+    pub fn toggle_capture() -> bool {
+        let prev = CAPTURE_ENABLED.load(Ordering::Relaxed);
+        let next = !prev;
+        CAPTURE_ENABLED.store(next, Ordering::Relaxed);
+        if !next {
+            release_held_system_keys();
+        }
+        next
     }
 
     pub fn set_focused(focused: bool) {
         FOCUSED.store(focused, Ordering::Relaxed);
         if !focused {
-            release_held_win_keys();
+            release_held_system_keys();
         }
     }
 
     pub fn uninstall() {
         FOCUSED.store(false, Ordering::Relaxed);
-        release_held_win_keys();
-        let h = HOOK_HANDLE.swap(0, Ordering::Relaxed);
-        if h != 0 {
+        release_held_system_keys();
+        VIEWER_HWND.store(0, Ordering::Release);
+        let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+        if tid != 0 {
             unsafe {
-                let _ = UnhookWindowsHookEx(h);
+                let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
             }
         }
     }
