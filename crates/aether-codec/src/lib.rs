@@ -1780,6 +1780,8 @@ pub struct ScreenDecoder {
     hw_hevc: Option<HwDecoder>,
     #[cfg(target_os = "windows")]
     hevc_failed: bool,
+    #[cfg(target_os = "windows")]
+    hw_consecutive_idr_failures: u8,
     /// Set after switching decoders mid-stream: P-frames are refused until the next keyframe.
     awaiting_keyframe: bool,
     backend: String,
@@ -1808,6 +1810,8 @@ impl ScreenDecoder {
             hw_hevc: None,
             #[cfg(target_os = "windows")]
             hevc_failed: false,
+            #[cfg(target_os = "windows")]
+            hw_consecutive_idr_failures: 0,
             awaiting_keyframe: false,
             backend: String::new(),
             tile_w: 0,
@@ -1845,7 +1849,7 @@ impl ScreenDecoder {
 
                 #[cfg(target_os = "windows")]
                 if let Some(result) =
-                    self.decode_h264_hardware(packet, width, height, bt709, recycle)
+                    self.decode_h264_hardware(packet, width, height, bt709, is_keyframe, recycle)
                 {
                     return result;
                 }
@@ -1898,9 +1902,15 @@ impl ScreenDecoder {
                     return Err(CodecError::NeedKeyframe);
                 }
                 #[cfg(target_os = "windows")]
-                if let Some(result) =
-                    self.decode_mf_hardware(VideoCodec::Hevc, packet, width, height, bt709, recycle)
-                {
+                if let Some(result) = self.decode_mf_hardware(
+                    VideoCodec::Hevc,
+                    packet,
+                    width,
+                    height,
+                    bt709,
+                    is_keyframe,
+                    recycle,
+                ) {
                     return result;
                 }
                 Err(CodecError::InvalidHeader)
@@ -1985,9 +1995,18 @@ impl ScreenDecoder {
         width: u32,
         height: u32,
         bt709: bool,
+        is_keyframe: bool,
         recycle: Option<DecodedYuvPlanes>,
     ) -> Option<Result<Option<DecodedYuvPlanes>, CodecError>> {
-        self.decode_mf_hardware(VideoCodec::H264, annexb, width, height, bt709, recycle)
+        self.decode_mf_hardware(
+            VideoCodec::H264,
+            annexb,
+            width,
+            height,
+            bt709,
+            is_keyframe,
+            recycle,
+        )
     }
 
     #[cfg(target_os = "windows")]
@@ -1998,6 +2017,7 @@ impl ScreenDecoder {
         width: u32,
         height: u32,
         bt709: bool,
+        is_keyframe: bool,
         recycle: Option<DecodedYuvPlanes>,
     ) -> Option<Result<Option<DecodedYuvPlanes>, CodecError>> {
         if !hardware_decoding_allowed() {
@@ -2013,6 +2033,11 @@ impl ScreenDecoder {
         };
         if *failed {
             return None;
+        }
+        // Never initialize a fresh hardware decoder on a partial P-frame without SPS/PPS/IDR.
+        if slot.is_none() && !is_keyframe {
+            self.awaiting_keyframe = true;
+            return Some(Err(CodecError::NeedKeyframe));
         }
         if slot.is_none() {
             match HwDecoder::open(codec) {
@@ -2038,18 +2063,59 @@ impl ScreenDecoder {
             Ok(planes) => {
                 if planes.is_some() {
                     self.awaiting_keyframe = false;
+                    self.hw_consecutive_idr_failures = 0;
                 }
                 Some(Ok(planes))
             }
             Err(err) => {
-                tracing::warn!(
-                    "Media Foundation {} decoder failed: {err}",
-                    codec.label()
-                );
-                *slot = None;
-                *failed = true;
+                // Never permanently poison the hardware decoder on a transient P-frame / packet-loss
+                // / resize error: request a fresh IDR via PLI instead.
                 self.awaiting_keyframe = true;
-                Some(Err(CodecError::Hardware(err)))
+                if is_keyframe {
+                    self.hw_consecutive_idr_failures =
+                        self.hw_consecutive_idr_failures.saturating_add(1);
+                    tracing::warn!(
+                        "Hardware {} decoder failed on IDR #{}: {err}",
+                        codec.label(),
+                        self.hw_consecutive_idr_failures
+                    );
+                    // Secondary hardware fallback: if AMF/NVDEC fails on an IDR, try Media
+                    // Foundation DXVA hardware before ever falling back to CPU software decode.
+                    if matches!(slot, Some(HwDecoder::Amf(_)) | Some(HwDecoder::Nvdec(_))) {
+                        if let Ok(mf_dec) = mf_h264_dec::MfH264Decoder::new(codec) {
+                            tracing::info!(
+                                "Switching {} hardware decoder fallback -> {}",
+                                codec.label(),
+                                mf_dec.name()
+                            );
+                            self.backend = mf_dec.name().to_string();
+                            *slot = Some(HwDecoder::Mf(mf_dec));
+                            if let Ok(planes) = slot
+                                .as_mut()
+                                .unwrap()
+                                .decode_into(annexb, width, height, bt709, None)
+                            {
+                                if planes.is_some() {
+                                    self.awaiting_keyframe = false;
+                                    self.hw_consecutive_idr_failures = 0;
+                                }
+                                return Some(Ok(planes));
+                            }
+                        }
+                    }
+                    if self.hw_consecutive_idr_failures >= 8 {
+                        tracing::error!(
+                            "Hardware {} decoder failed on 8 consecutive IDRs; falling back to software",
+                            codec.label()
+                        );
+                        *slot = None;
+                        *failed = true;
+                        return None;
+                    }
+                } else {
+                    tracing::debug!("Transient P-frame decode drop ({err}); requesting IDR");
+                }
+                Some(Err(CodecError::NeedKeyframe))
             }
         }
     }

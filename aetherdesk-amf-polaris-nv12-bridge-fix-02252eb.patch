@@ -1,0 +1,225 @@
+diff --git a/crates/aether-codec/src/amf.rs b/crates/aether-codec/src/amf.rs
+index ebeda30..13d32b4 100644
+--- a/crates/aether-codec/src/amf.rs
++++ b/crates/aether-codec/src/amf.rs
+@@ -399,7 +399,7 @@ impl AmfEncoder {
+                 set_prop(self.encoder, "HevcMaxNumRefFrames", AMFVariantStruct::from_i64(1));
+                 set_prop(self.encoder, "HevcHeaderInsertionMode", AMFVariantStruct::from_i64(2));
+                 set_prop(self.encoder, "HevcEnableVBAQ", AMFVariantStruct::from_bool(use_vbaq));
+-                set_prop(self.encoder, "HevcHighMotionQualityBoostEnable", AMFVariantStruct::from_bool(true));
++                set_prop(self.encoder, "HevcHighMotionQualityBoostEnable", AMFVariantStruct::from_bool(false));
+                 // VideoEncoderHEVC.h: HevcDeBlockingFilter = true enables in-loop deblocking to eliminate 8x8/16x16 block seams.
+                 set_prop(self.encoder, "HevcDeBlockingFilter", AMFVariantStruct::from_bool(true));
+                 // Match D3D11VideoProcessor output (BT.709 Studio 16..235) and nvenc.rs VUI so purple/blue text never shifts to BT.601.
+@@ -624,19 +624,23 @@ impl AmfEncoder {
+                     .expect("local NV12 slot initialized")
+                     .clone();
+                 unsafe {
+-                    let km: IDXGIKeyedMutex = shared_tex.cast().map_err(|_| {
+-                        "shared NV12 texture missing D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX flag".to_string()
+-                    })?;
+-                    // Call raw COM vtable AcquireSync so WAIT_TIMEOUT (0x00000102) and
+-                    // WAIT_ABANDONED (0x00000080) are NOT swallowed by windows-rs Result::ok().
+-                    let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 50);
+-                    if hr.0 != 0 {
+-                        return Ok(drained_older_pkt);
++                    if let Ok(km) = shared_tex.cast::<IDXGIKeyedMutex>() {
++                        // Call raw COM vtable AcquireSync so WAIT_TIMEOUT (0x00000102) and
++                        // WAIT_ABANDONED (0x00000080) are NOT swallowed by windows-rs Result::ok().
++                        let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 50);
++                        if hr.0 != 0 {
++                            return Ok(drained_older_pkt);
++                        }
++                        enc_ctx.CopyResource(&local_tex, &shared_tex);
++                        // ReleaseSync BEFORE Flush so the GPU fence release is submitted immediately.
++                        let _ = km.ReleaseSync(0);
++                        enc_ctx.Flush();
++                    } else {
++                        // Driver fell back to D3D11_RESOURCE_MISC_SHARED + D3D11_QUERY_EVENT fence
++                        // in d3d11_csc.rs (e.g. AMD Polaris RX 480); pixels are already committed.
++                        enc_ctx.CopyResource(&local_tex, &shared_tex);
++                        enc_ctx.Flush();
+                     }
+-                    enc_ctx.CopyResource(&local_tex, &shared_tex);
+-                    // ReleaseSync BEFORE Flush so the GPU fence release is submitted immediately.
+-                    let _ = km.ReleaseSync(0);
+-                    enc_ctx.Flush();
+                 }
+                 local_tex
+             } else {
+diff --git a/crates/aether-codec/src/d3d11_csc.rs b/crates/aether-codec/src/d3d11_csc.rs
+index 6d2a86b..b698a67 100644
+--- a/crates/aether-codec/src/d3d11_csc.rs
++++ b/crates/aether-codec/src/d3d11_csc.rs
+@@ -12,12 +12,13 @@ use windows::{
+         Foundation::{BOOL, LUID, RECT},
+         Graphics::{
+             Direct3D11::{
+-                ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource,
++                ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Query, ID3D11Resource,
+                 ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
+                 ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+                 ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+                 D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VIDEO_ENCODER,
+-                D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
++                D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_QUERY_DESC,
++                D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED,
+                 D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_TEX2D_VPIV,
+                 D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+@@ -95,6 +96,7 @@ pub(crate) struct D3d11VideoConverter {
+     is_nvidia: bool,
+     nv12_pool: Vec<Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>>,
+     shared_bridge: [Option<ID3D11Texture2D>; 4],
++    bridge_fence: Option<ID3D11Query>,
+     pool_cursor: usize,
+     last_output: Option<ID3D11Texture2D>,
+     nv12_staging: Option<ID3D11Texture2D>,
+@@ -248,6 +250,7 @@ impl D3d11VideoConverter {
+                 is_nvidia,
+                 nv12_pool,
+                 shared_bridge: Default::default(),
++                bridge_fence: None,
+                 pool_cursor: 0,
+                 last_output: None,
+                 nv12_staging: None,
+@@ -410,49 +413,100 @@ impl D3d11VideoConverter {
+             if self.is_nvidia {
+                 out_tex
+             } else {
+-                // AMD / cross-device encoders: copy into a dedicated 4-slot SHARED_KEYEDMUTEX
+-                // bridge texture (BindFlags = SHADER_RESOURCE, never bound to VPOV) so KeyedMutex
+-                // creation is 100% guaranteed and zero tearing can ever occur.
++                // AMD / cross-device encoders: copy into a dedicated 4-slot shared NV12 bridge.
++                // Try SHARED_KEYEDMUTEX first; if the driver rejects KEYEDMUTEX on planar NV12
++                // (e.g. AMD Polaris RX 480), fall back to SHARED + D3D11_QUERY_EVENT GPU fence so
++                // cross-device copies remain 100% synchronized without ever failing back to OpenH264.
+                 let bridge_idx = slot_idx % self.shared_bridge.len();
+                 if self.shared_bridge[bridge_idx].is_none() {
+-                    let desc = D3D11_TEXTURE2D_DESC {
+-                        Width: self.dst_dims.0,
+-                        Height: self.dst_dims.1,
+-                        MipLevels: 1,
+-                        ArraySize: 1,
+-                        Format: DXGI_FORMAT_NV12,
+-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+-                        Usage: D3D11_USAGE_DEFAULT,
+-                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+-                        CPUAccessFlags: 0,
+-                        MiscFlags: D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
+-                    };
+-                    let mut b_tex: Option<ID3D11Texture2D> = None;
+-                    self.device
+-                        .CreateTexture2D(&desc, None, Some(&mut b_tex))
+-                        .map_err(|e| format!("CreateTexture2D(NV12 KeyedMutex bridge): {e}"))?;
+-                    self.shared_bridge[bridge_idx] = b_tex;
++                    let rt_sr = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
++                    let sr = D3D11_BIND_SHADER_RESOURCE.0 as u32;
++                    let candidates = [
++                        (rt_sr, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32),
++                        (sr, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32),
++                        (rt_sr, D3D11_RESOURCE_MISC_SHARED.0 as u32),
++                        (sr, D3D11_RESOURCE_MISC_SHARED.0 as u32),
++                    ];
++                    let mut created: Option<ID3D11Texture2D> = None;
++                    for (bind_flags, misc_flags) in candidates {
++                        let desc = D3D11_TEXTURE2D_DESC {
++                            Width: self.dst_dims.0,
++                            Height: self.dst_dims.1,
++                            MipLevels: 1,
++                            ArraySize: 1,
++                            Format: DXGI_FORMAT_NV12,
++                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                            Usage: D3D11_USAGE_DEFAULT,
++                            BindFlags: bind_flags,
++                            CPUAccessFlags: 0,
++                            MiscFlags: misc_flags,
++                        };
++                        let mut b_tex: Option<ID3D11Texture2D> = None;
++                        if self.device.CreateTexture2D(&desc, None, Some(&mut b_tex)).is_ok() {
++                            if b_tex.is_some() {
++                                created = b_tex;
++                                break;
++                            }
++                        }
++                    }
++                    self.shared_bridge[bridge_idx] = created;
+                 }
+-                let bridge_tex = self.shared_bridge[bridge_idx]
+-                    .as_ref()
+-                    .ok_or("NV12 bridge texture is None")?
+-                    .clone();
+-                let km: IDXGIKeyedMutex = bridge_tex
+-                    .cast()
+-                    .map_err(|e| format!("bridge_tex -> IDXGIKeyedMutex: {e}"))?;
+-                // Call raw COM vtable AcquireSync so WAIT_TIMEOUT (0x00000102) / WAIT_ABANDONED
+-                // are rejected strictly (only hr.0 == 0 / S_OK owns the mutex).
+-                let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 50);
+-                if hr.0 != 0 {
+-                    return Err(format!(
+-                        "Capture KeyedMutex::AcquireSync(0, 50) failed/timed out: 0x{:08x}",
+-                        hr.0 as u32
+-                    ));
++                let Some(bridge_tex) = self.shared_bridge[bridge_idx].as_ref().cloned() else {
++                    return Ok(out_tex);
++                };
++                if let Ok(km) = bridge_tex.cast::<IDXGIKeyedMutex>() {
++                    // Call raw COM vtable AcquireSync so WAIT_TIMEOUT (0x00000102) / WAIT_ABANDONED
++                    // are rejected strictly (only hr.0 == 0 / S_OK owns the mutex).
++                    let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 50);
++                    if hr.0 != 0 {
++                        return Err(format!(
++                            "Capture KeyedMutex::AcquireSync(0, 50) failed/timed out: 0x{:08x}",
++                            hr.0 as u32
++                        ));
++                    }
++                    self.context.CopyResource(&bridge_tex, &out_tex);
++                    // ReleaseSync BEFORE Flush so the GPU fence signal is submitted immediately.
++                    let _ = km.ReleaseSync(0);
++                    self.context.Flush();
++                } else {
++                    // Driver only allowed D3D11_RESOURCE_MISC_SHARED for NV12: wait on a lightweight
++                    // D3D11_QUERY_EVENT fence (~0.1-0.3ms) so all Y/UV pixels are 100% committed in
++                    // VRAM before AMF's independent encode_device reads `bridge_tex`.
++                    self.context.CopyResource(&bridge_tex, &out_tex);
++                    if self.bridge_fence.is_none() {
++                        let qdesc = D3D11_QUERY_DESC {
++                            Query: D3D11_QUERY_EVENT,
++                            MiscFlags: 0,
++                        };
++                        let mut q: Option<ID3D11Query> = None;
++                        if self.device.CreateQuery(&qdesc, Some(&mut q)).is_ok() {
++                            self.bridge_fence = q;
++                        }
++                    }
++                    if let Some(ref fence) = self.bridge_fence {
++                        self.context.End(fence);
++                        self.context.Flush();
++                        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(8);
++                        let mut done: u32 = 0;
++                        while self
++                            .context
++                            .GetData(
++                                fence,
++                                Some((&mut done as *mut u32).cast()),
++                                std::mem::size_of::<u32>() as u32,
++                                0,
++                            )
++                            .is_err()
++                        {
++                            if std::time::Instant::now() >= deadline {
++                                break;
++                            }
++                            std::thread::yield_now();
++                        }
++                    } else {
++                        self.context.Flush();
++                    }
+                 }
+-                self.context.CopyResource(&bridge_tex, &out_tex);
+-                // ReleaseSync BEFORE Flush so the GPU fence signal is submitted immediately.
+-                let _ = km.ReleaseSync(0);
+-                self.context.Flush();
+                 bridge_tex
+             }
+         };

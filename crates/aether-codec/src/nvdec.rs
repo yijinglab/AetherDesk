@@ -73,8 +73,8 @@ unsafe extern "system" fn on_video_sequence(
         },
         ulCreationFlags: CUDA_VIDEO_CREATE_PREFER_CUVID,
         bitDepthMinus8: u32::from(f.bit_depth_luma_minus8),
-        ulMaxWidth: coded_w,
-        ulMaxHeight: coded_h,
+        ulMaxWidth: coded_w.max(4096),
+        ulMaxHeight: coded_h.max(4096),
         display_area: CudaRectI16 {
             left: f.display_area.left as i16,
             top: f.display_area.top as i16,

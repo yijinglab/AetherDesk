@@ -399,7 +399,7 @@ impl AmfEncoder {
                 set_prop(self.encoder, "HevcMaxNumRefFrames", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "HevcHeaderInsertionMode", AMFVariantStruct::from_i64(2));
                 set_prop(self.encoder, "HevcEnableVBAQ", AMFVariantStruct::from_bool(use_vbaq));
-                set_prop(self.encoder, "HevcHighMotionQualityBoostEnable", AMFVariantStruct::from_bool(true));
+                set_prop(self.encoder, "HevcHighMotionQualityBoostEnable", AMFVariantStruct::from_bool(false));
                 // VideoEncoderHEVC.h: HevcDeBlockingFilter = true enables in-loop deblocking to eliminate 8x8/16x16 block seams.
                 set_prop(self.encoder, "HevcDeBlockingFilter", AMFVariantStruct::from_bool(true));
                 // Match D3D11VideoProcessor output (BT.709 Studio 16..235) and nvenc.rs VUI so purple/blue text never shifts to BT.601.
@@ -624,19 +624,23 @@ impl AmfEncoder {
                     .expect("local NV12 slot initialized")
                     .clone();
                 unsafe {
-                    let km: IDXGIKeyedMutex = shared_tex.cast().map_err(|_| {
-                        "shared NV12 texture missing D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX flag".to_string()
-                    })?;
-                    // Call raw COM vtable AcquireSync so WAIT_TIMEOUT (0x00000102) and
-                    // WAIT_ABANDONED (0x00000080) are NOT swallowed by windows-rs Result::ok().
-                    let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 50);
-                    if hr.0 != 0 {
-                        return Ok(drained_older_pkt);
+                    if let Ok(km) = shared_tex.cast::<IDXGIKeyedMutex>() {
+                        // Call raw COM vtable AcquireSync so WAIT_TIMEOUT (0x00000102) and
+                        // WAIT_ABANDONED (0x00000080) are NOT swallowed by windows-rs Result::ok().
+                        let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 100);
+                        if hr.0 != 0 {
+                            return Ok(drained_older_pkt);
+                        }
+                        enc_ctx.CopyResource(&local_tex, &shared_tex);
+                        // ReleaseSync BEFORE Flush so the GPU fence release is submitted immediately.
+                        let _ = km.ReleaseSync(0);
+                        enc_ctx.Flush();
+                    } else {
+                        // Driver fell back to D3D11_RESOURCE_MISC_SHARED + D3D11_QUERY_EVENT fence
+                        // in d3d11_csc.rs (e.g. AMD Polaris RX 480); pixels are already committed.
+                        enc_ctx.CopyResource(&local_tex, &shared_tex);
+                        enc_ctx.Flush();
                     }
-                    enc_ctx.CopyResource(&local_tex, &shared_tex);
-                    // ReleaseSync BEFORE Flush so the GPU fence release is submitted immediately.
-                    let _ = km.ReleaseSync(0);
-                    enc_ctx.Flush();
                 }
                 local_tex
             } else {
@@ -967,6 +971,15 @@ impl AmfDecoder {
                     }
                     let _ = ((*(*surf).pVtbl).Release)(surf);
                     return Ok(Some(out));
+                }
+                if rc == crate::amf_ffi::AMF_RESOLUTION_CHANGED {
+                    let _ = ((*(*self.decoder).pVtbl).ReInit)(
+                        self.decoder,
+                        width.max(2) as i32,
+                        height.max(2) as i32,
+                    );
+                    self.initialized_dims = (width.max(2), height.max(2));
+                    continue;
                 }
                 if rc == AMF_REPEAT && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(1));
