@@ -378,7 +378,14 @@ impl RelayServer {
                             acc.mode().as_str(),
                             udp_port,
                         );
-                        Some(Arc::new(acc))
+                        let acc = Arc::new(acc);
+                        if let Some(udp) = udp_relay.as_ref() {
+                            let xdp_reap = Arc::clone(&acc);
+                            udp.table().set_on_expired_hook(Arc::new(move |ids| {
+                                xdp_reap.remove_sessions(ids);
+                            }));
+                        }
+                        Some(acc)
                     }
                     Err(err) => {
                         tracing::warn!(

@@ -373,12 +373,15 @@ struct SessionHalf {
 }
 
 /// Shared lock-free routing table and session lifecycle registry.
+type OnExpiredHook = Arc<dyn Fn(&[u64]) + Send + Sync>;
+
 pub struct UdpRelayTable {
     routes: DashMap<u64, Arc<SessionHalf>>,
     stats: Arc<UdpRelayStats>,
     epoch: Instant,
     default_rate_mbps: u64,
     default_ttl: Duration,
+    on_expired: parking_lot::Mutex<Option<OnExpiredHook>>,
 }
 
 impl UdpRelayTable {
@@ -389,7 +392,14 @@ impl UdpRelayTable {
             epoch: Instant::now(),
             default_rate_mbps,
             default_ttl,
+            on_expired: parking_lot::Mutex::new(None),
         }
+    }
+
+    /// Registers a callback invoked with expired `session_id`s whenever `purge_expired_ids` reaps them
+    /// (used to keep the kernel XDP `SESSION_MAP` cleanly garbage-collected).
+    pub fn set_on_expired_hook(&self, hook: OnExpiredHook) {
+        *self.on_expired.lock() = Some(hook);
     }
 
     #[inline]
@@ -506,19 +516,34 @@ impl UdpRelayTable {
         }
     }
 
-    /// Purges expired sessions (called periodically by background reaper).
-    pub fn purge_expired(&self) -> usize {
+    /// Purges expired sessions and returns the removed `session_id` list (also notifies any
+    /// registered `on_expired` hook such as the XDP kernel `SESSION_MAP` cleaner).
+    pub fn purge_expired_ids(&self) -> Vec<u64> {
         let now_ms = self.now_ms();
-        let before = self.routes.len();
-        self.routes
-            .retain(|_, half| half.expires_at_ms.load(Ordering::Relaxed) > now_ms);
-        let removed = before.saturating_sub(self.routes.len());
-        if removed > 0 {
+        let mut expired = Vec::new();
+        self.routes.retain(|&sid, half| {
+            if half.expires_at_ms.load(Ordering::Relaxed) > now_ms {
+                true
+            } else {
+                expired.push(sid);
+                false
+            }
+        });
+        if !expired.is_empty() {
             self.stats
                 .active_sessions
                 .store((self.routes.len() / 2) as u64, Ordering::Relaxed);
+            let hook = self.on_expired.lock().clone();
+            if let Some(cb) = hook {
+                cb(&expired);
+            }
         }
-        removed
+        expired
+    }
+
+    /// Purges expired sessions (called periodically by background reaper).
+    pub fn purge_expired(&self) -> usize {
+        self.purge_expired_ids().len()
     }
 
     /// Zero-allocation hot-path packet validator and route resolver.

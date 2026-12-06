@@ -13,6 +13,10 @@
 //!   already-encrypted QUIC TLS 1.3 control stream) so the relay server can never read desktop
 //!   video, audio, or input packets.
 
+use aes_gcm::{
+    aead::{AeadInPlace, KeyInit},
+    Aes256Gcm, Nonce, Tag,
+};
 use anyhow::{bail, Context};
 use bytes::Bytes;
 use std::{
@@ -122,12 +126,21 @@ pub fn compute_relay_mac(secret: &[u8; 16], session_id: u64, seq: u64, payload: 
 }
 
 // ---------------------------------------------------------------------------
-// Zero-Trust E2EE (BLAKE3 keyed XOF stream cipher + 16-byte keyed MAC)
+// Zero-Trust E2EE (Hardware AES-NI / PCLMULQDQ AES-256-GCM AEAD, single-pass)
 // ---------------------------------------------------------------------------
+
+#[inline(always)]
+fn build_gcm_nonce(session_id: u64, seq: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    let sid_fold = (session_id as u32) ^ ((session_id >> 32) as u32);
+    nonce[0..4].copy_from_slice(&sid_fold.to_be_bytes());
+    nonce[4..12].copy_from_slice(&seq.to_be_bytes());
+    nonce
+}
 
 #[inline]
 fn e2ee_seal_into(
-    e2ee_key: &[u8; 32],
+    cipher: &Aes256Gcm,
     session_id: u64,
     seq: u64,
     plaintext: &[u8],
@@ -136,33 +149,21 @@ fn e2ee_seal_into(
     let pt_len = plaintext.len();
     let total = pt_len + E2EE_TAG_LEN;
     debug_assert!(out_cipher_and_tag.len() >= total);
+    out_cipher_and_tag[..pt_len].copy_from_slice(plaintext);
 
-    // 1. Keystream from BLAKE3 keyed XOF bound to (session_id || seq).
-    let mut nonce = [0u8; 16];
-    nonce[0..8].copy_from_slice(&session_id.to_be_bytes());
-    nonce[8..16].copy_from_slice(&seq.to_be_bytes());
-    let mut ks_hasher = blake3::Hasher::new_keyed(e2ee_key);
-    ks_hasher.update(b"aether-udp-e2ee-ks-v1");
-    ks_hasher.update(&nonce);
-    let mut reader = ks_hasher.finalize_xof();
-    reader.fill(&mut out_cipher_and_tag[..pt_len]);
-    for (dst, &src) in out_cipher_and_tag[..pt_len].iter_mut().zip(plaintext.iter()) {
-        *dst ^= src;
-    }
-
-    // 2. Encrypt-then-MAC 16-byte tag over (nonce || ciphertext).
-    let mut mac_hasher = blake3::Hasher::new_keyed(e2ee_key);
-    mac_hasher.update(b"aether-udp-e2ee-mac-v1");
-    mac_hasher.update(&nonce);
-    mac_hasher.update(&out_cipher_and_tag[..pt_len]);
-    let tag = mac_hasher.finalize();
-    out_cipher_and_tag[pt_len..total].copy_from_slice(&tag.as_bytes()[..E2EE_TAG_LEN]);
+    let nonce_bytes = build_gcm_nonce(session_id, seq);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let aad = session_id.to_be_bytes();
+    let tag = cipher
+        .encrypt_in_place_detached(nonce, &aad, &mut out_cipher_and_tag[..pt_len])
+        .expect("AES-256-GCM in-place encrypt failed");
+    out_cipher_and_tag[pt_len..total].copy_from_slice(tag.as_slice());
     total
 }
 
 #[inline]
 fn e2ee_open_in_place(
-    e2ee_key: &[u8; 32],
+    cipher: &Aes256Gcm,
     session_id: u64,
     seq: u64,
     cipher_and_tag: &mut [u8],
@@ -171,45 +172,12 @@ fn e2ee_open_in_place(
         return None;
     }
     let pt_len = cipher_and_tag.len() - E2EE_TAG_LEN;
-    let mut nonce = [0u8; 16];
-    nonce[0..8].copy_from_slice(&session_id.to_be_bytes());
-    nonce[8..16].copy_from_slice(&seq.to_be_bytes());
-
-    // 1. Verify MAC in constant time before decrypting.
-    let mut mac_hasher = blake3::Hasher::new_keyed(e2ee_key);
-    mac_hasher.update(b"aether-udp-e2ee-mac-v1");
-    mac_hasher.update(&nonce);
-    mac_hasher.update(&cipher_and_tag[..pt_len]);
-    let expected = mac_hasher.finalize();
-    let mut diff = 0u8;
-    for (a, b) in expected.as_bytes()[..E2EE_TAG_LEN]
-        .iter()
-        .zip(&cipher_and_tag[pt_len..])
-    {
-        diff |= a ^ b;
-    }
-    if diff != 0 {
-        return None;
-    }
-
-    // 2. XOR keystream to recover plaintext in place.
-    let mut ks_hasher = blake3::Hasher::new_keyed(e2ee_key);
-    ks_hasher.update(b"aether-udp-e2ee-ks-v1");
-    ks_hasher.update(&nonce);
-    let mut reader = ks_hasher.finalize_xof();
-    let mut ks = [0u8; 2048];
-    if pt_len <= ks.len() {
-        reader.fill(&mut ks[..pt_len]);
-        for (c, &k) in cipher_and_tag[..pt_len].iter_mut().zip(&ks[..pt_len]) {
-            *c ^= k;
-        }
-    } else {
-        let mut ks_vec = vec![0u8; pt_len];
-        reader.fill(&mut ks_vec);
-        for (c, &k) in cipher_and_tag[..pt_len].iter_mut().zip(&ks_vec) {
-            *c ^= k;
-        }
-    }
+    let (ct, tag_slice) = cipher_and_tag.split_at_mut(pt_len);
+    let nonce_bytes = build_gcm_nonce(session_id, seq);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let aad = session_id.to_be_bytes();
+    let tag = Tag::from_slice(tag_slice);
+    cipher.decrypt_in_place_detached(nonce, &aad, ct, tag).ok()?;
     Some(pt_len)
 }
 
@@ -385,7 +353,7 @@ pub struct UdpFastPath {
     session_id_send: u64,
     session_id_recv: u64,
     relay_secret: [u8; 16],
-    e2ee_key: [u8; 32],
+    e2ee_cipher: Aes256Gcm,
     next_seq: AtomicU64,
     ready: Arc<AtomicBool>,
     epoch: Instant,
@@ -404,15 +372,44 @@ impl UdpFastPath {
             SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
             SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
         };
-        let sock = UdpSocket::bind(bind_addr).await?;
+        let std_sock = std::net::UdpSocket::bind(bind_addr)?;
+        std_sock.set_nonblocking(true)?;
+
+        // Raise OS UDP send/recv socket buffers from Windows default 64 KiB to 8 MiB so
+        // 250-300 KB 4K IDR bursts never overflow local NIC queues (`WouldBlock` / tail drop).
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            let raw = std_sock.as_raw_socket() as usize;
+            let buf_bytes: i32 = 8 * 1024 * 1024;
+            unsafe {
+                // SOL_SOCKET = 0xFFFF, SO_SNDBUF = 0x1001, SO_RCVBUF = 0x1002
+                #[link(name = "ws2_32")]
+                extern "system" {
+                    fn setsockopt(
+                        s: usize,
+                        level: i32,
+                        optname: i32,
+                        optval: *const u8,
+                        optlen: i32,
+                    ) -> i32;
+                }
+                let _ = setsockopt(raw, 0xFFFF, 0x1001, (&buf_bytes as *const i32).cast(), 4);
+                let _ = setsockopt(raw, 0xFFFF, 0x1002, (&buf_bytes as *const i32).cast(), 4);
+            }
+        }
+
+        let sock = UdpSocket::from_std(std_sock)?;
         sock.connect(relay_addr).await?;
+        let e2ee_cipher = Aes256Gcm::new_from_slice(&e2ee_key)
+            .expect("32-byte key is valid for AES-256-GCM");
         let fp = Arc::new(Self {
             socket: Arc::new(sock),
             relay_addr,
             session_id_send,
             session_id_recv,
             relay_secret,
-            e2ee_key,
+            e2ee_cipher,
             next_seq: AtomicU64::new(1),
             ready: Arc::new(AtomicBool::new(false)),
             epoch: Instant::now(),
@@ -456,7 +453,7 @@ impl UdpFastPath {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let mut wire = [0u8; 1500];
         let sealed_len = e2ee_seal_into(
-            &self.e2ee_key,
+            &self.e2ee_cipher,
             self.session_id_send,
             seq,
             plaintext,
@@ -490,7 +487,7 @@ impl UdpFastPath {
             }
             let seq = u64::from_be_bytes(buf[8..16].try_into().unwrap());
             let Some(pt_len) = e2ee_open_in_place(
-                &self.e2ee_key,
+                &self.e2ee_cipher,
                 sid,
                 seq,
                 &mut buf[UDP_RELAY_HEADER_LEN..len],
@@ -519,19 +516,24 @@ mod tests {
     #[test]
     fn e2ee_seal_and_open_roundtrip_and_tamper_reject() {
         let key = [0x42u8; 32];
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
         let pt = b"4k-hevc-video-shard-payload";
         let mut buf = [0u8; 128];
-        let sealed = e2ee_seal_into(&key, 999, 7, pt, &mut buf);
+        let sealed = e2ee_seal_into(&cipher, 999, 7, pt, &mut buf);
         assert_eq!(sealed, pt.len() + E2EE_TAG_LEN);
         assert_ne!(&buf[..pt.len()], pt);
 
         // Tamper 1 bit -> rejected
         let mut tampered = buf;
         tampered[3] ^= 0x01;
-        assert_eq!(e2ee_open_in_place(&key, 999, 7, &mut tampered[..sealed]), None);
+        assert_eq!(e2ee_open_in_place(&cipher, 999, 7, &mut tampered[..sealed]), None);
+
+        // Wrong session_id AAD -> rejected
+        let mut wrong_sid = buf;
+        assert_eq!(e2ee_open_in_place(&cipher, 1000, 7, &mut wrong_sid[..sealed]), None);
 
         // Valid open recovers exact plaintext
-        let opened = e2ee_open_in_place(&key, 999, 7, &mut buf[..sealed]).unwrap();
+        let opened = e2ee_open_in_place(&cipher, 999, 7, &mut buf[..sealed]).unwrap();
         assert_eq!(&buf[..opened], pt);
     }
 }

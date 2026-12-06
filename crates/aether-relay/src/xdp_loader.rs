@@ -1,12 +1,12 @@
 //! Aya eBPF/XDP kernel-driver accelerator for `aether-relay` (`3478/udp`).
 //!
 //! Provides a 3-tier automatic attachment strategy:
-//! 1. `XdpFlags::DRV_MODE` (native NIC driver zero-copy XDP_TX)
+//! 1. `XdpFlags::DRV_MODE` (native NIC driver zero-copy `XDP_TX`)
 //! 2. `XdpFlags::SKB_MODE` (generic kernel SKB fallback for virtio/cloud NICs without native XDP)
 //! 3. Caller falls back seamlessly to user-space `SO_REUSEPORT` `recvmmsg`/`sendmmsg` if attach fails.
 
-use aether_ebpf_common::XdpRelayCounters;
 use crate::udp_relay::UdpSessionPair;
+use aether_ebpf_common::XdpRelayCounters;
 
 /// Active XDP attachment mode reported via `/healthz`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,9 +29,9 @@ mod imp {
     use super::*;
     use aether_ebpf_common::XdpSessionEntry;
     use anyhow::{anyhow, Context};
-    use aya::maps::{Array, HashMap as BpfHashMap, PerCpuArray};
+    use aya::maps::{HashMap as BpfHashMap, PerCpuArray};
     use aya::programs::{Xdp, XdpFlags};
-    use aya::{include_bytes_aligned, Ebpf};
+    use aya::{include_bytes_aligned, Ebpf, EbpfLoader};
     use parking_lot::Mutex;
 
     fn monotonic_now_ns() -> u64 {
@@ -90,26 +90,24 @@ mod imp {
             raise_memlock_rlimit();
             let iface = resolve_iface(iface_spec);
 
-            let mut ebpf = Ebpf::load(include_bytes_aligned!(concat!(
-                env!("OUT_DIR"),
-                "/aether-ebpf"
-            )))
-            .context("failed to load aether-ebpf ELF into kernel")?;
-
-            // Configure listening UDP port before attaching so first packets are immediately handled.
-            {
-                let mut cfg_port: Array<_, u32> = Array::try_from(
-                    ebpf.map_mut("CONFIG_PORT")
-                        .ok_or_else(|| anyhow!("missing CONFIG_PORT map in aether-ebpf"))?,
-                )?;
-                cfg_port.set(0, udp_port as u32, 0)?;
-            }
+            // Inject the listening UDP port directly into `.rodata` global so the kernel verifier
+            // folds the port filter into a zero-memory-lookup immediate comparison instruction.
+            let port_be = udp_port.to_be();
+            let mut ebpf = EbpfLoader::new()
+                .set_global("RELAY_UDP_PORT_BE", &port_be, true)
+                .load(include_bytes_aligned!(concat!(
+                    env!("OUT_DIR"),
+                    "/aether-ebpf"
+                )))
+                .context("failed to load aether-ebpf ELF into kernel")?;
 
             let program: &mut Xdp = ebpf
                 .program_mut("aether_xdp_relay")
                 .ok_or_else(|| anyhow!("missing aether_xdp_relay XDP program"))?
                 .try_into()?;
-            program.load().context("kernel verifier rejected aether_xdp_relay")?;
+            program
+                .load()
+                .context("kernel verifier rejected aether_xdp_relay")?;
 
             let mode = match program.attach(&iface, XdpFlags::DRV_MODE) {
                 Ok(_) => XdpAttachMode::DriverNative,
@@ -181,6 +179,11 @@ mod imp {
             if let Ok(mut sessions) = BpfHashMap::<_, u64, XdpSessionEntry>::try_from(map) {
                 for id in [Some(session_id), peer_session_id].into_iter().flatten() {
                     if let Ok(mut entry) = sessions.get(&id, 0) {
+                        // Guard against clobbering active kernel state (max_seq / replay_words /
+                        // learned NAT dst): if >30s TTL remains, XDP is already auto-renewing it.
+                        if entry.expires_at_ns.saturating_sub(now_ns) > 30_000_000_000 {
+                            continue;
+                        }
                         entry.expires_at_ns = new_exp_ns;
                         let _ = sessions.insert(id, entry, 0);
                     }
@@ -197,6 +200,23 @@ mod imp {
                 let _ = sessions.remove(&session_id);
                 if let Some(peer_id) = peer_session_id {
                     let _ = sessions.remove(&peer_id);
+                }
+            }
+        }
+
+        /// Batch-removes expired session IDs reaped by `UdpRelayTable` so `SESSION_MAP` never
+        /// hits its 16,384-entry ceiling over long uptime.
+        pub fn remove_sessions(&self, session_ids: &[u64]) {
+            if session_ids.is_empty() {
+                return;
+            }
+            let mut ebpf = self.ebpf.lock();
+            let Some(map) = ebpf.map_mut("SESSION_MAP") else {
+                return;
+            };
+            if let Ok(mut sessions) = BpfHashMap::<_, u64, XdpSessionEntry>::try_from(map) {
+                for id in session_ids {
+                    let _ = sessions.remove(id);
                 }
             }
         }
@@ -261,6 +281,8 @@ mod imp {
         }
 
         pub fn remove_session(&self, _session_id: u64, _peer_session_id: Option<u64>) {}
+
+        pub fn remove_sessions(&self, _session_ids: &[u64]) {}
 
         pub fn read_totals(&self) -> XdpRelayCounters {
             XdpRelayCounters::default()
