@@ -39,7 +39,7 @@ const HOST_QUEUE_BACKSTOP_US: u32 = 150_000;
 /// low-RTT links recover in ~60ms instead of waiting a fixed 800ms.
 /// Number of skip-MB P-frames emitted after the desktop stops changing to flush 1-2 frame
 /// lookahead/reorder buffers inside hardware H.264 encoders (NVENC/QSV/AMF) and DXVA decoders.
-const IDLE_TAIL_FLUSH_FRAMES: u8 = 3;
+const IDLE_TAIL_FLUSH_FRAMES: u8 = 1;
 /// Spacing between idle tail-flush frames once DXGI updates stop.
 const IDLE_TAIL_FLUSH_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -1476,12 +1476,9 @@ pub async fn serve_authenticated_peer(
                 {
                     tail_flush_remaining -= 1;
                     last_flush_at = Instant::now();
-                    // On the final settle frame (~60-80ms after scrolling stops), request a crisp
-                    // low-QP IDR refresh when the link is uncongested so any high-QP scroll blur
-                    // or terminal color residual snaps immediately to native sharpness.
-                    if tail_flush_remaining == 0 && !backlog_active && !draining {
-                        encoder.request_keyframe();
-                    }
+                    // Emit a single lightweight low-motion settle P-frame (~2-5 KB) after motion
+                    // stops to refine text sharpness WITHOUT forcing a 380 KB 4K IDR keyframe on
+                    // every blinking terminal cursor or clock tick.
                     if let Ok(Some(flushed)) = encoder.reencode_last_frame() {
                         frame_is_synthetic = true;
                         pre_encoded = Some(flushed);

@@ -987,7 +987,7 @@ async fn run_viewer_streams(
                 }
                 Err(_) => {
                     *awaiting_recovery = true;
-                    if last_pli_at.elapsed() >= Duration::from_millis(120) {
+                    if last_pli_at.elapsed() >= Duration::from_millis(500) {
                         *last_pli_at = Instant::now();
                         pli_one.store(true, Ordering::Relaxed);
                         notify_one.notify_one();
@@ -1006,7 +1006,7 @@ async fn run_viewer_streams(
             if decode_queue_worker.take_overflow() {
                 awaiting_recovery_keyframe = true;
                 pending.clear();
-                if last_pli_at.elapsed() >= Duration::from_millis(100) {
+                if last_pli_at.elapsed() >= Duration::from_millis(500) {
                     last_pli_at = Instant::now();
                     pli_decode.store(true, Ordering::Relaxed);
                     notify_decode.notify_one();
@@ -1034,7 +1034,7 @@ async fn run_viewer_streams(
                     // Reject broken-chain P-frames while awaiting IDR recovery so corrupted motion
                     // vectors never smear black blocks across text, and advance credit ACK window.
                     ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
-                    if last_pli_at.elapsed() >= Duration::from_millis(100) {
+                    if last_pli_at.elapsed() >= Duration::from_millis(500) {
                         last_pli_at = Instant::now();
                         pli_decode.store(true, Ordering::Relaxed);
                         notify_decode.notify_one();
@@ -1052,7 +1052,7 @@ async fn run_viewer_streams(
                         awaiting_recovery_keyframe = true;
                         ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
                         pending.clear();
-                        if last_pli_at.elapsed() >= Duration::from_millis(100) {
+                        if last_pli_at.elapsed() >= Duration::from_millis(500) {
                             last_pli_at = Instant::now();
                             pli_decode.store(true, Ordering::Relaxed);
                             notify_decode.notify_one();
@@ -1113,14 +1113,14 @@ async fn run_viewer_streams(
                         let max_pending = pending.keys().next_back().copied().unwrap_or(oldest_seq);
                         ack_seq_decode.fetch_max(max_pending, Ordering::Relaxed);
                         pending.clear();
-                        if last_pli_at.elapsed() >= Duration::from_millis(100) {
+                        if last_pli_at.elapsed() >= Duration::from_millis(500) {
                             last_pli_at = Instant::now();
                             pli_decode.store(true, Ordering::Relaxed);
                             notify_decode.notify_one();
                         }
                     }
                 }
-                if awaiting_recovery_keyframe && last_pli_at.elapsed() >= Duration::from_millis(120)
+                if awaiting_recovery_keyframe && last_pli_at.elapsed() >= Duration::from_millis(500)
                 {
                     last_pli_at = Instant::now();
                     pli_decode.store(true, Ordering::Relaxed);

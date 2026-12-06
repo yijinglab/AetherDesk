@@ -572,7 +572,7 @@ impl AmfEncoder {
                                 self.frames_submitted,
                                 self.frames_emitted,
                             );
-                            self.frames_emitted = self.frames_submitted.saturating_sub(1);
+                            self.frames_emitted = self.frames_submitted;
                             self.last_emitted_at = Instant::now();
                             effective_force_idr = true;
                         } else if !effective_force_idr {
