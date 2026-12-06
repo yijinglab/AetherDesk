@@ -817,7 +817,7 @@ impl AmfEncoder {
         let Some(prev_local) = self.last_local_nv12.clone() else {
             return Ok(None);
         };
-        let Some(ref enc_ctx) = self.encode_context else {
+        let Some(enc_ctx) = self.encode_context.clone() else {
             return Ok(None);
         };
         const MAX_IN_FLIGHT: u64 = 2;
@@ -1087,73 +1087,71 @@ impl AmfDecoder {
                                      req_h: u32,
                                      reuse: Option<DecodedYuvPlanes>|
              -> Result<Option<DecodedYuvPlanes>, String> {
-                unsafe {
-                    let conv_rc = ((*(*surf).pVtbl).Convert)(surf, AMF_MEMORY_HOST);
-                    if conv_rc != AMF_OK {
-                        let _ = ((*(*surf).pVtbl).Release)(surf);
-                        return Err(format!("AMF surface Convert(HOST) failed: {conv_rc}"));
-                    }
-                    let y_plane_obj = ((*(*surf).pVtbl).GetPlaneAt)(surf, 0);
-                    let uv_plane_obj = ((*(*surf).pVtbl).GetPlaneAt)(surf, 1);
-                    if y_plane_obj.is_null() || uv_plane_obj.is_null() {
-                        let _ = ((*(*surf).pVtbl).Release)(surf);
-                        return Ok(None);
-                    }
-                    let surf_w = ((*(*y_plane_obj).pVtbl).GetWidth)(y_plane_obj).max(2) as usize;
-                    let surf_h = ((*(*y_plane_obj).pVtbl).GetHeight)(y_plane_obj).max(2) as usize;
-                    // Crop away any hardware CTU/macroblock alignment padding (e.g. 2176 -> 2160 on 4K
-                    // HEVC or 1088 -> 1080) so bottom chroma padding never appears as green/blue bars.
-                    let w =
-                        (if req_w >= 2 { (req_w as usize).min(surf_w) } else { surf_w } & !1)
-                            .max(2);
-                    let h =
-                        (if req_h >= 2 { (req_h as usize).min(surf_h) } else { surf_h } & !1)
-                            .max(2);
-                    let y_pitch =
-                        ((*(*y_plane_obj).pVtbl).GetHPitch)(y_plane_obj).max(w as i32) as usize;
-                    let uv_pitch =
-                        ((*(*uv_plane_obj).pVtbl).GetHPitch)(uv_plane_obj).max(w as i32) as usize;
-                    let y_off_x = ((*(*y_plane_obj).pVtbl).GetOffsetX)(y_plane_obj).max(0) as usize;
-                    let y_off_y = ((*(*y_plane_obj).pVtbl).GetOffsetY)(y_plane_obj).max(0) as usize;
-                    let uv_off_x =
-                        ((*(*uv_plane_obj).pVtbl).GetOffsetX)(uv_plane_obj).max(0) as usize;
-                    let uv_off_y =
-                        ((*(*uv_plane_obj).pVtbl).GetOffsetY)(uv_plane_obj).max(0) as usize;
-                    let y_ptr = ((*(*y_plane_obj).pVtbl).GetNative)(y_plane_obj) as *const u8;
-                    let uv_ptr = ((*(*uv_plane_obj).pVtbl).GetNative)(uv_plane_obj) as *const u8;
-
-                    if y_ptr.is_null() || uv_ptr.is_null() {
-                        let _ = ((*(*surf).pVtbl).Release)(surf);
-                        return Ok(None);
-                    }
-
-                    let mut out = reuse.unwrap_or_else(|| DecodedYuvPlanes {
-                        width: w as u32,
-                        height: h as u32,
-                        chroma: ChromaMode::Nv12,
-                        bt709,
-                        y_plane: Vec::new(),
-                        u_plane: Vec::new(),
-                        v_plane: Vec::new(),
-                    });
-                    out.width = w as u32;
-                    out.height = h as u32;
-                    out.chroma = ChromaMode::Nv12;
-                    out.bt709 = bt709;
-                    out.v_plane.clear();
-
-                    let uv_h = h / 2;
-                    let y_start = y_off_y * y_pitch + y_off_x;
-                    let uv_start = uv_off_y * uv_pitch + uv_off_x;
-                    let y_bytes = (h - 1) * y_pitch + w;
-                    let uv_bytes = (uv_h.saturating_sub(1)) * uv_pitch + w;
-                    let y_slice = std::slice::from_raw_parts(y_ptr.add(y_start), y_bytes);
-                    let uv_slice = std::slice::from_raw_parts(uv_ptr.add(uv_start), uv_bytes);
-                    copy_strided_plane_into(y_slice, y_pitch, w, h, &mut out.y_plane);
-                    copy_strided_plane_into(uv_slice, uv_pitch, w, uv_h, &mut out.u_plane);
+                let conv_rc = ((*(*surf).pVtbl).Convert)(surf, AMF_MEMORY_HOST);
+                if conv_rc != AMF_OK {
                     let _ = ((*(*surf).pVtbl).Release)(surf);
-                    Ok(Some(out))
+                    return Err(format!("AMF surface Convert(HOST) failed: {conv_rc}"));
                 }
+                let y_plane_obj = ((*(*surf).pVtbl).GetPlaneAt)(surf, 0);
+                let uv_plane_obj = ((*(*surf).pVtbl).GetPlaneAt)(surf, 1);
+                if y_plane_obj.is_null() || uv_plane_obj.is_null() {
+                    let _ = ((*(*surf).pVtbl).Release)(surf);
+                    return Ok(None);
+                }
+                let surf_w = ((*(*y_plane_obj).pVtbl).GetWidth)(y_plane_obj).max(2) as usize;
+                let surf_h = ((*(*y_plane_obj).pVtbl).GetHeight)(y_plane_obj).max(2) as usize;
+                // Crop away any hardware CTU/macroblock alignment padding (e.g. 2176 -> 2160 on 4K
+                // HEVC or 1088 -> 1080) so bottom chroma padding never appears as green/blue bars.
+                let w =
+                    (if req_w >= 2 { (req_w as usize).min(surf_w) } else { surf_w } & !1)
+                        .max(2);
+                let h =
+                    (if req_h >= 2 { (req_h as usize).min(surf_h) } else { surf_h } & !1)
+                        .max(2);
+                let y_pitch =
+                    ((*(*y_plane_obj).pVtbl).GetHPitch)(y_plane_obj).max(w as i32) as usize;
+                let uv_pitch =
+                    ((*(*uv_plane_obj).pVtbl).GetHPitch)(uv_plane_obj).max(w as i32) as usize;
+                let y_off_x = ((*(*y_plane_obj).pVtbl).GetOffsetX)(y_plane_obj).max(0) as usize;
+                let y_off_y = ((*(*y_plane_obj).pVtbl).GetOffsetY)(y_plane_obj).max(0) as usize;
+                let uv_off_x =
+                    ((*(*uv_plane_obj).pVtbl).GetOffsetX)(uv_plane_obj).max(0) as usize;
+                let uv_off_y =
+                    ((*(*uv_plane_obj).pVtbl).GetOffsetY)(uv_plane_obj).max(0) as usize;
+                let y_ptr = ((*(*y_plane_obj).pVtbl).GetNative)(y_plane_obj) as *const u8;
+                let uv_ptr = ((*(*uv_plane_obj).pVtbl).GetNative)(uv_plane_obj) as *const u8;
+
+                if y_ptr.is_null() || uv_ptr.is_null() {
+                    let _ = ((*(*surf).pVtbl).Release)(surf);
+                    return Ok(None);
+                }
+
+                let mut out = reuse.unwrap_or_else(|| DecodedYuvPlanes {
+                    width: w as u32,
+                    height: h as u32,
+                    chroma: ChromaMode::Nv12,
+                    bt709,
+                    y_plane: Vec::new(),
+                    u_plane: Vec::new(),
+                    v_plane: Vec::new(),
+                });
+                out.width = w as u32;
+                out.height = h as u32;
+                out.chroma = ChromaMode::Nv12;
+                out.bt709 = bt709;
+                out.v_plane.clear();
+
+                let uv_h = h / 2;
+                let y_start = y_off_y * y_pitch + y_off_x;
+                let uv_start = uv_off_y * uv_pitch + uv_off_x;
+                let y_bytes = (h - 1) * y_pitch + w;
+                let uv_bytes = (uv_h.saturating_sub(1)) * uv_pitch + w;
+                let y_slice = std::slice::from_raw_parts(y_ptr.add(y_start), y_bytes);
+                let uv_slice = std::slice::from_raw_parts(uv_ptr.add(uv_start), uv_bytes);
+                copy_strided_plane_into(y_slice, y_pitch, w, h, &mut out.y_plane);
+                copy_strided_plane_into(uv_slice, uv_pitch, w, uv_h, &mut out.u_plane);
+                let _ = ((*(*surf).pVtbl).Release)(surf);
+                Ok(Some(out))
             };
 
             // Never silently drop an input packet on `AMF_INPUT_FULL`: drain queued surfaces first
