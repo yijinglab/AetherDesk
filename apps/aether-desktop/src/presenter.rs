@@ -36,13 +36,16 @@ const DRAIN_EXIT_US: u32 = 35_000;
 const HOST_QUEUE_BACKSTOP_US: u32 = 60_000;
 /// Stall recovery is derived from the measured send->ACK round trip (3x, clamped 60..400ms) so
 /// low-RTT links recover in ~60ms instead of waiting a fixed 800ms.
-/// Number of skip-MB P-frames emitted after the desktop stops changing to flush 1-2 frame
-/// lookahead/reorder buffers inside hardware H.264 encoders (NVENC/QSV/AMF) and DXVA decoders.
-const IDLE_TAIL_FLUSH_FRAMES: u8 = 2;
-/// Spacing between idle tail-flush frames once DXGI updates stop.
-const IDLE_TAIL_FLUSH_INTERVAL: Duration = Duration::from_millis(20);
-/// Wait time after live motion stops before emitting low-QP (24-25) sharpening settle P-frames.
-const STOP_MOTION_SHARPEN_DELAY: Duration = Duration::from_millis(60);
+/// Disabled (0): AMF/NVENC ULL hardware encoders have zero reorder delay, so firing synthetic
+/// P-frames 20 ms after motion stops via `reencode_last_frame()` risks VRAM/context contention
+/// and emits Skip-MB P-frames that cannot clear scroll artifacts.
+const IDLE_TAIL_FLUSH_FRAMES: u8 = 0;
+/// Minimum consecutive live frames (<=150 ms apart) to qualify as a real motion burst
+/// (prevents blinking cursors or taskbar clock ticks from triggering idle refreshes).
+const MOTION_BURST_MIN_FRAMES: u32 = 5;
+/// Wait time after a real motion burst completely stops before emitting one clean settle IDR
+/// (matches v0.2.59's crisp post-scroll quality while keeping idle bandwidth at 0 kbps).
+const MOTION_BURST_IDLE_REFRESH_DELAY: Duration = Duration::from_millis(250);
 
 /// Registers the current thread with MMCSS (`Games` task) so capture/encode threads keep their
 /// scheduling quantum when a fullscreen game saturates the CPU/GPU. Reverts on drop.
@@ -1222,10 +1225,10 @@ pub async fn serve_authenticated_peer(
             // actually ran at ~46-51fps and DXGI frames were repeatedly overwritten.
             let mut next_due = Instant::now();
             let mut last_yuv444_frame: Option<CapturedDesktopFrame> = None;
-            let mut tail_flush_remaining: u8 = 0;
+            let mut motion_burst_frames: u32 = 0;
+            let mut had_motion_burst = false;
             let mut last_motion_at = Instant::now();
             let mut drs = DynamicResolutionScaler::new();
-            let mut last_flush_at = Instant::now();
             let mut last_ts_us: u32 = 0;
             let enc_epoch = Instant::now();
             let mut local_drop_count: u64 = 0;
@@ -1368,7 +1371,7 @@ pub async fn serve_authenticated_peer(
                     .clamp(Duration::from_millis(600), Duration::from_millis(1_200));
                 let sent_seq = frame_seq.saturating_sub(1);
                 let in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
-                if in_flight >= max_in_flight {
+                if in_flight > 0 && in_flight >= max_in_flight {
                     // Only treat an in-flight ceiling hit as congestion when the send->ACK queue
                     // is actually growing above the RTT floor; pure propagation-RTT pacing on a
                     // clean relay link (q1-3ms) must not trigger immediate 0.70 ABR backoff.
@@ -1400,7 +1403,7 @@ pub async fn serve_authenticated_peer(
                     // a 400KB IDR into a deep queue when ACKs are merely delayed.
                     g.highest_acked_seq = g.highest_acked_seq.saturating_add(1).min(sent_seq);
                     g.last_ack_at = Instant::now();
-                    if state_snap.ack_queue_us < 100_000 {
+                    if in_flight > 0 && state_snap.ack_queue_us < 100_000 {
                         g.force_keyframe = true;
                     }
                 }
@@ -1486,15 +1489,24 @@ pub async fn serve_authenticated_peer(
                     } else {
                         None
                     };
-                    tail_flush_remaining = IDLE_TAIL_FLUSH_FRAMES;
-                    last_motion_at = Instant::now();
-                    last_flush_at = last_motion_at;
+                    let now = Instant::now();
+                    if now.saturating_duration_since(last_motion_at) <= Duration::from_millis(150) {
+                        motion_burst_frames = motion_burst_frames.saturating_add(1);
+                    } else {
+                        motion_burst_frames = 1;
+                    }
+                    if motion_burst_frames >= MOTION_BURST_MIN_FRAMES {
+                        had_motion_burst = true;
+                    }
+                    last_motion_at = now;
+                    let _ = IDLE_TAIL_FLUSH_FRAMES;
                     encoder.set_sharpness_boost(false);
                     Some(desktop)
                 } else if shared_cfg.lock().force_keyframe {
                     if state_snap.yuv444 {
                         if let Some(cached) = last_yuv444_frame.clone() {
-                            tail_flush_remaining = 0;
+                            had_motion_burst = false;
+                            motion_burst_frames = 0;
                             frame_is_synthetic = true;
                             Some(cached)
                         } else {
@@ -1514,8 +1526,8 @@ pub async fn serve_authenticated_peer(
                         encoder.request_keyframe();
                         match encoder.reencode_last_frame()? {
                             Some(encoded_kf) => {
-                                tail_flush_remaining = 2;
-                                last_flush_at = Instant::now();
+                                had_motion_burst = false;
+                                motion_burst_frames = 0;
                                 frame_is_synthetic = true;
                                 pre_encoded = Some(encoded_kf);
                                 None
@@ -1536,25 +1548,20 @@ pub async fn serve_authenticated_peer(
                         }
                     }
                 } else if !state_snap.yuv444
-                    && tail_flush_remaining > 0
-                    && last_flush_at.elapsed() >= IDLE_TAIL_FLUSH_INTERVAL
-                    && (state_snap.decision.target_bitrate_kbps >= 4_000
-                        || last_motion_at.elapsed() >= STOP_MOTION_SHARPEN_DELAY)
+                    && had_motion_burst
+                    && !backlog_active
+                    && !draining
+                    && last_motion_at.elapsed() >= MOTION_BURST_IDLE_REFRESH_DELAY
                 {
-                    tail_flush_remaining -= 1;
-                    last_flush_at = Instant::now();
-                    // Stop-Motion Sharpness Boost: after motion stops for >=60 ms on low-bitrate
-                    // links (<4 Mbps), temporarily tighten MaxQP to 24-25 for 2 settle P-frames
-                    // (~8-15 KB each) so text edges snap into sharp focus without forcing an IDR.
-                    let boost_sharpness = state_snap.decision.target_bitrate_kbps < 4_000
-                        && last_motion_at.elapsed() >= STOP_MOTION_SHARPEN_DELAY;
-                    if boost_sharpness {
-                        encoder.set_sharpness_boost(true);
-                    }
+                    // One-shot post-motion crisp IDR refresh (like v0.2.59) after the desktop has
+                    // been completely still for 250 ms. Fires strictly once per motion burst, then
+                    // stays at 0 fps / 0 kbps until the next real motion burst.
+                    had_motion_burst = false;
+                    motion_burst_frames = 0;
+                    encoder.request_keyframe();
+                    encoder.set_sharpness_boost(true);
                     let flush_res = encoder.reencode_last_frame();
-                    if boost_sharpness {
-                        encoder.set_sharpness_boost(false);
-                    }
+                    encoder.set_sharpness_boost(false);
                     if let Ok(Some(flushed)) = flush_res {
                         frame_is_synthetic = true;
                         pre_encoded = Some(flushed);
@@ -1699,16 +1706,9 @@ pub async fn serve_authenticated_peer(
                     last_ts_us = submit_ts_us;
                     (encoded, fec_ratio, submit_ts_us, frame_is_synthetic)
                 };
-                // Drain every already-completed async hardware packet (AMF/NVENC) in the same
-                // iteration so `in_flight` drops immediately to 0..1 instead of stalling 8ms.
-                let mut frames_to_send = Vec::with_capacity(4);
-                frames_to_send.push((encoded, ts_us, is_synthetic, drained_async_output));
-                while let Ok(Some(extra)) = encoder.poll_pending_encoded() {
-                    let extra_ts = enc_epoch.elapsed().as_micros() as u32;
-                    last_ts_us = extra_ts;
-                    frames_to_send.push((extra, extra_ts, false, true));
-                }
-                for (encoded, ts_us, is_synthetic, drained_async_output) in frames_to_send {
+                // Single-frame paced send (v0.2.59 behavior): never burst multiple queued async
+                // frames back-to-back in 0.1 ms; the loop top's `poll_pending_encoded()` drains
+                // the next completed hardware packet cleanly on the following iteration.
                 let seq = frame_seq;
                 frame_seq = frame_seq.wrapping_add(1);
                 encoded_count = encoded_count.saturating_add(1);
@@ -1885,7 +1885,7 @@ pub async fn serve_authenticated_peer(
                     local_drop_count += 1;
                     // Latch strict non-IDR rejection in `ScreenEncoder` so any P-frame still
                     // encoding inside async GPU hardware queues (AMF/QSV/MFT) is discarded until
-                    // a fresh IDR emerges, and break out of `frames_to_send`.
+                    // a fresh IDR emerges.
                     encoder.on_frame_dropped();
                     shared_cfg.lock().force_keyframe = true;
                     if last_drop_warn.elapsed() >= Duration::from_secs(2) {
@@ -1894,7 +1894,6 @@ pub async fn serve_authenticated_peer(
                             "dropped {local_drop_count} video frame(s): send buffer full; flushed async P-frames & forced IDR"
                         );
                     }
-                    break;
                 } else if let Some(captured_at) = frame_captured_at {
                     if total_encoded_frames > 3 {
                         let sample =
@@ -1905,8 +1904,6 @@ pub async fn serve_authenticated_peer(
                             host_pipeline_ewma_us.saturating_mul(3).saturating_add(sample) / 4
                         };
                     }
-                }
-
                 }
 
                 maybe_send_telemetry(
