@@ -438,7 +438,7 @@ pub async fn serve_authenticated_peer(
                     if let Some(kbps) = delivery.kbps(Instant::now()) {
                         abr.note_sent_rate(kbps);
                         let target_now = cfg_ctrl.lock().decision.target_bitrate_kbps;
-                        if path_loaded || kbps >= (target_now * 60 / 100) {
+                        if path_loaded && kbps >= (target_now * 75 / 100) {
                             abr.note_delivery_rate(kbps);
                         }
                     }
