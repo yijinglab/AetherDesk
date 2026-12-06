@@ -1249,6 +1249,7 @@ pub async fn serve_authenticated_peer(
             let mut qp_cap_released_until: Option<Instant> = None;
             let mut host_dump = aether_codec::dump::BitstreamDump::from_env("host");
             let mut host_pipeline_ewma_us: u32 = 0;
+            let mut udp_fp_was_active = false;
 
             // Live values for the HUD label (plain atomics: this closure is called from places where
             // the shared-state lock may already be held).
@@ -1407,14 +1408,31 @@ pub async fn serve_authenticated_peer(
                 let direct_path = path_stats.as_ref().is_some_and(|s| s.is_direct);
                 let path_rtt = path_stats.as_ref().map(|s| s.rtt).unwrap_or_default();
                 let low_rtt_direct = direct_path && path_rtt < Duration::from_millis(8);
+                let udp_fp_ready_now = !direct_path
+                    && udp_fp_enc
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|fp| fp.is_ready());
+                if udp_fp_ready_now && !udp_fp_was_active {
+                    udp_fp_was_active = true;
+                    // Raw 3478/udp fast-path just punched open: force a fresh IDR on the new path
+                    // so fast UDP P-frames never race ahead of an initial slow QUIC Relay IDR.
+                    shared_cfg.lock().force_keyframe = true;
+                } else if !udp_fp_ready_now {
+                    udp_fp_was_active = false;
+                }
 
                 // Latency-bounded local queue (Sunshine-style frame skipping). Whatever sits unsent in
                 // quinn's buffer is stale video, so allow only ~1.5 frames at the target rate
                 // (~32 KiB at 10 Mbps / 60 fps instead of the old fixed 512 KiB = ~410 ms). Over
                 // budget -> skip capture/encode of a new frame: skipping *before* encoding keeps the
                 // P-frame reference chain intact and the latest-frame slot keeps the newest desktop.
-                let queued_bytes = aether_net::DATAGRAM_SEND_BUFFER_BYTES
-                    .saturating_sub(conn_enc.datagram_send_buffer_space());
+                let queued_bytes = if udp_fp_ready_now {
+                    0
+                } else {
+                    aether_net::DATAGRAM_SEND_BUFFER_BYTES
+                        .saturating_sub(conn_enc.datagram_send_buffer_space())
+                };
                 let base_budget = aether_media::send_queue_budget_bytes(
                     state_snap.decision.target_bitrate_kbps,
                     state_snap.decision.max_fps,
@@ -1773,17 +1791,22 @@ pub async fn serve_authenticated_peer(
                         }
                         true
                     };
-                    let pace_params = if active_udp_fp.is_some() && datagrams.len() > 8 {
-                        // Raw 3478/udp has no QUIC pacer underneath: spread bursts in 8-packet
-                        // chunks across up to 5 ms (~250-350 us/chunk) to prevent ONT/ISP tail drop.
-                        Some((8usize, Duration::from_millis(5)))
-                    } else if !low_rtt_direct && datagrams.len() > 6 {
-                        Some((4usize, Duration::from_millis(6)))
-                    } else if low_rtt_direct && datagrams.len() > 24 {
-                        Some((8usize, Duration::from_millis(2)))
-                    } else {
-                        None
-                    };
+                    let pace_params =
+                        if encoded.is_keyframe && !low_rtt_direct && datagrams.len() > 12 {
+                            // Multi-shard IDR keyframe over Relay / WAN P2P: pace in compact
+                            // 4-packet (~4.8 KB) bursts across up to 60 ms so cloud-VM / ONT
+                            // policers never tail-drop 4K IDRs (`kf0` loop).
+                            Some((4usize, Duration::from_millis(60)))
+                        } else if active_udp_fp.is_some() && datagrams.len() > 8 {
+                            // Raw 3478/udp P-frame burst: spread in 8-packet chunks across <= 5 ms.
+                            Some((8usize, Duration::from_millis(5)))
+                        } else if !low_rtt_direct && datagrams.len() > 6 {
+                            Some((4usize, Duration::from_millis(6)))
+                        } else if low_rtt_direct && datagrams.len() > 24 {
+                            Some((8usize, Duration::from_millis(2)))
+                        } else {
+                            None
+                        };
                     let quic_buf_blocked = active_udp_fp.is_none()
                         && conn_enc.datagram_send_buffer_space() < total_dgram_bytes;
                     if quic_buf_blocked {
@@ -1791,24 +1814,26 @@ pub async fn serve_authenticated_peer(
                     } else if let Some((chunk_size, max_pace)) = pace_params {
                         let bitrate_bps =
                             u64::from(state_snap.decision.target_bitrate_kbps) * 1_000;
-                        // Pace at ~1.5x the target rate, with a 250us/chunk floor on raw UDP fast-path
-                        // so 100+ shard 4K IDR bursts never firehose home routers at line rate.
+                        let eff_rate_bps = if encoded.is_keyframe {
+                            (bitrate_bps.saturating_mul(5) / 2).max(8_000_000)
+                        } else {
+                            (bitrate_bps.saturating_mul(3) / 2).max(1_500_000)
+                        };
                         let raw_udp_floor = if active_udp_fp.is_some() {
                             let chunks_est = datagrams.len().div_ceil(chunk_size) as u64;
                             Duration::from_micros(chunks_est.saturating_mul(250))
                         } else {
                             Duration::ZERO
                         };
-                        let pace_window = if bitrate_bps > 0 {
-                            Duration::from_secs_f64(
-                                (total_dgram_bytes as f64 * 8.0) / (bitrate_bps as f64 * 1.5),
-                            )
+                        let raw_window = Duration::from_secs_f64(
+                            (total_dgram_bytes as f64 * 8.0) / (eff_rate_bps as f64),
+                        )
+                        .max(raw_udp_floor);
+                        let pace_window = if encoded.is_keyframe {
+                            raw_window.min(max_pace)
                         } else {
-                            Duration::ZERO
-                        }
-                        .max(raw_udp_floor)
-                        .min(min_interval)
-                        .min(max_pace);
+                            raw_window.min(min_interval).min(max_pace)
+                        };
                         let chunks: Vec<&[bytes::Bytes]> = datagrams.chunks(chunk_size).collect();
                         let num_chunks = chunks.len().max(1) as u32;
                         let step = pace_window / num_chunks;
@@ -1816,9 +1841,17 @@ pub async fn serve_authenticated_peer(
                         for (idx, chunk) in chunks.into_iter().enumerate() {
                             if idx > 0 && !step.is_zero() {
                                 let target_at = burst_start + step * (idx as u32);
-                                while Instant::now() < target_at {
-                                    std::hint::spin_loop();
-                                    std::thread::yield_now();
+                                loop {
+                                    let now = Instant::now();
+                                    if now >= target_at {
+                                        break;
+                                    }
+                                    if target_at - now >= Duration::from_millis(2) {
+                                        std::thread::sleep(Duration::from_millis(1));
+                                    } else {
+                                        std::hint::spin_loop();
+                                        std::thread::yield_now();
+                                    }
                                 }
                             }
                             if !send_frame(chunk) {
@@ -1832,11 +1865,10 @@ pub async fn serve_authenticated_peer(
                 }
                 if frame_dropped {
                     local_drop_count += 1;
-                    // Discard any downstream async P-frames already encoded against the dropped
-                    // reference frame and break out of `frames_to_send` so corrupted P-frames
-                    // never reach the Viewer with a consecutive sequence number.
-                    while let Ok(Some(_)) = encoder.poll_pending_encoded() {}
-                    encoder.request_keyframe();
+                    // Latch strict non-IDR rejection in `ScreenEncoder` so any P-frame still
+                    // encoding inside async GPU hardware queues (AMF/QSV/MFT) is discarded until
+                    // a fresh IDR emerges, and break out of `frames_to_send`.
+                    encoder.on_frame_dropped();
                     shared_cfg.lock().force_keyframe = true;
                     if last_drop_warn.elapsed() >= Duration::from_secs(2) {
                         last_drop_warn = Instant::now();

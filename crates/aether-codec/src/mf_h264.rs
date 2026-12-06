@@ -864,16 +864,9 @@ impl MfH264Encoder {
     }
 
     fn take_ready(&mut self) -> Option<(Vec<u8>, bool)> {
-        if self.ready.is_empty() {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        let mut keyframe = false;
-        while let Some((chunk, kf)) = self.ready.pop_front() {
-            keyframe |= kf;
-            bytes.extend_from_slice(&chunk);
-        }
-        Some((bytes, keyframe))
+        // Return at most one encoded access unit per call; gluing multiple MFT samples into one
+        // packet hides broken P-frames ahead of an IDR and breaks 1-packet-per-frame decoders.
+        self.ready.pop_front()
     }
 
     /// Handles queued MFT events until `done` is true or `timeout` passes. Returns whether `done`.

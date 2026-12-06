@@ -194,18 +194,29 @@ impl FrameReassembler {
             .slots
             .iter()
             .any(|(&seq, s)| seq < hdr.frame_seq && !s.completed);
-        let in_order = self
-            .highest_emitted_seq
-            .map_or(true, |e| hdr.frame_seq <= e.saturating_add(1));
+        let oldest_incomplete_keyframe = self.slots.iter().find_map(|(&seq, s)| {
+            (seq < hdr.frame_seq && !s.completed && (s.flags & FLAG_KEYFRAME) != 0).then_some(seq)
+        });
+        let in_order = match self.highest_emitted_seq {
+            Some(e) => hdr.frame_seq <= e.saturating_add(1),
+            None => hdr.frame_seq == 1 && !has_older_incomplete,
+        };
         let gap_too_wide = self
             .slots
             .keys()
             .next()
             .is_some_and(|&oldest| hdr.frame_seq.saturating_sub(oldest) >= 3);
+        let keyframe_still_viable = oldest_incomplete_keyframe
+            .is_some_and(|kf_seq| hdr.frame_seq.saturating_sub(kf_seq) < 16);
 
-        // Hold an out-of-order small P-frame briefly when the immediately preceding big frame is
-        // still assembling inside the window, preventing 1-frame UDP reordering from killing it.
-        if !frame.is_keyframe && !in_order && has_older_incomplete && !gap_too_wide {
+        // Hold an out-of-order small P-frame when:
+        // 1. An older multi-shard IDR keyframe is still assembling (`keyframe_still_viable`):
+        //    subsequent P-frames cannot be decoded without that IDR anyway, and emitting them
+        //    would prune the in-flight IDR and trap Relay / path-switch sessions at `kf0`; OR
+        // 2. The immediately preceding frame is still assembling within the 3-frame reorder window.
+        if !frame.is_keyframe
+            && (keyframe_still_viable || (!in_order && has_older_incomplete && !gap_too_wide))
+        {
             if let Some(s) = self.slots.get_mut(&hdr.frame_seq) {
                 s.completed_frame = Some(frame);
             }
@@ -241,9 +252,20 @@ impl FrameReassembler {
         let mut out = Vec::new();
         loop {
             let next_ready_seq = if flush_gaps {
-                self.slots
-                    .iter()
-                    .find_map(|(&seq, s)| s.completed_frame.as_ref().map(|_| seq))
+                let oldest_kf = self.slots.iter().find_map(|(&seq, s)| {
+                    (!s.completed && (s.flags & FLAG_KEYFRAME) != 0).then_some(seq)
+                });
+                self.slots.iter().find_map(|(&seq, s)| {
+                    let frame = s.completed_frame.as_ref()?;
+                    if !frame.is_keyframe {
+                        if let Some(kf_seq) = oldest_kf {
+                            if seq > kf_seq && seq.saturating_sub(kf_seq) < 16 {
+                                return None;
+                            }
+                        }
+                    }
+                    Some(seq)
+                })
             } else if let Some(emitted) = self.highest_emitted_seq {
                 let next = emitted.saturating_add(1);
                 self.slots
@@ -445,5 +467,56 @@ mod tests {
             r.slots.contains_key(&1),
             "incomplete keyframe slot must not be evicted by newer P-frames"
         );
+    }
+
+    #[test]
+    fn test_initial_out_of_order_pframes_and_gap_flush_never_prune_inflight_idr() {
+        let mut r = FrameReassembler::new(24);
+        let big_idr = vec![0x5Au8; 8_000];
+        let idr_dgrams = crate::packetize_frame_with_fec(
+            &big_idr, 1, 1, 1_000, true, false, false, 1200, 0.25,
+        )
+        .unwrap();
+        assert!(idr_dgrams.len() >= 8);
+
+        // First shard of initial 4K IDR (seq = 1) arrives while highest_emitted_seq is still None.
+        assert!(r.push_datagram(idr_dgrams[0].clone()).unwrap().is_none());
+
+        // Fast 1-shard P-frames (seq = 2..=6) arrive out-of-order ahead of remaining IDR shards.
+        for seq in 2..=6u32 {
+            let p = crate::packetize_frame_with_fec(
+                b"delta", 1, seq, 1_000 + seq * 16_000, false, false, false, 1200, 0.0,
+            )
+            .unwrap();
+            assert_eq!(p.len(), 1);
+            assert!(
+                r.push_datagram(p[0].clone()).unwrap().is_none(),
+                "P-frame seq={seq} must be held while initial IDR seq=1 is still assembling"
+            );
+        }
+
+        // Even when the 15ms reorder timer fires (`flush_gaps = true`), seq=1 must NOT be pruned!
+        assert!(r.drain_ready_frames(true).is_empty());
+        assert!(r.slots.contains_key(&1));
+
+        // Remaining data shards of IDR seq=1 arrive -> IDR emits, followed by seq=2..=6 in order.
+        let mut emitted_idr = None;
+        for d in idr_dgrams.into_iter().skip(1) {
+            if let Some(frame) = r.push_datagram(d).unwrap() {
+                emitted_idr = Some(frame);
+                break;
+            }
+        }
+        let idr = emitted_idr.expect("IDR seq=1 must complete");
+        assert_eq!(idr.frame_seq, 1);
+        assert!(idr.is_keyframe);
+        assert_eq!(idr.bitstream.as_ref(), big_idr.as_slice());
+
+        let drained: Vec<u32> = r
+            .drain_ready_frames(false)
+            .into_iter()
+            .map(|f| f.frame_seq)
+            .collect();
+        assert_eq!(drained, vec![2, 3, 4, 5, 6]);
     }
 }

@@ -368,7 +368,15 @@ impl AmfEncoder {
             self.width,
             self.height,
         ));
-        let vbv_bits = (bitrate_bps / 2).clamp(min_vbv.max(4_000_000), 32_000_000);
+        let vbv_floor = if bitrate_kbps <= 4_000 {
+            1_500_000
+        } else {
+            4_000_000
+        };
+        let vbv_bits = (bitrate_bps / 2).clamp(min_vbv.max(vbv_floor), 32_000_000);
+        let low_rate_4k = self.width >= 2560 && bitrate_kbps <= 4_000;
+        let init_max_qp_i: i64 = if low_rate_4k { 35 } else { 30 };
+        let init_max_qp_p: i64 = if low_rate_4k { 35 } else { 32 };
         // Keep VBAQ OFF at all resolutions in ULL mode: on Polaris (RX 480), VBAQ launches a
         // D3D11 compute shader on the 3D queue that stalls for 50-250 ms behind DWM window dragging
         // and contends with VideoProcessorBlt CSC. High bitrate + MaxQP=34 + DeBlocking keeps text sharp.
@@ -408,8 +416,8 @@ impl AmfEncoder {
                 set_prop(self.encoder, "HevcOutColorProfile", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "HevcMinQP_I", AMFVariantStruct::from_i64(18));
                 set_prop(self.encoder, "HevcMinQP_P", AMFVariantStruct::from_i64(18));
-                set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(30));
-                set_prop(self.encoder, "HevcMaxQP_P", AMFVariantStruct::from_i64(32));
+                set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(init_max_qp_i));
+                set_prop(self.encoder, "HevcMaxQP_P", AMFVariantStruct::from_i64(init_max_qp_p));
                 if self.width >= 2560 {
                     set_prop(self.encoder, "HevcQuarterPixel", AMFVariantStruct::from_bool(false));
                 }
@@ -440,7 +448,7 @@ impl AmfEncoder {
                 set_prop(self.encoder, "HighMotionQualityBoostEnable", AMFVariantStruct::from_bool(false));
                 set_prop(self.encoder, "DeBlockingFilter", AMFVariantStruct::from_bool(true));
                 set_prop(self.encoder, "MinQP", AMFVariantStruct::from_i64(18));
-                set_prop(self.encoder, "MaxQP", AMFVariantStruct::from_i64(32));
+                set_prop(self.encoder, "MaxQP", AMFVariantStruct::from_i64(init_max_qp_p));
                 if self.width >= 2560 {
                     set_prop(self.encoder, "QuarterPixel", AMFVariantStruct::from_bool(false));
                 }
@@ -492,13 +500,34 @@ impl AmfEncoder {
         }
         self.applied_bitrate_bps = bitrate_bps;
         self.last_rate_update = Instant::now();
+        let enc_fps = self.effective_rc_fps(30);
+        let min_vbv = u64::from(single_frame_vbv_bits(
+            bitrate_bps.min(u64::from(u32::MAX)) as u32,
+            enc_fps,
+            self.width,
+            self.height,
+        ));
+        let vbv_floor = if capped_kbps <= 4_000 {
+            1_500_000
+        } else {
+            4_000_000
+        };
+        let vbv_bits = (bitrate_bps / 2).clamp(min_vbv.max(vbv_floor), 32_000_000);
+        let low_rate_4k = self.width >= 2560 && capped_kbps <= 4_000;
+        let max_qp_i: i64 = if self.qp_cap_released || low_rate_4k { 35 } else { 30 };
+        let max_qp_p: i64 = if self.qp_cap_released || low_rate_4k { 35 } else { 32 };
         unsafe {
             match self.codec {
                 VideoCodec::Hevc => {
                     set_prop(self.encoder, "HevcTargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
+                    set_prop(self.encoder, "HevcVBVBufferSize", AMFVariantStruct::from_i64(vbv_bits as i64));
+                    set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(max_qp_i));
+                    set_prop(self.encoder, "HevcMaxQP_P", AMFVariantStruct::from_i64(max_qp_p));
                 }
                 VideoCodec::H264 => {
                     set_prop(self.encoder, "TargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
+                    set_prop(self.encoder, "VBVBufferSize", AMFVariantStruct::from_i64(vbv_bits as i64));
+                    set_prop(self.encoder, "MaxQP", AMFVariantStruct::from_i64(max_qp_p));
                 }
             }
         }
@@ -791,6 +820,21 @@ impl AmfEncoder {
         let Some(ref enc_ctx) = self.encode_context else {
             return Ok(None);
         };
+        const MAX_IN_FLIGHT: u64 = 2;
+        let mut drained_older_pkt: Option<(Vec<u8>, bool)> = None;
+        if self.frames_submitted.saturating_sub(self.frames_emitted) >= MAX_IN_FLIGHT {
+            if let Some(pkt) = self.try_recv_encoded()? {
+                drained_older_pkt = Some(pkt);
+            } else if let Some(rx) = self.output_rx.as_ref() {
+                if let Ok(Ok(pkt)) = rx.recv_timeout(Duration::from_millis(8)) {
+                    self.frames_emitted = self.frames_emitted.saturating_add(1);
+                    self.last_emitted_at = Instant::now();
+                    drained_older_pkt = Some(pkt);
+                } else if !force_idr {
+                    return Ok(None);
+                }
+            }
+        }
         let slot = self.local_pool_cursor % self.local_nv12_pool.len();
         self.local_pool_cursor = self.local_pool_cursor.wrapping_add(1);
         if self.local_nv12_pool[slot].is_none() {
@@ -844,13 +888,34 @@ impl AmfEncoder {
                     }
                 }
             }
-            let rc = ((*(*self.encoder).pVtbl).SubmitInput)(self.encoder, surface as *mut AMFData);
-            let _ = ((*(*surface).pVtbl).Release)(surface);
-            if rc == AMF_OK {
-                self.frames_submitted = self.frames_submitted.saturating_add(1);
-                return self.try_recv_encoded();
+            let submit_deadline = Instant::now() + Duration::from_millis(12);
+            loop {
+                let rc = ((*(*self.encoder).pVtbl).SubmitInput)(self.encoder, surface as *mut AMFData);
+                if rc == AMF_OK {
+                    if self.frames_submitted == self.frames_emitted {
+                        self.last_emitted_at = Instant::now();
+                    }
+                    self.frames_submitted = self.frames_submitted.saturating_add(1);
+                    break;
+                }
+                if rc == AMF_INPUT_FULL && Instant::now() < submit_deadline {
+                    std::thread::yield_now();
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                let _ = ((*(*surface).pVtbl).Release)(surface);
+                return if drained_older_pkt.is_some() {
+                    Ok(drained_older_pkt)
+                } else {
+                    self.try_recv_encoded()
+                };
             }
-            Ok(None)
+            let _ = ((*(*surface).pVtbl).Release)(surface);
+            if drained_older_pkt.is_some() {
+                Ok(drained_older_pkt)
+            } else {
+                self.try_recv_encoded()
+            }
         }
     }
 
@@ -862,30 +927,17 @@ impl AmfEncoder {
         let Some(rx) = self.output_rx.as_ref() else {
             return Ok(None);
         };
-        let mut combined: Option<(Vec<u8>, bool)> = None;
-        loop {
-            match rx.try_recv() {
-                Ok(Ok((bytes, is_kf))) => {
-                    self.frames_emitted = self.frames_emitted.saturating_add(1);
-                    self.last_emitted_at = Instant::now();
-                    match &mut combined {
-                        None => combined = Some((bytes, is_kf)),
-                        Some((acc, acc_kf)) => {
-                            acc.extend_from_slice(&bytes);
-                            *acc_kf |= is_kf;
-                        }
-                    }
-                }
-                Ok(Err(err)) => {
-                    if combined.is_some() {
-                        return Ok(combined);
-                    }
-                    return Err(err);
-                }
-                Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => {
-                    return Ok(combined);
-                }
+        // Never concatenate multiple encoded access units into one packet: gluing a stale P-frame
+        // ahead of an IDR marks the whole packet `is_keyframe = true` and feeds the broken P-frame
+        // into the hardware decoder first. Caller drains extra frames via `poll_pending()`.
+        match rx.try_recv() {
+            Ok(Ok((bytes, is_kf))) => {
+                self.frames_emitted = self.frames_emitted.saturating_add(1);
+                self.last_emitted_at = Instant::now();
+                Ok(Some((bytes, is_kf)))
             }
+            Ok(Err(err)) => Err(err),
+            Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => Ok(None),
         }
     }
 }
@@ -1027,18 +1079,15 @@ impl AmfDecoder {
             if !dst.is_null() {
                 std::ptr::copy_nonoverlapping(annexb.as_ptr(), dst, annexb.len());
             }
-            let rc = ((*(*self.decoder).pVtbl).SubmitInput)(self.decoder, buf as *mut AMFData);
-            let _ = ((*(*buf).pVtbl).Release)(buf);
-            if rc != AMF_OK && rc != AMF_INPUT_FULL {
-                return Err(format!("AMF decoder SubmitInput failed: {rc}"));
-            }
+            let mut recycle_slot = recycle;
+            let mut latest: Option<DecodedYuvPlanes> = None;
 
-            let deadline = Instant::now() + Duration::from_millis(25);
-            loop {
-                let mut out_data: *mut AMFData = std::ptr::null_mut();
-                let rc = ((*(*self.decoder).pVtbl).QueryOutput)(self.decoder, &mut out_data);
-                if rc == AMF_OK && !out_data.is_null() {
-                    let surf = out_data as *mut AMFSurface;
+            let drain_one_surface = |surf: *mut AMFSurface,
+                                     req_w: u32,
+                                     req_h: u32,
+                                     reuse: Option<DecodedYuvPlanes>|
+             -> Result<Option<DecodedYuvPlanes>, String> {
+                unsafe {
                     let conv_rc = ((*(*surf).pVtbl).Convert)(surf, AMF_MEMORY_HOST);
                     if conv_rc != AMF_OK {
                         let _ = ((*(*surf).pVtbl).Release)(surf);
@@ -1050,18 +1099,35 @@ impl AmfDecoder {
                         let _ = ((*(*surf).pVtbl).Release)(surf);
                         return Ok(None);
                     }
-                    let w = ((*(*y_plane_obj).pVtbl).GetWidth)(y_plane_obj).max(2) as usize;
-                    let h = ((*(*y_plane_obj).pVtbl).GetHeight)(y_plane_obj).max(2) as usize;
-                    let y_pitch = ((*(*y_plane_obj).pVtbl).GetHPitch)(y_plane_obj).max(w as i32) as usize;
-                    let uv_pitch = ((*(*uv_plane_obj).pVtbl).GetHPitch)(uv_plane_obj).max(w as i32) as usize;
+                    let surf_w = ((*(*y_plane_obj).pVtbl).GetWidth)(y_plane_obj).max(2) as usize;
+                    let surf_h = ((*(*y_plane_obj).pVtbl).GetHeight)(y_plane_obj).max(2) as usize;
+                    // Crop away any hardware CTU/macroblock alignment padding (e.g. 2176 -> 2160 on 4K
+                    // HEVC or 1088 -> 1080) so bottom chroma padding never appears as green/blue bars.
+                    let w =
+                        (if req_w >= 2 { (req_w as usize).min(surf_w) } else { surf_w } & !1)
+                            .max(2);
+                    let h =
+                        (if req_h >= 2 { (req_h as usize).min(surf_h) } else { surf_h } & !1)
+                            .max(2);
+                    let y_pitch =
+                        ((*(*y_plane_obj).pVtbl).GetHPitch)(y_plane_obj).max(w as i32) as usize;
+                    let uv_pitch =
+                        ((*(*uv_plane_obj).pVtbl).GetHPitch)(uv_plane_obj).max(w as i32) as usize;
                     let y_off_x = ((*(*y_plane_obj).pVtbl).GetOffsetX)(y_plane_obj).max(0) as usize;
                     let y_off_y = ((*(*y_plane_obj).pVtbl).GetOffsetY)(y_plane_obj).max(0) as usize;
-                    let uv_off_x = ((*(*uv_plane_obj).pVtbl).GetOffsetX)(uv_plane_obj).max(0) as usize;
-                    let uv_off_y = ((*(*uv_plane_obj).pVtbl).GetOffsetY)(uv_plane_obj).max(0) as usize;
+                    let uv_off_x =
+                        ((*(*uv_plane_obj).pVtbl).GetOffsetX)(uv_plane_obj).max(0) as usize;
+                    let uv_off_y =
+                        ((*(*uv_plane_obj).pVtbl).GetOffsetY)(uv_plane_obj).max(0) as usize;
                     let y_ptr = ((*(*y_plane_obj).pVtbl).GetNative)(y_plane_obj) as *const u8;
                     let uv_ptr = ((*(*uv_plane_obj).pVtbl).GetNative)(uv_plane_obj) as *const u8;
 
-                    let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
+                    if y_ptr.is_null() || uv_ptr.is_null() {
+                        let _ = ((*(*surf).pVtbl).Release)(surf);
+                        return Ok(None);
+                    }
+
+                    let mut out = reuse.unwrap_or_else(|| DecodedYuvPlanes {
                         width: w as u32,
                         height: h as u32,
                         chroma: ChromaMode::Nv12,
@@ -1076,20 +1142,70 @@ impl AmfDecoder {
                     out.bt709 = bt709;
                     out.v_plane.clear();
 
-                    if !y_ptr.is_null() && !uv_ptr.is_null() {
-                        let y_start = y_off_y * y_pitch + y_off_x;
-                        let uv_start = uv_off_y * uv_pitch + uv_off_x;
-                        let y_slice =
-                            std::slice::from_raw_parts(y_ptr.add(y_start), h * y_pitch);
-                        let uv_slice = std::slice::from_raw_parts(
-                            uv_ptr.add(uv_start),
-                            (h / 2) * uv_pitch,
-                        );
-                        copy_strided_plane_into(y_slice, y_pitch, w, h, &mut out.y_plane);
-                        copy_strided_plane_into(uv_slice, uv_pitch, w, h / 2, &mut out.u_plane);
-                    }
+                    let uv_h = h / 2;
+                    let y_start = y_off_y * y_pitch + y_off_x;
+                    let uv_start = uv_off_y * uv_pitch + uv_off_x;
+                    let y_bytes = (h - 1) * y_pitch + w;
+                    let uv_bytes = (uv_h.saturating_sub(1)) * uv_pitch + w;
+                    let y_slice = std::slice::from_raw_parts(y_ptr.add(y_start), y_bytes);
+                    let uv_slice = std::slice::from_raw_parts(uv_ptr.add(uv_start), uv_bytes);
+                    copy_strided_plane_into(y_slice, y_pitch, w, h, &mut out.y_plane);
+                    copy_strided_plane_into(uv_slice, uv_pitch, w, uv_h, &mut out.u_plane);
                     let _ = ((*(*surf).pVtbl).Release)(surf);
-                    return Ok(Some(out));
+                    Ok(Some(out))
+                }
+            };
+
+            // Never silently drop an input packet on `AMF_INPUT_FULL`: drain queued surfaces first
+            // and retry `SubmitInput` so the decoder's DPB reference chain stays 100% intact.
+            let submit_deadline = Instant::now() + Duration::from_millis(25);
+            loop {
+                let rc = ((*(*self.decoder).pVtbl).SubmitInput)(self.decoder, buf as *mut AMFData);
+                if rc == AMF_OK {
+                    break;
+                }
+                if rc == AMF_INPUT_FULL && Instant::now() < submit_deadline {
+                    let mut out_data: *mut AMFData = std::ptr::null_mut();
+                    let qrc = ((*(*self.decoder).pVtbl).QueryOutput)(self.decoder, &mut out_data);
+                    if qrc == AMF_OK && !out_data.is_null() {
+                        let reuse = latest.take().or_else(|| recycle_slot.take());
+                        if let Some(planes) =
+                            drain_one_surface(out_data as *mut AMFSurface, width, height, reuse)?
+                        {
+                            latest = Some(planes);
+                        }
+                        continue;
+                    }
+                    if qrc == crate::amf_ffi::AMF_RESOLUTION_CHANGED {
+                        let _ = ((*(*self.decoder).pVtbl).ReInit)(
+                            self.decoder,
+                            width.max(2) as i32,
+                            height.max(2) as i32,
+                        );
+                        self.initialized_dims = (width.max(2), height.max(2));
+                        continue;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                let _ = ((*(*buf).pVtbl).Release)(buf);
+                return Err(format!("AMF decoder SubmitInput failed: {rc}"));
+            }
+            let _ = ((*(*buf).pVtbl).Release)(buf);
+
+            let deadline = Instant::now() + Duration::from_millis(25);
+            loop {
+                let mut out_data: *mut AMFData = std::ptr::null_mut();
+                let rc = ((*(*self.decoder).pVtbl).QueryOutput)(self.decoder, &mut out_data);
+                if rc == AMF_OK && !out_data.is_null() {
+                    let reuse = latest.take().or_else(|| recycle_slot.take());
+                    if let Some(planes) =
+                        drain_one_surface(out_data as *mut AMFSurface, width, height, reuse)?
+                    {
+                        latest = Some(planes);
+                    }
+                    // Continue non-blocking drain in case an earlier surface was still queued.
+                    continue;
                 }
                 if rc == crate::amf_ffi::AMF_RESOLUTION_CHANGED {
                     let _ = ((*(*self.decoder).pVtbl).ReInit)(
@@ -1100,11 +1216,11 @@ impl AmfDecoder {
                     self.initialized_dims = (width.max(2), height.max(2));
                     continue;
                 }
-                if rc == AMF_REPEAT && Instant::now() < deadline {
+                if rc == AMF_REPEAT && latest.is_none() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
-                return Ok(None);
+                return Ok(latest);
             }
         }
     }

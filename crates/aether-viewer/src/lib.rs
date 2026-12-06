@@ -929,8 +929,10 @@ async fn run_viewer_streams(
     let decode_handle = std::thread::spawn(move || {
         let mut decoder = ScreenDecoder::new();
         let mut last_decoded_seq = 0u32;
-        let mut last_pli_at = Instant::now() - Duration::from_secs(1);
-        let mut awaiting_recovery_keyframe = false;
+        let mut last_pli_at = Instant::now();
+        // Start gated on the first valid IDR keyframe so zero stray P-frames can ever enter the
+        // hardware decoder before reference frame #1 is established in DPB.
+        let mut awaiting_recovery_keyframe = true;
         let mut decode_samples = 0u32;
         let mut pending: BTreeMap<u32, (Bytes, Instant)> = BTreeMap::new();
         let mut last_stall_check = Instant::now();
@@ -983,9 +985,10 @@ async fn run_viewer_streams(
                         }
                         notify_one.notify_one();
                         true
-                    } else if *decode_samples > 3 && !is_keyframe {
-                        // Hardware decoder silently swallowed a broken P-frame after warm-up:
-                        // mark reference chain broken and trigger immediate PLI recovery.
+                    } else {
+                        // A 1-in-1-out ULL decoder returning `Ok(None)` means the access unit was
+                        // incomplete, lacked SPS/PPS, or was dropped by error concealment: never
+                        // advance `last_decoded_seq` as if a valid reference picture existed.
                         *awaiting_recovery = true;
                         if last_pli_at.elapsed() >= Duration::from_millis(180) {
                             *last_pli_at = Instant::now();
@@ -993,9 +996,6 @@ async fn run_viewer_streams(
                             notify_one.notify_one();
                         }
                         false
-                    } else {
-                        notify_one.notify_one();
-                        true
                     }
                 }
                 Err(_) => {

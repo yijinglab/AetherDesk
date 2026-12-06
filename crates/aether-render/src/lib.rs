@@ -569,9 +569,11 @@ impl GpuVideoState {
             .find(|f| !f.is_srgb())
             .unwrap_or(caps.formats[0]);
 
-        // V-Sync off by default: `Immediate` presents the decoded frame as soon as it is ready
-        // (tearing allowed, no wait for the next refresh, up to 16.6ms saved at 60Hz). `Mailbox`
-        // still waits for vblank. Set `AETHER_VSYNC=1` to prefer tear-free Mailbox/Fifo.
+        // Tear-free zero-wait presentation by default: on Windows DX12 Flip-Discard
+        // (`desired_maximum_frame_latency = 1`), `PresentMode::Mailbox` issues `Present(0, 0)`
+        // without `DXGI_PRESENT_ALLOW_TEARING` — replacing queued backbuffers immediately with
+        // 0 ms VBlank wait while preventing MPO / Independent-Flip mid-scanout screen tearing.
+        // Set `AETHER_ALLOW_TEARING=1` to force `Immediate`, or `AETHER_VSYNC=1` for strict `Fifo`.
         let vsync_requested = matches!(
             std::env::var("AETHER_VSYNC")
                 .unwrap_or_default()
@@ -580,13 +582,27 @@ impl GpuVideoState {
                 .as_str(),
             "1" | "on" | "true" | "yes"
         );
+        let tearing_requested = matches!(
+            std::env::var("AETHER_ALLOW_TEARING")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "on" | "true" | "yes"
+        );
         let order: &[wgpu::PresentMode] = if vsync_requested {
-            &[wgpu::PresentMode::Mailbox, wgpu::PresentMode::Fifo]
-        } else {
+            &[wgpu::PresentMode::Fifo, wgpu::PresentMode::Mailbox]
+        } else if tearing_requested {
             &[
                 wgpu::PresentMode::Immediate,
                 wgpu::PresentMode::Mailbox,
                 wgpu::PresentMode::Fifo,
+            ]
+        } else {
+            &[
+                wgpu::PresentMode::Mailbox,
+                wgpu::PresentMode::Fifo,
+                wgpu::PresentMode::Immediate,
             ]
         };
         let present_mode = order

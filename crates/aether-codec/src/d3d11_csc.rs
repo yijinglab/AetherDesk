@@ -409,8 +409,11 @@ impl D3d11VideoConverter {
             let _ = ManuallyDrop::take(&mut streams[0].pInputSurface);
             blt_res.map_err(|e| format!("VideoProcessorBlt: {e}"))?;
 
-            // NVIDIA runs NVENC on the same D3D11Device (and rejects SHARED_KEYEDMUTEX): return directly.
+            // NVIDIA runs NVENC on the same D3D11Device (and rejects SHARED_KEYEDMUTEX): flush the
+            // VideoProcessorBlt command buffer to WDDM before NVENC's separate hardware video engine
+            // maps `out_tex`, preventing half-converted scanline tearing and UV chroma streaks.
             if self.is_nvidia {
+                self.context.Flush();
                 out_tex
             } else {
                 // AMD / cross-device encoders: copy into a dedicated 4-slot shared NV12 bridge.

@@ -642,6 +642,11 @@ pub struct ScreenEncoder {
     /// QP ceiling lifted because the link is congested; applied to Direct NVENC (see
     /// [`ScreenEncoder::set_qp_cap_released`]).
     qp_cap_released: bool,
+    /// Latched when a locally encoded frame is dropped before reaching the network: every non-IDR
+    /// frame already in flight inside async hardware queues (AMF / QSV / MFT) is discarded until a
+    /// fresh IDR keyframe actually emerges.
+    discard_until_idr: bool,
+    idr_submitted_since_drop: bool,
     #[cfg(target_os = "windows")]
     hevc_failed: bool,
     /// GPU `BGRA -> NV12` scaler and color-space converter (`ID3D11VideoProcessor`).
@@ -707,6 +712,8 @@ impl ScreenEncoder {
             active_codec: VideoCodec::H264,
             idr_boost: 6,
             qp_cap_released: false,
+            discard_until_idr: true,
+            idr_submitted_since_drop: false,
             #[cfg(target_os = "windows")]
             hevc_failed: false,
             #[cfg(target_os = "windows")]
@@ -756,6 +763,60 @@ impl ScreenEncoder {
         self.force_next_idr = true;
     }
 
+    /// Notifies the encoder that an already-encoded frame was dropped locally (e.g. send buffer
+    /// full or partial-shard abort). Latches strict non-keyframe rejection so no in-flight async
+    /// P-frame referencing the dropped frame can ever escape before a fresh IDR keyframe emerges.
+    pub fn on_frame_dropped(&mut self) {
+        self.force_next_idr = true;
+        self.discard_until_idr = true;
+        self.idr_submitted_since_drop = false;
+        #[cfg(target_os = "windows")]
+        if let Some(hw) = self.hw.as_mut() {
+            while let Ok(Some((_, is_kf))) = hw.poll_pending() {
+                if is_kf {
+                    // Even an older buffered IDR predates the latest drop; keep draining.
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fn filter_hw_output(
+        &mut self,
+        bitstream: Vec<u8>,
+        is_keyframe: bool,
+        enc_w: u32,
+        enc_h: u32,
+        bt709: bool,
+    ) -> Option<EncodedVideoFrame> {
+        if is_keyframe {
+            self.discard_until_idr = false;
+            self.idr_submitted_since_drop = false;
+            Some(wrap_h264_packet(
+                enc_w,
+                enc_h,
+                &bitstream,
+                true,
+                bt709,
+                self.active_codec,
+            ))
+        } else if self.discard_until_idr {
+            if !self.idr_submitted_since_drop {
+                self.force_next_idr = true;
+            }
+            None
+        } else {
+            Some(wrap_h264_packet(
+                enc_w,
+                enc_h,
+                &bitstream,
+                false,
+                bt709,
+                self.active_codec,
+            ))
+        }
+    }
+
     pub fn set_fps(&mut self, fps: u8) {
         self.target_fps = fps.clamp(15, 144);
     }
@@ -802,6 +863,8 @@ impl ScreenEncoder {
         }
         self.hevc_requested = hevc;
         self.force_next_idr = true;
+        self.discard_until_idr = true;
+        self.idr_submitted_since_drop = false;
         #[cfg(target_os = "windows")]
         {
             self.hw = None;
@@ -891,6 +954,8 @@ impl ScreenEncoder {
             self.nvenc_direct_bgra_failed = false;
             self.hw_mft_recoveries = 0;
             self.force_next_idr = true;
+            self.discard_until_idr = true;
+            self.idr_submitted_since_drop = false;
         }
 
         if self.hw_failed
@@ -1325,6 +1390,22 @@ impl ScreenEncoder {
                 && input.height == enc_h
                 && !self.nvenc_direct_bgra_failed
             {
+                // Flush Capture's deferred `CopyResource(&ring_tex, &desktop_tex)` to WDDM before
+                // NVENC's separate hardware video engine maps `input.texture` (prevents scanline
+                // tearing / uncopied bottom rows).
+                unsafe {
+                    use windows::core::Interface;
+                    if let Ok(mt) = input
+                        .device
+                        .cast::<windows::Win32::Graphics::Direct3D11::ID3D11Multithread>()
+                    {
+                        mt.Enter();
+                        input.context.Flush();
+                        mt.Leave();
+                    } else {
+                        input.context.Flush();
+                    }
+                }
                 let force_idr = std::mem::take(&mut self.force_next_idr);
                 let bgra_res = match self.hw.as_mut() {
                     Some(hw) => hw.encode_dxgi_surface(&input.texture, force_idr),
@@ -1332,15 +1413,14 @@ impl ScreenEncoder {
                 };
                 match bgra_res {
                     Ok(Some((bitstream, is_keyframe))) => {
+                        self.idr_submitted_since_drop |= force_idr;
                         self.last_d3d11_surface = Some(input.texture.clone());
-                        return Ok(Some(wrap_h264_packet(
-                            enc_w,
-                            enc_h,
-                            &bitstream,
-                            is_keyframe,
-                            true,
-                            self.active_codec,
-                        )));
+                        if let Some(pkt) =
+                            self.filter_hw_output(bitstream, is_keyframe, enc_w, enc_h, true)
+                        {
+                            return Ok(Some(pkt));
+                        }
+                        return self.poll_pending_encoded();
                     }
                     Ok(None) => {
                         self.last_d3d11_surface = Some(input.texture.clone());
@@ -1389,19 +1469,24 @@ impl ScreenEncoder {
                     }
                     match enc_res {
                         Ok(Some((bitstream, is_keyframe))) => {
+                            self.idr_submitted_since_drop |= force_idr;
                             self.last_d3d11_surface = Some(nv12_tex.clone());
-                            return Ok(Some(wrap_h264_packet(
-                                enc_w,
-                                enc_h,
-                                &bitstream,
-                                is_keyframe,
-                                true,
-                                self.active_codec,
-                            )));
+                            if let Some(pkt) =
+                                self.filter_hw_output(bitstream, is_keyframe, enc_w, enc_h, true)
+                            {
+                                return Ok(Some(pkt));
+                            }
+                            return self.poll_pending_encoded();
                         }
                         Ok(None) => {
+                            if force_idr
+                                && self.hw.as_ref().is_some_and(HwEncoder::is_amf)
+                            {
+                                self.idr_submitted_since_drop = true;
+                            } else {
+                                self.force_next_idr |= force_idr;
+                            }
                             self.last_d3d11_surface = Some(nv12_tex.clone());
-                            self.force_next_idr |= force_idr;
                             return Ok(None);
                         }
                         Err(err) => {
@@ -1505,14 +1590,13 @@ impl ScreenEncoder {
             };
             match result {
                 Ok(Some((bitstream, is_keyframe))) => {
-                    return Ok(Some(wrap_h264_packet(
-                        enc_w,
-                        enc_h,
-                        &bitstream,
-                        is_keyframe,
-                        false,
-                        self.active_codec,
-                    )));
+                    self.idr_submitted_since_drop |= force_idr;
+                    if let Some(pkt) =
+                        self.filter_hw_output(bitstream, is_keyframe, enc_w, enc_h, false)
+                    {
+                        return Ok(Some(pkt));
+                    }
+                    return self.poll_pending_encoded();
                 }
                 Ok(None) => {
                     self.force_next_idr |= force_idr;
@@ -1544,7 +1628,8 @@ impl ScreenEncoder {
             (ew, ew / 2, ew / 2),
         );
 
-        let force_sw = std::mem::take(&mut self.force_next_idr) || force_idr;
+        let force_sw =
+            std::mem::take(&mut self.force_next_idr) || force_idr || self.discard_until_idr;
         let encoder = self.h264.as_mut().expect("OpenH264 encoder initialized");
         if force_sw {
             encoder.force_intra_frame();
@@ -1559,6 +1644,10 @@ impl ScreenEncoder {
         out.extend_from_slice(&enc_w.to_be_bytes());
         out.extend_from_slice(&enc_h.to_be_bytes());
         bitstream.write_vec(&mut out);
+        if is_keyframe {
+            self.discard_until_idr = false;
+            self.idr_submitted_since_drop = false;
+        }
 
         Ok(EncodedVideoFrame {
             is_keyframe,
@@ -1602,17 +1691,23 @@ impl ScreenEncoder {
             };
             match enc_res {
                 Ok(Some((bitstream, is_keyframe))) => {
-                    return Ok(Some(wrap_h264_packet(
-                        self.h264_dims.0,
-                        self.h264_dims.1,
-                        &bitstream,
-                        is_keyframe,
-                        self.hw_bt709,
-                        self.active_codec,
-                    )));
+                    self.idr_submitted_since_drop |= force_idr;
+                    let (w, h, bt709) = (self.h264_dims.0, self.h264_dims.1, self.hw_bt709);
+                    if let Some(pkt) =
+                        self.filter_hw_output(bitstream, is_keyframe, w, h, bt709)
+                    {
+                        return Ok(Some(pkt));
+                    }
+                    return self.poll_pending_encoded();
                 }
                 Ok(None) => {
-                    self.force_next_idr |= force_idr;
+                    if force_idr
+                        && self.hw.as_ref().is_some_and(HwEncoder::is_amf)
+                    {
+                        self.idr_submitted_since_drop = true;
+                    } else {
+                        self.force_next_idr |= force_idr;
+                    }
                     return Ok(None);
                 }
                 Err(err) => {
@@ -1661,17 +1756,20 @@ impl ScreenEncoder {
     pub fn poll_pending_encoded(&mut self) -> Result<Option<EncodedVideoFrame>, CodecError> {
         #[cfg(target_os = "windows")]
         if !self.yuv444 {
-            if let Some(hw) = self.hw.as_mut() {
-                match hw.poll_pending() {
+            let (w, h, bt709) = (self.h264_dims.0, self.h264_dims.1, self.hw_bt709);
+            loop {
+                let polled = match self.hw.as_mut() {
+                    Some(hw) => hw.poll_pending(),
+                    None => return Ok(None),
+                };
+                match polled {
                     Ok(Some((bitstream, is_keyframe))) => {
-                        return Ok(Some(wrap_h264_packet(
-                            self.h264_dims.0,
-                            self.h264_dims.1,
-                            &bitstream,
-                            is_keyframe,
-                            self.hw_bt709,
-                            self.active_codec,
-                        )));
+                        if let Some(pkt) =
+                            self.filter_hw_output(bitstream, is_keyframe, w, h, bt709)
+                        {
+                            return Ok(Some(pkt));
+                        }
+                        // Discarded a stale pre-IDR P-frame; immediately inspect the next item.
                     }
                     Ok(None) => return Ok(None),
                     Err(err) => {
@@ -1823,6 +1921,7 @@ pub struct ScreenDecoder {
     hw_consecutive_idr_failures: u8,
     /// Set after switching decoders mid-stream: P-frames are refused until the next keyframe.
     awaiting_keyframe: bool,
+    active_stream: Option<(u8, u32, u32)>,
     backend: String,
     tile_w: u32,
     tile_h: u32,
@@ -1851,7 +1950,8 @@ impl ScreenDecoder {
             hevc_failed: false,
             #[cfg(target_os = "windows")]
             hw_consecutive_idr_failures: 0,
-            awaiting_keyframe: false,
+            awaiting_keyframe: true,
+            active_stream: None,
             backend: String::new(),
             tile_w: 0,
             tile_h: 0,
@@ -1882,7 +1982,10 @@ impl ScreenDecoder {
 
         match tag {
             CODEC_TAG_H264_I420 => {
-                if self.awaiting_keyframe && !is_keyframe {
+                let stream_sig = (tag, width, height);
+                if !is_keyframe && (self.awaiting_keyframe || self.active_stream != Some(stream_sig))
+                {
+                    self.awaiting_keyframe = true;
                     return Err(CodecError::NeedKeyframe);
                 }
 
@@ -1890,6 +1993,9 @@ impl ScreenDecoder {
                 if let Some(result) =
                     self.decode_h264_hardware(packet, width, height, bt709, is_keyframe, recycle)
                 {
+                    if let Ok(Some(_)) = &result {
+                        self.active_stream = Some(stream_sig);
+                    }
                     return result;
                 }
                 #[cfg(target_os = "windows")]
@@ -1933,11 +2039,17 @@ impl ScreenDecoder {
                 }
                 if last_planes.is_some() {
                     self.awaiting_keyframe = false;
+                    self.active_stream = Some(stream_sig);
+                } else if is_keyframe {
+                    self.awaiting_keyframe = true;
                 }
                 Ok(last_planes)
             }
             CODEC_TAG_HEVC_I420 => {
-                if self.awaiting_keyframe && !is_keyframe {
+                let stream_sig = (tag, width, height);
+                if !is_keyframe && (self.awaiting_keyframe || self.active_stream != Some(stream_sig))
+                {
+                    self.awaiting_keyframe = true;
                     return Err(CodecError::NeedKeyframe);
                 }
                 #[cfg(target_os = "windows")]
@@ -1950,19 +2062,30 @@ impl ScreenDecoder {
                     is_keyframe,
                     recycle,
                 ) {
+                    if let Ok(Some(_)) = &result {
+                        self.active_stream = Some(stream_sig);
+                    }
                     return result;
                 }
                 Err(CodecError::InvalidHeader)
             }
             CODEC_TAG_TILE_YUV444 => {
                 if width != self.tile_w || height != self.tile_h {
+                    if !is_keyframe {
+                        self.awaiting_keyframe = true;
+                        return Err(CodecError::NeedKeyframe);
+                    }
                     let len = (width * height) as usize;
                     self.tile_w = width;
                     self.tile_h = height;
                     self.canvas_y = vec![16u8; len];
                     self.canvas_u = vec![128u8; len];
                     self.canvas_v = vec![128u8; len];
+                } else if self.awaiting_keyframe && !is_keyframe {
+                    return Err(CodecError::NeedKeyframe);
                 }
+                self.awaiting_keyframe = false;
+                self.active_stream = Some((tag, width, height));
                 let decompressed = lz4_flex::decompress_size_prepended(packet)?;
                 let mut cur = decompressed.as_slice();
                 if cur.len() < 4 {
@@ -2103,6 +2226,8 @@ impl ScreenDecoder {
                 if planes.is_some() {
                     self.awaiting_keyframe = false;
                     self.hw_consecutive_idr_failures = 0;
+                } else if is_keyframe {
+                    self.awaiting_keyframe = true;
                 }
                 Some(Ok(planes))
             }
@@ -2657,5 +2782,65 @@ mod tests {
             .unwrap()
             .expect("reencoded PLI IDR");
         assert!(pli.is_keyframe);
+    }
+
+    #[test]
+    fn test_on_frame_dropped_discards_stale_non_idr_until_keyframe() {
+        let (w, h) = (320u32, 180u32);
+        let bgra = vec![140u8; (w * h * 4) as usize];
+        let mut enc = ScreenEncoder::new(w, h, false);
+
+        let first = enc.encode_bgra(w, h, &bgra).unwrap().expect("initial IDR");
+        assert!(first.is_keyframe);
+        assert!(!enc.discard_until_idr);
+
+        // Simulate local send drop: any stale async P-frame still in hardware queue must be dropped.
+        enc.on_frame_dropped();
+        assert!(enc.discard_until_idr);
+        assert!(
+            enc.filter_hw_output(vec![0, 0, 0, 1, 0x41, 0x9A], false, w, h, true)
+                .is_none(),
+            "stale in-flight P-frame must never escape after on_frame_dropped()"
+        );
+        assert!(enc.discard_until_idr);
+
+        let recovery = enc.encode_bgra(w, h, &bgra).unwrap().expect("recovery IDR");
+        assert!(recovery.is_keyframe);
+        assert!(!enc.discard_until_idr);
+    }
+
+    #[test]
+    fn test_decoder_rejects_pre_idr_and_mismatched_resolution_pframes() {
+        let (w1, h1) = (320u32, 180u32);
+        let bgra1 = vec![110u8; (w1 * h1 * 4) as usize];
+        let mut enc1 = ScreenEncoder::new(w1, h1, false);
+        let idr1 = enc1.encode_bgra(w1, h1, &bgra1).unwrap().unwrap();
+        let p1 = enc1.encode_bgra(w1, h1, &bgra1).unwrap().unwrap();
+        assert!(!p1.is_keyframe);
+
+        // Fresh decoder must reject a P-frame arriving before any IDR keyframe.
+        let mut dec = ScreenDecoder::new();
+        assert!(matches!(
+            dec.decode_packet(&p1.payload),
+            Err(CodecError::NeedKeyframe)
+        ));
+
+        // Once IDR1 decodes, P1 at matching resolution decodes cleanly.
+        assert!(dec.decode_packet(&idr1.payload).unwrap().is_some());
+
+        // Now simulate a resize to 640x360 whose IDR was lost: a 640x360 P-frame must be rejected!
+        let (w2, h2) = (640u32, 360u32);
+        let bgra2 = vec![180u8; (w2 * h2 * 4) as usize];
+        let mut enc2 = ScreenEncoder::new(w2, h2, false);
+        let idr2 = enc2.encode_bgra(w2, h2, &bgra2).unwrap().unwrap();
+        let p2 = enc2.encode_bgra(w2, h2, &bgra2).unwrap().unwrap();
+        assert!(!p2.is_keyframe);
+
+        assert!(matches!(
+            dec.decode_packet(&p2.payload),
+            Err(CodecError::NeedKeyframe)
+        ));
+        let recovered = dec.decode_packet(&idr2.payload).unwrap().expect("recovered 640x360 IDR");
+        assert_eq!((recovered.width, recovered.height), (w2, h2));
     }
 }
