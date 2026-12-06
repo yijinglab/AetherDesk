@@ -503,7 +503,7 @@ mod win_imp {
                     Anonymous: INPUT_0 {
                         ki: KEYBDINPUT {
                             wVk: final_vk,
-                            wScan: sc,
+                            wScan: if is_win_key { 0 } else { sc },
                             dwFlags: flags,
                             time: 0,
                             dwExtraInfo: 0,
