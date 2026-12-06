@@ -2507,7 +2507,7 @@ mod tests {
 #[cfg(target_os = "windows")]
 mod win_ll_hook {
     use aether_proto::InputEvent;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::sync::{
         atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
         Mutex, OnceLock,

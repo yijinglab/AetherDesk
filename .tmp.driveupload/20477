@@ -1,0 +1,50 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 10884e1..966e42f 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -21,7 +21,7 @@ members = [
+ exclude = ["crates/aether-ebpf"]
+ 
+ [workspace.package]
+-version = "0.2.30"
++version = "0.2.57"
+ edition = "2021"
+ license = "MIT"
+ repository = "https://github.com/yijinglab/AetherDesk"
+diff --git a/crates/aether-ebpf-common/Cargo.toml b/crates/aether-ebpf-common/Cargo.toml
+index 4b0286d..65d606f 100644
+--- a/crates/aether-ebpf-common/Cargo.toml
++++ b/crates/aether-ebpf-common/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "aether-ebpf-common"
+-version = "0.2.30"
++version = "0.2.57"
+ edition = "2021"
+ license = "MIT"
+ description = "Shared no_std ABI types and verifier-safe SipHash-2-4 between AetherDesk XDP eBPF and userspace aether-relay"
+diff --git a/crates/aether-ebpf/Cargo.toml b/crates/aether-ebpf/Cargo.toml
+index 17fe574..de09267 100644
+--- a/crates/aether-ebpf/Cargo.toml
++++ b/crates/aether-ebpf/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "aether-ebpf"
+-version = "0.2.30"
++version = "0.2.57"
+ edition = "2021"
+ license = "MIT"
+ publish = false
+diff --git a/crates/aether-render/src/lib.rs b/crates/aether-render/src/lib.rs
+index f65eefe..f6f3242 100644
+--- a/crates/aether-render/src/lib.rs
++++ b/crates/aether-render/src/lib.rs
+@@ -2507,7 +2507,7 @@ mod tests {
+ #[cfg(target_os = "windows")]
+ mod win_ll_hook {
+     use aether_proto::InputEvent;
+-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
++    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+     use std::sync::{
+         atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
+         Mutex, OnceLock,
