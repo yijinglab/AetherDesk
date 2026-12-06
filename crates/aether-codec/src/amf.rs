@@ -159,6 +159,7 @@ pub struct AmfEncoder {
     frames_emitted: u64,
     last_emitted_at: Instant,
     qp_cap_released: bool,
+    sharpness_boost: bool,
     applied_bitrate_bps: u64,
     last_rate_update: Instant,
     output_rx: Option<mpsc::Receiver<Result<(Vec<u8>, bool), String>>>,
@@ -269,6 +270,7 @@ impl AmfEncoder {
                 frames_emitted: 0,
                 last_emitted_at: Instant::now(),
                 qp_cap_released: false,
+                sharpness_boost: false,
                 applied_bitrate_bps: 0,
                 last_rate_update: Instant::now(),
                 output_rx: None,
@@ -408,7 +410,7 @@ impl AmfEncoder {
                 set_prop(self.encoder, "HevcMaxNumRefFrames", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "HevcHeaderInsertionMode", AMFVariantStruct::from_i64(2));
                 set_prop(self.encoder, "HevcEnableVBAQ", AMFVariantStruct::from_bool(use_vbaq));
-                set_prop(self.encoder, "HevcHighMotionQualityBoostEnable", AMFVariantStruct::from_bool(false));
+                set_prop(self.encoder, "HevcHighMotionQualityBoostEnable", AMFVariantStruct::from_bool(true));
                 // VideoEncoderHEVC.h: HevcDeBlockingFilter = true enables in-loop deblocking to eliminate 8x8/16x16 block seams.
                 set_prop(self.encoder, "HevcDeBlockingFilter", AMFVariantStruct::from_bool(true));
                 // Match D3D11VideoProcessor output (BT.709 Studio 16..235) using exact AMF VideoEncoderHEVC.h property names.
@@ -445,7 +447,7 @@ impl AmfEncoder {
                 set_prop(self.encoder, "IDRPeriod", AMFVariantStruct::from_i64(300));
                 set_prop(self.encoder, "MaxNumRefFrames", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "EnableVBAQ", AMFVariantStruct::from_bool(use_vbaq));
-                set_prop(self.encoder, "HighMotionQualityBoostEnable", AMFVariantStruct::from_bool(false));
+                set_prop(self.encoder, "HighMotionQualityBoostEnable", AMFVariantStruct::from_bool(true));
                 set_prop(self.encoder, "DeBlockingFilter", AMFVariantStruct::from_bool(true));
                 set_prop(self.encoder, "MinQP", AMFVariantStruct::from_i64(18));
                 set_prop(self.encoder, "MaxQP", AMFVariantStruct::from_i64(init_max_qp_p));
@@ -460,14 +462,16 @@ impl AmfEncoder {
         &self.label
     }
 
-    pub fn set_qp_cap_released(&mut self, released: bool) {
-        if self.qp_cap_released == released {
-            return;
-        }
-        self.qp_cap_released = released;
-        // Never relax QP past 33/34 on desktop text: QP 40-42 produces severe macroblock smearing.
-        let max_qp_i = if released { 33 } else { 30 };
-        let max_qp_p = if released { 34 } else { 32 };
+    fn apply_qp_limits(&self) {
+        // Hard QP ceiling <= 35 even under weak networks; stop-motion settle frames temporarily
+        // tighten MaxQP to 24/25 to refine residual text edges.
+        let (max_qp_i, max_qp_p) = if self.sharpness_boost {
+            (24i64, 25i64)
+        } else if self.qp_cap_released {
+            (35i64, 35i64)
+        } else {
+            (30i64, 32i64)
+        };
         unsafe {
             match self.codec {
                 VideoCodec::Hevc => {
@@ -479,6 +483,22 @@ impl AmfEncoder {
                 }
             }
         }
+    }
+
+    pub fn set_qp_cap_released(&mut self, released: bool) {
+        if self.qp_cap_released == released {
+            return;
+        }
+        self.qp_cap_released = released;
+        self.apply_qp_limits();
+    }
+
+    pub fn set_sharpness_boost(&mut self, active: bool) {
+        if self.sharpness_boost == active {
+            return;
+        }
+        self.sharpness_boost = active;
+        self.apply_qp_limits();
     }
 
     pub fn reconfigure_bitrate(&mut self, bitrate_kbps: u32, _fps: u32) -> Result<(), String> {
@@ -514,8 +534,13 @@ impl AmfEncoder {
         };
         let vbv_bits = (bitrate_bps / 2).clamp(min_vbv.max(vbv_floor), 32_000_000);
         let low_rate_4k = self.width >= 2560 && capped_kbps <= 4_000;
-        let max_qp_i: i64 = if self.qp_cap_released || low_rate_4k { 35 } else { 30 };
-        let max_qp_p: i64 = if self.qp_cap_released || low_rate_4k { 35 } else { 32 };
+        let (max_qp_i, max_qp_p): (i64, i64) = if self.sharpness_boost {
+            (24, 25)
+        } else if self.qp_cap_released || low_rate_4k {
+            (35, 35)
+        } else {
+            (30, 32)
+        };
         unsafe {
             match self.codec {
                 VideoCodec::Hevc => {

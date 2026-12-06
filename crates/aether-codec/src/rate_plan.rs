@@ -109,10 +109,20 @@ pub const MIN_QP: QpLimits = QpLimits {
     inter_p: 18,
     intra: 16,
 };
-/// Sharpness floor: QP never rises above this while the link keeps up.
+/// Normal sharpness floor: QP stays <= 30/32 while the link keeps up.
 pub const MAX_QP: QpLimits = QpLimits {
-    inter_p: 34,
-    intra: 34,
+    inter_p: 32,
+    intra: 30,
+};
+/// Hard weak-network QP ceiling: even under congestion, never exceed QP 35 (prevents QP 38-51 blocking).
+pub const MAX_QP_RELAXED: QpLimits = QpLimits {
+    inter_p: 35,
+    intra: 35,
+};
+/// Stop-motion text sharpening QP ceiling applied to settle P-frames after scrolling stops.
+pub const MAX_QP_SHARP: QpLimits = QpLimits {
+    inter_p: 25,
+    intra: 24,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,7 +181,7 @@ impl RatePlan {
                 vbv_bits,
                 aq_strength: Some(AQ_STRENGTH),
                 min_qp: Some(MIN_QP),
-                max_qp: if qp_cap_released { None } else { Some(MAX_QP) },
+                max_qp: Some(if qp_cap_released { MAX_QP_RELAXED } else { MAX_QP }),
             },
         }
     }
@@ -287,10 +297,11 @@ mod tests {
     }
 
     #[test]
-    fn test_releasing_the_cap_only_drops_max_qp() {
+    fn test_releasing_the_cap_relaxes_max_qp_to_hard_35_ceiling() {
         let held = RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, false);
         let released = RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, true);
-        assert_eq!(released.max_qp, None);
+        assert_eq!(released.max_qp, Some(MAX_QP_RELAXED));
+        assert!(released.max_qp.unwrap().inter_p <= 35);
         assert_eq!(released.min_qp, held.min_qp);
         assert_eq!(released.aq_strength, held.aq_strength);
         assert_eq!(released.average_bps, held.average_bps);
@@ -332,10 +343,11 @@ mod tests {
     }
 
     #[test]
-    fn test_released_plan_clears_only_the_max_qp_bit() {
+    fn test_released_plan_keeps_max_qp_enabled_with_35_ceiling() {
         let held = rc_bitfields(0, &RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, false));
         let released = rc_bitfields(0, &RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, true));
-        assert_eq!(held ^ released, RC_ENABLE_MAX_QP);
+        assert_eq!(held, released);
+        assert_ne!(released & RC_ENABLE_MAX_QP, 0);
     }
 
     #[test]

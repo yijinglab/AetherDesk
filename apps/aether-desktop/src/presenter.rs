@@ -3,7 +3,8 @@ use aether_vdd::{VddController, VddResolution, VirtualDisplaySessionGuard};
 use aether_codec::{ScreenEncoder, DEFAULT_MAX_OUTPUT};
 use aether_input::{ClipboardBridge, InputInjector};
 use aether_media::{
-    packetize_frame_with_fec, AbrController, AbrDecision, DeliveryRate, NetworkTier, WindowedMin,
+    packetize_frame_with_fec, AbrController, AbrDecision, DeliveryRate, DynamicResolutionScaler,
+    NetworkTier, WindowedMin,
 };
 use aether_net::{HostSession, IncomingDatagram, ViewerSession};
 use aether_proto::{
@@ -37,9 +38,11 @@ const HOST_QUEUE_BACKSTOP_US: u32 = 60_000;
 /// low-RTT links recover in ~60ms instead of waiting a fixed 800ms.
 /// Number of skip-MB P-frames emitted after the desktop stops changing to flush 1-2 frame
 /// lookahead/reorder buffers inside hardware H.264 encoders (NVENC/QSV/AMF) and DXVA decoders.
-const IDLE_TAIL_FLUSH_FRAMES: u8 = 1;
+const IDLE_TAIL_FLUSH_FRAMES: u8 = 2;
 /// Spacing between idle tail-flush frames once DXGI updates stop.
 const IDLE_TAIL_FLUSH_INTERVAL: Duration = Duration::from_millis(20);
+/// Wait time after live motion stops before emitting low-QP (24-25) sharpening settle P-frames.
+const STOP_MOTION_SHARPEN_DELAY: Duration = Duration::from_millis(60);
 
 /// Registers the current thread with MMCSS (`Games` task) so capture/encode threads keep their
 /// scheduling quantum when a fullscreen game saturates the CPU/GPU. Reverts on drop.
@@ -158,7 +161,7 @@ pub async fn serve_authenticated_peer(
 ) -> anyhow::Result<()> {
     let shared_cfg = Arc::new(Mutex::new(SharedEncoderState {
         decision: AbrDecision {
-            target_bitrate_kbps: 8_000,
+            target_bitrate_kbps: 15_000,
             max_fps: 30,
             fec_redundancy_ratio: 0.08,
             release_qp_cap: false,
@@ -339,15 +342,13 @@ pub async fn serve_authenticated_peer(
     let sent_times_ctrl = frame_sent_times.clone();
     let conn_ctrl = conn.clone();
     let udp_fp_ctrl = udp_fastpath.clone();
-    /// Estimated total bytes of video frames acknowledged while the path was actively loaded.
-    /// Shared so `ctrl_task` skips feeding app-limited idle VBR rates into `AbrController`.
-    let latest_sent_seq = Arc::new(AtomicU32::new(0));
+    /// Set by the encoder when the send path is genuinely congested/saturated so `ctrl_task`
+    /// skips feeding app-limited idle VBR rates into `AbrController`.
     let link_saturated_hint = Arc::new(AtomicBool::new(false));
-    let latest_sent_ctrl = latest_sent_seq.clone();
     let saturated_ctrl = link_saturated_hint.clone();
     let mut ctrl_rx = session.ctrl_rx;
     let ctrl_task = tokio::spawn(async move {
-        let mut abr = AbrController::new(8_000, 30);
+        let mut abr = AbrController::new(15_000, 30);
         let mut prev_tier = NetworkTier::Tier5PublicRelay;
         // 30 s floor of the send->ACK time and the acknowledged-bytes rate (see aether_media::windowed).
         let ack_epoch = Instant::now();
@@ -428,14 +429,9 @@ pub async fn serve_authenticated_peer(
                         (0, 0)
                     };
                     // Measured link capacity: only feed ABR when the sender was genuinely pushing
-                    // traffic or hitting queue/in-flight limits; idle VBR frames (1-5 Mbps while
-                    // reading static text) are app-limited and must not poison `measured_cap`.
-                    let in_flight_now = latest_sent_ctrl
-                        .load(Ordering::Relaxed)
-                        .saturating_sub(highest_frame_seq);
-                    let path_loaded = had_backlog
-                        || saturated_ctrl.swap(false, Ordering::Relaxed)
-                        || in_flight_now >= 3;
+                    // traffic or hitting real queue congestion; idle VBR frames (1-5 Mbps while
+                    // reading static text) or normal relay RTT in-flight counts must not poison `measured_cap`.
+                    let path_loaded = had_backlog || saturated_ctrl.swap(false, Ordering::Relaxed);
                     if let Some(kbps) = delivery.kbps(Instant::now()) {
                         abr.note_sent_rate(kbps);
                         let target_now = cfg_ctrl.lock().decision.target_bitrate_kbps;
@@ -540,7 +536,7 @@ pub async fn serve_authenticated_peer(
                         max_fps
                     };
                     guard.decision.target_bitrate_kbps = if auto_bitrate {
-                        8_000u32.clamp(min_bitrate_kbps, max_bitrate_kbps)
+                        15_000u32.clamp(min_bitrate_kbps, max_bitrate_kbps)
                     } else {
                         max_bitrate_kbps
                     };
@@ -1204,7 +1200,6 @@ pub async fn serve_authenticated_peer(
     // discarded them and requested yet another keyframe (a self-sustaining latency spike).
     let stop_enc = stop_flag.clone();
     let sender_backlog = sender_backlogged.clone();
-    let latest_sent_enc = latest_sent_seq;
     let saturated_enc = link_saturated_hint;
     let ctrl_tx_fallback = ctrl_tx.clone();
     let sent_times_enc = frame_sent_times.clone();
@@ -1228,6 +1223,8 @@ pub async fn serve_authenticated_peer(
             let mut next_due = Instant::now();
             let mut last_yuv444_frame: Option<CapturedDesktopFrame> = None;
             let mut tail_flush_remaining: u8 = 0;
+            let mut last_motion_at = Instant::now();
+            let mut drs = DynamicResolutionScaler::new();
             let mut last_flush_at = Instant::now();
             let mut last_ts_us: u32 = 0;
             let enc_epoch = Instant::now();
@@ -1372,7 +1369,11 @@ pub async fn serve_authenticated_peer(
                 let sent_seq = frame_seq.saturating_sub(1);
                 let in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
                 if in_flight >= max_in_flight {
-                    if state_snap.highest_acked_seq > 0 {
+                    // Only treat an in-flight ceiling hit as congestion when the send->ACK queue
+                    // is actually growing above the RTT floor; pure propagation-RTT pacing on a
+                    // clean relay link (q1-3ms) must not trigger immediate 0.70 ABR backoff.
+                    let queue_growing = draining || state_snap.ack_queue_us > 15_000;
+                    if state_snap.highest_acked_seq > 0 && queue_growing {
                         saturated_enc.store(true, Ordering::Relaxed);
                         let since = *backlog_since.get_or_insert_with(Instant::now);
                         if in_flight > max_in_flight || since.elapsed() >= aether_media::SUSTAINED_BACKLOG {
@@ -1486,7 +1487,9 @@ pub async fn serve_authenticated_peer(
                         None
                     };
                     tail_flush_remaining = IDLE_TAIL_FLUSH_FRAMES;
-                    last_flush_at = Instant::now();
+                    last_motion_at = Instant::now();
+                    last_flush_at = last_motion_at;
+                    encoder.set_sharpness_boost(false);
                     Some(desktop)
                 } else if shared_cfg.lock().force_keyframe {
                     if state_snap.yuv444 {
@@ -1535,13 +1538,24 @@ pub async fn serve_authenticated_peer(
                 } else if !state_snap.yuv444
                     && tail_flush_remaining > 0
                     && last_flush_at.elapsed() >= IDLE_TAIL_FLUSH_INTERVAL
+                    && (state_snap.decision.target_bitrate_kbps >= 4_000
+                        || last_motion_at.elapsed() >= STOP_MOTION_SHARPEN_DELAY)
                 {
                     tail_flush_remaining -= 1;
                     last_flush_at = Instant::now();
-                    // Emit a single lightweight low-motion settle P-frame (~2-5 KB) after motion
-                    // stops to refine text sharpness WITHOUT forcing a 380 KB 4K IDR keyframe on
-                    // every blinking terminal cursor or clock tick.
-                    if let Ok(Some(flushed)) = encoder.reencode_last_frame() {
+                    // Stop-Motion Sharpness Boost: after motion stops for >=60 ms on low-bitrate
+                    // links (<4 Mbps), temporarily tighten MaxQP to 24-25 for 2 settle P-frames
+                    // (~8-15 KB each) so text edges snap into sharp focus without forcing an IDR.
+                    let boost_sharpness = state_snap.decision.target_bitrate_kbps < 4_000
+                        && last_motion_at.elapsed() >= STOP_MOTION_SHARPEN_DELAY;
+                    if boost_sharpness {
+                        encoder.set_sharpness_boost(true);
+                    }
+                    let flush_res = encoder.reencode_last_frame();
+                    if boost_sharpness {
+                        encoder.set_sharpness_boost(false);
+                    }
+                    if let Ok(Some(flushed)) = flush_res {
                         frame_is_synthetic = true;
                         pre_encoded = Some(flushed);
                         None
@@ -1606,7 +1620,12 @@ pub async fn serve_authenticated_peer(
                     encoder.set_qp_cap_released(qp_cap_released);
                     encoder.set_fps(state_snap.decision.max_fps);
                     encoder.update_abr(bitrate_kbps, yuv444);
-                    encoder.set_max_output(max_output.0, max_output.1);
+                    // Dynamic Resolution Scaling: clamp only encoder output (d3d11_csc), never VDD.
+                    let drs_cap = drs.update(bitrate_kbps, Instant::now());
+                    encoder.set_max_output(
+                        max_output.0.min(drs_cap.0),
+                        max_output.1.min(drs_cap.1),
+                    );
 
                     #[cfg(target_os = "windows")]
                     let enc_start = Instant::now();
@@ -1692,7 +1711,6 @@ pub async fn serve_authenticated_peer(
                 for (encoded, ts_us, is_synthetic, drained_async_output) in frames_to_send {
                 let seq = frame_seq;
                 frame_seq = frame_seq.wrapping_add(1);
-                latest_sent_enc.store(seq, Ordering::Relaxed);
                 encoded_count = encoded_count.saturating_add(1);
                 total_encoded_frames = total_encoded_frames.saturating_add(1);
                 last_frame_sent = Instant::now();

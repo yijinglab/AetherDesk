@@ -290,6 +290,8 @@ pub struct NvencEncoder {
     profile: NvencProfile,
     /// QP ceiling lifted because the link is congested (see [`Self::set_qp_cap_released`]).
     qp_cap_released: bool,
+    /// Temporary tight QP ceiling (24/25) for stop-motion text sharpening settle P-frames.
+    sharpness_boost: bool,
     frame_idx: u32,
 }
 
@@ -490,6 +492,7 @@ impl NvencEncoder {
             idr_scale,
             profile,
             qp_cap_released: false,
+            sharpness_boost: false,
             frame_idx: 0,
         })
     }
@@ -510,6 +513,10 @@ impl NvencEncoder {
         self.qp_cap_released = released;
     }
 
+    pub fn set_sharpness_boost(&mut self, active: bool) {
+        self.sharpness_boost = active;
+    }
+
     /// Short label of the active quality profile for the HUD.
     pub fn profile_label(&self) -> &'static str {
         match self.profile {
@@ -524,7 +531,7 @@ impl NvencEncoder {
         };
         let rc_fps = fps.clamp(15, 60);
         let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(800_000_000) as u32;
-        let plan = RatePlan::new(
+        let mut plan = RatePlan::new(
             self.profile,
             bitrate_bps,
             rc_fps,
@@ -532,14 +539,22 @@ impl NvencEncoder {
             self.height,
             self.qp_cap_released,
         );
+        if self.sharpness_boost && self.profile == NvencProfile::Quality {
+            plan.max_qp = Some(crate::rate_plan::MAX_QP_SHARP);
+        }
 
         let rc = &self.encode_config.rc_params;
-        // The bitfield word encodes AQ and the QP-cap state; equal means nothing to re-apply.
+        // Compare bitfields AND explicit max_qp values so 30/32 <-> 35/35 <-> 24/25 always reconfigures.
         let bitfields_match = rc_bitfields(rc.bitfields, &plan) == rc.bitfields;
+        let max_qp_match = match plan.max_qp {
+            Some(q) => rc.max_qp.qp_inter_p == q.inter_p && rc.max_qp.qp_intra == q.intra,
+            None => true,
+        };
         if rc.average_bit_rate == plan.average_bps
             && rc.max_bit_rate == plan.max_bps
             && rc.vbv_buffer_size == plan.vbv_bits
             && bitfields_match
+            && max_qp_match
             && self.init_params.frame_rate_num == rc_fps
         {
             return true;

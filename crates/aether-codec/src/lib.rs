@@ -236,6 +236,14 @@ impl HwEncoder {
         }
     }
 
+    fn set_sharpness_boost(&mut self, active: bool, qp_cap_released: bool) {
+        match self {
+            Self::Nvenc(n) => n.set_sharpness_boost(active),
+            Self::Amf(a) => a.set_sharpness_boost(active),
+            Self::Mf(m) => m.set_sharpness_boost(active, qp_cap_released),
+        }
+    }
+
     fn set_rate(&mut self, bitrate_kbps: u32, fps: u32) {
         match self {
             Self::Nvenc(n) => {
@@ -642,6 +650,8 @@ pub struct ScreenEncoder {
     /// QP ceiling lifted because the link is congested; applied to Direct NVENC (see
     /// [`ScreenEncoder::set_qp_cap_released`]).
     qp_cap_released: bool,
+    /// Temporary stop-motion sharpness boost (MaxQP 24-25) active on settle P-frames.
+    sharpness_boost: bool,
     /// Latched when a locally encoded frame is dropped before reaching the network: every non-IDR
     /// frame already in flight inside async hardware queues (AMF / QSV / MFT) is discarded until a
     /// fresh IDR keyframe actually emerges.
@@ -712,6 +722,7 @@ impl ScreenEncoder {
             active_codec: VideoCodec::H264,
             idr_boost: 6,
             qp_cap_released: false,
+            sharpness_boost: false,
             discard_until_idr: true,
             idr_submitted_since_drop: false,
             #[cfg(target_os = "windows")]
@@ -835,6 +846,26 @@ impl ScreenEncoder {
             if let Some(hw) = self.hw.as_mut() {
                 hw.set_qp_cap_released(released);
                 // Apply the new ceiling now rather than waiting for the next bitrate change.
+                if hw.is_nvenc() {
+                    hw.set_rate(applied_kbps, applied_fps);
+                }
+            }
+        }
+    }
+
+    /// Temporarily tightens MaxQP to 24-25 for stop-motion settle P-frames so static text
+    /// snaps into focus within ~60 ms even on 1.5-4 Mbps links.
+    pub fn set_sharpness_boost(&mut self, active: bool) {
+        if self.sharpness_boost == active {
+            return;
+        }
+        self.sharpness_boost = active;
+        #[cfg(target_os = "windows")]
+        {
+            let (applied_kbps, applied_fps) = (self.h264_bitrate_kbps, u32::from(self.h264_fps));
+            let released = self.qp_cap_released;
+            if let Some(hw) = self.hw.as_mut() {
+                hw.set_sharpness_boost(active, released);
                 if hw.is_nvenc() {
                     hw.set_rate(applied_kbps, applied_fps);
                 }

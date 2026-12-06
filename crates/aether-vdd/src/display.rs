@@ -19,29 +19,138 @@ pub struct VddDisplayInfo {
     pub is_primary: bool,
 }
 
+/// Exact PnP hardware ID of `VirtualDrivers/Virtual-Display-Driver` (`mttvdd.inf`).
+pub const MTT_VDD_HARDWARE_ID: &str = r"root\mttvdd";
+
 /// Returns `true` if a Windows `DISPLAY_DEVICEW.DeviceString` belongs to
 /// `VirtualDrivers/Virtual-Display-Driver` (`MttVDD`).
+///
+/// Only used as a fallback when the adapter hardware ID is unavailable; generic IddCx strings
+/// are deliberately NOT matched so other vendors' indirect displays are never mistaken for ours.
 pub fn is_vdd_device_string(device_string: &str) -> bool {
     let lower = device_string.to_ascii_lowercase();
-    lower.contains("vdd by mtt")
-        || lower.contains("virtual display driver")
-        || lower.contains("mttvdd")
-        || lower.contains("iddcx")
+    lower.contains("vdd by mtt") || lower.contains("mttvdd") || lower == "virtual display driver"
+        || lower.starts_with("virtual display driver (")
 }
 
-/// Lists all currently attached `Virtual-Display-Driver` displays.
+/// Third-party virtual display drivers that AetherDesk must never resize, re-topologize, or tear
+/// down (only capture when borrowed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThirdPartyVdd {
+    /// NetEase UU Remote (`Root\GameViewerIddDriver`).
+    GameViewer,
+    /// Oray Sunlogin (`OrayIddDriver`).
+    Oray,
+    ToDesk,
+    /// Parsec Virtual Display Adapter (`Root\Parsec\VDA`).
+    Parsec,
+    /// SudoMaker Virtual Display Adapter (Apollo / Sunshine forks).
+    SudoVda,
+    /// Amyuni USB Mobile Monitor (`usbmmidd`, older RustDesk builds).
+    Amyuni,
+    Spacedesk,
+    /// Microsoft `IddSampleDriver` derivatives.
+    IddSample,
+    /// Unrecognized root-enumerated (software) display adapter.
+    OtherVirtual,
+}
+
+/// Who owns the display adapter driving a Windows display output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayOwner {
+    /// `VirtualDrivers/Virtual-Display-Driver` (`root\mttvdd`).
+    Mtt,
+    ThirdPartyVirtual(ThirdPartyVdd),
+    /// Real GPU output (`PCI\VEN_...`) or Microsoft Basic Display Adapter.
+    Physical,
+}
+
+const THIRD_PARTY_VDD_KEYWORDS: &[(&str, ThirdPartyVdd)] = &[
+    ("gameviewer", ThirdPartyVdd::GameViewer),
+    ("oray", ThirdPartyVdd::Oray),
+    ("sunlogin", ThirdPartyVdd::Oray),
+    ("todesk", ThirdPartyVdd::ToDesk),
+    ("parsec", ThirdPartyVdd::Parsec),
+    ("sudovda", ThirdPartyVdd::SudoVda),
+    ("sudomaker", ThirdPartyVdd::SudoVda),
+    ("usbmmidd", ThirdPartyVdd::Amyuni),
+    ("amyuni", ThirdPartyVdd::Amyuni),
+    ("usbmobilemonitor", ThirdPartyVdd::Amyuni),
+    ("usb mobile monitor", ThirdPartyVdd::Amyuni),
+    ("spacedesk", ThirdPartyVdd::Spacedesk),
+    ("iddsampledriver", ThirdPartyVdd::IddSample),
+];
+
+/// Classifies a display output by its adapter PnP hardware ID (`DISPLAY_DEVICEW.DeviceID` of the
+/// adapter-level entry, e.g. `root\mttvdd`, `Root\GameViewerIddDriver`, `PCI\VEN_1002&...`).
+///
+/// Monitor EDIDs are intentionally ignored: vendors such as UU Remote spoof real monitor IDs
+/// (`DELD0E6`), whereas the adapter hardware ID cannot be faked by a signed driver package.
+pub fn classify_display(adapter_device_id: &str, device_string: &str) -> DisplayOwner {
+    let id = adapter_device_id.to_ascii_lowercase();
+    let desc = device_string.to_ascii_lowercase();
+
+    if id.contains("mttvdd") {
+        return DisplayOwner::Mtt;
+    }
+    for (needle, vendor) in THIRD_PARTY_VDD_KEYWORDS {
+        if id.contains(needle) || desc.contains(needle) {
+            return DisplayOwner::ThirdPartyVirtual(*vendor);
+        }
+    }
+    if id.is_empty() && is_vdd_device_string(device_string) {
+        return DisplayOwner::Mtt;
+    }
+    if id.starts_with(r"root\") && !id.starts_with(r"root\basicdisplay") {
+        return DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::OtherVirtual);
+    }
+    DisplayOwner::Physical
+}
+
+/// Snapshot of one Windows GDI display output (attached or not).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayEntry {
+    /// Win32 GDI device name, e.g. `\\.\DISPLAY35`.
+    pub device_name: String,
+    /// Adapter friendly string, e.g. `GameViewer Virtual Display Adapter`.
+    pub device_string: String,
+    /// Adapter PnP hardware ID, e.g. `Root\GameViewerIddDriver`.
+    pub adapter_device_id: String,
+    pub owner: DisplayOwner,
+    /// `DISPLAY_DEVICE_ATTACHED_TO_DESKTOP`.
+    pub attached: bool,
+    pub is_primary: bool,
+    /// At least one monitor is reported under this output (EDID present / hot-plugged).
+    pub has_monitor: bool,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+}
+
+impl DisplayEntry {
+    pub fn to_vdd_info(&self) -> VddDisplayInfo {
+        VddDisplayInfo {
+            device_name: self.device_name.clone(),
+            device_string: self.device_string.clone(),
+            width: self.width,
+            height: self.height,
+            refresh_hz: self.refresh_hz,
+            is_primary: self.is_primary,
+        }
+    }
+}
+
+/// Enumerates every Windows GDI display output with owner classification.
 #[cfg(target_os = "windows")]
-pub fn list_vdd_displays() -> Vec<VddDisplayInfo> {
+pub fn list_displays() -> Vec<DisplayEntry> {
     use windows::core::PCWSTR;
     use windows::Win32::Graphics::Gdi::{
-        EnumDisplayDevicesW, EnumDisplaySettingsExW, DEVMODEW, DISPLAY_DEVICEW,
-        DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE,
-        ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
+        EnumDisplayDevicesW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP,
+        DISPLAY_DEVICE_PRIMARY_DEVICE,
     };
 
     let mut out = Vec::new();
     let mut dev_idx = 0u32;
-
     loop {
         let mut dd = DISPLAY_DEVICEW {
             cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
@@ -53,53 +162,166 @@ pub fn list_vdd_displays() -> Vec<VddDisplayInfo> {
         }
         dev_idx += 1;
 
-        if (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0 {
-            continue;
-        }
-
         let dev_name = utf16_cstr_to_string(&dd.DeviceName);
         let dev_string = utf16_cstr_to_string(&dd.DeviceString);
-        if !is_vdd_device_string(&dev_string) {
-            continue;
-        }
+        let adapter_id = utf16_cstr_to_string(&dd.DeviceID);
+        let attached = (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
 
+        let wide_name: Vec<u16> = dev_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut mon = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        let has_monitor =
+            unsafe { EnumDisplayDevicesW(PCWSTR(wide_name.as_ptr()), 0, &mut mon, 0) }.as_bool();
+
+        let (width, height, refresh_hz) = if attached {
+            current_mode(&dev_name).unwrap_or((0, 0, 0))
+        } else {
+            (0, 0, 0)
+        };
+
+        out.push(DisplayEntry {
+            owner: classify_display(&adapter_id, &dev_string),
+            device_name: dev_name,
+            device_string: dev_string,
+            adapter_device_id: adapter_id,
+            attached,
+            is_primary: (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0,
+            has_monitor,
+            width,
+            height,
+            refresh_hz,
+        });
+    }
+    out
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn list_displays() -> Vec<DisplayEntry> {
+    Vec::new()
+}
+
+/// Returns `(width, height, refresh_hz)` of `device_name`'s current mode.
+#[cfg(target_os = "windows")]
+pub fn current_mode(device_name: &str) -> Option<(u32, u32, u32)> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplaySettingsExW, DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
+    };
+    let wide_name: Vec<u16> = device_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut dm = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        EnumDisplaySettingsExW(
+            PCWSTR(wide_name.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut dm,
+            ENUM_DISPLAY_SETTINGS_FLAGS(0),
+        )
+    }
+    .as_bool();
+    ok.then_some((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn current_mode(_device_name: &str) -> Option<(u32, u32, u32)> {
+    None
+}
+
+/// Lists all currently attached `Virtual-Display-Driver` (`root\mttvdd`) displays.
+pub fn list_vdd_displays() -> Vec<VddDisplayInfo> {
+    list_displays()
+        .iter()
+        .filter(|d| d.attached && d.owner == DisplayOwner::Mtt)
+        .map(DisplayEntry::to_vdd_info)
+        .collect()
+}
+
+/// Lists every display mode `device_name` currently advertises to Windows.
+#[cfg(target_os = "windows")]
+pub fn list_supported_modes(device_name: &str) -> Vec<VddResolution> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplaySettingsExW, DEVMODEW, ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE,
+    };
+
+    let wide_name: Vec<u16> = device_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut out: Vec<VddResolution> = Vec::new();
+    let mut mode_idx = 0u32;
+    loop {
         let mut dm = DEVMODEW {
             dmSize: std::mem::size_of::<DEVMODEW>() as u16,
             ..Default::default()
         };
-        let wide_name: Vec<u16> = dev_name.encode_utf16().chain(std::iter::once(0)).collect();
-        let has_mode = unsafe {
+        let ok = unsafe {
             EnumDisplaySettingsExW(
                 PCWSTR(wide_name.as_ptr()),
-                ENUM_CURRENT_SETTINGS,
+                ENUM_DISPLAY_SETTINGS_MODE(mode_idx),
                 &mut dm,
                 ENUM_DISPLAY_SETTINGS_FLAGS(0),
             )
         }
         .as_bool();
-
-        let (width, height, refresh_hz) = if has_mode {
-            (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency)
-        } else {
-            (0, 0, 0)
+        if !ok {
+            break;
+        }
+        mode_idx += 1;
+        let m = VddResolution {
+            width: dm.dmPelsWidth,
+            height: dm.dmPelsHeight,
+            refresh_hz: dm.dmDisplayFrequency,
         };
-
-        out.push(VddDisplayInfo {
-            device_name: dev_name,
-            device_string: dev_string,
-            width,
-            height,
-            refresh_hz,
-            is_primary: (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0,
-        });
+        if m.width > 0 && m.height > 0 && !out.contains(&m) {
+            out.push(m);
+        }
     }
-
     out
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn list_vdd_displays() -> Vec<VddDisplayInfo> {
+pub fn list_supported_modes(_device_name: &str) -> Vec<VddResolution> {
     Vec::new()
+}
+
+/// Picks the advertised mode closest to `requested`: exact match first, then same aspect ratio
+/// (within 3%), then nearest pixel area (log scale), then nearest refresh rate.
+///
+/// Example: `1574x886` snaps to `1600x900`, `4096x2304` snaps to `3840x2160`.
+pub fn pick_nearest_mode(modes: &[VddResolution], requested: VddResolution) -> Option<VddResolution> {
+    if requested.width == 0 || requested.height == 0 {
+        return None;
+    }
+    let req_ar = f64::from(requested.width) / f64::from(requested.height);
+    let req_area = f64::from(requested.width) * f64::from(requested.height);
+    modes
+        .iter()
+        .copied()
+        .filter(|m| m.width > 0 && m.height > 0)
+        .min_by(|a, b| {
+            let key = |m: &VddResolution| {
+                let exact_dims = m.width == requested.width && m.height == requested.height;
+                let ar = f64::from(m.width) / f64::from(m.height);
+                let ar_off = ((ar - req_ar) / req_ar).abs() > 0.03;
+                let area = f64::from(m.width) * f64::from(m.height);
+                let area_diff = (area / req_area).ln().abs();
+                let hz_diff = m.refresh_hz.abs_diff(requested.refresh_hz);
+                (!exact_dims, ar_off, area_diff, hz_diff)
+            };
+            let (ea, aa, da, ha) = key(a);
+            let (eb, ab, db, hb) = key(b);
+            ea.cmp(&eb)
+                .then(aa.cmp(&ab))
+                .then(da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal))
+                .then(ha.cmp(&hb))
+        })
+}
+
+/// Snaps `requested` to the closest mode `device_name` actually supports (no driver reload).
+pub fn snap_to_supported_mode(device_name: &str, requested: VddResolution) -> Option<VddResolution> {
+    pick_nearest_mode(&list_supported_modes(device_name), requested)
 }
 
 /// Checks whether `device_name` currently advertises `mode` in Windows' display mode table.
@@ -241,7 +463,74 @@ mod tests {
     #[test]
     fn matches_upstream_vdd_device_names() {
         assert!(is_vdd_device_string("VDD by MTT"));
+        assert!(is_vdd_device_string("Virtual Display Driver"));
         assert!(is_vdd_device_string("Virtual Display Driver (HDR)"));
         assert!(!is_vdd_device_string("NVIDIA GeForce RTX 4090"));
+        assert!(!is_vdd_device_string("GameViewer Virtual Display Adapter"));
+        assert!(!is_vdd_device_string("IddCx Sample Display"));
+    }
+
+    #[test]
+    fn classifies_by_adapter_hardware_id() {
+        // Exact topology observed on the dev host (EnumDisplayDevicesW).
+        assert_eq!(
+            classify_display(r"root\mttvdd", "Virtual Display Driver"),
+            DisplayOwner::Mtt
+        );
+        assert_eq!(
+            classify_display(r"Root\GameViewerIddDriver", "GameViewer Virtual Display Adapter"),
+            DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::GameViewer)
+        );
+        assert_eq!(
+            classify_display(
+                r"PCI\VEN_1002&DEV_67DF&SUBSYS_2372148C&REV_C7",
+                "Radeon (TM) RX 480 Graphics"
+            ),
+            DisplayOwner::Physical
+        );
+        assert_eq!(
+            classify_display(r"Root\Parsec\VDA", "Parsec Virtual Display Adapter"),
+            DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::Parsec)
+        );
+        assert_eq!(
+            classify_display(r"usbmmidd", "USB Mobile Monitor Virtual Display"),
+            DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::Amyuni)
+        );
+        assert_eq!(
+            classify_display(r"Root\SomeNewIdd", "Unknown Display"),
+            DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::OtherVirtual)
+        );
+        assert_eq!(
+            classify_display(r"ROOT\BasicDisplay", "Microsoft Basic Display Adapter"),
+            DisplayOwner::Physical
+        );
+        // Legacy fallback when the hardware ID is unavailable.
+        assert_eq!(classify_display("", "VDD by MTT"), DisplayOwner::Mtt);
+    }
+
+    #[test]
+    fn snaps_to_nearest_supported_mode() {
+        let m = |w, h, hz| VddResolution {
+            width: w,
+            height: h,
+            refresh_hz: hz,
+        };
+        let modes = vec![
+            m(1280, 720, 60),
+            m(1600, 900, 60),
+            m(1920, 1080, 60),
+            m(1920, 1080, 120),
+            m(1920, 1200, 60),
+            m(2560, 1440, 60),
+            m(3840, 2160, 60),
+            m(3440, 1440, 60),
+        ];
+        assert_eq!(pick_nearest_mode(&modes, m(1574, 886, 60)), Some(m(1600, 900, 60)));
+        assert_eq!(pick_nearest_mode(&modes, m(4096, 2304, 60)), Some(m(3840, 2160, 60)));
+        assert_eq!(pick_nearest_mode(&modes, m(1920, 1080, 120)), Some(m(1920, 1080, 120)));
+        assert_eq!(pick_nearest_mode(&modes, m(1920, 1080, 144)), Some(m(1920, 1080, 120)));
+        assert_eq!(pick_nearest_mode(&modes, m(1900, 1188, 60)), Some(m(1920, 1200, 60)));
+        assert_eq!(pick_nearest_mode(&modes, m(3400, 1420, 60)), Some(m(3440, 1440, 60)));
+        assert_eq!(pick_nearest_mode(&[], m(1920, 1080, 60)), None);
     }
 }

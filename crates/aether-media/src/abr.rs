@@ -48,8 +48,8 @@ impl NetworkTier {
             Self::Tier1Lan => 2,
             Self::Tier2Ipv6Direct => 3,
             Self::Tier3Ipv4P2p => 3,
-            Self::Tier4XdpRelay => 4,
-            Self::Tier5PublicRelay => 3,
+            Self::Tier4XdpRelay => 6,
+            Self::Tier5PublicRelay => 5,
         }
     }
 
@@ -109,7 +109,7 @@ const MEASURED_CAPACITY_FLOOR_KBPS: u32 = 1_500;
 /// Relay paths start here. A relay's egress used to be the narrowest hop, but the relay now drops
 /// stale packets (120 ms head-drop) so an overshoot costs a brief loss spike instead of seconds of
 /// queue, and the delivery-rate cap pulls the bitrate back to the measured capacity within ~1 s.
-const RELAY_START_KBPS: u32 = 8_000;
+const RELAY_START_KBPS: u32 = 15_000;
 /// Ceiling for relay-forwarded streams. Dense, fully redrawn 2K/4K60 scrolling text needs 35-60 Mbps
 /// headroom over a 100 Mbps relay. The encoder is VBR: a static desktop does not spend the target,
 /// so a high ceiling costs nothing while idle.
@@ -274,8 +274,8 @@ impl AbrController {
         self.min_bitrate_kbps = clamped_min_br;
         self.max_bitrate_kbps = clamped_max_br;
         if auto_bitrate {
-            // Start at 12 Mbps so 2K/4K opening keyframes are crisp without choking slow cold-start links.
-            self.current_bitrate_kbps = 12_000u32.clamp(clamped_min_br, clamped_max_br);
+            // Start at 15 Mbps so 2K/4K opening keyframes are crisp; VBR spends minimal bits while static.
+            self.current_bitrate_kbps = 15_000u32.clamp(clamped_min_br, clamped_max_br);
         } else {
             self.current_bitrate_kbps = clamped_max_br;
         }
@@ -487,7 +487,8 @@ impl AbrController {
             && rtt_inflation_us < 5_000;
         // Desktop idle-freeze guard: when actual send rate is <25% of target bitrate (e.g. reading
         // static text at 100 kbps), freeze upward probing so ABR never blinds-ramps to 100 Mbps.
-        let idle_frozen = self.current_bitrate_kbps >= 12_000
+        let recovery_floor = 15_000u32.min(effective_max_bitrate);
+        let idle_frozen = self.current_bitrate_kbps >= recovery_floor
             && self
                 .fresh_sent_kbps(now)
                 .is_some_and(|sent| sent.saturating_mul(4) < self.current_bitrate_kbps);
@@ -612,8 +613,12 @@ impl AbrController {
             } else {
                 self.max_fps.min(30)
             };
-            // Above 60fps requires >= 25 Mbps headroom so high-FPS frames never starve into blocks.
-            if self.current_bitrate_kbps < 25_000 {
+            // Bitrate-tiered FPS ceilings: prioritize sharp text over high frame rate on weak links.
+            if self.current_bitrate_kbps < 2_000 {
+                path_fps_cap = path_fps_cap.min(24);
+            } else if self.current_bitrate_kbps < 5_000 {
+                path_fps_cap = path_fps_cap.min(30);
+            } else if self.current_bitrate_kbps < 25_000 {
                 path_fps_cap = path_fps_cap.min(60);
             }
             let path_fps_cap = path_fps_cap.max(self.min_fps);
@@ -657,6 +662,84 @@ impl AbrController {
             fec_redundancy_ratio,
             release_qp_cap: self.congested_qp_released,
         }
+    }
+}
+
+/// Bitrate-driven Dynamic Resolution Scaling (DRS) with hysteresis.
+/// Clamps only the encoder output ceiling (`d3d11_csc` -> `max_output`) without touching the
+/// host Virtual Display Driver (VDD), preventing desktop icon reshuffling while eliminating
+/// macroblock artifacts on 1.5-5 Mbps links.
+#[derive(Debug, Clone, Copy)]
+pub struct DynamicResolutionScaler {
+    /// 0 = 4K (3840x2160), 1 = 2K (2560x1440), 2 = 1080p (1920x1080), 3 = 720p (1280x720).
+    tier: u8,
+    last_change: Option<Instant>,
+}
+
+impl Default for DynamicResolutionScaler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DynamicResolutionScaler {
+    const STEP_DOWN_HOLD: Duration = Duration::from_millis(1_000);
+    const STEP_UP_HOLD: Duration = Duration::from_millis(3_000);
+
+    pub fn new() -> Self {
+        Self {
+            tier: 0,
+            last_change: None,
+        }
+    }
+
+    pub fn max_dims_for_tier(tier: u8) -> (u32, u32) {
+        match tier {
+            0 => (3840, 2160),
+            1 => (2560, 1440),
+            2 => (1920, 1080),
+            _ => (1280, 720),
+        }
+    }
+
+    /// Updates the active DRS tier from the current ABR target bitrate and returns the
+    /// recommended `(max_width, max_height)` encoder cap.
+    pub fn update(&mut self, target_bitrate_kbps: u32, now: Instant) -> (u32, u32) {
+        // Asymmetric thresholds (step down at 12M / 5M / 2M, step up with hysteresis at 13.5M / 6M / 2.5M).
+        let desired_down: u8 = if target_bitrate_kbps < 2_000 {
+            3
+        } else if target_bitrate_kbps < 5_000 {
+            2
+        } else if target_bitrate_kbps < 12_000 {
+            1
+        } else {
+            0
+        };
+        let desired_up: u8 = if target_bitrate_kbps >= 13_500 {
+            0
+        } else if target_bitrate_kbps >= 6_000 {
+            1
+        } else if target_bitrate_kbps >= 2_500 {
+            2
+        } else {
+            3
+        };
+
+        let elapsed = self
+            .last_change
+            .map(|t| now.saturating_duration_since(t));
+        if desired_down > self.tier {
+            if elapsed.map_or(true, |d| d >= Self::STEP_DOWN_HOLD) {
+                self.tier = desired_down;
+                self.last_change = Some(now);
+            }
+        } else if desired_up < self.tier {
+            if elapsed.map_or(true, |d| d >= Self::STEP_UP_HOLD) {
+                self.tier = desired_up;
+                self.last_change = Some(now);
+            }
+        }
+        Self::max_dims_for_tier(self.tier)
     }
 }
 
@@ -731,10 +814,10 @@ mod tests {
         abr.set_auto_negotiation(true, true, 30, 120, 2_000, 1_000_000);
 
         let clean = abr.on_path_sample(0, 2_000, 40_000, false);
-        // Relay sessions start at 4 Mbps (not 8) and ramp from there, capped at 12 Mbps.
+        // Relay sessions start at 15 Mbps and ramp from there.
         assert!(
-            clean.target_bitrate_kbps > 4_000 && clean.target_bitrate_kbps <= 12_000,
-            "expected Relay auto bitrate ramp in (4000..=12000], got {}",
+            clean.target_bitrate_kbps >= RELAY_START_KBPS && clean.target_bitrate_kbps <= 20_000,
+            "expected Relay auto bitrate ramp in [15000..=20000], got {}",
             clean.target_bitrate_kbps
         );
         assert_eq!(clean.max_fps, 60);
@@ -824,10 +907,10 @@ mod tests {
         let mut abr = AbrController::new(8_000, 60);
         abr.set_auto_negotiation(true, true, 30, 60, 1_500, 1_000_000);
         // Even a quiet, clean first sample must not jump far past the start rate: one ramp step is
-        // x1.30 + 400, so 12 Mbps is a generous bound that still catches a regression to the cap.
+        // x1.30 + 400 from 15 Mbps (19.9 Mbps), so 20 Mbps catches a regression to the cap.
         let d = abr.on_path_sample_at(t0, 0, 1_000, 40_000, false);
         assert!(
-            d.target_bitrate_kbps >= RELAY_START_KBPS && d.target_bitrate_kbps <= 12_000,
+            d.target_bitrate_kbps >= RELAY_START_KBPS && d.target_bitrate_kbps <= 20_000,
             "relay start jumped to {} kbps",
             d.target_bitrate_kbps
         );
@@ -1098,7 +1181,7 @@ mod tests {
             abr.note_sender_backlog();
             let _ = abr.on_path_sample_at(t, 30, 50_000, 80_000, false);
         }
-        // Static desktop (600 kbps) on a now-clean link must still climb out of 2 Mbps back to >=12 Mbps
+        // Static desktop (600 kbps) on a now-clean link must still climb out of 2 Mbps back to >=15 Mbps
         let mut d = abr.on_path_sample_at(t, 0, 1_000, 25_000, false);
         for _ in 0..14 {
             t += Duration::from_secs(2);
@@ -1106,9 +1189,26 @@ mod tests {
             d = abr.on_path_sample_at(t, 0, 1_000, 25_000, false);
         }
         assert!(
-            d.target_bitrate_kbps >= 12_000,
+            d.target_bitrate_kbps >= 15_000,
             "expected recovery out of 2 Mbps floor, got {}",
             d.target_bitrate_kbps
         );
+    }
+
+    #[test]
+    fn test_dynamic_resolution_scaler_tiers_and_hysteresis() {
+        let mut drs = DynamicResolutionScaler::new();
+        let t0 = Instant::now();
+        assert_eq!(drs.update(15_000, t0), (3840, 2160));
+        // Drops to 2K below 12 Mbps
+        assert_eq!(drs.update(8_000, t0 + ms(100)), (2560, 1440));
+        // Drops to 1080p below 5 Mbps after step-down hold
+        assert_eq!(drs.update(3_000, t0 + ms(1_200)), (1920, 1080));
+        // Drops to 720p below 2 Mbps
+        assert_eq!(drs.update(1_600, t0 + ms(2_500)), (1280, 720));
+        // Hysteresis prevents immediate oscillation at 2.1 Mbps
+        assert_eq!(drs.update(2_100, t0 + ms(6_000)), (1280, 720));
+        // Recovers cleanly to 4K once bitrate exceeds 13.5 Mbps and hold elapses
+        assert_eq!(drs.update(15_000, t0 + ms(6_000)), (3840, 2160));
     }
 }
