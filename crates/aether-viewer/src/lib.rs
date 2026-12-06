@@ -981,9 +981,22 @@ async fn run_viewer_streams(
                         if latest_one.push_latest(planes) {
                             let _ = proxy_one.send_event(ViewportEvent::FrameAvailable);
                         }
+                        notify_one.notify_one();
+                        true
+                    } else if *decode_samples > 3 && !is_keyframe {
+                        // Hardware decoder silently swallowed a broken P-frame after warm-up:
+                        // mark reference chain broken and trigger immediate PLI recovery.
+                        *awaiting_recovery = true;
+                        if last_pli_at.elapsed() >= Duration::from_millis(180) {
+                            *last_pli_at = Instant::now();
+                            pli_one.store(true, Ordering::Relaxed);
+                            notify_one.notify_one();
+                        }
+                        false
+                    } else {
+                        notify_one.notify_one();
+                        true
                     }
-                    notify_one.notify_one();
-                    true
                 }
                 Err(_) => {
                     *awaiting_recovery = true;

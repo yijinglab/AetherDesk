@@ -28,11 +28,11 @@ use std::{
 /// Standing-queue drain: when a frame's send->ACK time exceeds its 30 s floor by more than
 /// DRAIN_ENTER_US, stop sending new frames until the frames already in flight are acknowledged
 /// (the queue is then empty), and resume once the excess is below DRAIN_EXIT_US.
-const DRAIN_ENTER_US: u32 = 250_000;
-const DRAIN_EXIT_US: u32 = 80_000;
+const DRAIN_ENTER_US: u32 = 85_000;
+const DRAIN_EXIT_US: u32 = 35_000;
 /// Host-measured ACK delay above this counts as congestion even if the viewer-side delay estimate
 /// missed it. High on purpose: keyframe serialization and decode jitter stay well below it.
-const HOST_QUEUE_BACKSTOP_US: u32 = 150_000;
+const HOST_QUEUE_BACKSTOP_US: u32 = 60_000;
 /// Stall recovery is derived from the measured send->ACK round trip (3x, clamped 60..400ms) so
 /// low-RTT links recover in ~60ms instead of waiting a fixed 800ms.
 /// Number of skip-MB P-frames emitted after the desktop stops changing to flush 1-2 frame
@@ -196,7 +196,7 @@ pub async fn serve_authenticated_peer(
         let stop_fp = Arc::new(AtomicBool::new(false));
         let stop_fp_task = stop_fp.clone();
         let handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
             if stop_fp_task.load(Ordering::Relaxed) || conn_fp.close_reason().is_some() {
                 return;
             }
@@ -348,6 +348,7 @@ pub async fn serve_authenticated_peer(
     let mut ctrl_rx = session.ctrl_rx;
     let ctrl_task = tokio::spawn(async move {
         let mut abr = AbrController::new(8_000, 30);
+        let mut prev_tier = NetworkTier::Tier5PublicRelay;
         // 30 s floor of the send->ACK time and the acknowledged-bytes rate (see aether_media::windowed).
         let ack_epoch = Instant::now();
         let mut ack_rtt_floor = WindowedMin::new(Duration::from_secs(30), Duration::from_millis(500));
@@ -398,7 +399,19 @@ pub async fn serve_authenticated_peer(
                         .as_ref()
                         .is_some_and(|fp| fp.is_ready());
                     let active_tier = NetworkTier::classify(is_direct, mode_label, xdp_active);
-                    abr.set_network_tier(active_tier);
+                    if prev_tier == NetworkTier::Tier5PublicRelay
+                        && active_tier != NetworkTier::Tier5PublicRelay
+                    {
+                        tracing::info!(
+                            "network path upgraded {} -> {}; resetting ABR startup floor",
+                            prev_tier.label(),
+                            active_tier.label()
+                        );
+                        abr.on_tier_upgrade(active_tier);
+                    } else {
+                        abr.set_network_tier(active_tier);
+                    }
+                    prev_tier = active_tier;
                     let had_backlog = backlog_ctrl.swap(false, Ordering::Relaxed);
                     if had_backlog {
                         abr.note_sender_backlog();
@@ -1195,33 +1208,6 @@ pub async fn serve_authenticated_peer(
     let saturated_enc = link_saturated_hint;
     let ctrl_tx_fallback = ctrl_tx.clone();
     let sent_times_enc = frame_sent_times.clone();
-    // Dedicated reliable QUIC UniStream mirror for IDR keyframes so a lost UDP shard on a
-    // recovery keyframe can NEVER deadlock the Viewer at 0fps awaiting PLI.
-    let (reliable_kf_tx, mut reliable_kf_rx) =
-        tokio::sync::mpsc::channel::<(u32, u32, bytes::Bytes)>(16);
-    let conn_rel_kf = conn.clone();
-    let stop_rel_kf = stop_flag.clone();
-    let reliable_kf_task = tokio::spawn(async move {
-        let mut uni_tx = None;
-        while let Some((frame_seq, capture_ts_us, payload)) = reliable_kf_rx.recv().await {
-            if stop_rel_kf.load(Ordering::Relaxed) || conn_rel_kf.close_reason().is_some() {
-                break;
-            }
-            if uni_tx.is_none() {
-                uni_tx = conn_rel_kf.open_uni().await.ok();
-            }
-            if let Some(ref mut stream) = uni_tx {
-                let msg = ControlMessage::VideoFrameReliable {
-                    frame_seq,
-                    capture_ts_us,
-                    payload: payload.to_vec(),
-                };
-                if aether_net::write_control_msg(stream, &msg).await.is_err() {
-                    uni_tx = None;
-                }
-            }
-        }
-    });
     let conn_enc = conn.clone();
     let udp_fp_enc = udp_fastpath.clone();
     let rt_enc = tokio::runtime::Handle::current();
@@ -1380,9 +1366,8 @@ pub async fn serve_authenticated_peer(
                 // ACKs of in-flight frames legitimately take as long as the queue is deep, so the
                 // stall timeout grows with it; otherwise a deep queue would be mistaken for a dead
                 // link and answered with a (huge) forced keyframe.
-                let stall_timeout = Duration::from_micros(u64::from(ack_rtt_us.max(4_000)) * 3)
-                    .clamp(Duration::from_millis(60), Duration::from_millis(400))
-                    + Duration::from_micros(u64::from(state_snap.ack_queue_us) * 2);
+                let stall_timeout = Duration::from_micros(u64::from(ack_rtt_us.max(4_000)) * 4)
+                    .clamp(Duration::from_millis(600), Duration::from_millis(1_200));
                 let sent_seq = frame_seq.saturating_sub(1);
                 let in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
                 if in_flight >= max_in_flight {
@@ -1409,9 +1394,13 @@ pub async fn serve_authenticated_peer(
                     // Genuine feedback stall: skip the unacknowledged frames and force one IDR so
                     // the receiver resyncs immediately instead of waiting for the next PLI round trip.
                     let mut g = shared_cfg.lock();
-                    g.highest_acked_seq = sent_seq;
+                    // Advance credit by 1 frame (never clear the entire window) and avoid slamming
+                    // a 400KB IDR into a deep queue when ACKs are merely delayed.
+                    g.highest_acked_seq = g.highest_acked_seq.saturating_add(1).min(sent_seq);
                     g.last_ack_at = Instant::now();
-                    g.force_keyframe = true;
+                    if state_snap.ack_queue_us < 100_000 {
+                        g.force_keyframe = true;
+                    }
                 }
 
                 let path_stats = aether_net::active_path_stats(&conn_enc);
@@ -1749,19 +1738,22 @@ pub async fn serve_authenticated_peer(
                     } else {
                         None
                     };
-                    // Never inject 4K keyframes into the TCP 3340 QUIC control tunnel while
-                    // Tier-4 UdpFastPath (3478/udp) is active: TCP send-buffer bloat (4-8 MiB)
-                    // would otherwise stall control ACKs & Ping RTT to 1000-2000ms.
-                    if encoded.is_keyframe && active_udp_fp.is_none() {
-                        let _ = reliable_kf_tx.try_send((seq, ts_us, encoded.payload.clone()));
-                    }
+
                     let send_frame = |dgrams: &[bytes::Bytes]| -> bool {
-                        for dgram in dgrams {
-                            if let Some(ref fp) = active_udp_fp {
-                                if fp.try_send_datagram(dgram) {
-                                    continue;
+                        if let Some(ref fp) = active_udp_fp {
+                            for dgram in dgrams {
+                                if !fp.try_send_datagram(dgram) {
+                                    std::thread::sleep(Duration::from_micros(250));
+                                    if !fp.try_send_datagram(dgram) {
+                                        // Never leak half of an XDP frame into TCP 3340: drop
+                                        // cleanly and request an IDR instead of split-brain tearing.
+                                        return false;
+                                    }
                                 }
                             }
+                            return true;
+                        }
+                        for dgram in dgrams {
                             if conn_enc.datagram_send_buffer_space() < dgram.len() {
                                 return false;
                             }
@@ -1896,7 +1888,6 @@ pub async fn serve_authenticated_peer(
     stop_flag.store(true, Ordering::Relaxed);
     udp_fp_negotiator.0.store(true, Ordering::Relaxed);
     udp_fp_negotiator.1.abort();
-    reliable_kf_task.abort();
     ctrl_task.abort();
     clip_fwd_task.abort();
     input_stream_task.abort();

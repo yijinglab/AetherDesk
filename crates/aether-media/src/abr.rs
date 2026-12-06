@@ -300,6 +300,28 @@ impl AbrController {
         self.active_tier = Some(tier);
     }
 
+    /// Called when the transport upgrades from a constrained fallback tier (e.g. L5 TCP/n0 relay)
+    /// to a fast path (L4 XDP 3478/udp or L1/L2/L3 direct P2P). Clears early startup congestion
+    /// scars so the fast path starts cleanly at 15 Mbps / 60 fps instead of staying stuck at 1 Mbps / 24 fps.
+    pub fn on_tier_upgrade(&mut self, new_tier: NetworkTier) {
+        self.active_tier = Some(new_tier);
+        self.congested_streak = 0;
+        self.congested_qp_released = false;
+        self.sender_backlog = false;
+        self.smoothed_qdelay_us = 0;
+        self.last_backoff_at = None;
+        if self.auto_bitrate {
+            let cap = self.max_bitrate_kbps.min(new_tier.ceiling_kbps());
+            let target = 15_000u32.clamp(self.min_bitrate_kbps, cap);
+            if self.current_bitrate_kbps < target {
+                self.current_bitrate_kbps = target;
+            }
+        }
+        if self.auto_fps {
+            self.current_fps = self.max_fps.min(60).max(self.min_fps);
+        }
+    }
+
     /// Records the recent actual video send/ack throughput (kbps). When a static desktop sends
     /// less than 25% of `current_bitrate_kbps`, ABR freezes upward probing so idle periods never
     /// inflate target bitrate blindly.
@@ -1040,5 +1062,26 @@ mod tests {
             (start as f32 * 0.70) as u32,
             "idle delivery rate must not override gradual 0.70 backoff"
         );
+    }
+
+    #[test]
+    fn test_tier_upgrade_recovers_startup_tcp_scar() {
+        let mut abr = AbrController::new(8_000, 60);
+        abr.set_auto_negotiation(true, true, 24, 60, 1_500, 100_000);
+        abr.set_network_tier(NetworkTier::Tier5PublicRelay);
+        let mut t = Instant::now();
+        // Simulate severe startup TCP congestion crushing bitrate & FPS
+        for _ in 0..8 {
+            t += Duration::from_millis(500);
+            abr.note_sender_backlog();
+            let _ = abr.on_path_sample_at(t, 40, 80_000, 120_000, false);
+        }
+        // Upgrade to Tier 4 XDP fast path -> must immediately wash away TCP scar
+        abr.on_tier_upgrade(NetworkTier::Tier4XdpRelay);
+        t += Duration::from_millis(200);
+        let d = abr.on_path_sample_at(t, 0, 2_000, 25_000, false);
+        assert!(d.target_bitrate_kbps >= 15_000, "got {}", d.target_bitrate_kbps);
+        assert_eq!(d.max_fps, 60);
+        assert!(!d.release_qp_cap);
     }
 }
