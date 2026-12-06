@@ -263,6 +263,18 @@ impl HwEncoder {
         }
     }
 
+    fn reencode_last_dxgi_surface(
+        &mut self,
+        nv12_tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        force_keyframe: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        match self {
+            Self::Nvenc(n) => n.encode_dxgi_surface(nv12_tex, force_keyframe),
+            Self::Amf(a) => a.reencode_last_surface(nv12_tex, force_keyframe),
+            Self::Mf(m) => m.encode_dxgi_surface(nv12_tex, force_keyframe),
+        }
+    }
+
     fn encode_nv12(
         &mut self,
         nv12: &[u8],
@@ -1584,7 +1596,7 @@ impl ScreenEncoder {
             }
             let force_idr = std::mem::take(&mut self.force_next_idr);
             let enc_res = if let Some(ref tex) = nv12_tex {
-                hw.encode_dxgi_surface(tex, force_idr)
+                hw.reencode_last_dxgi_surface(tex, force_idr)
             } else {
                 hw.encode_nv12(&self.nv12, force_idr)
             };

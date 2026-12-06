@@ -95,7 +95,7 @@ pub(crate) struct D3d11VideoConverter {
     dst_dims: (u32, u32),
     is_nvidia: bool,
     nv12_pool: Vec<Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>>,
-    shared_bridge: [Option<ID3D11Texture2D>; 4],
+    shared_bridge: [Option<ID3D11Texture2D>; 8],
     bridge_fence: Option<ID3D11Query>,
     pool_cursor: usize,
     last_output: Option<ID3D11Texture2D>,
@@ -455,9 +455,13 @@ impl D3d11VideoConverter {
                     return Ok(out_tex);
                 };
                 if let Ok(km) = bridge_tex.cast::<IDXGIKeyedMutex>() {
-                    // Call raw COM vtable AcquireSync so WAIT_TIMEOUT (0x00000102) / WAIT_ABANDONED
-                    // are rejected strictly (only hr.0 == 0 / S_OK owns the mutex).
-                    let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 100);
+                    // Strict unidirectional ping-pong lock: Capture owns Key 0 -> writes -> releases
+                    // Key 1 exclusively to Encoder. If a previously skipped frame left Key 1, reclaim
+                    // Key 1 non-blockingly so the ring can never deadlock.
+                    let mut hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 100);
+                    if hr.0 != 0 {
+                        hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 1, 0);
+                    }
                     if hr.0 != 0 {
                         return Err(format!(
                             "Capture KeyedMutex::AcquireSync(0, 100) failed/timed out: 0x{:08x}",
@@ -465,8 +469,8 @@ impl D3d11VideoConverter {
                         ));
                     }
                     self.context.CopyResource(&bridge_tex, &out_tex);
-                    // ReleaseSync BEFORE Flush so the GPU fence signal is submitted immediately.
-                    let _ = km.ReleaseSync(0);
+                    // ReleaseSync(1) BEFORE Flush so the GPU fence handoff to Encoder submits immediately.
+                    let _ = km.ReleaseSync(1);
                     self.context.Flush();
                 } else {
                     // Driver only allowed D3D11_RESOURCE_MISC_SHARED for NV12: wait on a lightweight

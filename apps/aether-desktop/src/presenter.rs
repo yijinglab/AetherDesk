@@ -1666,6 +1666,16 @@ pub async fn serve_authenticated_peer(
                     last_ts_us = submit_ts_us;
                     (encoded, fec_ratio, submit_ts_us, frame_is_synthetic)
                 };
+                // Drain every already-completed async hardware packet (AMF/NVENC) in the same
+                // iteration so `in_flight` drops immediately to 0..1 instead of stalling 8ms.
+                let mut frames_to_send = Vec::with_capacity(4);
+                frames_to_send.push((encoded, ts_us, is_synthetic, drained_async_output));
+                while let Ok(Some(extra)) = encoder.poll_pending_encoded() {
+                    let extra_ts = enc_epoch.elapsed().as_micros() as u32;
+                    last_ts_us = extra_ts;
+                    frames_to_send.push((extra, extra_ts, false, true));
+                }
+                for (encoded, ts_us, is_synthetic, drained_async_output) in frames_to_send {
                 let seq = frame_seq;
                 frame_seq = frame_seq.wrapping_add(1);
                 latest_sent_enc.store(seq, Ordering::Relaxed);
@@ -1811,6 +1821,7 @@ pub async fn serve_authenticated_peer(
                 }
                 if frame_dropped {
                     local_drop_count += 1;
+                    encoder.request_keyframe();
                     shared_cfg.lock().force_keyframe = true;
                     if last_drop_warn.elapsed() >= Duration::from_secs(2) {
                         last_drop_warn = Instant::now();
@@ -1828,6 +1839,8 @@ pub async fn serve_authenticated_peer(
                             host_pipeline_ewma_us.saturating_mul(3).saturating_add(sample) / 4
                         };
                     }
+                }
+
                 }
 
                 maybe_send_telemetry(

@@ -148,7 +148,8 @@ pub struct AmfEncoder {
     encode_context: Option<ID3D11DeviceContext>,
     independent_device: bool,
     shared_textures: HashMap<usize, ID3D11Texture2D>,
-    local_nv12_pool: [Option<ID3D11Texture2D>; 4],
+    local_nv12_pool: [Option<ID3D11Texture2D>; 8],
+    last_local_nv12: Option<ID3D11Texture2D>,
     local_pool_cursor: usize,
     width: u32,
     height: u32,
@@ -214,7 +215,7 @@ impl AmfEncoder {
 
             let (encode_device, encode_context, independent_device) = match create_independent_amd_device(device) {
                 Ok((dev, ctx)) => {
-                    tracing::info!("AMF encoder using dedicated independent D3D11Device (KeyedMutex + 4-slot local VRAM pool)");
+                    tracing::info!("AMF encoder using dedicated independent D3D11Device (KeyedMutex + 8-slot local VRAM pool)");
                     (dev, Some(ctx), true)
                 }
                 Err(err) => {
@@ -258,6 +259,7 @@ impl AmfEncoder {
                 independent_device,
                 shared_textures: HashMap::new(),
                 local_nv12_pool: Default::default(),
+                last_local_nv12: None,
                 local_pool_cursor: 0,
                 width,
                 height,
@@ -543,7 +545,7 @@ impl AmfEncoder {
         // 1. Keeps VCE/VCN 100% fed with async overlap (frame N encoding while N+1 submits),
         // 2. Prevents 15-frame (250-500 ms) input queue buildup that causes sluggish window drag,
         // 3. Prevents AMF_INPUT_FULL (25) and guarantees NV12 ring textures (8 slots) never collide.
-        const MAX_IN_FLIGHT: u64 = 3;
+        const MAX_IN_FLIGHT: u64 = 2;
         let mut drained_older_pkt: Option<(Vec<u8>, bool)> = None;
         let mut effective_force_idr = force_idr;
         // When in_flight is full, drain 1 completed packet to free a slot, then STILL submit the
@@ -576,11 +578,13 @@ impl AmfEncoder {
                             self.last_emitted_at = Instant::now();
                             effective_force_idr = true;
                         } else if !effective_force_idr {
+                            self.release_skipped_bridge(texture);
                             return Ok(None);
                         }
                     }
                 }
             } else if !effective_force_idr {
+                self.release_skipped_bridge(texture);
                 return Ok(None);
             }
         }
@@ -622,14 +626,13 @@ impl AmfEncoder {
                     .clone();
                 unsafe {
                     if let Ok(km) = shared_tex.cast::<IDXGIKeyedMutex>() {
-                        // Call raw COM vtable AcquireSync so WAIT_TIMEOUT (0x00000102) and
-                        // WAIT_ABANDONED (0x00000080) are NOT swallowed by windows-rs Result::ok().
-                        let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 100);
+                        // Strict Key 1 -> Key 0 ping-pong lock: only read after Capture released Key 1,
+                        // then immediately return Key 0 to Capture and Flush the copy command.
+                        let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 1, 100);
                         if hr.0 != 0 {
                             return Ok(drained_older_pkt);
                         }
                         enc_ctx.CopyResource(&local_tex, &shared_tex);
-                        // ReleaseSync BEFORE Flush so the GPU fence release is submitted immediately.
                         let _ = km.ReleaseSync(0);
                         enc_ctx.Flush();
                     } else {
@@ -639,6 +642,7 @@ impl AmfEncoder {
                         enc_ctx.Flush();
                     }
                 }
+                self.last_local_nv12 = Some(local_tex.clone());
                 local_tex
             } else {
                 shared_tex
@@ -751,6 +755,105 @@ impl AmfEncoder {
     }
 
     /// Non-blocking drain of any completed encoded frame from the background `QueryOutput` thread.
+    /// Returns Key 1 -> Key 0 on a skipped bridge texture so Capture's KeyedMutex ring never stalls.
+    fn release_skipped_bridge(&mut self, texture: &ID3D11Texture2D) {
+        if !self.independent_device {
+            return;
+        }
+        if let Ok(shared_tex) = self.open_for_encode_device(texture) {
+            unsafe {
+                if let Ok(km) = shared_tex.cast::<IDXGIKeyedMutex>() {
+                    let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 1, 0);
+                    if hr.0 == 0 {
+                        let _ = km.ReleaseSync(0);
+                        if let Some(ref enc_ctx) = self.encode_context {
+                            enc_ctx.Flush();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Re-encodes the last private local NV12 surface without touching Capture's `shared_bridge`
+    /// (whose KeyedMutex has already been returned to Key 0).
+    pub fn reencode_last_surface(
+        &mut self,
+        fallback_texture: &ID3D11Texture2D,
+        force_idr: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        if !self.independent_device {
+            return self.encode_dxgi_surface(fallback_texture, force_idr);
+        }
+        let Some(prev_local) = self.last_local_nv12.clone() else {
+            return Ok(None);
+        };
+        let Some(ref enc_ctx) = self.encode_context else {
+            return Ok(None);
+        };
+        let slot = self.local_pool_cursor % self.local_nv12_pool.len();
+        self.local_pool_cursor = self.local_pool_cursor.wrapping_add(1);
+        if self.local_nv12_pool[slot].is_none() {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: self.width,
+                Height: self.height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut local: Option<ID3D11Texture2D> = None;
+            unsafe {
+                self.encode_device
+                    .CreateTexture2D(&desc, None, Some(&mut local))
+                    .map_err(|e| format!("CreateTexture2D(local AMF NV12) failed: {e}"))?;
+            }
+            self.local_nv12_pool[slot] = local;
+        }
+        let dst_tex = self.local_nv12_pool[slot]
+            .as_ref()
+            .expect("local NV12 slot initialized")
+            .clone();
+        unsafe {
+            enc_ctx.CopyResource(&dst_tex, &prev_local);
+            enc_ctx.Flush();
+            let mut surface: *mut AMFSurface = std::ptr::null_mut();
+            let rc = ((*(*self.context).pVtbl).CreateSurfaceFromDX11Native)(
+                self.context,
+                dst_tex.as_raw(),
+                &mut surface,
+                std::ptr::null_mut(),
+            );
+            if rc != AMF_OK || surface.is_null() {
+                return Err(format!("AMF reencode CreateSurfaceFromDX11Native failed: {rc}"));
+            }
+            if force_idr {
+                match self.codec {
+                    VideoCodec::Hevc => {
+                        set_surface_prop(surface, "HevcForcePictureType", AMFVariantStruct::from_i64(2));
+                        set_surface_prop(surface, "HevcInsertHeader", AMFVariantStruct::from_bool(true));
+                    }
+                    VideoCodec::H264 => {
+                        set_surface_prop(surface, "ForcePictureType", AMFVariantStruct::from_i64(2));
+                        set_surface_prop(surface, "InsertSPS", AMFVariantStruct::from_bool(true));
+                        set_surface_prop(surface, "InsertPPS", AMFVariantStruct::from_bool(true));
+                    }
+                }
+            }
+            let rc = ((*(*self.encoder).pVtbl).SubmitInput)(self.encoder, surface as *mut AMFData);
+            let _ = ((*(*surface).pVtbl).Release)(surface);
+            if rc == AMF_OK {
+                self.frames_submitted = self.frames_submitted.saturating_add(1);
+                return self.try_recv_encoded();
+            }
+            Ok(None)
+        }
+    }
+
     pub fn poll_pending(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
         self.try_recv_encoded()
     }
