@@ -185,7 +185,9 @@ mod win_impl {
             nid.uID = 1;
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAY_CALLBACK;
-            nid.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+            nid.hIcon = LoadIconW(hinst, PCWSTR(1 as *const u16))
+                .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+                .unwrap_or_default();
             let tip = wide_null("AetherDesk - Remote Desktop Host");
             let copy_len = tip.len().min(nid.szTip.len());
             nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);

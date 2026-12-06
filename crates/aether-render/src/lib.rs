@@ -29,9 +29,15 @@ mod win32_viewport {
         window::Window,
     };
 
+    const WM_SETICON: u32 = 0x0080;
     const WM_NCDESTROY: u32 = 0x0082;
     const WM_SYSCOMMAND: u32 = 0x0112;
     const SC_KEYMENU: usize = 0xF100;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const IMAGE_ICON: u32 = 1;
+    const LR_DEFAULTSIZE: u32 = 0x0040;
+    const LR_SHARED: u32 = 0x8000;
     const VIEWPORT_SUBCLASS_ID: usize = 0xAE74_E101;
 
     #[repr(C)]
@@ -59,11 +65,25 @@ mod win32_viewport {
         dw_ref_data: usize,
     ) -> isize;
 
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn GetCursorPos(lp_point: *mut WinPoint) -> i32;
         fn ScreenToClient(h_wnd: isize, lp_point: *mut WinPoint) -> i32;
         fn GetClientRect(h_wnd: isize, lp_rect: *mut WinRect) -> i32;
+        fn LoadImageW(
+            h_inst: isize,
+            name: *const u16,
+            img_type: u32,
+            cx: i32,
+            cy: i32,
+            fu_load: u32,
+        ) -> isize;
+        fn SendMessageW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
     }
 
     #[link(name = "imm32")]
@@ -119,12 +139,38 @@ mod win32_viewport {
         }
     }
 
-    /// Detaches local IMM32 IME composition and suppresses `SC_KEYMENU` modal freezes on `window`.
+    /// Detaches local IMM32 IME composition, suppresses `SC_KEYMENU` modal freezes, and
+    /// applies the embedded AetherDesk application icon (resource ID 1) to `window`.
     pub fn harden_window_input(window: &Window) {
         if let Some(hwnd) = window_hwnd(window) {
             unsafe {
                 let _ = ImmAssociateContext(hwnd, 0);
                 let _ = SetWindowSubclass(hwnd, viewport_subclass_proc, VIEWPORT_SUBCLASS_ID, 0);
+                let hinst = GetModuleHandleW(std::ptr::null());
+                if hinst != 0 {
+                    let big = LoadImageW(
+                        hinst,
+                        1 as *const u16,
+                        IMAGE_ICON,
+                        0,
+                        0,
+                        LR_DEFAULTSIZE | LR_SHARED,
+                    );
+                    if big != 0 {
+                        let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG, big);
+                    }
+                    let small = LoadImageW(
+                        hinst,
+                        1 as *const u16,
+                        IMAGE_ICON,
+                        16,
+                        16,
+                        LR_SHARED,
+                    );
+                    if small != 0 {
+                        let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small);
+                    }
+                }
             }
         }
     }

@@ -1,0 +1,514 @@
+[2m2026-12-06T07:28:10.905060Z[0m [32m INFO[0m [2maether_net[0m[2m:[0m resolved QAD for relay http://47.119.147.79:3340/: udp_port=3340 cert_blake3=eb87fc247960473e..
+[2m2026-12-06T07:28:15.338354Z[0m [32m INFO[0m [1mendpoint[0m[1m{[0m[3mid[0m[2m=[0mba4a9ad118[1m}[0m[2m:[0m[1mrelay-actor[0m[2m:[0m [2miroh::socket::transports::relay::actor[0m[2m:[0m home is now relay http://47.119.147.79:3340/, was None
+[2m2026-12-06T07:28:15.736155Z[0m [32m INFO[0m [2maether_net[0m[2m:[0m published lease: relay=Some("http://47.119.147.79:3340/") addrs=[10.0.0.1:64894, 172.21.112.1:64894, 192.168.56.1:64894, 192.168.78.99:64894, 192.168.91.1:64894, 192.168.162.1:64894, 110.53.250.196:25754]
+[2m2026-12-06T07:28:21.317329Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m Host input injector ready (dedicated OS thread, full datagram + UniStream)
+[2m2026-12-06T07:28:21.345675Z[0m [32m INFO[0m [2maether_audio::win_wasapi[0m[2m:[0m WASAPI loopback capture ready (48000 Hz, 2 ch, 32-bit float=true)
+[2m2026-12-06T07:28:21.365321Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer codec request: hevc=true
+[2m2026-12-06T07:28:21.365367Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested stream size up to 1920x1080 (clamped 1920x1080)
+[2m2026-12-06T07:28:21.365395Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested virtual display mode 1920x1080@60Hz -> 1920x1080@60Hz
+[2m2026-12-06T07:28:21.365412Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer configured stream: 5200 kbps @ 30 fps (yuv444=false)
+[2m2026-12-06T07:28:21.365428Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer stream negotiation: auto_fps=true (30..=120), auto_bitrate=true (2000..=1000000 kbps)
+[2m2026-12-06T07:28:21.411442Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m NVENC Direct unavailable (D3D11 adapter vendor 0x1002 is not NVIDIA); trying AMD AMF / Media Foundation MFT
+[2m2026-12-06T07:28:21.442476Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF encoder using dedicated independent D3D11Device (KeyedMutex + 4-slot local VRAM pool)
+[2m2026-12-06T07:28:21.469160Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m hardware HEVC encoder AMD AMF Direct (VRAM zero-copy, HEVC ULL async) at 1920x1080 60fps
+[2m2026-12-06T07:28:21.489099Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=1 (submitted=1, emitted=0)
+[2m2026-12-06T07:28:21.489140Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m video encoder: AMD AMF Direct (VRAM zero-copy, HEVC ULL async)
+[2m2026-12-06T07:28:21.497809Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1920x1080): csc=8.1ms hw_submit=0.6ms
+[2m2026-12-06T07:28:21.959655Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m UDP fast-path offered to viewer via 47.119.147.79:3478 (ttl=60s)
+[2m2026-12-06T07:28:22.212270Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer codec request: hevc=true
+[2m2026-12-06T07:28:22.212313Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested stream size up to 1574x886 (clamped 1574x886)
+[2m2026-12-06T07:28:22.212319Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested virtual display mode 1574x886@60Hz -> 1574x886@60Hz
+[2m2026-12-06T07:28:22.212338Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer configured stream: 5200 kbps @ 30 fps (yuv444=false)
+[2m2026-12-06T07:28:22.212344Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer stream negotiation: auto_fps=true (30..=120), auto_bitrate=true (2000..=1000000 kbps)
+[2m2026-12-06T07:28:23.231871Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF encoder using dedicated independent D3D11Device (KeyedMutex + 4-slot local VRAM pool)
+[2m2026-12-06T07:28:23.251304Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m hardware HEVC encoder AMD AMF Direct (VRAM zero-copy, HEVC ULL async) at 1574x884 60fps
+[2m2026-12-06T07:28:23.259269Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=1, emitted=0)
+[2m2026-12-06T07:28:24.424311Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=1.4ms hw_submit=0.6ms
+[2m2026-12-06T07:28:24.796008Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=1.0ms hw_submit=0.3ms
+[2m2026-12-06T07:28:24.898667Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=0.9ms hw_submit=8.1ms
+[2m2026-12-06T07:28:25.676574Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=2.6ms hw_submit=0.3ms
+[2m2026-12-06T07:28:27.258111Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=4.7ms hw_submit=0.4ms
+[2m2026-12-06T07:28:27.541820Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=61, emitted=59)
+[2m2026-12-06T07:28:28.257397Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=8.7ms hw_submit=0.5ms
+[2m2026-12-06T07:28:29.026327Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=9.4ms hw_submit=0.4ms
+[2m2026-12-06T07:28:29.913248Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=8.0ms hw_submit=0.3ms
+[2m2026-12-06T07:28:31.003579Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=8.4ms hw_submit=0.4ms
+[2m2026-12-06T07:28:36.032191Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=8.4ms hw_submit=0.4ms
+[2m2026-12-06T07:28:36.851214Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=6.8ms hw_submit=0.4ms
+[2m2026-12-06T07:28:36.961767Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=2 (submitted=121, emitted=119)
+[2m2026-12-06T07:28:38.820340Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=0.8ms hw_submit=2.2ms
+[2m2026-12-06T07:28:39.734173Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=16.3ms hw_submit=0.4ms
+[2m2026-12-06T07:28:40.273642Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=7.1ms hw_submit=0.3ms
+[2m2026-12-06T07:28:46.024175Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=7.6ms hw_submit=0.4ms
+[2m2026-12-06T07:28:48.039766Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=16.2ms hw_submit=0.3ms
+[2m2026-12-06T07:28:49.024021Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=6.9ms hw_submit=0.3ms
+[2m2026-12-06T07:28:49.134681Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=181, emitted=179)
+[2m2026-12-06T07:28:51.489705Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=1.6ms hw_submit=0.8ms
+[2m2026-12-06T07:28:52.233776Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=6.3ms hw_submit=8.9ms
+[2m2026-12-06T07:28:53.060938Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=1.6ms hw_submit=8.4ms
+[2m2026-12-06T07:28:55.018960Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=2.4ms hw_submit=0.4ms
+[2m2026-12-06T07:28:55.295485Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=0.9ms hw_submit=0.4ms
+[2m2026-12-06T07:28:55.301823Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=241, emitted=239)
+[2m2026-12-06T07:28:55.843267Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:28:55.849212Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:28:58.540866Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m auto-releasing 1 held key(s) and 0 mouse button(s) (1.8s input silence watchdog)
+[2m2026-12-06T07:28:58.558080Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=7.2ms hw_submit=0.4ms
+[2m2026-12-06T07:28:59.110363Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=17.5ms hw_submit=0.4ms
+[2m2026-12-06T07:28:59.588696Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=1 (submitted=301, emitted=300)
+[2m2026-12-06T07:29:00.846569Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:29:00.853662Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:29:00.875426Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=5.5ms hw_submit=0.4ms
+[2m2026-12-06T07:29:02.928587Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=9.1ms hw_submit=0.3ms
+[2m2026-12-06T07:29:04.247515Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.1ms full_retries=0 in_flight=1 (submitted=361, emitted=360)
+[2m2026-12-06T07:29:05.048161Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=24.7ms hw_submit=0.5ms
+[2m2026-12-06T07:29:05.865174Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:29:05.879757Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:29:05.887558Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=0.3ms hw_submit=0.3ms
+[2m2026-12-06T07:29:08.032920Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=9.2ms hw_submit=0.4ms
+[2m2026-12-06T07:29:08.048121Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=1 (submitted=421, emitted=420)
+[2m2026-12-06T07:29:08.121699Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m auto-releasing 1 held key(s) and 0 mouse button(s) (1.8s input silence watchdog)
+[2m2026-12-06T07:29:08.394756Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1574x884): csc=0.9ms hw_submit=0.6ms
+[2m2026-12-06T07:29:08.479414Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer codec request: hevc=true
+[2m2026-12-06T07:29:08.479460Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested stream size up to 1756x963 (clamped 1756x962)
+[2m2026-12-06T07:29:08.479474Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested virtual display mode 1756x963@60Hz -> 1756x962@60Hz
+[2m2026-12-06T07:29:08.479486Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer configured stream: 5200 kbps @ 30 fps (yuv444=false)
+[2m2026-12-06T07:29:08.479536Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer stream negotiation: auto_fps=true (30..=120), auto_bitrate=true (2000..=1000000 kbps)
+[2m2026-12-06T07:29:08.582122Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF encoder using dedicated independent D3D11Device (KeyedMutex + 4-slot local VRAM pool)
+[2m2026-12-06T07:29:08.611461Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m hardware HEVC encoder AMD AMF Direct (VRAM zero-copy, HEVC ULL async) at 1710x962 60fps
+[2m2026-12-06T07:29:08.616918Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=1, emitted=0)
+[2m2026-12-06T07:29:08.627963Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=3.4ms hw_submit=2.9ms
+[2m2026-12-06T07:29:08.749237Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=2.1ms hw_submit=0.5ms
+[2m2026-12-06T07:29:10.859256Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:29:10.866232Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:29:10.896526Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=8.4ms hw_submit=0.5ms
+[2m2026-12-06T07:29:13.433629Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.8ms hw_submit=0.4ms
+[2m2026-12-06T07:29:14.336293Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.3ms hw_submit=0.4ms
+[2m2026-12-06T07:29:14.682960Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=61, emitted=59)
+[2m2026-12-06T07:29:14.767125Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=5.9ms hw_submit=0.4ms
+[2m2026-12-06T07:29:15.847202Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:29:15.854808Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:29:20.035162Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=25.7ms hw_submit=0.5ms
+[2m2026-12-06T07:29:20.850758Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:29:20.861109Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:29:23.041461Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=17.8ms hw_submit=0.5ms
+[2m2026-12-06T07:29:25.866632Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:29:25.875893Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:29:25.935181Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=16.5ms hw_submit=0.4ms
+[2m2026-12-06T07:29:26.040729Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=121, emitted=120)
+[2m2026-12-06T07:29:30.855522Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:29:30.862261Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:29:30.921230Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=15.1ms hw_submit=0.4ms
+[2m2026-12-06T07:29:34.048204Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=24.6ms hw_submit=0.4ms
+[2m2026-12-06T07:29:35.877662Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:29:35.883313Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:29:35.917953Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=8.8ms hw_submit=0.4ms
+[2m2026-12-06T07:29:38.053408Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=36.7ms hw_submit=0.3ms
+[2m2026-12-06T07:29:40.073078Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=49.6ms hw_submit=0.4ms
+[2m2026-12-06T07:29:40.849694Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:29:40.859755Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:29:45.046532Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.1ms full_retries=0 in_flight=2 (submitted=181, emitted=179)
+[2m2026-12-06T07:29:45.855229Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:29:45.863967Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:29:50.849672Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:29:50.861386Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:29:55.846221Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:29:55.853624Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:30:00.849210Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:30:00.855819Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:30:00.940457Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=241, emitted=239)
+[2m2026-12-06T07:30:03.050317Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=18.0ms hw_submit=0.6ms
+[2m2026-12-06T07:30:05.047925Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=17.2ms hw_submit=0.4ms
+[2m2026-12-06T07:30:05.842704Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:30:05.850438Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:30:10.843700Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:30:10.852180Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:30:14.024975Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.5ms hw_submit=0.4ms
+[2m2026-12-06T07:30:15.841601Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:30:15.848383Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:30:15.873734Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=14.0ms hw_submit=0.5ms
+[2m2026-12-06T07:30:16.040592Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=301, emitted=300)
+[2m2026-12-06T07:30:20.879355Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:30:20.885741Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:30:25.845715Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:30:25.854132Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:30:25.889893Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=8.1ms hw_submit=0.5ms
+[2m2026-12-06T07:30:29.049136Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=32.6ms hw_submit=0.3ms
+[2m2026-12-06T07:30:30.851300Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:30:30.857688Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:30:33.065355Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=41.5ms hw_submit=0.4ms
+[2m2026-12-06T07:30:35.049536Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=26.4ms hw_submit=0.3ms
+[2m2026-12-06T07:30:35.838263Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:30:35.848265Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:30:35.874746Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=1 (submitted=361, emitted=360)
+[2m2026-12-06T07:30:39.043430Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=25.1ms hw_submit=0.5ms
+[2m2026-12-06T07:30:40.643973Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=2.0ms hw_submit=0.4ms
+[2m2026-12-06T07:30:40.844899Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:30:40.856931Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:30:40.903067Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.4ms hw_submit=0.5ms
+[2m2026-12-06T07:30:42.026243Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=16.6ms hw_submit=0.4ms
+[2m2026-12-06T07:30:45.036605Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=17.8ms hw_submit=0.6ms
+[2m2026-12-06T07:30:45.843785Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:30:45.851259Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:30:45.903555Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=15.9ms hw_submit=0.3ms
+[2m2026-12-06T07:30:47.736425Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=1 (submitted=421, emitted=420)
+[2m2026-12-06T07:30:48.074232Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=1.9ms hw_submit=0.4ms
+[2m2026-12-06T07:30:49.016561Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=3.0ms hw_submit=0.3ms
+[2m2026-12-06T07:30:49.641014Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=1 (submitted=481, emitted=480)
+[2m2026-12-06T07:30:49.797184Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=1.8ms hw_submit=0.3ms
+[2m2026-12-06T07:30:50.502656Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=5.9ms hw_submit=0.6ms
+[2m2026-12-06T07:30:50.633804Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=1.4ms hw_submit=0.4ms
+[2m2026-12-06T07:30:50.815358Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=541, emitted=540)
+[2m2026-12-06T07:30:50.871751Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:30:50.882263Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:30:50.920760Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=0.8ms hw_submit=0.5ms
+[2m2026-12-06T07:30:50.976239Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=0.6ms hw_submit=0.4ms
+[2m2026-12-06T07:30:51.810230Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=601, emitted=599)
+[2m2026-12-06T07:30:51.857288Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.3ms hw_submit=0.4ms
+[2m2026-12-06T07:30:52.782961Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=8.5ms hw_submit=0.5ms
+[2m2026-12-06T07:30:53.831256Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=9.3ms hw_submit=0.3ms
+[2m2026-12-06T07:30:54.297448Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=661, emitted=660)
+[2m2026-12-06T07:30:54.913497Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.9ms hw_submit=0.3ms
+[2m2026-12-06T07:30:55.573621Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=0.3ms hw_submit=0.4ms
+[2m2026-12-06T07:30:55.854125Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:30:55.868623Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:30:55.906574Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=721, emitted=720)
+[2m2026-12-06T07:30:56.331267Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.9ms hw_submit=0.3ms
+[2m2026-12-06T07:30:57.198897Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=4.5ms hw_submit=0.3ms
+[2m2026-12-06T07:30:57.225917Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=781, emitted=780)
+[2m2026-12-06T07:30:57.317189Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=8.6ms hw_submit=0.3ms
+[2m2026-12-06T07:30:57.909857Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=4.1ms hw_submit=0.4ms
+[2m2026-12-06T07:30:58.333102Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.6ms full_retries=0 in_flight=1 (submitted=841, emitted=840)
+[2m2026-12-06T07:30:58.333147Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=9.2ms hw_submit=0.8ms
+[2m2026-12-06T07:30:59.035740Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=17.2ms hw_submit=0.4ms
+[2m2026-12-06T07:30:59.482055Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=901, emitted=900)
+[2m2026-12-06T07:30:59.550008Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=2.8ms hw_submit=0.4ms
+[2m2026-12-06T07:31:00.463620Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.7ms hw_submit=0.4ms
+[2m2026-12-06T07:31:00.621588Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=961, emitted=960)
+[2m2026-12-06T07:31:00.865556Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:31:00.875810Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:31:01.331465Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=11.4ms hw_submit=0.6ms
+[2m2026-12-06T07:31:01.793173Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=1 (submitted=1021, emitted=1020)
+[2m2026-12-06T07:31:01.983099Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=8.3ms hw_submit=19.9ms
+[2m2026-12-06T07:31:02.362433Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=5.4ms hw_submit=3.9ms
+[2m2026-12-06T07:31:02.711792Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.1ms hw_submit=0.4ms
+[2m2026-12-06T07:31:02.880712Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=1081, emitted=1080)
+[2m2026-12-06T07:31:03.086699Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.2ms hw_submit=0.4ms
+[2m2026-12-06T07:31:03.796302Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=1141, emitted=1140)
+[2m2026-12-06T07:31:04.037936Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=4.0ms hw_submit=0.3ms
+[2m2026-12-06T07:31:04.815586Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=1201, emitted=1200)
+[2m2026-12-06T07:31:05.031140Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=5.9ms hw_submit=0.4ms
+[2m2026-12-06T07:31:05.732604Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=1 (submitted=1261, emitted=1260)
+[2m2026-12-06T07:31:05.867531Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:31:05.876079Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:31:05.996213Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=4.6ms hw_submit=0.4ms
+[2m2026-12-06T07:31:06.733735Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=1321, emitted=1320)
+[2m2026-12-06T07:31:07.052297Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=4.5ms hw_submit=0.5ms
+[2m2026-12-06T07:31:07.816503Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=1381, emitted=1379)
+[2m2026-12-06T07:31:08.066458Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.6ms hw_submit=0.4ms
+[2m2026-12-06T07:31:08.843536Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=1441, emitted=1440)
+[2m2026-12-06T07:31:09.092844Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.0ms hw_submit=0.4ms
+[2m2026-12-06T07:31:09.845797Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=1501, emitted=1500)
+[2m2026-12-06T07:31:10.052478Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.5ms hw_submit=0.4ms
+[2m2026-12-06T07:31:10.859297Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=1 (submitted=1561, emitted=1560)
+[2m2026-12-06T07:31:10.881728Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:31:10.896406Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:31:11.290497Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=16.1ms hw_submit=0.4ms
+[2m2026-12-06T07:31:12.218528Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=1621, emitted=1620)
+[2m2026-12-06T07:31:12.517938Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=0.7ms hw_submit=0.4ms
+[2m2026-12-06T07:31:13.315492Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=1681, emitted=1679)
+[2m2026-12-06T07:31:13.878893Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=8.5ms hw_submit=19.0ms
+[2m2026-12-06T07:31:14.811355Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=1741, emitted=1740)
+[2m2026-12-06T07:31:15.206133Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.8ms hw_submit=0.4ms
+[2m2026-12-06T07:31:15.869747Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:31:15.880063Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:31:16.035411Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=1 (submitted=1801, emitted=1800)
+[2m2026-12-06T07:31:16.434080Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.4ms hw_submit=0.4ms
+[2m2026-12-06T07:31:17.185475Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=1861, emitted=1859)
+[2m2026-12-06T07:31:17.728214Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=8.6ms hw_submit=1.7ms
+[2m2026-12-06T07:31:19.184405Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=1921, emitted=1919)
+[2m2026-12-06T07:31:19.753217Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=5.7ms hw_submit=0.4ms
+[2m2026-12-06T07:31:20.726326Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=1981, emitted=1980)
+[2m2026-12-06T07:31:20.874934Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:31:20.887216Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:31:21.644018Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.8ms hw_submit=1.5ms
+[2m2026-12-06T07:31:23.033284Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=2041, emitted=2040)
+[2m2026-12-06T07:31:25.874109Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:31:25.886670Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:31:27.460057Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=2.0ms hw_submit=2.7ms
+[2m2026-12-06T07:31:27.698142Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.5ms hw_submit=0.3ms
+[2m2026-12-06T07:31:28.052841Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=2 (submitted=2101, emitted=2099)
+[2m2026-12-06T07:31:28.081905Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=14.4ms hw_submit=0.4ms
+[2m2026-12-06T07:31:28.434567Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.2ms hw_submit=0.3ms
+[2m2026-12-06T07:31:28.842313Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=4.7ms hw_submit=0.8ms
+[2m2026-12-06T07:31:30.256850Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=2161, emitted=2160)
+[2m2026-12-06T07:31:30.862473Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:31:30.873315Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:31:30.896799Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=4.8ms hw_submit=0.4ms
+[2m2026-12-06T07:31:32.510507Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=2221, emitted=2220)
+[2m2026-12-06T07:31:33.239066Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=12.9ms hw_submit=0.4ms
+[2m2026-12-06T07:31:35.896001Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:31:35.902354Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:31:35.932159Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=9.6ms hw_submit=0.6ms
+[2m2026-12-06T07:31:36.065378Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=2281, emitted=2279)
+[2m2026-12-06T07:31:36.145773Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=9.2ms hw_submit=1.2ms
+[2m2026-12-06T07:31:37.496139Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=20.4ms hw_submit=13.7ms
+[2m2026-12-06T07:31:37.766706Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.9ms hw_submit=0.3ms
+[2m2026-12-06T07:31:38.099628Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.1ms full_retries=0 in_flight=2 (submitted=2341, emitted=2339)
+[2m2026-12-06T07:31:38.517907Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.2ms hw_submit=0.4ms
+[2m2026-12-06T07:31:38.773119Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=1.4ms hw_submit=0.3ms
+[2m2026-12-06T07:31:38.961182Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=2401, emitted=2399)
+[2m2026-12-06T07:31:39.482224Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.1ms hw_submit=0.4ms
+[2m2026-12-06T07:31:39.815001Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.4ms full_retries=0 in_flight=1 (submitted=2461, emitted=2460)
+[2m2026-12-06T07:31:40.272988Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=4.7ms hw_submit=0.4ms
+[2m2026-12-06T07:31:40.343071Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.2ms hw_submit=0.5ms
+[2m2026-12-06T07:31:40.592677Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=2521, emitted=2520)
+[2m2026-12-06T07:31:40.860252Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:31:40.867254Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:31:41.045167Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.3ms hw_submit=0.4ms
+[2m2026-12-06T07:31:41.232046Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.1ms hw_submit=0.4ms
+[2m2026-12-06T07:31:41.356632Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=2581, emitted=2580)
+[2m2026-12-06T07:31:41.864259Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.6ms hw_submit=0.4ms
+[2m2026-12-06T07:31:41.954251Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=2641, emitted=2640)
+[2m2026-12-06T07:31:42.079904Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.4ms hw_submit=0.4ms
+[2m2026-12-06T07:31:42.536806Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=2701, emitted=2699)
+[2m2026-12-06T07:31:42.647899Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.0ms hw_submit=0.3ms
+[2m2026-12-06T07:31:42.960936Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=8.4ms hw_submit=0.4ms
+[2m2026-12-06T07:31:43.183609Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=2761, emitted=2760)
+[2m2026-12-06T07:31:43.557994Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.4ms hw_submit=0.3ms
+[2m2026-12-06T07:31:43.787019Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=1 (submitted=2821, emitted=2820)
+[2m2026-12-06T07:31:43.800868Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=2.9ms hw_submit=0.4ms
+[2m2026-12-06T07:31:44.440056Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=2881, emitted=2880)
+[2m2026-12-06T07:31:44.453970Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=13.4ms hw_submit=0.4ms
+[2m2026-12-06T07:31:44.642370Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.6ms hw_submit=0.5ms
+[2m2026-12-06T07:31:45.078663Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=2941, emitted=2939)
+[2m2026-12-06T07:31:45.287338Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.0ms hw_submit=0.4ms
+[2m2026-12-06T07:31:45.502641Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.6ms hw_submit=0.4ms
+[2m2026-12-06T07:31:45.683652Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=3001, emitted=2999)
+[2m2026-12-06T07:31:45.860494Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:31:45.866536Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:31:46.134161Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.3ms hw_submit=0.3ms
+[2m2026-12-06T07:31:46.315650Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=3061, emitted=3060)
+[2m2026-12-06T07:31:46.370372Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.6ms hw_submit=0.3ms
+[2m2026-12-06T07:31:46.898413Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=3121, emitted=3120)
+[2m2026-12-06T07:31:46.948192Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.5ms hw_submit=0.4ms
+[2m2026-12-06T07:31:47.224729Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.0ms hw_submit=0.3ms
+[2m2026-12-06T07:31:47.558360Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.4ms full_retries=0 in_flight=2 (submitted=3181, emitted=3179)
+[2m2026-12-06T07:31:47.891388Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.5ms hw_submit=0.4ms
+[2m2026-12-06T07:31:48.092479Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.4ms hw_submit=0.3ms
+[2m2026-12-06T07:31:48.169295Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=3241, emitted=3239)
+[2m2026-12-06T07:31:48.732551Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.7ms hw_submit=0.4ms
+[2m2026-12-06T07:31:48.801019Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=3301, emitted=3300)
+[2m2026-12-06T07:31:48.947248Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.4ms hw_submit=0.3ms
+[2m2026-12-06T07:31:49.371202Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=1 (submitted=3361, emitted=3360)
+[2m2026-12-06T07:31:49.523474Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.0ms hw_submit=0.5ms
+[2m2026-12-06T07:31:49.995752Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=3421, emitted=3419)
+[2m2026-12-06T07:31:50.175586Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.3ms hw_submit=0.3ms
+[2m2026-12-06T07:31:50.620296Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=3481, emitted=3479)
+[2m2026-12-06T07:31:50.787273Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.3ms hw_submit=0.4ms
+[2m2026-12-06T07:31:50.853230Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:31:50.861812Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:31:51.259659Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=3541, emitted=3540)
+[2m2026-12-06T07:31:51.448476Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.7ms hw_submit=0.4ms
+[2m2026-12-06T07:31:51.891042Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=3601, emitted=3599)
+[2m2026-12-06T07:31:52.086346Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.7ms hw_submit=0.3ms
+[2m2026-12-06T07:31:52.517415Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=3661, emitted=3660)
+[2m2026-12-06T07:31:52.676540Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=0.5ms hw_submit=0.3ms
+[2m2026-12-06T07:31:53.085952Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=3721, emitted=3720)
+[2m2026-12-06T07:31:53.287695Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=13.3ms hw_submit=0.4ms
+[2m2026-12-06T07:31:53.739442Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=3781, emitted=3780)
+[2m2026-12-06T07:31:53.925870Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=3.4ms hw_submit=0.3ms
+[2m2026-12-06T07:31:54.385087Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=3841, emitted=3840)
+[2m2026-12-06T07:31:54.551387Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=5.0ms hw_submit=0.5ms
+[2m2026-12-06T07:31:55.030700Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=3901, emitted=3900)
+[2m2026-12-06T07:31:55.231717Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.1ms hw_submit=0.3ms
+[2m2026-12-06T07:31:55.724459Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=3961, emitted=3959)
+[2m2026-12-06T07:31:55.860472Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:31:55.866898Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:31:55.906293Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=13.2ms hw_submit=0.4ms
+[2m2026-12-06T07:31:56.301676Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=4021, emitted=4019)
+[2m2026-12-06T07:31:56.481893Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.0ms hw_submit=0.3ms
+[2m2026-12-06T07:31:56.920380Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=1 (submitted=4081, emitted=4080)
+[2m2026-12-06T07:31:57.113726Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=12.4ms hw_submit=0.3ms
+[2m2026-12-06T07:31:57.550766Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=4141, emitted=4139)
+[2m2026-12-06T07:31:57.780378Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=1.8ms hw_submit=0.3ms
+[2m2026-12-06T07:31:58.238613Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=4201, emitted=4200)
+[2m2026-12-06T07:31:58.454059Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=14.0ms hw_submit=0.4ms
+[2m2026-12-06T07:31:58.870666Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=4261, emitted=4259)
+[2m2026-12-06T07:31:59.037451Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=5.6ms hw_submit=0.4ms
+[2m2026-12-06T07:31:59.474590Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=4321, emitted=4319)
+[2m2026-12-06T07:31:59.669264Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=4.5ms hw_submit=0.3ms
+[2m2026-12-06T07:32:00.065592Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=4381, emitted=4379)
+[2m2026-12-06T07:32:00.280551Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=1.2ms hw_submit=0.4ms
+[2m2026-12-06T07:32:00.746566Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=4441, emitted=4439)
+[2m2026-12-06T07:32:00.874753Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:32:00.888459Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:32:00.961091Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.4ms hw_submit=0.4ms
+[2m2026-12-06T07:32:01.378745Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.4ms full_retries=0 in_flight=1 (submitted=4501, emitted=4500)
+[2m2026-12-06T07:32:01.606830Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=3.5ms hw_submit=0.3ms
+[2m2026-12-06T07:32:01.995643Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=4561, emitted=4560)
+[2m2026-12-06T07:32:02.203542Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.1ms hw_submit=0.2ms
+[2m2026-12-06T07:32:02.606496Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=4621, emitted=4620)
+[2m2026-12-06T07:32:02.835438Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=5.0ms hw_submit=0.4ms
+[2m2026-12-06T07:32:03.210674Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=4681, emitted=4680)
+[2m2026-12-06T07:32:03.392605Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=0.5ms hw_submit=0.4ms
+[2m2026-12-06T07:32:03.779767Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.1ms full_retries=0 in_flight=1 (submitted=4741, emitted=4740)
+[2m2026-12-06T07:32:03.984667Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=1.8ms hw_submit=0.3ms
+[2m2026-12-06T07:32:04.371917Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=1 (submitted=4801, emitted=4800)
+[2m2026-12-06T07:32:04.598269Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=2.5ms hw_submit=0.4ms
+[2m2026-12-06T07:32:05.016948Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=4861, emitted=4860)
+[2m2026-12-06T07:32:05.231272Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=5.6ms hw_submit=0.3ms
+[2m2026-12-06T07:32:05.676036Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=4921, emitted=4919)
+[2m2026-12-06T07:32:05.867456Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:32:05.876353Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:32:05.933746Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=6.8ms hw_submit=0.5ms
+[2m2026-12-06T07:32:06.238757Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=4981, emitted=4979)
+[2m2026-12-06T07:32:06.482258Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.7ms hw_submit=0.4ms
+[2m2026-12-06T07:32:06.872836Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=1 (submitted=5041, emitted=5040)
+[2m2026-12-06T07:32:07.461654Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=9.4ms hw_submit=4.9ms
+[2m2026-12-06T07:32:09.333411Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=7.9ms hw_submit=1.0ms
+[2m2026-12-06T07:32:10.846742Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:32:10.854359Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:32:10.896512Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=12.9ms hw_submit=0.3ms
+[2m2026-12-06T07:32:11.415204Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=17.3ms hw_submit=0.4ms
+[2m2026-12-06T07:32:15.134117Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=5101, emitted=5099)
+[2m2026-12-06T07:32:15.845157Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:32:15.852622Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:32:15.872612Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=3.8ms hw_submit=0.3ms
+[2m2026-12-06T07:32:16.191369Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=0.4ms hw_submit=0.4ms
+[2m2026-12-06T07:32:20.843148Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:32:20.851427Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:32:20.883784Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=3.7ms hw_submit=0.3ms
+[2m2026-12-06T07:32:22.031710Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=5161, emitted=5159)
+[2m2026-12-06T07:32:22.531619Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=0.6ms hw_submit=0.4ms
+[2m2026-12-06T07:32:22.829944Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=0.3ms hw_submit=0.4ms
+[2m2026-12-06T07:32:23.489560Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=0.8ms hw_submit=0.4ms
+[2m2026-12-06T07:32:25.079107Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=62.1ms hw_submit=0.4ms
+[2m2026-12-06T07:32:25.865723Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:32:25.874336Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:32:27.043053Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=5221, emitted=5220)
+[2m2026-12-06T07:32:27.844283Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (1710x962): csc=0.8ms hw_submit=0.4ms
+[2m2026-12-06T07:32:28.668244Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer codec request: hevc=true
+[2m2026-12-06T07:32:28.668280Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested stream size up to 3840x2160 (clamped 3840x2160)
+[2m2026-12-06T07:32:28.668287Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer requested virtual display mode 3840x2160@60Hz -> 3840x2160@60Hz
+[2m2026-12-06T07:32:28.668292Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer configured stream: 12938 kbps @ 30 fps (yuv444=false)
+[2m2026-12-06T07:32:28.668297Z[0m [32m INFO[0m [2maether_desktop::presenter[0m[2m:[0m viewer stream negotiation: auto_fps=true (30..=120), auto_bitrate=true (2000..=1000000 kbps)
+[2m2026-12-06T07:32:28.942900Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF encoder using dedicated independent D3D11Device (KeyedMutex + 4-slot local VRAM pool)
+[2m2026-12-06T07:32:28.968575Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m hardware HEVC encoder AMD AMF Direct (VRAM zero-copy, HEVC ULL async) at 3840x2160 30fps
+[2m2026-12-06T07:32:28.975164Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=1, emitted=0)
+[2m2026-12-06T07:32:29.005925Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.3ms hw_submit=1.4ms
+[2m2026-12-06T07:32:30.174921Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=165.2ms hw_submit=0.4ms
+[2m2026-12-06T07:32:30.860257Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:32:30.867247Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:32:30.895777Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=17.5ms hw_submit=0.4ms
+[2m2026-12-06T07:32:31.342761Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=3.0ms hw_submit=0.5ms
+[2m2026-12-06T07:32:32.542036Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=61, emitted=60)
+[2m2026-12-06T07:32:32.657310Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=9.4ms hw_submit=0.3ms
+[2m2026-12-06T07:32:33.080846Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=8.8ms hw_submit=0.3ms
+[2m2026-12-06T07:32:34.070174Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=59.8ms hw_submit=0.8ms
+[2m2026-12-06T07:32:35.141704Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=26.0ms hw_submit=0.5ms
+[2m2026-12-06T07:32:35.861571Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:32:35.870367Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:32:35.896325Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.2ms hw_submit=1.8ms
+[2m2026-12-06T07:32:36.196091Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=121, emitted=119)
+[2m2026-12-06T07:32:36.323770Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=8.2ms hw_submit=0.3ms
+[2m2026-12-06T07:32:37.436853Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=17.6ms hw_submit=0.5ms
+[2m2026-12-06T07:32:37.934043Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=4.3ms hw_submit=0.4ms
+[2m2026-12-06T07:32:39.320448Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=181, emitted=179)
+[2m2026-12-06T07:32:40.760532Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.0ms hw_submit=7.6ms
+[2m2026-12-06T07:32:40.874155Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:32:40.881984Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:32:40.910663Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=5.4ms hw_submit=0.4ms
+[2m2026-12-06T07:32:41.758991Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.2ms hw_submit=4.2ms
+[2m2026-12-06T07:32:42.044980Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=241, emitted=239)
+[2m2026-12-06T07:32:42.330542Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=8.5ms hw_submit=0.3ms
+[2m2026-12-06T07:32:45.841471Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:32:45.851662Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:32:45.876450Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=7.8ms hw_submit=4.1ms
+[2m2026-12-06T07:32:48.636550Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.0ms hw_submit=0.4ms
+[2m2026-12-06T07:32:48.810413Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.5ms hw_submit=0.3ms
+[2m2026-12-06T07:32:49.095929Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=301, emitted=299)
+[2m2026-12-06T07:32:49.858405Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=8.4ms hw_submit=0.3ms
+[2m2026-12-06T07:32:50.840268Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:32:50.848701Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:32:51.081213Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=4.5ms hw_submit=0.4ms
+[2m2026-12-06T07:32:51.351144Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.3ms hw_submit=0.4ms
+[2m2026-12-06T07:32:51.446443Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=4.0ms hw_submit=0.5ms
+[2m2026-12-06T07:32:52.418462Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=5.5ms hw_submit=0.3ms
+[2m2026-12-06T07:32:52.831021Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=361, emitted=360)
+[2m2026-12-06T07:32:52.845500Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=8.3ms hw_submit=0.4ms
+[2m2026-12-06T07:32:53.579522Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.0ms hw_submit=6.0ms
+[2m2026-12-06T07:32:53.934291Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.3ms hw_submit=0.3ms
+[2m2026-12-06T07:32:54.649970Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=7.5ms hw_submit=0.3ms
+[2m2026-12-06T07:32:55.857296Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:32:55.867828Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:32:55.892221Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=8.3ms hw_submit=6.8ms
+[2m2026-12-06T07:32:57.047359Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.1ms full_retries=0 in_flight=2 (submitted=421, emitted=419)
+[2m2026-12-06T07:32:57.588768Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.2ms hw_submit=2.9ms
+[2m2026-12-06T07:32:59.041103Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=17.4ms hw_submit=0.5ms
+[2m2026-12-06T07:32:59.565753Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=7.8ms hw_submit=0.4ms
+[2m2026-12-06T07:33:00.100799Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.4ms hw_submit=0.4ms
+[2m2026-12-06T07:33:00.123656Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=2 (submitted=481, emitted=479)
+[2m2026-12-06T07:33:00.850598Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:33:00.863883Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:33:00.886583Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=15.4ms hw_submit=0.4ms
+[2m2026-12-06T07:33:01.175641Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=2.2ms hw_submit=0.3ms
+[2m2026-12-06T07:33:01.795520Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.6ms hw_submit=0.6ms
+[2m2026-12-06T07:33:03.769460Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.1ms full_retries=0 in_flight=1 (submitted=541, emitted=540)
+[2m2026-12-06T07:33:03.769512Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=47.2ms hw_submit=0.3ms
+[2m2026-12-06T07:33:03.844392Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.0ms hw_submit=0.4ms
+[2m2026-12-06T07:33:04.912526Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=13.7ms hw_submit=0.5ms
+[2m2026-12-06T07:33:05.873632Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:33:05.881481Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:33:05.918138Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=8.8ms hw_submit=5.2ms
+[2m2026-12-06T07:33:07.127548Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.4ms hw_submit=0.3ms
+[2m2026-12-06T07:33:07.630244Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=21.9ms hw_submit=0.4ms
+[2m2026-12-06T07:33:08.436670Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=601, emitted=599)
+[2m2026-12-06T07:33:08.908988Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=107.4ms hw_submit=0.5ms
+[2m2026-12-06T07:33:10.865095Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:33:10.873689Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:33:10.923703Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=12.0ms hw_submit=6.2ms
+[2m2026-12-06T07:33:13.032328Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=8.6ms hw_submit=0.3ms
+[2m2026-12-06T07:33:15.076822Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=52.1ms hw_submit=0.6ms
+[2m2026-12-06T07:33:15.871117Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:33:15.882584Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:33:15.921658Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=3.0ms hw_submit=7.3ms
+[2m2026-12-06T07:33:16.240137Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.7ms hw_submit=0.4ms
+[2m2026-12-06T07:33:16.296214Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.9ms hw_submit=0.3ms
+[2m2026-12-06T07:33:16.380680Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=661, emitted=659)
+[2m2026-12-06T07:33:17.692498Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.6ms hw_submit=0.4ms
+[2m2026-12-06T07:33:18.025345Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=9.1ms hw_submit=0.3ms
+[2m2026-12-06T07:33:19.506076Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=15.4ms hw_submit=0.4ms
+[2m2026-12-06T07:33:20.224778Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=6.5ms hw_submit=0.4ms
+[2m2026-12-06T07:33:20.855645Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:33:20.861375Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:33:20.903244Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=5.6ms hw_submit=8.1ms
+[2m2026-12-06T07:33:20.968427Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=5.6ms hw_submit=8.1ms
+[2m2026-12-06T07:33:20.994073Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.3ms full_retries=0 in_flight=2 (submitted=721, emitted=719)
+[2m2026-12-06T07:33:21.056861Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=27.2ms hw_submit=0.4ms
+[2m2026-12-06T07:33:25.043419Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=26.6ms hw_submit=0.4ms
+[2m2026-12-06T07:33:25.867451Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:33:25.878760Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:33:25.934580Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=16.4ms hw_submit=0.4ms
+[2m2026-12-06T07:33:26.557562Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=781, emitted=779)
+[2m2026-12-06T07:33:28.601102Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=8.0ms hw_submit=0.4ms
+[2m2026-12-06T07:33:29.130162Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.9ms hw_submit=9.0ms
+[2m2026-12-06T07:33:29.593200Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=0.7ms hw_submit=0.3ms
+[2m2026-12-06T07:33:30.669295Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=841, emitted=839)
+[2m2026-12-06T07:33:30.852157Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:33:30.858749Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:33:30.888668Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=9.2ms hw_submit=0.6ms
+[2m2026-12-06T07:33:31.202629Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=26.4ms hw_submit=0.4ms
+[2m2026-12-06T07:33:31.476064Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.5ms hw_submit=0.3ms
+[2m2026-12-06T07:33:33.244077Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=88.1ms hw_submit=0.4ms
+[2m2026-12-06T07:33:34.363583Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=1 (submitted=901, emitted=900)
+[2m2026-12-06T07:33:34.370555Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=6.5ms hw_submit=0.4ms
+[2m2026-12-06T07:33:35.024626Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=1.1ms hw_submit=0.3ms
+[2m2026-12-06T07:33:35.849163Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:33:35.858398Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:33:35.895076Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=5.1ms hw_submit=4.6ms
+[2m2026-12-06T07:33:38.291695Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=9.6ms hw_submit=0.3ms
+[2m2026-12-06T07:33:39.384547Z[0m [32m INFO[0m [2maether_codec::amf[0m[2m:[0m AMF HEVC async: submit=0.2ms full_retries=0 in_flight=2 (submitted=961, emitted=959)
+[2m2026-12-06T07:33:39.384621Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=12.5ms hw_submit=0.4ms
+[2m2026-12-06T07:33:40.840615Z[0m [33m WARN[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI AcquireNextFrame failed (HRESULT(0x887A0026), consecutive=1); recovering...
+[2m2026-12-06T07:33:40.852408Z[0m [32m INFO[0m [2maether_capture::win_dxgi[0m[2m:[0m DXGI output duplication re-acquired on existing D3D11Device (3840x2160)
+[2m2026-12-06T07:33:40.889969Z[0m [32m INFO[0m [2maether_codec[0m[2m:[0m GPU pipeline split (3840x2160): csc=15.6ms hw_submit=0.5ms

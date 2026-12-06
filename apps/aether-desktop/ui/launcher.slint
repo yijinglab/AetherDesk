@@ -267,6 +267,7 @@ component NavTabButton inherits Rectangle {
 
 export component MainWindow inherits Window {
     title: "AetherDesk";
+    icon: @image-url("../assets/aetherdesk-256.png");
     min-width: 820px;
     min-height: 560px;
     preferred-width: 880px;
@@ -370,26 +371,13 @@ export component MainWindow inherits Window {
                     alignment: start;
                     horizontal-stretch: 1;
 
-                    // Blue-to-Emerald Gradient Monitor Logo Badge
-                    Rectangle {
+                    // AetherDesk App Icon
+                    Image {
+                        source: @image-url("../assets/aetherdesk-256.png");
                         width: 28px;
                         height: 28px;
-                        border-radius: 8px;
-                        background: @linear-gradient(135deg, #2563eb 0%, #10b981 100%);
+                        image-fit: contain;
                         y: (parent.height - self.height) / 2;
-
-                        Path {
-                            width: 15px;
-                            height: 15px;
-                            x: 6.5px;
-                            y: 6.5px;
-                            viewbox-width: 24;
-                            viewbox-height: 24;
-                            stroke: #ffffff;
-                            stroke-width: 2.2px;
-                            fill: transparent;
-                            commands: "M 3 5 L 21 5 L 21 16 L 3 16 Z M 8 20 L 16 20 M 12 16 L 12 20";
-                        }
                     }
 
                     Text {
