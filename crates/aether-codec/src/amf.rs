@@ -393,7 +393,6 @@ impl AmfEncoder {
                 );
                 set_prop(self.encoder, "HevcFrameRate", AMFVariantStruct::from_rate(enc_fps, 1));
                 set_prop(self.encoder, "HevcTargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
-                set_prop(self.encoder, "HevcPeakBitrate", AMFVariantStruct::from_i64(peak_bps as i64));
                 set_prop(self.encoder, "HevcVBVBufferSize", AMFVariantStruct::from_i64(vbv_bits as i64));
                 set_prop(self.encoder, "HevcGOPSize", AMFVariantStruct::from_i64(600));
                 set_prop(self.encoder, "HevcMaxNumRefFrames", AMFVariantStruct::from_i64(1));
@@ -402,11 +401,9 @@ impl AmfEncoder {
                 set_prop(self.encoder, "HevcHighMotionQualityBoostEnable", AMFVariantStruct::from_bool(false));
                 // VideoEncoderHEVC.h: HevcDeBlockingFilter = true enables in-loop deblocking to eliminate 8x8/16x16 block seams.
                 set_prop(self.encoder, "HevcDeBlockingFilter", AMFVariantStruct::from_bool(true));
-                // Match D3D11VideoProcessor output (BT.709 Studio 16..235) and nvenc.rs VUI so purple/blue text never shifts to BT.601.
+                // Match D3D11VideoProcessor output (BT.709 Studio 16..235) using exact AMF VideoEncoderHEVC.h property names.
                 set_prop(self.encoder, "HevcNominalRange", AMFVariantStruct::from_i64(0));
-                set_prop(self.encoder, "HevcColorProfile", AMFVariantStruct::from_i64(1));
-                set_prop(self.encoder, "HevcTransferCharacteristic", AMFVariantStruct::from_i64(1));
-                set_prop(self.encoder, "HevcColorPrimaries", AMFVariantStruct::from_i64(1));
+                set_prop(self.encoder, "HevcOutColorProfile", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "HevcMinQP_I", AMFVariantStruct::from_i64(18));
                 set_prop(self.encoder, "HevcMinQP_P", AMFVariantStruct::from_i64(18));
                 set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(30));

@@ -209,6 +209,10 @@ impl HwEncoder {
         matches!(self, Self::Nvenc(_))
     }
 
+    fn is_amf(&self) -> bool {
+        matches!(self, Self::Amf(_))
+    }
+
     fn uses_d3d11_surfaces(&self) -> bool {
         match self {
             Self::Nvenc(_) | Self::Amf(_) => true,
@@ -1381,6 +1385,7 @@ impl ScreenEncoder {
                         }
                         Err(err) => {
                             let was_nvenc = self.hw.as_ref().is_some_and(HwEncoder::is_nvenc);
+                            let was_amf = self.hw.as_ref().is_some_and(HwEncoder::is_amf);
                             self.hw = None;
                             self.last_d3d11_surface = None;
                             self.force_next_idr = true;
@@ -1390,6 +1395,14 @@ impl ScreenEncoder {
                                 );
                                 self.nvenc_failed_device_key =
                                     Some(windows::core::Interface::as_raw(&input.device) as usize);
+                            } else if was_amf && self.hw_mft_recoveries >= 2 {
+                                tracing::warn!(
+                                    "AMD AMF Direct encode failed ({err}); falling back to Media Foundation MFT"
+                                );
+                                self.amf_failed_device_key =
+                                    Some(windows::core::Interface::as_raw(&input.device) as usize);
+                                self.hw_mft_recoveries = 0;
+                                return Ok(None);
                             } else if self.hw_mft_recoveries < 3 {
                                 self.hw_mft_recoveries += 1;
                                 self.gpu_csc = None;
@@ -1583,6 +1596,7 @@ impl ScreenEncoder {
                 }
                 Err(err) => {
                     let was_nvenc = self.hw.as_ref().is_some_and(HwEncoder::is_nvenc);
+                    let was_amf = self.hw.as_ref().is_some_and(HwEncoder::is_amf);
                     let failed_dev = self.hw_device_key;
                     self.hw = None;
                     self.last_d3d11_surface = None;
@@ -1590,6 +1604,10 @@ impl ScreenEncoder {
                     if was_nvenc {
                         tracing::warn!("NVENC Direct reencode failed ({err}); falling back to MFT");
                         self.nvenc_failed_device_key = (failed_dev != 0).then_some(failed_dev);
+                    } else if was_amf && self.hw_mft_recoveries >= 2 {
+                        tracing::warn!("AMD AMF Direct reencode failed ({err}); falling back to MFT");
+                        self.amf_failed_device_key = (failed_dev != 0).then_some(failed_dev);
+                        self.hw_mft_recoveries = 0;
                     } else if self.hw_mft_recoveries < 3 {
                         self.hw_mft_recoveries += 1;
                         self.gpu_csc = None;
