@@ -1208,21 +1208,35 @@ impl VplDecoder {
         par.u.mfx.FrameInfo.FourCC = MFX_FOURCC_NV12;
         par.u.mfx.FrameInfo.ChromaFormat = MFX_CHROMAFORMAT_YUV420;
 
-        // Try immediate low-delay `DecodedOrder = 1` first; fall back to `0` if rejected on HEVC.
-        par.u.mfx.TargetUsageOrDecodedOrder = 1;
+        // Request immediate 1-in-1-out output (`DecodedOrder = 1` at offset 110, plus
+        // `MaxDecFrameBuffering = 1` at `IdrInterval` union offset 118 per Intel `mfxstructures.h`),
+        // falling back cleanly in stages if the HEVC driver rejects either hint.
+        let saved_max_dec_buf = par.u.mfx.IdrInterval;
+        let candidates = [(1u16, 1u16), (0u16, 1u16), (0u16, saved_max_dec_buf)];
         let mut req = mfxFrameAllocRequest::default();
-        if (self.lib.MFXVideoDECODE_QueryIOSurf)(self.session, &mut par, &mut req) < MFX_ERR_NONE {
-            par.u.mfx.TargetUsageOrDecodedOrder = 0;
-            let q_sts = (self.lib.MFXVideoDECODE_QueryIOSurf)(self.session, &mut par, &mut req);
-            if q_sts < MFX_ERR_NONE {
-                return Err(format!("VplDecoder QueryIOSurf failed: sts={q_sts}"));
+        let mut last_q_sts = MFX_ERR_NONE;
+        let mut chosen_idx = candidates.len() - 1;
+        for (idx, &(dec_order, max_buf)) in candidates.iter().enumerate() {
+            par.u.mfx.TargetUsageOrDecodedOrder = dec_order;
+            par.u.mfx.IdrInterval = max_buf;
+            last_q_sts = (self.lib.MFXVideoDECODE_QueryIOSurf)(self.session, &mut par, &mut req);
+            if last_q_sts >= MFX_ERR_NONE {
+                chosen_idx = idx;
+                break;
             }
         }
+        if last_q_sts < MFX_ERR_NONE {
+            return Err(format!("VplDecoder QueryIOSurf failed: sts={last_q_sts}"));
+        }
 
-        let mut init_sts = (self.lib.MFXVideoDECODE_Init)(self.session, &mut par);
-        if init_sts < MFX_ERR_NONE && par.u.mfx.TargetUsageOrDecodedOrder != 0 {
-            par.u.mfx.TargetUsageOrDecodedOrder = 0;
+        let mut init_sts = MFX_ERR_NONE;
+        for &(dec_order, max_buf) in &candidates[chosen_idx..] {
+            par.u.mfx.TargetUsageOrDecodedOrder = dec_order;
+            par.u.mfx.IdrInterval = max_buf;
             init_sts = (self.lib.MFXVideoDECODE_Init)(self.session, &mut par);
+            if init_sts >= MFX_ERR_NONE {
+                break;
+            }
         }
         if init_sts < MFX_ERR_NONE {
             return Err(format!("VplDecoder Init failed: sts={init_sts}"));
@@ -1451,6 +1465,60 @@ impl VplDecoder {
                         ));
                     }
                     _ => break,
+                }
+            }
+
+            // On Intel Gen12 HEVC drivers where `DecodedOrder` falls back to `0` and the stream SPS
+            // reports `sps_max_num_reorder_pics > 0`, `GetFrameToDisplay_H265(false)` holds single
+            // typed-character frames in DPB (`Ok(None)` -> Viewer triggers PLI recovery!). Passing
+            // `bs = NULL` invokes `GetFrameToDisplay_H265(true)` (`force = true` in `vpl-gpu-rt`
+            // `mfx_h265_dec_decode.cpp:1104`) to emit the ready frame immediately WITHOUT clearing
+            // DPB short-term reference surfaces.
+            if latest.is_none() {
+                for _ in 0..3 {
+                    let Some(work_idx) = self.find_free_surface_idx() else {
+                        break;
+                    };
+                    let work_ptr = &mut self.surface_pool[work_idx] as *mut mfxFrameSurface1;
+                    let mut out_surf: *mut mfxFrameSurface1 = std::ptr::null_mut();
+                    let mut syncp: mfxSyncPoint = std::ptr::null_mut();
+                    let f_sts = (self.lib.MFXVideoDECODE_DecodeFrameAsync)(
+                        self.session,
+                        std::ptr::null_mut(),
+                        work_ptr,
+                        &mut out_surf,
+                        &mut syncp,
+                    );
+                    match f_sts {
+                        MFX_ERR_NONE | MFX_WRN_VIDEO_PARAM_CHANGED => {
+                            if !syncp.is_null() && !out_surf.is_null() {
+                                loop {
+                                    let s_sts = (self.lib.MFXVideoCORE_SyncOperation)(
+                                        self.session,
+                                        syncp,
+                                        35,
+                                    );
+                                    if s_sts == MFX_WRN_IN_EXECUTION {
+                                        continue;
+                                    }
+                                    if s_sts >= MFX_ERR_NONE {
+                                        let reuse = recycle_slot.take();
+                                        latest = Self::extract_nv12_planes(
+                                            out_surf, width, height, bt709, reuse,
+                                        );
+                                    }
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                        MFX_ERR_MORE_SURFACE => continue,
+                        MFX_WRN_DEVICE_BUSY => {
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        _ => break,
+                    }
                 }
             }
 

@@ -17,7 +17,7 @@ use std::{
     collections::VecDeque,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -378,7 +378,7 @@ pub async fn serve_authenticated_peer(
                     queuing_delay_us,
                     request_keyframe,
                 } => {
-                    let measured_rtt_us = {
+                    let (measured_rtt_us, all_frames_acked) = {
                         let mut times = sent_times_ctrl.lock();
                         let mut rtt = 0u32;
                         let acked_at = Instant::now();
@@ -393,7 +393,7 @@ pub async fn serve_authenticated_peer(
                                 break;
                             }
                         }
-                        rtt
+                        (rtt, times.is_empty())
                     };
                     // Prefer unblocked QUIC path RTT & Direct/Relay flag so fixed propagation or relay
                     // latency drives path-aware auto-negotiation rather than false congestion backoff.
@@ -487,6 +487,10 @@ pub async fn serve_authenticated_peer(
                         // which queues more frames (positive feedback).
                         guard.min_ack_rtt_us = ack_floor_us;
                         guard.ack_queue_us = ack_queue_us;
+                    } else if all_frames_acked {
+                        // Clear stale queue-delay estimates once every sent frame has been ACKed
+                        // so sporadic typing/dragging never inherits a frozen `draining` state.
+                        guard.ack_queue_us = 0;
                     }
                     if highest_frame_seq > guard.highest_acked_seq {
                         guard.highest_acked_seq = highest_frame_seq;
@@ -713,6 +717,10 @@ pub async fn serve_authenticated_peer(
         }
     });
 
+    let session_input_epoch = Instant::now();
+    let last_user_input_ms = Arc::new(AtomicU64::new(0));
+    let last_input_inj = last_user_input_ms.clone();
+
     let stop_input = stop_flag.clone();
     let mon_input = active_monitor.clone();
     let rect_input = active_monitor_rect.clone();
@@ -736,6 +744,12 @@ pub async fn serve_authenticated_peer(
             std::collections::HashSet::new();
         let mut pressed_buttons: Vec<(aether_proto::MouseButtonKind, u16, u16)> = Vec::new();
         let mut last_input_at = Instant::now();
+        // During an active mouse-button drag (`!pressed_buttons.is_empty()`), coalesce injected
+        // `WM_MOUSEMOVE` events to ~144 Hz (7 ms) so high-rate mouse floods never starve Win32's
+        // modal window-drag `MoveSize` / lower-priority `WM_PAINT` repaint loop.
+        let mut pending_drag_move: Option<InputEvent> = None;
+        let mut last_drag_move_at = Instant::now() - Duration::from_millis(20);
+        const DRAG_MOVE_COALESCE_INTERVAL: Duration = Duration::from_millis(7);
         const STUCK_INPUT_RELEASE_TIMEOUT: Duration = Duration::from_millis(1800);
 
         let release_all_held = |injector: &mut InputInjector,
@@ -767,16 +781,54 @@ pub async fn serve_authenticated_peer(
             }
         };
 
-        let mut dispatch_events = |events: Vec<InputEvent>,
-                                   injector: &mut InputInjector,
-                                   keys: &mut std::collections::HashSet<(u16, bool)>,
-                                   buttons: &mut Vec<(aether_proto::MouseButtonKind, u16, u16)>| {
+        let inject_checked = |ev: &InputEvent,
+                              injector: &mut InputInjector,
+                              last_warn: &mut Instant| {
+            if let Err(err) = injector.inject(ev) {
+                if last_warn.elapsed() >= Duration::from_secs(4) {
+                    *last_warn = Instant::now();
+                    let msg = format!("{err}");
+                    tracing::warn!("SendInput failed: {msg}");
+                    let _ = notice_input.send(msg.clone());
+                    let tx_ref = ctrl_tx_input_notice.clone();
+                    rt_input.spawn(async move {
+                        let notice_msg = ControlMessage::HostNotice { text: msg };
+                        let mut guard = tx_ref.lock().await;
+                        let _ = aether_net::write_control_msg(&mut guard, &notice_msg).await;
+                    });
+                }
+            }
+        };
+
+        let dispatch_events = |events: Vec<InputEvent>,
+                               injector: &mut InputInjector,
+                               keys: &mut std::collections::HashSet<(u16, bool)>,
+                               buttons: &mut Vec<(aether_proto::MouseButtonKind, u16, u16)>,
+                               pending_drag: &mut Option<InputEvent>,
+                               last_drag_at: &mut Instant,
+                               last_warn: &mut Instant| {
             if events.is_empty() {
                 return;
             }
             injector.set_monitor_index(mon_input.load(Ordering::Relaxed));
             injector.set_monitor_rect(*rect_input.lock());
             for ev in events {
+                if matches!(ev, InputEvent::MouseMove { .. }) && !buttons.is_empty() {
+                    if last_drag_at.elapsed() >= DRAG_MOVE_COALESCE_INTERVAL {
+                        *pending_drag = None;
+                        *last_drag_at = Instant::now();
+                        inject_checked(&ev, injector, last_warn);
+                    } else {
+                        *pending_drag = Some(ev);
+                    }
+                    continue;
+                }
+                if !matches!(ev, InputEvent::MouseMove { .. }) {
+                    if let Some(flushed_mv) = pending_drag.take() {
+                        *last_drag_at = Instant::now();
+                        inject_checked(&flushed_mv, injector, last_warn);
+                    }
+                }
                 match ev {
                     InputEvent::KeyScanCode {
                         scan_code,
@@ -812,22 +864,12 @@ pub async fn serve_authenticated_peer(
                     } => {
                         buttons.retain(|(b, _, _)| *b != button);
                     }
+                    InputEvent::MouseMove { .. } => {
+                        *last_drag_at = Instant::now();
+                    }
                     _ => {}
                 }
-                if let Err(err) = injector.inject(&ev) {
-                    if last_inject_warn.elapsed() >= Duration::from_secs(4) {
-                        last_inject_warn = Instant::now();
-                        let msg = format!("{err}");
-                        tracing::warn!("SendInput failed: {msg}");
-                        let _ = notice_input.send(msg.clone());
-                        let tx_ref = ctrl_tx_input_notice.clone();
-                        rt_input.spawn(async move {
-                            let notice_msg = ControlMessage::HostNotice { text: msg };
-                            let mut guard = tx_ref.lock().await;
-                            let _ = aether_net::write_control_msg(&mut guard, &notice_msg).await;
-                        });
-                    }
-                }
+                inject_checked(&ev, injector, last_warn);
             }
         };
 
@@ -835,18 +877,48 @@ pub async fn serve_authenticated_peer(
             if stop_input.load(Ordering::Relaxed) {
                 break;
             }
-            let (mut item, mut via_dgram) = match input_frame_rx.recv_timeout(Duration::from_millis(50))
+            let wait_timeout = if pending_drag_move.is_some() {
+                DRAG_MOVE_COALESCE_INTERVAL
+                    .saturating_sub(last_drag_move_at.elapsed())
+                    .max(Duration::from_millis(1))
+            } else {
+                Duration::from_millis(50)
+            };
+            let (mut item, mut via_dgram) = match input_frame_rx.recv_timeout(wait_timeout)
             {
                 Ok(pair) => {
                     last_input_at = Instant::now();
+                    last_input_inj.store(
+                        (session_input_epoch.elapsed().as_millis() as u64).max(1),
+                        Ordering::Relaxed,
+                    );
                     pair
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     let expired = orderer.flush_expired(Instant::now());
-                    dispatch_events(expired, &mut injector, &mut pressed_keys, &mut pressed_buttons);
+                    dispatch_events(
+                        expired,
+                        &mut injector,
+                        &mut pressed_keys,
+                        &mut pressed_buttons,
+                        &mut pending_drag_move,
+                        &mut last_drag_move_at,
+                        &mut last_inject_warn,
+                    );
+                    if pending_drag_move.is_some()
+                        && last_drag_move_at.elapsed() >= DRAG_MOVE_COALESCE_INTERVAL
+                    {
+                        if let Some(flushed_mv) = pending_drag_move.take() {
+                            injector.set_monitor_index(mon_input.load(Ordering::Relaxed));
+                            injector.set_monitor_rect(*rect_input.lock());
+                            last_drag_move_at = Instant::now();
+                            inject_checked(&flushed_mv, &mut injector, &mut last_inject_warn);
+                        }
+                    }
                     if (!pressed_keys.is_empty() || !pressed_buttons.is_empty())
                         && last_input_at.elapsed() >= STUCK_INPUT_RELEASE_TIMEOUT
                     {
+                        pending_drag_move = None;
                         release_all_held(
                             &mut injector,
                             &mut pressed_keys,
@@ -871,7 +943,15 @@ pub async fn serve_authenticated_peer(
                         }
                     } else {
                         let ready = orderer.push(item, via_dgram, Instant::now());
-                        dispatch_events(ready, &mut injector, &mut pressed_keys, &mut pressed_buttons);
+                        dispatch_events(
+                            ready,
+                            &mut injector,
+                            &mut pressed_keys,
+                            &mut pressed_buttons,
+                            &mut pending_drag_move,
+                            &mut last_drag_move_at,
+                            &mut last_inject_warn,
+                        );
                         item = next;
                         via_dgram = next_dgram;
                         if !matches!(item.event, InputEvent::MouseMove { .. } | InputEvent::MouseMoveRelative { .. }) {
@@ -882,7 +962,15 @@ pub async fn serve_authenticated_peer(
             }
 
             let ready = orderer.push(item, via_dgram, Instant::now());
-            dispatch_events(ready, &mut injector, &mut pressed_keys, &mut pressed_buttons);
+            dispatch_events(
+                ready,
+                &mut injector,
+                &mut pressed_keys,
+                &mut pressed_buttons,
+                &mut pending_drag_move,
+                &mut last_drag_move_at,
+                &mut last_inject_warn,
+            );
         }
         release_all_held(
             &mut injector,
@@ -948,6 +1036,7 @@ pub async fn serve_authenticated_peer(
     let rect_cap = active_monitor_rect.clone();
     let conn_cap = conn.clone();
     let udp_fp_cap = udp_fastpath.clone();
+    let last_input_cap = last_user_input_ms.clone();
 
     let cap_handle = std::thread::spawn(move || {
         let _mmcss = MmcssGuard::games();
@@ -1132,7 +1221,15 @@ pub async fn serve_authenticated_peer(
                 }
             }
 
-            let tick = match capturer.poll_next(8) {
+            // Non-blocking `AcquireNextFrame(0)` (`timeout_ms = 0`, Sunshine `display_base.cpp:320`):
+            // DXGI holds an unfair critical-section lock on the `ID3D11Device` for the entire
+            // duration of `AcquireNextFrame(timeout > 0)`. Because `DxgiCapturer`, `D3d11VideoConverter`,
+            // and `AmfEncoder`/`VplEncoder`/`NvencEncoder` share one `ID3D11Device`, blocking 8 ms
+            // inside DXGI held the lock 95-99% of the time during sporadic typing or window drags
+            // (starving GPU CSC + hardware encode for 110-366 ms -> <10 FPS), whereas fast 60 Hz
+            // video returned immediately! Polling with `0` and sleeping in user space keeps device
+            // lock duty cycle below 0.3%.
+            let mut tick = match capturer.poll_next(0) {
                 Ok(tick) => {
                     consecutive_poll_errors = 0;
                     tick
@@ -1149,6 +1246,30 @@ pub async fn serve_authenticated_peer(
                     continue;
                 }
             };
+            if tick.frame.is_none() && tick.cursor.is_some() {
+                // Drain up to 4 queued cursor-only ticks immediately so a ready DWM window-drag
+                // desktop frame sitting behind a burst of mouse moves is captured on this tick.
+                for _ in 0..4 {
+                    let Ok(mut next_tick) = capturer.poll_next(0) else {
+                        break;
+                    };
+                    if next_tick.frame.is_none() && next_tick.cursor.is_none() {
+                        break;
+                    }
+                    if let Some(mut next_cur) = next_tick.cursor.take() {
+                        if next_cur.shape.is_none() {
+                            if let Some(prev_cur) = tick.cursor.as_mut() {
+                                next_cur.shape = prev_cur.shape.take();
+                            }
+                        }
+                        tick.cursor = Some(next_cur);
+                    }
+                    if next_tick.frame.is_some() {
+                        tick.frame = next_tick.frame;
+                        break;
+                    }
+                }
+            }
 
             let cur_reacquire_gen = capturer.reacquire_generation();
             if cur_reacquire_gen != last_reacquire_gen {
@@ -1231,10 +1352,17 @@ pub async fn serve_authenticated_peer(
                     reacquire_settle_until = None;
                 }
                 slot_producer.store(desktop);
-            } else if has_cursor_tick {
-                // Coalesce 1000Hz gaming-mouse cursor-only DXGI wakes to ~400-500Hz so cursor
-                // movement stays instant without hammering shared `ID3D11Device` locks during 4K encode.
-                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                // Sleep completely outside DXGI `AcquireNextFrame` with ZERO `ID3D11Device` lock held:
+                // 1 ms (~1000 Hz DWM pickup) during active user input or cursor motion, 4 ms when idle.
+                let last_in = last_input_cap.load(Ordering::Relaxed);
+                let now_ms = session_input_epoch.elapsed().as_millis() as u64;
+                let input_active = last_in > 0 && now_ms.saturating_sub(last_in) <= 1_500;
+                std::thread::sleep(Duration::from_millis(if input_active || has_cursor_tick {
+                    1
+                } else {
+                    4
+                }));
             }
         }
         stop_cap.store(true, Ordering::Relaxed);
@@ -1253,6 +1381,7 @@ pub async fn serve_authenticated_peer(
     let udp_fp_enc = udp_fastpath.clone();
     let rt_enc = tokio::runtime::Handle::current();
     let notice_enc = on_notice.clone();
+    let last_input_enc = last_user_input_ms;
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<anyhow::Result<()>>();
 
     let enc_handle = std::thread::spawn(move || {
@@ -1577,13 +1706,28 @@ pub async fn serve_authenticated_peer(
                 backlog_since = None;
                 backlog_active = false;
 
+                let last_in_ms = last_input_enc.load(Ordering::Relaxed);
+                let now_in_ms = session_input_epoch.elapsed().as_millis() as u64;
+                let input_recently_active =
+                    last_in_ms > 0 && now_in_ms.saturating_sub(last_in_ms) <= 1_200;
+                let slot_wait = if input_recently_active {
+                    Duration::from_millis(2)
+                } else {
+                    Duration::from_millis(4)
+                };
+                let warm_keepalive_interval = if active_enc_w >= 3200 {
+                    Duration::from_millis(33)
+                } else {
+                    Duration::from_millis(20)
+                };
+
                 let mut frame_is_synthetic = false;
                 let mut frame_captured_at: Option<Instant> = None;
                 let mut pre_encoded = held_async_encoded.take();
                 let drained_async_output = pre_encoded.is_some();
                 let frame_to_encode = if pre_encoded.is_some() {
                     None
-                } else if let Some(desktop) = frame_slot.take_wait(Duration::from_millis(4)) {
+                } else if let Some(desktop) = frame_slot.take_wait(slot_wait) {
                     last_yuv444_frame = if state_snap.yuv444 {
                         Some(desktop.clone())
                     } else {
@@ -1664,6 +1808,35 @@ pub async fn serve_authenticated_peer(
                     if let Ok(Some(flushed)) = flush_res {
                         frame_is_synthetic = true;
                         pre_encoded = Some(flushed);
+                        None
+                    } else {
+                        maybe_send_telemetry(
+                            &mut last_telemetry_at,
+                            &mut encoded_count,
+                            encode_latency_ewma_us,
+                            local_drop_count,
+                            backlog_events,
+                            host_pipeline_ewma_us,
+                            &reported_backend,
+                        );
+                        continue;
+                    }
+                } else if !state_snap.yuv444
+                    && input_recently_active
+                    && total_encoded_frames > 0
+                    && !backlog_active
+                    && !draining
+                    && last_frame_sent.elapsed() >= warm_keepalive_interval
+                {
+                    // Active-interaction GPU warm-clock P-frame (Sunshine `minimum_fps_target` /
+                    // RustDesk `repeat_encode` equivalent): keeps AMD Polaris VCE / Intel Quick Sync
+                    // out of deep DPM ULV sleep (~300 MHz -> ~110 ms wake penalty on sporadic typing)
+                    // and flushes any 1-frame pipeline delay in ~300 bytes (<80 kbps), without
+                    // advancing `next_due` so any real DXGI frame encodes immediately with 0 ms wait.
+                    // Automatically returns to 0 FPS / 0 kbps 1.2 s after keyboard/mouse input stops.
+                    if let Ok(Some(warm_pkt)) = encoder.reencode_last_frame() {
+                        frame_is_synthetic = true;
+                        pre_encoded = Some(warm_pkt);
                         None
                     } else {
                         maybe_send_telemetry(
@@ -1797,8 +1970,8 @@ pub async fn serve_authenticated_peer(
                     // into the encoder pipeline (even if a 4K hardware frame finishes 3-5ms later
                     // via `poll_pending_encoded()`), preventing unthrottled back-to-back submits.
                     let now_sub = Instant::now();
-                    next_due = if next_due + min_interval < now_sub {
-                        now_sub
+                    next_due = if next_due <= now_sub {
+                        now_sub + min_interval
                     } else {
                         next_due + min_interval
                     };

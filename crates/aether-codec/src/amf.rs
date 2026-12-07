@@ -343,12 +343,17 @@ impl AmfEncoder {
 
         match self.codec {
             VideoCodec::Hevc => {
-                // Usage 2 = LOW_LATENCY unlocks High Tier + Level 5.2 (up to 160-240 Mbps) while
-                // LowLatencyInternal=true preserves zero-reorder 1-in-1-out ULL execution.
-                if !try_set_prop(self.encoder, "HevcUsage", AMFVariantStruct::from_i64(2)) {
-                    set_prop(self.encoder, "HevcUsage", AMFVariantStruct::from_i64(1));
+                // Prefer Usage 1 = ULTRA_LOW_LATENCY (matching Sunshine `video.cpp:1165, 1185`):
+                // writes `sps_max_num_reorder_pics = 0` in the HEVC SPS so hardware decoders never
+                // buffer single typed-character frames in DPB waiting for reorder depth.
+                if !try_set_prop(self.encoder, "HevcUsage", AMFVariantStruct::from_i64(1)) {
+                    set_prop(self.encoder, "HevcUsage", AMFVariantStruct::from_i64(2));
                 }
-                set_prop(self.encoder, "HevcQualityPreset", AMFVariantStruct::from_i64(10));
+                let _ = try_set_prop(
+                    self.encoder,
+                    "HevcQualityPreset",
+                    AMFVariantStruct::from_i64(10),
+                );
                 set_prop(self.encoder, "LowLatencyInternal", AMFVariantStruct::from_bool(true));
                 // High Tier (1) + Level 5.2 (156) / 5.1 (153) unlocks >40 Mbps 4K HEVC cleanly.
                 let _ = try_set_prop(self.encoder, "HevcTier", AMFVariantStruct::from_i64(1));
@@ -681,7 +686,7 @@ impl AmfEncoder {
         self.frames_submitted.saturating_sub(self.frames_emitted)
     }
 
-    /// Non-blocking single-packet poll (`QueryTimeout = 0`); does zero FFI calls when `in_flight == 0`.
+    /// Single-packet poll; does zero FFI calls when `in_flight == 0`.
     fn query_one_output(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
         if self.in_flight() == 0 {
             return Ok(None);
@@ -701,6 +706,38 @@ impl AmfEncoder {
         }
     }
 
+    /// Hybrid event + wall-clock deadline harvest: uses native `QueryTimeout = 1` event wakeups on
+    /// modern drivers, and smoothly falls back to micro-yield + 1 ms user-space sleeps on older
+    /// Polaris drivers where `HevcQueryTimeout` is ignored (`QueryOutput` returns in ~1 us).
+    fn poll_until_output(&mut self, budget: Duration) -> Result<Option<(Vec<u8>, bool)>, String> {
+        if self.in_flight() == 0 {
+            return Ok(None);
+        }
+        let start = Instant::now();
+        let deadline = start + budget;
+        loop {
+            let call_t0 = Instant::now();
+            if let Some(pkt) = self.query_one_output()? {
+                return Ok(Some(pkt));
+            }
+            if self.in_flight() == 0 {
+                return Ok(None);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            if now.saturating_duration_since(call_t0) < Duration::from_micros(250) {
+                if now.saturating_duration_since(start) < Duration::from_micros(400) {
+                    std::hint::spin_loop();
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(Duration::from_millis(1).min(deadline - now));
+                }
+            }
+        }
+    }
+
     pub fn encode_dxgi_surface(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -712,12 +749,7 @@ impl AmfEncoder {
         let mut drained_older_pkt = self.query_one_output()?;
 
         if self.in_flight() >= MAX_IN_FLIGHT && drained_older_pkt.is_none() {
-            for _ in 0..12 {
-                if let Some(pkt) = self.query_one_output()? {
-                    drained_older_pkt = Some(pkt);
-                    break;
-                }
-            }
+            drained_older_pkt = self.poll_until_output(Duration::from_millis(14))?;
             if self.in_flight() >= MAX_IN_FLIGHT && drained_older_pkt.is_none() {
                 if self.last_emitted_at.elapsed() >= Duration::from_millis(150) {
                     tracing::warn!(
@@ -838,13 +870,8 @@ impl AmfEncoder {
             // when VCE finishes so both 1080p/2K (~2-4ms) and 4K (~9-15ms) return in the same call
             // (`in_flight == 0`), avoiding 1-frame pipeline lag and concurrent CSC+VCE contention.
             if drained_older_pkt.is_none() {
-                let max_polls = if self.width >= 3200 { 16 } else { 5 };
-                for _ in 0..max_polls {
-                    if let Some(pkt) = self.query_one_output()? {
-                        drained_older_pkt = Some(pkt);
-                        break;
-                    }
-                }
+                let harvest_budget = Duration::from_millis(if self.width >= 3200 { 18 } else { 6 });
+                drained_older_pkt = self.poll_until_output(harvest_budget)?;
             }
 
             if self.frames_submitted % 60 == 1 {
@@ -976,10 +1003,13 @@ impl AmfDecoder {
                 return Err(format!("AMF CreateComponent({} decoder) failed: {rc}", codec.label()));
             }
 
-            // Low-latency decode order without DPB reordering delay.
+            // Per AMD official `VideoDecoderUVD.h`:
+            // - `AMF_VIDEO_DECODER_MODE_LOW_LATENCY = 2` (0-frame DPB delay; `1` is `COMPLIANT`
+            //   with up to 16-frame DPB delay, which froze single typed characters!)
+            // - `AMF_TS_DECODE = 2` (decode-order output; `1` is `AMF_TS_SORT`).
             set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_bool(true));
-            set_prop(decoder, "ReorderMode", AMFVariantStruct::from_i64(1));
-            set_prop(decoder, "TimestampMode", AMFVariantStruct::from_i64(1));
+            set_prop(decoder, "ReorderMode", AMFVariantStruct::from_i64(2));
+            set_prop(decoder, "TimestampMode", AMFVariantStruct::from_i64(2));
             set_prop(decoder, "SurfaceCopy", AMFVariantStruct::from_bool(false));
 
             Ok(Self {

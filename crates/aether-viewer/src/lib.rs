@@ -1544,8 +1544,8 @@ async fn run_viewer_streams(
             })
             .await;
 
-        const SETTLE_QUIET: Duration = Duration::from_millis(20);
-        let mut settle_tick = tokio::time::interval(SETTLE_QUIET);
+        const SETTLE_QUIET: Duration = Duration::from_millis(12);
+        let mut settle_tick = tokio::time::interval(Duration::from_millis(8));
         settle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
@@ -1554,6 +1554,9 @@ async fn run_viewer_streams(
                     let Some(first) = maybe else {
                         break;
                     };
+                    // Ensure any throttled sub-6.5ms UI pointer move is transmitted with an
+                    // earlier sequence number right before a mouse button, wheel, or key edge.
+                    fast_sender.flush_pending_fast();
                     let mut batch = vec![first];
                     while batch.len() < 512 {
                         match input_rx.try_recv() {
@@ -1576,6 +1579,7 @@ async fn run_viewer_streams(
                     }
                 }
                 _ = settle_tick.tick() => {
+                    fast_sender.flush_pending_fast();
                     if let Some((norm_x, norm_y)) = fast_sender.take_unsettled(SETTLE_QUIET) {
                         if let Err(err) = input_sender
                             .send(InputEvent::MouseMove { norm_x, norm_y })

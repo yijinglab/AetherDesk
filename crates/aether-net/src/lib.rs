@@ -2263,6 +2263,10 @@ fn unpack_pos(packed: u32) -> (u16, u16) {
 /// A datagram can be lost and mouse moves are not retransmitted, so the handle also records the
 /// newest position; [`DualPathInputSender`]'s owner polls [`FastMoveSender::take_unsettled`] and
 /// re-sends the final resting position over the reliable path once the pointer has stopped.
+/// Minimum interval (~154 Hz) between outgoing fast-path UDP mouse-move datagrams so 1000 Hz
+/// gaming mice never flood Relay sockets with 1000 PPS while keeping local cursor render at 0 ms.
+const FAST_MOVE_MIN_INTERVAL_US: u64 = 6_500;
+
 #[derive(Clone)]
 pub struct FastMoveSender {
     conn: Connection,
@@ -2271,20 +2275,52 @@ pub struct FastMoveSender {
     latest: Arc<AtomicU64>,
     /// Microseconds since `epoch` of the newest move.
     last_move_us: Arc<AtomicU64>,
+    /// Microseconds since `epoch` of the most recent transmitted UDP move datagram.
+    last_sent_us: Arc<AtomicU64>,
+    /// Newest position transmitted as a fast UDP datagram ([`NO_POS`] = none yet).
+    sent_fast: Arc<AtomicU64>,
     /// Newest position already confirmed through the reliable path ([`NO_POS`] = none yet).
     settled: Arc<AtomicU64>,
     epoch: Instant,
 }
 
 impl FastMoveSender {
-    /// Sends the position immediately. Never blocks and never awaits.
+    /// Records the latest pointer position and transmits a latest-wins datagram at up to ~154 Hz.
+    /// Never blocks and never awaits.
     pub fn send_move(&self, norm_x: u16, norm_y: u16) {
-        self.latest
-            .store(u64::from(pack_pos(norm_x, norm_y)), Ordering::Relaxed);
+        let packed = u64::from(pack_pos(norm_x, norm_y));
+        self.latest.store(packed, Ordering::Relaxed);
         // Any new move invalidates the previous settle, even if the pointer returns to that spot.
         self.settled.store(NO_POS, Ordering::Relaxed);
-        self.last_move_us
-            .store(self.epoch.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let now_us = self.epoch.elapsed().as_micros() as u64;
+        self.last_move_us.store(now_us, Ordering::Relaxed);
+        let prev_sent = self.last_sent_us.load(Ordering::Relaxed);
+        if prev_sent != 0 && now_us.saturating_sub(prev_sent) < FAST_MOVE_MIN_INTERVAL_US {
+            return;
+        }
+        self.last_sent_us.store(now_us, Ordering::Relaxed);
+        self.sent_fast.store(packed, Ordering::Relaxed);
+        let frame = SequencedInputFrame {
+            seq: alloc_input_seq(&self.next_seq),
+            prev_edge_seq: 0,
+            event: InputEvent::MouseMove { norm_x, norm_y },
+        };
+        if let Ok(dgram) = frame.encode_urgent_datagram() {
+            let _ = self.conn.send_datagram(dgram);
+        }
+    }
+
+    /// Immediately flushes any rate-limited trailing move as a fast datagram (called right before
+    /// button/key/wheel edges and on the 8 ms settle timer so clicks always land on exact pixels).
+    pub fn flush_pending_fast(&self) {
+        let latest = self.latest.load(Ordering::Relaxed);
+        if latest == NO_POS || self.sent_fast.load(Ordering::Relaxed) == latest {
+            return;
+        }
+        let now_us = self.epoch.elapsed().as_micros() as u64;
+        self.last_sent_us.store(now_us, Ordering::Relaxed);
+        self.sent_fast.store(latest, Ordering::Relaxed);
+        let (norm_x, norm_y) = unpack_pos(latest as u32);
         let frame = SequencedInputFrame {
             seq: alloc_input_seq(&self.next_seq),
             prev_edge_seq: 0,
@@ -2310,6 +2346,7 @@ impl FastMoveSender {
         if since_move < quiet.as_micros() {
             return None;
         }
+        self.sent_fast.store(latest, Ordering::Relaxed);
         self.settled.store(latest, Ordering::Relaxed);
         Some(unpack_pos(latest as u32))
     }
@@ -2441,6 +2478,8 @@ impl DualPathInputSender {
             next_seq: self.next_seq.clone(),
             latest: Arc::new(AtomicU64::new(NO_POS)),
             last_move_us: Arc::new(AtomicU64::new(0)),
+            last_sent_us: Arc::new(AtomicU64::new(0)),
+            sent_fast: Arc::new(AtomicU64::new(NO_POS)),
             settled: Arc::new(AtomicU64::new(NO_POS)),
             epoch: Instant::now(),
         }
