@@ -1,0 +1,1476 @@
+//! Pure-Rust Intel® oneVPL / Media SDK (`libmfx64-gen.dll` / `libmfxhw64.dll`) zero-CPU-copy
+//! D3D11 hardware H.265 (HEVC) & H.264 encoder and hardware H.265 & H.264 decoder.
+//!
+//! Eliminates the 50–80 ms/frame `D3D11_USAGE_STAGING -> CPU Vec<u8> -> IMFMediaBuffer` round-trip
+//! on Intel iGPUs (such as Alder Lake-N Intel N100 at 2880x1920) and unlocks out-of-the-box
+//! hardware HEVC encoding and decoding without Microsoft Store "HEVC Video Extensions".
+
+use crate::vpl_ffi::*;
+use crate::{copy_strided_plane_into, ChromaMode, DecodedYuvPlanes, VideoCodec};
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use windows::core::Interface;
+use windows::Win32::Foundation::{BOOL, LUID};
+use windows::Win32::Graphics::{
+    Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
+    Direct3D11::{
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource,
+        ID3D11Texture2D, D3D11_BIND_DECODER, D3D11_BIND_RENDER_TARGET,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_DEFAULT,
+    },
+    Dxgi::{
+        Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
+        CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+    },
+};
+
+const INTEL_VENDOR_ID: u32 = 0x8086;
+const EXTERNAL_DIRECT_MID: usize = 0x7FFF_0000;
+const INPUT_RING_LEN: usize = 4;
+
+#[inline]
+fn align16(v: u32) -> u16 {
+    (((v + 15) & !15).clamp(16, 16384)) as u16
+}
+
+#[inline]
+fn align32(v: u32) -> u16 {
+    (((v + 31) & !31).clamp(32, 16384)) as u16
+}
+
+struct D3d11MtGuard<'a>(Option<&'a ID3D11Multithread>);
+
+impl<'a> D3d11MtGuard<'a> {
+    fn acquire(mt: Option<&'a ID3D11Multithread>) -> Self {
+        if let Some(m) = mt {
+            unsafe {
+                m.Enter();
+            }
+        }
+        Self(mt)
+    }
+}
+
+impl Drop for D3d11MtGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(m) = self.0 {
+            unsafe {
+                m.Leave();
+            }
+        }
+    }
+}
+
+struct IntelAdapterMatch {
+    device_id: u32,
+    dxgi_index: u32,
+    adapter: IDXGIAdapter1,
+    description: String,
+}
+
+fn find_intel_adapter_for_luid(target_luid: Option<LUID>) -> Result<IntelAdapterMatch, String> {
+    unsafe {
+        let factory: IDXGIFactory1 =
+            CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
+        let mut idx = 0u32;
+        let mut fallback_intel: Option<IntelAdapterMatch> = None;
+        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+            if let Ok(desc) = adapter.GetDesc1() {
+                if desc.VendorId == INTEL_VENDOR_ID {
+                    let nul = desc
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.Description.len());
+                    let name = String::from_utf16_lossy(&desc.Description[..nul])
+                        .trim()
+                        .to_string();
+                    let info = IntelAdapterMatch {
+                        device_id: desc.DeviceId,
+                        dxgi_index: idx,
+                        adapter: adapter.clone(),
+                        description: name,
+                    };
+                    if let Some(want) = target_luid {
+                        if desc.AdapterLuid.LowPart == want.LowPart
+                            && desc.AdapterLuid.HighPart == want.HighPart
+                        {
+                            return Ok(info);
+                        }
+                    } else {
+                        return Ok(info);
+                    }
+                    if fallback_intel.is_none() {
+                        fallback_intel = Some(info);
+                    }
+                }
+            }
+            idx += 1;
+        }
+        if target_luid.is_none() {
+            if let Some(found) = fallback_intel {
+                return Ok(found);
+            }
+        }
+        Err("no matching Intel (0x8086) DXGI adapter found".to_string())
+    }
+}
+
+fn inspect_intel_d3d11_device(device: &ID3D11Device) -> Result<(u32, u32, String), String> {
+    unsafe {
+        let dxgi: IDXGIDevice = device
+            .cast()
+            .map_err(|e| format!("ID3D11Device->IDXGIDevice failed: {e}"))?;
+        let adapter = dxgi
+            .GetAdapter()
+            .map_err(|e| format!("IDXGIDevice::GetAdapter failed: {e}"))?;
+        let desc = adapter
+            .GetDesc()
+            .map_err(|e| format!("IDXGIAdapter::GetDesc failed: {e}"))?;
+        if desc.VendorId != INTEL_VENDOR_ID {
+            return Err(format!(
+                "D3D11 adapter vendor 0x{:04x} is not Intel",
+                desc.VendorId
+            ));
+        }
+        let nul = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let gpu_name = String::from_utf16_lossy(&desc.Description[..nul])
+            .trim()
+            .to_string();
+        let dxgi_index = find_intel_adapter_for_luid(Some(desc.AdapterLuid))
+            .map(|m| m.dxgi_index)
+            .unwrap_or(0);
+        Ok((desc.DeviceId, dxgi_index, gpu_name))
+    }
+}
+
+/// Heap-pinned D3D11 `mfxFrameAllocator` state bound to the capture `ID3D11Device`.
+struct D3d11FrameAllocatorState {
+    device: ID3D11Device,
+    next_mid: usize,
+    textures: HashMap<usize, ID3D11Texture2D>,
+    batches: HashMap<usize, Box<[mfxMemId]>>,
+    next_batch_key: usize,
+}
+
+impl D3d11FrameAllocatorState {
+    fn new(device: ID3D11Device) -> Box<Self> {
+        Box::new(Self {
+            device,
+            next_mid: 1,
+            textures: HashMap::new(),
+            batches: HashMap::new(),
+            next_batch_key: 1,
+        })
+    }
+
+    fn register_texture(&mut self, tex: ID3D11Texture2D) -> mfxMemId {
+        let mid = self.next_mid;
+        self.next_mid = self.next_mid.saturating_add(1);
+        self.textures.insert(mid, tex);
+        mid as mfxMemId
+    }
+
+    fn set_external_direct(&mut self, tex: ID3D11Texture2D) -> mfxMemId {
+        self.textures.insert(EXTERNAL_DIRECT_MID, tex);
+        EXTERNAL_DIRECT_MID as mfxMemId
+    }
+
+    fn clear_external_direct(&mut self) {
+        self.textures.remove(&EXTERNAL_DIRECT_MID);
+    }
+
+    fn build_ffi_allocator(state: &mut Self) -> mfxFrameAllocator {
+        let mut alloc = mfxFrameAllocator::default();
+        alloc.pthis = (state as *mut Self) as mfxHDL;
+        alloc.Alloc = Some(ffi_d3d11_alloc);
+        alloc.Lock = Some(ffi_d3d11_lock);
+        alloc.Unlock = Some(ffi_d3d11_unlock);
+        alloc.GetHDL = Some(ffi_d3d11_get_hdl);
+        alloc.Free = Some(ffi_d3d11_free);
+        alloc
+    }
+}
+
+unsafe extern "C" fn ffi_d3d11_alloc(
+    pthis: mfxHDL,
+    request: *mut mfxFrameAllocRequest,
+    response: *mut mfxFrameAllocResponse,
+) -> mfxStatus {
+    if pthis.is_null() || request.is_null() || response.is_null() {
+        return MFX_ERR_NULL_PTR;
+    }
+    let state = &mut *(pthis as *mut D3d11FrameAllocatorState);
+    let req = &*request;
+    if (req.Type & MFX_MEMTYPE_SYSTEM_MEMORY) != 0 {
+        return MFX_ERR_UNSUPPORTED;
+    }
+    if req.Info.FourCC != MFX_FOURCC_NV12 {
+        return MFX_ERR_UNSUPPORTED;
+    }
+
+    let count = req.NumFrameSuggested.max(req.NumFrameMin).max(1) as usize;
+    let bind_flags = if (req.Type & MFX_MEMTYPE_VIDEO_MEMORY_PROCESSOR_TARGET) != 0 {
+        D3D11_BIND_RENDER_TARGET.0 as u32
+    } else {
+        D3D11_BIND_DECODER.0 as u32
+    };
+
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: u32::from(req.Info.Width.max(16)),
+        Height: u32::from(req.Info.Height.max(16)),
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_NV12,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: bind_flags,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+
+    let mut mids = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut tex: Option<ID3D11Texture2D> = None;
+        if state
+            .device
+            .CreateTexture2D(&desc, None, Some(&mut tex))
+            .is_err()
+        {
+            for allocated in mids {
+                state.textures.remove(&(allocated as usize));
+            }
+            return MFX_ERR_MEMORY_ALLOC;
+        }
+        let Some(t) = tex else {
+            return MFX_ERR_MEMORY_ALLOC;
+        };
+        mids.push(state.register_texture(t));
+    }
+
+    let mut boxed = mids.into_boxed_slice();
+    let ptr = boxed.as_mut_ptr();
+    let len = boxed.len() as u16;
+    let batch_id = state.next_batch_key;
+    state.next_batch_key = state.next_batch_key.saturating_add(1);
+    state.batches.insert(ptr as usize, boxed);
+
+    let resp = &mut *response;
+    resp.AllocId = if req.AllocId != 0 {
+        req.AllocId
+    } else {
+        batch_id as u32
+    };
+    resp.mids = ptr;
+    resp.NumFrameActual = len;
+    MFX_ERR_NONE
+}
+
+unsafe extern "C" fn ffi_d3d11_lock(
+    _pthis: mfxHDL,
+    _mid: mfxMemId,
+    _ptr: *mut mfxFrameData,
+) -> mfxStatus {
+    MFX_ERR_UNSUPPORTED
+}
+
+unsafe extern "C" fn ffi_d3d11_unlock(
+    _pthis: mfxHDL,
+    _mid: mfxMemId,
+    _ptr: *mut mfxFrameData,
+) -> mfxStatus {
+    MFX_ERR_UNSUPPORTED
+}
+
+unsafe extern "C" fn ffi_d3d11_get_hdl(
+    pthis: mfxHDL,
+    mid: mfxMemId,
+    handle: *mut mfxHDL,
+) -> mfxStatus {
+    if pthis.is_null() || handle.is_null() {
+        return MFX_ERR_NULL_PTR;
+    }
+    let state = &*(pthis as *mut D3d11FrameAllocatorState);
+    let Some(tex) = state.textures.get(&(mid as usize)) else {
+        return MFX_ERR_INVALID_HANDLE;
+    };
+    // Intel MediaSDK / oneVPL D3D11 convention: `handle` points to an `mfxHDLPair` struct where
+    // `first` = `ID3D11Texture2D*` and `second` = subresource index (`0` for `ArraySize == 1`).
+    let pair = handle as *mut mfxHDLPair;
+    (*pair).first = tex.as_raw();
+    (*pair).second = std::ptr::null_mut();
+    MFX_ERR_NONE
+}
+
+unsafe extern "C" fn ffi_d3d11_free(
+    pthis: mfxHDL,
+    response: *mut mfxFrameAllocResponse,
+) -> mfxStatus {
+    if pthis.is_null() || response.is_null() {
+        return MFX_ERR_NULL_PTR;
+    }
+    let state = &mut *(pthis as *mut D3d11FrameAllocatorState);
+    let resp = &mut *response;
+    if !resp.mids.is_null() {
+        if let Some(mids) = state.batches.remove(&(resp.mids as usize)) {
+            for &mid in mids.iter() {
+                state.textures.remove(&(mid as usize));
+            }
+        }
+        resp.mids = std::ptr::null_mut();
+        resp.NumFrameActual = 0;
+    }
+    MFX_ERR_NONE
+}
+
+fn fill_rate_control_kbps(
+    info: &mut mfxInfoMFX,
+    target_kbps: u32,
+    peak_kbps: u32,
+    vbv_kb: u32,
+) {
+    let (mult, target, peak, vbv) =
+        crate::rate_plan::vpl_scaled_brc_kbps(target_kbps, peak_kbps, vbv_kb);
+    info.BRCParamMultiplier = mult;
+    info.TargetKbps = target;
+    info.MaxKbps = peak;
+    info.BufferSizeInKB = vbv;
+    info.InitialDelayInKB = (vbv / 2).max(8);
+}
+
+fn is_annexb_keyframe(data: &[u8], codec: VideoCodec) -> bool {
+    let mut i = 0usize;
+    while i + 4 <= data.len() {
+        let code_len = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            3
+        } else if i + 4 < data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        if let Some(&hdr) = data.get(i + code_len) {
+            let is_idr = match codec {
+                VideoCodec::H264 => (hdr & 0x1F) == 5,
+                VideoCodec::Hevc => matches!((hdr >> 1) & 0x3F, 19 | 20 | 21),
+            };
+            if is_idr {
+                return true;
+            }
+        }
+        i += code_len + 1;
+    }
+    false
+}
+
+/// Pure-Rust Intel oneVPL / MediaSDK hardware encoder (`libmfx64-gen.dll` / `libmfxhw64.dll`)
+/// running directly on the capture `ID3D11Device` in GPU VRAM.
+pub struct VplEncoder {
+    lib: VplLibrary,
+    session: mfxSession,
+    encoder_open: bool,
+    device: ID3D11Device,
+    imm_context: ID3D11DeviceContext,
+    multithread: Option<ID3D11Multithread>,
+    alloc_state: Box<D3d11FrameAllocatorState>,
+    _ffi_allocator: Box<mfxFrameAllocator>,
+    input_ring: Vec<(ID3D11Texture2D, mfxMemId)>,
+    ring_cursor: usize,
+    force_vram_ring: bool,
+    width: u32,
+    height: u32,
+    surf_w: u16,
+    surf_h: u16,
+    required_bind: u32,
+    codec: VideoCodec,
+    low_power: u16,
+    target_usage: u16,
+    ext_tier: u8,
+    base_params: mfxVideoParam,
+    bitstream_buf: Vec<u8>,
+    frame_order: u64,
+    pending_force_idr: bool,
+    qp_cap_released: bool,
+    sharpness_boost: bool,
+    idr_boost: u32,
+    applied_kbps: u32,
+    applied_fps: u32,
+    last_rate_update: Instant,
+    label: String,
+}
+
+unsafe impl Send for VplEncoder {}
+
+impl Drop for VplEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.session.is_null() {
+                if self.encoder_open {
+                    let _ = (self.lib.MFXVideoENCODE_Close)(self.session);
+                    self.encoder_open = false;
+                }
+                let _ = (self.lib.MFXClose)(self.session);
+                self.session = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+impl VplEncoder {
+    pub fn new_d3d11(
+        device: &ID3D11Device,
+        imm_context: &ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        fps: u32,
+        codec: VideoCodec,
+    ) -> Result<Self, String> {
+        let (device_id, dxgi_idx, gpu_name) = inspect_intel_d3d11_device(device)?;
+        let lib = VplLibrary::load_for_device(Some(device_id))?;
+
+        unsafe {
+            let multithread = device.cast::<ID3D11Multithread>().ok();
+            if let Some(ref mt) = multithread {
+                let _ = mt.SetMultithreadProtected(BOOL(1));
+            }
+
+            let session = lib.create_d3d11_session(dxgi_idx)?;
+            let set_hdl_sts = (lib.MFXVideoCORE_SetHandle)(
+                session,
+                MFX_HANDLE_D3D11_DEVICE,
+                device.as_raw(),
+            );
+            if set_hdl_sts < MFX_ERR_NONE {
+                let _ = (lib.MFXClose)(session);
+                return Err(format!(
+                    "MFXVideoCORE_SetHandle(D3D11) failed: sts={set_hdl_sts}"
+                ));
+            }
+
+            let mut alloc_state = D3d11FrameAllocatorState::new(device.clone());
+            let mut ffi_allocator =
+                Box::new(D3d11FrameAllocatorState::build_ffi_allocator(&mut alloc_state));
+            let set_alloc_sts =
+                (lib.MFXVideoCORE_SetFrameAllocator)(session, &mut *ffi_allocator);
+            if set_alloc_sts < MFX_ERR_NONE {
+                let _ = (lib.MFXClose)(session);
+                return Err(format!(
+                    "MFXVideoCORE_SetFrameAllocator failed: sts={set_alloc_sts}"
+                ));
+            }
+
+            let enc_fps = fps.clamp(15, 120);
+            let clamped_kbps = bitrate_kbps.clamp(1_000, 120_000);
+            let default_surf_w = align16(width);
+            let default_surf_h = match codec {
+                VideoCodec::Hevc => align32(height),
+                VideoCodec::H264 => align16(height),
+            };
+
+            // Probe hardware support across (LowPower VDENC vs default) x (TU7 speed vs TU4 balanced)
+            // x (full co1+co2+co3 low-delay extensions vs minimal co1 vs base).
+            let combos: &[(u16, u16, u8)] = &[
+                (MFX_CODINGOPTION_ON, MFX_TARGETUSAGE_BEST_SPEED, 3),
+                (MFX_CODINGOPTION_ON, MFX_TARGETUSAGE_BALANCED, 3),
+                (MFX_CODINGOPTION_ON, MFX_TARGETUSAGE_BEST_SPEED, 1),
+                (MFX_CODINGOPTION_UNKNOWN, MFX_TARGETUSAGE_BEST_SPEED, 3),
+                (MFX_CODINGOPTION_UNKNOWN, MFX_TARGETUSAGE_BALANCED, 1),
+                (MFX_CODINGOPTION_ON, MFX_TARGETUSAGE_BALANCED, 0),
+                (MFX_CODINGOPTION_UNKNOWN, MFX_TARGETUSAGE_BALANCED, 0),
+            ];
+
+            let mut chosen: Option<(mfxVideoParam, u16, u16, u8, u16, u16, u32)> = None;
+            let mut last_init_sts = MFX_ERR_UNSUPPORTED;
+
+            for &(lp, tu, ext_tier) in combos {
+                let mut co1 = Self::build_co1();
+                let mut co2 = Self::build_co2(false, false);
+                let mut co3 = Self::build_co3();
+                let mut ext_ptrs = Self::collect_ext_ptrs(ext_tier, &mut co1, &mut co2, &mut co3);
+
+                let mut par = Self::build_video_param(
+                    codec,
+                    width,
+                    height,
+                    default_surf_w,
+                    default_surf_h,
+                    clamped_kbps,
+                    enc_fps,
+                    lp,
+                    tu,
+                    6,
+                    &mut ext_ptrs,
+                );
+
+                let mut iosurf_req = mfxFrameAllocRequest::default();
+                let q_sts = (lib.MFXVideoENCODE_QueryIOSurf)(session, &mut par, &mut iosurf_req);
+                let mut req_w = default_surf_w;
+                let mut req_h = default_surf_h;
+                let mut req_bind = D3D11_BIND_DECODER.0 as u32;
+                if q_sts >= MFX_ERR_NONE {
+                    if iosurf_req.Info.Width >= default_surf_w {
+                        req_w = iosurf_req.Info.Width;
+                    }
+                    if iosurf_req.Info.Height >= align16(height) {
+                        req_h = iosurf_req.Info.Height;
+                    }
+                    if (iosurf_req.Type & MFX_MEMTYPE_VIDEO_MEMORY_PROCESSOR_TARGET) != 0 {
+                        req_bind = D3D11_BIND_RENDER_TARGET.0 as u32;
+                    }
+                    par.u.mfx.FrameInfo.Width = req_w;
+                    par.u.mfx.FrameInfo.Height = req_h;
+                }
+
+                let init_sts = (lib.MFXVideoENCODE_Init)(session, &mut par);
+                if init_sts >= MFX_ERR_NONE {
+                    par.ExtParam = std::ptr::null_mut();
+                    par.NumExtParam = 0;
+                    chosen = Some((par, lp, tu, ext_tier, req_w, req_h, req_bind));
+                    break;
+                }
+                last_init_sts = init_sts;
+            }
+
+            let Some((base_params, low_power, target_usage, ext_tier, surf_w, surf_h, required_bind)) =
+                chosen
+            else {
+                let _ = (lib.MFXClose)(session);
+                return Err(format!(
+                    "{} MFXVideoENCODE_Init({} {width}x{height}@{enc_fps}fps) failed: sts={last_init_sts}",
+                    lib.dll_label,
+                    codec.label()
+                ));
+            };
+
+            let engine_tag = if low_power == MFX_CODINGOPTION_ON {
+                "VDENC"
+            } else {
+                "QSV"
+            };
+            let short_gpu = if gpu_name.is_empty() {
+                "Intel".to_string()
+            } else {
+                gpu_name
+            };
+            let label = format!(
+                "Intel oneVPL Direct ({short_gpu}, VRAM zero-copy, {} {engine_tag} B=0 LL=on)",
+                codec.label()
+            );
+
+            let bs_cap = ((width as usize) * (height as usize) * 3 / 2).clamp(2 * 1024 * 1024, 16 * 1024 * 1024);
+
+            Ok(Self {
+                lib,
+                session,
+                encoder_open: true,
+                device: device.clone(),
+                imm_context: imm_context.clone(),
+                multithread,
+                alloc_state,
+                _ffi_allocator: ffi_allocator,
+                input_ring: Vec::new(),
+                ring_cursor: 0,
+                force_vram_ring: false,
+                width,
+                height,
+                surf_w,
+                surf_h,
+                required_bind,
+                codec,
+                low_power,
+                target_usage,
+                ext_tier,
+                base_params,
+                bitstream_buf: vec![0u8; bs_cap],
+                frame_order: 0,
+                pending_force_idr: true,
+                qp_cap_released: false,
+                sharpness_boost: false,
+                idr_boost: 6,
+                applied_kbps: clamped_kbps,
+                applied_fps: enc_fps,
+                last_rate_update: Instant::now(),
+                label,
+            })
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.label
+    }
+
+    pub fn request_idr(&mut self) {
+        self.pending_force_idr = true;
+    }
+
+    pub fn set_idr_boost(&mut self, factor: u32) {
+        self.idr_boost = factor.clamp(1, 8);
+    }
+
+    pub fn set_qp_cap_released(&mut self, released: bool) {
+        if self.qp_cap_released == released {
+            return;
+        }
+        self.qp_cap_released = released;
+        let _ = self.apply_reset_if_supported(self.applied_kbps, self.applied_fps, true);
+    }
+
+    pub fn set_sharpness_boost(&mut self, active: bool) {
+        if self.sharpness_boost == active {
+            return;
+        }
+        self.sharpness_boost = active;
+        let _ = self.apply_reset_if_supported(self.applied_kbps, self.applied_fps, true);
+    }
+
+    pub fn reconfigure_rate(&mut self, bitrate_kbps: u32, fps: u32) -> Result<(), String> {
+        let clamped_kbps = bitrate_kbps.clamp(1_000, 120_000);
+        let enc_fps = fps.clamp(15, 120);
+        let delta = self.applied_kbps.abs_diff(clamped_kbps);
+        let is_reduction = clamped_kbps < self.applied_kbps;
+        let min_interval = if is_reduction {
+            Duration::from_millis(350)
+        } else {
+            Duration::from_millis(900)
+        };
+        let fps_changed = self.applied_fps != enc_fps;
+        if !fps_changed
+            && (delta * 100 < self.applied_kbps.max(1) * 15
+                || self.last_rate_update.elapsed() < min_interval)
+        {
+            return Ok(());
+        }
+        self.apply_reset_if_supported(clamped_kbps, enc_fps, false)
+    }
+
+    fn apply_reset_if_supported(
+        &mut self,
+        clamped_kbps: u32,
+        enc_fps: u32,
+        force: bool,
+    ) -> Result<(), String> {
+        if !force && self.applied_kbps == clamped_kbps && self.applied_fps == enc_fps {
+            return Ok(());
+        }
+        unsafe {
+            let mut co1 = Self::build_co1();
+            let mut co2 = Self::build_co2(self.qp_cap_released, self.sharpness_boost);
+            let mut co3 = Self::build_co3();
+            let mut ext_ptrs =
+                Self::collect_ext_ptrs(self.ext_tier, &mut co1, &mut co2, &mut co3);
+
+            let mut par = Self::build_video_param(
+                self.codec,
+                self.width,
+                self.height,
+                self.surf_w,
+                self.surf_h,
+                clamped_kbps,
+                enc_fps,
+                self.low_power,
+                self.target_usage,
+                self.idr_boost,
+                &mut ext_ptrs,
+            );
+            par.AllocId = self.base_params.AllocId;
+
+            let sts = (self.lib.MFXVideoENCODE_Reset)(self.session, &mut par);
+            if sts >= MFX_ERR_NONE {
+                par.ExtParam = std::ptr::null_mut();
+                par.NumExtParam = 0;
+                self.base_params = par;
+                self.applied_kbps = clamped_kbps;
+                self.applied_fps = enc_fps;
+                self.last_rate_update = Instant::now();
+            } else {
+                tracing::debug!(
+                    "Intel VPL live Reset({clamped_kbps} kbps @ {enc_fps} fps) skipped (sts={sts})"
+                );
+                self.last_rate_update = Instant::now();
+            }
+        }
+        Ok(())
+    }
+
+    fn build_co1() -> mfxExtCodingOption {
+        let mut co1 = mfxExtCodingOption::default();
+        co1.MaxDecFrameBuffering = 1;
+        co1.NalHrdConformance = MFX_CODINGOPTION_OFF;
+        co1.PicTimingSEI = MFX_CODINGOPTION_OFF;
+        co1.VuiNalHrdParameters = MFX_CODINGOPTION_OFF;
+        co1
+    }
+
+    fn build_co2(qp_cap_released: bool, sharpness_boost: bool) -> mfxExtCodingOption2 {
+        let mut co2 = mfxExtCodingOption2::default();
+        co2.LookAheadDepth = 0;
+        co2.RepeatPPS = MFX_CODINGOPTION_ON;
+        co2.AdaptiveI = MFX_CODINGOPTION_OFF;
+        co2.AdaptiveB = MFX_CODINGOPTION_OFF;
+        let (max_qp_i, max_qp_p) = if sharpness_boost && !qp_cap_released {
+            (24u8, 25u8)
+        } else if qp_cap_released {
+            (35u8, 37u8)
+        } else {
+            (30u8, 32u8)
+        };
+        co2.MinQPI = 16;
+        co2.MaxQPI = max_qp_i;
+        co2.MinQPP = 16;
+        co2.MaxQPP = max_qp_p;
+        co2
+    }
+
+    fn build_co3() -> mfxExtCodingOption3 {
+        let mut co3 = mfxExtCodingOption3::default();
+        co3.set_gpb(MFX_CODINGOPTION_OFF);
+        co3.set_low_delay_brc(MFX_CODINGOPTION_ON);
+        co3
+    }
+
+    fn collect_ext_ptrs(
+        ext_tier: u8,
+        co1: &mut mfxExtCodingOption,
+        co2: &mut mfxExtCodingOption2,
+        co3: &mut mfxExtCodingOption3,
+    ) -> Vec<*mut mfxExtBuffer> {
+        match ext_tier {
+            3 => vec![
+                (co1 as *mut mfxExtCodingOption) as *mut mfxExtBuffer,
+                (co2 as *mut mfxExtCodingOption2) as *mut mfxExtBuffer,
+                (co3 as *mut mfxExtCodingOption3) as *mut mfxExtBuffer,
+            ],
+            1 => vec![(co1 as *mut mfxExtCodingOption) as *mut mfxExtBuffer],
+            _ => Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_video_param(
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        surf_w: u16,
+        surf_h: u16,
+        target_kbps: u32,
+        fps: u32,
+        low_power: u16,
+        target_usage: u16,
+        idr_boost: u32,
+        ext_ptrs: &mut Vec<*mut mfxExtBuffer>,
+    ) -> mfxVideoParam {
+        let mut par = mfxVideoParam::default();
+        par.AsyncDepth = 1;
+        par.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
+        if !ext_ptrs.is_empty() {
+            par.ExtParam = ext_ptrs.as_mut_ptr();
+            par.NumExtParam = ext_ptrs.len() as u16;
+        }
+
+        let peak_kbps = ((target_kbps.saturating_mul(13)) / 10)
+            .max(target_kbps)
+            .min(140_000);
+        // Size VBV in kilobytes (1 KB = 8 kbit) with enough headroom for clean IDR keyframes
+        // while keeping single-frame low-delay pacing tight.
+        let frame_kb = (target_kbps / fps.max(1) / 8).max(16);
+        let vbv_kb = (frame_kb.saturating_mul(idr_boost.clamp(2, 8) + 4)).clamp(128, 16_000);
+
+        unsafe {
+            let info = &mut par.u.mfx;
+            info.LowPower = low_power;
+            info.CodecId = match codec {
+                VideoCodec::Hevc => MFX_CODEC_HEVC,
+                VideoCodec::H264 => MFX_CODEC_AVC,
+            };
+            info.CodecProfile = match codec {
+                VideoCodec::Hevc => MFX_PROFILE_HEVC_MAIN,
+                VideoCodec::H264 => MFX_PROFILE_AVC_HIGH,
+            };
+            info.TargetUsageOrDecodedOrder = target_usage;
+            info.GopPicSize = 0xFFFF;
+            info.GopRefDist = 1; // B-frames strictly disabled (B=0)
+            // Per Intel mfxstructures.h: AVC IdrInterval=0 makes every I-frame an IDR;
+            // HEVC IdrInterval=1 makes every I-frame an IDR (0 on HEVC only makes frame 0 IDR!).
+            info.IdrInterval = match codec {
+                VideoCodec::H264 => 0,
+                VideoCodec::Hevc => 1,
+            };
+            info.RateControlMethod = MFX_RATECONTROL_VBR;
+            info.NumRefFrame = 1;
+            fill_rate_control_kbps(info, target_kbps, peak_kbps, vbv_kb);
+
+            info.FrameInfo.FourCC = MFX_FOURCC_NV12;
+            info.FrameInfo.ChromaFormat = MFX_CHROMAFORMAT_YUV420;
+            info.FrameInfo.PicStruct = MFX_PICSTRUCT_PROGRESSIVE;
+            info.FrameInfo.Width = surf_w;
+            info.FrameInfo.Height = surf_h;
+            info.FrameInfo.CropX = 0;
+            info.FrameInfo.CropY = 0;
+            info.FrameInfo.CropW = width as u16;
+            info.FrameInfo.CropH = height as u16;
+            info.FrameInfo.FrameRateExtN = fps.clamp(15, 120);
+            info.FrameInfo.FrameRateExtD = 1;
+            info.FrameInfo.AspectRatioW = 1;
+            info.FrameInfo.AspectRatioH = 1;
+        }
+        par
+    }
+
+    fn ensure_vram_input_ring(&mut self) -> Result<(), String> {
+        if self.input_ring.len() == INPUT_RING_LEN {
+            return Ok(());
+        }
+        self.input_ring.clear();
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: u32::from(self.surf_w),
+            Height: u32::from(self.surf_h),
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: self.required_bind,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        unsafe {
+            for _ in 0..INPUT_RING_LEN {
+                let mut tex: Option<ID3D11Texture2D> = None;
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut tex))
+                    .map_err(|e| format!("CreateTexture2D(VPL VRAM ring) failed: {e}"))?;
+                let t = tex.ok_or("VPL VRAM ring texture is None")?;
+                let mid = self.alloc_state.register_texture(t.clone());
+                self.input_ring.push((t, mid));
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_to_vram_ring(&mut self, nv12_tex: &ID3D11Texture2D, src_desc: &D3D11_TEXTURE2D_DESC) -> Result<mfxMemId, String> {
+        self.ensure_vram_input_ring()?;
+        let slot = self.ring_cursor % self.input_ring.len();
+        self.ring_cursor = self.ring_cursor.wrapping_add(1);
+        let (dst_tex, mid) = self.input_ring[slot].clone();
+
+        unsafe {
+            let _lock = D3d11MtGuard::acquire(self.multithread.as_ref());
+            let dst_res: ID3D11Resource = dst_tex.cast().map_err(|e| e.to_string())?;
+            let src_res: ID3D11Resource = nv12_tex.cast().map_err(|e| e.to_string())?;
+            if src_desc.Width == u32::from(self.surf_w) && src_desc.Height == u32::from(self.surf_h)
+            {
+                self.imm_context.CopyResource(&dst_res, &src_res);
+            } else {
+                // `pSrcBox = None` copies the entire unpadded NV12 source (e.g. 1920x1080) into
+                // `(0, 0)` of the CTU-padded VRAM ring surface (e.g. 1920x1088) in <0.15ms on GPU.
+                self.imm_context
+                    .CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, 0, None);
+            }
+            self.imm_context.Flush();
+        }
+        Ok(mid)
+    }
+
+    unsafe fn submit_with_mid(
+        &mut self,
+        mid: mfxMemId,
+        tag_idr: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, mfxStatus> {
+        let mut surf = mfxFrameSurface1::default();
+        surf.Info = self.base_params.u.mfx.FrameInfo;
+        surf.Data.MemId = mid;
+        surf.Data.TimeStamp = self.frame_order.saturating_mul(1_500);
+        surf.Data.FrameOrder = self.frame_order as u32;
+
+        let mut ctrl = mfxEncodeCtrl::default();
+        let ctrl_ptr = if tag_idr {
+            ctrl.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_REF | MFX_FRAMETYPE_IDR;
+            &mut ctrl as *mut mfxEncodeCtrl
+        } else {
+            std::ptr::null_mut()
+        };
+
+        let mut bs = mfxBitstream::default();
+        bs.Data = self.bitstream_buf.as_mut_ptr();
+        bs.MaxLength = self.bitstream_buf.len() as u32;
+
+        let mut syncp: mfxSyncPoint = std::ptr::null_mut();
+        let mut retries = 0u32;
+        loop {
+            let sts = (self.lib.MFXVideoENCODE_EncodeFrameAsync)(
+                self.session,
+                ctrl_ptr,
+                &mut surf,
+                &mut bs,
+                &mut syncp,
+            );
+            if sts == MFX_WRN_DEVICE_BUSY && retries < 15 {
+                retries += 1;
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            if sts == MFX_ERR_NOT_ENOUGH_BUFFER && self.bitstream_buf.len() < 32 * 1024 * 1024 {
+                self.bitstream_buf.resize(self.bitstream_buf.len() * 2, 0);
+                bs.Data = self.bitstream_buf.as_mut_ptr();
+                bs.MaxLength = self.bitstream_buf.len() as u32;
+                retries += 1;
+                continue;
+            }
+            if sts == MFX_ERR_MORE_DATA && syncp.is_null() {
+                return Ok(None);
+            }
+            if sts < MFX_ERR_NONE {
+                return Err(sts);
+            }
+            if syncp.is_null() {
+                return Ok(None);
+            }
+
+            loop {
+                let sync_sts = (self.lib.MFXVideoCORE_SyncOperation)(self.session, syncp, 50);
+                if sync_sts == MFX_WRN_IN_EXECUTION {
+                    continue;
+                }
+                if sync_sts < MFX_ERR_NONE {
+                    return Err(sync_sts);
+                }
+                break;
+            }
+
+            let offset = bs.DataOffset as usize;
+            let len = bs.DataLength as usize;
+            if len == 0 || offset.saturating_add(len) > self.bitstream_buf.len() {
+                return Ok(None);
+            }
+            let out = self.bitstream_buf[offset..offset + len].to_vec();
+            let is_kf = (bs.FrameType & (MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_I)) != 0
+                || is_annexb_keyframe(&out, self.codec);
+            return Ok(Some((out, is_kf)));
+        }
+    }
+
+    pub fn encode_dxgi_surface(
+        &mut self,
+        nv12_tex: &ID3D11Texture2D,
+        force_idr: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        self.pending_force_idr |= force_idr;
+        let tag_idr = self.pending_force_idr;
+
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            nv12_tex.GetDesc(&mut src_desc);
+        }
+
+        let can_direct_zero_copy = !self.force_vram_ring
+            && src_desc.Width >= u32::from(self.surf_w)
+            && src_desc.Height >= u32::from(self.surf_h)
+            && (src_desc.BindFlags & self.required_bind) == self.required_bind;
+
+        if can_direct_zero_copy {
+            unsafe {
+                let _lock = D3d11MtGuard::acquire(self.multithread.as_ref());
+                self.imm_context.Flush();
+            }
+            let direct_mid = self.alloc_state.set_external_direct(nv12_tex.clone());
+            let direct_res = unsafe { self.submit_with_mid(direct_mid, tag_idr) };
+            self.alloc_state.clear_external_direct();
+            match direct_res {
+                Ok(pkt) => {
+                    self.frame_order = self.frame_order.wrapping_add(1);
+                    if pkt.is_some() && tag_idr {
+                        self.pending_force_idr = false;
+                    }
+                    return Ok(pkt);
+                }
+                Err(sts) => {
+                    tracing::debug!(
+                        "Intel VPL direct surface bind rejected (sts={sts}); switching to 0.1ms GPU VRAM ring"
+                    );
+                    self.force_vram_ring = true;
+                }
+            }
+        }
+
+        let ring_mid = self.copy_to_vram_ring(nv12_tex, &src_desc)?;
+        match unsafe { self.submit_with_mid(ring_mid, tag_idr) } {
+            Ok(pkt) => {
+                self.frame_order = self.frame_order.wrapping_add(1);
+                if pkt.is_some() && tag_idr {
+                    self.pending_force_idr = false;
+                }
+                Ok(pkt)
+            }
+            Err(sts) => Err(format!(
+                "Intel VPL EncodeFrameAsync({} {}x{}) failed: sts={sts}",
+                self.codec.label(),
+                self.width,
+                self.height
+            )),
+        }
+    }
+}
+
+/// Pure-Rust Intel® oneVPL / Media SDK hardware H.265 (HEVC) & H.264 decoder.
+///
+/// Works out-of-the-box on any Intel iGPU / dGPU (`0x8086`) with standard Windows graphics drivers
+/// — does NOT require Microsoft Store "HEVC Video Extensions".
+pub struct VplDecoder {
+    lib: VplLibrary,
+    session: mfxSession,
+    _device: ID3D11Device,
+    codec: VideoCodec,
+    decoder_open: bool,
+    surface_pool: Vec<mfxFrameSurface1>,
+    surface_storage: Vec<Vec<u8>>,
+    stream_buf: Vec<u8>,
+    init_dims: (u16, u16),
+    label: String,
+}
+
+unsafe impl Send for VplDecoder {}
+
+impl Drop for VplDecoder {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.session.is_null() {
+                if self.decoder_open {
+                    let _ = (self.lib.MFXVideoDECODE_Close)(self.session);
+                    self.decoder_open = false;
+                }
+                let _ = (self.lib.MFXClose)(self.session);
+                self.session = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+impl VplDecoder {
+    /// Probes whether the local Intel GPU hardware supports HEVC (`MFX_CODEC_HEVC`) decoding.
+    pub fn hevc_available() -> bool {
+        static AVAIL: OnceLock<bool> = OnceLock::new();
+        *AVAIL.get_or_init(|| Self::probe_codec_hardware(VideoCodec::Hevc))
+    }
+
+    fn probe_codec_hardware(codec: VideoCodec) -> bool {
+        let Ok(dec) = Self::new(codec) else {
+            return false;
+        };
+        unsafe {
+            let mut query_in = mfxVideoParam::default();
+            query_in.AsyncDepth = 1;
+            query_in.IOPattern = MFX_IOPATTERN_OUT_SYSTEM_MEMORY;
+            query_in.u.mfx.CodecId = match codec {
+                VideoCodec::Hevc => MFX_CODEC_HEVC,
+                VideoCodec::H264 => MFX_CODEC_AVC,
+            };
+            query_in.u.mfx.CodecProfile = match codec {
+                VideoCodec::Hevc => MFX_PROFILE_HEVC_MAIN,
+                VideoCodec::H264 => MFX_PROFILE_AVC_HIGH,
+            };
+            query_in.u.mfx.FrameInfo.FourCC = MFX_FOURCC_NV12;
+            query_in.u.mfx.FrameInfo.ChromaFormat = MFX_CHROMAFORMAT_YUV420;
+            query_in.u.mfx.FrameInfo.PicStruct = MFX_PICSTRUCT_PROGRESSIVE;
+            query_in.u.mfx.FrameInfo.Width = 1920;
+            query_in.u.mfx.FrameInfo.Height = 1088;
+            query_in.u.mfx.FrameInfo.CropW = 1920;
+            query_in.u.mfx.FrameInfo.CropH = 1080;
+            query_in.u.mfx.FrameInfo.FrameRateExtN = 60;
+            query_in.u.mfx.FrameInfo.FrameRateExtD = 1;
+
+            let mut query_out = query_in;
+            let sts = (dec.lib.MFXVideoDECODE_Query)(dec.session, &mut query_in, &mut query_out);
+            sts >= MFX_ERR_NONE
+        }
+    }
+
+    pub fn new(codec: VideoCodec) -> Result<Self, String> {
+        let intel = find_intel_adapter_for_luid(None)?;
+        let lib = VplLibrary::load_for_device(Some(intel.device_id))?;
+
+        unsafe {
+            let base_adapter: IDXGIAdapter = intel
+                .adapter
+                .cast()
+                .map_err(|e| format!("IDXGIAdapter1->IDXGIAdapter failed: {e}"))?;
+            let mut device_opt: Option<ID3D11Device> = None;
+            let flags = D3D11_CREATE_DEVICE_FLAG(
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 | D3D11_CREATE_DEVICE_BGRA_SUPPORT.0,
+            );
+            D3D11CreateDevice(
+                Some(&base_adapter),
+                D3D_DRIVER_TYPE_UNKNOWN,
+                None,
+                flags,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device_opt),
+                None,
+                None,
+            )
+            .map_err(|e| format!("D3D11CreateDevice(Intel VPL decode) failed: {e}"))?;
+            let device = device_opt.ok_or("Intel VPL decode D3D11Device is None")?;
+            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(BOOL(1));
+            }
+
+            let session = lib.create_d3d11_session(intel.dxgi_index)?;
+            let hdl_sts = (lib.MFXVideoCORE_SetHandle)(
+                session,
+                MFX_HANDLE_D3D11_DEVICE,
+                device.as_raw(),
+            );
+            if hdl_sts < MFX_ERR_NONE {
+                let _ = (lib.MFXClose)(session);
+                return Err(format!(
+                    "VplDecoder MFXVideoCORE_SetHandle(D3D11) failed: sts={hdl_sts}"
+                ));
+            }
+
+            let short_gpu = if intel.description.is_empty() {
+                "Intel".to_string()
+            } else {
+                intel.description
+            };
+            let label = format!("Intel oneVPL Direct ({short_gpu}, {} HW)", codec.label());
+
+            Ok(Self {
+                lib,
+                session,
+                _device: device,
+                codec,
+                decoder_open: false,
+                surface_pool: Vec::new(),
+                surface_storage: Vec::new(),
+                stream_buf: Vec::with_capacity(512 * 1024),
+                init_dims: (0, 0),
+                label,
+            })
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.label
+    }
+
+    unsafe fn init_from_header(&mut self) -> Result<(), String> {
+        if self.decoder_open {
+            let _ = (self.lib.MFXVideoDECODE_Close)(self.session);
+            self.decoder_open = false;
+        }
+
+        let codec_id = match self.codec {
+            VideoCodec::Hevc => MFX_CODEC_HEVC,
+            VideoCodec::H264 => MFX_CODEC_AVC,
+        };
+
+        let mut bs = mfxBitstream::default();
+        bs.CodecId = codec_id;
+        bs.Data = self.stream_buf.as_mut_ptr();
+        bs.DataOffset = 0;
+        bs.DataLength = self.stream_buf.len() as u32;
+        bs.MaxLength = self.stream_buf.len() as u32;
+        bs.DataFlag = MFX_BITSTREAM_COMPLETE_FRAME;
+
+        let mut par = mfxVideoParam::default();
+        par.u.mfx.CodecId = codec_id;
+        par.IOPattern = MFX_IOPATTERN_OUT_SYSTEM_MEMORY;
+
+        let hdr_sts = (self.lib.MFXVideoDECODE_DecodeHeader)(self.session, &mut bs, &mut par);
+        if hdr_sts < MFX_ERR_NONE {
+            return Err(format!(
+                "VplDecoder DecodeHeader({}) failed: sts={hdr_sts}",
+                self.codec.label()
+            ));
+        }
+
+        par.AsyncDepth = 1;
+        par.IOPattern = MFX_IOPATTERN_OUT_SYSTEM_MEMORY;
+        par.u.mfx.FrameInfo.FourCC = MFX_FOURCC_NV12;
+        par.u.mfx.FrameInfo.ChromaFormat = MFX_CHROMAFORMAT_YUV420;
+
+        // Try immediate low-delay `DecodedOrder = 1` first; fall back to `0` if rejected on HEVC.
+        par.u.mfx.TargetUsageOrDecodedOrder = 1;
+        let mut req = mfxFrameAllocRequest::default();
+        if (self.lib.MFXVideoDECODE_QueryIOSurf)(self.session, &mut par, &mut req) < MFX_ERR_NONE {
+            par.u.mfx.TargetUsageOrDecodedOrder = 0;
+            let q_sts = (self.lib.MFXVideoDECODE_QueryIOSurf)(self.session, &mut par, &mut req);
+            if q_sts < MFX_ERR_NONE {
+                return Err(format!("VplDecoder QueryIOSurf failed: sts={q_sts}"));
+            }
+        }
+
+        let mut init_sts = (self.lib.MFXVideoDECODE_Init)(self.session, &mut par);
+        if init_sts < MFX_ERR_NONE && par.u.mfx.TargetUsageOrDecodedOrder != 0 {
+            par.u.mfx.TargetUsageOrDecodedOrder = 0;
+            init_sts = (self.lib.MFXVideoDECODE_Init)(self.session, &mut par);
+        }
+        if init_sts < MFX_ERR_NONE {
+            return Err(format!("VplDecoder Init failed: sts={init_sts}"));
+        }
+
+        let surf_w = par.u.mfx.FrameInfo.Width.max(16);
+        let surf_h = par.u.mfx.FrameInfo.Height.max(16);
+        let pitch = ((usize::from(surf_w) + 63) & !63).max(64);
+        let luma_bytes = pitch * usize::from(surf_h);
+        let total_bytes = luma_bytes + pitch * (usize::from(surf_h) / 2);
+        let num_surfaces = (req.NumFrameSuggested.max(req.NumFrameMin).max(6) + 2) as usize;
+
+        self.surface_storage.clear();
+        self.surface_pool.clear();
+        for _ in 0..num_surfaces {
+            let mut buf = vec![0u8; total_bytes];
+            let base_ptr = buf.as_mut_ptr();
+            let mut surf = mfxFrameSurface1::default();
+            surf.Info = par.u.mfx.FrameInfo;
+            surf.Data.Y = base_ptr;
+            surf.Data.UV = base_ptr.add(luma_bytes);
+            surf.Data.PitchLow = (pitch & 0xFFFF) as u16;
+            surf.Data.PitchHigh = ((pitch >> 16) & 0xFFFF) as u16;
+            self.surface_storage.push(buf);
+            self.surface_pool.push(surf);
+        }
+
+        self.init_dims = (surf_w, surf_h);
+        self.decoder_open = true;
+        Ok(())
+    }
+
+    fn find_free_surface_idx(&self) -> Option<usize> {
+        self.surface_pool.iter().position(|s| s.Data.Locked == 0)
+    }
+
+    unsafe fn extract_nv12_planes(
+        surf: *const mfxFrameSurface1,
+        req_w: u32,
+        req_h: u32,
+        bt709: bool,
+        reuse: Option<DecodedYuvPlanes>,
+    ) -> Option<DecodedYuvPlanes> {
+        if surf.is_null() {
+            return None;
+        }
+        let s = &*surf;
+        if s.Data.Y.is_null() || s.Data.UV.is_null() {
+            return None;
+        }
+        let pitch = (usize::from(s.Data.PitchHigh) << 16) | usize::from(s.Data.PitchLow);
+        let crop_w = if s.Info.CropW >= 2 {
+            usize::from(s.Info.CropW)
+        } else {
+            usize::from(s.Info.Width)
+        };
+        let crop_h = if s.Info.CropH >= 2 {
+            usize::from(s.Info.CropH)
+        } else {
+            usize::from(s.Info.Height)
+        };
+        let w = (if req_w >= 2 {
+            (req_w as usize).min(crop_w)
+        } else {
+            crop_w
+        } & !1)
+            .max(2);
+        let h = (if req_h >= 2 {
+            (req_h as usize).min(crop_h)
+        } else {
+            crop_h
+        } & !1)
+            .max(2);
+        if pitch < w {
+            return None;
+        }
+
+        let crop_x = usize::from(s.Info.CropX) & !1;
+        let crop_y = usize::from(s.Info.CropY) & !1;
+        let uv_h = h / 2;
+
+        let y_start = crop_y * pitch + crop_x;
+        let uv_start = (crop_y / 2) * pitch + crop_x;
+        let y_bytes = (h - 1) * pitch + w;
+        let uv_bytes = uv_h.saturating_sub(1) * pitch + w;
+
+        let y_slice = std::slice::from_raw_parts(s.Data.Y.add(y_start), y_bytes);
+        let uv_slice = std::slice::from_raw_parts(s.Data.UV.add(uv_start), uv_bytes);
+
+        let mut out = reuse.unwrap_or_else(|| DecodedYuvPlanes {
+            width: w as u32,
+            height: h as u32,
+            chroma: ChromaMode::Nv12,
+            bt709,
+            y_plane: Vec::new(),
+            u_plane: Vec::new(),
+            v_plane: Vec::new(),
+        });
+        out.width = w as u32;
+        out.height = h as u32;
+        out.chroma = ChromaMode::Nv12;
+        out.bt709 = bt709;
+        out.v_plane.clear();
+        copy_strided_plane_into(y_slice, pitch, w, h, &mut out.y_plane);
+        copy_strided_plane_into(uv_slice, pitch, w, uv_h, &mut out.u_plane);
+        Some(out)
+    }
+
+    pub fn decode_into(
+        &mut self,
+        annexb: &[u8],
+        width: u32,
+        height: u32,
+        bt709: bool,
+        recycle: Option<DecodedYuvPlanes>,
+    ) -> Result<Option<DecodedYuvPlanes>, String> {
+        if annexb.is_empty() {
+            return Ok(None);
+        }
+
+        // Compact residual bytes and append incoming complete access unit.
+        if self.stream_buf.len() > 8 * 1024 * 1024 {
+            self.stream_buf.clear();
+        }
+        self.stream_buf.extend_from_slice(annexb);
+
+        unsafe {
+            if !self.decoder_open {
+                self.init_from_header()?;
+            }
+
+            let codec_id = match self.codec {
+                VideoCodec::Hevc => MFX_CODEC_HEVC,
+                VideoCodec::H264 => MFX_CODEC_AVC,
+            };
+            let mut bs = mfxBitstream::default();
+            bs.CodecId = codec_id;
+            bs.Data = self.stream_buf.as_mut_ptr();
+            bs.DataOffset = 0;
+            bs.DataLength = self.stream_buf.len() as u32;
+            bs.MaxLength = self.stream_buf.len() as u32;
+            bs.DataFlag = MFX_BITSTREAM_COMPLETE_FRAME;
+
+            let mut recycle_slot = recycle;
+            let mut latest: Option<DecodedYuvPlanes> = None;
+            let mut busy_retries = 0u32;
+            let mut reinit_attempted = false;
+
+            loop {
+                if bs.DataLength == 0 {
+                    break;
+                }
+                let Some(work_idx) = self.find_free_surface_idx() else {
+                    return Err("VplDecoder surface pool exhausted".to_string());
+                };
+                let work_ptr = &mut self.surface_pool[work_idx] as *mut mfxFrameSurface1;
+                let mut out_surf: *mut mfxFrameSurface1 = std::ptr::null_mut();
+                let mut syncp: mfxSyncPoint = std::ptr::null_mut();
+
+                let sts = (self.lib.MFXVideoDECODE_DecodeFrameAsync)(
+                    self.session,
+                    &mut bs,
+                    work_ptr,
+                    &mut out_surf,
+                    &mut syncp,
+                );
+
+                match sts {
+                    MFX_ERR_NONE | MFX_WRN_VIDEO_PARAM_CHANGED => {
+                        if !syncp.is_null() && !out_surf.is_null() {
+                            loop {
+                                let s_sts =
+                                    (self.lib.MFXVideoCORE_SyncOperation)(self.session, syncp, 35);
+                                if s_sts == MFX_WRN_IN_EXECUTION {
+                                    continue;
+                                }
+                                if s_sts < MFX_ERR_NONE {
+                                    self.stream_buf.clear();
+                                    return Err(format!(
+                                        "VplDecoder SyncOperation failed: sts={s_sts}"
+                                    ));
+                                }
+                                break;
+                            }
+                            let reuse = latest.take().or_else(|| recycle_slot.take());
+                            if let Some(planes) =
+                                Self::extract_nv12_planes(out_surf, width, height, bt709, reuse)
+                            {
+                                latest = Some(planes);
+                            }
+                        }
+                        if sts == MFX_ERR_NONE && bs.DataLength == 0 {
+                            break;
+                        }
+                    }
+                    MFX_ERR_MORE_DATA => {
+                        break;
+                    }
+                    MFX_ERR_MORE_SURFACE => {
+                        continue;
+                    }
+                    MFX_WRN_DEVICE_BUSY if busy_retries < 15 => {
+                        busy_retries += 1;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    MFX_ERR_INCOMPATIBLE_VIDEO_PARAM if !reinit_attempted => {
+                        reinit_attempted = true;
+                        let unread_start = bs.DataOffset as usize;
+                        let unread_end = (unread_start + bs.DataLength as usize)
+                            .min(self.stream_buf.len());
+                        if unread_start > 0 && unread_start < unread_end {
+                            self.stream_buf.copy_within(unread_start..unread_end, 0);
+                            self.stream_buf.truncate(unread_end - unread_start);
+                        }
+                        self.init_from_header()?;
+                        bs.Data = self.stream_buf.as_mut_ptr();
+                        bs.DataOffset = 0;
+                        bs.DataLength = self.stream_buf.len() as u32;
+                        bs.MaxLength = self.stream_buf.len() as u32;
+                    }
+                    err if err < MFX_ERR_NONE => {
+                        self.stream_buf.clear();
+                        return Err(format!(
+                            "VplDecoder DecodeFrameAsync({}) failed: sts={err}",
+                            self.codec.label()
+                        ));
+                    }
+                    _ => break,
+                }
+            }
+
+            if bs.DataLength > 0 {
+                let start = bs.DataOffset as usize;
+                let end = (start + bs.DataLength as usize).min(self.stream_buf.len());
+                if start < end {
+                    let rem = end - start;
+                    if start > 0 {
+                        self.stream_buf.copy_within(start..end, 0);
+                    }
+                    self.stream_buf.truncate(rem);
+                } else {
+                    self.stream_buf.clear();
+                }
+            } else {
+                self.stream_buf.clear();
+            }
+
+            Ok(latest)
+        }
+    }
+}

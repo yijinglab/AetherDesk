@@ -380,6 +380,15 @@ pub enum ControlMessage {
         relay_secret: [u8; 16],
         e2ee_key: [u8; 32],
     },
+    /// Selects weak-network degradation policy:
+    /// - `fluid_motion = false` (Default, OfficeSharp): lock native/requested resolution; step down
+    ///   bitrate then FPS (`60 -> 30 -> 24 -> 15`) so text never blurs or thrashes encoder sizes.
+    /// - `fluid_motion = true` (FluidMotion): allow bitrate-driven `DynamicResolutionScaler`
+    ///   downscaling (`4K -> 2K -> 1080p -> 720p`) under congestion to preserve 30-60 FPS fluidity.
+    /// Appended last to preserve bincode variant discriminants.
+    SetDegradePolicy {
+        fluid_motion: bool,
+    },
 }
 
 impl ControlMessage {
@@ -1315,6 +1324,17 @@ mod tests {
             }
             other => panic!("unexpected control message: {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_set_degrade_policy_roundtrip_preserves_wire_tag() {
+        let msg = ControlMessage::SetDegradePolicy { fluid_motion: true };
+        let framed = msg.encode_framed().expect("encode SetDegradePolicy");
+        let decoded = ControlMessage::decode_payload(&framed[4..]).expect("decode SetDegradePolicy");
+        assert!(matches!(
+            decoded,
+            ControlMessage::SetDegradePolicy { fluid_motion: true }
+        ));
     }
 
     #[test]

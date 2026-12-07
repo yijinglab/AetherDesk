@@ -50,6 +50,9 @@ pub struct ViewerSessionConfig {
     pub bitrate_mbps: u32,
     pub audio_enabled: bool,
     pub initial_monitor: u8,
+    /// `false` = OfficeSharp (default: preserve native resolution, degrade bitrate -> FPS);
+    /// `true` = FluidMotion (allow dynamic resolution downscaling under low bitrate).
+    pub fluid_motion: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -95,25 +98,37 @@ pub fn stream_control_messages(
     yuv444: bool,
     hevc: bool,
 ) -> Vec<ControlMessage> {
+    stream_control_messages_with_policy(plan, fps, bitrate_mbps, yuv444, hevc, false)
+}
+
+pub fn stream_control_messages_with_policy(
+    plan: StreamPlan,
+    fps: u8,
+    bitrate_mbps: u32,
+    yuv444: bool,
+    hevc: bool,
+    fluid_motion: bool,
+) -> Vec<ControlMessage> {
     let auto_fps = fps == 0;
     let auto_bitrate = bitrate_mbps == 0;
-    let init_fps = if auto_fps { 30 } else { fps };
+    let init_fps = if auto_fps { 60 } else { fps };
     let base_kbps = if auto_bitrate {
         let max_init_kbps = if plan.output.0 >= 3840 { 40_000 } else { 25_000 };
-        let h264_target = plan.bitrate_kbps.clamp(8_000, max_init_kbps);
+        let h264_target = plan.bitrate_kbps.clamp(12_000, max_init_kbps);
         if hevc {
-            aether_codec::rate_plan::hevc_target_bitrate_kbps(h264_target)
+            aether_codec::rate_plan::hevc_target_bitrate_kbps(h264_target).max(12_000)
         } else {
             h264_target
         }
     } else {
         bitrate_mbps.clamp(1, 1000).saturating_mul(1_000)
     };
-    let init_kbps = if yuv444 {
+    let init_kbps = if yuv444 && auto_bitrate {
         base_kbps.max(12_000)
     } else {
         base_kbps
     };
+    let auto_min_fps = if fluid_motion { 30 } else { 15 };
     let mut msgs = vec![
         ControlMessage::ConfigureCodec { hevc },
         ControlMessage::StreamViewport {
@@ -137,12 +152,19 @@ pub fn stream_control_messages(
         ControlMessage::NegotiateStream {
             auto_fps,
             auto_bitrate,
-            min_fps: if auto_fps { 30 } else { fps },
+            min_fps: if auto_fps { auto_min_fps } else { fps },
             max_fps: if auto_fps { 60 } else { fps },
-            min_bitrate_kbps: if yuv444 { 8_000 } else { 2_000 },
+            min_bitrate_kbps: if auto_bitrate {
+                if yuv444 { 8_000 } else { 2_000 }
+            } else {
+                init_kbps
+            },
             max_bitrate_kbps: if auto_bitrate { 1_000_000 } else { init_kbps },
         },
     ]);
+    if fluid_motion {
+        msgs.push(ControlMessage::SetDegradePolicy { fluid_motion: true });
+    }
     msgs
 }
 
@@ -183,7 +205,8 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     } else {
         config.bitrate_mbps.clamp(1, 1000)
     };
-    let plan_fps = if fps == 0 { 30 } else { fps };
+    let plan_fps = if fps == 0 { 60 } else { fps };
+    let fluid_motion = config.fluid_motion;
     let (hevc, codec_note) = config.codec.resolve_hevc();
     if let Some(note) = codec_note {
         tracing::warn!("{note}");
@@ -222,7 +245,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         let plan = config
             .resolution
             .plan((s.desktop_width, s.desktop_height), None, plan_fps);
-        for msg in stream_control_messages(plan, fps, bitrate_mbps, config.yuv444, hevc) {
+        for msg in stream_control_messages_with_policy(plan, fps, bitrate_mbps, config.yuv444, hevc, fluid_motion) {
             s.send_control(&msg).await?;
         }
         let mon_total = s.monitor_count.max(1);
@@ -298,7 +321,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                         .connect_viewer_with_caps(&config.target, &config.passcode, requested_caps)
                         .await?;
                     let plan = cur_res.plan((s.desktop_width, s.desktop_height), None, plan_fps);
-                    for msg in stream_control_messages(plan, fps, bitrate_mbps, config.yuv444, hevc)
+                    for msg in stream_control_messages_with_policy(plan, fps, bitrate_mbps, config.yuv444, hevc, fluid_motion)
                     {
                         s.send_control(&msg).await?;
                     }
@@ -347,6 +370,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                     },
                     fps,
                     bitrate_mbps,
+                    fluid_motion,
                     initial_plan,
                     latest_frame: latest_net.clone(),
                     fast_move: fast_net.clone(),
@@ -459,6 +483,7 @@ struct ViewerStreamConfig {
     initial_note: Option<String>,
     fps: u8,
     bitrate_mbps: u32,
+    fluid_motion: bool,
     initial_plan: StreamPlan,
     latest_frame: LatestFrameQueue,
     /// Slot the input task fills with the UI-thread mouse fast path once the session is up.
@@ -569,6 +594,7 @@ async fn handle_viewport_action(
     hevc: bool,
     fps: u8,
     bitrate_mbps: u32,
+    fluid_motion: bool,
     last: &mut StreamPlan,
     last_window: Option<(u32, u32)>,
     pending_resize: &mut Option<tokio::time::Instant>,
@@ -580,7 +606,7 @@ async fn handle_viewport_action(
     hud_note: &Arc<Mutex<Option<(String, Instant)>>>,
     hud_notify: &Arc<Notify>,
 ) -> bool {
-    let plan_fps = if fps == 0 { 30 } else { fps };
+    let plan_fps = if fps == 0 { 60 } else { fps };
     let sync_toolbar = |res: StreamResolution, scale: DisplayScaleMode, mon: u8, muted: bool| {
         let _ = proxy.send_event(ViewportEvent::UpdateToolbarState {
             resolution_label: res.label().to_string(),
@@ -600,7 +626,7 @@ async fn handle_viewport_action(
             *pending_resize = None;
             let plan = next_res.plan(host, last_window, plan_fps);
             *last = plan;
-            for msg in stream_control_messages(plan, fps, bitrate_mbps, yuv444, hevc) {
+            for msg in stream_control_messages_with_policy(plan, fps, bitrate_mbps, yuv444, hevc, fluid_motion) {
                 if out.send(msg).is_err() {
                     return false;
                 }
@@ -718,6 +744,7 @@ async fn drive_viewport_controls(
     hevc: bool,
     fps: u8,
     bitrate_mbps: u32,
+    fluid_motion: bool,
     mut last: StreamPlan,
     monitor_count: u8,
     active_monitor: Arc<AtomicU8>,
@@ -727,7 +754,7 @@ async fn drive_viewport_controls(
     hud_note: Arc<Mutex<Option<(String, Instant)>>>,
     hud_notify: Arc<Notify>,
 ) {
-    let plan_fps = if fps == 0 { 30 } else { fps };
+    let plan_fps = if fps == 0 { 60 } else { fps };
     let mut last_window: Option<(u32, u32)> = None;
     let mut pending_resize: Option<tokio::time::Instant> = None;
 
@@ -767,7 +794,7 @@ async fn drive_viewport_controls(
                     let plan = cur_res.plan(host, last_window, plan_fps);
                     if plan.output != last.output {
                         last = plan;
-                        for msg in stream_control_messages(plan, fps, bitrate_mbps, yuv444, hevc) {
+                        for msg in stream_control_messages_with_policy(plan, fps, bitrate_mbps, yuv444, hevc, fluid_motion) {
                             if out.send(msg).is_err() {
                                 return;
                             }
@@ -792,6 +819,7 @@ async fn drive_viewport_controls(
                     hevc,
                     fps,
                     bitrate_mbps,
+                    fluid_motion,
                     &mut last,
                     last_window,
                     &mut pending_resize,
@@ -888,6 +916,7 @@ async fn run_viewer_streams(
     let hevc_ctrl = setup.hevc;
     let fps_ctrl = setup.fps;
     let br_ctrl = setup.bitrate_mbps;
+    let fm_ctrl = setup.fluid_motion;
     let plan_ctrl = setup.initial_plan;
     let host_dims = (session.desktop_width, session.desktop_height);
 
@@ -1580,6 +1609,7 @@ async fn run_viewer_streams(
         hevc_ctrl,
         fps_ctrl,
         br_ctrl,
+        fm_ctrl,
         plan_ctrl,
         monitor_count,
         mon_ctrl,
@@ -1806,15 +1836,32 @@ mod tests {
         let res = StreamResolution::Fixed1080p;
         let plan = res.plan((3840, 2160), None, 60);
         let msgs = stream_control_messages(plan, 0, 0, true, false);
-        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs.len(), 5);
         assert!(matches!(msgs[0], ControlMessage::ConfigureCodec { hevc: false }));
         assert!(matches!(
-            msgs[2],
+            msgs[3],
             ControlMessage::ConfigureStream {
-                max_fps: 30,
+                max_fps: 60,
                 target_bitrate_kbps: 12_000,
                 yuv444: true
             }
+        ));
+        assert!(matches!(
+            msgs[4],
+            ControlMessage::NegotiateStream {
+                auto_fps: true,
+                auto_bitrate: true,
+                min_fps: 15,
+                max_fps: 60,
+                ..
+            }
+        ));
+
+        let fluid_msgs = stream_control_messages_with_policy(plan, 0, 0, false, true, true);
+        assert_eq!(fluid_msgs.len(), 6);
+        assert!(matches!(
+            fluid_msgs[5],
+            ControlMessage::SetDegradePolicy { fluid_motion: true }
         ));
     }
 }

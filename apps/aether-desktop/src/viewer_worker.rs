@@ -48,6 +48,10 @@ pub struct ViewerLaunchSpec {
     /// Whether desktop loopback audio streaming is requested.
     #[serde(default = "default_audio_enabled")]
     pub audio_enabled: bool,
+    /// Weak-network degradation mode: `false` = OfficeSharp (default, lock native resolution),
+    /// `true` = FluidMotion (allow dynamic resolution scaling under congestion).
+    #[serde(default)]
+    pub fluid_motion: bool,
 }
 
 pub fn spawn_remote_viewer_process(
@@ -170,5 +174,6 @@ fn run_isolated_viewer_inner(spec: ViewerLaunchSpec, identity: Arc<DeviceIdentit
         bitrate_mbps: spec.bitrate_mbps,
         audio_enabled: spec.audio_enabled,
         initial_monitor: 0,
+        fluid_motion: spec.fluid_motion,
     })
 }

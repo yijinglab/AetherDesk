@@ -12,9 +12,11 @@ use crate::{copy_strided_plane_into, ChromaMode, DecodedYuvPlanes, VideoCodec};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
+use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::Dxgi::{
     Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
@@ -50,7 +52,38 @@ unsafe fn set_surface_prop(surf: *mut AMFSurface, name: &str, val: AMFVariantStr
     let _ = ((*(*surf).pVtbl).SetProperty)(surf, w.as_ptr(), val);
 }
 
-fn check_amd_device(device: &ID3D11Device) -> Result<(), String> {
+/// Polaris VCE 3.4 H.264 safety ceiling (35 Mbps) preventing fixed-point RC divider overflow
+/// and macroblock mosaic artifacts above ~35-45 Mbps on RX 400/500 GPUs (FFmpeg Ticket #7591).
+const POLARIS_H264_MAX_KBPS: u32 = 35_000;
+
+fn is_amd_polaris_device(device_id: u32) -> bool {
+    matches!(device_id, 0x67C0..=0x67FF | 0x6980..=0x699F | 0x6FDF)
+}
+
+struct AmfD3d11Lock<'a>(Option<&'a ID3D11Multithread>);
+
+impl<'a> AmfD3d11Lock<'a> {
+    fn acquire(mt: Option<&'a ID3D11Multithread>) -> Self {
+        if let Some(m) = mt {
+            unsafe {
+                m.Enter();
+            }
+        }
+        Self(mt)
+    }
+}
+
+impl Drop for AmfD3d11Lock<'_> {
+    fn drop(&mut self) {
+        if let Some(m) = self.0 {
+            unsafe {
+                m.Leave();
+            }
+        }
+    }
+}
+
+fn check_amd_device(device: &ID3D11Device) -> Result<u32, String> {
     unsafe {
         let dxgi: IDXGIDevice = device
             .cast()
@@ -67,8 +100,8 @@ fn check_amd_device(device: &ID3D11Device) -> Result<(), String> {
                 desc.VendorId
             ));
         }
+        Ok(desc.DeviceId)
     }
-    Ok(())
 }
 
 unsafe fn extract_amf_packet(out_data: *mut AMFData, codec: VideoCodec) -> Option<(Vec<u8>, bool)> {
@@ -102,10 +135,12 @@ pub struct AmfEncoder {
     encoder: *mut AMFComponent,
     device: ID3D11Device,
     imm_context: ID3D11DeviceContext,
+    multithread: Option<ID3D11Multithread>,
     reencode_nv12: Option<ID3D11Texture2D>,
     width: u32,
     height: u32,
     codec: VideoCodec,
+    is_polaris: bool,
     label: String,
     frames_submitted: u64,
     frames_emitted: u64,
@@ -145,10 +180,20 @@ impl AmfEncoder {
         fps: u32,
         codec: VideoCodec,
     ) -> Result<Self, String> {
-        check_amd_device(device)?;
+        let device_id = check_amd_device(device)?;
+        let is_polaris = is_amd_polaris_device(device_id);
         let rt = get_amf_runtime()?;
 
         unsafe {
+            let multithread = device.cast::<ID3D11Multithread>().ok();
+            if let Some(ref mt) = multithread {
+                let _ = mt.SetMultithreadProtected(BOOL(1));
+            }
+            if is_polaris && codec == VideoCodec::H264 {
+                tracing::info!(
+                    "Polaris VCE 3.4 H.264 safety clamp active (device=0x{device_id:04x}, max={POLARIS_H264_MAX_KBPS} kbps)"
+                );
+            }
             let mut context: *mut AMFContext = std::ptr::null_mut();
             let rc = ((*(*rt.factory).pVtbl).CreateContext)(rt.factory, &mut context);
             if rc != AMF_OK || context.is_null() {
@@ -195,10 +240,12 @@ impl AmfEncoder {
                 encoder,
                 device: device.clone(),
                 imm_context: imm_context.clone(),
+                multithread,
                 reencode_nv12: None,
                 width,
                 height,
                 codec,
+                is_polaris,
                 label,
                 frames_submitted: 0,
                 frames_emitted: 0,
@@ -259,16 +306,24 @@ impl AmfEncoder {
         }
     }
 
-    unsafe fn configure_properties(&mut self, bitrate_kbps: u32, fps: u32) {
-        let capped_kbps = bitrate_kbps.clamp(1_500, 100_000);
-        let bitrate_bps = u64::from(capped_kbps) * 1_000;
-        let max_peak_bps = if self.codec == VideoCodec::Hevc {
-            120_000_000
+    fn clamp_codec_kbps(&self, bitrate_kbps: u32) -> (u32, u64) {
+        if self.codec == VideoCodec::H264 && self.is_polaris {
+            (
+                bitrate_kbps.clamp(1_500, POLARIS_H264_MAX_KBPS),
+                u64::from(POLARIS_H264_MAX_KBPS) * 1_000,
+            )
+        } else if self.codec == VideoCodec::Hevc {
+            (bitrate_kbps.clamp(1_500, 100_000), 120_000_000)
         } else {
             // VideoEncoderVCE_AVC validates PeakBitrate <= 100_000_000 (returns AMF_OUT_OF_RANGE=5
             // above 100M, which would leave PeakBitrate stuck at its 20M default < TargetBitrate!).
-            100_000_000
-        };
+            (bitrate_kbps.clamp(1_500, 100_000), 100_000_000)
+        }
+    }
+
+    unsafe fn configure_properties(&mut self, bitrate_kbps: u32, fps: u32) {
+        let (capped_kbps, max_peak_bps) = self.clamp_codec_kbps(bitrate_kbps);
+        let bitrate_bps = u64::from(capped_kbps) * 1_000;
         let peak_bps = ((bitrate_bps * 13) / 10)
             .min(max_peak_bps)
             .max(bitrate_bps);
@@ -459,13 +514,14 @@ impl AmfEncoder {
         self.pending_force_idr = true;
     }
 
-    pub fn set_qp_cap_released(&mut self, released: bool) {
-        if self.qp_cap_released == released {
-            return;
-        }
-        self.qp_cap_released = released;
-        let max_qp_i = if released { 33 } else { 30 };
-        let max_qp_p = if released { 34 } else { 32 };
+    fn apply_qp_caps(&mut self) {
+        let (max_qp_i, max_qp_p) = if self.sharpness_boost && !self.qp_cap_released {
+            (24i64, 25i64)
+        } else if self.qp_cap_released {
+            (33i64, 34i64)
+        } else {
+            (30i64, 32i64)
+        };
         unsafe {
             match self.codec {
                 VideoCodec::Hevc => {
@@ -479,21 +535,35 @@ impl AmfEncoder {
         }
     }
 
+    pub fn set_qp_cap_released(&mut self, released: bool) {
+        if self.qp_cap_released == released {
+            return;
+        }
+        self.qp_cap_released = released;
+        self.apply_qp_caps();
+    }
+
     pub fn set_sharpness_boost(&mut self, active: bool) {
+        if self.sharpness_boost == active {
+            return;
+        }
         self.sharpness_boost = active;
+        self.apply_qp_caps();
     }
 
     pub fn reconfigure_bitrate(&mut self, bitrate_kbps: u32, fps: u32) -> Result<(), String> {
-        let capped_kbps = bitrate_kbps.clamp(1_500, 100_000);
+        let (capped_kbps, max_peak_bps) = self.clamp_codec_kbps(bitrate_kbps);
         let bitrate_bps = u64::from(capped_kbps) * 1_000;
         let delta = self.applied_bitrate_bps.abs_diff(bitrate_bps);
-        // React promptly to congestion reductions (>=15% drop after >=400ms), while keeping upward
-        // probing throttled (>=15% shift after >=1.5s) so Polaris VCE RC remains rock-steady.
+        // React promptly to congestion reductions (>=15% drop after >=350ms), and allow smooth
+        // 750ms HEVC 4K climbs up to 80-100 Mbps while keeping H.264 VCE 3.4 steady at 1.2s.
         let is_reduction = bitrate_bps < self.applied_bitrate_bps;
         let min_interval = if is_reduction {
-            Duration::from_millis(400)
+            Duration::from_millis(350)
+        } else if self.codec == VideoCodec::Hevc {
+            Duration::from_millis(750)
         } else {
-            Duration::from_millis(1500)
+            Duration::from_millis(1200)
         };
         if self.applied_bitrate_bps > 0
             && (delta * 100 < self.applied_bitrate_bps * 15
@@ -503,11 +573,6 @@ impl AmfEncoder {
         }
         self.applied_bitrate_bps = bitrate_bps;
         self.last_rate_update = Instant::now();
-        let max_peak_bps = if self.codec == VideoCodec::Hevc {
-            120_000_000
-        } else {
-            100_000_000
-        };
         let peak_bps = ((bitrate_bps * 13) / 10)
             .min(max_peak_bps)
             .max(bitrate_bps);
@@ -515,6 +580,7 @@ impl AmfEncoder {
         unsafe {
             match self.codec {
                 VideoCodec::Hevc => {
+                    let vbv_bits = self.compute_vbv_bits(bitrate_bps, enc_fps);
                     set_prop(
                         self.encoder,
                         "HevcTargetBitrate",
@@ -524,6 +590,11 @@ impl AmfEncoder {
                         self.encoder,
                         "HevcPeakBitrate",
                         AMFVariantStruct::from_i64(peak_bps as i64),
+                    );
+                    let _ = try_set_prop(
+                        self.encoder,
+                        "HevcVBVBufferSize",
+                        AMFVariantStruct::from_i64(vbv_bits as i64),
                     );
                 }
                 VideoCodec::H264 => {
@@ -619,6 +690,10 @@ impl AmfEncoder {
         }
 
         unsafe {
+            {
+                let _lock = AmfD3d11Lock::acquire(self.multithread.as_ref());
+                self.imm_context.Flush();
+            }
             let mut surface: *mut AMFSurface = std::ptr::null_mut();
             let rc = ((*(*self.context).pVtbl).CreateSurfaceFromDX11Native)(
                 self.context,
@@ -767,10 +842,13 @@ impl AmfEncoder {
                 .as_ref()
                 .expect("AMF reencode NV12 initialized")
                 .clone();
-            let dst_res: ID3D11Resource = scratch.cast().map_err(|e| e.to_string())?;
-            let src_res: ID3D11Resource = fallback_texture.cast().map_err(|e| e.to_string())?;
-            self.imm_context.CopyResource(&dst_res, &src_res);
-            self.imm_context.Flush();
+            {
+                let _lock = AmfD3d11Lock::acquire(self.multithread.as_ref());
+                let dst_res: ID3D11Resource = scratch.cast().map_err(|e| e.to_string())?;
+                let src_res: ID3D11Resource = fallback_texture.cast().map_err(|e| e.to_string())?;
+                self.imm_context.CopyResource(&dst_res, &src_res);
+                self.imm_context.Flush();
+            }
             self.encode_dxgi_surface(&scratch, force_idr)
         }
     }

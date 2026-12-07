@@ -281,6 +281,7 @@ fn main() -> anyhow::Result<()> {
             bitrate_mbps: bitrate,
             audio_enabled: !no_audio,
             initial_monitor: monitor,
+            fluid_motion: false,
         }),
     }
 }

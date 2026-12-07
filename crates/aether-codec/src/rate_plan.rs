@@ -381,3 +381,30 @@ mod tests {
         assert_eq!(single_frame_vbv_bits(u32::MAX, 15, W, H), 32 * 1024 * 1024);
     }
 }
+
+/// Computes Intel oneVPL / MediaSDK `(BRCParamMultiplier, TargetKbps, MaxKbps)` so bitrates above
+/// 65.5 Mbps (e.g. 80-100 Mbps 4K60 LAN) never wrap or saturate 16-bit `mfxInfoMFX` fields.
+pub fn vpl_scaled_brc_kbps(target_kbps: u32, peak_kbps: u32, vbv_kb: u32) -> (u16, u16, u16, u16) {
+    let max_val = target_kbps.max(peak_kbps).max(vbv_kb);
+    let mult = ((max_val / 60_000) + 1).clamp(1, 100) as u16;
+    let m = u32::from(mult);
+    let t = ((target_kbps + m / 2) / m).clamp(1, u16::MAX as u32) as u16;
+    let p = ((peak_kbps + m / 2) / m).clamp(u32::from(t), u16::MAX as u32) as u16;
+    let v = ((vbv_kb + m / 2) / m).clamp(16, u16::MAX as u32) as u16;
+    (mult, t, p, v)
+}
+
+#[cfg(test)]
+mod vpl_polaris_tests {
+    use super::vpl_scaled_brc_kbps;
+
+    #[test]
+    fn test_vpl_brc_multiplier_prevents_u16_overflow_at_100mbps() {
+        let (mult, target_u16, peak_u16, _vbv) = vpl_scaled_brc_kbps(100_000, 130_000, 12_000);
+        assert!(mult >= 3);
+        let reconstructed_target = u32::from(mult) * u32::from(target_u16);
+        let reconstructed_peak = u32::from(mult) * u32::from(peak_u16);
+        assert!((99_900..=100_100).contains(&reconstructed_target));
+        assert!((129_900..=130_100).contains(&reconstructed_peak));
+    }
+}

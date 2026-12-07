@@ -93,6 +93,7 @@ pub(crate) struct D3d11VideoConverter {
     src_dims: (u32, u32),
     dst_dims: (u32, u32),
     vendor_id: u32,
+    preserve_exact_even_dims: bool,
     active_src_format: Option<DXGI_FORMAT>,
     nv12_pool: Vec<Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>>,
     pool_cursor: usize,
@@ -102,11 +103,19 @@ pub(crate) struct D3d11VideoConverter {
 }
 
 impl D3d11VideoConverter {
-    fn align_dst_dims(vendor_id: u32, dst_w: u32, dst_h: u32) -> (u32, u32) {
+    fn align_dst_dims(
+        vendor_id: u32,
+        preserve_exact_even_dims: bool,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> (u32, u32) {
+        if preserve_exact_even_dims {
+            return ((dst_w & !1).max(16), (dst_h & !1).max(16));
+        }
         let w = (dst_w & !15).max(16);
         // Intel WDDM NV12 staging & QSV MFT surfaces pad vertical luma rows to 16-pixel macroblock
         // boundaries (1080 -> 1088), shifting UV plane offsets by 8 rows (purple/green tint) if
-        // Height is left at 1080. Always enforce strict 16-row height alignment on Intel.
+        // Height is left at 1080. Always enforce strict 16-row height alignment on Intel MFT fallback.
         let h = if vendor_id != INTEL_PCI_VENDOR_ID && dst_h == 1080 {
             1080
         } else {
@@ -115,6 +124,7 @@ impl D3d11VideoConverter {
         (w, h)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
@@ -123,6 +133,7 @@ impl D3d11VideoConverter {
         src_h: u32,
         dst_w: u32,
         dst_h: u32,
+        preserve_exact_even_dims: bool,
     ) -> Result<Self, String> {
         unsafe {
             let multithread = device.cast::<ID3D11Multithread>().ok();
@@ -138,7 +149,7 @@ impl D3d11VideoConverter {
                 .and_then(|a| a.GetDesc().ok())
                 .map(|desc| desc.VendorId)
                 .unwrap_or(0);
-            let (dst_w, dst_h) = Self::align_dst_dims(vendor_id, dst_w, dst_h);
+            let (dst_w, dst_h) = Self::align_dst_dims(vendor_id, preserve_exact_even_dims, dst_w, dst_h);
 
             let video_device: ID3D11VideoDevice = device
                 .cast()
@@ -258,6 +269,7 @@ impl D3d11VideoConverter {
                 src_dims: (src_w, src_h),
                 dst_dims: (dst_w, dst_h),
                 vendor_id,
+                preserve_exact_even_dims,
                 active_src_format: None,
                 nv12_pool,
                 pool_cursor: 0,
@@ -276,6 +288,7 @@ impl D3d11VideoConverter {
         self.dst_dims
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn matches(
         &self,
         device: &ID3D11Device,
@@ -284,9 +297,12 @@ impl D3d11VideoConverter {
         src_h: u32,
         dst_w: u32,
         dst_h: u32,
+        preserve_exact_even_dims: bool,
     ) -> bool {
-        let (aligned_w, aligned_h) = Self::align_dst_dims(self.vendor_id, dst_w, dst_h);
-        self.device_generation == device_generation
+        let (aligned_w, aligned_h) =
+            Self::align_dst_dims(self.vendor_id, preserve_exact_even_dims, dst_w, dst_h);
+        self.preserve_exact_even_dims == preserve_exact_even_dims
+            && self.device_generation == device_generation
             && self.device_key == (device.as_raw() as usize)
             && self.src_dims == (src_w, src_h)
             && self.dst_dims == (aligned_w, aligned_h)

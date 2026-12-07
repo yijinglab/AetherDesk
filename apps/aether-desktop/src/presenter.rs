@@ -111,6 +111,11 @@ struct SharedEncoderState {
     pending_vdd_dpi: Option<u16>,
     /// Active 5-tier network path class driving ABR ceilings, BDP frame pacing & IDR boost.
     active_tier: NetworkTier,
+    /// True when ABR automatic bitrate is active (`false` = manual fixed Mbps).
+    auto_bitrate: bool,
+    /// `false` = OfficeSharp (default: lock native/requested resolution, never invoke DRS);
+    /// `true` = FluidMotion (allow bitrate-driven `DynamicResolutionScaler` under congestion).
+    fluid_motion: bool,
 }
 
 /// Capacity-1 overwrite slot decoupling DXGI screen capture from network congestion.
@@ -182,6 +187,8 @@ pub async fn serve_authenticated_peer(
         pending_vdd_mode: None,
         pending_vdd_dpi: None,
         active_tier: NetworkTier::Tier5PublicRelay,
+        auto_bitrate: true,
+        fluid_motion: false,
     }));
 
     let active_monitor = Arc::new(AtomicU32::new(0));
@@ -515,6 +522,7 @@ pub async fn serve_authenticated_peer(
                     guard.decision.target_bitrate_kbps = target_bitrate_kbps;
                     guard.decision.max_fps = max_fps;
                     guard.yuv444 = yuv444;
+                    guard.auto_bitrate = false;
                     guard.force_keyframe = true;
                 }
                 ControlMessage::NegotiateStream {
@@ -547,6 +555,20 @@ pub async fn serve_authenticated_peer(
                     } else {
                         max_bitrate_kbps
                     };
+                    guard.auto_bitrate = auto_bitrate;
+                    guard.force_keyframe = true;
+                }
+                ControlMessage::SetDegradePolicy { fluid_motion } => {
+                    tracing::info!(
+                        "viewer degrade policy: {}",
+                        if fluid_motion {
+                            "FluidMotion (dynamic resolution scaling enabled)"
+                        } else {
+                            "OfficeSharp (native resolution locked)"
+                        }
+                    );
+                    let mut guard = cfg_ctrl.lock();
+                    guard.fluid_motion = fluid_motion;
                     guard.force_keyframe = true;
                 }
                 ControlMessage::SwitchMonitor { monitor_index } => {
@@ -1638,12 +1660,22 @@ pub async fn serve_authenticated_peer(
                     encoder.set_qp_cap_released(qp_cap_released);
                     encoder.set_fps(state_snap.decision.max_fps);
                     encoder.update_abr(bitrate_kbps, yuv444);
-                    // Dynamic Resolution Scaling: clamp only encoder output (d3d11_csc), never VDD.
-                    let drs_cap = drs.update(bitrate_kbps, Instant::now());
-                    encoder.set_max_output(
-                        max_output.0.min(drs_cap.0),
-                        max_output.1.min(drs_cap.1),
-                    );
+                    // Dual-mode weak-network degradation:
+                    // - Default `OfficeSharp` (`!fluid_motion`) or manual bitrate (`!auto_bitrate`):
+                    //   strictly lock `max_output` so ClearType text stays razor-sharp and hardware
+                    //   encoders never thrash resolution (e.g. 2880x1920 <-> 2144x1440).
+                    // - `FluidMotion` (`auto_bitrate && fluid_motion`): allow `DynamicResolutionScaler`
+                    //   to step down encoder output (`d3d11_csc`) under congestion without touching VDD.
+                    if state_snap.auto_bitrate && state_snap.fluid_motion {
+                        let drs_cap = drs.update(bitrate_kbps, Instant::now());
+                        encoder.set_max_output(
+                            max_output.0.min(drs_cap.0),
+                            max_output.1.min(drs_cap.1),
+                        );
+                    } else {
+                        drs.reset();
+                        encoder.set_max_output(max_output.0, max_output.1);
+                    }
 
                     #[cfg(target_os = "windows")]
                     let enc_start = Instant::now();

@@ -115,7 +115,9 @@ const RELAY_START_KBPS: u32 = 15_000;
 /// so a high ceiling costs nothing while idle.
 const RELAY_MAX_KBPS: u32 = 65_000;
 fn next_fps_tier(current: u8, max_fps: u8) -> u8 {
-    let next = if current < 30 {
+    let next = if current < 24 {
+        24
+    } else if current < 30 {
         30
     } else if current < 60 {
         60
@@ -134,10 +136,12 @@ fn prev_fps_tier(current: u8, min_fps: u8) -> u8 {
         60
     } else if current > 30 {
         30
-    } else {
+    } else if current > 24 {
         24
+    } else {
+        15
     };
-    prev.max(min_fps.min(24))
+    prev.max(min_fps.min(15))
 }
 
 pub struct AbrController {
@@ -629,7 +633,11 @@ impl AbrController {
                 self.max_fps.min(30)
             };
             // Bitrate-tiered FPS ceilings: prioritize sharp text over high frame rate on weak links.
-            if self.current_bitrate_kbps < 2_000 {
+            // When `OfficeSharp` sets `min_fps = 15`, sub-1.8 Mbps links step down to 15 FPS so each
+            // native-resolution frame retains enough bits for crisp ClearType text.
+            if self.current_bitrate_kbps < 1_800 {
+                path_fps_cap = path_fps_cap.min(15);
+            } else if self.current_bitrate_kbps < 2_600 {
                 path_fps_cap = path_fps_cap.min(24);
             } else if self.current_bitrate_kbps < 5_000 {
                 path_fps_cap = path_fps_cap.min(30);
@@ -663,11 +671,8 @@ impl AbrController {
                 self.current_fps = path_fps_cap;
             }
             self.current_fps
-        } else if loss_rate_permille > 150 || rtt_inflation_us > 180_000 {
-            self.configured_max_fps.min(24)
-        } else if loss_rate_permille > 60 || rtt_inflation_us > 90_000 {
-            self.configured_max_fps.min(30)
         } else {
+            // Strict manual FPS passthrough (`auto_fps == false`): never override user's manual selection.
             self.configured_max_fps
         };
 
@@ -706,6 +711,12 @@ impl DynamicResolutionScaler {
             tier: 0,
             last_change: None,
         }
+    }
+
+    /// Resets DRS back to Tier 0 (4K/native ceiling) when `OfficeSharp` or manual bitrate is active.
+    pub fn reset(&mut self) {
+        self.tier = 0;
+        self.last_change = None;
     }
 
     pub fn max_dims_for_tier(tier: u8) -> (u32, u32) {
@@ -1208,6 +1219,30 @@ mod tests {
             "expected recovery out of 2 Mbps floor, got {}",
             d.target_bitrate_kbps
         );
+    }
+
+    #[test]
+    fn test_office_sharp_steps_down_to_15fps_and_manual_fps_never_overrides() {
+        // 1. OfficeSharp (`min_fps = 15`) steps FPS down to 15 FPS at <1.8 Mbps so native text stays sharp.
+        let mut abr = AbrController::new(2_000, 60);
+        abr.set_auto_negotiation(true, true, 15, 60, 1_500, 15_000);
+        abr.set_network_tier(NetworkTier::Tier5PublicRelay);
+        let mut t = Instant::now();
+        let mut d = abr.on_path_sample_at(t, 0, 1_000, 40_000, false);
+        for _ in 0..8 {
+            t += Duration::from_millis(1_300);
+            abr.note_delivery_rate_at(t, 1_600);
+            abr.note_sender_backlog();
+            d = abr.on_path_sample_at(t, 45, 50_000, 110_000, false);
+        }
+        assert_eq!(d.max_fps, 15, "OfficeSharp sub-1.8M should step down to 15 FPS, got {}", d.max_fps);
+
+        // 2. Manual 90/120 FPS (`auto_fps = false`) must never be overridden by ABR even under heavy loss.
+        let mut manual = AbrController::new(50_000, 120);
+        manual.set_auto_negotiation(false, false, 120, 120, 50_000, 50_000);
+        let dm = manual.on_path_sample_at(t, 200, 90_000, 250_000, true);
+        assert_eq!(dm.max_fps, 120);
+        assert_eq!(dm.target_bitrate_kbps, 50_000);
     }
 
     #[test]

@@ -28,6 +28,10 @@ mod nvdec_ffi;
 #[cfg(target_os = "windows")]
 mod nvenc;
 mod nvenc_ffi;
+#[cfg(target_os = "windows")]
+mod vpl;
+#[cfg(target_os = "windows")]
+mod vpl_ffi;
 
 #[cfg(target_os = "windows")]
 pub use d3d11_csc::D3d11FrameInput;
@@ -97,10 +101,25 @@ fn amf_allowed() -> bool {
     )
 }
 
+/// Direct Intel oneVPL / MediaSDK (`libmfx64-gen.dll` / `libmfxhw64.dll`) hardware encoding and
+/// decoding is preferred on Intel GPUs unless `AETHER_VPL=0`.
+#[cfg(target_os = "windows")]
+fn vpl_allowed() -> bool {
+    !matches!(
+        std::env::var("AETHER_VPL")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "off" | "false" | "no"
+    )
+}
+
 #[cfg(target_os = "windows")]
 enum HwEncoder {
     Nvenc(nvenc::NvencEncoder),
     Amf(amf::AmfEncoder),
+    Vpl(vpl::VplEncoder),
     Mf(mf_h264::MfH264Encoder),
 }
 
@@ -108,13 +127,14 @@ enum HwEncoder {
 enum HwDecoder {
     Nvdec(nvdec::NvdecDecoder),
     Amf(amf::AmfDecoder),
+    Vpl(vpl::VplDecoder),
     Mf(mf_h264_dec::MfH264Decoder),
 }
 
 #[cfg(target_os = "windows")]
 impl HwDecoder {
-    /// Opens the best available hardware decoder across NVIDIA (NVDEC), AMD (AMF), and
-    /// Intel/generic Windows (Media Foundation DXVA).
+    /// Opens the best available hardware decoder across NVIDIA (NVDEC), AMD (AMF),
+    /// Intel (oneVPL Direct), and generic Windows (Media Foundation DXVA).
     fn open(codec: VideoCodec) -> Result<Self, String> {
         let mut errs = Vec::new();
         match nvdec::NvdecDecoder::new(codec) {
@@ -125,6 +145,12 @@ impl HwDecoder {
             match amf::AmfDecoder::new(codec) {
                 Ok(d) => return Ok(Self::Amf(d)),
                 Err(e) => errs.push(format!("AMF: {e}")),
+            }
+        }
+        if vpl_allowed() {
+            match vpl::VplDecoder::new(codec) {
+                Ok(d) => return Ok(Self::Vpl(d)),
+                Err(e) => errs.push(format!("VPL: {e}")),
             }
         }
         match mf_h264_dec::MfH264Decoder::new(codec) {
@@ -140,6 +166,7 @@ impl HwDecoder {
         match self {
             Self::Nvdec(d) => d.name(),
             Self::Amf(d) => d.name(),
+            Self::Vpl(d) => d.name(),
             Self::Mf(d) => d.name(),
         }
     }
@@ -155,6 +182,7 @@ impl HwDecoder {
         match self {
             Self::Nvdec(d) => d.decode_into(annexb, width, height, bt709, recycle),
             Self::Amf(d) => d.decode_into(annexb, width, height, bt709, recycle),
+            Self::Vpl(d) => d.decode_into(annexb, width, height, bt709, recycle),
             Self::Mf(d) => d.decode_into(annexb, width, height, bt709, recycle),
         }
     }
@@ -213,9 +241,13 @@ impl HwEncoder {
         matches!(self, Self::Amf(_))
     }
 
+    fn is_vpl(&self) -> bool {
+        matches!(self, Self::Vpl(_))
+    }
+
     fn uses_d3d11_surfaces(&self) -> bool {
         match self {
-            Self::Nvenc(_) | Self::Amf(_) => true,
+            Self::Nvenc(_) | Self::Amf(_) | Self::Vpl(_) => true,
             Self::Mf(m) => m.uses_d3d11_surfaces(),
         }
     }
@@ -224,6 +256,7 @@ impl HwEncoder {
         match self {
             Self::Nvenc(_) => {}
             Self::Amf(a) => a.request_idr(),
+            Self::Vpl(v) => v.request_idr(),
             Self::Mf(m) => m.request_idr(),
         }
     }
@@ -232,6 +265,7 @@ impl HwEncoder {
         match self {
             Self::Nvenc(n) => n.set_idr_boost(factor),
             Self::Amf(_) => {}
+            Self::Vpl(v) => v.set_idr_boost(factor),
             Self::Mf(m) => m.set_idr_boost(factor),
         }
     }
@@ -240,6 +274,7 @@ impl HwEncoder {
         match self {
             Self::Nvenc(n) => n.set_qp_cap_released(released),
             Self::Amf(a) => a.set_qp_cap_released(released),
+            Self::Vpl(v) => v.set_qp_cap_released(released),
             Self::Mf(m) => m.set_qp_cap_released(released),
         }
     }
@@ -248,6 +283,7 @@ impl HwEncoder {
         match self {
             Self::Nvenc(n) => n.set_sharpness_boost(active),
             Self::Amf(a) => a.set_sharpness_boost(active),
+            Self::Vpl(v) => v.set_sharpness_boost(active),
             Self::Mf(m) => m.set_sharpness_boost(active, qp_cap_released),
         }
     }
@@ -259,6 +295,9 @@ impl HwEncoder {
             }
             Self::Amf(a) => {
                 let _ = a.reconfigure_bitrate(bitrate_kbps, fps);
+            }
+            Self::Vpl(v) => {
+                let _ = v.reconfigure_rate(bitrate_kbps, fps);
             }
             Self::Mf(m) => {
                 m.set_fps(fps);
@@ -275,6 +314,7 @@ impl HwEncoder {
         match self {
             Self::Nvenc(n) => n.encode_dxgi_surface(nv12_tex, force_keyframe),
             Self::Amf(a) => a.encode_dxgi_surface(nv12_tex, force_keyframe),
+            Self::Vpl(v) => v.encode_dxgi_surface(nv12_tex, force_keyframe),
             Self::Mf(m) => m.encode_dxgi_surface(nv12_tex, force_keyframe),
         }
     }
@@ -287,6 +327,7 @@ impl HwEncoder {
         match self {
             Self::Nvenc(n) => n.encode_dxgi_surface(nv12_tex, force_keyframe),
             Self::Amf(a) => a.reencode_last_surface(nv12_tex, force_keyframe),
+            Self::Vpl(v) => v.encode_dxgi_surface(nv12_tex, force_keyframe),
             Self::Mf(m) => m.encode_dxgi_surface(nv12_tex, force_keyframe),
         }
     }
@@ -299,13 +340,14 @@ impl HwEncoder {
         match self {
             Self::Nvenc(_) => Err("NVENC Direct requires D3D11 surface input".to_string()),
             Self::Amf(_) => Err("AMD AMF Direct requires D3D11 surface input".to_string()),
+            Self::Vpl(_) => Err("Intel oneVPL Direct requires D3D11 surface input".to_string()),
             Self::Mf(m) => m.encode_nv12(nv12, force_keyframe),
         }
     }
 
     fn poll_pending(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
         match self {
-            Self::Nvenc(_) => Ok(None),
+            Self::Nvenc(_) | Self::Vpl(_) => Ok(None),
             Self::Amf(a) => a.poll_pending(),
             Self::Mf(m) => m.poll_pending(),
         }
@@ -694,6 +736,8 @@ pub struct ScreenEncoder {
     #[cfg(target_os = "windows")]
     amf_failed_device_key: Option<usize>,
     #[cfg(target_os = "windows")]
+    vpl_failed_device_key: Option<usize>,
+    #[cfg(target_os = "windows")]
     last_d3d11_surface: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
     #[cfg(target_os = "windows")]
     nvenc_direct_bgra_failed: bool,
@@ -758,6 +802,8 @@ impl ScreenEncoder {
             nvenc_failed_device_key: None,
             #[cfg(target_os = "windows")]
             amf_failed_device_key: None,
+            #[cfg(target_os = "windows")]
+            vpl_failed_device_key: None,
             #[cfg(target_os = "windows")]
             last_d3d11_surface: None,
             #[cfg(target_os = "windows")]
@@ -994,6 +1040,8 @@ impl ScreenEncoder {
             self.gpu_csc_failed = false;
             self.hevc_failed = false;
             self.nvenc_failed_device_key = None;
+            self.amf_failed_device_key = None;
+            self.vpl_failed_device_key = None;
             self.nvenc_direct_bgra_failed = false;
             self.hw_mft_recoveries = 0;
             self.force_next_idr = true;
@@ -1014,6 +1062,8 @@ impl ScreenEncoder {
             return false;
         }
 
+        let dev_key_probe = input.device.as_raw() as usize;
+        let preserve_exact_dims = vpl_allowed() && self.vpl_failed_device_key != Some(dev_key_probe);
         let csc_matches = self.gpu_csc.as_ref().is_some_and(|c| {
             c.matches(
                 &input.device,
@@ -1022,6 +1072,7 @@ impl ScreenEncoder {
                 input.height,
                 enc_w,
                 enc_h,
+                preserve_exact_dims,
             )
         });
         if !csc_matches {
@@ -1035,6 +1086,7 @@ impl ScreenEncoder {
                 input.height,
                 enc_w,
                 enc_h,
+                preserve_exact_dims,
             ) {
                 Ok(csc) => self.gpu_csc = Some(csc),
                 Err(err) => {
@@ -1205,14 +1257,93 @@ impl ScreenEncoder {
                 }
                 Err(err) => {
                     tracing::info!(
-                        "AMD AMF Direct unavailable ({err}); trying Media Foundation MFT"
+                        "AMD AMF Direct unavailable ({err}); trying Intel oneVPL / Media Foundation MFT"
                     );
                     self.amf_failed_device_key = Some(dev_key);
                 }
             }
         }
 
-        // On Intel iGPU (0x8086), prefer battle-tested H.264 QSV MFT bound to the exact
+        if vpl_allowed() && self.vpl_failed_device_key != Some(dev_key) {
+            let mut vpl_res = vpl::VplEncoder::new_d3d11(
+                &input.device,
+                &input.context,
+                enc_w,
+                enc_h,
+                self.target_bitrate_kbps,
+                u32::from(self.target_fps),
+                used_codec,
+            );
+            if vpl_res.is_err() && used_codec == VideoCodec::Hevc {
+                if let Ok(enc_h264) = vpl::VplEncoder::new_d3d11(
+                    &input.device,
+                    &input.context,
+                    enc_w,
+                    enc_h,
+                    self.target_bitrate_kbps,
+                    u32::from(self.target_fps),
+                    VideoCodec::H264,
+                ) {
+                    tracing::warn!(
+                        "Intel oneVPL Direct HEVC unavailable ({}); falling back to oneVPL H.264",
+                        vpl_res.as_ref().err().map(String::as_str).unwrap_or_default()
+                    );
+                    self.hevc_failed = true;
+                    used_codec = VideoCodec::H264;
+                    vpl_res = Ok(enc_h264);
+                }
+            }
+            match vpl_res {
+                Ok(mut enc) => {
+                    enc.set_idr_boost(self.idr_boost);
+                    enc.set_qp_cap_released(self.qp_cap_released);
+                    self.backend = enc.name().to_string();
+                    tracing::info!(
+                        "hardware {} encoder {} at {enc_w}x{enc_h} {}fps",
+                        used_codec.label(),
+                        self.backend,
+                        self.target_fps,
+                    );
+                    self.active_codec = used_codec;
+                    self.hw = Some(HwEncoder::Vpl(enc));
+                    self.hw_device_key = dev_key;
+                    self.hw_device_gen = input.device_generation;
+                    self.hw_bt709 = true;
+                    self.h264 = None;
+                    self.h264_dims = (enc_w, enc_h);
+                    self.h264_fps = self.target_fps;
+                    self.h264_bitrate_kbps = self.target_bitrate_kbps;
+                    self.frames_since_reconfig = 0;
+                    self.force_next_idr = true;
+                    return true;
+                }
+                Err(err) => {
+                    tracing::info!(
+                        "Intel oneVPL Direct unavailable ({err}); trying Media Foundation MFT"
+                    );
+                    self.vpl_failed_device_key = Some(dev_key);
+                    // Rebuild CSC with 16-row height alignment if falling back to Intel MFT staging.
+                    if let Ok(csc) = d3d11_csc::D3d11VideoConverter::new(
+                        &input.device,
+                        &input.context,
+                        input.device_generation,
+                        input.width,
+                        input.height,
+                        enc_w,
+                        enc_h,
+                        false,
+                    ) {
+                        self.gpu_csc = Some(csc);
+                    }
+                }
+            }
+        }
+        let (enc_w, enc_h) = self
+            .gpu_csc
+            .as_ref()
+            .map_or((enc_w, enc_h), |c| c.dst_dims());
+
+        // On Intel iGPU (0x8086) MFT fallback, prefer battle-tested H.264 QSV MFT bound to the exact
         // capture LUID unless `AETHER_ALLOW_INTEL_HEVC=1`.
         let allow_intel_hevc = std::env::var("AETHER_ALLOW_INTEL_HEVC")
             .ok()
@@ -1578,6 +1709,7 @@ impl ScreenEncoder {
                         Err(err) => {
                             let was_nvenc = self.hw.as_ref().is_some_and(HwEncoder::is_nvenc);
                             let was_amf = self.hw.as_ref().is_some_and(HwEncoder::is_amf);
+                            let was_vpl = self.hw.as_ref().is_some_and(HwEncoder::is_vpl);
                             self.hw = None;
                             self.last_d3d11_surface = None;
                             self.force_next_idr = true;
@@ -1593,6 +1725,15 @@ impl ScreenEncoder {
                                 );
                                 self.amf_failed_device_key =
                                     Some(windows::core::Interface::as_raw(&input.device) as usize);
+                                self.hw_mft_recoveries = 0;
+                                return Ok(None);
+                            } else if was_vpl && self.hw_mft_recoveries >= 2 {
+                                tracing::warn!(
+                                    "Intel oneVPL Direct encode failed ({err}); falling back to Media Foundation MFT"
+                                );
+                                self.vpl_failed_device_key =
+                                    Some(windows::core::Interface::as_raw(&input.device) as usize);
+                                self.gpu_csc = None;
                                 self.hw_mft_recoveries = 0;
                                 return Ok(None);
                             } else if self.hw_mft_recoveries < 3 {
@@ -2228,6 +2369,7 @@ impl ScreenDecoder {
         {
             nvdec::NvdecDecoder::hevc_available()
                 || (amf_allowed() && amf::AmfDecoder::hevc_available())
+                || (vpl_allowed() && vpl::VplDecoder::hevc_available())
                 || mf_h264_dec::MfH264Decoder::hevc_available()
         }
         #[cfg(not(target_os = "windows"))]
@@ -2333,7 +2475,7 @@ impl ScreenDecoder {
                     );
                     // Secondary hardware fallback: if AMF/NVDEC fails on an IDR, try Media
                     // Foundation DXVA hardware before ever falling back to CPU software decode.
-                    if matches!(slot, Some(HwDecoder::Amf(_)) | Some(HwDecoder::Nvdec(_))) {
+                    if matches!(slot, Some(HwDecoder::Amf(_)) | Some(HwDecoder::Nvdec(_)) | Some(HwDecoder::Vpl(_))) {
                         if let Ok(mf_dec) = mf_h264_dec::MfH264Decoder::new(codec) {
                             tracing::info!(
                                 "Switching {} hardware decoder fallback -> {}",

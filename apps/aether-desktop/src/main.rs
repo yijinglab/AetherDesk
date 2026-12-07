@@ -206,6 +206,24 @@ fn save_auto_rotate_passcode(enabled: bool) {
     let _ = std::fs::write(path, if enabled { "1" } else { "0" });
 }
 
+fn degrade_policy_settings_path() -> PathBuf {
+    app_data_dir(false).join("degrade_policy.txt")
+}
+
+fn load_saved_fluid_motion() -> bool {
+    std::fs::read_to_string(degrade_policy_settings_path())
+        .ok()
+        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "fluid" | "true"))
+}
+
+fn save_fluid_motion_locally(fluid: bool) {
+    let path = degrade_policy_settings_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, if fluid { "fluid" } else { "office" });
+}
+
 #[derive(Clone)]
 struct ActiveHostSession {
     id: u64,
@@ -698,6 +716,10 @@ fn main() -> anyhow::Result<()> {
     ui.set_local_endpoint_id(hex::encode(identity.public_bytes()).into());
     ui.set_local_passcode(active_passcode.read().as_str().into());
     ui.set_auto_rotate_passcode(auto_rotate_initial);
+    ui.set_degrade_policy_index(if load_saved_fluid_motion() { 1 } else { 0 });
+    ui.on_save_degrade_policy(move |idx| {
+        save_fluid_motion_locally(idx == 1);
+    });
     refresh_known_peers_ui(&ui, &known_peers_store);
     refresh_trusted_peers_ui(&ui, &trusted_store);
     if let Some(saved_url) = load_saved_signal_url() {
@@ -891,20 +913,23 @@ fn main() -> anyhow::Result<()> {
         let ui_weak = ui.as_weak();
         ui.on_connect_remote(
             move |target, passcode, yuv444, resolution_index, scale_index, fps_index, bitrate_str| {
-                let (sig_url, relay_url, codec_index, audio_enabled) = ui_weak
+                let (sig_url, relay_url, codec_index, audio_enabled, fluid_motion) = ui_weak
                     .upgrade()
                     .map(|w| {
                         let sig = w.get_signal_url_input().to_string();
                         let rel = w.get_relay_url_input().to_string().trim().to_string();
+                        let fluid = w.get_degrade_policy_index() == 1;
                         save_relay_url_locally(&rel);
+                        save_fluid_motion_locally(fluid);
                         (
                             sig,
                             if rel.is_empty() { None } else { Some(rel) },
                             w.get_stream_codec_index(),
                             w.get_audio_enabled(),
+                            fluid,
                         )
                     })
-                    .unwrap_or_else(|| ("http://127.0.0.1:8440".into(), None, 0, true));
+                    .unwrap_or_else(|| ("http://127.0.0.1:8440".into(), None, 0, true, false));
 
                 let ui_status = ui_weak.clone();
                 viewer_worker::spawn_remote_viewer_process(
@@ -926,6 +951,7 @@ fn main() -> anyhow::Result<()> {
                             .as_str()
                             .to_string(),
                         audio_enabled,
+                        fluid_motion,
                     },
                     move |status_msg| {
                         let ui_cb = ui_status.clone();
