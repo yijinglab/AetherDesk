@@ -44,7 +44,8 @@ use windows::{
 /// AMF, which hold 2-4 input surfaces in flight) plus `last_d3d11_surface` never collide with
 /// `VideoProcessorBlt`, while avoiding unnecessary upfront UMA memory allocation.
 const NV12_POOL_LEN: usize = 8;
-const NVIDIA_PCI_VENDOR_ID: u32 = 0x10DE;
+const AMD_PCI_VENDOR_ID: u32 = 0x1002;
+const INTEL_PCI_VENDOR_ID: u32 = 0x8086;
 
 /// Captured desktop VRAM texture plus the multithread-protected D3D11 device on the same adapter.
 #[derive(Clone, Debug)]
@@ -93,7 +94,7 @@ pub(crate) struct D3d11VideoConverter {
     processor: ID3D11VideoProcessor,
     src_dims: (u32, u32),
     dst_dims: (u32, u32),
-    is_nvidia: bool,
+    vendor_id: u32,
     nv12_pool: Vec<Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>>,
     shared_bridge: [Option<ID3D11Texture2D>; 8],
     bridge_fence: Option<ID3D11Query>,
@@ -123,12 +124,13 @@ impl D3d11VideoConverter {
             }
             let _lock = D3d11LockGuard::acquire(multithread.as_ref());
 
-            let is_nvidia = device
+            let vendor_id = device
                 .cast::<IDXGIDevice>()
                 .ok()
                 .and_then(|d| d.GetAdapter().ok())
                 .and_then(|a| a.GetDesc().ok())
-                .is_some_and(|desc| desc.VendorId == NVIDIA_PCI_VENDOR_ID);
+                .map(|desc| desc.VendorId)
+                .unwrap_or(0);
 
             let video_device: ID3D11VideoDevice = device
                 .cast()
@@ -229,7 +231,7 @@ impl D3d11VideoConverter {
                     &enumerator,
                     dst_w,
                     dst_h,
-                    is_nvidia,
+                    vendor_id,
                 )?;
                 *slot = Some((tex, out_view));
             }
@@ -247,7 +249,7 @@ impl D3d11VideoConverter {
                 processor,
                 src_dims: (src_w, src_h),
                 dst_dims: (dst_w, dst_h),
-                is_nvidia,
+                vendor_id,
                 nv12_pool,
                 shared_bridge: Default::default(),
                 bridge_fence: None,
@@ -284,17 +286,17 @@ impl D3d11VideoConverter {
         enumerator: &ID3D11VideoProcessorEnumerator,
         width: u32,
         height: u32,
-        is_nvidia: bool,
+        vendor_id: u32,
     ) -> Result<(ID3D11Texture2D, ID3D11VideoProcessorOutputView), String> {
-        // Intel QSV / AMD AMF MFTs bind `D3D11_BIND_VIDEO_ENCODER` surfaces directly to the hardware
-        // VDEnc/VCN engine without a hidden internal `ImmediateContext` VPP copy; NVIDIA Direct NVENC
-        // requires `RENDER_TARGET | SHADER_RESOURCE` (without `VIDEO_ENCODER`).
+        // Intel QSV MFT binds `D3D11_BIND_VIDEO_ENCODER` directly to VDEnc without a hidden VPP
+        // copy; Direct NVENC and Direct AMD AMF require `RENDER_TARGET | SHADER_RESOURCE`.
         let rt_sr = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
         let rt_ve = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32;
-        // Both Direct NVENC and Direct AMD AMF require D3D11_BIND_SHADER_RESOURCE so the driver
-        // reads the NV12 surface directly without an implicit 4K GPU copy under ID3D11Multithread.
-        let _ = is_nvidia;
-        let bind_candidates = [rt_sr, rt_ve, D3D11_BIND_RENDER_TARGET.0 as u32];
+        let bind_candidates = if vendor_id == INTEL_PCI_VENDOR_ID {
+            [rt_ve, rt_sr, D3D11_BIND_RENDER_TARGET.0 as u32]
+        } else {
+            [rt_sr, rt_ve, D3D11_BIND_RENDER_TARGET.0 as u32]
+        };
 
         let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -357,7 +359,7 @@ impl D3d11VideoConverter {
                     &self.enumerator,
                     self.dst_dims.0,
                     self.dst_dims.1,
-                    self.is_nvidia,
+                    self.vendor_id,
                 )?;
                 self.nv12_pool[slot_idx] = Some(pair);
             }
@@ -409,10 +411,11 @@ impl D3d11VideoConverter {
             let _ = ManuallyDrop::take(&mut streams[0].pInputSurface);
             blt_res.map_err(|e| format!("VideoProcessorBlt: {e}"))?;
 
-            // NVIDIA runs NVENC on the same D3D11Device (and rejects SHARED_KEYEDMUTEX): flush the
-            // VideoProcessorBlt command buffer to WDDM before NVENC's separate hardware video engine
-            // maps `out_tex`, preventing half-converted scanline tearing and UV chroma streaks.
-            if self.is_nvidia {
+            // NVIDIA NVENC and Intel QSV MFT both run on the capture D3D11Device and do NOT
+            // acquire IDXGIKeyedMutex. Only AMD AMF uses an independent encode device and needs
+            // `shared_bridge`; feeding a SHARED_KEYEDMUTEX surface to Intel MFT causes severe
+            // NV12 Y/UV plane misalignment (magenta/green tint), horizontal wrap, and 65ms stalls.
+            if self.vendor_id != AMD_PCI_VENDOR_ID {
                 self.context.Flush();
                 out_tex
             } else {

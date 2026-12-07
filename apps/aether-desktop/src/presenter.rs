@@ -435,8 +435,12 @@ pub async fn serve_authenticated_peer(
                     // traffic or hitting real queue congestion; idle VBR frames (1-5 Mbps while
                     // reading static text) or normal relay RTT in-flight counts must not poison `measured_cap`.
                     let path_loaded = had_backlog || saturated_ctrl.swap(false, Ordering::Relaxed);
-                    if let Some(kbps) = delivery.kbps(Instant::now()) {
-                        abr.note_sent_rate(kbps);
+                    let observed_kbps = delivery.kbps(Instant::now());
+                    // Always update observed send rate (0 when idle / <3 frames in 600 ms) so
+                    // `idle_frozen` stays active above 15 Mbps (preventing blind LAN ramp to
+                    // 1000 Mbps) while still allowing automatic recovery below 15 Mbps.
+                    abr.note_sent_rate(observed_kbps.unwrap_or(0));
+                    if let Some(kbps) = observed_kbps {
                         let target_now = cfg_ctrl.lock().decision.target_bitrate_kbps;
                         if path_loaded && kbps >= (target_now * 75 / 100) {
                             abr.note_delivery_rate(kbps);

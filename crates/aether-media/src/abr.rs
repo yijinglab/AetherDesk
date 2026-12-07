@@ -34,9 +34,9 @@ impl NetworkTier {
     /// Safe physical-link ABR ceiling in kbps for this tier.
     pub fn ceiling_kbps(self) -> u32 {
         match self {
-            Self::Tier1Lan => 1_000_000,
-            Self::Tier2Ipv6Direct => 1_000_000,
-            Self::Tier3Ipv4P2p => 1_000_000,
+            Self::Tier1Lan => 100_000,
+            Self::Tier2Ipv6Direct => 100_000,
+            Self::Tier3Ipv4P2p => 80_000,
             Self::Tier4XdpRelay => 45_000,
             Self::Tier5PublicRelay => 15_000,
         }
@@ -1059,9 +1059,9 @@ mod tests {
         assert_eq!(NetworkTier::classify(false, "Relay", true), NetworkTier::Tier4XdpRelay);
         assert_eq!(NetworkTier::classify(false, "Relay", false), NetworkTier::Tier5PublicRelay);
 
-        assert_eq!(NetworkTier::Tier1Lan.ceiling_kbps(), 1_000_000);
-        assert_eq!(NetworkTier::Tier2Ipv6Direct.ceiling_kbps(), 1_000_000);
-        assert_eq!(NetworkTier::Tier3Ipv4P2p.ceiling_kbps(), 1_000_000);
+        assert_eq!(NetworkTier::Tier1Lan.ceiling_kbps(), 100_000);
+        assert_eq!(NetworkTier::Tier2Ipv6Direct.ceiling_kbps(), 100_000);
+        assert_eq!(NetworkTier::Tier3Ipv4P2p.ceiling_kbps(), 80_000);
         assert_eq!(NetworkTier::Tier4XdpRelay.ceiling_kbps(), 45_000);
         assert_eq!(NetworkTier::Tier5PublicRelay.ceiling_kbps(), 15_000);
 
@@ -1210,5 +1210,41 @@ mod tests {
         assert_eq!(drs.update(2_100, t0 + ms(6_000)), (1280, 720));
         // Recovers cleanly to 4K once bitrate exceeds 13.5 Mbps and hold elapses
         assert_eq!(drs.update(15_000, t0 + ms(6_000)), (3840, 2160));
+    }
+
+    #[test]
+    fn test_zero_sent_rate_freezes_lan_above_15m_but_still_recovers_below_15m() {
+        let mut abr = AbrController::new(15_000, 60);
+        abr.set_auto_negotiation(false, true, 24, 60, 1_500, 1_000_000);
+        abr.set_network_tier(NetworkTier::Tier1Lan);
+        let mut t = Instant::now();
+        let d0 = abr.on_path_sample_at(t, 0, 1_000, 4_000, true);
+        // Clean LAN fast-starts at 25 Mbps, then idle 0 kbps must freeze at 25 Mbps (never 100M/1000M).
+        assert_eq!(d0.target_bitrate_kbps, 25_000);
+        let mut d = d0;
+        for _ in 0..20 {
+            t += Duration::from_secs(2);
+            abr.note_sent_rate_at(t, 0);
+            d = abr.on_path_sample_at(t, 0, 1_000, 4_000, true);
+        }
+        assert_eq!(d.target_bitrate_kbps, 25_000, "idle LAN ramped blindly to {}", d.target_bitrate_kbps);
+
+        // Meanwhile, if a relay session drops to ~2 Mbps and goes idle (0 kbps), it MUST still recover to >=15 Mbps.
+        let mut relay_abr = AbrController::new(2_000, 60);
+        relay_abr.set_auto_negotiation(false, true, 24, 60, 1_500, 45_000);
+        relay_abr.set_network_tier(NetworkTier::Tier4XdpRelay);
+        let mut rt = Instant::now();
+        for _ in 0..8 {
+            rt += Duration::from_millis(450);
+            relay_abr.note_sender_backlog();
+            let _ = relay_abr.on_path_sample_at(rt, 30, 50_000, 80_000, false);
+        }
+        let mut rd = relay_abr.on_path_sample_at(rt, 0, 1_000, 25_000, false);
+        for _ in 0..14 {
+            rt += Duration::from_secs(2);
+            relay_abr.note_sent_rate_at(rt, 0);
+            rd = relay_abr.on_path_sample_at(rt, 0, 1_000, 25_000, false);
+        }
+        assert!(rd.target_bitrate_kbps >= 15_000, "idle 0 kbps locked cap at {}", rd.target_bitrate_kbps);
     }
 }

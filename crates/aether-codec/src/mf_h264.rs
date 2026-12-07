@@ -389,7 +389,9 @@ impl MfH264Encoder {
             (None, None, false)
         };
 
-        let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(u64::from(u32::MAX)) as u32;
+        let max_hw_kbps = if codec == VideoCodec::Hevc { 60_000 } else { 80_000 };
+        let bitrate_bps = (u64::from(bitrate_kbps.clamp(1_000, max_hw_kbps)) * 1_000)
+            .min(u64::from(u32::MAX)) as u32;
         let max_bitrate_bps = mf_peak_bitrate_bps(bitrate_bps, codec == VideoCodec::Hevc);
         let vbv_bytes = compute_vbv_bytes(width, height, bitrate_bps, fps);
         let codec_api: Option<ICodecAPI> = transform.cast().ok();
@@ -467,7 +469,11 @@ impl MfH264Encoder {
         }
 
         let in_type = Self::video_type(&MFVideoFormat_NV12, width, height, fps)?;
-        let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, width);
+        // Only set linear DEFAULT_STRIDE for tightly-packed CPU NV12 buffers; D3D11 VRAM
+        // surfaces on Intel QSV have hardware-aligned RowPitch (64/128/256B) queried via DXGI.
+        if !d3d11_surfaces {
+            let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, width);
+        }
         let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, matrix);
         let _ = in_type.SetUINT32(
             &MF_MT_VIDEO_NOMINAL_RANGE,
@@ -697,7 +703,9 @@ impl MfH264Encoder {
 
     /// Changes the target bitrate without re-creating the encoder (where the driver supports it).
     pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> bool {
-        let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(u64::from(u32::MAX)) as u32;
+        let max_hw_kbps = if self.codec == VideoCodec::Hevc { 60_000 } else { 80_000 };
+        let bitrate_bps = (u64::from(bitrate_kbps.clamp(1_000, max_hw_kbps)) * 1_000)
+            .min(u64::from(u32::MAX)) as u32;
         let max_bitrate_bps = mf_peak_bitrate_bps(bitrate_bps, self.codec == VideoCodec::Hevc);
         let vbv_bytes = compute_vbv_bytes(self.width, self.height, bitrate_bps, self.fps);
         let Some(api) = &self.codec_api else {
