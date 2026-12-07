@@ -45,9 +45,9 @@ impl NetworkTier {
     /// Maximum unacknowledged in-flight frames allowed before BDP frame pacing holds capture.
     pub fn max_inflight_frames(self) -> u32 {
         match self {
-            Self::Tier1Lan => 2,
-            Self::Tier2Ipv6Direct => 3,
-            Self::Tier3Ipv4P2p => 3,
+            Self::Tier1Lan => 4,
+            Self::Tier2Ipv6Direct => 4,
+            Self::Tier3Ipv4P2p => 4,
             Self::Tier4XdpRelay => 6,
             Self::Tier5PublicRelay => 5,
         }
@@ -509,7 +509,7 @@ impl AbrController {
         let lan_floor_applies = is_low_rtt_direct && loss_rate_permille < 30;
         let lan_floor_kbps = if lan_floor_applies {
             effective_max_bitrate
-                .min(12_000)
+                .min(15_000)
                 .max(self.min_bitrate_kbps)
         } else {
             self.min_bitrate_kbps
@@ -884,8 +884,8 @@ mod tests {
             after_backlog = abr.on_path_sample(0, 1_000, 2_000, true);
         }
         assert!(
-            after_backlog.target_bitrate_kbps >= 12_000,
-            "clean-loss LAN must hold >=12 Mbps floor ({} kbps)",
+            after_backlog.target_bitrate_kbps >= 15_000,
+            "clean-loss LAN must hold >=15 Mbps floor ({} kbps)",
             after_backlog.target_bitrate_kbps
         );
         if after_backlog.target_bitrate_kbps < 25_000 {

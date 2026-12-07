@@ -354,9 +354,9 @@ impl AmfEncoder {
 
     unsafe fn configure_properties(&mut self, bitrate_kbps: u32, fps: u32) {
         let capped_kbps = if self.codec == VideoCodec::Hevc {
-            bitrate_kbps.clamp(1_500, 45_000)
+            bitrate_kbps.clamp(1_500, 100_000)
         } else {
-            bitrate_kbps.clamp(1_500, 60_000)
+            bitrate_kbps.clamp(1_500, 150_000)
         };
         let bitrate_bps = u64::from(capped_kbps) * 1_000;
         let peak_bps = u64::from(mf_peak_bitrate_bps(
@@ -503,9 +503,9 @@ impl AmfEncoder {
 
     pub fn reconfigure_bitrate(&mut self, bitrate_kbps: u32, _fps: u32) -> Result<(), String> {
         let capped_kbps = if self.codec == VideoCodec::Hevc {
-            bitrate_kbps.clamp(1_500, 45_000)
+            bitrate_kbps.clamp(1_500, 100_000)
         } else {
-            bitrate_kbps.clamp(1_500, 60_000)
+            bitrate_kbps.clamp(1_500, 150_000)
         };
         let bitrate_bps = u64::from(capped_kbps) * 1_000;
         // Throttle dynamic rate changes (deadband >=15%, interval >=2.5s) and never touch

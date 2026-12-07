@@ -1379,7 +1379,7 @@ pub async fn serve_authenticated_peer(
                     // Only treat an in-flight ceiling hit as congestion when the send->ACK queue
                     // is actually growing above the RTT floor; pure propagation-RTT pacing on a
                     // clean relay link (q1-3ms) must not trigger immediate 0.70 ABR backoff.
-                    let queue_growing = draining || state_snap.ack_queue_us > 15_000;
+                    let queue_growing = draining || state_snap.ack_queue_us > 35_000;
                     if state_snap.highest_acked_seq > 0 && queue_growing {
                         saturated_enc.store(true, Ordering::Relaxed);
                         let since = *backlog_since.get_or_insert_with(Instant::now);
