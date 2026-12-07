@@ -353,10 +353,12 @@ impl AmfEncoder {
     }
 
     unsafe fn configure_properties(&mut self, bitrate_kbps: u32, fps: u32) {
+        // Keep Polaris VCE 3.4 strictly within HEVC Main Tier Level 5.1 (<=45 Mbps) / H.264 (<=60 Mbps),
+        // matching v0.2.59's proven tear-free, block-free configuration.
         let capped_kbps = if self.codec == VideoCodec::Hevc {
-            bitrate_kbps.clamp(1_500, 100_000)
+            bitrate_kbps.clamp(1_500, 45_000)
         } else {
-            bitrate_kbps.clamp(1_500, 150_000)
+            bitrate_kbps.clamp(1_500, 60_000)
         };
         let bitrate_bps = u64::from(capped_kbps) * 1_000;
         let peak_bps = u64::from(mf_peak_bitrate_bps(
@@ -370,15 +372,9 @@ impl AmfEncoder {
             self.width,
             self.height,
         ));
-        let vbv_floor = if bitrate_kbps <= 4_000 {
-            1_500_000
-        } else {
-            4_000_000
-        };
-        let vbv_bits = (bitrate_bps / 2).clamp(min_vbv.max(vbv_floor), 32_000_000);
-        let low_rate_4k = self.width >= 2560 && bitrate_kbps <= 4_000;
-        let init_max_qp_i: i64 = if low_rate_4k { 35 } else { 30 };
-        let init_max_qp_p: i64 = if low_rate_4k { 35 } else { 32 };
+        let vbv_bits = (bitrate_bps / 2).clamp(min_vbv.max(4_000_000), 32_000_000);
+        let init_max_qp_i: i64 = 30;
+        let init_max_qp_p: i64 = 32;
         // Keep VBAQ OFF at all resolutions in ULL mode: on Polaris (RX 480), VBAQ launches a
         // D3D11 compute shader on the 3D queue that stalls for 50-250 ms behind DWM window dragging
         // and contends with VideoProcessorBlt CSC. High bitrate + MaxQP=34 + DeBlocking keeps text sharp.
@@ -410,7 +406,9 @@ impl AmfEncoder {
                 set_prop(self.encoder, "HevcMaxNumRefFrames", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "HevcHeaderInsertionMode", AMFVariantStruct::from_i64(2));
                 set_prop(self.encoder, "HevcEnableVBAQ", AMFVariantStruct::from_bool(use_vbaq));
-                set_prop(self.encoder, "HevcHighMotionQualityBoostEnable", AMFVariantStruct::from_bool(true));
+                // Keep HighMotionQualityBoost OFF on Polaris ULL (v0.2.59): enabling it launches
+                // 3D-queue pre-analysis shaders that stall & tear behind VideoProcessorBlt.
+                set_prop(self.encoder, "HevcHighMotionQualityBoostEnable", AMFVariantStruct::from_bool(false));
                 // VideoEncoderHEVC.h: HevcDeBlockingFilter = true enables in-loop deblocking to eliminate 8x8/16x16 block seams.
                 set_prop(self.encoder, "HevcDeBlockingFilter", AMFVariantStruct::from_bool(true));
                 // Match D3D11VideoProcessor output (BT.709 Studio 16..235) using exact AMF VideoEncoderHEVC.h property names.
@@ -447,7 +445,7 @@ impl AmfEncoder {
                 set_prop(self.encoder, "IDRPeriod", AMFVariantStruct::from_i64(300));
                 set_prop(self.encoder, "MaxNumRefFrames", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "EnableVBAQ", AMFVariantStruct::from_bool(use_vbaq));
-                set_prop(self.encoder, "HighMotionQualityBoostEnable", AMFVariantStruct::from_bool(true));
+                set_prop(self.encoder, "HighMotionQualityBoostEnable", AMFVariantStruct::from_bool(false));
                 set_prop(self.encoder, "DeBlockingFilter", AMFVariantStruct::from_bool(true));
                 set_prop(self.encoder, "MinQP", AMFVariantStruct::from_i64(18));
                 set_prop(self.encoder, "MaxQP", AMFVariantStruct::from_i64(init_max_qp_p));
@@ -462,16 +460,14 @@ impl AmfEncoder {
         &self.label
     }
 
-    fn apply_qp_limits(&self) {
-        // Hard QP ceiling <= 35 even under weak networks; stop-motion settle frames temporarily
-        // tighten MaxQP to 24/25 to refine residual text edges.
-        let (max_qp_i, max_qp_p) = if self.sharpness_boost {
-            (24i64, 25i64)
-        } else if self.qp_cap_released {
-            (35i64, 35i64)
-        } else {
-            (30i64, 32i64)
-        };
+    pub fn set_qp_cap_released(&mut self, released: bool) {
+        if self.qp_cap_released == released {
+            return;
+        }
+        self.qp_cap_released = released;
+        // Exact v0.2.59 Polaris QP floor: never relax past 33/34 on desktop text.
+        let max_qp_i = if released { 33 } else { 30 };
+        let max_qp_p = if released { 34 } else { 32 };
         unsafe {
             match self.codec {
                 VideoCodec::Hevc => {
@@ -485,27 +481,18 @@ impl AmfEncoder {
         }
     }
 
-    pub fn set_qp_cap_released(&mut self, released: bool) {
-        if self.qp_cap_released == released {
-            return;
-        }
-        self.qp_cap_released = released;
-        self.apply_qp_limits();
-    }
-
+    /// No-op on AMF: toggling MaxQP around async `SubmitInput` races the live VCE pipeline.
     pub fn set_sharpness_boost(&mut self, active: bool) {
-        if self.sharpness_boost == active {
-            return;
-        }
         self.sharpness_boost = active;
-        self.apply_qp_limits();
     }
 
     pub fn reconfigure_bitrate(&mut self, bitrate_kbps: u32, _fps: u32) -> Result<(), String> {
+        // Keep Polaris VCE 3.4 strictly within HEVC Main Tier Level 5.1 (<=45 Mbps) / H.264 (<=60 Mbps),
+        // matching v0.2.59's proven tear-free, block-free configuration.
         let capped_kbps = if self.codec == VideoCodec::Hevc {
-            bitrate_kbps.clamp(1_500, 100_000)
+            bitrate_kbps.clamp(1_500, 45_000)
         } else {
-            bitrate_kbps.clamp(1_500, 150_000)
+            bitrate_kbps.clamp(1_500, 60_000)
         };
         let bitrate_bps = u64::from(capped_kbps) * 1_000;
         // Throttle dynamic rate changes (deadband >=15%, interval >=2.5s) and never touch
@@ -520,39 +507,15 @@ impl AmfEncoder {
         }
         self.applied_bitrate_bps = bitrate_bps;
         self.last_rate_update = Instant::now();
-        let enc_fps = self.effective_rc_fps(30);
-        let min_vbv = u64::from(single_frame_vbv_bits(
-            bitrate_bps.min(u64::from(u32::MAX)) as u32,
-            enc_fps,
-            self.width,
-            self.height,
-        ));
-        let vbv_floor = if capped_kbps <= 4_000 {
-            1_500_000
-        } else {
-            4_000_000
-        };
-        let vbv_bits = (bitrate_bps / 2).clamp(min_vbv.max(vbv_floor), 32_000_000);
-        let low_rate_4k = self.width >= 2560 && capped_kbps <= 4_000;
-        let (max_qp_i, max_qp_p): (i64, i64) = if self.sharpness_boost {
-            (24, 25)
-        } else if self.qp_cap_released || low_rate_4k {
-            (35, 35)
-        } else {
-            (30, 32)
-        };
+        // Exact v0.2.59 runtime rate update: ONLY touch TargetBitrate. Mutating VBVBufferSize
+        // or MaxQP mid-GOP on Polaris VCE 3.4 resets RC state and causes chroma blotches.
         unsafe {
             match self.codec {
                 VideoCodec::Hevc => {
                     set_prop(self.encoder, "HevcTargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
-                    set_prop(self.encoder, "HevcVBVBufferSize", AMFVariantStruct::from_i64(vbv_bits as i64));
-                    set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(max_qp_i));
-                    set_prop(self.encoder, "HevcMaxQP_P", AMFVariantStruct::from_i64(max_qp_p));
                 }
                 VideoCodec::H264 => {
                     set_prop(self.encoder, "TargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
-                    set_prop(self.encoder, "VBVBufferSize", AMFVariantStruct::from_i64(vbv_bits as i64));
-                    set_prop(self.encoder, "MaxQP", AMFVariantStruct::from_i64(max_qp_p));
                 }
             }
         }
