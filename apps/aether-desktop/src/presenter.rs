@@ -1,5 +1,5 @@
 use aether_capture::{CapturedDesktopFrame, DesktopCapturer};
-use aether_vdd::{VddController, VddResolution, VirtualDisplaySessionGuard};
+use aether_vdd::{SessionDisplay, VddController, VddResolution};
 use aether_codec::{ScreenEncoder, DEFAULT_MAX_OUTPUT};
 use aether_input::{ClipboardBridge, InputInjector};
 use aether_media::{
@@ -345,8 +345,8 @@ pub async fn serve_authenticated_peer(
     let sent_times_ctrl = frame_sent_times.clone();
     let conn_ctrl = conn.clone();
     let udp_fp_ctrl = udp_fastpath.clone();
-    /// Set by the encoder when the send path is genuinely congested/saturated so `ctrl_task`
-    /// skips feeding app-limited idle VBR rates into `AbrController`.
+    // Set by the encoder when the send path is genuinely congested/saturated so `ctrl_task`
+    // skips feeding app-limited idle VBR rates into `AbrController`.
     let link_saturated_hint = Arc::new(AtomicBool::new(false));
     let saturated_ctrl = link_saturated_hint.clone();
     let mut ctrl_rx = session.ctrl_rx;
@@ -929,7 +929,7 @@ pub async fn serve_authenticated_peer(
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let physical_count = DesktopCapturer::physical_monitor_count();
-        let mut _vdd_guard: Option<VirtualDisplaySessionGuard> = None;
+        let mut session_display: Option<SessionDisplay> = None;
         let mut initial_monitor_idx: u32 = 0;
 
         if physical_count == 0 || force_vdd {
@@ -941,17 +941,21 @@ pub async fn serve_authenticated_peer(
             tracing::info!(
                 "headless/VDD host detected (physical_monitors={physical_count}, force_vdd={force_vdd}); bringing up virtual display {init_mode}"
             );
-            match vdd_ctrl.ensure_headless_display(init_mode) {
-                Ok(guard) => {
-                    if let Some(idx) =
-                        DesktopCapturer::find_monitor_index_by_device_name(&guard.device_name)
-                    {
-                        initial_monitor_idx = idx;
+            match vdd_ctrl.acquire_session_display(force_vdd, init_mode) {
+                Ok(sess) => {
+                    if let Some(ref dev_name) = sess.device_name {
+                        if let Some(idx) =
+                            DesktopCapturer::find_monitor_index_by_device_name(dev_name)
+                        {
+                            initial_monitor_idx = idx;
+                        }
                     }
-                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
-                        text: format!("Virtual display active ({init_mode})"),
-                    });
-                    _vdd_guard = Some(guard);
+                    if sess.is_owned() {
+                        let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                            text: format!("Virtual display active ({init_mode})"),
+                        });
+                    }
+                    session_display = Some(sess);
                 }
                 Err(err) => {
                     tracing::warn!("failed to bring up Virtual-Display-Driver: {err}");
@@ -1013,22 +1017,26 @@ pub async fn serve_authenticated_peer(
             };
             if let Some(mode) = req_vdd_mode {
                 let cur_dims = capturer.dimensions();
-                let vdd_active =
-                    _vdd_guard.is_some() || !aether_vdd::display::list_vdd_displays().is_empty();
+                let vdd_active = session_display.as_ref().is_some_and(SessionDisplay::is_owned)
+                    || !aether_vdd::display::list_vdd_displays().is_empty();
                 if vdd_active
                     && last_applied_vdd_mode != Some(mode)
                     && (cur_dims.0 != mode.width || cur_dims.1 != mode.height)
                 {
-                    let res = if let Some(ref guard) = _vdd_guard {
-                        vdd_ctrl
-                            .set_resolution_for_device(&guard.device_name, mode)
-                            .map(|()| guard.device_name.clone())
+                    let res = if let Some(ref sess) = session_display {
+                        let dev = sess.device_name.clone().unwrap_or_default();
+                        sess.set_mode(mode).map(|applied| (dev, applied))
                     } else {
-                        vdd_ctrl.set_resolution(mode).map(|d| d.device_name)
+                        vdd_ctrl.set_resolution(mode).map(|d| {
+                            (
+                                d.device_name,
+                                VddResolution::clamped(d.width, d.height, d.refresh_hz),
+                            )
+                        })
                     };
                     match res {
-                        Ok(dev_name) => {
-                            last_applied_vdd_mode = Some(mode);
+                        Ok((dev_name, applied_mode)) => {
+                            last_applied_vdd_mode = Some(applied_mode);
                             std::thread::sleep(Duration::from_millis(250));
                             let target_idx =
                                 DesktopCapturer::find_monitor_index_by_device_name(&dev_name)
@@ -1059,10 +1067,9 @@ pub async fn serve_authenticated_peer(
                 } else {
                     aether_vdd::dpi::snap_dpi_percent(u32::from(dpi_req))
                 };
-                let dpi_res = if let Some(ref guard) = _vdd_guard {
-                    vdd_ctrl
-                        .set_dpi_for_device(&guard.device_name, target_pct)
-                        .map(|applied| (guard.device_name.clone(), applied))
+                let dpi_res = if let Some(ref sess) = session_display {
+                    let dev = sess.device_name.clone().unwrap_or_default();
+                    sess.set_dpi(target_pct).map(|applied| (dev, applied))
                 } else {
                     vdd_ctrl.set_dpi(target_pct)
                 };
