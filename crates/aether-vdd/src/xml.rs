@@ -111,6 +111,58 @@ pub fn ensure_resolution(xml: &str, mode: VddResolution) -> Result<(String, bool
     Ok((out, true))
 }
 
+/// Standard mode pool provisioned once when AetherDesk creates its virtual display, so runtime
+/// resizes only snap between advertised modes (`ChangeDisplaySettingsExW`) and never need a
+/// driver reload. 16:9, 16:10, ultrawide and Surface 3:2 families.
+pub const STANDARD_RESOLUTION_POOL: &[(u32, u32)] = &[
+    (1280, 720),
+    (1600, 900),
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+    (1440, 900),
+    (1920, 1200),
+    (2560, 1600),
+    (3840, 2400),
+    (2560, 1080),
+    (3440, 1440),
+    (2736, 1824),
+];
+
+/// Merges [`STANDARD_RESOLUTION_POOL`] (at 60 Hz) plus `extra` into `xml`, inserting only
+/// missing entries so user-tuned HDR / refresh / custom modes are preserved.
+pub fn ensure_resolution_pool(xml: &str, extra: VddResolution) -> Result<(String, bool), VddError> {
+    let mut out = xml.to_string();
+    let mut changed = false;
+    let pool = STANDARD_RESOLUTION_POOL
+        .iter()
+        .map(|&(w, h)| VddResolution::clamped(w, h, 60))
+        .chain(std::iter::once(extra));
+    for mode in pool {
+        let (next, c) = ensure_resolution(&out, mode)?;
+        out = next;
+        changed |= c;
+    }
+    Ok((out, changed))
+}
+
+/// File variant of [`ensure_resolution_pool`]; creates a default file when missing.
+pub fn ensure_resolution_pool_in_file(path: &Path, extra: VddResolution) -> Result<bool, VddError> {
+    let existing = if path.exists() {
+        std::fs::read_to_string(path)?
+    } else {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        default_vdd_settings_xml(1, "default", extra)
+    };
+    let (updated, changed) = ensure_resolution_pool(&existing, extra)?;
+    if changed || !path.exists() {
+        std::fs::write(path, updated)?;
+    }
+    Ok(changed)
+}
+
 /// Generates a minimal, upstream-compatible `vdd_settings.xml` when none exists yet.
 pub fn default_vdd_settings_xml(count: u32, gpu_name: &str, initial: VddResolution) -> String {
     let mut xml = format!(
@@ -399,5 +451,21 @@ mod tests {
 
         let (_, changed_again) = ensure_resolution(&updated, custom).unwrap();
         assert!(!changed_again);
+    }
+
+    #[test]
+    fn pool_merge_is_incremental_and_idempotent() {
+        let custom = VddResolution::new(1920, 1080, 60).unwrap();
+        let (merged, changed) = ensure_resolution_pool(SAMPLE_XML, custom).unwrap();
+        assert!(changed);
+        for &(w, h) in STANDARD_RESOLUTION_POOL {
+            assert!(has_resolution(&merged, VddResolution::new(w, h, 60).unwrap()), "{w}x{h}");
+        }
+        // Existing entry kept exactly once; user sections untouched.
+        assert_eq!(merged.matches("<width>1920</width>\n            <height>1080</height>").count()
+            + merged.matches("<width>1920</width>\r\n            <height>1080</height>").count(), 1);
+        assert!(merged.contains("<g_refresh_rate>120</g_refresh_rate>"));
+        let (_, again) = ensure_resolution_pool(&merged, custom).unwrap();
+        assert!(!again);
     }
 }

@@ -8,7 +8,9 @@
 //! 2. **CPU NV12 fallback (`encode_nv12`)**: feeds system-memory `NV12` buffers when no D3D11
 //!    device is supplied or when a hybrid-GPU system encodes on a separate adapter.
 
-use crate::rate_plan::{choose_mf_rate_control, mf_peak_bitrate_bps, MfRateControl};
+use crate::rate_plan::{
+    choose_mf_quality_vs_speed, choose_mf_rate_control, mf_peak_bitrate_bps, MfRateControl,
+};
 use crate::VideoCodec;
 use std::{
     collections::VecDeque,
@@ -20,7 +22,10 @@ use windows::{
     core::{Interface, GUID, PWSTR, VARIANT},
     Win32::{
         Foundation::LUID,
-        Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
+        Graphics::{
+            Direct3D11::{ID3D11Device, ID3D11Texture2D},
+            Dxgi::IDXGIDevice,
+        },
         Media::MediaFoundation::{
             eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_LowDelayVBR,
             eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_Base,
@@ -55,24 +60,27 @@ use windows::{
 };
 
 /// How long to wait for the MFT to ask for the next input frame before dropping a frame.
-const NEED_INPUT_TIMEOUT: Duration = Duration::from_millis(16);
-/// How long to wait for the encoded output of a frame just submitted. Later outputs are drained on
-/// idle ticks via [`MfH264Encoder::poll_pending`] or together with the next frame.
-const OUTPUT_TIMEOUT: Duration = Duration::from_millis(40);
+const NEED_INPUT_TIMEOUT: Duration = Duration::from_millis(8);
+/// How long to wait for the encoded output of a frame just submitted. Kept at 8 ms so an async
+/// MFT never blocks the LAN encode loop for 40 ms; late outputs are drained on the next tick.
+const OUTPUT_TIMEOUT: Duration = Duration::from_millis(8);
 
 fn compute_vbv_bytes(width: u32, height: u32, bitrate_bps: u32, fps: u32) -> u32 {
     let rc_fps = u64::from(fps.clamp(15, 60));
     let pixel_floor =
-        (u64::from(width) * u64::from(height) / 5).clamp(256 * 1024, 3 * 1024 * 1024);
-    ((u64::from(bitrate_bps) / 8 / rc_fps) * 6).clamp(pixel_floor, 16 * 1024 * 1024) as u32
+        (u64::from(width) * u64::from(height) / 5).clamp(256 * 1024, 2 * 1024 * 1024);
+    ((u64::from(bitrate_bps) / 8 / rc_fps) * 2).clamp(pixel_floor, 8 * 1024 * 1024) as u32
 }
 
-fn mf_quality_vs_speed() -> u32 {
-    std::env::var("AETHER_MF_QUALITY_VS_SPEED")
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .map(|v| v.min(100))
-        .unwrap_or(40)
+fn is_intel_d3d11_device(device: &ID3D11Device) -> bool {
+    unsafe {
+        device
+            .cast::<IDXGIDevice>()
+            .ok()
+            .and_then(|d| d.GetAdapter().ok())
+            .and_then(|a| a.GetDesc().ok())
+            .is_some_and(|desc| desc.VendorId == 0x8086)
+    }
 }
 
 fn hr_err(context: &str, err: windows::core::Error) -> String {
@@ -204,31 +212,45 @@ impl MfH264Encoder {
 
             let mut errors = Vec::new();
 
-            // 1. Same-adapter D3D11 zero-copy path (preferred).
+            // 1. Same-adapter hardware MFT path.
+            // On Intel iGPU (UMA), `MFCreateDXGISurfaceBuffer` with Intel QSV MFT frequently
+            // misreads Y-tiled NV12 RowPitch/UV offsets (reading bottom Y rows as neon
+            // magenta/green chroma). Use the exact same-LUID Intel hardware MFT with GPU CSC
+            // -> tightly-packed UMA NV12 (`pitch == width`) unless `AETHER_INTEL_MFT_D3D11=1`.
+            let allow_intel_d3d11 = std::env::var("AETHER_INTEL_MFT_D3D11")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
             if let Some((device, luid)) = d3d11 {
-                match Self::create_device_manager(device) {
-                    Ok(mgr) => {
-                        let activates = Self::enumerate_activates(Some(luid), codec)?;
-                        for activate in activates {
-                            match Self::open(
-                                activate.clone(),
-                                width,
-                                height,
-                                bitrate_kbps,
-                                fps,
-                                Some((device.clone(), mgr.clone())),
-                                bt709,
-                                codec,
-                            ) {
-                                Ok(enc) => return Ok(enc),
-                                Err(err) => {
-                                    let _ = activate.ShutdownObject();
-                                    errors.push(err);
-                                }
-                            }
+                let use_d3d_surfaces = !is_intel_d3d11_device(device) || allow_intel_d3d11;
+                let d3d_binding = if use_d3d_surfaces {
+                    match Self::create_device_manager(device) {
+                        Ok(mgr) => Some((device.clone(), mgr)),
+                        Err(err) => {
+                            errors.push(err);
+                            None
                         }
                     }
-                    Err(err) => errors.push(err),
+                } else {
+                    None
+                };
+                let activates = Self::enumerate_activates(Some(luid), codec)?;
+                for activate in activates {
+                    match Self::open(
+                        activate.clone(),
+                        width,
+                        height,
+                        bitrate_kbps,
+                        fps,
+                        d3d_binding.clone(),
+                        bt709,
+                        codec,
+                    ) {
+                        Ok(enc) => return Ok(enc),
+                        Err(err) => {
+                            let _ = activate.ShutdownObject();
+                            errors.push(err);
+                        }
+                    }
                 }
             }
 
@@ -399,6 +421,10 @@ impl MfH264Encoder {
             &name,
             std::env::var("AETHER_MF_RATE_CONTROL").ok().as_deref(),
         );
+        let quality_vs_speed = choose_mf_quality_vs_speed(
+            &name,
+            std::env::var("AETHER_MF_QUALITY_VS_SPEED").ok().as_deref(),
+        );
         if let Some(api) = &codec_api {
             Self::apply_low_latency_codec_api(
                 api,
@@ -407,6 +433,7 @@ impl MfH264Encoder {
                 max_bitrate_bps,
                 vbv_bytes,
                 requested_rc,
+                quality_vs_speed,
                 false,
             );
         }
@@ -494,6 +521,7 @@ impl MfH264Encoder {
                 max_bitrate_bps,
                 vbv_bytes,
                 requested_rc,
+                quality_vs_speed,
                 false,
             );
         }
@@ -563,6 +591,7 @@ impl MfH264Encoder {
         max_bitrate_bps: u32,
         vbv_bytes: u32,
         rate_control: MfRateControl,
+        quality_vs_speed: u32,
         qp_cap_released: bool,
     ) -> MfRateControl {
         let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
@@ -620,7 +649,7 @@ impl MfH264Encoder {
         // on 2K/4K scrolling text while keeping hardware encode time well within the 60fps budget.
         let _ = api.SetValue(
             &CODECAPI_AVEncCommonQualityVsSpeed,
-            &VARIANT::from(mf_quality_vs_speed()),
+            &VARIANT::from(quality_vs_speed),
         );
         applied
     }

@@ -1,174 +1,88 @@
-//! Host display selection policy: "borrow an existing screen, create a virtual one only when
-//! nothing else is active", plus the on-disk ownership marker used for crash-residue cleanup.
+//! Host display selection ("borrow any active screen, create an MTT display only when nothing is
+//! active") and the on-disk ownership marker used to adopt / clean up crash residue.
 
-use crate::display::{DisplayEntry, DisplayOwner, ThirdPartyVdd};
+use crate::display::{DisplayEntry, DisplayOwner};
 use std::path::PathBuf;
 
-/// How the host chooses the display to stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VddPolicy {
-    /// Physical screen > already-active virtual screen (MTT or third-party, borrowed read-only)
-    /// > create an MTT virtual display only when no screen is active at all.
-    Auto,
-    /// Always stream an MTT virtual display (reuse an active one or create it).
-    Own,
-    /// Never touch Virtual-Display-Driver; capture whatever is active.
-    Off,
-}
-
-impl VddPolicy {
-    /// Reads `AETHER_VDD_POLICY=auto|own|off` (legacy `AETHER_VDD_FORCE=1` maps to `Own`).
-    pub fn from_env() -> Self {
-        Self::from_values(
-            std::env::var("AETHER_VDD_POLICY").ok().as_deref(),
-            std::env::var("AETHER_VDD_FORCE").ok().as_deref(),
-        )
-    }
-
-    pub fn from_values(policy: Option<&str>, legacy_force: Option<&str>) -> Self {
-        match policy.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-            Some("own") | Some("force") => return Self::Own,
-            Some("off") | Some("none") | Some("disabled") => return Self::Off,
-            Some("auto") => return Self::Auto,
-            _ => {}
-        }
-        if legacy_force.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
-            Self::Own
-        } else {
-            Self::Auto
-        }
-    }
-}
-
-/// Decision for which display a session streams and whether AetherDesk may modify it.
+/// Which display a session streams.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostDisplayPlan {
-    /// Stream an active physical monitor; never resize it.
-    UsePhysical { device_name: String },
-    /// Stream another vendor's active virtual screen read-only (no resize / DPI / teardown).
-    BorrowThirdParty {
+    /// Stream an already-active display. Read-only unless it is an MTT display whose ownership
+    /// marker proves AetherDesk created it.
+    Borrow {
         device_name: String,
-        vendor: ThirdPartyVdd,
+        owner: DisplayOwner,
     },
-    /// Stream an already-active MTT virtual display. Read-only unless the ownership marker proves
-    /// AetherDesk created it.
-    ReuseMtt { device_name: String },
-    /// No usable screen is active: bring up one MTT virtual display owned by this session.
+    /// No display is active: bring up one MTT virtual display owned by this session.
     CreateMtt,
-    /// Policy forbids creating a display and nothing is active; fall back to DXGI output 0.
-    NoDisplay,
 }
 
-impl HostDisplayPlan {
-    pub fn device_name(&self) -> Option<&str> {
-        match self {
-            Self::UsePhysical { device_name }
-            | Self::BorrowThirdParty { device_name, .. }
-            | Self::ReuseMtt { device_name } => Some(device_name),
-            Self::CreateMtt | Self::NoDisplay => None,
-        }
-    }
-}
-
-fn usable(d: &DisplayEntry) -> bool {
-    d.attached && d.width > 0 && d.height > 0
-}
-
-fn pick<'a>(
-    displays: &'a [DisplayEntry],
-    pred: impl Fn(&DisplayEntry) -> bool,
-) -> Option<&'a DisplayEntry> {
-    let mut candidates = displays.iter().filter(|d| usable(d) && pred(d));
-    let first = candidates.next()?;
-    Some(
-        std::iter::once(first)
-            .chain(candidates)
-            .find(|d| d.is_primary)
-            .unwrap_or(first),
-    )
-}
-
-fn plan_for(d: &DisplayEntry) -> HostDisplayPlan {
-    let device_name = d.device_name.clone();
-    match d.owner {
-        DisplayOwner::Physical => HostDisplayPlan::UsePhysical { device_name },
-        DisplayOwner::Mtt => HostDisplayPlan::ReuseMtt { device_name },
-        DisplayOwner::ThirdPartyVirtual(vendor) => {
-            HostDisplayPlan::BorrowThirdParty { device_name, vendor }
-        }
-    }
-}
-
-/// Pure decision function over a display snapshot (see [`crate::display::list_displays`]).
-pub fn plan_host_display(displays: &[DisplayEntry], policy: VddPolicy) -> HostDisplayPlan {
-    match policy {
-        VddPolicy::Own => match pick(displays, |d| d.owner == DisplayOwner::Mtt) {
-            Some(d) => plan_for(d),
-            None => HostDisplayPlan::CreateMtt,
+/// Pure decision over a display snapshot.
+///
+/// Default: active physical > active primary > any active (MTT preferred) > create MTT.
+/// `force_mtt` (`AETHER_VDD_FORCE=1`): active MTT > create MTT, ignoring other displays.
+pub fn plan_host_display(displays: &[DisplayEntry], force_mtt: bool) -> HostDisplayPlan {
+    let active: Vec<&DisplayEntry> = displays
+        .iter()
+        .filter(|d| d.attached && d.width > 0 && d.height > 0)
+        .collect();
+    let find = |pred: &dyn Fn(&DisplayEntry) -> bool| {
+        let mut it = active.iter().copied().filter(|d| pred(d));
+        let first = it.next()?;
+        Some(std::iter::once(first).chain(it).find(|d| d.is_primary).unwrap_or(first))
+    };
+    let is_mtt = |d: &DisplayEntry| d.owner == DisplayOwner::Mtt;
+    let chosen = if force_mtt {
+        find(&is_mtt)
+    } else {
+        find(&|d| d.owner == DisplayOwner::Physical)
+            .or_else(|| find(&|d| d.is_primary))
+            .or_else(|| find(&is_mtt))
+            .or_else(|| find(&|_| true))
+    };
+    match chosen {
+        Some(d) => HostDisplayPlan::Borrow {
+            device_name: d.device_name.clone(),
+            owner: d.owner,
         },
-        VddPolicy::Auto | VddPolicy::Off => {
-            if let Some(d) = pick(displays, |d| d.owner == DisplayOwner::Physical) {
-                return plan_for(d);
-            }
-            // Any active virtual screen (primary first, then MTT, then third-party) is borrowed
-            // instead of adding yet another display to the desktop.
-            if let Some(d) = pick(displays, |d| d.is_primary) {
-                return plan_for(d);
-            }
-            if let Some(d) = pick(displays, |d| d.owner == DisplayOwner::Mtt) {
-                return plan_for(d);
-            }
-            if let Some(d) = pick(displays, |_| true) {
-                return plan_for(d);
-            }
-            if policy == VddPolicy::Off {
-                HostDisplayPlan::NoDisplay
-            } else {
-                HostDisplayPlan::CreateMtt
-            }
-        }
+        None => HostDisplayPlan::CreateMtt,
     }
 }
 
-/// `AETHER_VDD_KEEP_RESIDENT=1`: keep an AetherDesk-created MTT display after the session ends
-/// (useful on pure headless servers whose GUI workloads need a permanent desktop).
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// `AETHER_VDD_FORCE=1`: always stream an MTT virtual display.
+pub fn force_mtt_from_env() -> bool {
+    env_flag("AETHER_VDD_FORCE")
+}
+
+/// `AETHER_VDD_KEEP_RESIDENT=1`: keep the AetherDesk-created MTT display after the session ends
+/// (pure headless servers whose GUI workloads need a permanent desktop).
 pub fn keep_resident_from_env() -> bool {
-    std::env::var("AETHER_VDD_KEEP_RESIDENT")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    env_flag("AETHER_VDD_KEEP_RESIDENT")
 }
 
-/// Path of the marker proving the active MTT display was created by AetherDesk
-/// (`%ProgramData%\AetherDesk\vdd_owner.txt`, overridable via `AETHER_VDD_OWNER_MARKER`).
+/// `%ProgramData%\AetherDesk\vdd_owner.txt` (overridable via `AETHER_VDD_OWNER_MARKER`).
 pub fn owner_marker_path() -> PathBuf {
-    if let Some(custom) = std::env::var_os("AETHER_VDD_OWNER_MARKER") {
-        if !custom.is_empty() {
-            return PathBuf::from(custom);
-        }
+    if let Some(p) = std::env::var_os("AETHER_VDD_OWNER_MARKER").filter(|s| !s.is_empty()) {
+        return PathBuf::from(p);
     }
-    let base = std::env::var_os("ProgramData")
+    std::env::var_os("ProgramData")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("AetherDesk").join("vdd_owner.txt")
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("AetherDesk")
+        .join("vdd_owner.txt")
 }
 
-pub fn write_owner_marker(device_name: &str) -> std::io::Result<()> {
+pub fn write_owner_marker() -> std::io::Result<()> {
     let path = owner_marker_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let created = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    std::fs::write(
-        path,
-        format!(
-            "owner=AetherDesk\npid={}\ncreated_unix={created}\ndevice={device_name}\n",
-            std::process::id()
-        ),
-    )
+    std::fs::write(path, format!("owner=AetherDesk\npid={}\n", std::process::id()))
 }
 
 pub fn owner_marker_present() -> bool {
@@ -182,8 +96,9 @@ pub fn clear_owner_marker() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::display::ThirdPartyVdd;
 
-    fn entry(name: &str, owner: DisplayOwner, attached: bool, primary: bool) -> DisplayEntry {
+    fn e(name: &str, owner: DisplayOwner, attached: bool, primary: bool) -> DisplayEntry {
         DisplayEntry {
             device_name: name.into(),
             device_string: String::new(),
@@ -194,79 +109,49 @@ mod tests {
             has_monitor: attached,
             width: if attached { 1920 } else { 0 },
             height: if attached { 1080 } else { 0 },
-            refresh_hz: if attached { 60 } else { 0 },
+            refresh_hz: 60,
+        }
+    }
+    const GV: DisplayOwner = DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::GameViewer);
+    const PHY: DisplayOwner = DisplayOwner::Physical;
+    const MTT: DisplayOwner = DisplayOwner::Mtt;
+    fn borrow(name: &str, owner: DisplayOwner) -> HostDisplayPlan {
+        HostDisplayPlan::Borrow {
+            device_name: name.into(),
+            owner,
         }
     }
 
-    const GV: DisplayOwner = DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::GameViewer);
-
     #[test]
     fn dev_host_topology_borrows_uu_display() {
-        // RX 480 outputs detached, UU GameViewer DISPLAY35 primary, MTT DISPLAY51 detached.
-        let snap = vec![
-            entry(r"\\.\DISPLAY1", DisplayOwner::Physical, false, false),
-            entry(r"\\.\DISPLAY35", GV, true, true),
-            entry(r"\\.\DISPLAY36", GV, false, false),
-            entry(r"\\.\DISPLAY51", DisplayOwner::Mtt, false, false),
+        // Observed: RX 480 outputs detached, UU DISPLAY35 primary, MTT DISPLAY51 detached.
+        let snap = [
+            e(r"\\.\DISPLAY1", PHY, false, false),
+            e(r"\\.\DISPLAY35", GV, true, true),
+            e(r"\\.\DISPLAY36", GV, false, false),
+            e(r"\\.\DISPLAY51", MTT, false, false),
         ];
-        assert_eq!(
-            plan_host_display(&snap, VddPolicy::Auto),
-            HostDisplayPlan::BorrowThirdParty {
-                device_name: r"\\.\DISPLAY35".into(),
-                vendor: ThirdPartyVdd::GameViewer
-            }
-        );
-        assert_eq!(plan_host_display(&snap, VddPolicy::Own), HostDisplayPlan::CreateMtt);
+        assert_eq!(plan_host_display(&snap, false), borrow(r"\\.\DISPLAY35", GV));
+        assert_eq!(plan_host_display(&snap, true), HostDisplayPlan::CreateMtt);
     }
 
     #[test]
-    fn physical_beats_virtual_and_mtt_is_reused() {
-        let snap = vec![
-            entry(r"\\.\DISPLAY35", GV, true, true),
-            entry(r"\\.\DISPLAY1", DisplayOwner::Physical, true, false),
-        ];
-        assert_eq!(
-            plan_host_display(&snap, VddPolicy::Auto),
-            HostDisplayPlan::UsePhysical {
-                device_name: r"\\.\DISPLAY1".into()
-            }
-        );
+    fn physical_first_then_primary_then_mtt() {
+        let snap = [e(r"\\.\D35", GV, true, true), e(r"\\.\D1", PHY, true, false)];
+        assert_eq!(plan_host_display(&snap, false), borrow(r"\\.\D1", PHY));
 
-        let snap = vec![
-            entry(r"\\.\DISPLAY35", GV, true, false),
-            entry(r"\\.\DISPLAY51", DisplayOwner::Mtt, true, false),
-        ];
-        assert_eq!(
-            plan_host_display(&snap, VddPolicy::Auto),
-            HostDisplayPlan::ReuseMtt {
-                device_name: r"\\.\DISPLAY51".into()
-            }
-        );
-        assert_eq!(
-            plan_host_display(&snap, VddPolicy::Own),
-            HostDisplayPlan::ReuseMtt {
-                device_name: r"\\.\DISPLAY51".into()
-            }
-        );
+        let snap = [e(r"\\.\D35", GV, true, false), e(r"\\.\D51", MTT, true, false)];
+        assert_eq!(plan_host_display(&snap, false), borrow(r"\\.\D51", MTT));
+        assert_eq!(plan_host_display(&snap, true), borrow(r"\\.\D51", MTT));
+
+        let snap = [e(r"\\.\D51", MTT, true, false), e(r"\\.\D35", GV, true, true)];
+        assert_eq!(plan_host_display(&snap, false), borrow(r"\\.\D35", GV));
     }
 
     #[test]
     fn creates_only_when_nothing_is_active() {
-        let snap = vec![
-            entry(r"\\.\DISPLAY1", DisplayOwner::Physical, false, false),
-            entry(r"\\.\DISPLAY51", DisplayOwner::Mtt, false, false),
-        ];
-        assert_eq!(plan_host_display(&snap, VddPolicy::Auto), HostDisplayPlan::CreateMtt);
-        assert_eq!(plan_host_display(&snap, VddPolicy::Off), HostDisplayPlan::NoDisplay);
-        assert_eq!(plan_host_display(&[], VddPolicy::Auto), HostDisplayPlan::CreateMtt);
-    }
-
-    #[test]
-    fn policy_parsing_keeps_legacy_force() {
-        assert_eq!(VddPolicy::from_values(None, None), VddPolicy::Auto);
-        assert_eq!(VddPolicy::from_values(None, Some("1")), VddPolicy::Own);
-        assert_eq!(VddPolicy::from_values(Some("OFF"), Some("1")), VddPolicy::Off);
-        assert_eq!(VddPolicy::from_values(Some("own"), None), VddPolicy::Own);
-        assert_eq!(VddPolicy::from_values(Some("bogus"), None), VddPolicy::Auto);
+        let snap = [e(r"\\.\D1", PHY, false, false), e(r"\\.\D51", MTT, false, false)];
+        assert_eq!(plan_host_display(&snap, false), HostDisplayPlan::CreateMtt);
+        assert_eq!(plan_host_display(&[], false), HostDisplayPlan::CreateMtt);
     }
 }

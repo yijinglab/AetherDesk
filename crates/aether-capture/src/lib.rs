@@ -92,6 +92,33 @@ impl DesktopCapturer {
         }
     }
 
+    /// Opens the output with GDI name `device_name` (e.g. `\\.\DISPLAY35`) and keeps the capture
+    /// pinned to that output even when other apps hot-plug displays and shift DXGI indices.
+    pub fn open_device(device_name: &str) -> anyhow::Result<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            let inner = win_dxgi::DxgiCapturer::open_device(device_name)?;
+            Ok(Self { inner })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = device_name;
+            Self::open_monitor(0)
+        }
+    }
+
+    /// GDI name of the output currently being captured, if known.
+    pub fn device_name(&self) -> Option<&str> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.device_name()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
     pub fn desktop_rect(&self) -> (i32, i32, i32, i32) {
         #[cfg(target_os = "windows")]
         {

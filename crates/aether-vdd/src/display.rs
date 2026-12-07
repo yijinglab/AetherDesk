@@ -324,55 +324,6 @@ pub fn snap_to_supported_mode(device_name: &str, requested: VddResolution) -> Op
     pick_nearest_mode(&list_supported_modes(device_name), requested)
 }
 
-/// Checks whether `device_name` currently advertises `mode` in Windows' display mode table.
-#[cfg(target_os = "windows")]
-pub fn supports_mode(device_name: &str, mode: VddResolution) -> bool {
-    use windows::core::PCWSTR;
-    use windows::Win32::Graphics::Gdi::{
-        EnumDisplaySettingsExW, DEVMODEW, ENUM_DISPLAY_SETTINGS_FLAGS,
-        ENUM_DISPLAY_SETTINGS_MODE,
-    };
-
-    let wide_name: Vec<u16> = device_name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut mode_idx = 0u32;
-
-    loop {
-        let mut dm = DEVMODEW {
-            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-            ..Default::default()
-        };
-        let ok = unsafe {
-            EnumDisplaySettingsExW(
-                PCWSTR(wide_name.as_ptr()),
-                ENUM_DISPLAY_SETTINGS_MODE(mode_idx),
-                &mut dm,
-                ENUM_DISPLAY_SETTINGS_FLAGS(0),
-            )
-        }
-        .as_bool();
-        if !ok {
-            break;
-        }
-        mode_idx += 1;
-
-        if dm.dmPelsWidth == mode.width
-            && dm.dmPelsHeight == mode.height
-            && (dm.dmDisplayFrequency == mode.refresh_hz || mode.refresh_hz == 0)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn supports_mode(_device_name: &str, _mode: VddResolution) -> bool {
-    false
-}
-
 /// Applies `mode` to `device_name` via `ChangeDisplaySettingsExW`.
 #[cfg(target_os = "windows")]
 pub fn apply_display_mode(device_name: &str, mode: VddResolution) -> Result<(), VddError> {

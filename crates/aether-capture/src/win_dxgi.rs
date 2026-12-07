@@ -142,6 +142,15 @@ pub fn enumerate_monitor_count() -> u8 {
 /// Finds the flat DXGI monitor index whose `DXGI_OUTPUT_DESC.DeviceName` matches `device_name`
 /// (e.g. `\\.\DISPLAY2`).
 pub fn find_monitor_index_by_device_name(device_name: &str) -> Option<u32> {
+    find_output_by(|_, name| name.eq_ignore_ascii_case(device_name)).map(|(idx, _)| idx)
+}
+
+/// GDI device name of the output at flat DXGI index `index`.
+pub fn device_name_at_index(index: u32) -> Option<String> {
+    find_output_by(|idx, _| idx == index).map(|(_, name)| name)
+}
+
+fn find_output_by(pred: impl Fn(u32, &str) -> bool) -> Option<(u32, String)> {
     unsafe {
         let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
         let mut flat_idx = 0u32;
@@ -156,8 +165,8 @@ pub fn find_monitor_index_by_device_name(device_name: &str) -> Option<u32> {
                         .position(|&c| c == 0)
                         .unwrap_or(desc.DeviceName.len());
                     let name = String::from_utf16_lossy(&desc.DeviceName[..len]);
-                    if name.eq_ignore_ascii_case(device_name) {
-                        return Some(flat_idx);
+                    if pred(flat_idx, &name) {
+                        return Some((flat_idx, name));
                     }
                 }
                 flat_idx += 1;
@@ -168,6 +177,10 @@ pub fn find_monitor_index_by_device_name(device_name: &str) -> Option<u32> {
         None
     }
 }
+
+/// How long a name-bound capture tolerates its output being absent (IddCx mode switch, monitor
+/// re-arrival) before falling back to index-based selection.
+const BOUND_OUTPUT_GRACE: Duration = Duration::from_secs(3);
 
 pub struct DxgiCapturer {
     monitor_index: u32,
@@ -191,10 +204,30 @@ pub struct DxgiCapturer {
     last_cursor_visible: bool,
     consecutive_reacquires: u32,
     reacquire_generation: u64,
+    /// GDI name (`\\.\DISPLAYn`) this capture is pinned to. Flat DXGI indices float whenever any
+    /// app hot-plugs a virtual screen, so every re-acquire re-resolves the index by name.
+    bound_name: Option<String>,
+    bound_missing_since: Option<Instant>,
 }
 
 impl DxgiCapturer {
     pub fn new(target_monitor_index: u32) -> anyhow::Result<Self> {
+        Self::new_bound(target_monitor_index, device_name_at_index(target_monitor_index))
+    }
+
+    /// Opens the output whose `DXGI_OUTPUT_DESC.DeviceName` equals `device_name` and keeps the
+    /// capture pinned to it across re-acquires.
+    pub fn open_device(device_name: &str) -> anyhow::Result<Self> {
+        let idx = find_monitor_index_by_device_name(device_name)
+            .with_context(|| format!("display output {device_name} not found in DXGI"))?;
+        Self::new_bound(idx, Some(device_name.to_string()))
+    }
+
+    pub fn device_name(&self) -> Option<&str> {
+        self.bound_name.as_deref()
+    }
+
+    fn new_bound(target_monitor_index: u32, bound_name: Option<String>) -> anyhow::Result<Self> {
         let (device, context, dupl, adapter_luid, width, height, desktop_rect) =
             Self::init_pipeline(target_monitor_index)?;
         let device_generation = NEXT_DEVICE_GEN.fetch_add(1, Ordering::Relaxed);
@@ -220,7 +253,34 @@ impl DxgiCapturer {
             last_cursor_visible: true,
             consecutive_reacquires: 0,
             reacquire_generation: 0,
+            bound_name,
+            bound_missing_since: None,
         })
+    }
+
+    /// Returns the current flat index of the bound output, `None` while it is transiently absent
+    /// (caller retries), or the last known index once [`BOUND_OUTPUT_GRACE`] expires.
+    fn resolve_target_index(&mut self) -> Option<u32> {
+        let Some(name) = self.bound_name.as_deref() else {
+            return Some(self.monitor_index);
+        };
+        if let Some(idx) = find_monitor_index_by_device_name(name) {
+            self.monitor_index = idx;
+            self.bound_missing_since = None;
+            return Some(idx);
+        }
+        let since = *self.bound_missing_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < BOUND_OUTPUT_GRACE {
+            return None;
+        }
+        tracing::warn!(
+            "bound display {name} absent for {:?}; falling back to DXGI output index {}",
+            since.elapsed(),
+            self.monitor_index
+        );
+        self.bound_name = device_name_at_index(self.monitor_index);
+        self.bound_missing_since = None;
+        Some(self.monitor_index)
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
@@ -418,7 +478,11 @@ impl DxgiCapturer {
                 return self.rebuild_device_pipeline();
             }
 
-            let (adapter1, output1) = match Self::find_monitor_output(self.monitor_index) {
+            let Some(target_idx) = self.resolve_target_index() else {
+                std::thread::sleep(Duration::from_millis(25));
+                return Ok(());
+            };
+            let (adapter1, output1) = match Self::find_monitor_output(target_idx) {
                 Ok(pair) => pair,
                 Err(err) => {
                     tracing::debug!(
@@ -492,7 +556,11 @@ impl DxgiCapturer {
         self.has_captured_initial = false;
 
         Self::rebind_thread_to_input_desktop();
-        match Self::init_pipeline(self.monitor_index) {
+        let Some(target_idx) = self.resolve_target_index() else {
+            std::thread::sleep(Duration::from_millis(40));
+            return Ok(());
+        };
+        match Self::init_pipeline(target_idx) {
             Ok((device, context, dupl, adapter_luid, width, height, desktop_rect)) => {
                 self.device = device;
                 self.context = context;

@@ -26,10 +26,29 @@ pub fn mf_peak_bitrate_bps(bitrate_bps: u32, is_hevc: bool) -> u32 {
     ((u64::from(bitrate_bps) * mult_num) / 10).min(u64::from(u32::MAX)) as u32
 }
 
-/// Whether a Media Foundation H.264 encoder's friendly name identifies an AMD (VCE/VCN) MFT.
+/// Whether a Media Foundation encoder's friendly name identifies an AMD (VCE/VCN) MFT.
 pub fn is_amd_mft(friendly_name: &str) -> bool {
     let lower = friendly_name.to_ascii_lowercase();
     lower.contains("amd") || lower.contains("radeon")
+}
+
+/// Whether a Media Foundation encoder's friendly name identifies an Intel Quick Sync MFT.
+pub fn is_intel_mft(friendly_name: &str) -> bool {
+    let lower = friendly_name.to_ascii_lowercase();
+    lower.contains("intel") || lower.contains("quick sync") || lower.contains("qsv")
+}
+
+/// Selects `CODECAPI_AVEncCommonQualityVsSpeed` (0 = fastest/lowest-latency TU7, 100 = slowest).
+/// Intel QSV MFTs jump from ~4 ms to 30-50 ms when set to 40 (TU4), so Intel defaults to 0.
+pub fn choose_mf_quality_vs_speed(friendly_name: &str, override_raw: Option<&str>) -> u32 {
+    if let Some(v) = override_raw.and_then(|s| s.trim().parse::<u32>().ok()) {
+        return v.min(100);
+    }
+    if is_intel_mft(friendly_name) {
+        0
+    } else {
+        40
+    }
 }
 
 /// Rate-control mode requested from a Media Foundation encoder.
@@ -272,6 +291,10 @@ mod tests {
             "an unknown override must not disable the default"
         );
         assert_eq!(MfRateControl::PeakConstrainedVbr.label(), "pcVBR");
+        assert!(is_intel_mft("Intel® Hardware H265 Encoder MFT"));
+        assert_eq!(choose_mf_quality_vs_speed("Intel® Hardware H265 Encoder MFT", None), 0);
+        assert_eq!(choose_mf_quality_vs_speed("NVIDIA H.264 Encoder MFT", None), 40);
+        assert_eq!(choose_mf_quality_vs_speed("Intel® Hardware H265 Encoder MFT", Some("25")), 25);
     }
 
     #[test]

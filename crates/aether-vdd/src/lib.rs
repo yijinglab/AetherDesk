@@ -3,20 +3,31 @@
 pub mod display;
 pub mod dpi;
 pub mod gpu;
+pub mod host;
 pub mod pipe;
 pub mod pnp;
 pub mod xml;
 
-pub use display::VddDisplayInfo;
+pub use display::{DisplayEntry, DisplayOwner, ThirdPartyVdd, VddDisplayInfo};
 pub use gpu::PhysicalGpuInfo;
+pub use host::HostDisplayPlan;
 pub use pipe::{PipeCommand, VDD_PIPE_NAME};
 
 use std::{
     fmt,
     path::PathBuf,
+    sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 use thiserror::Error;
+
+/// Serializes create / adopt / teardown across overlapping sessions in one process, so a new
+/// session can never adopt a display that the previous session's teardown is about to remove.
+static LIFECYCLE: Mutex<()> = Mutex::new(());
+
+fn lifecycle_lock() -> MutexGuard<'static, ()> {
+    LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Validated virtual display mode (`width x height @ refresh_hz`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +115,8 @@ pub enum VddError {
     PnpControl(String),
     #[error("Failed to query or apply display DPI: {0}")]
     DpiFailed(String),
+    #[error("Display {0} is borrowed from another owner and is read-only")]
+    ReadOnlyDisplay(String),
 }
 
 #[derive(Debug, Clone)]
@@ -117,43 +130,56 @@ pub struct VddStatus {
     pub active_displays: Vec<VddDisplayInfo>,
 }
 
-pub struct VirtualDisplaySessionGuard {
+/// The display a remote session streams. Only an *owned* display (created by AetherDesk, or an
+/// MTT display adopted via the ownership marker) may be resized, re-scaled, or torn down; every
+/// borrowed display (physical, third-party virtual, foreign MTT) is strictly capture-only.
+pub struct SessionDisplay {
     controller: VddController,
-    pub device_name: String,
-    created_by_session: bool,
-    previous_mode: Option<VddResolution>,
-    previous_dpi_percent: Option<u32>,
+    pub plan: HostDisplayPlan,
+    /// GDI device name to capture (`None` only if creation failed and nothing is active).
+    pub device_name: Option<String>,
+    owned: bool,
+    keep_resident: bool,
 }
 
-impl VirtualDisplaySessionGuard {
-    pub fn created_by_session(&self) -> bool {
-        self.created_by_session
+impl SessionDisplay {
+    pub fn is_owned(&self) -> bool {
+        self.owned
+    }
+
+    fn owned_device(&self) -> Result<&str, VddError> {
+        match (&self.device_name, self.owned) {
+            (Some(name), true) => Ok(name.as_str()),
+            (name, _) => Err(VddError::ReadOnlyDisplay(name.clone().unwrap_or_default())),
+        }
+    }
+
+    /// Snaps `requested` to the nearest advertised mode and applies it via
+    /// `ChangeDisplaySettingsExW` (no XML edit, no driver reload). Returns the applied mode.
+    pub fn set_mode(&self, requested: VddResolution) -> Result<VddResolution, VddError> {
+        let dev = self.owned_device()?;
+        let mode = display::snap_to_supported_mode(dev, requested).ok_or_else(|| {
+            VddError::DisplayModeFailed(format!("{dev} advertises no display modes"))
+        })?;
+        display::apply_display_mode(dev, mode)?;
+        Ok(mode)
+    }
+
+    pub fn set_dpi(&self, target_percent: u32) -> Result<u32, VddError> {
+        dpi::set_dpi_percent(self.owned_device()?, target_percent)
     }
 }
 
-impl Drop for VirtualDisplaySessionGuard {
+impl Drop for SessionDisplay {
     fn drop(&mut self) {
-        if self.created_by_session {
-            tracing::info!(
-                "tearing down session-created virtual display {}",
-                self.device_name
-            );
-            if let Err(err) = self.controller.set_display_count(0) {
-                tracing::warn!("failed to tear down virtual display on session end: {err}");
-            }
-        } else {
-            if let Some(prev) = self.previous_mode {
-                tracing::info!("restoring virtual display {} to {prev}", self.device_name);
-                let _ = display::apply_display_mode(&self.device_name, prev);
-            }
-            if let Some(prev_dpi) = self.previous_dpi_percent {
-                tracing::info!(
-                    "restoring virtual display {} DPI to {}%",
-                    self.device_name,
-                    prev_dpi
-                );
-                let _ = dpi::set_dpi_percent(&self.device_name, prev_dpi);
-            }
+        if !self.owned || self.keep_resident {
+            return;
+        }
+        let _lock = lifecycle_lock();
+        tracing::info!("unplugging AetherDesk-owned virtual display {:?}", self.device_name);
+        match self.controller.set_display_count(0) {
+            Ok(()) => host::clear_owner_marker(),
+            Err(err) => tracing::warn!("failed to unplug owned virtual display: {err}"),
         }
     }
 }
@@ -264,97 +290,94 @@ impl VddController {
         Ok((vdd.device_name, applied))
     }
 
-    /// Sets the DPI scale percentage on a specific GDI display device name.
-    pub fn set_dpi_for_device(&self, device_name: &str, target_percent: u32) -> Result<u32, VddError> {
-        dpi::set_dpi_percent(device_name, target_percent)
-    }
-
-    pub fn ensure_headless_display(
+    /// Picks and prepares the display for one remote session (see [`host::plan_host_display`]):
+    /// borrow any active screen read-only; create an owned MTT display only when none is active.
+    pub fn acquire_session_display(
         &self,
+        force_mtt: bool,
         initial_mode: VddResolution,
-    ) -> Result<VirtualDisplaySessionGuard, VddError> {
-        if let Some(existing) = display::list_vdd_displays().into_iter().next() {
-            let prev =
-                VddResolution::new(existing.width, existing.height, existing.refresh_hz).ok();
-            let device_name = existing.device_name.clone();
-            if existing.width != initial_mode.width || existing.height != initial_mode.height {
-                let _ = self.set_resolution_for_device(&device_name, initial_mode);
-            }
-            let prev_dpi = dpi::get_dpi_percent(&device_name).ok();
-            return Ok(VirtualDisplaySessionGuard {
-                controller: self.clone(),
-                device_name,
-                created_by_session: false,
-                previous_mode: prev,
-                previous_dpi_percent: prev_dpi,
-            });
-        }
-
-        let _ = self.ensure_physical_gpu_bound(false);
-        let _ = xml::ensure_resolution_in_file(&self.settings_path, initial_mode)?;
-        self.set_display_count(1)?;
-
-        let vdd = self.wait_for_vdd_display(Duration::from_secs(5))?;
-        if vdd.width != initial_mode.width || vdd.height != initial_mode.height {
-            let _ = self.set_resolution_for_device(&vdd.device_name, initial_mode);
-        }
-
-        Ok(VirtualDisplaySessionGuard {
+    ) -> Result<SessionDisplay, VddError> {
+        let _lock = lifecycle_lock();
+        let plan = host::plan_host_display(&display::list_displays(), force_mtt);
+        let keep_resident = host::keep_resident_from_env();
+        let mut session = SessionDisplay {
             controller: self.clone(),
-            device_name: vdd.device_name,
-            created_by_session: true,
-            previous_mode: None,
-            previous_dpi_percent: None,
-        })
+            plan: plan.clone(),
+            device_name: None,
+            owned: false,
+            keep_resident,
+        };
+
+        if let HostDisplayPlan::Borrow { device_name, owner } = plan {
+            // An active MTT display is ours only if our marker survived (crash residue or
+            // AETHER_VDD_KEEP_RESIDENT); otherwise another app owns it and we never touch it.
+            session.owned = owner == DisplayOwner::Mtt && host::owner_marker_present();
+            session.device_name = Some(device_name);
+            return Ok(session);
+        }
+
+        let created = (|| -> Result<String, VddError> {
+            let _ = self.ensure_physical_gpu_bound(false);
+            xml::ensure_resolution_pool_in_file(&self.settings_path, initial_mode)?;
+            // Marker first: if we crash mid-creation, the next host start still cleans up.
+            host::write_owner_marker()?;
+            self.set_display_count(1)?;
+            Ok(self.wait_for_vdd_display(Duration::from_secs(5))?.device_name)
+        })();
+        match created {
+            Ok(name) => {
+                session.device_name = Some(name);
+                session.owned = true;
+            }
+            Err(err) => {
+                // Roll back inline (not via Drop: we already hold the lifecycle lock).
+                if host::owner_marker_present() {
+                    let _ = self.set_display_count(0);
+                    host::clear_owner_marker();
+                }
+                return Err(err);
+            }
+        }
+        if let Err(err) = session.set_mode(initial_mode) {
+            tracing::warn!("initial virtual display mode {initial_mode} not applied: {err}");
+        }
+        Ok(session)
     }
 
+    /// Host-start self check: unplugs an MTT display left behind by a crashed AetherDesk session
+    /// (ownership marker present, no session running). Returns `true` if something was cleaned.
+    pub fn cleanup_stale_owned_display(&self) -> bool {
+        if !host::owner_marker_present() || host::keep_resident_from_env() {
+            return false;
+        }
+        let _lock = lifecycle_lock();
+        let residue = !display::list_vdd_displays().is_empty();
+        if residue {
+            tracing::info!("removing virtual display left by a previous AetherDesk session");
+            if let Err(err) = self.set_display_count(0) {
+                tracing::warn!("stale virtual display cleanup failed: {err}");
+                return false;
+            }
+        }
+        host::clear_owner_marker();
+        residue
+    }
+
+    /// Manual (CLI) resize of the first active MTT display, snapped to an advertised mode.
     pub fn set_resolution(&self, mode: VddResolution) -> Result<VddDisplayInfo, VddError> {
         let vdd = display::list_vdd_displays()
             .into_iter()
             .next()
             .ok_or(VddError::NoVirtualDisplay)?;
-        self.set_resolution_for_device(&vdd.device_name, mode)?;
-        let updated = display::list_vdd_displays()
-            .into_iter()
-            .find(|d| d.device_name == vdd.device_name)
-            .unwrap_or(VddDisplayInfo {
-                width: mode.width,
-                height: mode.height,
-                refresh_hz: mode.refresh_hz,
-                ..vdd
-            });
-        Ok(updated)
-    }
-
-    pub fn set_resolution_for_device(
-        &self,
-        device_name: &str,
-        mode: VddResolution,
-    ) -> Result<(), VddError> {
-        if display::supports_mode(device_name, mode) {
-            return display::apply_display_mode(device_name, mode);
-        }
-
-        tracing::info!(
-            "injecting custom resolution {mode} into {} and reloading VDD",
-            self.settings_path.display()
-        );
-        let _ = xml::ensure_resolution_in_file(&self.settings_path, mode)?;
-        self.reload_driver()?;
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut target_device = device_name.to_string();
-        while Instant::now() < deadline {
-            if let Some(d) = display::list_vdd_displays().into_iter().next() {
-                target_device = d.device_name;
-                if display::supports_mode(&target_device, mode) {
-                    return display::apply_display_mode(&target_device, mode);
-                }
-            }
-            std::thread::sleep(Duration::from_millis(120));
-        }
-
-        display::apply_display_mode(&target_device, mode)
+        let applied = display::snap_to_supported_mode(&vdd.device_name, mode)
+            .ok_or_else(|| VddError::DisplayModeFailed("no advertised modes".into()))?;
+        display::apply_display_mode(&vdd.device_name, applied)?;
+        Ok(VddDisplayInfo {
+            width: applied.width,
+            height: applied.height,
+            refresh_hz: applied.refresh_hz,
+            ..vdd
+        })
     }
 
     fn wait_for_vdd_display(&self, timeout: Duration) -> Result<VddDisplayInfo, VddError> {
