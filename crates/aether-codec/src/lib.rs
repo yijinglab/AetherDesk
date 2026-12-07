@@ -468,14 +468,16 @@ pub fn fit_within(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) 
         .min(f64::from(max_h) / f64::from(src_h))
         .min(1.0);
     // The small epsilon keeps exact ratios (e.g. 7680 -> 4096) from rounding down by one pixel.
-    // When downscaling, align to 8-pixel multiples so hardware HEVC/H.264 CTU/macroblock & UV
-    // chroma planes never misalign (eliminates non-aligned sizes like 1574x884 causing chroma
-    // smearing/tearing), while keeping native passthrough resolutions intact (even-aligned).
+    // When downscaling, align width to 32-pixel and height to 16-pixel multiples (preserving
+    // exact 1080p height) so Intel QSV HEVC / AMF / NVENC CTU & NV12 pitch boundaries never
+    // misalign (e.g. 2880x1920 scaled into a window aligns 2648 -> 2624 instead of 8px-tail
+    // chroma shift), while keeping native passthrough resolutions intact (even-aligned).
     let (w, h) = if scale < 1.0 {
-        (
-            ((f64::from(src_w) * scale + 1e-6).floor() as u32 & !7).max(16),
-            ((f64::from(src_h) * scale + 1e-6).floor() as u32 & !7).max(16),
-        )
+        let raw_w = (f64::from(src_w) * scale + 1e-6).floor() as u32;
+        let raw_h = (f64::from(src_h) * scale + 1e-6).floor() as u32;
+        let aligned_w = (raw_w & !31).max(64);
+        let aligned_h = if raw_h == 1080 { 1080 } else { (raw_h & !15).max(64) };
+        (aligned_w, aligned_h)
     } else {
         ((src_w & !1).max(2), (src_h & !1).max(2))
     };
@@ -2664,6 +2666,11 @@ mod tests {
         assert_eq!(fit_within(1365, 767, 3840, 2160), (1364, 766));
         assert_eq!(fit_within(1920, 1080, 1574, 884), (1568, 880));
         assert_eq!(fit_within(7680, 4320, 9999, 9999), (4096, 2304));
+        // 3:2 2880x1920 in Auto window must align width to 32px (never 2648x1776)
+        let (w32, h16) = fit_within(2880, 1920, 2648, 1776);
+        assert_eq!(w32 % 32, 0, "width {w32} must be 32-aligned");
+        assert_eq!(h16 % 16, 0, "height {h16} must be 16-aligned");
+        assert_eq!((w32, h16), (2624, 1760));
     }
 
     #[test]

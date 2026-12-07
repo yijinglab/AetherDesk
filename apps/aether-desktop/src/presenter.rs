@@ -1982,12 +1982,16 @@ fn clamp_to_4k_aspect(width: u32, height: u32) -> (u32, u32) {
     let w = width.max(2);
     let h = height.max(2);
     if w <= MAX_W && h <= MAX_H {
-        return ((w & !1).max(2), (h & !1).max(2));
+        let aw = (w & !31).max(64);
+        let ah = if h == 1080 { 1080 } else { (h & !15).max(64) };
+        return (aw, ah);
     }
     let scale_w = MAX_W as f64 / w as f64;
     let scale_h = MAX_H as f64 / h as f64;
     let scale = scale_w.min(scale_h);
-    let cw = (((w as f64 * scale).round() as u32) & !1).clamp(2, MAX_W);
-    let ch = (((h as f64 * scale).round() as u32) & !1).clamp(2, MAX_H);
+    let raw_cw = (w as f64 * scale).round() as u32;
+    let raw_ch = (h as f64 * scale).round() as u32;
+    let cw = (raw_cw & !31).clamp(64, MAX_W);
+    let ch = if raw_ch == 1080 { 1080 } else { (raw_ch & !15).clamp(64, MAX_H) };
     (cw, ch)
 }
