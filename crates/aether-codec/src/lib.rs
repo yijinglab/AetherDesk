@@ -1205,6 +1205,7 @@ impl ScreenEncoder {
                     .is_some_and(|desc| desc.VendorId == 0x8086)
             };
             if is_intel {
+                self.hevc_failed = true;
                 used_codec = VideoCodec::H264;
             }
         }

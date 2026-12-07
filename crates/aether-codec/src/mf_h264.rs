@@ -975,6 +975,10 @@ impl MfH264Encoder {
     }
 
     unsafe fn collect_output(&mut self) -> Result<(), String> {
+        self.collect_output_inner(true)
+    }
+
+    unsafe fn collect_output_inner(&mut self, allow_stream_change_retry: bool) -> Result<(), String> {
         let own_sample = if self.provides_samples {
             None
         } else {
@@ -1014,7 +1018,13 @@ impl MfH264Encoder {
                     .SetOutputType(0, &new_type, 0)
                     .map_err(|e| hr_err("SetOutputType after stream change", e))?;
                 self.load_sequence_header();
-                Ok(())
+                // Async MFTs do not re-emit METransformHaveOutput for the sample that triggered
+                // STREAM_CHANGE; immediately retry ProcessOutput once to drain it.
+                if allow_stream_change_retry {
+                    self.collect_output_inner(false)
+                } else {
+                    Ok(())
+                }
             }
             Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(()),
             Err(err) => Err(hr_err("ProcessOutput", err)),
