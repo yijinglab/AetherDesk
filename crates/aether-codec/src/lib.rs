@@ -2031,7 +2031,7 @@ impl ScreenDecoder {
             #[cfg(target_os = "windows")]
             hw: None,
             #[cfg(target_os = "windows")]
-            hw_retry_after: None,
+            hw_failed: false,
             #[cfg(target_os = "windows")]
             hw_hevc: None,
             #[cfg(target_os = "windows")]
