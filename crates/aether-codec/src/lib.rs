@@ -999,29 +999,6 @@ impl ScreenEncoder {
             return false;
         }
 
-        // Intel iGPU (0x8086): bypass D3D11VideoProcessor NV12 conversion (which produces
-        // magenta/green Y/UV plane corruption on Intel Iris/UHD drivers even with staging
-        // readback) and fall through to single-plane BGRA -> deterministic Rust NV12 ->
-        // Intel Hardware H.264 MFT (opt back in via `AETHER_INTEL_GPU_CSC=1`).
-        let allow_intel_gpu_csc = std::env::var("AETHER_INTEL_GPU_CSC")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
-        if !allow_intel_gpu_csc {
-            let is_intel = unsafe {
-                use windows::core::Interface;
-                input
-                    .device
-                    .cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()
-                    .ok()
-                    .and_then(|d| d.GetAdapter().ok())
-                    .and_then(|a| a.GetDesc().ok())
-                    .is_some_and(|desc| desc.VendorId == 0x8086)
-            };
-            if is_intel {
-                return false;
-            }
-        }
-
         let csc_matches = self.gpu_csc.as_ref().is_some_and(|c| {
             c.matches(
                 &input.device,
@@ -1209,6 +1186,26 @@ impl ScreenEncoder {
                     );
                     self.amf_failed_device_key = Some(dev_key);
                 }
+            }
+        }
+
+        // On Intel iGPU (0x8086), prefer battle-tested H.264 QSV MFT bound to the exact
+        // capture LUID unless `AETHER_ALLOW_INTEL_HEVC=1`.
+        let allow_intel_hevc = std::env::var("AETHER_ALLOW_INTEL_HEVC")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+        if used_codec == VideoCodec::Hevc && !allow_intel_hevc {
+            let is_intel = unsafe {
+                input
+                    .device
+                    .cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()
+                    .ok()
+                    .and_then(|d| d.GetAdapter().ok())
+                    .and_then(|a| a.GetDesc().ok())
+                    .is_some_and(|desc| desc.VendorId == 0x8086)
+            };
+            if is_intel {
+                used_codec = VideoCodec::H264;
             }
         }
 

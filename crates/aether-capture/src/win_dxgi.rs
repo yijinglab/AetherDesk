@@ -1018,6 +1018,12 @@ unsafe fn read_texture_to_cpu(
     };
 
     if recreate_staging {
+        tracing::info!(
+            "DXGI desktop surface format={:?} ({}x{})",
+            src_desc.Format,
+            src_desc.Width,
+            src_desc.Height,
+        );
         let mut st_desc = src_desc;
         st_desc.MipLevels = 1;
         st_desc.ArraySize = 1;

@@ -43,7 +43,8 @@ use windows::{
             CODECAPI_AVEncVideoMaxQP, CODECAPI_AVLowLatencyMode, METransformHaveOutput,
             METransformNeedInput, MFMediaType_Video, MFSampleExtension_CleanPoint,
             MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFSTARTUP_LITE,
-            MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
+            MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_ASYNCMFT,
+            MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
             MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
             MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
             MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
@@ -317,7 +318,8 @@ impl MfH264Encoder {
                 VideoCodec::Hevc => MFVideoFormat_HEVC,
             },
         };
-        let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+        // Include MFT_ENUM_FLAG_ASYNCMFT so Intel QSV hardware MFTs are always discovered.
+        let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
         let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
         let mut count = 0u32;
 
@@ -367,7 +369,17 @@ impl MfH264Encoder {
         let mut out = Vec::with_capacity(count as usize);
         for slot in slots.iter_mut() {
             if let Some(act) = slot.take() {
-                out.push(act);
+                // Reject Microsoft's built-in CPU software MFT (`H264 Encoder MFT`) so we
+                // never silently fall back to 60ms software encoding on Intel QSV hosts.
+                let fname = Self::friendly_name(&act, codec);
+                let lower = fname.to_ascii_lowercase();
+                let is_ms_sw = fname.eq_ignore_ascii_case("H264 Encoder MFT")
+                    || lower.contains("microsoft");
+                if !is_ms_sw {
+                    out.push(act);
+                } else {
+                    let _ = act.ShutdownObject();
+                }
             }
         }
         CoTaskMemFree(Some(list as *const _));
