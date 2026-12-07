@@ -23,6 +23,7 @@ use windows::{
                 D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
             },
             Dxgi::{
+                Common::{DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT},
                 CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
                 IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
                 DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND,
@@ -1056,7 +1057,39 @@ unsafe fn read_texture_to_cpu(
     let mut tight_buf = BytesMut::with_capacity(tight_stride * h);
 
     let base_ptr = mapped.pData as *const u8;
-    if row_pitch == tight_stride {
+    if src_desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM {
+        for row in 0..h {
+            let row_u32 = std::slice::from_raw_parts(base_ptr.add(row * row_pitch).cast::<u32>(), w);
+            for &px in row_u32 {
+                let r = ((px & 0x3FF) >> 2) as u8;
+                let g = (((px >> 10) & 0x3FF) >> 2) as u8;
+                let b = (((px >> 20) & 0x3FF) >> 2) as u8;
+                tight_buf.extend_from_slice(&[b, g, r, 255]);
+            }
+        }
+    } else if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        let f16_to_u8 = |bits: u16| -> u8 {
+            let sign = (bits >> 15) & 1;
+            if sign != 0 { return 0; }
+            let exp = ((bits >> 10) & 0x1F) as i32;
+            let frac = (bits & 0x3FF) as f32;
+            let val = if exp == 0 {
+                (frac / 1024.0) * 2f32.powi(-14)
+            } else if exp == 31 {
+                1.0
+            } else {
+                (1.0 + frac / 1024.0) * 2f32.powi(exp - 15)
+            };
+            let mapped = (val / (1.0 + val)).clamp(0.0, 1.0).powf(1.0 / 2.2);
+            (mapped * 255.0 + 0.5) as u8
+        };
+        for row in 0..h {
+            let row_u16 = std::slice::from_raw_parts(base_ptr.add(row * row_pitch).cast::<u16>(), w * 4);
+            for px in row_u16.chunks_exact(4) {
+                tight_buf.extend_from_slice(&[f16_to_u8(px[2]), f16_to_u8(px[1]), f16_to_u8(px[0]), 255]);
+            }
+        }
+    } else if row_pitch == tight_stride {
         let total_slice = std::slice::from_raw_parts(base_ptr, tight_stride * h);
         tight_buf.extend_from_slice(total_slice);
     } else {

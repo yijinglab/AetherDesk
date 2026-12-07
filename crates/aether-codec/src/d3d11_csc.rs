@@ -45,6 +45,7 @@ use windows::{
 /// `VideoProcessorBlt`, while avoiding unnecessary upfront UMA memory allocation.
 const NV12_POOL_LEN: usize = 8;
 const AMD_PCI_VENDOR_ID: u32 = 0x1002;
+const INTEL_PCI_VENDOR_ID: u32 = 0x8086;
 
 /// Captured desktop VRAM texture plus the multithread-protected D3D11 device on the same adapter.
 #[derive(Clone, Debug)]
@@ -113,8 +114,10 @@ impl D3d11VideoConverter {
         dst_w: u32,
         dst_h: u32,
     ) -> Result<Self, String> {
-        let dst_w = (dst_w & !1).max(2);
-        let dst_h = (dst_h & !1).max(2);
+        // Align to 16-pixel macroblock boundaries (preserving exact 1080p) so Intel QSV
+        // mfx_mft_h264ve_64.dll never rejects odd/non-aligned surfaces with MF_E_INVALIDMEDIATYPE.
+        let dst_w = (dst_w & !15).max(16);
+        let dst_h = if dst_h == 1080 { 1080 } else { (dst_h & !15).max(16) };
 
         unsafe {
             let multithread = device.cast::<ID3D11Multithread>().ok();
@@ -273,10 +276,12 @@ impl D3d11VideoConverter {
         dst_w: u32,
         dst_h: u32,
     ) -> bool {
+        let aligned_w = (dst_w & !15).max(16);
+        let aligned_h = if dst_h == 1080 { 1080 } else { (dst_h & !15).max(16) };
         self.device_generation == device_generation
             && self.device_key == (device.as_raw() as usize)
             && self.src_dims == (src_w, src_h)
-            && self.dst_dims == (dst_w & !1, dst_h & !1)
+            && self.dst_dims == (aligned_w, aligned_h)
     }
 
     unsafe fn create_nv12_surface_and_view(
@@ -287,12 +292,16 @@ impl D3d11VideoConverter {
         height: u32,
         vendor_id: u32,
     ) -> Result<(ID3D11Texture2D, ID3D11VideoProcessorOutputView), String> {
-        // Always prefer `RENDER_TARGET | SHADER_RESOURCE` (uncompressed standard NV12 layout);
-        // `VIDEO_ENCODER`-only surfaces on Intel Gen11+/Xe can use media-compressed tiling.
-        let _ = vendor_id;
+        // Intel QSV zero-copy MFT requires `RENDER_TARGET | VIDEO_ENCODER` (on some Intel WDDM
+        // drivers `VIDEO_ENCODER | SHADER_RESOURCE` is mutually exclusive, and missing
+        // `VIDEO_ENCODER` triggers E_INVALIDARG / fallback to OpenH264). NVIDIA/AMD prefer `rt_sr`.
         let rt_sr = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
         let rt_ve = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32;
-        let bind_candidates = [rt_sr, rt_ve, D3D11_BIND_RENDER_TARGET.0 as u32];
+        let bind_candidates = if vendor_id == INTEL_PCI_VENDOR_ID {
+            [rt_ve, rt_sr, D3D11_BIND_RENDER_TARGET.0 as u32]
+        } else {
+            [rt_sr, rt_ve, D3D11_BIND_RENDER_TARGET.0 as u32]
+        };
 
         let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,

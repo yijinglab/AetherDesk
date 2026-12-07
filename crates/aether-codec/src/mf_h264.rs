@@ -49,8 +49,9 @@ use windows::{
             MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
             MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
             MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-            MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT, MF_E_NO_EVENTS_AVAILABLE,
-            MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
+            MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT, MF_E_NOTACCEPTING,
+            MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
+            MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
             MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
             MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
             MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE,
@@ -61,10 +62,10 @@ use windows::{
 };
 
 /// How long to wait for the MFT to ask for the next input frame before dropping a frame.
-const NEED_INPUT_TIMEOUT: Duration = Duration::from_millis(8);
-/// How long to wait for the encoded output of a frame just submitted. Kept at 8 ms so an async
-/// MFT never blocks the LAN encode loop for 40 ms; late outputs are drained on the next tick.
-const OUTPUT_TIMEOUT: Duration = Duration::from_millis(8);
+const NEED_INPUT_TIMEOUT: Duration = Duration::from_millis(20);
+/// How long to wait for the encoded output of a frame just submitted. Kept at 12 ms so an async
+/// MFT never blocks the LAN encode loop for 40 ms while giving Intel QSV 2.8K IDR headroom.
+const OUTPUT_TIMEOUT: Duration = Duration::from_millis(12);
 
 fn compute_vbv_bytes(width: u32, height: u32, bitrate_bps: u32, fps: u32) -> u32 {
     let rc_fps = u64::from(fps.clamp(15, 60));
@@ -169,6 +170,7 @@ pub struct MfH264Encoder {
     need_input: u32,
     consecutive_stalls: u32,
     no_input_since: Option<Instant>,
+    last_stall_at: Option<Instant>,
     frame_index: i64,
     ready: VecDeque<(Vec<u8>, bool)>,
     parameter_sets: Vec<u8>,
@@ -213,16 +215,18 @@ impl MfH264Encoder {
 
             let mut errors = Vec::new();
 
-            // 1. Same-adapter hardware MFT path.
-            // On Intel iGPU (UMA), `MFCreateDXGISurfaceBuffer` with Intel QSV MFT frequently
-            // misreads Y-tiled NV12 RowPitch/UV offsets (reading bottom Y rows as neon
-            // magenta/green chroma). Use the exact same-LUID Intel hardware MFT with GPU CSC
-            // -> tightly-packed UMA NV12 (`pitch == width`) unless `AETHER_INTEL_MFT_D3D11=1`.
-            let allow_intel_d3d11 = std::env::var("AETHER_INTEL_MFT_D3D11")
+            // 1. Same-adapter D3D11 zero-copy hardware MFT path (Intel H.264 QSV uses zero-copy
+            //    with D3D11_BIND_VIDEO_ENCODER + 16px alignment; opt out via AETHER_INTEL_MFT_CPU_NV12=1).
+            let force_intel_cpu_nv12 = std::env::var("AETHER_INTEL_MFT_CPU_NV12")
                 .ok()
                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
             if let Some((device, luid)) = d3d11 {
-                let use_d3d_surfaces = !is_intel_d3d11_device(device) || allow_intel_d3d11;
+                let is_intel = is_intel_d3d11_device(device);
+                let use_d3d_surfaces = if is_intel {
+                    codec == VideoCodec::H264 && !force_intel_cpu_nv12
+                } else {
+                    true
+                };
                 let d3d_binding = if use_d3d_surfaces {
                     match Self::create_device_manager(device) {
                         Ok(mgr) => Some((device.clone(), mgr)),
@@ -507,20 +511,42 @@ impl MfH264Encoder {
                 .map_err(|e| hr_err(&format!("{name}: SetOutputType"), e))?;
         }
 
-        let in_type = Self::video_type(&MFVideoFormat_NV12, width, height, fps)?;
-        // Only set linear DEFAULT_STRIDE for tightly-packed CPU NV12 buffers; D3D11 VRAM
-        // surfaces on Intel QSV have hardware-aligned RowPitch (64/128/256B) queried via DXGI.
-        if !d3d11_surfaces {
-            let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, width);
+        // Negotiate NV12 via GetInputAvailableType first (OpenUU pattern), stripping color matrix
+        // on retry and never hardcoding MF_MT_DEFAULT_STRIDE on D3D11 surfaces.
+        let mut in_set = false;
+        for idx in 0..32u32 {
+            let Ok(avail) = transform.GetInputAvailableType(0, idx) else {
+                break;
+            };
+            if avail.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFVideoFormat_NV12) {
+                let _ = avail.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height));
+                let _ = avail.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps.max(1), 1));
+                let _ = avail.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
+                let _ = avail.SetUINT32(&MF_MT_YUV_MATRIX, matrix);
+                let _ = avail.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+                if transform.SetInputType(0, &avail, 0).is_ok() {
+                    in_set = true;
+                    break;
+                }
+                let _ = avail.DeleteItem(&MF_MT_YUV_MATRIX);
+                let _ = avail.DeleteItem(&MF_MT_VIDEO_NOMINAL_RANGE);
+                if transform.SetInputType(0, &avail, 0).is_ok() {
+                    in_set = true;
+                    break;
+                }
+            }
         }
-        let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, matrix);
-        let _ = in_type.SetUINT32(
-            &MF_MT_VIDEO_NOMINAL_RANGE,
-            MFNominalRange_16_235.0 as u32,
-        );
-        transform
-            .SetInputType(0, &in_type, 0)
-            .map_err(|e| hr_err(&format!("{name}: SetInputType"), e))?;
+        if !in_set {
+            let in_type = Self::video_type(&MFVideoFormat_NV12, width, height, fps)?;
+            if !d3d11_surfaces {
+                let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, width);
+            }
+            let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, matrix);
+            let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+            transform
+                .SetInputType(0, &in_type, 0)
+                .map_err(|e| hr_err(&format!("{name}: SetInputType"), e))?;
+        }
 
         // Many hardware MFT drivers (notably NVIDIA) reset ICodecAPI attributes during SetInputType,
         // so re-apply low-latency properties and read back driver-confirmed values afterward.
@@ -583,6 +609,7 @@ impl MfH264Encoder {
             need_input: 0,
             consecutive_stalls: 0,
             no_input_since: None,
+            last_stall_at: None,
             frame_index: 0,
             ready: VecDeque::new(),
             parameter_sets: Vec::new(),
@@ -747,14 +774,11 @@ impl MfH264Encoder {
         let max_hw_kbps = if self.codec == VideoCodec::Hevc { 60_000 } else { 80_000 };
         let bitrate_bps = (u64::from(bitrate_kbps.clamp(1_000, max_hw_kbps)) * 1_000)
             .min(u64::from(u32::MAX)) as u32;
-        let max_bitrate_bps = mf_peak_bitrate_bps(bitrate_bps, self.codec == VideoCodec::Hevc);
-        let vbv_bytes = compute_vbv_bytes(self.width, self.height, bitrate_bps, self.fps);
         let Some(api) = &self.codec_api else {
             return false;
         };
+        // Only update MeanBitRate mid-stream; mutating MaxBitRate/BufferSize stalls Intel QSV MFT.
         unsafe {
-            let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bitrate_bps));
-            let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
             api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate_bps))
                 .is_ok()
         }
@@ -889,11 +913,20 @@ impl MfH264Encoder {
         }
 
         if !self.pump_events(|enc| enc.need_input > 0, NEED_INPUT_TIMEOUT)? {
+            let now = Instant::now();
+            if self
+                .last_stall_at
+                .is_some_and(|prev| now.saturating_duration_since(prev) > Duration::from_millis(250))
+            {
+                self.consecutive_stalls = 0;
+                self.no_input_since = None;
+            }
+            self.last_stall_at = Some(now);
             self.consecutive_stalls = self.consecutive_stalls.saturating_add(1);
-            let since = *self.no_input_since.get_or_insert_with(Instant::now);
-            if self.consecutive_stalls >= 30 || since.elapsed() >= Duration::from_millis(800) {
+            let since = *self.no_input_since.get_or_insert(now);
+            if self.consecutive_stalls >= 15 && since.elapsed() >= Duration::from_millis(1_500) {
                 return Err(format!(
-                    "{}: hardware encoder stalled waiting for METransformNeedInput ({} stalls / >800ms)",
+                    "{}: hardware encoder stalled waiting for METransformNeedInput ({} stalls / >1500ms)",
                     self.name, self.consecutive_stalls
                 ));
             }
@@ -901,6 +934,7 @@ impl MfH264Encoder {
         }
         self.consecutive_stalls = 0;
         self.no_input_since = None;
+        self.last_stall_at = None;
 
         let sample = MFCreateSample().map_err(|e| hr_err("MFCreateSample", e))?;
         sample
@@ -910,10 +944,18 @@ impl MfH264Encoder {
         let _ = sample.SetSampleTime(self.frame_index * duration);
         let _ = sample.SetSampleDuration(duration);
 
-        self.transform
-            .ProcessInput(0, &sample, 0)
-            .map_err(|e| hr_err("ProcessInput", e))?;
-        self.need_input -= 1;
+        match self.transform.ProcessInput(0, &sample, 0) {
+            Ok(()) => {
+                self.need_input = self.need_input.saturating_sub(1);
+            }
+            Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                // Non-fatal backpressure on async MFT: drain outputs instead of falling back to OpenH264.
+                self.need_input = 0;
+                let _ = self.pump_events(|enc| !enc.ready.is_empty(), OUTPUT_TIMEOUT);
+                return Ok(self.take_ready());
+            }
+            Err(e) => return Err(hr_err("ProcessInput", e)),
+        }
         self.frame_index += 1;
 
         self.pump_events(|enc| !enc.ready.is_empty(), OUTPUT_TIMEOUT)?;
