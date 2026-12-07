@@ -197,6 +197,8 @@ pub struct DxgiCapturer {
     ring_dims: (u32, u32),
     staging_cache: Arc<Mutex<Option<ID3D11Texture2D>>>,
     has_captured_initial: bool,
+    needs_static_refresh: bool,
+    dupl_opened_at: Instant,
     width: u32,
     height: u32,
     desktop_rect: (i32, i32, i32, i32),
@@ -246,6 +248,8 @@ impl DxgiCapturer {
             ring_dims: (0, 0),
             staging_cache: Arc::new(Mutex::new(None)),
             has_captured_initial: false,
+            needs_static_refresh: true,
+            dupl_opened_at: Instant::now(),
             width,
             height,
             desktop_rect,
@@ -522,6 +526,8 @@ impl DxgiCapturer {
                     self.height = h;
                     self.desktop_rect = desktop_rect;
                     self.dupl = Some(dupl);
+                    self.needs_static_refresh = true;
+                    self.dupl_opened_at = Instant::now();
                     self.reacquire_generation = self.reacquire_generation.saturating_add(1);
                     tracing::info!(
                         "DXGI output duplication re-acquired on existing D3D11Device ({w}x{h})"
@@ -569,6 +575,8 @@ impl DxgiCapturer {
                 self.context = context;
                 self.device_generation = NEXT_DEVICE_GEN.fetch_add(1, Ordering::Relaxed);
                 self.dupl = Some(dupl);
+                self.needs_static_refresh = true;
+                self.dupl_opened_at = Instant::now();
                 self.adapter_luid = adapter_luid;
                 self.width = width;
                 self.height = height;
@@ -600,7 +608,21 @@ impl DxgiCapturer {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource_opt: Option<IDXGIResource> = None;
 
-            match dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource_opt) {
+            // When a new session connects or DXGI re-acquires after `DXGI_ERROR_ACCESS_LOST`
+            // (`0x887A0026` every 5s on third-party virtual displays) while the desktop is
+            // motionless, `AcquireNextFrame(0)` can return `WAIT_TIMEOUT` before `has_captured_initial`
+            // ever becomes true. Once 50 ms (~3 VBlanks) have elapsed since opening `dupl`, allow a
+            // single 16 ms VBlank wait so static desktops never stay stuck at 0 FPS on connect/reconnect.
+            let effective_timeout = if (!self.has_captured_initial || self.needs_static_refresh)
+                && timeout_ms == 0
+                && self.dupl_opened_at.elapsed() >= Duration::from_millis(50)
+            {
+                16
+            } else {
+                timeout_ms
+            };
+
+            match dupl.AcquireNextFrame(effective_timeout, &mut frame_info, &mut resource_opt) {
                 Ok(()) => {
                     self.consecutive_reacquires = 0;
                 }
@@ -697,12 +719,14 @@ impl DxgiCapturer {
             //    Right after DuplicateOutput() / ACCESS_LOST re-acquire, the first AcquireNextFrame
             //    often returns LastPresentTime == 0 (cursor-only init) with an all-zero BLACK texture;
             //    capturing it causes a black flash on the viewer.
-            let allow_initial_static = !self.has_captured_initial
-                && self.reacquire_generation == 0
-                && self.epoch.elapsed() >= Duration::from_millis(80);
+            // Allow static desktop capture after 50 ms (~3 VBlanks, avoiding DWM's all-black
+            // frame 0) on initial open AND after any `0x887A0026` reacquire (`reacquire_generation > 0`
+            // previously disabled `allow_initial_static` forever if `ACCESS_LOST` fired within 80 ms!).
+            let allow_static_refresh = (!self.has_captured_initial || self.needs_static_refresh)
+                && self.dupl_opened_at.elapsed() >= Duration::from_millis(50);
             let frame = if frame_info.LastPresentTime != 0
                 || frame_info.AccumulatedFrames > 0
-                || allow_initial_static
+                || allow_static_refresh
             {
                 if let Some(res) = resource_opt {
                     match res
@@ -713,6 +737,7 @@ impl DxgiCapturer {
                         }) {
                         Ok(captured) => {
                             self.has_captured_initial = true;
+                            self.needs_static_refresh = false;
                             if captured.width != self.width || captured.height != self.height {
                                 self.width = captured.width;
                                 self.height = captured.height;

@@ -1110,6 +1110,7 @@ pub async fn serve_authenticated_peer(
         mon_cap.store(initial_monitor_idx, Ordering::Relaxed);
         let mut last_applied_vdd_mode: Option<VddResolution> = None;
         let mut last_reacquire_gen = capturer.reacquire_generation();
+        let mut last_reacquire_dims = capturer.dimensions();
         let mut reacquire_settle_until: Option<Instant> = None;
         let mut last_published_rect = capturer.desktop_rect();
         *rect_cap.lock() = Some(last_published_rect);
@@ -1132,8 +1133,10 @@ pub async fn serve_authenticated_peer(
             };
             if let Some(mode) = req_vdd_mode {
                 let cur_dims = capturer.dimensions();
-                let vdd_active = session_display.as_ref().is_some_and(SessionDisplay::is_owned)
-                    || !aether_vdd::display::list_vdd_displays().is_empty();
+                // Strictly resize ONLY an AetherDesk-owned headless virtual display (`host.rs`):
+                // never resize or switch capture onto an unowned/detached background MTT monitor
+                // when streaming a physical or borrowed (`DISPLAY35`) desktop.
+                let vdd_active = session_display.as_ref().is_some_and(SessionDisplay::is_owned);
                 if vdd_active
                     && last_applied_vdd_mode != Some(mode)
                     && (cur_dims.0 != mode.width || cur_dims.1 != mode.height)
@@ -1273,10 +1276,16 @@ pub async fn serve_authenticated_peer(
             let cur_reacquire_gen = capturer.reacquire_generation();
             if cur_reacquire_gen != last_reacquire_gen {
                 last_reacquire_gen = cur_reacquire_gen;
-                // Every DXGI output duplication re-acquire (resolution switch / UAC / flicker)
-                // must force a fresh IDR + VPS/SPS/PPS and allow 80 ms for mode-switch settling.
-                cfg_cap.lock().force_keyframe = true;
-                reacquire_settle_until = Some(Instant::now() + Duration::from_millis(80));
+                let new_dims = capturer.dimensions();
+                // Only force a fresh IDR keyframe if output dimensions actually changed! Periodic
+                // same-resolution `DXGI_ERROR_ACCESS_LOST` (`0x887A0026` every 5s on third-party
+                // virtual displays) preserves the same `ID3D11Device` and encoder DPB reference,
+                // so continuing with compact P-frames avoids 5-second 4K IDR spikes over Relay.
+                if new_dims != last_reacquire_dims {
+                    last_reacquire_dims = new_dims;
+                    cfg_cap.lock().force_keyframe = true;
+                    reacquire_settle_until = Some(Instant::now() + Duration::from_millis(80));
+                }
             }
             let cur_rect = capturer.desktop_rect();
             if cur_rect != last_published_rect {
@@ -1474,9 +1483,9 @@ pub async fn serve_authenticated_peer(
                 let state_snap = *shared_cfg.lock();
                 hud_target_kbps.store(state_snap.decision.target_bitrate_kbps, Ordering::Relaxed);
                 hud_queue_ms.store(state_snap.ack_queue_us / 1000, Ordering::Relaxed);
-                if encode_latency_ewma_us > 14_500 {
+                if encode_latency_ewma_us > 18_500 {
                     hw_slow_4k_latched = true;
-                } else if encode_latency_ewma_us > 0 && encode_latency_ewma_us < 10_500 {
+                } else if encode_latency_ewma_us > 0 && encode_latency_ewma_us < 14_000 {
                     hw_slow_4k_latched = false;
                 }
                 if encode_latency_ewma_us > 20_000 {
@@ -1496,18 +1505,12 @@ pub async fn serve_authenticated_peer(
                     state_snap.active_tier,
                     NetworkTier::Tier4XdpRelay | NetworkTier::Tier5PublicRelay
                 );
-                // Resolution & hardware-aware Auto FPS pacing (UU-style):
-                // - 4K (`>= 3200` width): lock a steady, zero-stall 30 FPS on Relay links, AMD
-                //   Polaris VCE 3.4 GPUs, or whenever GPU encode EWMA exceeds 14.5 ms (2x bits per
-                //   frame and zero DWM/VCE starvation); allow 60 FPS on fast (<10.5 ms) direct LAN GPUs.
-                // - 2K / 1080p (`< 3200` width): run full 60 FPS across both LAN and Relay unless
-                //   hardware encode EWMA exceeds 20 ms.
-                // - Manual FPS (`!auto_fps`): always honor the user's explicit 30/60/90/120 selection.
+                // Unlock full GPU Video Encode utilization (up to 60 FPS at 4K across Polaris,
+                // NVENC, and Intel oneVPL instead of clamping 4K to 30 FPS / ~33% VCE load!):
+                // only step down to 30 FPS when real measured GPU encode EWMA exceeds 18.5 ms.
                 let effective_fps = if !state_snap.auto_fps {
                     state_snap.decision.max_fps
-                } else if active_enc_w >= 3200
-                    && (is_relay_tier || encoder.is_polaris_hw() || hw_slow_4k_latched)
-                {
+                } else if active_enc_w >= 3200 && hw_slow_4k_latched {
                     state_snap.decision.max_fps.min(30)
                 } else if active_enc_w < 3200 && hw_slow_2k_latched {
                     state_snap.decision.max_fps.min(30)
@@ -1775,7 +1778,16 @@ pub async fn serve_authenticated_peer(
                                 None
                             }
                             None => {
-                                shared_cfg.lock().force_keyframe = true;
+                                // If the async hardware encoder accepted the IDR and is currently
+                                // encoding it on the GPU (`has_pending_hw_output()`), do NOT re-arm
+                                // `force_keyframe` (which previously double-submitted back-to-back
+                                // 4K IDRs); wait 2 ms and harvest via `poll_pending_encoded()`.
+                                if !encoder.has_pending_hw_output() {
+                                    shared_cfg.lock().force_keyframe = true;
+                                    std::thread::sleep(Duration::from_millis(4));
+                                } else {
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
                                 maybe_send_telemetry(
                                     &mut last_telemetry_at,
                                     &mut encoded_count,
@@ -2079,14 +2091,16 @@ pub async fn serve_authenticated_peer(
                         }
                         true
                     };
-                    // Let `quinn`'s async Tokio pacer handle all normal QUIC P-frames without
-                    // putting the GPU encoder thread to sleep; only chunk-pace large non-LAN IDR
-                    // bursts (>24 shards, <=25 ms) and raw `UdpFastPath` socket bursts (>16 shards).
+                    // Smoothly pace non-LAN IDR keyframes in 2-shard (~2.4 KB) micro-chunks at the
+                    // real link bitrate (up to 800 ms window instead of the old 25 ms hard cap!).
+                    // Previously, compressing a ~350 KB 4K IDR into `<= 25 ms` blasted 110-145 Mbps
+                    // into `aether-relay`'s 120 ms `MAX_QUEUE_SOJOURN` queue on 5-15 Mbps cloud EIPs,
+                    // causing `Loss 80.0%` + `dec 0/0` (`0 FPS` even across reconnects!).
                     let pace_params =
-                        if encoded.is_keyframe && !low_rtt_direct && datagrams.len() > 24 {
-                            Some((8usize, Duration::from_millis(25)))
+                        if encoded.is_keyframe && !low_rtt_direct && datagrams.len() > 12 {
+                            Some((2usize, Duration::from_millis(800)))
                         } else if active_udp_fp.is_some() && datagrams.len() > 16 {
-                            Some((12usize, Duration::from_millis(3)))
+                            Some((8usize, Duration::from_millis(8)))
                         } else {
                             None
                         };
@@ -2098,7 +2112,18 @@ pub async fn serve_authenticated_peer(
                         let bitrate_bps =
                             u64::from(state_snap.decision.target_bitrate_kbps) * 1_000;
                         let eff_rate_bps = if encoded.is_keyframe {
-                            (bitrate_bps.saturating_mul(5) / 2).max(8_000_000)
+                            if is_relay_tier {
+                                if state_snap.highest_acked_seq == 0 {
+                                    // Safe 6 Mbps bootstrap pace for the opening keyframe on Relay
+                                    // before link capacity is measured, preventing 80% head-drops on
+                                    // 5-10 Mbps cloud Relay servers.
+                                    bitrate_bps.min(6_000_000).max(1_800_000)
+                                } else {
+                                    bitrate_bps.max(1_800_000)
+                                }
+                            } else {
+                                (bitrate_bps.saturating_mul(5) / 4).max(3_000_000)
+                            }
                         } else {
                             (bitrate_bps.saturating_mul(3) / 2).max(1_500_000)
                         };

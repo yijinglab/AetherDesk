@@ -146,6 +146,7 @@ pub struct AmfEncoder {
     frames_emitted: u64,
     last_emitted_at: Instant,
     pending_force_idr: bool,
+    idr_boost: u32,
     qp_cap_released: bool,
     sharpness_boost: bool,
     applied_bitrate_bps: u64,
@@ -252,6 +253,7 @@ impl AmfEncoder {
                 frames_emitted: 0,
                 last_emitted_at: Instant::now(),
                 pending_force_idr: true,
+                idr_boost: 3,
                 qp_cap_released: false,
                 sharpness_boost: false,
                 applied_bitrate_bps: 0,
@@ -333,7 +335,7 @@ impl AmfEncoder {
         // `HevcVBVBufferSize` / `VBVBufferSize` are static pre-Init properties in AMD AMF
         // (`VideoEncoderHEVC.h`): size them once at Init with >=30 Mbps headroom so dynamic ABR
         // ramps never need mid-stream VBV mutation (which stalls the VCE worker thread).
-        let static_vbv_ref_bps = bitrate_bps.max(30_000_000).min(max_peak_bps);
+        let static_vbv_ref_bps = bitrate_bps.max(16_000_000).min(max_peak_bps);
         let vbv_bits = self.compute_vbv_bits(static_vbv_ref_bps, enc_fps);
         let init_max_qp_i: i64 = 30;
         let init_max_qp_p: i64 = 32;
@@ -343,11 +345,13 @@ impl AmfEncoder {
 
         match self.codec {
             VideoCodec::Hevc => {
-                // Prefer Usage 1 = ULTRA_LOW_LATENCY (matching Sunshine `video.cpp:1165, 1185`):
-                // writes `sps_max_num_reorder_pics = 0` in the HEVC SPS so hardware decoders never
-                // buffer single typed-character frames in DPB waiting for reorder depth.
-                if !try_set_prop(self.encoder, "HevcUsage", AMFVariantStruct::from_i64(1)) {
-                    set_prop(self.encoder, "HevcUsage", AMFVariantStruct::from_i64(2));
+                // Usage 2 = LOW_LATENCY MUST be preferred on AMD Polaris / VCE 3.4: `HevcUsage = 1`
+                // (`ULTRA_LOW_LATENCY`) locks `HevcProfileLevel` (at L4.1, breaking 4K 3840x2160!),
+                // `HevcHeaderInsertionMode = 2` (omitting inline VPS/SPS/PPS!), and VBV/PeakBitrate
+                // with `AMF_ACCESS_DENIED=3`. Zero-reorder decode is already enforced directly in
+                // `VplDecoder` (`DecodeFrameAsync(NULL)`) and `AmfDecoder` (`ReorderMode = 2`).
+                if !try_set_prop(self.encoder, "HevcUsage", AMFVariantStruct::from_i64(2)) {
+                    set_prop(self.encoder, "HevcUsage", AMFVariantStruct::from_i64(1));
                 }
                 let _ = try_set_prop(
                     self.encoder,
@@ -438,20 +442,12 @@ impl AmfEncoder {
                 set_prop(self.encoder, "HevcMinQP_P", AMFVariantStruct::from_i64(18));
                 set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(init_max_qp_i));
                 set_prop(self.encoder, "HevcMaxQP_P", AMFVariantStruct::from_i64(init_max_qp_p));
-                if self.width >= 2560 {
+                // Keep hardware Half-Pixel motion estimation active across all resolutions (and
+                // Quarter-Pixel active up to 2K) so VCE's dedicated ME units are fully utilized.
+                if self.width >= 3200 && self.is_polaris {
                     let _ = try_set_prop(
                         self.encoder,
                         "HevcQuarterPixel",
-                        AMFVariantStruct::from_bool(false),
-                    );
-                }
-                // Integer-pel motion search at 4K (and 2K+ on Polaris VCE 3.4): desktop scrolling
-                // translates by integer pixels, so disabling sub-pixel interpolation preserves crisp
-                // UI edges while cutting VCE 3.4 4K motion-search load by ~45%.
-                if self.width >= 3200 || (self.is_polaris && self.width >= 2560) {
-                    let _ = try_set_prop(
-                        self.encoder,
-                        "HevcHalfPixel",
                         AMFVariantStruct::from_bool(false),
                     );
                 }
@@ -532,17 +528,10 @@ impl AmfEncoder {
                 set_prop(self.encoder, "DeBlockingFilter", AMFVariantStruct::from_bool(true));
                 set_prop(self.encoder, "MinQP", AMFVariantStruct::from_i64(18));
                 set_prop(self.encoder, "MaxQP", AMFVariantStruct::from_i64(init_max_qp_p));
-                if self.width >= 2560 {
+                if self.width >= 3200 && self.is_polaris {
                     let _ = try_set_prop(
                         self.encoder,
                         "QuarterPixel",
-                        AMFVariantStruct::from_bool(false),
-                    );
-                }
-                if self.width >= 3200 || (self.is_polaris && self.width >= 2560) {
-                    let _ = try_set_prop(
-                        self.encoder,
-                        "HalfPixel",
                         AMFVariantStruct::from_bool(false),
                     );
                 }
@@ -562,11 +551,30 @@ impl AmfEncoder {
         self.pending_force_idr = true;
     }
 
+    pub fn set_idr_boost(&mut self, factor: u32) {
+        let clamped = factor.clamp(1, 8);
+        if self.idr_boost == clamped {
+            return;
+        }
+        self.idr_boost = clamped;
+        self.apply_qp_caps();
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.in_flight() > 0
+    }
+
     fn apply_qp_caps(&mut self) {
         let (max_qp_i, max_qp_p) = if self.sharpness_boost && !self.qp_cap_released {
             (24i64, 25i64)
         } else if self.qp_cap_released {
-            (33i64, 34i64)
+            // Relax QP up to 38/40 under severe bandwidth caps so 4K native-res keyframes shrink
+            // to ~60-90 KB instead of blowing up to 350+ KB and triggering Relay head-drops.
+            (38i64, 40i64)
+        } else if self.idr_boost <= 1 {
+            // Tier-5 Public Relay (`idr_boost == 1`): keep 4K IDR bursts compact (~90-140 KB)
+            // while keeping P-frames crisp at MaxQP 32.
+            (34i64, 32i64)
         } else {
             (30i64, 32i64)
         };
@@ -936,7 +944,7 @@ impl AmfEncoder {
     }
 
     pub fn poll_pending(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
-        self.query_one_output()
+        self.poll_until_output(Duration::from_millis(4))
     }
 }
 

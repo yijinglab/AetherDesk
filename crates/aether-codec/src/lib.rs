@@ -268,9 +268,16 @@ impl HwEncoder {
     fn set_idr_boost(&mut self, factor: u32) {
         match self {
             Self::Nvenc(n) => n.set_idr_boost(factor),
-            Self::Amf(_) => {}
+            Self::Amf(a) => a.set_idr_boost(factor),
             Self::Vpl(v) => v.set_idr_boost(factor),
             Self::Mf(m) => m.set_idr_boost(factor),
+        }
+    }
+
+    fn has_pending_output(&self) -> bool {
+        match self {
+            Self::Amf(a) => a.has_pending(),
+            Self::Nvenc(_) | Self::Vpl(_) | Self::Mf(_) => false,
         }
     }
 
@@ -1266,7 +1273,9 @@ impl ScreenEncoder {
                 }
             }
             match amf_res {
-                Ok(enc) => {
+                Ok(mut enc) => {
+                    enc.set_idr_boost(self.idr_boost);
+                    enc.set_qp_cap_released(self.qp_cap_released);
                     self.backend = enc.name().to_string();
                     tracing::info!(
                         "hardware {} encoder {} at {enc_w}x{enc_h} {}fps",
@@ -2012,8 +2021,22 @@ impl ScreenEncoder {
         Ok(None)
     }
 
-    /// Non-blocking drain of any pending hardware encoder output (e.g. a delayed final frame
-    /// produced right before the captured desktop went completely idle).
+    /// True when an async hardware encoder currently holds an in-flight frame whose bitstream has
+    /// not been harvested yet (prevents `force_keyframe` loops from double-submitting 4K IDRs).
+    pub fn has_pending_hw_output(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            return !self.yuv444
+                && self.hw.as_ref().is_some_and(HwEncoder::has_pending_output);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    /// Drains any pending hardware encoder output (e.g. a 4K keyframe or final P-frame that
+    /// completed asynchronously on the GPU).
     pub fn poll_pending_encoded(&mut self) -> Result<Option<EncodedVideoFrame>, CodecError> {
         #[cfg(target_os = "windows")]
         if !self.yuv444 {
