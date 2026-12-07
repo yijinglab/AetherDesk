@@ -383,7 +383,7 @@ pub enum ControlMessage {
     /// Selects weak-network degradation policy:
     /// - `fluid_motion = false` (Default, OfficeSharp): lock native/requested resolution; step down
     ///   bitrate then FPS (`60 -> 30 -> 24 -> 15`) so text never blurs or thrashes encoder sizes.
-    /// - `fluid_motion = true` (FluidMotion): allow bitrate-driven `DynamicResolutionScaler`
+    /// - `fluid_motion = true` (FluidMotion): keep native resolution and high FPS, lower only bitrate
     ///   downscaling (`4K -> 2K -> 1080p -> 720p`) under congestion to preserve 30-60 FPS fluidity.
     /// Appended last to preserve bincode variant discriminants.
     SetDegradePolicy {

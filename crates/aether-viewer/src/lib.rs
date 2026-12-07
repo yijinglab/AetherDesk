@@ -51,7 +51,7 @@ pub struct ViewerSessionConfig {
     pub audio_enabled: bool,
     pub initial_monitor: u8,
     /// `false` = OfficeSharp (default: preserve native resolution, degrade bitrate -> FPS);
-    /// `true` = FluidMotion (allow dynamic resolution downscaling under low bitrate).
+    /// `true` = FluidMotion (preserve native resolution and FPS, degrade bitrate only).
     pub fluid_motion: bool,
 }
 

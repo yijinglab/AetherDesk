@@ -143,7 +143,7 @@ fn prev_fps_tier(current: u8, min_fps: u8) -> u8 {
     } else {
         15
     };
-    prev.max(min_fps.min(15))
+    prev.max(min_fps.max(15))
 }
 
 pub struct AbrController {
@@ -184,6 +184,9 @@ pub struct AbrController {
     recent_sent_kbps: Option<(u32, Instant)>,
     /// True while severe congestion at low bitrate has temporarily released the encoder QP cap.
     congested_qp_released: bool,
+    /// `true` = FluidMotion (`极致跟手流畅`): lock native resolution AND keep full target FPS on
+    /// weak networks, adapting strictly by lowering bitrate (and relaxing MaxQP at low bitrates).
+    fluid_motion: bool,
 }
 
 impl AbrController {
@@ -218,6 +221,17 @@ impl AbrController {
             smoothed_qdelay_us: 0,
             recent_sent_kbps: None,
             congested_qp_released: false,
+            fluid_motion: false,
+        }
+    }
+
+    /// Configures weak-network degradation policy:
+    /// - `false` (`OfficeSharp`): lock native resolution, lower bitrate and step down FPS on weak links.
+    /// - `true` (`FluidMotion`): lock native resolution and preserve full interactive FPS, lowering only bitrate.
+    pub fn set_fluid_motion(&mut self, fluid_motion: bool) {
+        self.fluid_motion = fluid_motion;
+        if fluid_motion && self.auto_fps {
+            self.current_fps = self.current_fps.max(self.min_fps.max(30)).min(self.max_fps);
         }
     }
 
@@ -582,7 +596,8 @@ impl AbrController {
                 let factor = if backlog { 0.70 } else { 0.80 };
                 self.current_bitrate_kbps = backed_off(self.current_bitrate_kbps, factor);
                 self.last_backoff_at = Some(now);
-                if self.current_bitrate_kbps <= 4_000 {
+                let qp_release_thresh = if self.fluid_motion { 8_000 } else { 4_000 };
+                if self.current_bitrate_kbps <= qp_release_thresh {
                     self.congested_qp_released = true;
                 }
             }
@@ -590,6 +605,9 @@ impl AbrController {
             if can_backoff && backoff_confirmed {
                 self.current_bitrate_kbps = backed_off(self.current_bitrate_kbps, 0.88);
                 self.last_backoff_at = Some(now);
+                if self.fluid_motion && self.current_bitrate_kbps <= 8_000 {
+                    self.congested_qp_released = true;
+                }
             }
         } else if clean_link && can_ramp && !idle_frozen {
             // Ramp faster while far below the path ceiling so a fresh session reaches full quality
@@ -602,7 +620,8 @@ impl AbrController {
             self.current_bitrate_kbps =
                 ((self.current_bitrate_kbps as f32 * factor) as u32 + 400).min(effective_max_bitrate);
             self.last_ramp_at = Some(now);
-            if self.current_bitrate_kbps >= 6_000 {
+            let qp_relock_thresh = if self.fluid_motion { 10_000 } else { 6_000 };
+            if self.current_bitrate_kbps >= qp_relock_thresh {
                 self.congested_qp_released = false;
             }
         }
@@ -634,9 +653,19 @@ impl AbrController {
             } else {
                 self.max_fps.min(30)
             };
-            // Bitrate-tiered FPS ceilings: prioritize sharp text over high frame rate on weak links.
-            // When `OfficeSharp` sets `min_fps = 15`, sub-1.8 Mbps links step down to 15 FPS so each
-            // native-resolution frame retains enough bits for crisp ClearType text.
+            if self.fluid_motion {
+                // `FluidMotion` (`极致跟手流畅`): keep full path FPS without stepping down FPS or
+                // resolution on weak networks — adapt strictly by lowering bitrate.
+                self.current_fps = path_fps_cap.max(self.min_fps);
+                return AbrDecision {
+                    target_bitrate_kbps: self.current_bitrate_kbps,
+                    max_fps: self.current_fps,
+                    fec_redundancy_ratio,
+                    release_qp_cap: self.congested_qp_released,
+                };
+            }
+            // `OfficeSharp` (`文字办公优先`): bitrate-tiered FPS ceilings prioritize sharp text
+            // over high frame rate on weak links (stepping down toward 15 FPS under <1.8 Mbps).
             if self.current_bitrate_kbps < 1_800 {
                 path_fps_cap = path_fps_cap.min(15);
             } else if self.current_bitrate_kbps < 2_600 {
@@ -1243,7 +1272,24 @@ mod tests {
         }
         assert_eq!(d.max_fps, 15, "OfficeSharp sub-1.8M should step down to 15 FPS, got {}", d.max_fps);
 
-        // 2. Manual 90/120 FPS (`auto_fps = false`) must never be overridden by ABR even under heavy loss.
+        // 2. FluidMotion (`fluid_motion = true`) on weak network lowers ONLY bitrate while keeping full FPS.
+        let mut fluid = AbrController::new(15_000, 60);
+        fluid.set_auto_negotiation(true, true, 30, 60, 2_000, 45_000);
+        fluid.set_fluid_motion(true);
+        fluid.set_network_tier(NetworkTier::Tier4XdpRelay);
+        let mut tf = Instant::now();
+        let mut df = fluid.on_path_sample_at(tf, 0, 1_000, 35_000, false);
+        for _ in 0..6 {
+            tf += Duration::from_millis(500);
+            fluid.note_delivery_rate_at(tf, 3_200);
+            fluid.note_sender_backlog();
+            df = fluid.on_path_sample_at(tf, 35, 45_000, 85_000, false);
+        }
+        assert!(df.target_bitrate_kbps <= 4_000, "FluidMotion should lower bitrate on weak net, got {}", df.target_bitrate_kbps);
+        assert_eq!(df.max_fps, 60, "FluidMotion must preserve 60 FPS while lowering bitrate");
+        assert!(df.release_qp_cap, "FluidMotion should release QP cap at low bitrate to preserve native res");
+
+        // 3. Manual 90/120 FPS (`auto_fps = false`) must never be overridden by ABR even under heavy loss.
         let mut manual = AbrController::new(50_000, 120);
         manual.set_auto_negotiation(false, false, 120, 120, 50_000, 50_000);
         let dm = manual.on_path_sample_at(t, 200, 90_000, 250_000, true);

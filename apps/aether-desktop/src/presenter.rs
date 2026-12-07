@@ -3,8 +3,7 @@ use aether_vdd::{SessionDisplay, VddController, VddResolution};
 use aether_codec::{ScreenEncoder, DEFAULT_MAX_OUTPUT};
 use aether_input::{ClipboardBridge, InputInjector};
 use aether_media::{
-    packetize_frame_with_fec, AbrController, AbrDecision, DeliveryRate, DynamicResolutionScaler,
-    NetworkTier, WindowedMin,
+    packetize_frame_with_fec, AbrController, AbrDecision, DeliveryRate, NetworkTier, WindowedMin,
 };
 use aether_net::{HostSession, IncomingDatagram, ViewerSession};
 use aether_proto::{
@@ -115,8 +114,8 @@ struct SharedEncoderState {
     auto_fps: bool,
     /// True when ABR automatic bitrate is active (`false` = manual fixed Mbps).
     auto_bitrate: bool,
-    /// `false` = OfficeSharp (default: lock native/requested resolution, never invoke DRS);
-    /// `true` = FluidMotion (allow bitrate-driven `DynamicResolutionScaler` under congestion).
+    /// `false` = OfficeSharp (default: lock native/requested resolution, lower bitrate + FPS on weak links);
+    /// `true` = FluidMotion (lock native/requested resolution and FPS, lower only bitrate on weak links).
     fluid_motion: bool,
 }
 
@@ -571,14 +570,14 @@ pub async fn serve_authenticated_peer(
                     tracing::info!(
                         "viewer degrade policy: {}",
                         if fluid_motion {
-                            "FluidMotion (dynamic resolution scaling enabled)"
+                            "FluidMotion (native resolution & FPS locked, bitrate-only adaptation)"
                         } else {
-                            "OfficeSharp (native resolution locked)"
+                            "OfficeSharp (native resolution locked, bitrate + FPS adaptation)"
                         }
                     );
+                    abr.set_fluid_motion(fluid_motion);
                     let mut guard = cfg_ctrl.lock();
                     guard.fluid_motion = fluid_motion;
-                    guard.force_keyframe = true;
                 }
                 ControlMessage::SwitchMonitor { monitor_index } => {
                     cfg_ctrl.lock().switch_monitor = Some(monitor_index);
@@ -1400,7 +1399,6 @@ pub async fn serve_authenticated_peer(
             let mut motion_burst_frames: u32 = 0;
             let mut had_motion_burst = false;
             let mut last_motion_at = Instant::now();
-            let mut drs = DynamicResolutionScaler::new();
             let mut last_ts_us: u32 = 0;
             let enc_epoch = Instant::now();
             let mut local_drop_count: u64 = 0;
@@ -1909,22 +1907,11 @@ pub async fn serve_authenticated_peer(
                     encoder.set_qp_cap_released(qp_cap_released);
                     encoder.set_fps(effective_fps);
                     encoder.update_abr(bitrate_kbps, yuv444);
-                    // Dual-mode weak-network degradation:
-                    // - Default `OfficeSharp` (`!fluid_motion`) or manual bitrate (`!auto_bitrate`):
-                    //   strictly lock `max_output` so ClearType text stays razor-sharp and hardware
-                    //   encoders never thrash resolution (e.g. 2880x1920 <-> 2144x1440).
-                    // - `FluidMotion` (`auto_bitrate && fluid_motion`): allow `DynamicResolutionScaler`
-                    //   to step down encoder output (`d3d11_csc`) under congestion without touching VDD.
-                    if state_snap.auto_bitrate && state_snap.fluid_motion {
-                        let drs_cap = drs.update(bitrate_kbps, Instant::now());
-                        encoder.set_max_output(
-                            max_output.0.min(drs_cap.0),
-                            max_output.1.min(drs_cap.1),
-                        );
-                    } else {
-                        drs.reset();
-                        encoder.set_max_output(max_output.0, max_output.1);
-                    }
+                    // Strictly lock native / user-selected `max_output` resolution across BOTH
+                    // `OfficeSharp` and `FluidMotion`: weak networks adapt bitrate (and FPS in
+                    // `OfficeSharp`) without ever downscaling or thrashing encoder resolution.
+                    let _ = state_snap.fluid_motion;
+                    encoder.set_max_output(max_output.0, max_output.1);
 
                     #[cfg(target_os = "windows")]
                     let enc_start = Instant::now();

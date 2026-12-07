@@ -1675,7 +1675,7 @@ export component MainWindow inherits Window {
                                         Text { text: "弱网自适应策略 (仅 Auto 生效)"; font-size: 11.5px; color: root.text-muted; }
                                         ComboBox {
                                             height: 34px;
-                                            model: ["文字办公优先 (死保原生分辨率 · 降码率/帧率)", "极致跟手流畅 (弱网允许动态降分辨率)"];
+                                            model: ["文字办公优先 (死保原生分辨率 · 弱网降码率与帧率)", "极致跟手流畅 (死保原生分辨率与帧率 · 弱网仅降码率)"];
                                             current-index <=> root.degrade-policy-index;
                                             selected => { root.save-degrade-policy(self.current-index); }
                                         }

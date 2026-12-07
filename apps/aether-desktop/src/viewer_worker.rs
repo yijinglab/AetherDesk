@@ -48,8 +48,8 @@ pub struct ViewerLaunchSpec {
     /// Whether desktop loopback audio streaming is requested.
     #[serde(default = "default_audio_enabled")]
     pub audio_enabled: bool,
-    /// Weak-network degradation mode: `false` = OfficeSharp (default, lock native resolution),
-    /// `true` = FluidMotion (allow dynamic resolution scaling under congestion).
+    /// Weak-network degradation mode: `false` = OfficeSharp (default, lock native resolution, lower bitrate + FPS),
+    /// `true` = FluidMotion (lock native resolution and FPS, lower bitrate only).
     #[serde(default)]
     pub fluid_motion: bool,
 }
