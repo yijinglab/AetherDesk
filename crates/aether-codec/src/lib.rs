@@ -220,6 +220,14 @@ impl HwEncoder {
         }
     }
 
+    fn request_idr(&mut self) {
+        match self {
+            Self::Nvenc(_) => {}
+            Self::Amf(a) => a.request_idr(),
+            Self::Mf(m) => m.request_idr(),
+        }
+    }
+
     fn set_idr_boost(&mut self, factor: u32) {
         match self {
             Self::Nvenc(n) => n.set_idr_boost(factor),
@@ -689,9 +697,10 @@ pub struct ScreenEncoder {
     last_d3d11_surface: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
     #[cfg(target_os = "windows")]
     nvenc_direct_bgra_failed: bool,
-    /// Set after the hardware encoder failed once; the session then stays on OpenH264.
+    /// Cooldown deadline before retrying hardware encoding after transient failures (never locks
+    /// the session permanently onto CPU OpenH264).
     #[cfg(target_os = "windows")]
-    hw_failed: bool,
+    hw_retry_after: Option<std::time::Instant>,
     #[cfg(target_os = "windows")]
     nv12: Vec<u8>,
     // YUV444 tile state
@@ -754,7 +763,7 @@ impl ScreenEncoder {
             #[cfg(target_os = "windows")]
             nvenc_direct_bgra_failed: false,
             #[cfg(target_os = "windows")]
-            hw_failed: false,
+            hw_retry_after: None,
             #[cfg(target_os = "windows")]
             nv12: Vec::new(),
             tile_w: 0,
@@ -790,6 +799,7 @@ impl ScreenEncoder {
                     // Even an older buffered IDR predates the latest drop; keep draining.
                 }
             }
+            hw.request_idr();
         }
     }
 
@@ -980,7 +990,7 @@ impl ScreenEncoder {
             self.gpu_csc = None;
             self.hw = None;
             self.last_d3d11_surface = None;
-            self.hw_failed = false;
+            self.hw_retry_after = None;
             self.gpu_csc_failed = false;
             self.hevc_failed = false;
             self.nvenc_failed_device_key = None;
@@ -991,11 +1001,16 @@ impl ScreenEncoder {
             self.idr_submitted_since_drop = false;
         }
 
-        if self.hw_failed
-            || !hardware_encoding_allowed()
-            || self.gpu_csc_failed
-            || !gpu_csc_allowed()
-        {
+        if let Some(until) = self.hw_retry_after {
+            if std::time::Instant::now() < until {
+                return false;
+            }
+            self.hw_retry_after = None;
+            self.gpu_csc_failed = false;
+            self.hw_mft_recoveries = 0;
+        }
+
+        if !hardware_encoding_allowed() || self.gpu_csc_failed || !gpu_csc_allowed() {
             return false;
         }
 
@@ -1140,6 +1155,7 @@ impl ScreenEncoder {
         if amf_allowed() && self.amf_failed_device_key != Some(dev_key) {
             let mut amf_res = amf::AmfEncoder::new_d3d11(
                 &input.device,
+                &input.context,
                 enc_w,
                 enc_h,
                 self.target_bitrate_kbps,
@@ -1149,6 +1165,7 @@ impl ScreenEncoder {
             if amf_res.is_err() && used_codec == VideoCodec::Hevc {
                 if let Ok(enc_h264) = amf::AmfEncoder::new_d3d11(
                     &input.device,
+                    &input.context,
                     enc_w,
                     enc_h,
                     self.target_bitrate_kbps,
@@ -1277,8 +1294,8 @@ impl ScreenEncoder {
                 true
             }
             Err(err) => {
-                tracing::warn!("hardware H.264 encoder unavailable, using OpenH264: {err}");
-                self.hw_failed = true;
+                tracing::warn!("hardware H.264 encoder unavailable, retrying HW in 3s (using OpenH264 meanwhile): {err}");
+                self.hw_retry_after = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
                 false
             }
         }
@@ -1287,8 +1304,14 @@ impl ScreenEncoder {
     /// Keeps (or opens) the hardware encoder in CPU NV12 mode for `enc_w x enc_h`.
     #[cfg(target_os = "windows")]
     fn ensure_hardware_cpu(&mut self, enc_w: u32, enc_h: u32) -> bool {
-        if self.hw_failed || !hardware_encoding_allowed() {
+        if !hardware_encoding_allowed() {
             return false;
+        }
+        if let Some(until) = self.hw_retry_after {
+            if std::time::Instant::now() < until {
+                return false;
+            }
+            self.hw_retry_after = None;
         }
         if self.hw.is_some()
             && self.h264_dims == (enc_w, enc_h)
@@ -1373,8 +1396,8 @@ impl ScreenEncoder {
                 true
             }
             Err(err) => {
-                tracing::warn!("hardware H.264 encoder unavailable, using OpenH264: {err}");
-                self.hw_failed = true;
+                tracing::warn!("hardware H.264 encoder unavailable, retrying HW in 3s (using OpenH264 meanwhile): {err}");
+                self.hw_retry_after = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
                 false
             }
         }
@@ -1545,13 +1568,10 @@ impl ScreenEncoder {
                             return self.poll_pending_encoded();
                         }
                         Ok(None) => {
-                            if force_idr
-                                && self.hw.as_ref().is_some_and(HwEncoder::is_amf)
-                            {
-                                self.idr_submitted_since_drop = true;
-                            } else {
-                                self.force_next_idr |= force_idr;
-                            }
+                            // Keep `force_next_idr` latched until an encoded keyframe or confirmed
+                            // IDR submission occurs; `AmfEncoder` and `MfH264Encoder` also latch
+                            // `pending_force_idr` internally so backpressure never drops an IDR.
+                            self.force_next_idr |= force_idr;
                             self.last_d3d11_surface = Some(nv12_tex.clone());
                             return Ok(None);
                         }
@@ -1585,21 +1605,26 @@ impl ScreenEncoder {
                                 return Ok(None);
                             } else {
                                 tracing::warn!(
-                                    "GPU H.264 encode failed repeatedly, falling back to CPU OpenH264: {err}"
+                                    "GPU H.264 encode failed repeatedly ({err}); cooling down HW for 2s"
                                 );
-                                self.hw_failed = true;
+                                self.hw_retry_after = Some(
+                                    std::time::Instant::now() + std::time::Duration::from_secs(2),
+                                );
+                                self.hw_mft_recoveries = 0;
                             }
                         }
                     }
                 }
                 Err(err) => {
                     tracing::warn!(
-                        "D3D11VideoProcessor convert failed, falling back to CPU CSC: {err}"
+                        "D3D11VideoProcessor convert failed ({err}); resetting GPU CSC (2s cooldown)"
                     );
                     self.gpu_csc = None;
                     self.hw = None;
                     self.last_d3d11_surface = None;
                     self.gpu_csc_failed = true;
+                    self.hw_retry_after =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
                     self.force_next_idr = true;
                 }
             }
@@ -1669,9 +1694,10 @@ impl ScreenEncoder {
                     return Ok(None);
                 }
                 Err(err) => {
-                    tracing::warn!("hardware H.264 encoder failed, switching to OpenH264: {err}");
+                    tracing::warn!("hardware H.264 encoder failed ({err}); cooling down HW for 2s");
                     self.hw = None;
-                    self.hw_failed = true;
+                    self.hw_retry_after =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
                     self.ensure_h264_cpu(enc_w, enc_h)?;
                     force_idr = true;
                 }
@@ -1767,13 +1793,7 @@ impl ScreenEncoder {
                     return self.poll_pending_encoded();
                 }
                 Ok(None) => {
-                    if force_idr
-                        && self.hw.as_ref().is_some_and(HwEncoder::is_amf)
-                    {
-                        self.idr_submitted_since_drop = true;
-                    } else {
-                        self.force_next_idr |= force_idr;
-                    }
+                    self.force_next_idr |= force_idr;
                     return Ok(None);
                 }
                 Err(err) => {
@@ -1798,8 +1818,10 @@ impl ScreenEncoder {
                             self.hw_mft_recoveries
                         );
                     } else {
-                        tracing::warn!("hardware reencode failed repeatedly: {err}");
-                        self.hw_failed = true;
+                        tracing::warn!("hardware reencode failed repeatedly ({err}); cooling down HW for 2s");
+                        self.hw_retry_after =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                        self.hw_mft_recoveries = 0;
                     }
                     return Ok(None);
                 }
@@ -2009,7 +2031,7 @@ impl ScreenDecoder {
             #[cfg(target_os = "windows")]
             hw: None,
             #[cfg(target_os = "windows")]
-            hw_failed: false,
+            hw_retry_after: None,
             #[cfg(target_os = "windows")]
             hw_hevc: None,
             #[cfg(target_os = "windows")]

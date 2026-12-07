@@ -7,25 +7,18 @@ use crate::amf_ffi::{
     AmfRuntime, AMF_DX11_0, AMF_EOF, AMF_INPUT_FULL, AMF_MEMORY_HOST, AMF_OK, AMF_REPEAT,
     AMF_SURFACE_NV12,
 };
-use crate::rate_plan::{mf_peak_bitrate_bps, single_frame_vbv_bits};
+use crate::rate_plan::single_frame_vbv_bits;
 use crate::{copy_strided_plane_into, ChromaMode, DecodedYuvPlanes, VideoCodec};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
-use std::thread::JoinHandle;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
-use windows::Win32::Foundation::BOOL;
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::Dxgi::{
     Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
-    IDXGIDevice, IDXGIKeyedMutex, IDXGIResource,
+    IDXGIDevice,
 };
 
 const AMD_VENDOR_ID: u32 = 0x1002;
@@ -39,11 +32,16 @@ fn get_amf_runtime() -> Result<&'static AmfRuntime, String> {
         .map_err(Clone::clone)
 }
 
+unsafe fn try_set_prop(comp: *mut AMFComponent, name: &str, val: AMFVariantStruct) -> bool {
+    let w = wide_z(name);
+    ((*(*comp).pVtbl).SetProperty)(comp, w.as_ptr(), val) == AMF_OK
+}
+
 unsafe fn set_prop(comp: *mut AMFComponent, name: &str, val: AMFVariantStruct) {
     let w = wide_z(name);
     let rc = ((*(*comp).pVtbl).SetProperty)(comp, w.as_ptr(), val);
     if rc != AMF_OK {
-        tracing::warn!("AMF SetProperty({name}) returned {rc}");
+        tracing::debug!("AMF SetProperty({name}) skipped/rejected with code {rc}");
     }
 }
 
@@ -73,56 +71,6 @@ fn check_amd_device(device: &ID3D11Device) -> Result<(), String> {
     Ok(())
 }
 
-/// Creates a dedicated `ID3D11Device` on the exact same AMD `IDXGIAdapter` as the capture device
-/// so AMF's internal `ID3D11Multithread` lock never contends with DXGI capture or `VideoProcessorBlt`.
-fn create_independent_amd_device(capture_device: &ID3D11Device) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
-    unsafe {
-        let dxgi: IDXGIDevice = capture_device
-            .cast()
-            .map_err(|e| format!("ID3D11Device->IDXGIDevice failed: {e}"))?;
-        let adapter = dxgi
-            .GetAdapter()
-            .map_err(|e| format!("IDXGIDevice::GetAdapter failed: {e}"))?;
-        let mut dev_opt: Option<ID3D11Device> = None;
-        let mut ctx_opt: Option<ID3D11DeviceContext> = None;
-        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        let res = D3D11CreateDevice(
-            Some(&adapter),
-            D3D_DRIVER_TYPE_UNKNOWN,
-            None,
-            flags,
-            Some(&[D3D_FEATURE_LEVEL_11_0]),
-            D3D11_SDK_VERSION,
-            Some(&mut dev_opt),
-            None,
-            Some(&mut ctx_opt),
-        );
-        if res.is_err() {
-            D3D11CreateDevice(
-                Some(&adapter),
-                D3D_DRIVER_TYPE_UNKNOWN,
-                None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut dev_opt),
-                None,
-                Some(&mut ctx_opt),
-            )
-            .map_err(|e| format!("D3D11CreateDevice (independent AMF device) failed: {e}"))?;
-        }
-        let dev = dev_opt.ok_or_else(|| "independent AMF D3D11Device is None".to_string())?;
-        let ctx = ctx_opt.ok_or_else(|| "independent AMF ID3D11DeviceContext is None".to_string())?;
-        if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
-            let _ = mt.SetMultithreadProtected(BOOL(1));
-        }
-        if let Ok(dxgi_dev) = dev.cast::<IDXGIDevice>() {
-            let _ = dxgi_dev.SetGPUThreadPriority(7);
-        }
-        Ok((dev, ctx))
-    }
-}
-
 unsafe fn extract_amf_packet(out_data: *mut AMFData, codec: VideoCodec) -> Option<(Vec<u8>, bool)> {
     let buf = out_data as *mut AMFBuffer;
     let size = ((*(*buf).pVtbl).GetSize)(buf);
@@ -139,18 +87,22 @@ unsafe fn extract_amf_packet(out_data: *mut AMFData, codec: VideoCodec) -> Optio
     Some((payload, is_key))
 }
 
-/// Zero-copy D3D11 -> AMD AMF hardware encoder (`AMFVideoEncoderHW_HEVC` / `AMFVideoEncoderVCE_AVC`)
-/// with a dedicated background `QueryOutput` thread so `SubmitInput` never blocks on output polling.
+/// Single-device zero-copy D3D11 -> AMD AMF hardware encoder (`AMFVideoEncoderHW_HEVC` /
+/// `AMFVideoEncoderVCE_AVC`).
+///
+/// Runs directly on the capture `ID3D11Device` with `QueryTimeout = 0` and on-thread `in_flight`-gated
+/// `QueryOutput` polling:
+/// 1. Eliminates cross-device `OpenSharedResource` / `KeyedMutex` / CPU fence spin-waits (`csc` < 0.5 ms,
+///    zero scanout tearing by WDDM hardware FIFO ordering),
+/// 2. Eliminates 1000 Hz background thread `ID3D11Multithread` lock contention and 16 extra 4K NV12 textures,
+/// 3. Configures HEVC High Tier Level 5.2 and H.264 High Profile Level 5.2 (up to 100 Mbps) with
+///    1.0 s VBV protection against Polaris VCE 3.4 high-bitrate RC overflow (FFmpeg #7591).
 pub struct AmfEncoder {
     context: *mut AMFContext,
     encoder: *mut AMFComponent,
-    encode_device: ID3D11Device,
-    encode_context: Option<ID3D11DeviceContext>,
-    independent_device: bool,
-    shared_textures: HashMap<usize, ID3D11Texture2D>,
-    local_nv12_pool: [Option<ID3D11Texture2D>; 8],
-    last_local_nv12: Option<ID3D11Texture2D>,
-    local_pool_cursor: usize,
+    device: ID3D11Device,
+    imm_context: ID3D11DeviceContext,
+    reencode_nv12: Option<ID3D11Texture2D>,
     width: u32,
     height: u32,
     codec: VideoCodec,
@@ -158,32 +110,20 @@ pub struct AmfEncoder {
     frames_submitted: u64,
     frames_emitted: u64,
     last_emitted_at: Instant,
+    pending_force_idr: bool,
     qp_cap_released: bool,
     sharpness_boost: bool,
     applied_bitrate_bps: u64,
     last_rate_update: Instant,
-    output_rx: Option<mpsc::Receiver<Result<(Vec<u8>, bool), String>>>,
-    stop_flag: Arc<AtomicBool>,
-    query_thread: Option<JoinHandle<()>>,
 }
 
 unsafe impl Send for AmfEncoder {}
 
 impl Drop for AmfEncoder {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
         unsafe {
             if !self.encoder.is_null() {
-                // Wake any QueryOutput(timeout=16ms) call immediately before joining.
                 let _ = ((*(*self.encoder).pVtbl).Flush)(self.encoder);
-            }
-        }
-        if let Some(handle) = self.query_thread.take() {
-            let _ = handle.join();
-        }
-        self.output_rx = None;
-        unsafe {
-            if !self.encoder.is_null() {
                 let _ = ((*(*self.encoder).pVtbl).Terminate)(self.encoder);
                 let _ = ((*(*self.encoder).pVtbl).Release)(self.encoder);
             }
@@ -198,6 +138,7 @@ impl Drop for AmfEncoder {
 impl AmfEncoder {
     pub fn new_d3d11(
         device: &ID3D11Device,
+        imm_context: &ID3D11DeviceContext,
         width: u32,
         height: u32,
         bitrate_kbps: u32,
@@ -214,18 +155,7 @@ impl AmfEncoder {
                 return Err(format!("AMF CreateContext failed: {rc}"));
             }
 
-            let (encode_device, encode_context, independent_device) = match create_independent_amd_device(device) {
-                Ok((dev, ctx)) => {
-                    tracing::info!("AMF encoder using dedicated independent D3D11Device (KeyedMutex + 8-slot local VRAM pool)");
-                    (dev, Some(ctx), true)
-                }
-                Err(err) => {
-                    tracing::warn!("AMF independent D3D11Device unavailable ({err}); sharing capture device");
-                    (device.clone(), None, false)
-                }
-            };
-
-            let rc = ((*(*context).pVtbl).InitDX11)(context, encode_device.as_raw(), AMF_DX11_0);
+            let rc = ((*(*context).pVtbl).InitDX11)(context, device.as_raw(), AMF_DX11_0);
             if rc != AMF_OK {
                 let _ = ((*(*context).pVtbl).Release)(context);
                 return Err(format!("AMF InitDX11 failed: {rc}"));
@@ -251,31 +181,33 @@ impl AmfEncoder {
                 ));
             }
 
-            let stop_flag = Arc::new(AtomicBool::new(false));
+            let label = match codec {
+                VideoCodec::Hevc => {
+                    "AMD AMF Direct (VRAM zero-copy, HEVC High L5.2 ULL)".to_string()
+                }
+                VideoCodec::H264 => {
+                    "AMD AMF Direct (VRAM zero-copy, H.264 High L5.2 ULL)".to_string()
+                }
+            };
+
             let mut enc = Self {
                 context,
                 encoder,
-                encode_device,
-                encode_context,
-                independent_device,
-                shared_textures: HashMap::new(),
-                local_nv12_pool: Default::default(),
-                last_local_nv12: None,
-                local_pool_cursor: 0,
+                device: device.clone(),
+                imm_context: imm_context.clone(),
+                reencode_nv12: None,
                 width,
                 height,
                 codec,
-                label: format!("AMD AMF Direct (VRAM zero-copy, {} ULL async)", codec.label()),
+                label,
                 frames_submitted: 0,
                 frames_emitted: 0,
                 last_emitted_at: Instant::now(),
+                pending_force_idr: true,
                 qp_cap_released: false,
                 sharpness_boost: false,
                 applied_bitrate_bps: 0,
                 last_rate_update: Instant::now(),
-                output_rx: None,
-                stop_flag: Arc::clone(&stop_flag),
-                query_thread: None,
             };
 
             enc.configure_properties(bitrate_kbps, fps);
@@ -293,125 +225,136 @@ impl AmfEncoder {
                 ));
             }
 
-            let (output_tx, output_rx) = mpsc::channel::<Result<(Vec<u8>, bool), String>>();
-            let enc_addr = enc.encoder as usize;
-            let query_handle = std::thread::Builder::new()
-                .name("amf-query-out".into())
-                .spawn(move || {
-                    let raw_enc = enc_addr as *mut AMFComponent;
-                    while !stop_flag.load(Ordering::Relaxed) {
-                        let t_q = Instant::now();
-                        let mut out_data: *mut AMFData = std::ptr::null_mut();
-                        let rc = unsafe { ((*(*raw_enc).pVtbl).QueryOutput)(raw_enc, &mut out_data) };
-                        if rc == AMF_OK && !out_data.is_null() {
-                            if let Some(pkt) = unsafe { extract_amf_packet(out_data, codec) } {
-                                if output_tx.send(Ok(pkt)).is_err() {
-                                    break;
-                                }
-                            }
-                            continue;
-                        }
-                        if rc == AMF_EOF {
-                            break;
-                        }
-                        if rc == AMF_REPEAT || rc == AMF_OK {
-                            // On Polaris (RX 480 VCE 3.4) where QueryTimeout is ignored,
-                            // QueryOutput returns AMF_REPEAT immediately; sleep 1 ms off the
-                            // submit thread instead of busy-spinning.
-                            if t_q.elapsed() < Duration::from_micros(500) {
-                                std::thread::sleep(Duration::from_millis(1));
-                            }
-                            continue;
-                        }
-                        if stop_flag.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if output_tx
-                            .send(Err(format!("AMF QueryOutput failed: {rc}")))
-                            .is_err()
-                        {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                })
-                .map_err(|e| format!("failed to spawn AMF QueryOutput thread: {e}"))?;
-
-            enc.output_rx = Some(output_rx);
-            enc.query_thread = Some(query_handle);
-
             Ok(enc)
         }
     }
 
     fn effective_rc_fps(&self, requested_fps: u32) -> u32 {
         if self.width >= 3840 {
-            requested_fps.clamp(15, 30)
+            requested_fps.clamp(15, 60)
         } else {
             requested_fps.clamp(15, 120)
         }
     }
 
-    unsafe fn configure_properties(&mut self, bitrate_kbps: u32, fps: u32) {
-        // Keep Polaris VCE 3.4 strictly within HEVC Main Tier Level 5.1 (<=45 Mbps) / H.264 (<=60 Mbps),
-        // matching v0.2.59's proven tear-free, block-free configuration.
-        let capped_kbps = if self.codec == VideoCodec::Hevc {
-            bitrate_kbps.clamp(1_500, 45_000)
-        } else {
-            bitrate_kbps.clamp(1_500, 60_000)
-        };
-        let bitrate_bps = u64::from(capped_kbps) * 1_000;
-        let peak_bps = u64::from(mf_peak_bitrate_bps(
-            bitrate_bps.min(u64::from(u32::MAX)) as u32,
-            self.codec == VideoCodec::Hevc,
-        ));
-        let enc_fps = self.effective_rc_fps(fps);
+    fn compute_vbv_bits(&self, bitrate_bps: u64, enc_fps: u32) -> u64 {
         let min_vbv = u64::from(single_frame_vbv_bits(
             bitrate_bps.min(u64::from(u32::MAX)) as u32,
             enc_fps,
             self.width,
             self.height,
         ));
-        let vbv_bits = (bitrate_bps / 2).clamp(min_vbv.max(4_000_000), 32_000_000);
+        match self.codec {
+            VideoCodec::Hevc => (bitrate_bps / 2).clamp(min_vbv.max(4_000_000), 80_000_000),
+            // Polaris VCE 3.4 H.264 high-bitrate protection (FFmpeg #7591): above 30 Mbps, VCE 3.4's
+            // fixed-point RC divider requires a >= 1.0s VBV buffer size to prevent bitrate inversion
+            // and severe macroblock mosaic.
+            VideoCodec::H264 => {
+                if bitrate_bps > 30_000_000 {
+                    bitrate_bps.clamp(min_vbv.max(16_000_000), 100_000_000)
+                } else {
+                    (bitrate_bps * 3 / 4).clamp(min_vbv.max(6_000_000), 60_000_000)
+                }
+            }
+        }
+    }
+
+    unsafe fn configure_properties(&mut self, bitrate_kbps: u32, fps: u32) {
+        let capped_kbps = bitrate_kbps.clamp(1_500, 100_000);
+        let bitrate_bps = u64::from(capped_kbps) * 1_000;
+        let max_peak_bps = if self.codec == VideoCodec::Hevc {
+            120_000_000
+        } else {
+            // VideoEncoderVCE_AVC validates PeakBitrate <= 100_000_000 (returns AMF_OUT_OF_RANGE=5
+            // above 100M, which would leave PeakBitrate stuck at its 20M default < TargetBitrate!).
+            100_000_000
+        };
+        let peak_bps = ((bitrate_bps * 13) / 10)
+            .min(max_peak_bps)
+            .max(bitrate_bps);
+        let enc_fps = self.effective_rc_fps(fps);
+        let vbv_bits = self.compute_vbv_bits(bitrate_bps, enc_fps);
         let init_max_qp_i: i64 = 30;
         let init_max_qp_p: i64 = 32;
-        // Keep VBAQ OFF at all resolutions in ULL mode: on Polaris (RX 480), VBAQ launches a
-        // D3D11 compute shader on the 3D queue that stalls for 50-250 ms behind DWM window dragging
-        // and contends with VideoProcessorBlt CSC. High bitrate + MaxQP=34 + DeBlocking keeps text sharp.
-        let use_vbaq = false;
         self.applied_bitrate_bps = bitrate_bps;
         self.last_rate_update = Instant::now();
 
         match self.codec {
             VideoCodec::Hevc => {
-                set_prop(self.encoder, "HevcUsage", AMFVariantStruct::from_i64(1));
+                // Usage 2 = LOW_LATENCY unlocks High Tier + Level 5.2 (up to 160-240 Mbps) while
+                // LowLatencyInternal=true preserves zero-reorder 1-in-1-out ULL execution.
+                if !try_set_prop(self.encoder, "HevcUsage", AMFVariantStruct::from_i64(2)) {
+                    set_prop(self.encoder, "HevcUsage", AMFVariantStruct::from_i64(1));
+                }
                 set_prop(self.encoder, "HevcQualityPreset", AMFVariantStruct::from_i64(10));
                 set_prop(self.encoder, "LowLatencyInternal", AMFVariantStruct::from_bool(true));
-                set_prop(self.encoder, "HevcRateControlPreAnalysisEnable", AMFVariantStruct::from_bool(false));
-                set_prop(self.encoder, "HevcRateControlSkipFrameEnable", AMFVariantStruct::from_bool(false));
-                // 0 ms non-blocking QueryOutput so the background thread never holds AMF's
-                // internal component lock against SubmitInput (bg thread sleeps 1 ms on AMF_REPEAT).
+                // High Tier (1) + Level 5.2 (156) / 5.1 (153) unlocks >40 Mbps 4K60 HEVC cleanly.
+                let _ = try_set_prop(self.encoder, "HevcTier", AMFVariantStruct::from_i64(1));
+                if !try_set_prop(self.encoder, "HevcProfileLevel", AMFVariantStruct::from_i64(156))
+                {
+                    let _ = try_set_prop(
+                        self.encoder,
+                        "HevcProfileLevel",
+                        AMFVariantStruct::from_i64(153),
+                    );
+                }
                 set_prop(self.encoder, "HevcQueryTimeout", AMFVariantStruct::from_i64(0));
-                // 1 = LATENCY_CONSTRAINED_VBR in VideoEncoderHEVC.h (native ULL mode on Polaris & RDNA).
-                set_prop(self.encoder, "HevcRateControlMethod", AMFVariantStruct::from_i64(1));
+                // Prefer LATENCY_CONSTRAINED_VBR (1), fallback PEAK_CONSTRAINED_VBR (3).
+                if !try_set_prop(
+                    self.encoder,
+                    "HevcRateControlMethod",
+                    AMFVariantStruct::from_i64(1),
+                ) {
+                    let _ = try_set_prop(
+                        self.encoder,
+                        "HevcRateControlMethod",
+                        AMFVariantStruct::from_i64(3),
+                    );
+                }
+                let _ = try_set_prop(
+                    self.encoder,
+                    "HevcRateControlPreAnalysisEnable",
+                    AMFVariantStruct::from_bool(false),
+                );
+                let _ = try_set_prop(
+                    self.encoder,
+                    "HevcRateControlSkipFrameEnable",
+                    AMFVariantStruct::from_bool(false),
+                );
                 set_prop(
                     self.encoder,
                     "HevcFrameSize",
                     AMFVariantStruct::from_size(self.width as i32, self.height as i32),
                 );
                 set_prop(self.encoder, "HevcFrameRate", AMFVariantStruct::from_rate(enc_fps, 1));
-                set_prop(self.encoder, "HevcTargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
-                set_prop(self.encoder, "HevcVBVBufferSize", AMFVariantStruct::from_i64(vbv_bits as i64));
+                set_prop(
+                    self.encoder,
+                    "HevcTargetBitrate",
+                    AMFVariantStruct::from_i64(bitrate_bps as i64),
+                );
+                let _ = try_set_prop(
+                    self.encoder,
+                    "HevcPeakBitrate",
+                    AMFVariantStruct::from_i64(peak_bps as i64),
+                );
+                set_prop(
+                    self.encoder,
+                    "HevcVBVBufferSize",
+                    AMFVariantStruct::from_i64(vbv_bits as i64),
+                );
                 set_prop(self.encoder, "HevcGOPSize", AMFVariantStruct::from_i64(600));
                 set_prop(self.encoder, "HevcMaxNumRefFrames", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "HevcHeaderInsertionMode", AMFVariantStruct::from_i64(2));
-                set_prop(self.encoder, "HevcEnableVBAQ", AMFVariantStruct::from_bool(use_vbaq));
-                // Keep HighMotionQualityBoost OFF on Polaris ULL (v0.2.59): enabling it launches
-                // 3D-queue pre-analysis shaders that stall & tear behind VideoProcessorBlt.
-                set_prop(self.encoder, "HevcHighMotionQualityBoostEnable", AMFVariantStruct::from_bool(false));
-                // VideoEncoderHEVC.h: HevcDeBlockingFilter = true enables in-loop deblocking to eliminate 8x8/16x16 block seams.
-                set_prop(self.encoder, "HevcDeBlockingFilter", AMFVariantStruct::from_bool(true));
-                // Match D3D11VideoProcessor output (BT.709 Studio 16..235) using exact AMF VideoEncoderHEVC.h property names.
+                let _ = try_set_prop(
+                    self.encoder,
+                    "HevcEnableVBAQ",
+                    AMFVariantStruct::from_bool(false),
+                );
+                set_prop(
+                    self.encoder,
+                    "HevcDeBlockingFilter",
+                    AMFVariantStruct::from_bool(true),
+                );
                 set_prop(self.encoder, "HevcNominalRange", AMFVariantStruct::from_i64(0));
                 set_prop(self.encoder, "HevcOutColorProfile", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "HevcMinQP_I", AMFVariantStruct::from_i64(18));
@@ -419,38 +362,90 @@ impl AmfEncoder {
                 set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(init_max_qp_i));
                 set_prop(self.encoder, "HevcMaxQP_P", AMFVariantStruct::from_i64(init_max_qp_p));
                 if self.width >= 2560 {
-                    set_prop(self.encoder, "HevcQuarterPixel", AMFVariantStruct::from_bool(false));
+                    let _ = try_set_prop(
+                        self.encoder,
+                        "HevcQuarterPixel",
+                        AMFVariantStruct::from_bool(false),
+                    );
                 }
             }
             VideoCodec::H264 => {
-                set_prop(self.encoder, "Usage", AMFVariantStruct::from_i64(1));
+                // Usage 2 = LOW_LATENCY unlocks Profile=High(100), ProfileLevel=52, PeakBitrate,
+                // VBVBufferSize, and RateControlMethod (Usage 1 = ULTRA_LOW_LATENCY locked them
+                // with AMF_ACCESS_DENIED=3 and forced Baseline/Main L4.1).
+                if !try_set_prop(self.encoder, "Usage", AMFVariantStruct::from_i64(2)) {
+                    set_prop(self.encoder, "Usage", AMFVariantStruct::from_i64(0));
+                }
+                set_prop(self.encoder, "Profile", AMFVariantStruct::from_i64(100)); // High
+                if !try_set_prop(self.encoder, "ProfileLevel", AMFVariantStruct::from_i64(52)) {
+                    set_prop(self.encoder, "ProfileLevel", AMFVariantStruct::from_i64(51));
+                }
+                let _ = try_set_prop(self.encoder, "CABACEnable", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "QualityPreset", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "LowLatencyInternal", AMFVariantStruct::from_bool(true));
-                set_prop(self.encoder, "EnablePreAnalysis", AMFVariantStruct::from_bool(false));
-                set_prop(self.encoder, "RateControlPreanalysisEnable", AMFVariantStruct::from_bool(false));
-                set_prop(self.encoder, "RateControlSkipFrameEnable", AMFVariantStruct::from_bool(false));
+                let _ = try_set_prop(
+                    self.encoder,
+                    "BPicturesPattern",
+                    AMFVariantStruct::from_i64(0),
+                );
+                let _ = try_set_prop(
+                    self.encoder,
+                    "RateControlPreanalysisEnable",
+                    AMFVariantStruct::from_bool(false),
+                );
+                let _ = try_set_prop(
+                    self.encoder,
+                    "RateControlSkipFrameEnable",
+                    AMFVariantStruct::from_bool(false),
+                );
                 set_prop(self.encoder, "QueryTimeout", AMFVariantStruct::from_i64(0));
-                // 3 = LATENCY_CONSTRAINED_VBR in VideoEncoderVCE.h (native ULL mode).
-                set_prop(self.encoder, "RateControlMethod", AMFVariantStruct::from_i64(3));
+                // PEAK_CONSTRAINED_VBR (2) paired with 1.0s VBV avoids Polaris VCE 3.4 >35M
+                // LCVBR bitrate inversion (FFmpeg #7591); fallback LATENCY_CONSTRAINED_VBR (3).
+                if !try_set_prop(
+                    self.encoder,
+                    "RateControlMethod",
+                    AMFVariantStruct::from_i64(2),
+                ) {
+                    let _ = try_set_prop(
+                        self.encoder,
+                        "RateControlMethod",
+                        AMFVariantStruct::from_i64(3),
+                    );
+                }
                 set_prop(
                     self.encoder,
                     "FrameSize",
                     AMFVariantStruct::from_size(self.width as i32, self.height as i32),
                 );
                 set_prop(self.encoder, "FrameRate", AMFVariantStruct::from_rate(enc_fps, 1));
-                set_prop(self.encoder, "TargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
-                set_prop(self.encoder, "PeakBitrate", AMFVariantStruct::from_i64(peak_bps as i64));
-                set_prop(self.encoder, "VBVBufferSize", AMFVariantStruct::from_i64(vbv_bits as i64));
-                set_prop(self.encoder, "BPicturesPattern", AMFVariantStruct::from_i64(0));
+                set_prop(
+                    self.encoder,
+                    "TargetBitrate",
+                    AMFVariantStruct::from_i64(bitrate_bps as i64),
+                );
+                let _ = try_set_prop(
+                    self.encoder,
+                    "PeakBitrate",
+                    AMFVariantStruct::from_i64(peak_bps as i64),
+                );
+                set_prop(
+                    self.encoder,
+                    "VBVBufferSize",
+                    AMFVariantStruct::from_i64(vbv_bits as i64),
+                );
                 set_prop(self.encoder, "IDRPeriod", AMFVariantStruct::from_i64(300));
                 set_prop(self.encoder, "MaxNumRefFrames", AMFVariantStruct::from_i64(1));
-                set_prop(self.encoder, "EnableVBAQ", AMFVariantStruct::from_bool(use_vbaq));
-                set_prop(self.encoder, "HighMotionQualityBoostEnable", AMFVariantStruct::from_bool(false));
+                let _ =
+                    try_set_prop(self.encoder, "EnableVBAQ", AMFVariantStruct::from_bool(false));
                 set_prop(self.encoder, "DeBlockingFilter", AMFVariantStruct::from_bool(true));
                 set_prop(self.encoder, "MinQP", AMFVariantStruct::from_i64(18));
                 set_prop(self.encoder, "MaxQP", AMFVariantStruct::from_i64(init_max_qp_p));
                 if self.width >= 2560 {
-                    set_prop(self.encoder, "QuarterPixel", AMFVariantStruct::from_bool(false));
+                    let _ = try_set_prop(
+                        self.encoder,
+                        "QuarterPixel",
+                        AMFVariantStruct::from_bool(false),
+                    );
                 }
             }
         }
@@ -460,12 +455,15 @@ impl AmfEncoder {
         &self.label
     }
 
+    pub fn request_idr(&mut self) {
+        self.pending_force_idr = true;
+    }
+
     pub fn set_qp_cap_released(&mut self, released: bool) {
         if self.qp_cap_released == released {
             return;
         }
         self.qp_cap_released = released;
-        // Exact v0.2.59 Polaris QP floor: never relax past 33/34 on desktop text.
         let max_qp_i = if released { 33 } else { 30 };
         let max_qp_p = if released { 34 } else { 32 };
         unsafe {
@@ -481,75 +479,98 @@ impl AmfEncoder {
         }
     }
 
-    /// No-op on AMF: toggling MaxQP around async `SubmitInput` races the live VCE pipeline.
     pub fn set_sharpness_boost(&mut self, active: bool) {
         self.sharpness_boost = active;
     }
 
-    pub fn reconfigure_bitrate(&mut self, bitrate_kbps: u32, _fps: u32) -> Result<(), String> {
-        // Keep Polaris VCE 3.4 strictly within HEVC Main Tier Level 5.1 (<=45 Mbps) / H.264 (<=60 Mbps),
-        // matching v0.2.59's proven tear-free, block-free configuration.
-        let capped_kbps = if self.codec == VideoCodec::Hevc {
-            bitrate_kbps.clamp(1_500, 45_000)
-        } else {
-            bitrate_kbps.clamp(1_500, 60_000)
-        };
+    pub fn reconfigure_bitrate(&mut self, bitrate_kbps: u32, fps: u32) -> Result<(), String> {
+        let capped_kbps = bitrate_kbps.clamp(1_500, 100_000);
         let bitrate_bps = u64::from(capped_kbps) * 1_000;
-        // Throttle dynamic rate changes (deadband >=15%, interval >=2.5s) and never touch
-        // init-only PeakBitrate (returns AMF_ALREADY_INITIALIZED=12) or FrameRate (forces
-        // 65-200 ms VCE pipeline stall on Polaris).
         let delta = self.applied_bitrate_bps.abs_diff(bitrate_bps);
+        // React promptly to congestion reductions (>=15% drop after >=400ms), while keeping upward
+        // probing throttled (>=15% shift after >=1.5s) so Polaris VCE RC remains rock-steady.
+        let is_reduction = bitrate_bps < self.applied_bitrate_bps;
+        let min_interval = if is_reduction {
+            Duration::from_millis(400)
+        } else {
+            Duration::from_millis(1500)
+        };
         if self.applied_bitrate_bps > 0
             && (delta * 100 < self.applied_bitrate_bps * 15
-                || self.last_rate_update.elapsed() < Duration::from_millis(2500))
+                || self.last_rate_update.elapsed() < min_interval)
         {
             return Ok(());
         }
         self.applied_bitrate_bps = bitrate_bps;
         self.last_rate_update = Instant::now();
-        // Exact v0.2.59 runtime rate update: ONLY touch TargetBitrate. Mutating VBVBufferSize
-        // or MaxQP mid-GOP on Polaris VCE 3.4 resets RC state and causes chroma blotches.
+        let max_peak_bps = if self.codec == VideoCodec::Hevc {
+            120_000_000
+        } else {
+            100_000_000
+        };
+        let peak_bps = ((bitrate_bps * 13) / 10)
+            .min(max_peak_bps)
+            .max(bitrate_bps);
+        let enc_fps = self.effective_rc_fps(fps);
         unsafe {
             match self.codec {
                 VideoCodec::Hevc => {
-                    set_prop(self.encoder, "HevcTargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
+                    set_prop(
+                        self.encoder,
+                        "HevcTargetBitrate",
+                        AMFVariantStruct::from_i64(bitrate_bps as i64),
+                    );
+                    let _ = try_set_prop(
+                        self.encoder,
+                        "HevcPeakBitrate",
+                        AMFVariantStruct::from_i64(peak_bps as i64),
+                    );
                 }
                 VideoCodec::H264 => {
-                    set_prop(self.encoder, "TargetBitrate", AMFVariantStruct::from_i64(bitrate_bps as i64));
+                    let vbv_bits = self.compute_vbv_bits(bitrate_bps, enc_fps);
+                    set_prop(
+                        self.encoder,
+                        "TargetBitrate",
+                        AMFVariantStruct::from_i64(bitrate_bps as i64),
+                    );
+                    let _ = try_set_prop(
+                        self.encoder,
+                        "PeakBitrate",
+                        AMFVariantStruct::from_i64(peak_bps as i64),
+                    );
+                    let _ = try_set_prop(
+                        self.encoder,
+                        "VBVBufferSize",
+                        AMFVariantStruct::from_i64(vbv_bits as i64),
+                    );
                 }
             }
         }
         Ok(())
     }
 
-    fn open_for_encode_device(
-        &mut self,
-        capture_texture: &ID3D11Texture2D,
-    ) -> Result<ID3D11Texture2D, String> {
-        if !self.independent_device {
-            return Ok(capture_texture.clone());
-        }
-        let key = capture_texture.as_raw() as usize;
-        if let Some(cached) = self.shared_textures.get(&key) {
-            return Ok(cached.clone());
+    #[inline]
+    fn in_flight(&self) -> u64 {
+        self.frames_submitted.saturating_sub(self.frames_emitted)
+    }
+
+    /// Non-blocking single-packet poll (`QueryTimeout = 0`); does zero FFI calls when `in_flight == 0`.
+    fn query_one_output(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
+        if self.in_flight() == 0 {
+            return Ok(None);
         }
         unsafe {
-            let dxgi_res: IDXGIResource = capture_texture
-                .cast()
-                .map_err(|e| format!("NV12 texture -> IDXGIResource failed: {e}"))?;
-            let shared_handle = dxgi_res
-                .GetSharedHandle()
-                .map_err(|e| format!("IDXGIResource::GetSharedHandle failed: {e}"))?;
-            let mut opened: Option<ID3D11Texture2D> = None;
-            self.encode_device
-                .OpenSharedResource(shared_handle, &mut opened)
-                .map_err(|e| format!("ID3D11Device::OpenSharedResource(NV12) failed: {e}"))?;
-            let tex = opened.ok_or_else(|| "OpenSharedResource returned None".to_string())?;
-            if self.shared_textures.len() >= 16 {
-                self.shared_textures.clear();
+            let mut out_data: *mut AMFData = std::ptr::null_mut();
+            let rc = ((*(*self.encoder).pVtbl).QueryOutput)(self.encoder, &mut out_data);
+            if rc == AMF_OK && !out_data.is_null() {
+                self.frames_emitted = self.frames_emitted.saturating_add(1);
+                self.last_emitted_at = Instant::now();
+                return Ok(extract_amf_packet(out_data, self.codec));
             }
-            self.shared_textures.insert(key, tex.clone());
-            Ok(tex)
+            if rc == AMF_REPEAT || rc == AMF_OK || rc == AMF_EOF {
+                return Ok(None);
+            }
+            Err(format!("AMF QueryOutput failed: {rc}"))
         }
     }
 
@@ -558,121 +579,50 @@ impl AmfEncoder {
         texture: &ID3D11Texture2D,
         force_idr: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
-        // Hard-cap in-flight frames inside AMF's hardware queue to <= 2:
-        // 1. Keeps VCE/VCN 100% fed with async overlap (frame N encoding while N+1 submits),
-        // 2. Prevents 15-frame (250-500 ms) input queue buildup that causes sluggish window drag,
-        // 3. Prevents AMF_INPUT_FULL (25) and guarantees NV12 ring textures (8 slots) never collide.
+        self.pending_force_idr |= force_idr;
         const MAX_IN_FLIGHT: u64 = 2;
-        let mut drained_older_pkt: Option<(Vec<u8>, bool)> = None;
-        let mut effective_force_idr = force_idr;
-        // When in_flight is full, drain 1 completed packet to free a slot, then STILL submit the
-        // current `texture` (never silently swallow the incoming frame or a force_idr request).
-        if self.frames_submitted.saturating_sub(self.frames_emitted) >= MAX_IN_FLIGHT {
-            if let Some(pkt) = self.try_recv_encoded()? {
-                drained_older_pkt = Some(pkt);
-            } else if let Some(rx) = self.output_rx.as_ref() {
-                match rx.recv_timeout(Duration::from_millis(8)) {
-                    Ok(Ok(pkt)) => {
-                        self.frames_emitted = self.frames_emitted.saturating_add(1);
-                        self.last_emitted_at = Instant::now();
-                        drained_older_pkt = Some(pkt);
-                    }
-                    Ok(Err(err)) => return Err(err),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                    | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        // Watchdog: if AMF silently dropped a frame during a DXGI ACCESS_LOST
-                        // mode-switch flicker (>120ms with no output), release 1 in-flight slot
-                        // and force a clean IDR so the pipeline can never permanently deadlock.
-                        if self.last_emitted_at.elapsed() >= Duration::from_millis(120) {
-                            tracing::warn!(
-                                "AMF {} in_flight watchdog reset after {}ms (submitted={}, emitted={}); forcing IDR",
-                                self.codec.label(),
-                                self.last_emitted_at.elapsed().as_millis(),
-                                self.frames_submitted,
-                                self.frames_emitted,
-                            );
-                            self.frames_emitted = self.frames_submitted;
-                            self.last_emitted_at = Instant::now();
-                            effective_force_idr = true;
-                        } else if !effective_force_idr {
-                            self.release_skipped_bridge(texture);
-                            return Ok(None);
-                        }
-                    }
+
+        let mut drained_older_pkt = self.query_one_output()?;
+
+        if self.in_flight() >= MAX_IN_FLIGHT && drained_older_pkt.is_none() {
+            let wait_start = Instant::now();
+            let wait_deadline = wait_start + Duration::from_millis(10);
+            while Instant::now() < wait_deadline {
+                if let Some(pkt) = self.query_one_output()? {
+                    drained_older_pkt = Some(pkt);
+                    break;
                 }
-            } else if !effective_force_idr {
-                self.release_skipped_bridge(texture);
-                return Ok(None);
+                if wait_start.elapsed() < Duration::from_millis(1) {
+                    std::hint::spin_loop();
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            if self.in_flight() >= MAX_IN_FLIGHT && drained_older_pkt.is_none() {
+                if self.last_emitted_at.elapsed() >= Duration::from_millis(150) {
+                    tracing::warn!(
+                        "AMF {} in_flight watchdog reset after {}ms (submitted={}, emitted={}); latching IDR",
+                        self.codec.label(),
+                        self.last_emitted_at.elapsed().as_millis(),
+                        self.frames_submitted,
+                        self.frames_emitted,
+                    );
+                    self.frames_emitted = self.frames_submitted;
+                    self.last_emitted_at = Instant::now();
+                    self.pending_force_idr = true;
+                } else {
+                    // Leave `self.pending_force_idr` intact so a forced IDR is never lost!
+                    return Ok(None);
+                }
             }
         }
-
-        let shared_tex = self.open_for_encode_device(texture)?;
-        // When using an independent encode D3D11Device, synchronize on the shared texture's
-        // IDXGIKeyedMutex, perform a 0.08ms VRAM-to-VRAM CopyResource into our 4-slot local
-        // non-shared NV12 pool, and immediately ReleaseSync(0). This guarantees:
-        // 1. VideoProcessorBlt on Device_Capture 100% finished before reading (zero tearing),
-        // 2. AMF async VCE reads a private local texture never overwritten while in_flight <= 2.
-        let submit_tex = if self.independent_device {
-            if let Some(ref enc_ctx) = self.encode_context {
-                let slot = self.local_pool_cursor % self.local_nv12_pool.len();
-                self.local_pool_cursor = self.local_pool_cursor.wrapping_add(1);
-                if self.local_nv12_pool[slot].is_none() {
-                    let desc = D3D11_TEXTURE2D_DESC {
-                        Width: self.width,
-                        Height: self.height,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        Format: DXGI_FORMAT_NV12,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        Usage: D3D11_USAGE_DEFAULT,
-                        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                        CPUAccessFlags: 0,
-                        MiscFlags: 0,
-                    };
-                    let mut local: Option<ID3D11Texture2D> = None;
-                    unsafe {
-                        self.encode_device
-                            .CreateTexture2D(&desc, None, Some(&mut local))
-                            .map_err(|e| format!("CreateTexture2D(local AMF NV12) failed: {e}"))?;
-                    }
-                    self.local_nv12_pool[slot] = local;
-                }
-                let local_tex = self.local_nv12_pool[slot]
-                    .as_ref()
-                    .expect("local NV12 slot initialized")
-                    .clone();
-                unsafe {
-                    if let Ok(km) = shared_tex.cast::<IDXGIKeyedMutex>() {
-                        // Symmetric Key 0 mutex with 8-slot local VRAM pool: never deadlocks on
-                        // skipped frames and strictly serializes Capture -> Encode VRAM copies.
-                        let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 100);
-                        if hr.0 != 0 {
-                            return Ok(drained_older_pkt);
-                        }
-                        enc_ctx.CopyResource(&local_tex, &shared_tex);
-                        let _ = km.ReleaseSync(0);
-                        enc_ctx.Flush();
-                    } else {
-                        // Driver fell back to D3D11_RESOURCE_MISC_SHARED + D3D11_QUERY_EVENT fence
-                        // in d3d11_csc.rs (e.g. AMD Polaris RX 480); pixels are already committed.
-                        enc_ctx.CopyResource(&local_tex, &shared_tex);
-                        enc_ctx.Flush();
-                    }
-                }
-                self.last_local_nv12 = Some(local_tex.clone());
-                local_tex
-            } else {
-                shared_tex
-            }
-        } else {
-            shared_tex
-        };
 
         unsafe {
             let mut surface: *mut AMFSurface = std::ptr::null_mut();
             let rc = ((*(*self.context).pVtbl).CreateSurfaceFromDX11Native)(
                 self.context,
-                submit_tex.as_raw(),
+                texture.as_raw(),
                 &mut surface,
                 std::ptr::null_mut(),
             );
@@ -680,13 +630,14 @@ impl AmfEncoder {
                 return Err(format!("AMF CreateSurfaceFromDX11Native failed: {rc}"));
             }
 
-            if effective_force_idr {
+            let tag_idr = self.pending_force_idr;
+            if tag_idr {
                 match self.codec {
                     VideoCodec::Hevc => {
                         set_surface_prop(
                             surface,
                             "HevcForcePictureType",
-                            AMFVariantStruct::from_i64(2), // IDR
+                            AMFVariantStruct::from_i64(2),
                         );
                         set_surface_prop(
                             surface,
@@ -698,26 +649,16 @@ impl AmfEncoder {
                         set_surface_prop(
                             surface,
                             "ForcePictureType",
-                            AMFVariantStruct::from_i64(2), // IDR
+                            AMFVariantStruct::from_i64(2),
                         );
-                        set_surface_prop(
-                            surface,
-                            "InsertSPS",
-                            AMFVariantStruct::from_bool(true),
-                        );
-                        set_surface_prop(
-                            surface,
-                            "InsertPPS",
-                            AMFVariantStruct::from_bool(true),
-                        );
+                        set_surface_prop(surface, "InsertSPS", AMFVariantStruct::from_bool(true));
+                        set_surface_prop(surface, "InsertPPS", AMFVariantStruct::from_bool(true));
                     }
                 }
             }
 
             let t0 = Instant::now();
-            // Submit current frame without ever touching QueryOutput on this thread:
-            // the dedicated `amf-query-out` thread drains finished bitstreams continuously.
-            let submit_deadline = Instant::now() + Duration::from_millis(12);
+            let submit_deadline = t0 + Duration::from_millis(10);
             let mut input_full_retries = 0u32;
             loop {
                 let rc = ((*(*self.encoder).pVtbl).SubmitInput)(
@@ -725,13 +666,20 @@ impl AmfEncoder {
                     surface as *mut AMFData,
                 );
                 if rc == AMF_OK {
-                    if self.frames_submitted == self.frames_emitted {
+                    if self.in_flight() == 0 {
                         self.last_emitted_at = Instant::now();
                     }
                     self.frames_submitted = self.frames_submitted.saturating_add(1);
+                    if tag_idr {
+                        // Clear `pending_force_idr` ONLY after AMF actually accepted the IDR surface!
+                        self.pending_force_idr = false;
+                    }
                     break;
                 }
                 if rc == AMF_INPUT_FULL {
+                    if drained_older_pkt.is_none() {
+                        drained_older_pkt = self.query_one_output()?;
+                    }
                     if Instant::now() < submit_deadline {
                         input_full_retries += 1;
                         std::thread::yield_now();
@@ -739,11 +687,7 @@ impl AmfEncoder {
                         continue;
                     }
                     let _ = ((*(*surface).pVtbl).Release)(surface);
-                    return if drained_older_pkt.is_some() {
-                        Ok(drained_older_pkt)
-                    } else {
-                        self.try_recv_encoded()
-                    };
+                    return Ok(drained_older_pkt);
                 }
                 let _ = ((*(*surface).pVtbl).Release)(surface);
                 return Err(format!("AMF SubmitInput failed: {rc}"));
@@ -751,182 +695,88 @@ impl AmfEncoder {
             let submit_us = t0.elapsed().as_micros();
             let _ = ((*(*surface).pVtbl).Release)(surface);
 
-            let completed_pkt = if drained_older_pkt.is_some() {
-                drained_older_pkt
-            } else {
-                self.try_recv_encoded()?
-            };
+            // Briefly poll up to 3ms so 1080p/2K frames return in the same call without an extra
+            // loop hop, while 4K frames taking 5-7ms finish asynchronously via `poll_pending()`.
+            if drained_older_pkt.is_none() {
+                let poll_start = Instant::now();
+                let poll_deadline = poll_start + Duration::from_millis(3);
+                loop {
+                    if let Some(pkt) = self.query_one_output()? {
+                        drained_older_pkt = Some(pkt);
+                        break;
+                    }
+                    if Instant::now() >= poll_deadline {
+                        break;
+                    }
+                    if poll_start.elapsed() < Duration::from_millis(1) {
+                        std::hint::spin_loop();
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+
             if self.frames_submitted % 60 == 1 {
                 tracing::info!(
-                    "AMF {} async: submit={:.1}ms full_retries={} in_flight={} (submitted={}, emitted={})",
+                    "AMF {} single-device: submit={:.2}ms full_retries={} in_flight={} (submitted={}, emitted={})",
                     self.codec.label(),
                     submit_us as f64 / 1000.0,
                     input_full_retries,
-                    self.frames_submitted.saturating_sub(self.frames_emitted),
+                    self.in_flight(),
                     self.frames_submitted,
                     self.frames_emitted,
                 );
             }
-            Ok(completed_pkt)
+            Ok(drained_older_pkt)
         }
     }
 
-    /// Non-blocking drain of any completed encoded frame from the background `QueryOutput` thread.
-    /// Returns Key 1 -> Key 0 on a skipped bridge texture so Capture's KeyedMutex ring never stalls.
-    fn release_skipped_bridge(&mut self, texture: &ID3D11Texture2D) {
-        if !self.independent_device {
-            return;
-        }
-        if let Ok(shared_tex) = self.open_for_encode_device(texture) {
-            unsafe {
-                if let Ok(km) = shared_tex.cast::<IDXGIKeyedMutex>() {
-                    let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 1, 0);
-                    if hr.0 == 0 {
-                        let _ = km.ReleaseSync(0);
-                        if let Some(ref enc_ctx) = self.encode_context {
-                            enc_ctx.Flush();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Re-encodes the last private local NV12 surface without touching Capture's `shared_bridge`
-    /// (whose KeyedMutex has already been returned to Key 0).
+    /// Re-encodes `fallback_texture` through a private same-device NV12 scratch texture so AMF never
+    /// sees an identical `ID3D11Texture2D` pointer still cached in its DPB reference table.
     pub fn reencode_last_surface(
         &mut self,
         fallback_texture: &ID3D11Texture2D,
         force_idr: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
-        if !self.independent_device {
-            return self.encode_dxgi_surface(fallback_texture, force_idr);
-        }
-        let Some(prev_local) = self.last_local_nv12.clone() else {
-            return Ok(None);
-        };
-        let Some(enc_ctx) = self.encode_context.clone() else {
-            return Ok(None);
-        };
-        const MAX_IN_FLIGHT: u64 = 2;
-        let mut drained_older_pkt: Option<(Vec<u8>, bool)> = None;
-        if self.frames_submitted.saturating_sub(self.frames_emitted) >= MAX_IN_FLIGHT {
-            if let Some(pkt) = self.try_recv_encoded()? {
-                drained_older_pkt = Some(pkt);
-            } else if let Some(rx) = self.output_rx.as_ref() {
-                if let Ok(Ok(pkt)) = rx.recv_timeout(Duration::from_millis(8)) {
-                    self.frames_emitted = self.frames_emitted.saturating_add(1);
-                    self.last_emitted_at = Instant::now();
-                    drained_older_pkt = Some(pkt);
-                } else if !force_idr {
-                    return Ok(None);
-                }
-            }
-        }
-        let slot = self.local_pool_cursor % self.local_nv12_pool.len();
-        self.local_pool_cursor = self.local_pool_cursor.wrapping_add(1);
-        if self.local_nv12_pool[slot].is_none() {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: self.width,
-                Height: self.height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut local: Option<ID3D11Texture2D> = None;
-            unsafe {
-                self.encode_device
-                    .CreateTexture2D(&desc, None, Some(&mut local))
-                    .map_err(|e| format!("CreateTexture2D(local AMF NV12) failed: {e}"))?;
-            }
-            self.local_nv12_pool[slot] = local;
-        }
-        let dst_tex = self.local_nv12_pool[slot]
-            .as_ref()
-            .expect("local NV12 slot initialized")
-            .clone();
         unsafe {
-            enc_ctx.CopyResource(&dst_tex, &prev_local);
-            enc_ctx.Flush();
-            let mut surface: *mut AMFSurface = std::ptr::null_mut();
-            let rc = ((*(*self.context).pVtbl).CreateSurfaceFromDX11Native)(
-                self.context,
-                dst_tex.as_raw(),
-                &mut surface,
-                std::ptr::null_mut(),
-            );
-            if rc != AMF_OK || surface.is_null() {
-                return Err(format!("AMF reencode CreateSurfaceFromDX11Native failed: {rc}"));
-            }
-            if force_idr {
-                match self.codec {
-                    VideoCodec::Hevc => {
-                        set_surface_prop(surface, "HevcForcePictureType", AMFVariantStruct::from_i64(2));
-                        set_surface_prop(surface, "HevcInsertHeader", AMFVariantStruct::from_bool(true));
-                    }
-                    VideoCodec::H264 => {
-                        set_surface_prop(surface, "ForcePictureType", AMFVariantStruct::from_i64(2));
-                        set_surface_prop(surface, "InsertSPS", AMFVariantStruct::from_bool(true));
-                        set_surface_prop(surface, "InsertPPS", AMFVariantStruct::from_bool(true));
-                    }
-                }
-            }
-            let submit_deadline = Instant::now() + Duration::from_millis(12);
-            loop {
-                let rc = ((*(*self.encoder).pVtbl).SubmitInput)(self.encoder, surface as *mut AMFData);
-                if rc == AMF_OK {
-                    if self.frames_submitted == self.frames_emitted {
-                        self.last_emitted_at = Instant::now();
-                    }
-                    self.frames_submitted = self.frames_submitted.saturating_add(1);
-                    break;
-                }
-                if rc == AMF_INPUT_FULL && Instant::now() < submit_deadline {
-                    std::thread::yield_now();
-                    std::thread::sleep(Duration::from_millis(1));
-                    continue;
-                }
-                let _ = ((*(*surface).pVtbl).Release)(surface);
-                return if drained_older_pkt.is_some() {
-                    Ok(drained_older_pkt)
-                } else {
-                    self.try_recv_encoded()
+            if self.reencode_nv12.is_none() {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: self.width,
+                    Height: self.height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
                 };
+                let mut tex: Option<ID3D11Texture2D> = None;
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut tex))
+                    .map_err(|e| format!("CreateTexture2D(AMF reencode NV12) failed: {e}"))?;
+                self.reencode_nv12 = tex;
             }
-            let _ = ((*(*surface).pVtbl).Release)(surface);
-            if drained_older_pkt.is_some() {
-                Ok(drained_older_pkt)
-            } else {
-                self.try_recv_encoded()
-            }
+            let scratch = self
+                .reencode_nv12
+                .as_ref()
+                .expect("AMF reencode NV12 initialized")
+                .clone();
+            let dst_res: ID3D11Resource = scratch.cast().map_err(|e| e.to_string())?;
+            let src_res: ID3D11Resource = fallback_texture.cast().map_err(|e| e.to_string())?;
+            self.imm_context.CopyResource(&dst_res, &src_res);
+            self.imm_context.Flush();
+            self.encode_dxgi_surface(&scratch, force_idr)
         }
     }
 
     pub fn poll_pending(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
-        self.try_recv_encoded()
-    }
-
-    fn try_recv_encoded(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
-        let Some(rx) = self.output_rx.as_ref() else {
-            return Ok(None);
-        };
-        // Never concatenate multiple encoded access units into one packet: gluing a stale P-frame
-        // ahead of an IDR marks the whole packet `is_keyframe = true` and feeds the broken P-frame
-        // into the hardware decoder first. Caller drains extra frames via `poll_pending()`.
-        match rx.try_recv() {
-            Ok(Ok((bytes, is_kf))) => {
-                self.frames_emitted = self.frames_emitted.saturating_add(1);
-                self.last_emitted_at = Instant::now();
-                Ok(Some((bytes, is_kf)))
-            }
-            Ok(Err(err)) => Err(err),
-            Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => Ok(None),
-        }
+        self.query_one_output()
     }
 }
 

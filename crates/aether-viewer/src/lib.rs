@@ -138,7 +138,7 @@ pub fn stream_control_messages(
             auto_fps,
             auto_bitrate,
             min_fps: if auto_fps { 30 } else { fps },
-            max_fps: if auto_fps { 120 } else { fps },
+            max_fps: if auto_fps { 60 } else { fps },
             min_bitrate_kbps: if yuv444 { 8_000 } else { 2_000 },
             max_bitrate_kbps: if auto_bitrate { 1_000_000 } else { init_kbps },
         },
@@ -1168,7 +1168,8 @@ async fn run_viewer_streams(
                 rx_kf_dgram.fetch_add(1, Ordering::Relaxed);
             }
             if !assembled.is_synthetic {
-                reassembler.update_arrival_clock(now_us, assembled.capture_ts_us);
+                let sample_arrival_us = assembled.first_arrival_us.unwrap_or(now_us);
+                reassembler.update_arrival_clock(sample_arrival_us, assembled.capture_ts_us);
             }
             if let Some(dump) = viewer_dump.as_mut() {
                 dump.write_packet(&assembled.bitstream);
@@ -1213,7 +1214,7 @@ async fn run_viewer_streams(
                         IncomingDatagram::VideoShard(raw) => {
                             let now_us = epoch.elapsed().as_micros() as u32;
                             rx_bytes_dgram.fetch_add(raw.len() as u64, Ordering::Relaxed);
-                            if let Ok(Some(assembled)) = reassembler.push_datagram(raw) {
+                            if let Ok(Some(assembled)) = reassembler.push_datagram_at(raw, now_us) {
                                 push_reassembled(assembled, now_us, &mut reassembler);
                                 for ready in reassembler.drain_ready_frames(false) {
                                     push_reassembled(ready, now_us, &mut reassembler);

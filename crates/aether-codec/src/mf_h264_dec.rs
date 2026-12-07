@@ -10,9 +10,13 @@ use crate::{
     mf_h264::ensure_media_foundation, nv12_layout::plan_nv12_copy, ChromaMode, DecodedYuvPlanes,
     VideoCodec,
 };
-use std::{mem::ManuallyDrop, sync::OnceLock};
+use std::{
+    mem::ManuallyDrop,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 use windows::{
-    core::{Interface, VARIANT},
+    core::{Interface, PWSTR, VARIANT},
     Win32::{
         Foundation::BOOL,
         Graphics::{
@@ -24,23 +28,29 @@ use windows::{
             },
         },
         Media::MediaFoundation::{
-            ICodecAPI, IMF2DBuffer, IMF2DBuffer2, IMFDXGIBuffer, IMFDXGIDeviceManager,
-            IMFMediaBuffer, IMFSample, IMFTransform, MF2DBuffer_LockFlags_Read,
-            IMFActivate, MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer,
-            MFCreateSample, MFTEnumEx, CLSID_MSH264DecoderMFT, CLSID_MSH265DecoderMFT,
-            CODECAPI_AVLowLatencyMode, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ASYNCMFT,
-            MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-            MFT_REGISTER_TYPE_INFO,
-            MFMediaType_Video, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+            ICodecAPI, IMF2DBuffer, IMF2DBuffer2, IMFActivate, IMFDXGIBuffer,
+            IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFSample, IMFTransform,
+            METransformHaveOutput, METransformNeedInput, MF2DBuffer_LockFlags_Read,
+            MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+            MFMediaType_Video, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
+            MFVideoFormat_NV12, MFVideoInterlace_Progressive, CLSID_MSH264DecoderMFT,
+            CLSID_MSH265DecoderMFT, CODECAPI_AVLowLatencyMode, MFT_CATEGORY_VIDEO_DECODER,
+            MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+            MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
+            MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
             MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
             MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
             MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-            MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-            MFVideoInterlace_Progressive, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+            MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT, MF_E_NOTACCEPTING,
+            MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
             MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE,
             MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
+            MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
         },
-        System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED},
+        System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER,
+            COINIT_MULTITHREADED,
+        },
     },
 };
 
@@ -64,7 +74,10 @@ unsafe fn dxgi_surface_height(buffer: &IMFMediaBuffer) -> Option<u32> {
 }
 
 pub struct MfH264Decoder {
+    activate: Option<IMFActivate>,
     transform: IMFTransform,
+    events: Option<IMFMediaEventGenerator>,
+    need_input: u32,
     _device: Option<ID3D11Device>,
     _manager: Option<IMFDXGIDeviceManager>,
     name: String,
@@ -74,7 +87,8 @@ pub struct MfH264Decoder {
     coded: (u32, u32),
     frame_index: i64,
     cached_surface_height: Option<u32>,
-    input_sample: Option<(IMFSample, IMFMediaBuffer, u32)>,
+    input_ring: [Option<(IMFSample, IMFMediaBuffer, u32)>; 4],
+    input_cursor: usize,
     output_sample: Option<(IMFSample, u32)>,
 }
 
@@ -84,8 +98,24 @@ pub struct MfH264Decoder {
 unsafe impl Send for MfH264Decoder {}
 
 impl MfH264Decoder {
-    unsafe fn open_fallback_hevc_decoder() -> Result<IMFTransform, String> {
-        use windows::Win32::System::Com::CoTaskMemFree;
+    unsafe fn activate_friendly_name(act: &IMFActivate) -> Option<String> {
+        let mut raw = PWSTR::null();
+        let mut len = 0u32;
+        if act
+            .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut raw, &mut len)
+            .is_ok()
+            && !raw.is_null()
+        {
+            let s = raw.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(raw.0 as *const _));
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    unsafe fn open_fallback_hevc_decoder() -> Result<(IMFTransform, IMFActivate, Option<String>), String> {
         let input = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
             guidSubtype: MFVideoFormat_HEVC,
@@ -124,8 +154,9 @@ impl MfH264Decoder {
         }
         CoTaskMemFree(Some(list as *const _));
         for act in activates {
+            let fname = Self::activate_friendly_name(&act);
             if let Ok(t) = act.ActivateObject::<IMFTransform>() {
-                return Ok(t);
+                return Ok((t, act, fname));
             }
             let _ = act.ShutdownObject();
         }
@@ -155,29 +186,43 @@ impl MfH264Decoder {
                 VideoCodec::H264 => &CLSID_MSH264DecoderMFT,
                 VideoCodec::Hevc => &CLSID_MSH265DecoderMFT,
             };
-            let transform: IMFTransform = match CoCreateInstance(clsid, None, CLSCTX_INPROC_SERVER)
-            {
-                Ok(t) => t,
-                Err(ms_err) if codec == VideoCodec::Hevc => {
-                    // Fallback when Microsoft Store "HEVC Video Extensions" is not installed:
-                    // probe any OEM/GPU-registered hardware HEVC decoder MFT.
-                    Self::open_fallback_hevc_decoder().map_err(|fb_err| {
-                        format!(
-                            "{}; fallback MFT: {fb_err}",
-                            hr_err("create Microsoft HEVC decoder", ms_err)
-                        )
-                    })?
-                }
-                Err(e) => {
-                    return Err(hr_err(
-                        &format!("create Microsoft {} decoder", codec.label()),
-                        e,
-                    ));
-                }
-            };
+            let (transform, activate, oem_name): (IMFTransform, Option<IMFActivate>, Option<String>) =
+                match CoCreateInstance(clsid, None, CLSCTX_INPROC_SERVER) {
+                    Ok(t) => (t, None, None),
+                    Err(ms_err) if codec == VideoCodec::Hevc => {
+                        // Fallback when Microsoft Store "HEVC Video Extensions" is not installed:
+                        // probe any OEM/GPU-registered hardware HEVC decoder MFT (e.g. Intel QSV).
+                        let (t, act, fname) = Self::open_fallback_hevc_decoder().map_err(|fb_err| {
+                            format!(
+                                "{}; fallback MFT: {fb_err}",
+                                hr_err("create Microsoft HEVC decoder", ms_err)
+                            )
+                        })?;
+                        (t, Some(act), fname)
+                    }
+                    Err(e) => {
+                        return Err(hr_err(
+                            &format!("create Microsoft {} decoder", codec.label()),
+                            e,
+                        ));
+                    }
+                };
             let attrs = transform
                 .GetAttributes()
                 .map_err(|e| hr_err("GetAttributes", e))?;
+            let is_async = attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0;
+            let events = if is_async {
+                attrs
+                    .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
+                    .map_err(|e| hr_err("MF_TRANSFORM_ASYNC_UNLOCK(decoder)", e))?;
+                Some(
+                    transform
+                        .cast::<IMFMediaEventGenerator>()
+                        .map_err(|e| hr_err("IMFMediaEventGenerator(decoder)", e))?,
+                )
+            } else {
+                None
+            };
             let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
             if let Ok(api) = transform.cast::<ICodecAPI>() {
                 let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
@@ -197,10 +242,11 @@ impl MfH264Decoder {
                     }
                 }
             }
+            let base_label = oem_name.unwrap_or_else(|| format!("Microsoft {} decoder", codec.label()));
             let name = if manager.is_some() {
-                format!("Microsoft {} decoder (DXVA NV12)", codec.label())
+                format!("{base_label} (DXVA NV12)")
             } else {
-                format!("Microsoft {} decoder (NV12 software)", codec.label())
+                format!("{base_label} (NV12 software)")
             };
 
             let in_type = MFCreateMediaType().map_err(|e| hr_err("MFCreateMediaType", e))?;
@@ -218,12 +264,20 @@ impl MfH264Decoder {
                 .map_err(|e| hr_err("MF_MT_SUBTYPE", e))?;
             let _ =
                 in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
-            transform
-                .SetInputType(0, &in_type, 0)
-                .map_err(|e| hr_err("SetInputType", e))?;
+            if let Err(first_err) = transform.SetInputType(0, &in_type, 0) {
+                // OEM hardware decoder MFTs (e.g. Intel Hardware H265 Decoder MFT) require an
+                // initial non-zero MF_MT_FRAME_SIZE before dynamic stream-change negotiation.
+                let _ = in_type.SetUINT64(&MF_MT_FRAME_SIZE, (1920u64 << 32) | 1080u64);
+                transform
+                    .SetInputType(0, &in_type, 0)
+                    .map_err(|_| hr_err("SetInputType", first_err))?;
+            }
 
             let mut dec = Self {
+                activate,
                 transform,
+                events,
+                need_input: 0,
                 _device: device,
                 _manager: manager,
                 name,
@@ -232,7 +286,8 @@ impl MfH264Decoder {
                 coded: (0, 0),
                 frame_index: 0,
                 cached_surface_height: None,
-                input_sample: None,
+                input_ring: Default::default(),
+                input_cursor: 0,
                 output_sample: None,
             };
             dec.select_nv12_output()?;
@@ -338,6 +393,9 @@ impl MfH264Decoder {
         recycle: Option<DecodedYuvPlanes>,
     ) -> Result<Option<DecodedYuvPlanes>, String> {
         unsafe {
+            if self.events.is_some() {
+                return self.decode_into_async(annexb, width, height, bt709, recycle);
+            }
             let sample = self.make_input_sample(annexb)?;
             let mut recycle_slot = recycle;
             let mut latest = None;
@@ -363,10 +421,145 @@ impl MfH264Decoder {
         }
     }
 
+    unsafe fn decode_into_async(
+        &mut self,
+        annexb: &[u8],
+        width: u32,
+        height: u32,
+        bt709: bool,
+        mut recycle: Option<DecodedYuvPlanes>,
+    ) -> Result<Option<DecodedYuvPlanes>, String> {
+        let mut latest: Option<DecodedYuvPlanes> = None;
+        let deadline_in = Instant::now() + Duration::from_millis(20);
+        while self.need_input == 0 {
+            self.pump_async_events(width, height, bt709, &mut recycle, &mut latest)?;
+            if self.need_input > 0 || Instant::now() >= deadline_in {
+                break;
+            }
+            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if self.need_input == 0 {
+            return Ok(latest);
+        }
+        let sample = self.make_input_sample(annexb)?;
+        self.transform
+            .ProcessInput(0, &sample, 0)
+            .map_err(|e| hr_err("ProcessInput(async dec)", e))?;
+        self.need_input = self.need_input.saturating_sub(1);
+        self.frame_index += 1;
+
+        let start_out = Instant::now();
+        let deadline_out = start_out + Duration::from_millis(20);
+        loop {
+            self.pump_async_events(width, height, bt709, &mut recycle, &mut latest)?;
+            if latest.is_some() || Instant::now() >= deadline_out {
+                break;
+            }
+            if start_out.elapsed() < Duration::from_millis(2) {
+                std::hint::spin_loop();
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(latest)
+    }
+
+    unsafe fn pump_async_events(
+        &mut self,
+        width: u32,
+        height: u32,
+        bt709: bool,
+        recycle: &mut Option<DecodedYuvPlanes>,
+        latest: &mut Option<DecodedYuvPlanes>,
+    ) -> Result<(), String> {
+        let Some(events) = self.events.clone() else {
+            return Ok(());
+        };
+        loop {
+            match events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                Ok(ev) => {
+                    let kind = ev.GetType().map_err(|e| hr_err("dec event GetType", e))?;
+                    if kind == METransformNeedInput.0 as u32 {
+                        self.need_input += 1;
+                    } else if kind == METransformHaveOutput.0 as u32 {
+                        self.collect_one_output(width, height, bt709, recycle, latest)?;
+                    }
+                }
+                Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                Err(err) => return Err(hr_err("dec GetEvent", err)),
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn collect_one_output(
+        &mut self,
+        width: u32,
+        height: u32,
+        bt709: bool,
+        recycle: &mut Option<DecodedYuvPlanes>,
+        latest: &mut Option<DecodedYuvPlanes>,
+    ) -> Result<bool, String> {
+        let own_sample = if self.provides_samples {
+            None
+        } else {
+            let size = self
+                .output_buffer_size
+                .max(self.coded.0 * self.coded.1 * 3 / 2)
+                .max(width * height * 3 / 2);
+            let need_alloc = match self.output_sample {
+                Some((_, cap)) => cap < size,
+                None => true,
+            };
+            if need_alloc {
+                let sample = MFCreateSample().map_err(|e| hr_err("MFCreateSample", e))?;
+                let buffer =
+                    MFCreateMemoryBuffer(size).map_err(|e| hr_err("MFCreateMemoryBuffer", e))?;
+                sample
+                    .AddBuffer(&buffer)
+                    .map_err(|e| hr_err("AddBuffer", e))?;
+                self.output_sample = Some((sample, size));
+            }
+            self.output_sample.as_ref().map(|(s, _)| s.clone())
+        };
+        let mut out = [MFT_OUTPUT_DATA_BUFFER {
+            dwStreamID: 0,
+            pSample: ManuallyDrop::new(own_sample),
+            dwStatus: 0,
+            pEvents: ManuallyDrop::new(None),
+        }];
+        let mut status = 0u32;
+        let result = self.transform.ProcessOutput(0, &mut out, &mut status);
+        let sample = ManuallyDrop::take(&mut out[0].pSample);
+        drop(ManuallyDrop::take(&mut out[0].pEvents));
+
+        match result {
+            Ok(()) => {
+                if let Some(sample) = sample {
+                    let reuse = latest.take().or_else(|| recycle.take());
+                    *latest = Some(self.read_nv12_picture(&sample, width, height, bt709, reuse)?);
+                }
+                Ok(true)
+            }
+            Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(false),
+            Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                self.select_nv12_output()?;
+                // Return without calling ProcessOutput recursively so Async MFTs never fail with
+                // E_UNEXPECTED (0x8000FFFF); sync callers loop in `drain_outputs`.
+                Ok(true)
+            }
+            Err(err) => Err(hr_err("ProcessOutput", err)),
+        }
+    }
+
     unsafe fn make_input_sample(&mut self, data: &[u8]) -> Result<IMFSample, String> {
         let len = u32::try_from(data.len()).map_err(|_| "packet too large".to_string())?;
         let need = len.max(1);
-        let need_alloc = match self.input_sample {
+        let slot_idx = self.input_cursor % self.input_ring.len();
+        self.input_cursor = self.input_cursor.wrapping_add(1);
+        let need_alloc = match self.input_ring[slot_idx] {
             Some((_, _, cap)) => cap < need,
             None => true,
         };
@@ -377,9 +570,11 @@ impl MfH264Decoder {
             sample
                 .AddBuffer(&buffer)
                 .map_err(|e| hr_err("AddBuffer", e))?;
-            self.input_sample = Some((sample, buffer, need));
+            self.input_ring[slot_idx] = Some((sample, buffer, need));
         }
-        let (sample, buffer, _) = self.input_sample.as_ref().expect("input sample cached");
+        let (sample, buffer, _) = self.input_ring[slot_idx]
+            .as_ref()
+            .expect("input sample cached");
         let mut ptr: *mut u8 = std::ptr::null_mut();
         buffer
             .Lock(&mut ptr, None, None)
@@ -396,7 +591,7 @@ impl MfH264Decoder {
         Ok(sample.clone())
     }
 
-    /// Pulls every ready output picture and returns the newest one.
+    /// Pulls every ready output picture on a synchronous decoder MFT and returns the newest one.
     unsafe fn drain_outputs(
         &mut self,
         width: u32,
@@ -406,57 +601,8 @@ impl MfH264Decoder {
     ) -> Result<Option<DecodedYuvPlanes>, String> {
         let mut latest: Option<DecodedYuvPlanes> = None;
         for _ in 0..16 {
-            let own_sample = if self.provides_samples {
-                None
-            } else {
-                let size = self
-                    .output_buffer_size
-                    .max(self.coded.0 * self.coded.1 * 3 / 2)
-                    .max(width * height * 3 / 2);
-                let need_alloc = match self.output_sample {
-                    Some((_, cap)) => cap < size,
-                    None => true,
-                };
-                if need_alloc {
-                    let sample = MFCreateSample().map_err(|e| hr_err("MFCreateSample", e))?;
-                    let buffer = MFCreateMemoryBuffer(size)
-                        .map_err(|e| hr_err("MFCreateMemoryBuffer", e))?;
-                    sample
-                        .AddBuffer(&buffer)
-                        .map_err(|e| hr_err("AddBuffer", e))?;
-                    self.output_sample = Some((sample, size));
-                }
-                self.output_sample.as_ref().map(|(s, _)| s.clone())
-            };
-            let mut out = [MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: ManuallyDrop::new(own_sample),
-                dwStatus: 0,
-                pEvents: ManuallyDrop::new(None),
-            }];
-            let mut status = 0u32;
-            let result = self.transform.ProcessOutput(0, &mut out, &mut status);
-            let sample = ManuallyDrop::take(&mut out[0].pSample);
-            drop(ManuallyDrop::take(&mut out[0].pEvents));
-
-            match result {
-                Ok(()) => {
-                    if let Some(sample) = sample {
-                        let reuse = latest.take().or_else(|| recycle.take());
-                        latest = Some(self.read_nv12_picture(
-                            &sample,
-                            width,
-                            height,
-                            bt709,
-                            reuse,
-                        )?);
-                    }
-                }
-                Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
-                Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    self.select_nv12_output()?;
-                }
-                Err(err) => return Err(hr_err("ProcessOutput", err)),
+            if !self.collect_one_output(width, height, bt709, recycle, &mut latest)? {
+                break;
             }
         }
         Ok(latest)
@@ -608,6 +754,9 @@ impl Drop for MfH264Decoder {
             let _ = self
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            if let Some(ref act) = self.activate {
+                let _ = act.ShutdownObject();
+            }
         }
     }
 }

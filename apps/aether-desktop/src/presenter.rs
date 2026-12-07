@@ -1452,10 +1452,10 @@ pub async fn serve_authenticated_peer(
                     state_snap.decision.target_bitrate_kbps,
                     state_snap.decision.max_fps,
                 );
-                // Give 2K/4K VBR scroll bursts ~2x frame headroom (160 KiB floor on direct LAN)
-                // so a single sharp scroll frame does not stall the encoder into backlog backoff.
+                // Give 2K/4K VBR scroll bursts ~2x frame headroom (384 KiB floor on direct LAN,
+                // ~3 ms on 1 Gbps) so a sharp 4K scroll frame does not trigger false local backlog.
                 let queue_budget = if low_rtt_direct {
-                    base_budget.saturating_mul(2).max(160 * 1024)
+                    base_budget.saturating_mul(2).max(384 * 1024)
                 } else {
                     base_budget.saturating_mul(2)
                 };
@@ -1685,6 +1685,15 @@ pub async fn serve_authenticated_peer(
                     let encoded =
                         encoder.encode_bgra(desktop.width, desktop.height, &desktop.bgra_bytes)?;
                     live_encode_calls = live_encode_calls.saturating_add(1);
+                    // Advance the submission deadline as soon as a live desktop frame is accepted
+                    // into the encoder pipeline (even if a 4K hardware frame finishes 3-5ms later
+                    // via `poll_pending_encoded()`), preventing unthrottled back-to-back submits.
+                    let now_sub = Instant::now();
+                    next_due = if next_due + min_interval < now_sub {
+                        now_sub
+                    } else {
+                        next_due + min_interval
+                    };
                     if live_encode_calls > 3 {
                         encode_latency_ewma_us = if encode_latency_ewma_us == 0 {
                             enc_elapsed_us
@@ -1725,16 +1734,7 @@ pub async fn serve_authenticated_peer(
                 encoded_count = encoded_count.saturating_add(1);
                 total_encoded_frames = total_encoded_frames.saturating_add(1);
                 last_frame_sent = Instant::now();
-                // Only advance the submission pacer when a new frame was actually submitted;
-                // draining a pipelined async output must never stall the next SubmitInput by
-                // an extra frame interval (which otherwise halves 60 fps to ~30 fps).
-                if !drained_async_output {
-                    next_due = if next_due + min_interval < last_frame_sent {
-                        last_frame_sent
-                    } else {
-                        next_due + min_interval
-                    };
-                }
+                let _ = drained_async_output;
 
                 {
                     let mut times = sent_times_enc.lock();

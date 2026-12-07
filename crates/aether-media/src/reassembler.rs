@@ -22,6 +22,9 @@ pub struct ReassembledFrame {
     /// Re-encoded from a cached surface (idle flush / PLI); exclude from delay-based ABR.
     pub is_synthetic: bool,
     pub capture_ts_us: u32,
+    /// Local receiver timestamp when the FIRST shard of this frame arrived (excludes multi-shard
+    /// sender pacing & RS reassembly spread so large 4K motion frames never fake network bufferbloat).
+    pub first_arrival_us: Option<u32>,
     pub bitstream: Bytes,
 }
 
@@ -38,6 +41,7 @@ struct AssemblySlot {
     shard_size: usize,
     flags: u8,
     capture_ts_us: u32,
+    first_arrival_us: Option<u32>,
     tail_real_len: Option<usize>,
     originals: Vec<Option<(Bytes, usize)>>,
     parities: Vec<Option<Bytes>>,
@@ -116,7 +120,25 @@ impl FrameReassembler {
 
     pub fn push_datagram(
         &mut self,
+        datagram: Bytes,
+    ) -> Result<Option<ReassembledFrame>, MediaError> {
+        self.push_datagram_inner(datagram, None)
+    }
+
+    /// Like [`Self::push_datagram`], stamping the local arrival clock on the first shard of each
+    /// frame so multi-shard 4K frame pacing/reassembly duration is not misread as network queueing.
+    pub fn push_datagram_at(
+        &mut self,
+        datagram: Bytes,
+        arrival_now_us: u32,
+    ) -> Result<Option<ReassembledFrame>, MediaError> {
+        self.push_datagram_inner(datagram, Some(arrival_now_us))
+    }
+
+    fn push_datagram_inner(
+        &mut self,
         mut datagram: Bytes,
+        arrival_now_us: Option<u32>,
     ) -> Result<Option<ReassembledFrame>, MediaError> {
         let hdr = VideoShardHeader::decode(&datagram)?;
         let payload = datagram.split_off(VIDEO_HEADER_LEN);
@@ -142,6 +164,7 @@ impl FrameReassembler {
             shard_size,
             flags: hdr.flags & !FLAG_PARITY,
             capture_ts_us: hdr.capture_ts_us,
+            first_arrival_us: arrival_now_us,
             tail_real_len: None,
             originals: vec![None; data_k],
             parities: vec![None; parity_m],
@@ -149,6 +172,9 @@ impl FrameReassembler {
             completed: false,
             completed_frame: None,
         });
+        if slot.first_arrival_us.is_none() {
+            slot.first_arrival_us = arrival_now_us;
+        }
 
         if slot.completed || payload.len() != slot.shard_size {
             return Ok(None);
@@ -332,6 +358,7 @@ impl FrameReassembler {
             is_yuv444: (slot.flags & FLAG_YUV444) != 0,
             is_synthetic: (slot.flags & FLAG_SYNTHETIC) != 0,
             capture_ts_us: slot.capture_ts_us,
+            first_arrival_us: slot.first_arrival_us,
             bitstream: out.freeze(),
         })
     }
@@ -518,5 +545,38 @@ mod tests {
             .map(|f| f.frame_seq)
             .collect();
         assert_eq!(drained, vec![2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn test_first_shard_arrival_excludes_4k_burst_pacing_spread() {
+        let mut r = FrameReassembler::new(16);
+        // 1. Small 1-shard static delta frame establishes the 300 us LAN propagation floor.
+        let small = crate::packetize_frame_with_fec(b"idle", 1, 1, 10_000, true, false, false, 1200, 0.0).unwrap();
+        let f1 = r.push_datagram_at(small[0].clone(), 10_300).unwrap().unwrap();
+        r.update_arrival_clock(f1.first_arrival_us.unwrap(), f1.capture_ts_us);
+        assert_eq!(r.snapshot_and_decay_stats().estimated_queuing_delay_us, 0);
+
+        // 2. Large 120-shard 4K motion frame: shard #0 arrives in 450 us (+150 us above floor),
+        //    while shard #119 arrives 14 ms later due to intentional sender chunk pacing.
+        let big_4k = vec![0x77u8; 130_000];
+        let dgrams = crate::packetize_frame_with_fec(&big_4k, 1, 2, 26_667, false, false, false, 1200, 0.15).unwrap();
+        assert!(dgrams.len() >= 110);
+        let total = dgrams.len();
+        let mut assembled = None;
+        for (i, d) in dgrams.into_iter().enumerate() {
+            let arrival_us = 27_117 + (i as u32) * (14_000 / total as u32);
+            if let Some(done) = r.push_datagram_at(d, arrival_us).unwrap() {
+                assembled = Some(done);
+                break;
+            }
+        }
+        let f2 = assembled.expect("4K motion frame must reassemble");
+        assert_eq!(f2.first_arrival_us, Some(27_117));
+        r.update_arrival_clock(f2.first_arrival_us.unwrap(), f2.capture_ts_us);
+        let qdelay_us = r.snapshot_and_decay_stats().estimated_queuing_delay_us;
+        assert!(
+            qdelay_us < 1_000,
+            "4K shard serialization spread was misread as network queueing: {qdelay_us} us"
+        );
     }
 }

@@ -12,14 +12,12 @@ use windows::{
         Foundation::{BOOL, LUID, RECT},
         Graphics::{
             Direct3D11::{
-                ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Query, ID3D11Resource,
+                ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource,
                 ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
                 ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
                 ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
                 D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VIDEO_ENCODER,
-                D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_QUERY_DESC,
-                D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED,
-                D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_TEX2D_VPIV,
+                D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEX2D_VPIV,
                 D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
                 D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
@@ -30,11 +28,12 @@ use windows::{
             },
             Dxgi::{
                 Common::{
+                    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
                     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT_NV12, DXGI_RATIONAL,
-                    DXGI_SAMPLE_DESC,
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT, DXGI_FORMAT_NV12,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
                 },
-                IDXGIDevice, IDXGIKeyedMutex,
+                IDXGIDevice,
             },
         },
     },
@@ -44,7 +43,7 @@ use windows::{
 /// AMF, which hold 2-4 input surfaces in flight) plus `last_d3d11_surface` never collide with
 /// `VideoProcessorBlt`, while avoiding unnecessary upfront UMA memory allocation.
 const NV12_POOL_LEN: usize = 8;
-const AMD_PCI_VENDOR_ID: u32 = 0x1002;
+const INTEL_PCI_VENDOR_ID: u32 = 0x8086;
 
 /// Captured desktop VRAM texture plus the multithread-protected D3D11 device on the same adapter.
 #[derive(Clone, Debug)]
@@ -94,16 +93,28 @@ pub(crate) struct D3d11VideoConverter {
     src_dims: (u32, u32),
     dst_dims: (u32, u32),
     vendor_id: u32,
+    active_src_format: Option<DXGI_FORMAT>,
     nv12_pool: Vec<Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>>,
-    shared_bridge: [Option<ID3D11Texture2D>; 8],
-    bridge_fence: Option<ID3D11Query>,
     pool_cursor: usize,
     last_output: Option<ID3D11Texture2D>,
     nv12_staging: Option<ID3D11Texture2D>,
-    input_views: HashMap<usize, (ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
+    input_views: HashMap<usize, (ID3D11Texture2D, ID3D11VideoProcessorInputView, DXGI_FORMAT)>,
 }
 
 impl D3d11VideoConverter {
+    fn align_dst_dims(vendor_id: u32, dst_w: u32, dst_h: u32) -> (u32, u32) {
+        let w = (dst_w & !15).max(16);
+        // Intel WDDM NV12 staging & QSV MFT surfaces pad vertical luma rows to 16-pixel macroblock
+        // boundaries (1080 -> 1088), shifting UV plane offsets by 8 rows (purple/green tint) if
+        // Height is left at 1080. Always enforce strict 16-row height alignment on Intel.
+        let h = if vendor_id != INTEL_PCI_VENDOR_ID && dst_h == 1080 {
+            1080
+        } else {
+            (dst_h & !15).max(16)
+        };
+        (w, h)
+    }
+
     pub fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
@@ -113,11 +124,6 @@ impl D3d11VideoConverter {
         dst_w: u32,
         dst_h: u32,
     ) -> Result<Self, String> {
-        // Align to 16-pixel macroblock boundaries (preserving exact 1080p) so Intel QSV
-        // mfx_mft_h264ve_64.dll never rejects odd/non-aligned surfaces with MF_E_INVALIDMEDIATYPE.
-        let dst_w = (dst_w & !15).max(16);
-        let dst_h = if dst_h == 1080 { 1080 } else { (dst_h & !15).max(16) };
-
         unsafe {
             let multithread = device.cast::<ID3D11Multithread>().ok();
             if let Some(ref mt) = multithread {
@@ -132,6 +138,7 @@ impl D3d11VideoConverter {
                 .and_then(|a| a.GetDesc().ok())
                 .map(|desc| desc.VendorId)
                 .unwrap_or(0);
+            let (dst_w, dst_h) = Self::align_dst_dims(vendor_id, dst_w, dst_h);
 
             let video_device: ID3D11VideoDevice = device
                 .cast()
@@ -251,9 +258,8 @@ impl D3d11VideoConverter {
                 src_dims: (src_w, src_h),
                 dst_dims: (dst_w, dst_h),
                 vendor_id,
+                active_src_format: None,
                 nv12_pool,
-                shared_bridge: Default::default(),
-                bridge_fence: None,
                 pool_cursor: 0,
                 last_output: None,
                 nv12_staging: None,
@@ -279,8 +285,7 @@ impl D3d11VideoConverter {
         dst_w: u32,
         dst_h: u32,
     ) -> bool {
-        let aligned_w = (dst_w & !15).max(16);
-        let aligned_h = if dst_h == 1080 { 1080 } else { (dst_h & !15).max(16) };
+        let (aligned_w, aligned_h) = Self::align_dst_dims(self.vendor_id, dst_w, dst_h);
         self.device_generation == device_generation
             && self.device_key == (device.as_raw() as usize)
             && self.src_dims == (src_w, src_h)
@@ -374,12 +379,15 @@ impl D3d11VideoConverter {
             let out_tex = out_tex.clone();
             let out_view = out_view.clone();
 
-            let in_view = if let Some((_, cached)) = self.input_views.get(&src_key) {
-                cached.clone()
+            let (in_view, src_fmt) = if let Some((_, cached, fmt)) = self.input_views.get(&src_key)
+            {
+                (cached.clone(), *fmt)
             } else {
                 if self.input_views.len() >= 16 {
                     self.input_views.clear();
                 }
+                let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                src_tex.GetDesc(&mut src_desc);
                 let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                     FourCC: 0,
                     ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -401,9 +409,23 @@ impl D3d11VideoConverter {
                     .map_err(|e| format!("CreateVideoProcessorInputView: {e}"))?;
                 let view = created.ok_or("VideoProcessorInputView is None")?;
                 self.input_views
-                    .insert(src_key, (src_tex.clone(), view.clone()));
-                view
+                    .insert(src_key, (src_tex.clone(), view.clone(), src_desc.Format));
+                (view, src_desc.Format)
             };
+
+            if self.active_src_format != Some(src_fmt) {
+                self.active_src_format = Some(src_fmt);
+                if let Ok(vc1) = self.video_context.cast::<ID3D11VideoContext1>() {
+                    // Windows 11 HDR desktop duplication outputs scRGB linear FP16 (`R16G16B16A16_FLOAT`);
+                    // tagging it `G10_NONE_P709` lets the GPU tone-map cleanly to BT.709 Studio NV12.
+                    let in_space = if src_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                    } else {
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                    };
+                    vc1.VideoProcessorSetStreamColorSpace1(&self.processor, 0, in_space);
+                }
+            }
 
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: BOOL(1),
@@ -416,137 +438,19 @@ impl D3d11VideoConverter {
             let _ = ManuallyDrop::take(&mut streams[0].pInputSurface);
             blt_res.map_err(|e| format!("VideoProcessorBlt: {e}"))?;
 
-            // NVIDIA NVENC and Intel QSV MFT both run on the capture D3D11Device and do NOT
-            // acquire IDXGIKeyedMutex. Only AMD AMF uses an independent encode device and needs
-            // `shared_bridge`; feeding a SHARED_KEYEDMUTEX surface to Intel MFT causes severe
-            // NV12 Y/UV plane misalignment (magenta/green tint), horizontal wrap, and 65ms stalls.
-            if self.vendor_id != AMD_PCI_VENDOR_ID {
-                self.context.Flush();
-                out_tex
-            } else {
-                // AMD / cross-device encoders: copy into a dedicated 4-slot shared NV12 bridge.
-                // Try SHARED_KEYEDMUTEX first; if the driver rejects KEYEDMUTEX on planar NV12
-                // (e.g. AMD Polaris RX 480), fall back to SHARED + D3D11_QUERY_EVENT GPU fence so
-                // cross-device copies remain 100% synchronized without ever failing back to OpenH264.
-                let bridge_idx = slot_idx % self.shared_bridge.len();
-                if self.shared_bridge[bridge_idx].is_none() {
-                    let rt_sr = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
-                    let sr = D3D11_BIND_SHADER_RESOURCE.0 as u32;
-                    let candidates = [
-                        (rt_sr, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32),
-                        (sr, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32),
-                        (rt_sr, D3D11_RESOURCE_MISC_SHARED.0 as u32),
-                        (sr, D3D11_RESOURCE_MISC_SHARED.0 as u32),
-                    ];
-                    let mut created: Option<ID3D11Texture2D> = None;
-                    for (bind_flags, misc_flags) in candidates {
-                        let desc = D3D11_TEXTURE2D_DESC {
-                            Width: self.dst_dims.0,
-                            Height: self.dst_dims.1,
-                            MipLevels: 1,
-                            ArraySize: 1,
-                            Format: DXGI_FORMAT_NV12,
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                            Usage: D3D11_USAGE_DEFAULT,
-                            BindFlags: bind_flags,
-                            CPUAccessFlags: 0,
-                            MiscFlags: misc_flags,
-                        };
-                        let mut b_tex: Option<ID3D11Texture2D> = None;
-                        if self.device.CreateTexture2D(&desc, None, Some(&mut b_tex)).is_ok() {
-                            if b_tex.is_some() {
-                                created = b_tex;
-                                break;
-                            }
-                        }
-                    }
-                    self.shared_bridge[bridge_idx] = created;
-                }
-                let Some(bridge_tex) = self.shared_bridge[bridge_idx].as_ref().cloned() else {
-                    return Ok(out_tex);
-                };
-                if let Ok(km) = bridge_tex.cast::<IDXGIKeyedMutex>() {
-                    // Symmetric Key 0 mutex with 8-slot ring: immune to skipped-frame deadlocks
-                    // while strictly serializing Capture CopyResource before Encoder CopyResource.
-                    let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 100);
-                    if hr.0 != 0 {
-                        return Err(format!(
-                            "Capture KeyedMutex::AcquireSync(0, 100) failed/timed out: 0x{:08x}",
-                            hr.0 as u32
-                        ));
-                    }
-                    self.context.CopyResource(&bridge_tex, &out_tex);
-                    let _ = km.ReleaseSync(0);
-                    self.context.Flush();
-                } else {
-                    // Driver only allowed D3D11_RESOURCE_MISC_SHARED for NV12: wait on a lightweight
-                    // D3D11_QUERY_EVENT fence (~0.1-0.3ms) so all Y/UV pixels are 100% committed in
-                    // VRAM before AMF's independent encode_device reads `bridge_tex`.
-                    self.context.CopyResource(&bridge_tex, &out_tex);
-                    if self.bridge_fence.is_none() {
-                        let qdesc = D3D11_QUERY_DESC {
-                            Query: D3D11_QUERY_EVENT,
-                            MiscFlags: 0,
-                        };
-                        let mut q: Option<ID3D11Query> = None;
-                        if self.device.CreateQuery(&qdesc, Some(&mut q)).is_ok() {
-                            self.bridge_fence = q;
-                        }
-                    }
-                    if let Some(ref fence) = self.bridge_fence {
-                        self.context.End(fence);
-                        self.context.Flush();
-                        // AMD Polaris rejects KEYEDMUTEX on NV12, so this GPU event fence is the
-                        // ONLY synchronization barrier before AMF's independent D3D11Device reads
-                        // `bridge_tex`. Never break out early at 8ms (2K/4K VideoProcessorBlt +
-                        // CopyResource routinely takes 9-18ms behind DWM and breaking early hands
-                        // AMF a half-written NV12 surface, causing horizontal tearing).
-                        let start = std::time::Instant::now();
-                        let deadline = start + std::time::Duration::from_millis(60);
-                        let mut done: u32 = 0;
-                        let mut completed = false;
-                        while self
-                            .context
-                            .GetData(
-                                fence,
-                                Some((&mut done as *mut u32).cast()),
-                                std::mem::size_of::<u32>() as u32,
-                                0,
-                            )
-                            .is_err()
-                        {
-                            if std::time::Instant::now() >= deadline {
-                                tracing::warn!(
-                                    "AMD shared_bridge GPU fence timed out after 60ms ({}x{})",
-                                    self.dst_dims.0,
-                                    self.dst_dims.1
-                                );
-                                break;
-                            }
-                            if start.elapsed() < std::time::Duration::from_millis(2) {
-                                std::thread::yield_now();
-                            } else {
-                                std::thread::sleep(std::time::Duration::from_millis(1));
-                            }
-                        }
-                        if done != 0 {
-                            completed = true;
-                        }
-                        let _ = completed;
-                    } else {
-                        self.context.Flush();
-                    }
-                }
-                bridge_tex
-            }
+            // All hardware encoders (Direct NVENC, Direct AMD AMF, and MFT) run on this exact
+            // capture `ID3D11Device`, so WDDM executes `CopyResource -> VideoProcessorBlt -> Encode`
+            // in strict GPU hardware FIFO order with zero cross-device copies or CPU fence stalls.
+            self.context.Flush();
+            out_tex
         };
         self.last_output = Some(out_tex.clone());
         Ok(out_tex)
     }
 
     /// Reads a GPU-converted `NV12` texture back into a tightly packed CPU buffer (`w * h * 3 / 2`).
-    /// Only used on hybrid-GPU laptops when the display adapter has no local hardware H.264 MFT and
-    /// the encoder runs on a discrete GPU.
+    /// Used for Intel UMA NV12 MFT input (hardware-decompressing Gen12 VEBOX MMC via GPU CopyEngine)
+    /// and hybrid-GPU laptops where the encoder runs on a different adapter.
     pub fn read_nv12_to_cpu(&mut self, nv12_tex: &ID3D11Texture2D, dst: &mut Vec<u8>) -> Result<(), String> {
         let (w, h) = (self.dst_dims.0 as usize, self.dst_dims.1 as usize);
         let y_bytes = w * h;
@@ -583,20 +487,7 @@ impl D3d11VideoConverter {
                 .ok_or("NV12 staging surface missing")?;
             let dst_res: ID3D11Resource = staging.cast().map_err(|e| e.to_string())?;
             let src_res: ID3D11Resource = nv12_tex.cast().map_err(|e| e.to_string())?;
-            if let Ok(km) = nv12_tex.cast::<IDXGIKeyedMutex>() {
-                let hr = (Interface::vtable(&km).AcquireSync)(Interface::as_raw(&km), 0, 100);
-                if hr.0 != 0 {
-                    return Err(format!(
-                        "read_nv12_to_cpu KeyedMutex::AcquireSync(0, 100) failed: 0x{:08x}",
-                        hr.0 as u32
-                    ));
-                }
-                self.context.CopyResource(&dst_res, &src_res);
-                let _ = km.ReleaseSync(0);
-                self.context.Flush();
-            } else {
-                self.context.CopyResource(&dst_res, &src_res);
-            }
+            self.context.CopyResource(&dst_res, &src_res);
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
@@ -604,15 +495,20 @@ impl D3d11VideoConverter {
                 .map_err(|e| format!("Map(NV12 staging): {e}"))?;
             let pitch = mapped.RowPitch as usize;
             let base = mapped.pData as *const u8;
-
-            for row in 0..h {
-                let src_row = std::slice::from_raw_parts(base.add(row * pitch), w);
-                dst[row * w..(row + 1) * w].copy_from_slice(src_row);
-            }
             let uv_base = base.add(pitch * h);
-            for row in 0..(h / 2) {
-                let src_row = std::slice::from_raw_parts(uv_base.add(row * pitch), w);
-                dst[y_bytes + row * w..y_bytes + (row + 1) * w].copy_from_slice(src_row);
+
+            if pitch == w {
+                dst[..y_bytes].copy_from_slice(std::slice::from_raw_parts(base, y_bytes));
+                dst[y_bytes..].copy_from_slice(std::slice::from_raw_parts(uv_base, uv_bytes));
+            } else {
+                for row in 0..h {
+                    let src_row = std::slice::from_raw_parts(base.add(row * pitch), w);
+                    dst[row * w..(row + 1) * w].copy_from_slice(src_row);
+                }
+                for row in 0..(h / 2) {
+                    let src_row = std::slice::from_raw_parts(uv_base.add(row * pitch), w);
+                    dst[y_bytes + row * w..y_bytes + (row + 1) * w].copy_from_slice(src_row);
+                }
             }
 
             self.context.Unmap(&dst_res, 0);

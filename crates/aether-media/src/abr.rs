@@ -256,18 +256,16 @@ impl AbrController {
     ) {
         self.auto_fps = auto_fps;
         self.auto_bitrate = auto_bitrate;
-        let clamped_min_fps = min_fps.clamp(15, 120);
-        let clamped_max_fps = max_fps.clamp(clamped_min_fps, 144);
+        let clamped_min_fps = min_fps.clamp(15, if auto_fps { 60 } else { 120 });
+        // In `Auto` FPS mode, stabilize ceiling at 60 FPS across all network tiers (LAN & Relay)
+        // so 6W iGPUs (Intel N100 2.8K) and 4K dGPUs (RX 480) never thrash into 120 FPS L5.2
+        // overdrive; manual 90/120 FPS selections (`auto_fps == false`) remain unrestricted.
+        let effective_max_fps = if auto_fps { max_fps.min(60) } else { max_fps };
+        let clamped_max_fps = effective_max_fps.clamp(clamped_min_fps, 144);
         self.min_fps = clamped_min_fps;
         self.max_fps = clamped_max_fps;
         self.configured_max_fps = clamped_max_fps;
-        if auto_fps {
-            // Start at the negotiated ceiling so the encoder is opened once at the final frame
-            // rate instead of being reopened on every 30->60->90->120 ramp step.
-            self.current_fps = clamped_max_fps;
-        } else {
-            self.current_fps = clamped_max_fps;
-        }
+        self.current_fps = clamped_max_fps;
 
         let clamped_min_br = min_bitrate_kbps.clamp(1_500, 1_000_000);
         let clamped_max_br = max_bitrate_kbps.clamp(clamped_min_br, 1_000_000);
@@ -485,17 +483,22 @@ impl AbrController {
             && eff_qdelay_us < 8_000
             && loss_rate_permille <= 2
             && rtt_inflation_us < 5_000;
-        // Desktop idle-freeze guard: when actual send rate is <25% of target bitrate (e.g. reading
-        // static text at 100 kbps), freeze upward probing so ABR never blinds-ramps to 100 Mbps.
+        // Desktop idle-freeze guard: freeze upward probing when the screen is static, while
+        // allowing active 2K/4K VBR motion (>= 3.5 Mbps on low-RTT direct LAN, where partial-screen
+        // motion spends 4-12 Mbps out of a 40 Mbps cap) to smoothly climb to 80-100 Mbps.
         let recovery_floor = if is_low_rtt_direct {
             40_000u32.min(effective_max_bitrate)
         } else {
             15_000u32.min(effective_max_bitrate)
         };
         let idle_frozen = self.current_bitrate_kbps >= recovery_floor
-            && self
-                .fresh_sent_kbps(now)
-                .is_some_and(|sent| sent.saturating_mul(4) < self.current_bitrate_kbps);
+            && self.fresh_sent_kbps(now).is_some_and(|sent| {
+                if is_low_rtt_direct {
+                    sent < 3_500 && sent.saturating_mul(4) < self.current_bitrate_kbps
+                } else {
+                    sent.saturating_mul(4) < self.current_bitrate_kbps
+                }
+            });
 
         if severe_congestion || moderate_congestion {
             self.congested_streak = self.congested_streak.saturating_add(1);
@@ -510,7 +513,15 @@ impl AbrController {
             || (severe_congestion && self.congested_streak >= 2)
             || self.congested_streak >= 3;
 
-        let lan_floor_applies = is_low_rtt_direct && loss_rate_permille < 30;
+        // Soft 30 Mbps LAN floor protects against single-frame transient jitter, but releases
+        // automatically on real bandwidth bottlenecks (sustained queue delay >=25ms, RTT inflation
+        // >=20ms, loss >=2%, or >=6 consecutive congestion samples) so constrained Wi-Fi/LAN links
+        // smoothly lower bitrate to prioritize fluid 60 FPS over lag/drops.
+        let lan_floor_applies = is_low_rtt_direct
+            && loss_rate_permille < 20
+            && eff_qdelay_us < 25_000
+            && rtt_inflation_us < 20_000
+            && self.congested_streak < 6;
         let lan_floor_kbps = if lan_floor_applies {
             effective_max_bitrate
                 .min(30_000)
@@ -608,10 +619,10 @@ impl AbrController {
             0.35
         };
 
-        // 3. Auto or manual frame rate control
+        // 3. Auto or manual frame rate control (Auto always caps at 60 FPS across all tiers)
         let max_fps = if self.auto_fps {
             let mut path_fps_cap = if is_low_rtt_direct {
-                self.max_fps
+                self.max_fps.min(60)
             } else if baseline_rtt_us > 0 && baseline_rtt_us < 60_000 {
                 self.max_fps.min(60)
             } else {
@@ -843,7 +854,7 @@ mod tests {
         abr.set_auto_negotiation(true, true, 30, 120, 2_000, 1_000_000);
         let d = abr.on_path_sample(0, 1_000, 8_000, true);
         assert!(d.target_bitrate_kbps > 8_000);
-        assert_eq!(d.max_fps, 120);
+        assert_eq!(d.max_fps, 60);
     }
 
     #[test]
@@ -874,9 +885,9 @@ mod tests {
             "clean LAN should jump straight to >=25 Mbps instead of starving keyframes ({} kbps)",
             initial.target_bitrate_kbps
         );
-        assert!(
-            initial.max_fps > 60,
-            "clean 25 Mbps LAN should preserve high FPS cap ({} fps)",
+        assert_eq!(
+            initial.max_fps, 60,
+            "Auto mode on clean LAN must stabilize at 60 FPS ({} fps)",
             initial.max_fps
         );
 
@@ -1250,5 +1261,46 @@ mod tests {
             rd = relay_abr.on_path_sample_at(rt, 0, 1_000, 25_000, false);
         }
         assert!(rd.target_bitrate_kbps >= 15_000, "idle 0 kbps locked cap at {}", rd.target_bitrate_kbps);
+    }
+
+    #[test]
+    fn test_auto_4k_lan_ramps_to_100m_on_motion_and_drops_below_30m_on_bottleneck() {
+        let mut abr = AbrController::new(15_000, 30);
+        abr.set_auto_negotiation(true, true, 30, 120, 2_000, 1_000_000);
+        abr.set_network_tier(NetworkTier::Tier1Lan);
+        let mut t = Instant::now();
+
+        // 1. Clean LAN fast-starts to 40M @ 60 FPS (never 120 FPS in Auto).
+        let d0 = abr.on_path_sample_at(t, 0, 500, 2_000, true);
+        assert_eq!(d0.target_bitrate_kbps, 40_000);
+        assert_eq!(d0.max_fps, 60);
+
+        // 2. Active 4K window motion (spending 6-25 Mbps VBR) must smoothly ramp past 80M to 100M.
+        let mut d = d0;
+        for step in 0..8 {
+            t += Duration::from_millis(950);
+            abr.note_sent_rate_at(t, 6_000 + step * 3_000);
+            d = abr.on_path_sample_at(t, 0, 600, 2_200, true);
+        }
+        assert!(
+            d.target_bitrate_kbps >= 80_000,
+            "4K LAN motion stayed stuck at {} kbps instead of ramping to 80-100M",
+            d.target_bitrate_kbps
+        );
+        assert_eq!(d.max_fps, 60);
+
+        // 3. Real bandwidth bottleneck (12 Mbps constrained Wi-Fi with 35ms queue delay) must
+        //    release the 30M soft LAN floor and drop below 15M to keep playback smooth.
+        for _ in 0..10 {
+            t += Duration::from_millis(400);
+            abr.note_sent_rate_at(t, 12_000);
+            abr.note_delivery_rate_at(t, 12_000);
+            d = abr.on_path_sample_at(t, 25, 35_000, 40_000, true);
+        }
+        assert!(
+            d.target_bitrate_kbps < 15_000,
+            "constrained LAN stayed locked at {} kbps instead of prioritizing smoothness",
+            d.target_bitrate_kbps
+        );
     }
 }

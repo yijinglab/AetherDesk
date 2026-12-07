@@ -168,10 +168,13 @@ pub struct MfH264Encoder {
     provides_samples: bool,
     output_buffer_size: u32,
     need_input: u32,
+    pending_force_idr: bool,
     consecutive_stalls: u32,
     no_input_since: Option<Instant>,
     last_stall_at: Option<Instant>,
     frame_index: i64,
+    cpu_input_ring: [Option<(IMFSample, IMFMediaBuffer, u32)>; 6],
+    cpu_ring_cursor: usize,
     ready: VecDeque<(Vec<u8>, bool)>,
     parameter_sets: Vec<u8>,
     /// Profile and level the encoder actually signalled in its SPS (H.264 only). Requesting High
@@ -426,7 +429,7 @@ impl MfH264Encoder {
             (None, None, false)
         };
 
-        let max_hw_kbps = if codec == VideoCodec::Hevc { 60_000 } else { 80_000 };
+        let max_hw_kbps = 100_000;
         let bitrate_bps = (u64::from(bitrate_kbps.clamp(1_000, max_hw_kbps)) * 1_000)
             .min(u64::from(u32::MAX)) as u32;
         let max_bitrate_bps = mf_peak_bitrate_bps(bitrate_bps, codec == VideoCodec::Hevc);
@@ -477,6 +480,10 @@ impl MfH264Encoder {
         let mut set_ok = false;
         match codec {
             VideoCodec::H264 => {
+                // Request Level 5.2 (52) via MF_MT_MPEG2_LEVEL so High Profile MFTs are never
+                // capped at 62.5 Mbps (Level 4.1/4.2); fall back without explicit level if rejected.
+                const MF_MT_MPEG2_LEVEL_ATTR: GUID =
+                    GUID::from_u128(0x96f66574_11c5_4015_8666_bff516436da7);
                 for profile in [
                     eAVEncH264VProfile_High,
                     eAVEncH264VProfile_Main,
@@ -485,6 +492,12 @@ impl MfH264Encoder {
                     out_type
                         .SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)
                         .map_err(|e| hr_err("MF_MT_MPEG2_PROFILE", e))?;
+                    let _ = out_type.SetUINT32(&MF_MT_MPEG2_LEVEL_ATTR, 52);
+                    if transform.SetOutputType(0, &out_type, 0).is_ok() {
+                        set_ok = true;
+                        break;
+                    }
+                    let _ = out_type.DeleteItem(&MF_MT_MPEG2_LEVEL_ATTR);
                     if transform.SetOutputType(0, &out_type, 0).is_ok() {
                         set_ok = true;
                         break;
@@ -609,10 +622,13 @@ impl MfH264Encoder {
             provides_samples,
             output_buffer_size,
             need_input: 0,
+            pending_force_idr: true,
             consecutive_stalls: 0,
             no_input_since: None,
             last_stall_at: None,
             frame_index: 0,
+            cpu_input_ring: Default::default(),
+            cpu_ring_cursor: 0,
             ready: VecDeque::new(),
             parameter_sets: Vec::new(),
             stream_profile: None,
@@ -766,6 +782,10 @@ impl MfH264Encoder {
         self.d3d11_surfaces
     }
 
+    pub fn request_idr(&mut self) {
+        self.pending_force_idr = true;
+    }
+
     /// Updates the target FPS metadata without destroying or reopening the MFT.
     pub fn set_fps(&mut self, fps: u32) {
         self.fps = fps.max(1);
@@ -773,7 +793,7 @@ impl MfH264Encoder {
 
     /// Changes the target bitrate without re-creating the encoder (where the driver supports it).
     pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> bool {
-        let max_hw_kbps = if self.codec == VideoCodec::Hevc { 60_000 } else { 80_000 };
+        let max_hw_kbps = 100_000;
         let bitrate_bps = (u64::from(bitrate_kbps.clamp(1_000, max_hw_kbps)) * 1_000)
             .min(u64::from(u32::MAX)) as u32;
         let Some(api) = &self.codec_api else {
@@ -876,20 +896,51 @@ impl MfH264Encoder {
                 .and_then(|b2d| b2d.GetContiguousLength().ok())
                 .unwrap_or(fallback_len);
             let _ = buffer.SetCurrentLength(len);
-            self.submit_buffer(buffer, force_keyframe)
+            let sample = MFCreateSample().map_err(|e| hr_err("MFCreateSample", e))?;
+            sample
+                .AddBuffer(&buffer)
+                .map_err(|e| hr_err("AddBuffer", e))?;
+            self.submit_sample(sample, force_keyframe)
         }
     }
 
-    /// Encodes one tightly packed CPU NV12 frame (`width * height * 3 / 2` bytes).
+    /// Encodes one tightly packed CPU NV12 frame (`width * height * 3 / 2` bytes) using a 6-slot
+    /// pre-allocated `IMFMediaBuffer` ring to eliminate per-frame 7 MB `VirtualAlloc` page faults.
     pub fn encode_nv12(
         &mut self,
         nv12: &[u8],
         force_keyframe: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        self.pending_force_idr |= force_keyframe;
         unsafe {
             let len = u32::try_from(nv12.len()).map_err(|_| "frame too large".to_string())?;
-            let buffer =
-                MFCreateMemoryBuffer(len).map_err(|e| hr_err("MFCreateMemoryBuffer", e))?;
+            let need = len.max(1);
+            let slot_idx = self.cpu_ring_cursor % self.cpu_input_ring.len();
+            let need_alloc = match &self.cpu_input_ring[slot_idx] {
+                Some((_, _, cap)) => *cap < need,
+                None => true,
+            };
+            if need_alloc {
+                let buffer =
+                    MFCreateMemoryBuffer(need).map_err(|e| hr_err("MFCreateMemoryBuffer", e))?;
+                let sample = MFCreateSample().map_err(|e| hr_err("MFCreateSample", e))?;
+                sample
+                    .AddBuffer(&buffer)
+                    .map_err(|e| hr_err("AddBuffer", e))?;
+                self.cpu_input_ring[slot_idx] = Some((sample, buffer, need));
+            }
+            let (sample, buffer, _) = self.cpu_input_ring[slot_idx]
+                .as_ref()
+                .expect("CPU NV12 input ring slot initialized")
+                .clone();
+
+            // Wait for an explicit METransformNeedInput token BEFORE overwriting the ring slot
+            // or calling ProcessInput (Microsoft Async MFT spec: calling ProcessInput when
+            // need_input == 0 returns E_UNEXPECTED 0x8000FFFF).
+            if !self.wait_for_need_input()? {
+                return Ok(self.take_ready());
+            }
+
             let mut ptr: *mut u8 = std::ptr::null_mut();
             buffer
                 .Lock(&mut ptr, None, None)
@@ -899,27 +950,67 @@ impl MfH264Encoder {
             buffer
                 .SetCurrentLength(len)
                 .map_err(|e| hr_err("SetCurrentLength", e))?;
-            self.submit_buffer(buffer, force_keyframe)
+            self.cpu_ring_cursor = self.cpu_ring_cursor.wrapping_add(1);
+            self.submit_ready_sample(sample)
         }
     }
 
-    unsafe fn submit_buffer(
+    /// Pumps MFT events up to `NEED_INPUT_TIMEOUT` until `self.need_input > 0`.
+    /// Returns `Ok(false)` on transient backpressure instead of violating the Async MFT contract.
+    unsafe fn wait_for_need_input(&mut self) -> Result<bool, String> {
+        if self.pump_events(|enc| enc.need_input > 0, NEED_INPUT_TIMEOUT)? {
+            return Ok(true);
+        }
+        let _ = self.pump_events(|enc| !enc.ready.is_empty(), Duration::ZERO);
+        if !self.ready.is_empty() {
+            self.consecutive_stalls = 0;
+            self.no_input_since = None;
+            self.last_stall_at = None;
+            return Ok(false);
+        }
+        let now = Instant::now();
+        if self
+            .last_stall_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) > Duration::from_millis(500))
+        {
+            self.consecutive_stalls = 0;
+            self.no_input_since = None;
+        }
+        self.last_stall_at = Some(now);
+        self.consecutive_stalls = self.consecutive_stalls.saturating_add(1);
+        let since = *self.no_input_since.get_or_insert(now);
+        if self.consecutive_stalls >= 45 && since.elapsed() >= Duration::from_millis(3_000) {
+            return Err(format!(
+                "{}: hardware encoder stalled waiting for METransformNeedInput ({} stalls / >3000ms)",
+                self.name, self.consecutive_stalls
+            ));
+        }
+        Ok(false)
+    }
+
+    unsafe fn submit_sample(
         &mut self,
-        buffer: IMFMediaBuffer,
+        sample: IMFSample,
         force_keyframe: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
-        if force_keyframe {
+        self.pending_force_idr |= force_keyframe;
+        if !self.wait_for_need_input()? {
+            return Ok(self.take_ready());
+        }
+        self.submit_ready_sample(sample)
+    }
+
+    unsafe fn submit_ready_sample(
+        &mut self,
+        sample: IMFSample,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        let tag_idr = self.pending_force_idr;
+        if tag_idr {
             if let Some(api) = &self.codec_api {
                 let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
             }
         }
 
-        let _ = self.pump_events(|enc| enc.need_input > 0, NEED_INPUT_TIMEOUT)?;
-
-        let sample = MFCreateSample().map_err(|e| hr_err("MFCreateSample", e))?;
-        sample
-            .AddBuffer(&buffer)
-            .map_err(|e| hr_err("AddBuffer", e))?;
         let duration = 10_000_000i64 / i64::from(self.fps);
         let _ = sample.SetSampleTime(self.frame_index * duration);
         let _ = sample.SetSampleDuration(duration);
@@ -927,40 +1018,17 @@ impl MfH264Encoder {
         match self.transform.ProcessInput(0, &sample, 0) {
             Ok(()) => {
                 self.need_input = self.need_input.saturating_sub(1);
+                if tag_idr {
+                    self.pending_force_idr = false;
+                }
                 self.consecutive_stalls = 0;
                 self.no_input_since = None;
                 self.last_stall_at = None;
             }
             Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                // Non-fatal backpressure on async MFT (OpenUU pattern): drain outputs first and
-                // only treat as a true hardware stall if the MFT refuses input AND produces 0
-                // frames for >= 30 consecutive attempts over >= 5 seconds.
                 self.need_input = 0;
                 let _ = self.pump_events(|enc| !enc.ready.is_empty(), OUTPUT_TIMEOUT);
-                if let Some(pkt) = self.take_ready() {
-                    self.consecutive_stalls = 0;
-                    self.no_input_since = None;
-                    self.last_stall_at = None;
-                    return Ok(Some(pkt));
-                }
-                let now = Instant::now();
-                if self
-                    .last_stall_at
-                    .is_some_and(|prev| now.saturating_duration_since(prev) > Duration::from_millis(500))
-                {
-                    self.consecutive_stalls = 0;
-                    self.no_input_since = None;
-                }
-                self.last_stall_at = Some(now);
-                self.consecutive_stalls = self.consecutive_stalls.saturating_add(1);
-                let since = *self.no_input_since.get_or_insert(now);
-                if self.consecutive_stalls >= 30 && since.elapsed() >= Duration::from_millis(5_000) {
-                    return Err(format!(
-                        "{}: hardware encoder stalled (MF_E_NOTACCEPTING, {} stalls / >5000ms)",
-                        self.name, self.consecutive_stalls
-                    ));
-                }
-                return Ok(None);
+                return Ok(self.take_ready());
             }
             Err(e) => return Err(hr_err("ProcessInput", e)),
         }
@@ -1025,10 +1093,6 @@ impl MfH264Encoder {
     }
 
     unsafe fn collect_output(&mut self) -> Result<(), String> {
-        self.collect_output_inner(true)
-    }
-
-    unsafe fn collect_output_inner(&mut self, allow_stream_change_retry: bool) -> Result<(), String> {
         let own_sample = if self.provides_samples {
             None
         } else {
@@ -1067,14 +1131,19 @@ impl MfH264Encoder {
                 self.transform
                     .SetOutputType(0, &new_type, 0)
                     .map_err(|e| hr_err("SetOutputType after stream change", e))?;
-                self.load_sequence_header();
-                // Async MFTs do not re-emit METransformHaveOutput for the sample that triggered
-                // STREAM_CHANGE; immediately retry ProcessOutput once to drain it.
-                if allow_stream_change_retry {
-                    self.collect_output_inner(false)
-                } else {
-                    Ok(())
+                if let Ok(info) = self.transform.GetOutputStreamInfo(0) {
+                    let provides_flags = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                        | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                        as u32;
+                    self.provides_samples = (info.dwFlags & provides_flags) != 0;
+                    self.output_buffer_size = info.cbSize.max(self.width * self.height * 3 / 2);
                 }
+                self.load_sequence_header();
+                // Microsoft Async MFT contract: NEVER call ProcessOutput a second time without
+                // consuming a new METransformHaveOutput event from IMFMediaEventGenerator::GetEvent
+                // (doing so causes Intel QSV MFT to fail with E_UNEXPECTED 0x8000FFFF). Return Ok(())
+                // so `pump_events` immediately drains the queued METransformHaveOutput event.
+                Ok(())
             }
             Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(()),
             Err(err) => Err(hr_err("ProcessOutput", err)),
