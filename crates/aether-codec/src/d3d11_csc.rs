@@ -496,8 +496,15 @@ impl D3d11VideoConverter {
                     if let Some(ref fence) = self.bridge_fence {
                         self.context.End(fence);
                         self.context.Flush();
-                        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(8);
+                        // AMD Polaris rejects KEYEDMUTEX on NV12, so this GPU event fence is the
+                        // ONLY synchronization barrier before AMF's independent D3D11Device reads
+                        // `bridge_tex`. Never break out early at 8ms (2K/4K VideoProcessorBlt +
+                        // CopyResource routinely takes 9-18ms behind DWM and breaking early hands
+                        // AMF a half-written NV12 surface, causing horizontal tearing).
+                        let start = std::time::Instant::now();
+                        let deadline = start + std::time::Duration::from_millis(60);
                         let mut done: u32 = 0;
+                        let mut completed = false;
                         while self
                             .context
                             .GetData(
@@ -509,10 +516,23 @@ impl D3d11VideoConverter {
                             .is_err()
                         {
                             if std::time::Instant::now() >= deadline {
+                                tracing::warn!(
+                                    "AMD shared_bridge GPU fence timed out after 60ms ({}x{})",
+                                    self.dst_dims.0,
+                                    self.dst_dims.1
+                                );
                                 break;
                             }
-                            std::thread::yield_now();
+                            if start.elapsed() < std::time::Duration::from_millis(2) {
+                                std::thread::yield_now();
+                            } else {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
                         }
+                        if done != 0 {
+                            completed = true;
+                        }
+                        let _ = completed;
                     } else {
                         self.context.Flush();
                     }
