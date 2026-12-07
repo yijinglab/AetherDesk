@@ -61,11 +61,11 @@ use windows::{
     },
 };
 
-/// How long to wait for the MFT to ask for the next input frame before dropping a frame.
-const NEED_INPUT_TIMEOUT: Duration = Duration::from_millis(20);
-/// How long to wait for the encoded output of a frame just submitted. Kept at 12 ms so an async
-/// MFT never blocks the LAN encode loop for 40 ms while giving Intel QSV 2.8K IDR headroom.
-const OUTPUT_TIMEOUT: Duration = Duration::from_millis(12);
+/// How long to wait for the MFT to ask for the next input frame before probing ProcessInput.
+const NEED_INPUT_TIMEOUT: Duration = Duration::from_millis(25);
+/// How long to wait for the encoded output of a frame just submitted (25ms gives Intel QSV
+/// 2880x1920 IDR frames headroom to complete without backlogging the next frame).
+const OUTPUT_TIMEOUT: Duration = Duration::from_millis(25);
 
 fn compute_vbv_bytes(width: u32, height: u32, bitrate_bps: u32, fps: u32) -> u32 {
     let rc_fps = u64::from(fps.clamp(15, 60));
@@ -215,18 +215,17 @@ impl MfH264Encoder {
 
             let mut errors = Vec::new();
 
-            // 1. Same-adapter D3D11 zero-copy hardware MFT path (Intel H.264 QSV uses zero-copy
-            //    with D3D11_BIND_VIDEO_ENCODER + 16px alignment; opt out via AETHER_INTEL_MFT_CPU_NV12=1).
-            let force_intel_cpu_nv12 = std::env::var("AETHER_INTEL_MFT_CPU_NV12")
+            // 1. Same-adapter hardware MFT path.
+            // On Intel iGPU (UMA), `MFCreateDXGISurfaceBuffer` with Intel QSV MFT triggers
+            // Media Compression / Y-tile RowPitch misalignment (purple/green scanline corruption
+            // and 300ms+ stalls). Match OpenUU's proven path: bind the exact same-LUID Intel QSV
+            // hardware MFT with GPU CSC -> tightly-packed UMA NV12 (`MFCreateMemoryBuffer`,
+            // `pitch == width`) unless `AETHER_INTEL_MFT_D3D11=1` is explicitly set.
+            let allow_intel_d3d11 = std::env::var("AETHER_INTEL_MFT_D3D11")
                 .ok()
                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
             if let Some((device, luid)) = d3d11 {
-                let is_intel = is_intel_d3d11_device(device);
-                let use_d3d_surfaces = if is_intel {
-                    codec == VideoCodec::H264 && !force_intel_cpu_nv12
-                } else {
-                    true
-                };
+                let use_d3d_surfaces = !is_intel_d3d11_device(device) || allow_intel_d3d11;
                 let d3d_binding = if use_d3d_surfaces {
                     match Self::create_device_manager(device) {
                         Ok(mgr) => Some((device.clone(), mgr)),
@@ -522,6 +521,9 @@ impl MfH264Encoder {
                 let _ = avail.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height));
                 let _ = avail.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps.max(1), 1));
                 let _ = avail.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
+                if !d3d11_surfaces {
+                    let _ = avail.SetUINT32(&MF_MT_DEFAULT_STRIDE, width);
+                }
                 let _ = avail.SetUINT32(&MF_MT_YUV_MATRIX, matrix);
                 let _ = avail.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
                 if transform.SetInputType(0, &avail, 0).is_ok() {
@@ -912,29 +914,7 @@ impl MfH264Encoder {
             }
         }
 
-        if !self.pump_events(|enc| enc.need_input > 0, NEED_INPUT_TIMEOUT)? {
-            let now = Instant::now();
-            if self
-                .last_stall_at
-                .is_some_and(|prev| now.saturating_duration_since(prev) > Duration::from_millis(250))
-            {
-                self.consecutive_stalls = 0;
-                self.no_input_since = None;
-            }
-            self.last_stall_at = Some(now);
-            self.consecutive_stalls = self.consecutive_stalls.saturating_add(1);
-            let since = *self.no_input_since.get_or_insert(now);
-            if self.consecutive_stalls >= 15 && since.elapsed() >= Duration::from_millis(1_500) {
-                return Err(format!(
-                    "{}: hardware encoder stalled waiting for METransformNeedInput ({} stalls / >1500ms)",
-                    self.name, self.consecutive_stalls
-                ));
-            }
-            return Ok(self.take_ready());
-        }
-        self.consecutive_stalls = 0;
-        self.no_input_since = None;
-        self.last_stall_at = None;
+        let _ = self.pump_events(|enc| enc.need_input > 0, NEED_INPUT_TIMEOUT)?;
 
         let sample = MFCreateSample().map_err(|e| hr_err("MFCreateSample", e))?;
         sample
@@ -947,12 +927,40 @@ impl MfH264Encoder {
         match self.transform.ProcessInput(0, &sample, 0) {
             Ok(()) => {
                 self.need_input = self.need_input.saturating_sub(1);
+                self.consecutive_stalls = 0;
+                self.no_input_since = None;
+                self.last_stall_at = None;
             }
             Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                // Non-fatal backpressure on async MFT: drain outputs instead of falling back to OpenH264.
+                // Non-fatal backpressure on async MFT (OpenUU pattern): drain outputs first and
+                // only treat as a true hardware stall if the MFT refuses input AND produces 0
+                // frames for >= 30 consecutive attempts over >= 5 seconds.
                 self.need_input = 0;
                 let _ = self.pump_events(|enc| !enc.ready.is_empty(), OUTPUT_TIMEOUT);
-                return Ok(self.take_ready());
+                if let Some(pkt) = self.take_ready() {
+                    self.consecutive_stalls = 0;
+                    self.no_input_since = None;
+                    self.last_stall_at = None;
+                    return Ok(Some(pkt));
+                }
+                let now = Instant::now();
+                if self
+                    .last_stall_at
+                    .is_some_and(|prev| now.saturating_duration_since(prev) > Duration::from_millis(500))
+                {
+                    self.consecutive_stalls = 0;
+                    self.no_input_since = None;
+                }
+                self.last_stall_at = Some(now);
+                self.consecutive_stalls = self.consecutive_stalls.saturating_add(1);
+                let since = *self.no_input_since.get_or_insert(now);
+                if self.consecutive_stalls >= 30 && since.elapsed() >= Duration::from_millis(5_000) {
+                    return Err(format!(
+                        "{}: hardware encoder stalled (MF_E_NOTACCEPTING, {} stalls / >5000ms)",
+                        self.name, self.consecutive_stalls
+                    ));
+                }
+                return Ok(None);
             }
             Err(e) => return Err(hr_err("ProcessInput", e)),
         }
@@ -1111,6 +1119,9 @@ impl MfH264Encoder {
             with_sets.extend_from_slice(&bytes);
             bytes = with_sets;
         }
+        self.consecutive_stalls = 0;
+        self.no_input_since = None;
+        self.last_stall_at = None;
         self.ready.push_back((bytes, keyframe));
         Ok(())
     }

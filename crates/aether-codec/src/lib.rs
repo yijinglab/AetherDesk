@@ -1032,6 +1032,12 @@ impl ScreenEncoder {
             }
         }
 
+        // Use the exact macroblock-aligned dimensions allocated by D3d11VideoConverter so
+        // NV12 surface/buffer sizes always match the hardware encoder's MediaType.
+        let (enc_w, enc_h) = self
+            .gpu_csc
+            .as_ref()
+            .map_or((enc_w, enc_h), |c| c.dst_dims());
         let dev_key = input.device.as_raw() as usize;
         let mut used_codec = if self.hevc_requested && !self.hevc_failed {
             VideoCodec::Hevc
@@ -1530,8 +1536,9 @@ impl ScreenEncoder {
                         Ok(Some((bitstream, is_keyframe))) => {
                             self.idr_submitted_since_drop |= force_idr;
                             self.last_d3d11_surface = Some(nv12_tex.clone());
+                            let (out_w, out_h) = self.h264_dims;
                             if let Some(pkt) =
-                                self.filter_hw_output(bitstream, is_keyframe, enc_w, enc_h, true)
+                                self.filter_hw_output(bitstream, is_keyframe, out_w, out_h, true)
                             {
                                 return Ok(Some(pkt));
                             }

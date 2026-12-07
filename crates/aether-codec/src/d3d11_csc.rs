@@ -45,7 +45,6 @@ use windows::{
 /// `VideoProcessorBlt`, while avoiding unnecessary upfront UMA memory allocation.
 const NV12_POOL_LEN: usize = 8;
 const AMD_PCI_VENDOR_ID: u32 = 0x1002;
-const INTEL_PCI_VENDOR_ID: u32 = 0x8086;
 
 /// Captured desktop VRAM texture plus the multithread-protected D3D11 device on the same adapter.
 #[derive(Clone, Debug)]
@@ -267,6 +266,10 @@ impl D3d11VideoConverter {
         self.last_output.clone()
     }
 
+    pub fn dst_dims(&self) -> (u32, u32) {
+        self.dst_dims
+    }
+
     pub fn matches(
         &self,
         device: &ID3D11Device,
@@ -292,16 +295,13 @@ impl D3d11VideoConverter {
         height: u32,
         vendor_id: u32,
     ) -> Result<(ID3D11Texture2D, ID3D11VideoProcessorOutputView), String> {
-        // Intel QSV zero-copy MFT requires `RENDER_TARGET | VIDEO_ENCODER` (on some Intel WDDM
-        // drivers `VIDEO_ENCODER | SHADER_RESOURCE` is mutually exclusive, and missing
-        // `VIDEO_ENCODER` triggers E_INVALIDARG / fallback to OpenH264). NVIDIA/AMD prefer `rt_sr`.
+        // Always prefer `RENDER_TARGET | SHADER_RESOURCE` (uncompressed standard NV12 layout);
+        // `VIDEO_ENCODER` surfaces on Intel Gen11+/Xe enable Media Compression (MMC) tiling that
+        // causes purple/green horizontal scanline corruption and 300ms+ MFT stalls.
+        let _ = vendor_id;
         let rt_sr = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
         let rt_ve = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32;
-        let bind_candidates = if vendor_id == INTEL_PCI_VENDOR_ID {
-            [rt_ve, rt_sr, D3D11_BIND_RENDER_TARGET.0 as u32]
-        } else {
-            [rt_sr, rt_ve, D3D11_BIND_RENDER_TARGET.0 as u32]
-        };
+        let bind_candidates = [rt_sr, rt_ve, D3D11_BIND_RENDER_TARGET.0 as u32];
 
         let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
