@@ -999,6 +999,29 @@ impl ScreenEncoder {
             return false;
         }
 
+        // Intel iGPU (0x8086): bypass D3D11VideoProcessor NV12 conversion (which produces
+        // magenta/green Y/UV plane corruption on Intel Iris/UHD drivers even with staging
+        // readback) and fall through to single-plane BGRA -> deterministic Rust NV12 ->
+        // Intel Hardware H.264 MFT (opt back in via `AETHER_INTEL_GPU_CSC=1`).
+        let allow_intel_gpu_csc = std::env::var("AETHER_INTEL_GPU_CSC")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+        if !allow_intel_gpu_csc {
+            let is_intel = unsafe {
+                use windows::core::Interface;
+                input
+                    .device
+                    .cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()
+                    .ok()
+                    .and_then(|d| d.GetAdapter().ok())
+                    .and_then(|a| a.GetDesc().ok())
+                    .is_some_and(|desc| desc.VendorId == 0x8086)
+            };
+            if is_intel {
+                return false;
+            }
+        }
+
         let csc_matches = self.gpu_csc.as_ref().is_some_and(|c| {
             c.matches(
                 &input.device,
@@ -1284,7 +1307,12 @@ impl ScreenEncoder {
             return true;
         }
         self.hw = None;
-        let mut used_codec = if self.hevc_requested && !self.hevc_failed {
+        // In CPU NV12 MFT mode (Intel iGPU path), default to battle-tested H.264 QSV MFT
+        // to avoid Intel H.265 MFT chroma bugs (opt in via `AETHER_ALLOW_INTEL_HEVC=1`).
+        let allow_cpu_hevc = std::env::var("AETHER_ALLOW_INTEL_HEVC")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+        let mut used_codec = if self.hevc_requested && !self.hevc_failed && allow_cpu_hevc {
             VideoCodec::Hevc
         } else {
             VideoCodec::H264

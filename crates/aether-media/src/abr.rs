@@ -487,7 +487,11 @@ impl AbrController {
             && rtt_inflation_us < 5_000;
         // Desktop idle-freeze guard: when actual send rate is <25% of target bitrate (e.g. reading
         // static text at 100 kbps), freeze upward probing so ABR never blinds-ramps to 100 Mbps.
-        let recovery_floor = 15_000u32.min(effective_max_bitrate);
+        let recovery_floor = if is_low_rtt_direct {
+            40_000u32.min(effective_max_bitrate)
+        } else {
+            15_000u32.min(effective_max_bitrate)
+        };
         let idle_frozen = self.current_bitrate_kbps >= recovery_floor
             && self
                 .fresh_sent_kbps(now)
@@ -509,7 +513,7 @@ impl AbrController {
         let lan_floor_applies = is_low_rtt_direct && loss_rate_permille < 30;
         let lan_floor_kbps = if lan_floor_applies {
             effective_max_bitrate
-                .min(15_000)
+                .min(30_000)
                 .max(self.min_bitrate_kbps)
         } else {
             self.min_bitrate_kbps
@@ -550,11 +554,11 @@ impl AbrController {
             && clean_link
             && self.auto_bitrate
             && self.last_backoff_at.is_none()
-            && self.current_bitrate_kbps < effective_max_bitrate.min(25_000)
+            && self.current_bitrate_kbps < effective_max_bitrate.min(40_000)
         {
-            // Fast-start clean LAN sessions at 25 Mbps so the opening keyframes and 60fps desktop
-            // never starve into blockiness during the first few seconds.
-            self.current_bitrate_kbps = effective_max_bitrate.min(25_000);
+            // Fast-start clean LAN sessions at 40 Mbps so 4K opening keyframes and scrolling text
+            // on AMD/NVIDIA never starve into macroblocks.
+            self.current_bitrate_kbps = effective_max_bitrate.min(40_000);
             self.last_ramp_at = Some(now);
         } else if severe_congestion {
             if can_backoff && backoff_confirmed {
@@ -884,8 +888,8 @@ mod tests {
             after_backlog = abr.on_path_sample(0, 1_000, 2_000, true);
         }
         assert!(
-            after_backlog.target_bitrate_kbps >= 15_000,
-            "clean-loss LAN must hold >=15 Mbps floor ({} kbps)",
+            after_backlog.target_bitrate_kbps >= 30_000,
+            "clean-loss LAN must hold >=30 Mbps floor ({} kbps)",
             after_backlog.target_bitrate_kbps
         );
         if after_backlog.target_bitrate_kbps < 25_000 {
@@ -1219,15 +1223,15 @@ mod tests {
         abr.set_network_tier(NetworkTier::Tier1Lan);
         let mut t = Instant::now();
         let d0 = abr.on_path_sample_at(t, 0, 1_000, 4_000, true);
-        // Clean LAN fast-starts at 25 Mbps, then idle 0 kbps must freeze at 25 Mbps (never 100M/1000M).
-        assert_eq!(d0.target_bitrate_kbps, 25_000);
+        // Clean LAN fast-starts at 40 Mbps, then idle 0 kbps must freeze at 40 Mbps (never 100M/1000M).
+        assert_eq!(d0.target_bitrate_kbps, 40_000);
         let mut d = d0;
         for _ in 0..20 {
             t += Duration::from_secs(2);
             abr.note_sent_rate_at(t, 0);
             d = abr.on_path_sample_at(t, 0, 1_000, 4_000, true);
         }
-        assert_eq!(d.target_bitrate_kbps, 25_000, "idle LAN ramped blindly to {}", d.target_bitrate_kbps);
+        assert_eq!(d.target_bitrate_kbps, 40_000, "idle LAN ramped blindly to {}", d.target_bitrate_kbps);
 
         // Meanwhile, if a relay session drops to ~2 Mbps and goes idle (0 kbps), it MUST still recover to >=15 Mbps.
         let mut relay_abr = AbrController::new(2_000, 60);
