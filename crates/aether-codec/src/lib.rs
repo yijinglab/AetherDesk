@@ -245,6 +245,10 @@ impl HwEncoder {
         matches!(self, Self::Vpl(_))
     }
 
+    fn is_polaris(&self) -> bool {
+        matches!(self, Self::Amf(a) if a.is_polaris())
+    }
+
     fn uses_d3d11_surfaces(&self) -> bool {
         match self {
             Self::Nvenc(_) | Self::Amf(_) | Self::Vpl(_) => true,
@@ -975,6 +979,23 @@ impl ScreenEncoder {
         &self.backend
     }
 
+    /// Active encoded stream dimensions `(width, height)`, or `(0, 0)` before the first frame.
+    pub fn encoded_dims(&self) -> (u32, u32) {
+        self.h264_dims
+    }
+
+    /// True when the active hardware encoder is an AMD Polaris VCE 3.4 GPU (RX 400/500 series).
+    pub fn is_polaris_hw(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            return self.hw.as_ref().is_some_and(HwEncoder::is_polaris);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
     /// Like [`Self::backend_name`], plus the H.264 profile/level the hardware encoder actually
     /// produced (read from its own SPS) once it has emitted a frame, e.g. `... | High L4.0`.
     ///
@@ -1063,7 +1084,18 @@ impl ScreenEncoder {
         }
 
         let dev_key_probe = input.device.as_raw() as usize;
-        let preserve_exact_dims = vpl_allowed() && self.vpl_failed_device_key != Some(dev_key_probe);
+        let is_intel_adapter = unsafe {
+            input
+                .device
+                .cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()
+                .ok()
+                .and_then(|d| d.GetAdapter().ok())
+                .and_then(|a| a.GetDesc().ok())
+                .is_some_and(|desc| desc.VendorId == 0x8086)
+        };
+        let preserve_exact_dims = is_intel_adapter
+            && vpl_allowed()
+            && self.vpl_failed_device_key != Some(dev_key_probe);
         let csc_matches = self.gpu_csc.as_ref().is_some_and(|c| {
             c.matches(
                 &input.device,

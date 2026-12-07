@@ -29,11 +29,11 @@ use std::{
 /// Standing-queue drain: when a frame's send->ACK time exceeds its 30 s floor by more than
 /// DRAIN_ENTER_US, stop sending new frames until the frames already in flight are acknowledged
 /// (the queue is then empty), and resume once the excess is below DRAIN_EXIT_US.
-const DRAIN_ENTER_US: u32 = 85_000;
-const DRAIN_EXIT_US: u32 = 35_000;
+const DRAIN_ENTER_US: u32 = 120_000;
+const DRAIN_EXIT_US: u32 = 40_000;
 /// Host-measured ACK delay above this counts as congestion even if the viewer-side delay estimate
-/// missed it. High on purpose: keyframe serialization and decode jitter stay well below it.
-const HOST_QUEUE_BACKSTOP_US: u32 = 60_000;
+/// missed it. High on purpose: 4K keyframe serialization and decode jitter stay well below it.
+const HOST_QUEUE_BACKSTOP_US: u32 = 95_000;
 /// Stall recovery is derived from the measured send->ACK round trip (3x, clamped 60..400ms) so
 /// low-RTT links recover in ~60ms instead of waiting a fixed 800ms.
 /// Disabled (0): AMF/NVENC ULL hardware encoders have zero reorder delay, so firing synthetic
@@ -41,11 +41,11 @@ const HOST_QUEUE_BACKSTOP_US: u32 = 60_000;
 /// and emits Skip-MB P-frames that cannot clear scroll artifacts.
 const IDLE_TAIL_FLUSH_FRAMES: u8 = 0;
 /// Minimum consecutive live frames (<=150 ms apart) to qualify as a real motion burst
-/// (prevents blinking cursors or taskbar clock ticks from triggering idle refreshes).
-const MOTION_BURST_MIN_FRAMES: u32 = 5;
-/// Wait time after a real motion burst completely stops before emitting one clean settle IDR
-/// (matches v0.2.59's crisp post-scroll quality while keeping idle bandwidth at 0 kbps).
-const MOTION_BURST_IDLE_REFRESH_DELAY: Duration = Duration::from_millis(250);
+/// (prevents blinking cursors, hover highlights, or short clicks from triggering settle refreshes).
+const MOTION_BURST_MIN_FRAMES: u32 = 8;
+/// Wait time after a real motion burst completely stops before emitting one crisp low-QP settle
+/// P-frame (snaps static text to QP 24-25 without 4K IDR bursts, then drops to 0 fps / 0 kbps).
+const MOTION_BURST_IDLE_REFRESH_DELAY: Duration = Duration::from_millis(350);
 
 /// Registers the current thread with MMCSS (`Games` task) so capture/encode threads keep their
 /// scheduling quantum when a fullscreen game saturates the CPU/GPU. Reverts on drop.
@@ -111,6 +111,8 @@ struct SharedEncoderState {
     pending_vdd_dpi: Option<u16>,
     /// Active 5-tier network path class driving ABR ceilings, BDP frame pacing & IDR boost.
     active_tier: NetworkTier,
+    /// True when automatic FPS negotiation is active (`false` = user picked manual 30/60/90/120 FPS).
+    auto_fps: bool,
     /// True when ABR automatic bitrate is active (`false` = manual fixed Mbps).
     auto_bitrate: bool,
     /// `false` = OfficeSharp (default: lock native/requested resolution, never invoke DRS);
@@ -187,6 +189,7 @@ pub async fn serve_authenticated_peer(
         pending_vdd_mode: None,
         pending_vdd_dpi: None,
         active_tier: NetworkTier::Tier5PublicRelay,
+        auto_fps: true,
         auto_bitrate: true,
         fluid_motion: false,
     }));
@@ -522,6 +525,7 @@ pub async fn serve_authenticated_peer(
                     guard.decision.target_bitrate_kbps = target_bitrate_kbps;
                     guard.decision.max_fps = max_fps;
                     guard.yuv444 = yuv444;
+                    guard.auto_fps = false;
                     guard.auto_bitrate = false;
                     guard.force_keyframe = true;
                 }
@@ -555,6 +559,7 @@ pub async fn serve_authenticated_peer(
                     } else {
                         max_bitrate_kbps
                     };
+                    guard.auto_fps = auto_fps;
                     guard.auto_bitrate = auto_bitrate;
                     guard.force_keyframe = true;
                 }
@@ -1159,6 +1164,7 @@ pub async fn serve_authenticated_peer(
                 *rect_cap.lock() = Some(cur_rect);
             }
 
+            let has_cursor_tick = tick.cursor.is_some();
             if let Some(cur) = tick.cursor {
                 let (mon_w, mon_h) = capturer.dimensions();
                 let nx = i32::from(normalize_cursor_coord(cur.x, mon_w));
@@ -1225,6 +1231,10 @@ pub async fn serve_authenticated_peer(
                     reacquire_settle_until = None;
                 }
                 slot_producer.store(desktop);
+            } else if has_cursor_tick {
+                // Coalesce 1000Hz gaming-mouse cursor-only DXGI wakes to ~400-500Hz so cursor
+                // movement stays instant without hammering shared `ID3D11Device` locks during 4K encode.
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
         stop_cap.store(true, Ordering::Relaxed);
@@ -1283,6 +1293,9 @@ pub async fn serve_authenticated_peer(
             let mut host_dump = aether_codec::dump::BitstreamDump::from_env("host");
             let mut host_pipeline_ewma_us: u32 = 0;
             let mut udp_fp_was_active = false;
+            let mut hw_slow_4k_latched = false;
+            let mut hw_slow_2k_latched = false;
+            let mut held_async_encoded: Option<aether_codec::EncodedVideoFrame> = None;
 
             // Live values for the HUD label (plain atomics: this closure is called from places where
             // the shared-state lock may already be held).
@@ -1334,13 +1347,56 @@ pub async fn serve_authenticated_peer(
                 let state_snap = *shared_cfg.lock();
                 hud_target_kbps.store(state_snap.decision.target_bitrate_kbps, Ordering::Relaxed);
                 hud_queue_ms.store(state_snap.ack_queue_us / 1000, Ordering::Relaxed);
+                if encode_latency_ewma_us > 14_500 {
+                    hw_slow_4k_latched = true;
+                } else if encode_latency_ewma_us > 0 && encode_latency_ewma_us < 10_500 {
+                    hw_slow_4k_latched = false;
+                }
+                if encode_latency_ewma_us > 20_000 {
+                    hw_slow_2k_latched = true;
+                } else if encode_latency_ewma_us > 0 && encode_latency_ewma_us < 13_000 {
+                    hw_slow_2k_latched = false;
+                }
+                let active_enc_w = {
+                    let (ew, _) = encoder.encoded_dims();
+                    if ew > 0 {
+                        ew
+                    } else {
+                        init_w.min(state_snap.max_output.0)
+                    }
+                };
+                let is_relay_tier = matches!(
+                    state_snap.active_tier,
+                    NetworkTier::Tier4XdpRelay | NetworkTier::Tier5PublicRelay
+                );
+                // Resolution & hardware-aware Auto FPS pacing (UU-style):
+                // - 4K (`>= 3200` width): lock a steady, zero-stall 30 FPS on Relay links, AMD
+                //   Polaris VCE 3.4 GPUs, or whenever GPU encode EWMA exceeds 14.5 ms (2x bits per
+                //   frame and zero DWM/VCE starvation); allow 60 FPS on fast (<10.5 ms) direct LAN GPUs.
+                // - 2K / 1080p (`< 3200` width): run full 60 FPS across both LAN and Relay unless
+                //   hardware encode EWMA exceeds 20 ms.
+                // - Manual FPS (`!auto_fps`): always honor the user's explicit 30/60/90/120 selection.
+                let effective_fps = if !state_snap.auto_fps {
+                    state_snap.decision.max_fps
+                } else if active_enc_w >= 3200
+                    && (is_relay_tier || encoder.is_polaris_hw() || hw_slow_4k_latched)
+                {
+                    state_snap.decision.max_fps.min(30)
+                } else if active_enc_w < 3200 && hw_slow_2k_latched {
+                    state_snap.decision.max_fps.min(30)
+                } else {
+                    state_snap.decision.max_fps
+                };
                 let min_interval = Duration::from_micros(
-                    1_000_000 / u64::from(state_snap.decision.max_fps.max(15)),
+                    1_000_000 / u64::from(effective_fps.max(15)),
                 );
                 // Always check for already-encoded async hardware output BEFORE sleeping on
-                // `next_due` so pipelined frames from AMF/NVENC/QSV are sent immediately.
-                let mut pre_encoded = encoder.poll_pending_encoded().ok().flatten();
-                if pre_encoded.is_none() && frame_seq > 1 {
+                // `next_due`, and preserve it across `in_flight` / `queue_budget` waits so an
+                // already-encoded P-frame is never silently discarded on `continue`.
+                if held_async_encoded.is_none() {
+                    held_async_encoded = encoder.poll_pending_encoded().ok().flatten();
+                }
+                if held_async_encoded.is_none() && frame_seq > 1 {
                     let now = Instant::now();
                     // Allow a 1/8-frame early margin so a DXGI frame that arrives slightly ahead
                     // of the deadline is not pushed a whole interval later.
@@ -1392,10 +1448,13 @@ pub async fn serve_authenticated_peer(
                 }
                 let tier_cap = state_snap.active_tier.max_inflight_frames();
                 let max_in_flight = if draining {
-                    1
+                    // Never collapse a >=35ms WAN/Relay link into `max_in_flight = 1` stop-and-wait
+                    // (~7 FPS on a 130ms ACK loop); keeping 2 frames in flight drains standing
+                    // queue smoothly within ~1 RTT while maintaining responsive interactive motion.
+                    if ack_rtt_us >= 35_000 { 2 } else { 1 }
                 } else {
-                    ((f32::from(state_snap.decision.max_fps.max(15)) * rtt_secs).ceil() as u32 + 1)
-                        .clamp(2, tier_cap)
+                    ((f32::from(effective_fps.max(15)) * rtt_secs).ceil() as u32 + 2)
+                        .clamp(3, tier_cap)
                 };
                 // ACKs of in-flight frames legitimately take as long as the queue is deep, so the
                 // stall timeout grows with it; otherwise a deep queue would be mistaken for a dead
@@ -1472,14 +1531,21 @@ pub async fn serve_authenticated_peer(
                 };
                 let base_budget = aether_media::send_queue_budget_bytes(
                     state_snap.decision.target_bitrate_kbps,
-                    state_snap.decision.max_fps,
+                    effective_fps,
                 );
+                let res_burst_floor = if active_enc_w >= 3200 {
+                    128 * 1024
+                } else if active_enc_w >= 2560 {
+                    96 * 1024
+                } else {
+                    64 * 1024
+                };
                 // Give 2K/4K VBR scroll bursts ~2x frame headroom (384 KiB floor on direct LAN,
-                // ~3 ms on 1 Gbps) so a sharp 4K scroll frame does not trigger false local backlog.
+                // 96-128 KiB single-frame floor on WAN/Relay) so normal 4K P-frames never trip false backlog.
                 let queue_budget = if low_rtt_direct {
                     base_budget.saturating_mul(2).max(384 * 1024)
                 } else {
-                    base_budget.saturating_mul(2)
+                    base_budget.saturating_mul(2).max(res_burst_floor)
                 };
                 if queued_bytes >= queue_budget / 2 {
                     saturated_enc.store(true, Ordering::Relaxed);
@@ -1513,6 +1579,7 @@ pub async fn serve_authenticated_peer(
 
                 let mut frame_is_synthetic = false;
                 let mut frame_captured_at: Option<Instant> = None;
+                let mut pre_encoded = held_async_encoded.take();
                 let drained_async_output = pre_encoded.is_some();
                 let frame_to_encode = if pre_encoded.is_some() {
                     None
@@ -1586,12 +1653,11 @@ pub async fn serve_authenticated_peer(
                     && !draining
                     && last_motion_at.elapsed() >= MOTION_BURST_IDLE_REFRESH_DELAY
                 {
-                    // One-shot post-motion crisp IDR refresh (like v0.2.59) after the desktop has
-                    // been completely still for 250 ms. Fires strictly once per motion burst, then
-                    // stays at 0 fps / 0 kbps until the next real motion burst.
+                    // One-shot post-motion crisp settle P-frame after the desktop has been still
+                    // for 350 ms: refines changed CTUs/MBs to MaxQP 24-25 in ~1/10th the bytes of a
+                    // 4K IDR (eliminating 250ms IDR spikes & 60ms Relay pacing stalls), then idles at 0 fps.
                     had_motion_burst = false;
                     motion_burst_frames = 0;
-                    encoder.request_keyframe();
                     encoder.set_sharpness_boost(true);
                     let flush_res = encoder.reencode_last_frame();
                     encoder.set_sharpness_boost(false);
@@ -1625,10 +1691,20 @@ pub async fn serve_authenticated_peer(
                 };
 
                 let (encoded, fec_ratio, ts_us, is_synthetic) = if let Some(pending) = pre_encoded {
+                    // Live async hardware packets drained via `poll_pending_encoded()` (`!frame_is_synthetic`)
+                    // MUST carry a fresh transmit timestamp; reusing a pre-idle `last_ts_us` injected
+                    // +300-1000ms of fake one-way `queuing_delay_us` and crushed ABR to `cap 2.0M`!
+                    let send_ts_us = if frame_is_synthetic {
+                        last_ts_us
+                    } else {
+                        let fresh = enc_epoch.elapsed().as_micros() as u32;
+                        last_ts_us = fresh;
+                        fresh
+                    };
                     (
                         pending,
                         state_snap.decision.fec_redundancy_ratio,
-                        last_ts_us,
+                        send_ts_us,
                         frame_is_synthetic,
                     )
                 } else {
@@ -1658,7 +1734,7 @@ pub async fn serve_authenticated_peer(
                     let qp_cap_released = state_snap.decision.release_qp_cap
                         || qp_cap_released_until.is_some_and(|until| Instant::now() < until);
                     encoder.set_qp_cap_released(qp_cap_released);
-                    encoder.set_fps(state_snap.decision.max_fps);
+                    encoder.set_fps(effective_fps);
                     encoder.update_abr(bitrate_kbps, yuv444);
                     // Dual-mode weak-network degradation:
                     // - Default `OfficeSharp` (`!fluid_motion`) or manual bitrate (`!auto_bitrate`):
@@ -1765,16 +1841,7 @@ pub async fn serve_authenticated_peer(
                 frame_seq = frame_seq.wrapping_add(1);
                 encoded_count = encoded_count.saturating_add(1);
                 total_encoded_frames = total_encoded_frames.saturating_add(1);
-                last_frame_sent = Instant::now();
-                let _ = drained_async_output;
-
-                {
-                    let mut times = sent_times_enc.lock();
-                    if times.len() >= 64 {
-                        times.pop_front();
-                    }
-                    times.push_back((seq, last_frame_sent, encoded.payload.len() as u32));
-                }
+                let _ = (&mut last_frame_sent, drained_async_output);
 
                 // All video, keyframes included, is sent as datagrams + FEC (see the note at the
                 // top of this thread): one ordered channel, no cross-channel reordering.
@@ -1852,19 +1919,14 @@ pub async fn serve_authenticated_peer(
                         }
                         true
                     };
+                    // Let `quinn`'s async Tokio pacer handle all normal QUIC P-frames without
+                    // putting the GPU encoder thread to sleep; only chunk-pace large non-LAN IDR
+                    // bursts (>24 shards, <=25 ms) and raw `UdpFastPath` socket bursts (>16 shards).
                     let pace_params =
-                        if encoded.is_keyframe && !low_rtt_direct && datagrams.len() > 12 {
-                            // Multi-shard IDR keyframe over Relay / WAN P2P: pace in compact
-                            // 4-packet (~4.8 KB) bursts across up to 60 ms so cloud-VM / ONT
-                            // policers never tail-drop 4K IDRs (`kf0` loop).
-                            Some((4usize, Duration::from_millis(60)))
-                        } else if active_udp_fp.is_some() && datagrams.len() > 8 {
-                            // Raw 3478/udp P-frame burst: spread in 8-packet chunks across <= 5 ms.
-                            Some((8usize, Duration::from_millis(5)))
-                        } else if !low_rtt_direct && datagrams.len() > 6 {
-                            Some((4usize, Duration::from_millis(6)))
-                        } else if low_rtt_direct && datagrams.len() > 24 {
-                            Some((8usize, Duration::from_millis(2)))
+                        if encoded.is_keyframe && !low_rtt_direct && datagrams.len() > 24 {
+                            Some((8usize, Duration::from_millis(25)))
+                        } else if active_udp_fp.is_some() && datagrams.len() > 16 {
+                            Some((12usize, Duration::from_millis(3)))
                         } else {
                             None
                         };
@@ -1924,8 +1986,19 @@ pub async fn serve_authenticated_peer(
                         frame_dropped = true;
                     }
                 }
+                if !frame_dropped {
+                    // Record transmit timestamp AFTER the last shard leaves the sender so deliberate
+                    // IDR burst pacing never inflates `measured_rtt_us` / `ack_queue_us` / `draining`.
+                    last_frame_sent = Instant::now();
+                    let mut times = sent_times_enc.lock();
+                    if times.len() >= 64 {
+                        times.pop_front();
+                    }
+                    times.push_back((seq, last_frame_sent, encoded.payload.len() as u32));
+                }
                 if frame_dropped {
                     local_drop_count += 1;
+                    held_async_encoded = None;
                     // Latch strict non-IDR rejection in `ScreenEncoder` so any P-frame still
                     // encoding inside async GPU hardware queues (AMF/QSV/MFT) is discarded until
                     // a fresh IDR emerges.

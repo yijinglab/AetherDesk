@@ -48,12 +48,14 @@ const E_ACCESSDENIED_HR: HRESULT = HRESULT(0x80070005u32 as i32);
 
 static NEXT_DEVICE_GEN: AtomicU64 = AtomicU64::new(1);
 
-/// RAII guard ensuring `IDXGIOutputDuplication::ReleaseFrame` is always invoked once
-/// `AcquireNextFrame` succeeds, even if texture casting or staging readback returns `Err`.
-struct FrameReleaseGuard(IDXGIOutputDuplication);
+/// RAII guard ensuring `IDXGIOutputDuplication::ReleaseFrame` is always invoked under the
+/// shared `ID3D11Multithread` lock once `AcquireNextFrame` succeeds, preventing WDDM/UMD
+/// (`atidxx64.dll`) surface-unmap races against `VideoProcessorBlt` and `AMF::SubmitInput`.
+struct FrameReleaseGuard(IDXGIOutputDuplication, ID3D11Device);
 
 impl Drop for FrameReleaseGuard {
     fn drop(&mut self) {
+        let _lock = D3d11LockGuard::acquire(&self.1);
         unsafe {
             let _ = self.0.ReleaseFrame();
         }
@@ -654,9 +656,9 @@ impl DxgiCapturer {
                 Err(e) => return Err(e.into()),
             }
 
-            // Guarantee `ReleaseFrame()` runs on every exit path, preventing permanent
-            // `DXGI_ERROR_INVALID_CALL` deadlocks if texture copy or staging readback fails.
-            let _release_guard = FrameReleaseGuard(dupl);
+            // Guarantee `ReleaseFrame()` runs on every exit path under `ID3D11Multithread`,
+            // preventing `DXGI_ERROR_INVALID_CALL` deadlocks and shared-device UMD races.
+            let _release_guard = FrameReleaseGuard(dupl, self.device.clone());
 
             let captured_at = Instant::now();
             let timestamp_us = captured_at.duration_since(self.epoch).as_micros() as u64;
