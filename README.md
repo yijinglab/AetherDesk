@@ -1,58 +1,92 @@
 # AetherDesk
 
-基于 **Rust + iroh (QUIC P2P) + Windows DXGI/D3D11 + wgpu DX12 + WASAPI/Opus** 构建的超低延迟远程桌面系统。
+基于 **Rust + iroh (QUIC P2P) + Windows DXGI/D3D11 + 三大厂商原生硬编硬解（NVENC/NVDEC · AMD AMF · Intel oneVPL/QSV）+ wgpu DX12 + WASAPI/Opus** 构建的超低延迟零信任远程桌面系统。
 
-项目后续演进路线图请参阅 [ROADMAP.md](./ROADMAP.md)。
+项目演进路线图请参阅 [ROADMAP.md](./ROADMAP.md)。
 
-## 核心架构特性（M1 + P0）
+## 核心架构与特性
 
-- **公钥即身份 + 9 位友好短码秒连**：底层基于 `Ed25519` 公钥寻址，配套轻量开源无状态短码映射信令 `aether-signal`（支持 `XXX-XXX-XXX` Luhn 校验短码与私有域联邦），并在信令不可用时支持直连票据（`aether://`）与本地 `known_peers.json` 离线缓存兜底。
-- **数学级防中间人零知识鉴权**：将主被控双方 `EndpointId` 与 9 位短码强绑定进 **SPAKE2+** 密码学上下文（Associated Transcript），6 位验证码（支持可选会话结束后自动轮换）永不上传信令服务器。
-- **Happy Eyeballs P2P 穿透 + 零队头阻塞双通道传输**：
-  - 同一拨号同时携带中继（默认按地域自动测速选择或使用自定义 `aether-relay`）与直连候选地址：局域网优先直接走毫秒级直连；跨网由中继秒出首帧，同时后台执行 QUIC NAT 打洞与 UPnP/NAT-PMP/PCP 端口映射，打洞成功后自动迁移至 `P2P` / `P2P-v6` 直连并释放中继。设置 `AETHER_FORCE_RELAY=1` 可强制仅走中继（不打洞）。
-  - **音视频**：全部视频帧与音频帧均走 `QUIC Datagram`（视频内置 `reed-solomon-simd` 前向纠错与 2 帧本地队列硬上限；音频使用纯 Rust RFC 6716 Opus + 自适应抖动缓冲 + DTX 静音抑制）。
-  - **键鼠控制**：鼠标移动、滚轮与点击/按键优先通过 `QUIC Datagram` 零阻塞发送（点击与按键边缘带 `12ms` 二次冗余），辅以 `250ms` 超时自愈 `UniStream` 与 `60ms` 乱序越障缓冲，消除卡流与按键死锁。
-- **Windows 10/11 原生零拷贝硬编硬解 + UIPI 自动提权**：
-  - 支持 `H.265 (HEVC)` 与 `H.264 (AVC)` 硬件编解码协商（`ID3D11VideoProcessor` 显存缩放及 `BGRA -> NV12 BT.709` 转换 + `MFCreateDXGISurfaceBuffer` 零拷贝送编，DXVA 硬件解码直出双平面纹理），可切换 `YUV 4:4:4` 真彩编码；被控端启动时自动请求 UAC 管理员提权以跨越 Windows UIPI 操控高权限窗口，并将 UIPI/安全桌面状态实时回显至主控端 HUD。
+- **零信任身份、无人值守与系统服务**：
+  - **公钥即身份 + 9 位友好短码**：底层基于 `Ed25519` 公钥寻址（Windows DPAPI 本地加密存储），配套轻量信令 `aether-signal`（支持 `XXX-XXX-XXX` Luhn 校验短码），并在信令不可用时支持直连票据（`aether://`）与本地离线缓存兜底。
+  - **SPAKE2+ 防中间人零知识鉴权**：将双端 `EndpointId` 与 9 位短码强绑定进 SPAKE2+ 密码学上下文，6 位临时密码（支持断开后自动刷新）永不上传信令服务器。
+  - **无人值守与白名单**：支持设置 DPAPI 加密的固定无人值守密码、基于 `Ed25519` 公钥的受信任控制端白名单（免密直连），以及可视化设备簿（备注名、收藏置顶、一键连接）与弱网断线自动重连。
+  - **Windows SYSTEM 服务与托盘常驻**：支持一键安装/卸载 `AetherDeskSvc` 系统服务并最小化至系统托盘，解决开机自启、锁屏界面（Winlogon）与 UAC 安全桌面下的完整键鼠控制，支持发送 `Ctrl+Alt+Del`。
+- **Happy Eyeballs P2P 穿透 + 三层加速中继（含 eBPF/XDP）**：
+  - **智能选路与无感切换**：同一拨号并发探测局域网直连、多节点中继与 NAT 打洞；局域网毫秒级直连，跨网由中继秒出首帧，后台通过 QUIC NAT 打洞与 UPnP/NAT-PMP/PCP 映射自动升级至 `P2P` / `P2P-v6` 直连并释放中继。设置 `AETHER_FORCE_RELAY=1` 可强制仅走中继。
+  - **双平面加密盲中继 `aether-relay`**：兼容 `iroh-relay-v2` 的 HTTP/WebSocket 原地零拷贝透传（`:3340`），并内置 `SO_REUSEPORT` 批量 `recvmmsg` + SipHash 校验的端到端加密 UDP 快车道（`:3478`）；Linux 版（`aether-relay-xdp-linux-x64`）支持 **Aya eBPF/XDP 网卡驱动层零拷贝转发**（具备三层平滑回退与可选 Bearer Token 鉴权）。
+  - **零队头阻塞双通道传输**：
+    - **音视频**：全部走 `QUIC Datagram`（视频内置 `reed-solomon-simd` 前向纠错与低堆积发送预算；音频使用纯 Rust RFC 6716 Opus + 自适应抖动缓冲/PLC + DTX 静音抑制）。
+    - **键鼠控制**：UI 线程鼠标直通与高优先级（Priority 100）`QUIC Datagram` 发送（点击/按键边缘带二次冗余），辅以超时自愈 `UniStream`、解耦硬件光标同步与卡键自动释放看门狗。
+- **三大厂商原生零拷贝硬编硬解与双模式自适应画质**：
+  - **全平台 GPU 硬件加速**：原生支持 **NVIDIA（NVENC / NVDEC）**、**AMD（AMF 编解码）**、**Intel（oneVPL Direct / QSV MFT）** 的 `H.265 (HEVC)` 与 `H.264 (AVC)` 硬件编解码协商（`OpenH264` 与 `YUV 4:4:4` 无损色度兜底），显存零拷贝送编/直出，配合 `wgpu` DX12 `Immediate` 无 V-Sync 渲染、超采样缩略与 CAS 锐化。
+  - **双模式弱网自适应（ABR）**：Auto 模式下提供「**文字办公优先**（死保原生分辨率，弱网降码率与帧率）」与「**极致跟手流畅**（死保原生分辨率与帧率，弱网仅降码率）」双策略，结合硬 QP 上限与静止帧锐化（Stop-Motion Sharpening），兼顾静态文字清晰度与拖动跟手度。
+- **虚拟显示器（VDD）与无头主机支持**：
+  - 内置 `aether-vdd` 控制器，深度集成 [Virtual-Display-Driver (`MttVDD`)](https://github.com/VirtualDrivers/Virtual-Display-Driver)，支持无头主机自动挂载虚拟屏、与第三方虚拟显示器和平共存、按需一键开关 4K 虚拟副屏（`Ctrl+Alt+V`）、动态分辨率与实时 DPI 缩放及物理 GPU 自动绑定。
 
 ## 会话内功能与快捷键
 
-- **实时音频回传（WASAPI Loopback + Opus）**：默认开启，在启动器勾选 `Enable Remote Audio (WASAPI + Opus)` 启用（CLI 用 `--no-audio` 关闭）；会话中按 `Ctrl+Alt+A` 一键静音/恢复。
-- **多显示器无缝切换**：支持在多屏被控端之间即时切换捕获屏幕与精确鼠标坐标映射；会话中按 `Ctrl+Alt+M` 轮切显示器，或按 `Ctrl+Alt+1`–`9` 直接跳转对应屏幕（CLI 用 `--monitor <序号>` 指定初始屏幕）。
-- **画质、分辨率、帧率、编码与码率控制**：
-  - **传输分辨率**：默认「Native（跟随被控端）」，可选「Auto（跟随远程窗口，缩放 0.4s 后切换）」「2160p」「1440p」「1080p」「720p」（CLI `--resolution`）。
-  - **编码格式**：支持 **Auto（双端支持硬件 H.265 时自动优先 HEVC，否则回退 H.264）**、**H.264**、**H.265 / HEVC**（CLI `--codec <auto|h264|h265>`）。
-  - **帧率与码率**：默认 **Auto 自动协商**（`30–120 FPS`、`8–1000 Mbps`），基于排队延迟梯度与本地队列积压动态平滑升降档；支持手动指定 `30/60/90/120 FPS`（`--fps`）与 `8` / `10–1000 Mbps`（`--bitrate`）。
-  - **显示缩放与超采样锐化**：可选「Fit Window（自适应锐化）」「100%」「150% Zoom」「Stretch Fill」（CLI `--scale`），4K 缩小时启用 2x2 / 4x4 超采样与 CAS 锐化。
-  - **超低延迟调度**：Windows `1ms` 调度定时器、MMCSS `Games` 线程优先级、`IDXGIDevice` 最高 GPU 优先级、发送队列 ~2 帧硬上限，以及 `wgpu` `Immediate` 无 V-Sync 渲染（设置 `AETHER_VSYNC=1` 可恢复垂直同步）。
-- **常用会话热键与实时分阶段 HUD**：
-  - `Ctrl+Alt+M` / `Ctrl+Alt+1..9`：切换被控端显示器
-  - `Ctrl+Alt+A`：远程声音静音 / 取消静音
-  - `Ctrl+Alt+R` / `Ctrl+Alt+S` / `Ctrl+Alt+F`：循环分辨率 / 循环显示缩放 / 无边框全屏
-  - `Ctrl+Alt+Shift+Z`：锁定/解锁相对鼠标模式（第一人称视角 / 3D 游戏）
-  - 标题栏实时显示传输路径（`LAN` / `P2P` / `P2P-v6` / `Relay` + 对端地址）、分阶段延迟估计 `lat~T [host net dec ui show]`、当前分辨率与缩放、显示器序号、音频状态、真实 FPS、丢包率与编解码器状态。
-- **剪贴板双向同步与拖拽传文件**：自动同步两侧文本剪贴板（上限 1 MiB）；将文件拖入远程视口即可经独立低优先级 BiStream 上传并校验 BLAKE3 保存到被控端 `%USERPROFILE%\Downloads\AetherDesk`（单文件上限 8 GiB）。
-- **常用调试环境变量**：`AETHER_HW_ENCODER=0`、`AETHER_HW_DECODER=0`、`AETHER_GPU_CSC=0`、`AETHER_FORCE_RELAY=1`、`AETHER_VSYNC=1`。
+- **视口悬浮工具栏与系统键接管**：
+  - 视口内置轻量悬浮工具栏，集中提供显示器切换、虚拟副屏开关、音频静音、分辨率/缩放切换、发送 `Ctrl+Alt+Del` 与常用组合键、双向远程文件浏览与传输、断开连接等操作。
+  - 内置专用 `WH_KEYBOARD_LL` 系统快捷键钩子，聚焦视口时可将 `Win`、`Alt+Tab`、`Alt+Esc`、`Alt+Space` 透明转发至被控端；随时按 `Ctrl+Alt+Shift+Q` 可暂停/恢复接管以切回本地桌面。
+- **常用快捷键速查**：
 
-## 快速获取客户端构建产物
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `Ctrl+Alt+M` / `Ctrl+Alt+1`–`9` | 轮切 / 直接跳转到指定被控端显示器（CLI `--monitor <序号>`） |
+| `Ctrl+Alt+V` | 按需开启 / 关闭虚拟副屏（VDD） |
+| `Ctrl+Alt+A` | 远程音频静音 / 取消静音（CLI `--no-audio` 关闭） |
+| `Ctrl+Alt+R` | 循环切换传输分辨率（原生 / 自动匹配窗口 / 2160p / 1440p / 1080p / 720p） |
+| `Ctrl+Alt+S` | 循环切换显示缩放（适应窗口锐利 / 100% 点对点 / 150% 放大 / 铺满拉伸） |
+| `Ctrl+Alt+F` | 进入 / 退出无边框全屏 |
+| `Ctrl+Alt+Shift+Z` | 锁定 / 解锁相对鼠标模式（第一人称视角 / 3D 游戏） |
+| `Ctrl+Alt+Shift+Q` | 暂停 / 恢复系统键（`Win` / `Alt+Tab`）接管（全屏逃生通道） |
 
-每次推送代码至 `main` 后，GitHub Actions 会运行 MIT 许可证门禁、核心单元测试并交叉编译产出全套可执行文件至 `m1-latest`（`v*` Tag 发布对应正式 Release）：
+- **画质、音频、文件与实时 HUD**：
+  - **编码与码率**：支持 `Auto（优先 HEVC）` / `H.264` / `H.265`（`--codec`）；帧率支持 `Auto` 及 `30 / 60 / 90 / 120 FPS`（`--fps`）；码率支持 `Auto (8–1000 Mbps)` 或手动指定（`--bitrate`）。
+  - **实时音频回传**：默认开启 WASAPI Loopback + Opus 低延迟回传，支持一键静音。
+  - **剪贴板与双向文件传输**：自动双向同步文本剪贴板（上限 1 MiB）；拖拽文件至视口即可经独立低优先级 BiStream 上传并校验 BLAKE3 保存至被控端 `%USERPROFILE%\Downloads\AetherDesk`（单文件上限 8 GiB），亦可通过工具栏浏览远端目录并双向收发文件。
+  - **分阶段性能 HUD**：标题栏实时显示传输路径（`LAN` / `P2P` / `P2P-v6` / `Relay` + 对端地址）、分阶段延迟估计 `lat~T [host net dec ui show]`、分辨率与缩放、显示器序号、音频状态、真实 FPS、丢包率与编解码器状态。
+- **常用调试环境变量**：
+  - 编解码控制：`AETHER_HW_ENCODER=0`、`AETHER_HW_DECODER=0`、`AETHER_GPU_CSC=0`、`AETHER_NVENC=0`、`AETHER_AMF=0`、`AETHER_VPL=0`
+  - 网络与渲染：`AETHER_FORCE_RELAY=1`、`AETHER_VSYNC=1`、`AETHER_VDD_FORCE=1`
 
-- `aether-desktop.exe`：图形化桌面主控与被控一体客户端
-- `aether-cli.exe`：命令行身份诊断与连接工具
-- `aether-signal.exe` / `aether-signal-linux-x64`：9 位短码映射信令服务端（Windows / Linux 静态 musl 版）
-- `aether-relay.exe` / `aether-relay-linux-x64`：零拷贝直通加密盲中继服务端（原地 WebSocket 透传、不拆包不解包 QUIC 载荷、兼容 `iroh-relay-v2`、Docker Host 网络直通，Windows / Linux 静态 musl 版）
+## 快速获取构建产物与 CLI 用法
 
-在 Windows PowerShell 中拉取最新构建至 `./dist-local/`：
+每次推送代码至 `main` 后，GitHub Actions 会运行 `cargo-deny` MIT 许可证门禁、核心单元测试并交叉编译产出全套可执行文件至 `m1-latest`（`v*` Tag 发布对应正式 Release）：
+
+- `aether-desktop.exe`：图形化桌面主控与被控一体客户端（支持浅色/暗夜主题、托盘常驻与 SYSTEM 服务管理）
+- `aether-cli.exe`：命令行连接、身份诊断与 VDD 虚拟显示器管理工具
+- `aether-signal.exe` / `aether-signal-linux-x64`：9 位短码映射信令服务端（Windows / Linux 静态 musl）
+- `aether-relay.exe` / `aether-relay-linux-x64`：零拷贝双平面加密盲中继（HTTP/WS + `SO_REUSEPORT` UDP，Windows / Linux 静态 musl）
+- `aether-relay-xdp-linux-x64`：集成 Aya eBPF/XDP 驱动层零拷贝转发的 Linux 静态 musl 中继
+
+在 Windows PowerShell 中一键拉取最新构建至 `./dist-local/`：
 
 ```powershell
-.\scripts\pull-latest-exe.ps1            # 拉取最新正式版本 Tag
+.\scripts\pull-latest-exe.ps1                  # 拉取最新正式版本 Tag
 .\scripts\pull-latest-exe.ps1 -Tag m1-latest   # 拉取 main 最新滚动构建
+```
+
+`aether-cli` 常用命令示例：
+
+```powershell
+# 查看本机 Ed25519 身份与 9 位短码
+.\dist-local\aether-cli.exe info
+
+# 连接远端桌面（支持 9 位短码或 aether:// 票据）
+.\dist-local\aether-cli.exe connect 712-904-331 123456 --codec auto --resolution native --fps auto
+
+# 检查或配置本机虚拟显示器（MttVDD）
+.\dist-local\aether-cli.exe vdd status
+.\dist-local\aether-cli.exe vdd auto-gpu
+.\dist-local\aether-cli.exe vdd set-res 2560 1440 --hz 60
 ```
 
 ## 使用 Docker 自建信令与中继服务（`aether-signal` + `aether-relay`）
 
-仓库 `deploy/` 目录提供基于 `FROM scratch` 的双服务容器配置（单个镜像约 **3 MB**）：
+### 1. 标准部署（信令 + 双平面中继）
+
+仓库 `deploy/` 目录提供精简容器编排：
 
 ```bash
 git clone https://github.com/yijinglab/AetherDesk.git
@@ -60,10 +94,50 @@ cd AetherDesk/deploy
 docker compose up -d --build
 ```
 
-- 在云服务器安全组/防火墙放行 **`TCP 8440`**（`aether-signal`，可通过 `AETHER_SIGNAL_PORT` 修改）与 **`TCP/UDP 3340`**（`aether-relay`，可通过 `AETHER_RELAY_PORT` 修改）。
+- 在云服务器安全组/防火墙放行：
+  - **`TCP 8440`**：`aether-signal` 短码信令（可通过 `AETHER_SIGNAL_PORT` 修改）
+  - **`TCP/UDP 3340`**：`aether-relay` HTTP/WebSocket 控制面与 QAD（可通过 `AETHER_RELAY_PORT` 修改）
+  - **`UDP 3478`**：`aether-relay` 高性能 `SO_REUSEPORT` 加密 UDP 快车道（可通过 `AETHER_RELAY_UDP_PORT` 修改）
 - 健康检查：`curl http://127.0.0.1:8440/healthz` 应返回 `{"status":"ok","active_leases":0}`。
-- 在 `aether-desktop.exe` 底部填写 **Signal Server**（`http://<公网IP>:8440`）与可选 **Relay Server**（`http://<公网IP>:3340`），设置立即生效并持久化保存（清空 Relay 栏恢复默认公共中继 + P2P 打洞）。
-- 若需在无 GitHub Release 访问环境下从源码离线构建容器：`docker build -f deploy/Dockerfile.source -t aether-signal:latest .`。
+
+### 2. Linux eBPF/XDP 零拷贝加速中继（可选）
+
+若宿主机内核支持 BTF/XDP，可使用 `deploy/docker-compose.xdp.yml` 拉取预编译的 `aether-relay-xdp-linux-x64` 并启用驱动层零拷贝转发（默认 `AETHER_RELAY_XDP_IFACE=auto` 自动绑定默认路由网卡，无法挂载时自动平滑回退至用户态 `recvmmsg`）：
+
+```bash
+docker compose -f deploy/docker-compose.xdp.yml up -d --build
+```
+
+### 3. 客户端接入与离线构建
+
+- 在 `aether-desktop.exe` 的「**网络节点与画质偏好**」中填写：
+  - **Signal URL**：`http://<公网IP>:8440`
+  - **Relay URL**：`http://<公网IP>:3340`（留空则默认使用公共中继 + P2P 打洞）
+  - **Relay Control Token**：若服务端配置了 `AETHER_RELAY_CONTROL_TOKEN`，在此填入对应 Token 即可完成 UDP/XDP 控制面鉴权。
+- 若需在无 GitHub Release 访问环境下从源码离线构建容器：
+  - `docker build -f deploy/Dockerfile.source -t aether-signal:latest .`
+  - `docker build -f deploy/Dockerfile.relay.source -t aether-relay:latest .`
+
+## 项目结构概览
+
+| 模块 | 职责说明 |
+| :--- | :--- |
+| `apps/aether-desktop` | Slint 图形化主被控一体桌面端、系统托盘、`AetherDeskSvc` Windows 服务与视口调度 |
+| `apps/aether-cli` | 命令行客户端、身份诊断与 VDD 虚拟屏控制工具 |
+| `crates/aether-proto` | 线协议定义、帧分片、控制消息、文件/剪贴板与 9 位短码编解码 |
+| `crates/aether-crypto` | Ed25519 身份、DPAPI 密钥保护、SPAKE2+ 零知识握手与 BLAKE3 校验 |
+| `crates/aether-net` | 基于 `iroh` 的 QUIC P2P 穿透、多中继测速选路与加密 UDP 快车道客户端 |
+| `crates/aether-media` | `reed-solomon-simd` FEC 前向纠错、ABR 双模式拥塞控制与发送节奏调度 |
+| `crates/aether-capture` | Windows DXGI Desktop Duplication 零拷贝屏幕捕获与多显示器拓扑 |
+| `crates/aether-codec` | NVENC/NVDEC、AMD AMF、Intel oneVPL/QSV、Media Foundation、OpenH264 与 D3D11 色彩缩放 |
+| `crates/aether-render` | `wgpu` DX12 低延迟渲染、超采样/CAS 锐化、硬件光标、悬浮工具栏与 `WH_KEYBOARD_LL` 钩子 |
+| `crates/aether-input` | Windows `SendInput` 注入、多屏坐标映射、相对鼠标、UIPI 桌面重绑与卡键看门狗 |
+| `crates/aether-audio` | WASAPI Loopback 采集与纯 Rust Opus 低延迟编解码、抖动缓冲及 DTX |
+| `crates/aether-vdd` | `Virtual-Display-Driver (MttVDD)` 管道/XML/PnP 控制、DPI 缩放与第三方 VDD 共存 |
+| `crates/aether-viewer` | 主控端共享会话运行时（解码重排、反馈控制、自动重连与分阶段 HUD） |
+| `crates/aether-signal` | 轻量无状态 9 位短码信令服务端（Axum + `redb`） |
+| `crates/aether-relay` | 双平面加密盲中继（HTTP/WS + `SO_REUSEPORT` UDP + XDP 加载器） |
+| `crates/aether-ebpf` / `aether-ebpf-common` | Aya eBPF/XDP 内核态零拷贝 UDP 转发程序与共享数据结构 |
 
 ## 开源许可
 
