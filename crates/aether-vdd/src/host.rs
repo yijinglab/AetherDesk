@@ -89,6 +89,88 @@ pub fn owner_marker_present() -> bool {
     owner_marker_path().exists()
 }
 
+/// Parses `pid=<u32>` from an existing ownership marker string.
+pub fn parse_owner_marker_pid(contents: &str) -> Option<u32> {
+    contents.lines().find_map(|line| {
+        let (k, v) = line.trim().split_once('=')?;
+        (k.trim() == "pid").then(|| v.trim().parse::<u32>().ok()).flatten()
+    })
+}
+
+pub fn read_owner_marker_pid() -> Option<u32> {
+    let raw = std::fs::read_to_string(owner_marker_path()).ok()?;
+    parse_owner_marker_pid(&raw)
+}
+
+/// Checks whether a Win32 process `pid` is still running (`STILL_ACTIVE` = 259).
+/// `ERROR_ACCESS_DENIED` (5) is treated as alive so a non-elevated check never mistakes an
+/// elevated/service AetherDesk host process for dead.
+#[cfg(target_os = "windows")]
+pub fn is_pid_alive(pid: u32) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
+        fn GetExitCodeProcess(process: isize, exit_code: *mut u32) -> i32;
+        fn GetLastError() -> u32;
+        fn CloseHandle(object: isize) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h == 0 {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        let _ = CloseHandle(h);
+        ok && code == STILL_ACTIVE
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_pid_alive(pid: u32) -> bool {
+    pid == std::process::id()
+}
+
+/// Returns `true` only when `vdd_owner.txt` exists AND belongs to a terminated process (or has no
+/// valid live PID), so startup self-check never unplugs a live AetherDesk host instance's display.
+pub fn has_stale_owner_marker() -> bool {
+    let path = owner_marker_path();
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    match parse_owner_marker_pid(&raw) {
+        Some(pid) => pid != std::process::id() && !is_pid_alive(pid),
+        None => true,
+    }
+}
+
+/// Returns `true` if at least one non-MTT display (Physical monitor or third-party virtual display
+/// such as UU Remote `GameViewer`) is currently attached and active.
+pub fn has_active_non_mtt_display(displays: &[DisplayEntry]) -> bool {
+    displays
+        .iter()
+        .any(|d| d.attached && d.width > 0 && d.height > 0 && d.owner != DisplayOwner::Mtt)
+}
+
+/// Returns `true` if an `MttVDD` display is currently active WITHOUT AetherDesk's ownership marker
+/// (meaning another user/tool manually enabled `MttVDD`, so AetherDesk must treat it read-only).
+pub fn has_foreign_active_mtt(displays: &[DisplayEntry], marker_present: bool) -> bool {
+    !marker_present
+        && displays
+            .iter()
+            .any(|d| d.attached && d.width > 0 && d.height > 0 && d.owner == DisplayOwner::Mtt)
+}
+
 pub fn clear_owner_marker() {
     let _ = std::fs::remove_file(owner_marker_path());
 }
@@ -153,5 +235,28 @@ mod tests {
         let snap = [e(r"\\.\D1", PHY, false, false), e(r"\\.\D51", MTT, false, false)];
         assert_eq!(plan_host_display(&snap, false), HostDisplayPlan::CreateMtt);
         assert_eq!(plan_host_display(&[], false), HostDisplayPlan::CreateMtt);
+    }
+
+    #[test]
+    fn marker_pid_and_coexistence_helpers() {
+        assert_eq!(
+            parse_owner_marker_pid("owner=AetherDesk
+pid=4242
+"),
+            Some(4242)
+        );
+        assert_eq!(parse_owner_marker_pid("owner=AetherDesk
+"), None);
+
+        let uu_and_mtt = [
+            e(r"\.\DISPLAY35", GV, true, true),
+            e(r"\.\DISPLAY51", MTT, true, false),
+        ];
+        assert!(has_active_non_mtt_display(&uu_and_mtt));
+        assert!(has_foreign_active_mtt(&uu_and_mtt, false));
+        assert!(!has_foreign_active_mtt(&uu_and_mtt, true));
+
+        let headless_mtt_only = [e(r"\.\DISPLAY51", MTT, true, true)];
+        assert!(!has_active_non_mtt_display(&headless_mtt_only));
     }
 }

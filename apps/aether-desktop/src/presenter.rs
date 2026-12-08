@@ -106,8 +106,13 @@ struct SharedEncoderState {
     max_output: (u32, u32),
     /// Pending virtual display resolution request (`SetVirtualDisplayMode` or client Auto match).
     pending_vdd_mode: Option<VddResolution>,
+    /// Pending on-demand second virtual screen toggle (`(enabled, initial_mode)`).
+    pending_vdd_toggle: Option<(bool, VddResolution)>,
     /// Pending virtual display DPI percentage (`Some(0)` = auto, `Some(100..=400)` = manual).
     pending_vdd_dpi: Option<u16>,
+    /// Monotonic counter bumped whenever capture switches monitor or virtual display geometry so
+    /// the encoder never re-encodes a stale pre-switch surface during the 50ms DXGI settle window.
+    capture_epoch: u32,
     /// Active 5-tier network path class driving ABR ceilings, BDP frame pacing & IDR boost.
     active_tier: NetworkTier,
     /// True when automatic FPS negotiation is active (`false` = user picked manual 30/60/90/120 FPS).
@@ -137,6 +142,10 @@ impl LatestFrameSlot {
     fn store(&self, frame: CapturedDesktopFrame) {
         *self.latest.lock() = Some(frame);
         self.cv.notify_one();
+    }
+
+    fn clear(&self) {
+        *self.latest.lock() = None;
     }
 
     fn take_wait(&self, timeout: Duration) -> Option<CapturedDesktopFrame> {
@@ -186,7 +195,9 @@ pub async fn serve_authenticated_peer(
         hevc: false,
         max_output: DEFAULT_MAX_OUTPUT,
         pending_vdd_mode: None,
+        pending_vdd_toggle: None,
         pending_vdd_dpi: None,
+        capture_epoch: 1,
         active_tier: NetworkTier::Tier5PublicRelay,
         auto_fps: true,
         auto_bitrate: true,
@@ -608,6 +619,23 @@ pub async fn serve_authenticated_peer(
                         "viewer requested virtual display mode {width}x{height}@{refresh_hz}Hz -> {mode}"
                     );
                     cfg_ctrl.lock().pending_vdd_mode = Some(mode);
+                }
+                ControlMessage::SetVirtualDisplayEnabled {
+                    enabled,
+                    width,
+                    height,
+                    refresh_hz,
+                } => {
+                    let (cw, ch) = clamp_to_4k_aspect(width.max(640), height.max(480));
+                    let mode = VddResolution::clamped(cw, ch, u32::from(refresh_hz.max(60)));
+                    tracing::info!(
+                        "viewer toggled on-demand virtual display: enabled={enabled} mode={mode}"
+                    );
+                    let mut g = cfg_ctrl.lock();
+                    if enabled {
+                        g.max_output = (g.max_output.0.max(cw), g.max_output.1.max(ch));
+                    }
+                    g.pending_vdd_toggle = Some((enabled, mode));
                 }
                 ControlMessage::SetVirtualDisplayDpi { dpi_percent } => {
                     tracing::info!("viewer requested virtual display DPI {dpi_percent}%");
@@ -1043,36 +1071,40 @@ pub async fn serve_authenticated_peer(
         let force_vdd = std::env::var("AETHER_VDD_FORCE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let physical_count = DesktopCapturer::physical_monitor_count();
+        let init_mode = cfg_cap
+            .lock()
+            .pending_vdd_mode
+            .take()
+            .unwrap_or_else(|| VddResolution::clamped(1920, 1080, 60));
         let mut session_display: Option<SessionDisplay> = None;
+        let mut preferred_dev_name: Option<String> = None;
         let mut initial_monitor_idx: u32 = 0;
 
-        if physical_count == 0 || force_vdd {
-            let init_mode = cfg_cap
-                .lock()
-                .pending_vdd_mode
-                .take()
-                .unwrap_or_else(|| VddResolution::clamped(1920, 1080, 60));
-            tracing::info!(
-                "headless/VDD host detected (physical_monitors={physical_count}, force_vdd={force_vdd}); bringing up virtual display {init_mode}"
-            );
-            match vdd_ctrl.acquire_session_display(force_vdd, init_mode) {
-                Ok(sess) => {
-                    if let Some(ref dev_name) = sess.device_name {
-                        if let Some(idx) =
-                            DesktopCapturer::find_monitor_index_by_device_name(dev_name)
-                        {
-                            initial_monitor_idx = idx;
-                        }
+        // Always plan against GDI owner classification (`Physical`, `ThirdPartyVirtual(GameViewer)`,
+        // `Mtt`): peacefully borrow any active physical or UU Remote screen read-only, create an
+        // owned `MttVDD` display automatically only on true 0-display headless hosts (or `force_vdd`),
+        // and allow on-demand second virtual screen (`[VDD]`) at any time during the session.
+        match vdd_ctrl.acquire_session_display(force_vdd, init_mode) {
+            Ok(sess) => {
+                if let Some(ref dev_name) = sess.device_name {
+                    preferred_dev_name = Some(dev_name.clone());
+                    if let Some(idx) =
+                        DesktopCapturer::find_monitor_index_by_device_name(dev_name)
+                    {
+                        initial_monitor_idx = idx;
                     }
-                    if sess.is_owned() {
-                        let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
-                            text: format!("Virtual display active ({init_mode})"),
-                        });
-                    }
-                    session_display = Some(sess);
                 }
-                Err(err) => {
+                if sess.has_owned_vdd() {
+                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                        text: format!("Headless virtual display active ({init_mode})"),
+                    });
+                } else {
+                    tracing::info!("sharing existing display {:?} (plan={:?})", sess.device_name, sess.plan);
+                }
+                session_display = Some(sess);
+            }
+            Err(err) => {
+                if DesktopCapturer::physical_monitor_count() == 0 || force_vdd {
                     tracing::warn!("failed to bring up Virtual-Display-Driver: {err}");
                     let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
                         text: format!("Headless VDD unavailable: {err}"),
@@ -1086,7 +1118,13 @@ pub async fn serve_authenticated_peer(
             if stop_cap.load(Ordering::Relaxed) {
                 return;
             }
-            match DesktopCapturer::open_monitor(initial_monitor_idx) {
+            let open_res = if let Some(ref dev_name) = preferred_dev_name {
+                DesktopCapturer::open_device(dev_name)
+                    .or_else(|_| DesktopCapturer::open_monitor(initial_monitor_idx))
+            } else {
+                DesktopCapturer::open_monitor(initial_monitor_idx)
+            };
+            match open_res {
                 Ok(cap) => {
                     capturer = Some(cap);
                     break;
@@ -1107,13 +1145,34 @@ pub async fn serve_authenticated_peer(
             stop_cap.store(true, Ordering::Relaxed);
             return;
         };
-        mon_cap.store(initial_monitor_idx, Ordering::Relaxed);
+        let resolved_init_idx = capturer.monitor_index();
+        mon_cap.store(resolved_init_idx, Ordering::Relaxed);
         let mut last_applied_vdd_mode: Option<VddResolution> = None;
+        let mut last_notified_cap_mode: Option<(u32, u32)> = None;
         let mut last_reacquire_gen = capturer.reacquire_generation();
         let mut last_reacquire_dims = capturer.dimensions();
         let mut reacquire_settle_until: Option<Instant> = None;
         let mut last_published_rect = capturer.desktop_rect();
         *rect_cap.lock() = Some(last_published_rect);
+
+        let publish_topology = |cap: &DesktopCapturer, sess: &Option<SessionDisplay>| {
+            let total = DesktopCapturer::monitor_count().max(1);
+            let idx = cap.monitor_index().min(u32::from(total.saturating_sub(1))) as u8;
+            let (aw, ah) = cap.dimensions();
+            let vdd_on = sess.as_ref().is_some_and(SessionDisplay::has_owned_vdd);
+            let active_is_vdd = sess
+                .as_ref()
+                .is_some_and(|s| s.is_device_owned_vdd(cap.device_name()));
+            let _ = cursor_ctrl_tx.send(ControlMessage::DisplayTopologyChanged {
+                monitor_count: total,
+                active_monitor: idx,
+                active_width: aw,
+                active_height: ah,
+                vdd_enabled: vdd_on,
+                active_is_owned_vdd: active_is_vdd,
+            });
+        };
+        publish_topology(&capturer, &session_display);
         let mut cursor_pos_seq: u32 = 0;
         let mut last_cursor_pos: Option<(i32, i32, bool)> = None;
         let mut last_shape_hash = [0u8; 32];
@@ -1122,83 +1181,225 @@ pub async fn serve_authenticated_peer(
         let mut consecutive_poll_errors: u32 = 0;
 
         while !stop_cap.load(Ordering::Relaxed) && conn_cap.close_reason().is_none() {
-            let (switch_mon, req_vdd_mode, req_vdd_dpi, viewer_max_w) = {
+            let (switch_mon, req_vdd_toggle, req_vdd_mode, req_vdd_dpi, viewer_max_w) = {
                 let mut g = cfg_cap.lock();
                 (
                     g.switch_monitor.take(),
+                    g.pending_vdd_toggle.take(),
                     g.pending_vdd_mode.take(),
                     g.pending_vdd_dpi.take(),
                     g.max_output.0,
                 )
             };
-            if let Some(mode) = req_vdd_mode {
-                let cur_dims = capturer.dimensions();
-                // Strictly resize ONLY an AetherDesk-owned headless virtual display (`host.rs`):
-                // never resize or switch capture onto an unowned/detached background MTT monitor
-                // when streaming a physical or borrowed (`DISPLAY35`) desktop.
-                let vdd_active = session_display.as_ref().is_some_and(SessionDisplay::is_owned);
-                if vdd_active
-                    && last_applied_vdd_mode != Some(mode)
-                    && (cur_dims.0 != mode.width || cur_dims.1 != mode.height)
-                {
-                    let res = if let Some(ref sess) = session_display {
-                        let dev = sess.device_name.clone().unwrap_or_default();
-                        sess.set_mode(mode).map(|applied| (dev, applied))
+            if let Some((enable_vdd, toggle_mode)) = req_vdd_toggle {
+                if session_display.is_none() {
+                    session_display = vdd_ctrl.acquire_session_display(false, toggle_mode).ok();
+                }
+                if let Some(ref mut sess) = session_display {
+                    if enable_vdd {
+                        match sess.enable_second_display(toggle_mode) {
+                            Ok(vdd_info) => {
+                                let applied = VddResolution::clamped(
+                                    vdd_info.width,
+                                    vdd_info.height,
+                                    vdd_info.refresh_hz,
+                                );
+                                last_applied_vdd_mode = Some(applied);
+                                let client_w = if viewer_max_w > 0 && viewer_max_w < 3840 {
+                                    viewer_max_w.max(1920)
+                                } else {
+                                    1920
+                                };
+                                let auto_dpi = aether_vdd::dpi::compute_auto_dpi_percent(
+                                    vdd_info.width,
+                                    client_w,
+                                );
+                                let _ = sess.set_dpi(auto_dpi);
+                                std::thread::sleep(Duration::from_millis(220));
+                                if let Err(err) = capturer.switch_device(&vdd_info.device_name) {
+                                    tracing::warn!(
+                                        "open DXGI on second virtual display {} failed: {err:#}",
+                                        vdd_info.device_name
+                                    );
+                                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                                        text: format!("Virtual screen capture failed: {err}"),
+                                    });
+                                } else {
+                                    slot_producer.clear();
+                                    let idx = capturer.monitor_index();
+                                    mon_cap.store(idx, Ordering::Relaxed);
+                                    let rect = capturer.desktop_rect();
+                                    last_published_rect = rect;
+                                    *rect_cap.lock() = Some(rect);
+                                    aether_input::warp_cursor_to_rect_center(rect);
+                                    {
+                                        let mut g = cfg_cap.lock();
+                                        g.capture_epoch = g.capture_epoch.wrapping_add(1);
+                                        g.force_keyframe = true;
+                                    }
+                                    last_cursor_pos = None;
+                                    let (w, h) = capturer.dimensions();
+                                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                                        text: format!("Virtual screen ON ({w}x{h} @ {auto_dpi}% DPI)"),
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!("enable on-demand virtual display failed: {err}");
+                                let hint = if !aether_input::is_process_elevated() {
+                                    format!("Virtual screen requires Host Admin mode ({err})")
+                                } else {
+                                    format!("Virtual screen unavailable: {err}")
+                                };
+                                let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice { text: hint });
+                            }
+                        }
+                    } else if !sess.can_disable_vdd() {
+                        let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                            text: "Headless host requires virtual display (cannot unplug sole screen)"
+                                .into(),
+                        });
                     } else {
-                        vdd_ctrl.set_resolution(mode).map(|d| {
-                            (
-                                d.device_name,
-                                VddResolution::clamped(d.width, d.height, d.refresh_hz),
-                            )
-                        })
-                    };
-                    match res {
-                        Ok((dev_name, applied_mode)) => {
-                            last_applied_vdd_mode = Some(applied_mode);
-                            std::thread::sleep(Duration::from_millis(250));
-                            let target_idx =
-                                DesktopCapturer::find_monitor_index_by_device_name(&dev_name)
-                                    .unwrap_or_else(|| mon_cap.load(Ordering::Relaxed));
-                            if let Err(err) = capturer.switch_monitor(target_idx) {
-                                tracing::warn!("reopen DXGI after VDD resize failed: {err:#}");
-                            } else {
-                                mon_cap.store(target_idx, Ordering::Relaxed);
-                                *rect_cap.lock() = Some(capturer.desktop_rect());
-                                cfg_cap.lock().force_keyframe = true;
-                                last_cursor_pos = None;
+                        match sess.disable_second_display() {
+                            Ok(fallback_dev) => {
+                                last_applied_vdd_mode = None;
+                                std::thread::sleep(Duration::from_millis(220));
+                                let reopen_res = if let Some(ref dev) = fallback_dev {
+                                    capturer
+                                        .switch_device(dev)
+                                        .or_else(|_| capturer.switch_monitor(0))
+                                } else {
+                                    capturer.switch_monitor(0)
+                                };
+                                if let Err(err) = reopen_res {
+                                    tracing::warn!(
+                                        "reopen primary display after VDD disable failed: {err:#}"
+                                    );
+                                } else {
+                                    slot_producer.clear();
+                                    let idx = capturer.monitor_index();
+                                    mon_cap.store(idx, Ordering::Relaxed);
+                                    let rect = capturer.desktop_rect();
+                                    last_published_rect = rect;
+                                    *rect_cap.lock() = Some(rect);
+                                    aether_input::warp_cursor_to_rect_center(rect);
+                                    {
+                                        let mut g = cfg_cap.lock();
+                                        g.capture_epoch = g.capture_epoch.wrapping_add(1);
+                                        g.force_keyframe = true;
+                                    }
+                                    last_cursor_pos = None;
+                                    let (w, h) = capturer.dimensions();
+                                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                                        text: format!("Virtual screen OFF -> Monitor 1 ({w}x{h})"),
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!("disable on-demand virtual display failed: {err}");
                                 let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
-                                    text: format!("Virtual display resized to {mode}"),
+                                    text: format!("Disable virtual screen failed: {err}"),
                                 });
                             }
                         }
-                        Err(err) => {
-                            tracing::warn!("VDD resolution change to {mode} failed: {err}");
+                    }
+                }
+                publish_topology(&capturer, &session_display);
+            }
+            if let Some(mode) = req_vdd_mode {
+                let cur_dims = capturer.dimensions();
+                // Resize ONLY when the currently viewed monitor is AetherDesk's own MttVDD screen:
+                // never mutate a physical monitor or UU Remote's `DISPLAY35`.
+                let active_is_owned_vdd = session_display
+                    .as_ref()
+                    .is_some_and(|s| s.is_device_owned_vdd(capturer.device_name()));
+                if active_is_owned_vdd
+                    && last_applied_vdd_mode != Some(mode)
+                    && (cur_dims.0 != mode.width || cur_dims.1 != mode.height)
+                {
+                    let res = session_display.as_ref().and_then(|sess| {
+                        let dev = sess.owned_vdd_device_name()?.to_string();
+                        Some(sess.set_mode(mode).map(|applied| (dev, applied)))
+                    });
+                    if let Some(res) = res {
+                        match res {
+                            Ok((dev_name, applied_mode)) => {
+                                last_applied_vdd_mode = Some(applied_mode);
+                                if let Some(ref sess) = session_display {
+                                    let client_w = if viewer_max_w > 0 && viewer_max_w < 3840 {
+                                        viewer_max_w.max(1920)
+                                    } else {
+                                        1920
+                                    };
+                                    let auto_dpi = aether_vdd::dpi::compute_auto_dpi_percent(
+                                        applied_mode.width,
+                                        client_w,
+                                    );
+                                    let _ = sess.set_dpi(auto_dpi);
+                                }
+                                std::thread::sleep(Duration::from_millis(220));
+                                if let Err(err) = capturer.switch_device(&dev_name) {
+                                    tracing::warn!("reopen DXGI after VDD resize failed: {err:#}");
+                                } else {
+                                    slot_producer.clear();
+                                    let target_idx = capturer.monitor_index();
+                                    mon_cap.store(target_idx, Ordering::Relaxed);
+                                    let rect = capturer.desktop_rect();
+                                    last_published_rect = rect;
+                                    *rect_cap.lock() = Some(rect);
+                                    {
+                                        let mut g = cfg_cap.lock();
+                                        g.capture_epoch = g.capture_epoch.wrapping_add(1);
+                                        g.force_keyframe = true;
+                                    }
+                                    last_cursor_pos = None;
+                                    publish_topology(&capturer, &session_display);
+                                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                                        text: format!("Virtual display resized to {applied_mode}"),
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!("VDD resolution change to {mode} failed: {err}");
+                            }
                         }
                     }
+                } else if !active_is_owned_vdd
+                    && (mode.width > cur_dims.0 || mode.height > cur_dims.1)
+                    && last_notified_cap_mode != Some((mode.width, mode.height))
+                {
+                    last_notified_cap_mode = Some((mode.width, mode.height));
+                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                        text: format!(
+                            "Native screen is {}x{} — click [VDD] (Ctrl+Alt+V) for {}x{} virtual screen",
+                            cur_dims.0, cur_dims.1, mode.width, mode.height
+                        ),
+                    });
                 }
             }
             if let Some(dpi_req) = req_vdd_dpi {
-                let target_pct = if dpi_req == 0 {
-                    let host_w = capturer.dimensions().0;
-                    let client_w = if viewer_max_w < 65_535 { viewer_max_w } else { host_w };
-                    aether_vdd::dpi::compute_auto_dpi_percent(host_w, client_w)
-                } else {
-                    aether_vdd::dpi::snap_dpi_percent(u32::from(dpi_req))
-                };
-                let dpi_res = if let Some(ref sess) = session_display {
-                    let dev = sess.device_name.clone().unwrap_or_default();
-                    sess.set_dpi(target_pct).map(|applied| (dev, applied))
-                } else {
-                    vdd_ctrl.set_dpi(target_pct)
-                };
-                match dpi_res {
-                    Ok((_, applied)) => {
-                        let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
-                            text: format!("Virtual display DPI set to {applied}%"),
-                        });
-                    }
-                    Err(err) => {
-                        tracing::warn!("VDD DPI change to {target_pct}% failed: {err}");
+                let active_is_owned_vdd = session_display
+                    .as_ref()
+                    .is_some_and(|s| s.is_device_owned_vdd(capturer.device_name()));
+                if active_is_owned_vdd {
+                    let target_pct = if dpi_req == 0 {
+                        let host_w = capturer.dimensions().0;
+                        let client_w = if viewer_max_w < 65_535 { viewer_max_w } else { host_w };
+                        aether_vdd::dpi::compute_auto_dpi_percent(host_w, client_w)
+                    } else {
+                        aether_vdd::dpi::snap_dpi_percent(u32::from(dpi_req))
+                    };
+                    if let Some(ref sess) = session_display {
+                        match sess.set_dpi(target_pct) {
+                            Ok(applied) => {
+                                let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                                    text: format!("Virtual display DPI set to {applied}%"),
+                                });
+                            }
+                            Err(err) => {
+                                tracing::warn!("VDD DPI change to {target_pct}% failed: {err}");
+                            }
+                        }
                     }
                 }
             }
@@ -1207,12 +1408,26 @@ pub async fn serve_authenticated_peer(
                 let target = mon_idx % total;
                 match capturer.switch_monitor(u32::from(target)) {
                     Ok(()) => {
-                        mon_cap.store(u32::from(target), Ordering::Relaxed);
-                        *rect_cap.lock() = Some(capturer.desktop_rect());
-                        cfg_cap.lock().force_keyframe = true;
+                        slot_producer.clear();
+                        let resolved_idx = capturer.monitor_index();
+                        mon_cap.store(resolved_idx, Ordering::Relaxed);
+                        let rect = capturer.desktop_rect();
+                        last_published_rect = rect;
+                        *rect_cap.lock() = Some(rect);
+                        aether_input::warp_cursor_to_rect_center(rect);
+                        {
+                            let mut g = cfg_cap.lock();
+                            g.capture_epoch = g.capture_epoch.wrapping_add(1);
+                            g.force_keyframe = true;
+                        }
                         last_cursor_pos = None;
+                        publish_topology(&capturer, &session_display);
                         let (w, h) = capturer.dimensions();
-                        let text = format!("Monitor {}/{} ({w}x{h})", target + 1, total);
+                        let is_vdd = session_display
+                            .as_ref()
+                            .is_some_and(|s| s.is_device_owned_vdd(capturer.device_name()));
+                        let tag = if is_vdd { " [VDD]" } else { "" };
+                        let text = format!("Monitor {}/{total}{tag} ({w}x{h})", target + 1);
                         let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice { text });
                     }
                     Err(err) => {
@@ -1432,6 +1647,7 @@ pub async fn serve_authenticated_peer(
             let mut hw_slow_4k_latched = false;
             let mut hw_slow_2k_latched = false;
             let mut held_async_encoded: Option<aether_codec::EncodedVideoFrame> = None;
+            let mut last_encoded_epoch: u32 = 1;
 
             // Live values for the HUD label (plain atomics: this closure is called from places where
             // the shared-state lock may already be held).
@@ -1722,6 +1938,11 @@ pub async fn serve_authenticated_peer(
                     Duration::from_millis(20)
                 };
 
+                let epoch_switched = state_snap.capture_epoch != last_encoded_epoch;
+                if epoch_switched {
+                    held_async_encoded = None;
+                    last_yuv444_frame = None;
+                }
                 let mut frame_is_synthetic = false;
                 let mut frame_captured_at: Option<Instant> = None;
                 let mut pre_encoded = held_async_encoded.take();
@@ -1729,6 +1950,7 @@ pub async fn serve_authenticated_peer(
                 let frame_to_encode = if pre_encoded.is_some() {
                     None
                 } else if let Some(desktop) = frame_slot.take_wait(slot_wait) {
+                    last_encoded_epoch = state_snap.capture_epoch;
                     last_yuv444_frame = if state_snap.yuv444 {
                         Some(desktop.clone())
                     } else {
@@ -1747,7 +1969,7 @@ pub async fn serve_authenticated_peer(
                     let _ = IDLE_TAIL_FLUSH_FRAMES;
                     encoder.set_sharpness_boost(false);
                     Some(desktop)
-                } else if shared_cfg.lock().force_keyframe {
+                } else if !epoch_switched && shared_cfg.lock().force_keyframe {
                     if state_snap.yuv444 {
                         if let Some(cached) = last_yuv444_frame.clone() {
                             had_motion_burst = false;
@@ -1801,7 +2023,8 @@ pub async fn serve_authenticated_peer(
                             }
                         }
                     }
-                } else if !state_snap.yuv444
+                } else if !epoch_switched
+                    && !state_snap.yuv444
                     && had_motion_burst
                     && !backlog_active
                     && !draining
@@ -1831,7 +2054,8 @@ pub async fn serve_authenticated_peer(
                         );
                         continue;
                     }
-                } else if !state_snap.yuv444
+                } else if !epoch_switched
+                    && !state_snap.yuv444
                     && input_recently_active
                     && total_encoded_frames > 0
                     && !backlog_active

@@ -395,15 +395,18 @@ impl D3d11VideoConverter {
             let out_tex = out_tex.clone();
             let out_view = out_view.clone();
 
-            let (in_view, src_fmt) = if let Some((_, cached, fmt)) = self.input_views.get(&src_key)
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            src_tex.GetDesc(&mut src_desc);
+            let (in_view, src_fmt) = if let Some((_, cached, fmt)) = self
+                .input_views
+                .get(&src_key)
+                .filter(|(_, _, fmt)| *fmt == src_desc.Format)
             {
                 (cached.clone(), *fmt)
             } else {
                 if self.input_views.len() >= 16 {
                     self.input_views.clear();
                 }
-                let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-                src_tex.GetDesc(&mut src_desc);
                 let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                     FourCC: 0,
                     ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,

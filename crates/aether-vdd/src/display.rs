@@ -231,6 +231,86 @@ pub fn current_mode(_device_name: &str) -> Option<(u32, u32, u32)> {
     None
 }
 
+/// Returns the desktop coordinates `(x, y)` of `device_name` (`DEVMODEW.dmPosition`).
+#[cfg(target_os = "windows")]
+pub fn display_origin(device_name: &str) -> Option<(i32, i32)> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplaySettingsExW, DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
+    };
+    let wide_name: Vec<u16> = device_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut dm = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        EnumDisplaySettingsExW(
+            PCWSTR(wide_name.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut dm,
+            ENUM_DISPLAY_SETTINGS_FLAGS(0),
+        )
+    }
+    .as_bool();
+    if !ok {
+        return None;
+    }
+    let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+    Some((pos.x, pos.y))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn display_origin(_device_name: &str) -> Option<(i32, i32)> {
+    None
+}
+
+/// Returns `true` if `device_name` shares the exact same desktop origin `(x, y)` with another
+/// attached display (Windows "Duplicate / Clone" topology, which locks virtual-screen resolution
+/// to the smaller physical monitor unless switched to Extend).
+pub fn is_display_cloned_with_other(device_name: &str, displays: &[DisplayEntry]) -> bool {
+    let Some(my_origin) = display_origin(device_name) else {
+        return false;
+    };
+    displays
+        .iter()
+        .filter(|d| d.attached && d.width > 0 && d.height > 0)
+        .filter(|d| !d.device_name.eq_ignore_ascii_case(device_name))
+        .any(|other| display_origin(&other.device_name) == Some(my_origin))
+}
+
+/// Switches multi-monitor Windows desktop topology to **Extend** (`SDC_TOPOLOGY_EXTEND | SDC_APPLY`)
+/// so a newly hot-plugged second virtual display is never trapped in `PC screen only` (detached)
+/// or `Duplicate` (resolution-locked to a 1080p physical screen).
+#[cfg(target_os = "windows")]
+pub fn ensure_extend_topology() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetDisplayConfig(
+            num_path_array_elements: u32,
+            path_array: *const core::ffi::c_void,
+            num_mode_info_array_elements: u32,
+            mode_info_array: *const core::ffi::c_void,
+            flags: u32,
+        ) -> i32;
+    }
+    const SDC_TOPOLOGY_EXTEND: u32 = 0x0000_0004;
+    const SDC_APPLY: u32 = 0x0000_0080;
+    unsafe {
+        SetDisplayConfig(
+            0,
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            SDC_TOPOLOGY_EXTEND | SDC_APPLY,
+        ) == 0
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_extend_topology() -> bool {
+    false
+}
+
 /// Lists all currently attached `Virtual-Display-Driver` (`root\mttvdd`) displays.
 pub fn list_vdd_displays() -> Vec<VddDisplayInfo> {
     list_displays()

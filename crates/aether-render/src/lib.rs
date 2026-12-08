@@ -384,6 +384,7 @@ pub enum ViewportAction {
     ScaleChanged(DisplayScaleMode),
     CycleMonitor,
     SelectMonitor(u8),
+    ToggleVirtualDisplay,
     ToggleAudioMute,
     SendCtrlAltDel,
     SendCombo(&'static str),
@@ -420,8 +421,9 @@ pub enum ViewportEvent {
         resolution_label: String,
         scale_label: String,
         monitor_label: String,
+        vdd_enabled: bool,
         audio_muted: bool,
-        show_stats: bool,
+        show_stats: Option<bool>,
     },
     /// Delivers a remote directory listing for the lightweight in-viewport file browser.
     RemoteDirListing {
@@ -1709,6 +1711,11 @@ impl ViewportApp {
                     let _ = tx.send(ViewportAction::CycleMonitor);
                 }
             }
+            B::VirtualDisplay => {
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::ToggleVirtualDisplay);
+                }
+            }
             B::Audio => {
                 if let Some(tx) = &self.action_tx {
                     let _ = tx.send(ViewportAction::ToggleAudioMute);
@@ -1939,6 +1946,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 resolution_label,
                 scale_label,
                 monitor_label,
+                vdd_enabled,
                 audio_muted,
                 show_stats,
             } => {
@@ -1946,8 +1954,11 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     gpu.overlay_state.resolution_label = resolution_label;
                     gpu.overlay_state.scale_label = scale_label;
                     gpu.overlay_state.monitor_label = monitor_label;
+                    gpu.overlay_state.vdd_enabled = vdd_enabled;
                     gpu.overlay_state.audio_muted = audio_muted;
-                    gpu.overlay_state.show_stats = show_stats;
+                    if let Some(show) = show_stats {
+                        gpu.overlay_state.show_stats = show;
+                    }
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
                 }
@@ -2124,7 +2135,12 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     // Hot path: hand the position straight to the network layer from this (UI)
                     // thread as a latest-wins datagram, skipping the channel -> async task ->
                     // 1ms-timer hop. Falls back to the channel until the network side is ready.
-                    if let Some(fast) = self.fast_move.get() {
+                    if let Some(fast) = self
+                        .fast_move
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                    {
                         fast(nx, ny);
                     } else {
                         let _ = self
@@ -2269,6 +2285,13 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             self.release_forwarded_input();
                             if let Some(tx) = &self.action_tx {
                                 let _ = tx.send(ViewportAction::CycleMonitor);
+                            }
+                            return;
+                        }
+                        PhysicalKey::Code(KeyCode::KeyV) => {
+                            self.release_forwarded_input();
+                            if let Some(tx) = &self.action_tx {
+                                let _ = tx.send(ViewportAction::ToggleVirtualDisplay);
                             }
                             return;
                         }
@@ -2454,8 +2477,9 @@ pub struct ViewportSinks {
 /// It runs on the UI thread, so it must never block or await.
 pub type FastMoveFn = Box<dyn Fn(u16, u16) + Send + Sync>;
 
-/// Shared slot the network layer fills with a [`FastMoveFn`] after the session is established.
-pub type FastMoveSlot = Arc<std::sync::OnceLock<FastMoveFn>>;
+/// Reconnect-safe shared slot the network layer updates with a [`FastMoveFn`] whenever a
+/// session (or auto-reconnected session) becomes active.
+pub type FastMoveSlot = Arc<std::sync::RwLock<Option<FastMoveFn>>>;
 
 /// Runs the viewport window on the current thread. `initial_w` / `initial_h` are the Host desktop
 /// size in physical pixels; they decide the initial window size.

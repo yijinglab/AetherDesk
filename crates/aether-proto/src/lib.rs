@@ -389,6 +389,27 @@ pub enum ControlMessage {
     SetDegradePolicy {
         fluid_motion: bool,
     },
+    /// Toggles the on-demand AetherDesk-owned second virtual display (`MttVDD`) so a Host with a
+    /// 1080p physical monitor or third-party virtual display (such as NetEase UU Remote) can open
+    /// an isolated 4K / 2K / 1080p extended virtual screen on demand. Appended last to preserve
+    /// bincode variant discriminants.
+    SetVirtualDisplayEnabled {
+        enabled: bool,
+        width: u32,
+        height: u32,
+        refresh_hz: u16,
+    },
+    /// Host notifies Viewer whenever monitor count, active monitor, native dimensions, or owned
+    /// virtual-display state changes dynamically mid-session. Appended last to preserve bincode
+    /// variant discriminants.
+    DisplayTopologyChanged {
+        monitor_count: u8,
+        active_monitor: u8,
+        active_width: u32,
+        active_height: u32,
+        vdd_enabled: bool,
+        active_is_owned_vdd: bool,
+    },
 }
 
 impl ControlMessage {
@@ -1422,5 +1443,60 @@ mod tests {
         ]);
         assert_eq!(mixed.len(), 2);
         assert!(coalesce_mouse_motion(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn test_vdd_second_screen_and_topology_control_roundtrip() {
+        let toggle = ControlMessage::SetVirtualDisplayEnabled {
+            enabled: true,
+            width: 3840,
+            height: 2160,
+            refresh_hz: 60,
+        };
+        let framed = toggle.encode_framed().unwrap();
+        match ControlMessage::decode_payload(&framed[4..]).unwrap() {
+            ControlMessage::SetVirtualDisplayEnabled {
+                enabled,
+                width,
+                height,
+                refresh_hz,
+            } => {
+                assert_eq!((enabled, width, height, refresh_hz), (true, 3840, 2160, 60));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let topo = ControlMessage::DisplayTopologyChanged {
+            monitor_count: 2,
+            active_monitor: 1,
+            active_width: 3840,
+            active_height: 2160,
+            vdd_enabled: true,
+            active_is_owned_vdd: true,
+        };
+        let framed_topo = topo.encode_framed().unwrap();
+        match ControlMessage::decode_payload(&framed_topo[4..]).unwrap() {
+            ControlMessage::DisplayTopologyChanged {
+                monitor_count,
+                active_monitor,
+                active_width,
+                active_height,
+                vdd_enabled,
+                active_is_owned_vdd,
+            } => {
+                assert_eq!(
+                    (
+                        monitor_count,
+                        active_monitor,
+                        active_width,
+                        active_height,
+                        vdd_enabled,
+                        active_is_owned_vdd,
+                    ),
+                    (2, 1, 3840, 2160, true, true)
+                );
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 }

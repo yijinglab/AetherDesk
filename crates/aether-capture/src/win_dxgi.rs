@@ -23,7 +23,10 @@ use windows::{
                 D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
             },
             Dxgi::{
-                Common::{DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT},
+                Common::{
+                    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                },
                 CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
                 IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
                 DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND,
@@ -190,6 +193,7 @@ pub struct DxgiCapturer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     device_generation: u64,
+    output: IDXGIOutput1,
     dupl: Option<IDXGIOutputDuplication>,
     adapter_luid: LUID,
     gpu_ring: [Option<Arc<ID3D11Texture2D>>; GPU_RING_SLOTS],
@@ -232,8 +236,12 @@ impl DxgiCapturer {
         self.bound_name.as_deref()
     }
 
+    pub fn monitor_index(&self) -> u32 {
+        self.monitor_index
+    }
+
     fn new_bound(target_monitor_index: u32, bound_name: Option<String>) -> anyhow::Result<Self> {
-        let (device, context, dupl, adapter_luid, width, height, desktop_rect) =
+        let (device, context, output, dupl, adapter_luid, width, height, desktop_rect) =
             Self::init_pipeline(target_monitor_index)?;
         let device_generation = NEXT_DEVICE_GEN.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
@@ -241,6 +249,7 @@ impl DxgiCapturer {
             device,
             context,
             device_generation,
+            output,
             dupl: Some(dupl),
             adapter_luid,
             gpu_ring: Default::default(),
@@ -378,6 +387,7 @@ impl DxgiCapturer {
     ) -> anyhow::Result<(
         ID3D11Device,
         ID3D11DeviceContext,
+        IDXGIOutput1,
         IDXGIOutputDuplication,
         LUID,
         u32,
@@ -441,7 +451,16 @@ impl DxgiCapturer {
                 .context("IDXGIOutput1::DuplicateOutput failed")?;
             let (w, h, desktop_rect) = Self::query_output_geometry(&output1, &dupl);
 
-            Ok((device, context, dupl, adapter_luid, w, h, desktop_rect))
+            Ok((
+                device,
+                context,
+                output1,
+                dupl,
+                adapter_luid,
+                w,
+                h,
+                desktop_rect,
+            ))
         }
     }
 
@@ -525,6 +544,7 @@ impl DxgiCapturer {
                     self.width = w;
                     self.height = h;
                     self.desktop_rect = desktop_rect;
+                    self.output = output1;
                     self.dupl = Some(dupl);
                     self.needs_static_refresh = true;
                     self.dupl_opened_at = Instant::now();
@@ -570,10 +590,11 @@ impl DxgiCapturer {
             return Ok(());
         };
         match Self::init_pipeline(target_idx) {
-            Ok((device, context, dupl, adapter_luid, width, height, desktop_rect)) => {
+            Ok((device, context, output, dupl, adapter_luid, width, height, desktop_rect)) => {
                 self.device = device;
                 self.context = context;
                 self.device_generation = NEXT_DEVICE_GEN.fetch_add(1, Ordering::Relaxed);
+                self.output = output;
                 self.dupl = Some(dupl);
                 self.needs_static_refresh = true;
                 self.dupl_opened_at = Instant::now();
@@ -701,7 +722,12 @@ impl DxgiCapturer {
                     frame_info.PointerPosition.Position.x,
                     frame_info.PointerPosition.Position.y,
                 );
-                self.last_cursor_visible = frame_info.PointerPosition.Visible.as_bool();
+                // On multi-monitor setups (when the physical cursor sits on another monitor) and on
+                // third-party IddCx virtual displays (e.g. UU Remote `GameViewerIddDriver` software
+                // cursor mode), DXGI reports `PointerPosition.Visible = FALSE` even though the Windows
+                // OS cursor is active, which previously hid the Viewer's local cursor completely!
+                self.last_cursor_visible = frame_info.PointerPosition.Visible.as_bool()
+                    || is_global_win32_cursor_showing();
             }
 
             let cursor = if frame_info.LastMouseUpdateTime != 0 || shape.is_some() {
@@ -741,13 +767,36 @@ impl DxgiCapturer {
                             if captured.width != self.width || captured.height != self.height {
                                 self.width = captured.width;
                                 self.height = captured.height;
-                                let (l, t, _, _) = self.desktop_rect;
-                                self.desktop_rect = (
-                                    l,
-                                    t,
-                                    l.saturating_add(captured.width as i32),
-                                    t.saturating_add(captured.height as i32),
+                                self.desktop_rect = self
+                                    .output
+                                    .GetDesc()
+                                    .map(|d| {
+                                        (
+                                            d.DesktopCoordinates.left,
+                                            d.DesktopCoordinates.top,
+                                            d.DesktopCoordinates.right,
+                                            d.DesktopCoordinates.bottom,
+                                        )
+                                    })
+                                    .unwrap_or_else(|_| {
+                                        let (l, t, _, _) = self.desktop_rect;
+                                        (
+                                            l,
+                                            t,
+                                            l.saturating_add(captured.width as i32),
+                                            t.saturating_add(captured.height as i32),
+                                        )
+                                    });
+                            } else if let Ok(d) = self.output.GetDesc() {
+                                let live_rect = (
+                                    d.DesktopCoordinates.left,
+                                    d.DesktopCoordinates.top,
+                                    d.DesktopCoordinates.right,
+                                    d.DesktopCoordinates.bottom,
                                 );
+                                if live_rect.2 > live_rect.0 && live_rect.3 > live_rect.1 {
+                                    self.desktop_rect = live_rect;
+                                }
                             }
                             Some(captured)
                         }
@@ -1084,7 +1133,17 @@ unsafe fn read_texture_to_cpu(
     let mut tight_buf = BytesMut::with_capacity(tight_stride * h);
 
     let base_ptr = mapped.pData as *const u8;
-    if src_desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM {
+    if src_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM
+        || src_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+    {
+        for row in 0..h {
+            let row_bytes =
+                std::slice::from_raw_parts(base_ptr.add(row * row_pitch), tight_stride);
+            for px in row_bytes.chunks_exact(4) {
+                tight_buf.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        }
+    } else if src_desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM {
         for row in 0..h {
             let row_u32 = std::slice::from_raw_parts(base_ptr.add(row * row_pitch).cast::<u32>(), w);
             for &px in row_u32 {
@@ -1129,6 +1188,39 @@ unsafe fn read_texture_to_cpu(
 
     context.Unmap(&dst_res, 0);
     Ok(tight_buf.freeze())
+}
+
+fn is_global_win32_cursor_showing() -> bool {
+    #[repr(C)]
+    struct RawPoint {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    struct RawCursorInfo {
+        cb_size: u32,
+        flags: u32,
+        h_cursor: isize,
+        pt_screen_pos: RawPoint,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetCursorInfo(pci: *mut RawCursorInfo) -> i32;
+    }
+    const CURSOR_SHOWING: u32 = 0x0000_0001;
+    unsafe {
+        let mut ci = RawCursorInfo {
+            cb_size: std::mem::size_of::<RawCursorInfo>() as u32,
+            flags: 0,
+            h_cursor: 0,
+            pt_screen_pos: RawPoint { x: 0, y: 0 },
+        };
+        if GetCursorInfo(&mut ci) != 0 {
+            (ci.flags & CURSOR_SHOWING) != 0
+        } else {
+            true
+        }
+    }
 }
 
 /// A local hardware cursor cannot invert the screen, so screen-inverting cursor pixels (the text

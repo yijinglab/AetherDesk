@@ -27,6 +27,20 @@ pub fn is_process_elevated() -> bool {
     }
 }
 
+    /// Moves the Windows cursor to the center of `rect` (`(left, top, right, bottom)`) when
+    /// switching onto a newly attached virtual display or secondary monitor so hit-testing and
+    /// cursor visibility immediately follow the viewed screen.
+    pub fn warp_cursor_to_rect_center(rect: (i32, i32, i32, i32)) {
+        #[cfg(target_os = "windows")]
+        {
+            win_imp::warp_cursor_center(rect);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = rect;
+        }
+    }
+
     /// Injects Windows Secure Attention Sequence (`Ctrl+Alt+Del`) when running in a privileged
     /// SYSTEM context (`sas.dll` `SendSAS`). Returns `true` if SAS was dispatched.
     pub fn send_ctrl_alt_del() -> bool {
@@ -247,10 +261,6 @@ mod win_imp {
     #[derive(Clone)]
     struct CachedDisplayLayout {
         monitors: Vec<RECT>,
-        v_left: i64,
-        v_top: i64,
-        v_w: i64,
-        v_h: i64,
     }
 
     fn current_display_layout() -> CachedDisplayLayout {
@@ -272,17 +282,7 @@ mod win_imp {
                 Some(enum_mon_proc),
                 LPARAM((&mut monitors as *mut Vec<RECT>) as isize),
             );
-            let v_left = i64::from(GetSystemMetrics(SM_XVIRTUALSCREEN));
-            let v_top = i64::from(GetSystemMetrics(SM_YVIRTUALSCREEN));
-            let v_w = i64::from(GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1));
-            let v_h = i64::from(GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1));
-            CachedDisplayLayout {
-                monitors,
-                v_left,
-                v_top,
-                v_w,
-                v_h,
-            }
+            CachedDisplayLayout { monitors }
         };
         let mut guard = mutex.lock().unwrap_or_else(|p| p.into_inner());
         *guard = Some((Instant::now(), fresh.clone()));
@@ -299,7 +299,6 @@ mod win_imp {
         norm_x: u16,
         norm_y: u16,
     ) -> (i32, i32) {
-        let layout = current_display_layout();
         let explicit_rect = monitor_rect.and_then(|(left, top, right, bottom)| {
             if right > left && bottom > top {
                 Some(RECT {
@@ -312,21 +311,36 @@ mod win_imp {
                 None
             }
         });
-        let mon_rect = if layout.monitors.len() == 1 {
-            Some(layout.monitors[0])
-        } else {
-            explicit_rect
-        }
-            .or_else(|| layout.monitors.get(monitor_index as usize).copied())
-            .or_else(|| layout.monitors.first().copied())
-            .unwrap_or_else(|| unsafe {
-                RECT {
-                    left: 0,
-                    top: 0,
-                    right: GetSystemMetrics(SM_CXSCREEN).max(1),
-                    bottom: GetSystemMetrics(SM_CYSCREEN).max(1),
-                }
-            });
+        // Always prioritize `explicit_rect` (`DXGI_OUTPUT_DESC.DesktopCoordinates` of the exact
+        // captured `\.\DISPLAYn`) over `EnumDisplayMonitors`: GDI enumeration order does not match
+        // DXGI flat output indices and a 250ms cache lags behind virtual-display plug/resize.
+        let mon_rect = explicit_rect.unwrap_or_else(|| {
+            let layout = current_display_layout();
+            layout
+                .monitors
+                .get(monitor_index as usize)
+                .copied()
+                .or_else(|| layout.monitors.first().copied())
+                .unwrap_or_else(|| unsafe {
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: GetSystemMetrics(SM_CXSCREEN).max(1),
+                        bottom: GetSystemMetrics(SM_CYSCREEN).max(1),
+                    }
+                })
+        });
+
+        // Query Win32 virtual-screen bounds live (~50ns user-mode shared-memory read) so newly
+        // attached or resized virtual displays map 1:1 on the very first mouse event.
+        let (v_left, v_top, v_w, v_h) = unsafe {
+            (
+                i64::from(GetSystemMetrics(SM_XVIRTUALSCREEN)),
+                i64::from(GetSystemMetrics(SM_YVIRTUALSCREEN)),
+                i64::from(GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1)),
+                i64::from(GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1)),
+            )
+        };
 
         let mon_w = i64::from((mon_rect.right - mon_rect.left).max(1));
         let mon_h = i64::from((mon_rect.bottom - mon_rect.top).max(1));
@@ -334,10 +348,8 @@ mod win_imp {
         let target_px_x = i64::from(mon_rect.left) + (i64::from(norm_x) * (mon_w - 1)) / 65535;
         let target_px_y = i64::from(mon_rect.top) + (i64::from(norm_y) * (mon_h - 1)) / 65535;
 
-        let v_dx =
-            (((target_px_x - layout.v_left) * 65536 + 32768) / layout.v_w).clamp(0, 65535) as i32;
-        let v_dy =
-            (((target_px_y - layout.v_top) * 65536 + 32768) / layout.v_h).clamp(0, 65535) as i32;
+        let v_dx = (((target_px_x - v_left) * 65536 + 32768) / v_w).clamp(0, 65535) as i32;
+        let v_dy = (((target_px_y - v_top) * 65536 + 32768) / v_h).clamp(0, 65535) as i32;
         (v_dx, v_dy)
     }
 
@@ -636,6 +648,20 @@ mod win_imp {
             }
         }
         Ok(())
+    }
+
+    pub fn warp_cursor_center(rect: (i32, i32, i32, i32)) {
+        #[link(name = "user32")]
+        extern "system" {
+            fn SetCursorPos(x: i32, y: i32) -> i32;
+        }
+        let (l, t, r, b) = rect;
+        if r > l && b > t {
+            let _ = sync_thread_to_input_desktop();
+            unsafe {
+                let _ = SetCursorPos(l + (r - l) / 2, t + (b - t) / 2);
+            }
+        }
     }
 
     pub fn send_sas() -> bool {

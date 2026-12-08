@@ -9,6 +9,7 @@ const FONT_H: u32 = 7;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarButtonId {
     Monitor,
+    VirtualDisplay,
     Audio,
     Resolution,
     Scale,
@@ -50,6 +51,7 @@ pub struct OverlayState {
     pub resolution_label: String,
     pub scale_label: String,
     pub monitor_label: String,
+    pub vdd_enabled: bool,
     pub audio_muted: bool,
     pub relative_mouse: bool,
     pub stats_text: String,
@@ -76,6 +78,7 @@ impl Default for OverlayState {
             resolution_label: "Auto".into(),
             scale_label: "Fit".into(),
             monitor_label: "Mon 1".into(),
+            vdd_enabled: false,
             audio_muted: false,
             relative_mouse: false,
             stats_text: String::new(),
@@ -309,6 +312,11 @@ impl OverlayRenderer {
             let btns: Vec<(ToolbarButtonId, String, [u8; 4])> = vec![
                 (ToolbarButtonId::Pin, if state.pinned { "PIN*" } else { "PIN" }.into(), [48, 54, 61, 240]),
                 (ToolbarButtonId::Monitor, state.monitor_label.clone(), [33, 38, 45, 240]),
+                (
+                    ToolbarButtonId::VirtualDisplay,
+                    if state.vdd_enabled { "VDD*" } else { "VDD" }.into(),
+                    if state.vdd_enabled { [31, 111, 235, 240] } else { [33, 38, 45, 240] },
+                ),
                 (ToolbarButtonId::Audio, if state.audio_muted { "MUTE" } else { "AUD" }.into(), if state.audio_muted { [130, 50, 50, 240] } else { [33, 38, 45, 240] }),
                 (ToolbarButtonId::Resolution, state.resolution_label.clone(), [33, 38, 45, 240]),
                 (ToolbarButtonId::Scale, state.scale_label.clone(), [33, 38, 45, 240]),
@@ -321,8 +329,8 @@ impl OverlayRenderer {
             ];
             let scale = 2u32;
             let btn_h = 26u32;
-            let pad_x = 10u32;
-            let gap = 6u32;
+            let pad_x = if w < 900 { 7u32 } else { 10u32 };
+            let gap = if w < 900 { 4u32 } else { 6u32 };
             let widths: Vec<u32> = btns
                 .iter()
                 .map(|(_, lbl, _)| (lbl.len() as u32) * (FONT_W + 1) * scale + pad_x * 2)

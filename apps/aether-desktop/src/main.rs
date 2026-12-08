@@ -355,6 +355,7 @@ fn refresh_trusted_peers_ui(ui: &MainWindow, store: &TrustedPeerStore) {
 /// Headless SYSTEM-session host worker spawned by the Windows Service (`AetherDeskSvc`)
 /// to serve Lock Screen / Winlogon / UAC Secure Desktop sessions without GUI.
 fn run_headless_service_host() -> anyhow::Result<()> {
+    let _ = aether_vdd::VddController::new().cleanup_stale_owned_display();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -684,6 +685,10 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| "info".into()),
         )
         .init();
+
+    std::thread::spawn(|| {
+        let _ = aether_vdd::VddController::new().cleanup_stale_owned_display();
+    });
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

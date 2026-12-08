@@ -136,8 +136,13 @@ pub struct VddStatus {
 pub struct SessionDisplay {
     controller: VddController,
     pub plan: HostDisplayPlan,
-    /// GDI device name to capture (`None` only if creation failed and nothing is active).
+    /// Currently preferred GDI device name (`\.\DISPLAYn`) on initial open or after VDD toggle.
     pub device_name: Option<String>,
+    /// Borrowed primary display (`Physical` or third-party virtual such as UU `GameViewer`) kept
+    /// completely untouched while an optional AetherDesk-owned second virtual screen is attached.
+    primary_borrowed_device: Option<String>,
+    /// Exact GDI device name of the AetherDesk-owned `MttVDD` virtual display when active.
+    owned_vdd_device: Option<String>,
     owned: bool,
     keep_resident: bool,
 }
@@ -147,15 +152,52 @@ impl SessionDisplay {
         self.owned
     }
 
-    fn owned_device(&self) -> Result<&str, VddError> {
-        match (&self.device_name, self.owned) {
-            (Some(name), true) => Ok(name.as_str()),
-            (name, _) => Err(VddError::ReadOnlyDisplay(name.clone().unwrap_or_default())),
+    /// Returns `true` whenever this session currently owns an active `MttVDD` display (either
+    /// headless primary takeover or on-demand second virtual screen).
+    pub fn has_owned_vdd(&self) -> bool {
+        self.owned && self.owned_vdd_device.is_some()
+    }
+
+    /// GDI device name of the AetherDesk-owned `MttVDD` display, if active.
+    pub fn owned_vdd_device_name(&self) -> Option<&str> {
+        self.owned_vdd_device.as_deref().filter(|_| self.owned)
+    }
+
+    /// Borrowed physical or third-party virtual display to return to when the second virtual
+    /// screen is turned off.
+    pub fn primary_borrowed_device_name(&self) -> Option<&str> {
+        self.primary_borrowed_device.as_deref()
+    }
+
+    /// Returns `true` iff `query_device` is the exact `MttVDD` display owned by AetherDesk.
+    /// Guarantees `set_mode` / `set_dpi` never touch a physical monitor or UU Remote's `DISPLAY35`
+    /// even when the second virtual screen is simultaneously active in Extend mode.
+    pub fn is_device_owned_vdd(&self, query_device: Option<&str>) -> bool {
+        match (self.owned_vdd_device_name(), query_device) {
+            (Some(owned_dev), Some(q)) => owned_dev.eq_ignore_ascii_case(q),
+            _ => false,
         }
     }
 
-    /// Snaps `requested` to the nearest advertised mode and applies it via
-    /// `ChangeDisplaySettingsExW` (no XML edit, no driver reload). Returns the applied mode.
+    /// Returns `true` if the owned virtual display can be unplugged without leaving the Host with
+    /// zero active monitors.
+    pub fn can_disable_vdd(&self) -> bool {
+        self.has_owned_vdd()
+            && (self.primary_borrowed_device.is_some()
+                || host::has_active_non_mtt_display(&display::list_displays()))
+    }
+
+    fn owned_device(&self) -> Result<&str, VddError> {
+        match (&self.owned_vdd_device, self.owned) {
+            (Some(name), true) => Ok(name.as_str()),
+            _ => Err(VddError::ReadOnlyDisplay(
+                self.device_name.clone().unwrap_or_default(),
+            )),
+        }
+    }
+
+    /// Snaps `requested` to the nearest advertised mode on the AetherDesk-owned virtual display
+    /// and applies it via `ChangeDisplaySettingsExW` (no XML edit, no driver reload).
     pub fn set_mode(&self, requested: VddResolution) -> Result<VddResolution, VddError> {
         let dev = self.owned_device()?;
         let mode = display::snap_to_supported_mode(dev, requested).ok_or_else(|| {
@@ -168,6 +210,79 @@ impl SessionDisplay {
     pub fn set_dpi(&self, target_percent: u32) -> Result<u32, VddError> {
         dpi::set_dpi_percent(self.owned_device()?, target_percent)
     }
+
+    /// Dynamically attaches (or resizes if already attached) an isolated AetherDesk-owned `MttVDD`
+    /// second virtual screen in **Extend** topology alongside an active 1080p physical monitor or
+    /// third-party virtual display (e.g. NetEase UU Remote `GameViewer`), without modifying any
+    /// existing screen.
+    pub fn enable_second_display(
+        &mut self,
+        initial_mode: VddResolution,
+    ) -> Result<VddDisplayInfo, VddError> {
+        if self.has_owned_vdd() {
+            let applied = self.set_mode(initial_mode)?;
+            let dev = self
+                .owned_vdd_device
+                .clone()
+                .unwrap_or_default();
+            self.device_name = Some(dev.clone());
+            return Ok(VddDisplayInfo {
+                device_name: dev,
+                device_string: "Virtual Display Driver".into(),
+                width: applied.width,
+                height: applied.height,
+                refresh_hz: applied.refresh_hz,
+                is_primary: false,
+            });
+        }
+
+        let _lock = lifecycle_lock();
+        let snap = display::list_displays();
+        if host::has_foreign_active_mtt(&snap, host::owner_marker_present()) {
+            return Err(VddError::ReadOnlyDisplay(
+                "MttVDD is currently active under another tool".into(),
+            ));
+        }
+
+        let vdd = self.controller.provision_owned_vdd_locked(
+            initial_mode,
+            host::has_active_non_mtt_display(&snap),
+        )?;
+        self.owned = true;
+        self.owned_vdd_device = Some(vdd.device_name.clone());
+        self.device_name = Some(vdd.device_name.clone());
+        Ok(vdd)
+    }
+
+    /// Unplugs the on-demand AetherDesk-owned second virtual screen and returns the borrowed
+    /// primary display GDI name (`\.\DISPLAY1` / `\.\DISPLAY35`) to switch capture back to.
+    pub fn disable_second_display(&mut self) -> Result<Option<String>, VddError> {
+        if !self.has_owned_vdd() {
+            return Ok(self.primary_borrowed_device.clone());
+        }
+        if !self.can_disable_vdd() {
+            return Err(VddError::DisplayModeFailed(
+                "Headless host requires at least one virtual display".into(),
+            ));
+        }
+        let _lock = lifecycle_lock();
+        tracing::info!(
+            "unplugging on-demand AetherDesk second virtual display {:?}",
+            self.owned_vdd_device
+        );
+        self.controller.set_display_count(0)?;
+        host::clear_owner_marker();
+        self.owned = false;
+        self.owned_vdd_device = None;
+        let fallback = self.primary_borrowed_device.clone().or_else(|| {
+            display::list_displays()
+                .into_iter()
+                .find(|d| d.attached && d.width > 0 && d.height > 0 && d.owner != DisplayOwner::Mtt)
+                .map(|d| d.device_name)
+        });
+        self.device_name = fallback.clone();
+        Ok(fallback)
+    }
 }
 
 impl Drop for SessionDisplay {
@@ -176,7 +291,10 @@ impl Drop for SessionDisplay {
             return;
         }
         let _lock = lifecycle_lock();
-        tracing::info!("unplugging AetherDesk-owned virtual display {:?}", self.device_name);
+        tracing::info!(
+            "unplugging AetherDesk-owned virtual display {:?}",
+            self.owned_vdd_device.as_ref().or(self.device_name.as_ref())
+        );
         match self.controller.set_display_count(0) {
             Ok(()) => host::clear_owner_marker(),
             Err(err) => tracing::warn!("failed to unplug owned virtual display: {err}"),
@@ -300,10 +418,13 @@ impl VddController {
         let _lock = lifecycle_lock();
         let plan = host::plan_host_display(&display::list_displays(), force_mtt);
         let keep_resident = host::keep_resident_from_env();
+        let displays = display::list_displays();
         let mut session = SessionDisplay {
             controller: self.clone(),
             plan: plan.clone(),
             device_name: None,
+            primary_borrowed_device: None,
+            owned_vdd_device: None,
             owned: false,
             keep_resident,
         };
@@ -311,43 +432,101 @@ impl VddController {
         if let HostDisplayPlan::Borrow { device_name, owner } = plan {
             // An active MTT display is ours only if our marker survived (crash residue or
             // AETHER_VDD_KEEP_RESIDENT); otherwise another app owns it and we never touch it.
-            session.owned = owner == DisplayOwner::Mtt && host::owner_marker_present();
+            let adopted_mtt = owner == DisplayOwner::Mtt && host::owner_marker_present();
+            session.owned = adopted_mtt;
+            if adopted_mtt {
+                session.owned_vdd_device = Some(device_name.clone());
+            } else {
+                session.primary_borrowed_device = Some(device_name.clone());
+            }
             session.device_name = Some(device_name);
             return Ok(session);
         }
 
-        let created = (|| -> Result<String, VddError> {
+        let vdd = self.provision_owned_vdd_locked(
+            initial_mode,
+            host::has_active_non_mtt_display(&displays),
+        )?;
+        session.device_name = Some(vdd.device_name.clone());
+        session.owned_vdd_device = Some(vdd.device_name);
+        session.owned = true;
+        Ok(session)
+    }
+
+    fn provision_owned_vdd_locked(
+        &self,
+        initial_mode: VddResolution,
+        extend_with_existing: bool,
+    ) -> Result<VddDisplayInfo, VddError> {
+        let created = (|| -> Result<VddDisplayInfo, VddError> {
             let _ = self.ensure_physical_gpu_bound(false);
             xml::ensure_resolution_pool_in_file(&self.settings_path, initial_mode)?;
             // Marker first: if we crash mid-creation, the next host start still cleans up.
             host::write_owner_marker()?;
             self.set_display_count(1)?;
-            Ok(self.wait_for_vdd_display(Duration::from_secs(5))?.device_name)
-        })();
-        match created {
-            Ok(name) => {
-                session.device_name = Some(name);
-                session.owned = true;
+            let mut info = if extend_with_existing {
+                match self.wait_for_vdd_display(Duration::from_millis(1400)) {
+                    Ok(found) => found,
+                    Err(_) => {
+                        let _ = display::ensure_extend_topology();
+                        self.wait_for_vdd_display(Duration::from_millis(3800))?
+                    }
+                }
+            } else {
+                self.wait_for_vdd_display(Duration::from_secs(5))?
+            };
+            if extend_with_existing
+                && display::is_display_cloned_with_other(
+                    &info.device_name,
+                    &display::list_displays(),
+                )
+            {
+                tracing::info!(
+                    "switching virtual display {} from Duplicate to Extend topology",
+                    info.device_name
+                );
+                let _ = display::ensure_extend_topology();
+                std::thread::sleep(Duration::from_millis(220));
+                if let Some(refreshed) = display::list_vdd_displays().into_iter().next() {
+                    info = refreshed;
+                }
             }
+            if let Some(snapped) = display::snap_to_supported_mode(&info.device_name, initial_mode)
+            {
+                match display::apply_display_mode(&info.device_name, snapped) {
+                    Ok(()) => {
+                        info.width = snapped.width;
+                        info.height = snapped.height;
+                        info.refresh_hz = snapped.refresh_hz;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "virtual display mode {snapped} on {} not applied: {err}",
+                            info.device_name
+                        );
+                    }
+                }
+            }
+            Ok(info)
+        })();
+
+        match created {
+            Ok(info) => Ok(info),
             Err(err) => {
                 // Roll back inline (not via Drop: we already hold the lifecycle lock).
                 if host::owner_marker_present() {
                     let _ = self.set_display_count(0);
                     host::clear_owner_marker();
                 }
-                return Err(err);
+                Err(err)
             }
         }
-        if let Err(err) = session.set_mode(initial_mode) {
-            tracing::warn!("initial virtual display mode {initial_mode} not applied: {err}");
-        }
-        Ok(session)
     }
 
     /// Host-start self check: unplugs an MTT display left behind by a crashed AetherDesk session
-    /// (ownership marker present, no session running). Returns `true` if something was cleaned.
+    /// (stale ownership marker whose recorded PID is no longer alive). Returns `true` if cleaned.
     pub fn cleanup_stale_owned_display(&self) -> bool {
-        if !host::owner_marker_present() || host::keep_resident_from_env() {
+        if !host::has_stale_owner_marker() || host::keep_resident_from_env() {
             return false;
         }
         let _lock = lifecycle_lock();

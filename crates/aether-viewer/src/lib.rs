@@ -1,6 +1,7 @@
 use aether_audio::ViewerAudioHandle;
 use aether_codec::{
     is_keyframe_packet, CodecPreference, ScreenDecoder, StreamPlan, StreamResolution,
+    MAX_STREAM_DIMS,
 };
 use aether_crypto::DeviceIdentity;
 use aether_input::ClipboardBridge;
@@ -62,6 +63,45 @@ struct HostTelemetrySnapshot {
     drops: u32,
     pipeline_us: u32,
     encoder: String,
+}
+
+/// Live multi-monitor & on-demand virtual display topology reported by the Host.
+struct SharedDisplayTopology {
+    monitor_count: AtomicU8,
+    vdd_enabled: AtomicBool,
+    active_is_owned_vdd: AtomicBool,
+    /// Effective desktop resolution ceiling for `StreamResolution::plan`:
+    /// - When viewing a physical or borrowed third-party monitor (`active_is_owned_vdd = false`),
+    ///   capped to that monitor's native `(active_width, active_height)`.
+    /// - When viewing an AetherDesk-owned virtual display (`active_is_owned_vdd = true`),
+    ///   unlocked to `MAX_STREAM_DIMS` (`3840x2160`) so `4K / 2K / 1080p / Auto` scale freely.
+    effective_host_dims: Mutex<(u32, u32)>,
+    notify: Notify,
+}
+
+impl SharedDisplayTopology {
+    fn new(initial_monitor_count: u8, initial_dims: (u32, u32)) -> Self {
+        Self {
+            monitor_count: AtomicU8::new(initial_monitor_count.max(1)),
+            vdd_enabled: AtomicBool::new(false),
+            active_is_owned_vdd: AtomicBool::new(false),
+            effective_host_dims: Mutex::new(initial_dims),
+            notify: Notify::new(),
+        }
+    }
+}
+
+fn desired_vdd_initial_dims(res: StreamResolution, window: Option<(u32, u32)>) -> (u32, u32) {
+    match res {
+        StreamResolution::Fixed2160p | StreamResolution::Native => (3840, 2160),
+        StreamResolution::Fixed1440p => (2560, 1440),
+        StreamResolution::Fixed1080p => (1920, 1080),
+        StreamResolution::Fixed720p => (1280, 720),
+        StreamResolution::Auto => {
+            let (w, h) = window.unwrap_or((2560, 1440));
+            (w.clamp(640, 3840) & !1, h.clamp(480, 2160) & !1)
+        }
+    }
 }
 
 fn format_latency_stages(
@@ -269,7 +309,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     let (size_tx, mut size_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
     let (action_tx, mut action_rx) = tokio::sync::mpsc::unbounded_channel::<ViewportAction>();
     let latest_frame = LatestFrameQueue::default();
-    let fast_move: FastMoveSlot = Arc::new(std::sync::OnceLock::new());
+    let fast_move: FastMoveSlot = Arc::new(std::sync::RwLock::new(None));
     let init_w = first_session.desktop_width;
     let init_h = first_session.desktop_height;
     let title = format!("AetherDesk - {short_label}");
@@ -589,7 +629,7 @@ async fn handle_viewport_action(
     proxy: &ViewportProxy,
     resolution: &Arc<Mutex<StreamResolution>>,
     scale_mode: &Arc<Mutex<DisplayScaleMode>>,
-    host: (u32, u32),
+    topology: &Arc<SharedDisplayTopology>,
     yuv444: bool,
     hevc: bool,
     fps: u8,
@@ -598,7 +638,6 @@ async fn handle_viewport_action(
     last: &mut StreamPlan,
     last_window: Option<(u32, u32)>,
     pending_resize: &mut Option<tokio::time::Instant>,
-    monitor_count: u8,
     active_monitor: &Arc<AtomicU8>,
     audio_handle: &Option<Arc<ViewerAudioHandle>>,
     audio_muted: &Arc<AtomicBool>,
@@ -608,12 +647,19 @@ async fn handle_viewport_action(
 ) -> bool {
     let plan_fps = if fps == 0 { 60 } else { fps };
     let sync_toolbar = |res: StreamResolution, scale: DisplayScaleMode, mon: u8, muted: bool| {
+        let mon_total = topology.monitor_count.load(Ordering::Relaxed).max(1);
+        let mon_lbl = if mon_total > 1 {
+            format!("Mon {}/{mon_total}", mon + 1)
+        } else {
+            format!("Mon {}", mon + 1)
+        };
         let _ = proxy.send_event(ViewportEvent::UpdateToolbarState {
             resolution_label: res.label().to_string(),
             scale_label: scale.short_label().to_string(),
-            monitor_label: format!("Mon {}", mon + 1),
+            monitor_label: mon_lbl,
+            vdd_enabled: topology.vdd_enabled.load(Ordering::Relaxed),
             audio_muted: muted,
-            show_stats: false,
+            show_stats: None,
         });
     };
     match action {
@@ -624,17 +670,30 @@ async fn handle_viewport_action(
                 *g
             };
             *pending_resize = None;
+            let host = *topology.effective_host_dims.lock();
+            let is_owned_vdd = topology.active_is_owned_vdd.load(Ordering::Relaxed);
             let plan = next_res.plan(host, last_window, plan_fps);
             *last = plan;
             for msg in stream_control_messages_with_policy(plan, fps, bitrate_mbps, yuv444, hevc, fluid_motion) {
+                if !is_owned_vdd && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. }) {
+                    continue;
+                }
                 if out.send(msg).is_err() {
                     return false;
                 }
             }
-            *hud_note.lock() = Some((
-                format!("Res: {} ({}x{})", next_res.label(), plan.output.0, plan.output.1),
-                Instant::now(),
-            ));
+            let req_max = next_res.max_output(last_window.unwrap_or(host));
+            let note = if !is_owned_vdd && (req_max.0 > host.0 || req_max.1 > host.1) && next_res != StreamResolution::Native {
+                format!(
+                    "Res: {} (capped {}x{} — click VDD for 4K virtual screen)",
+                    next_res.label(),
+                    plan.output.0,
+                    plan.output.1
+                )
+            } else {
+                format!("Res: {} ({}x{})", next_res.label(), plan.output.0, plan.output.1)
+            };
+            *hud_note.lock() = Some((note, Instant::now()));
             sync_toolbar(
                 next_res,
                 *scale_mode.lock(),
@@ -657,6 +716,7 @@ async fn handle_viewport_action(
         }
         ViewportAction::CycleMonitor | ViewportAction::SelectMonitor(_) => {
             let cur = active_monitor.load(Ordering::Relaxed);
+            let monitor_count = topology.monitor_count.load(Ordering::Relaxed).max(1);
             match resolve_monitor_target(&action, cur, monitor_count) {
                 Ok(next) => {
                     active_monitor.store(next, Ordering::Relaxed);
@@ -669,7 +729,7 @@ async fn handle_viewport_action(
                         return false;
                     }
                     *hud_note.lock() = Some((
-                        format!("Monitor {}/{}", next + 1, monitor_count.max(1)),
+                        format!("Monitor {}/{}", next + 1, monitor_count),
                         Instant::now(),
                     ));
                     sync_toolbar(
@@ -683,6 +743,31 @@ async fn handle_viewport_action(
                     *hud_note.lock() = Some((msg, Instant::now()));
                 }
             }
+            hud_notify.notify_one();
+        }
+        ViewportAction::ToggleVirtualDisplay => {
+            let enable = !topology.vdd_enabled.load(Ordering::Relaxed);
+            let cur_res = *resolution.lock();
+            let (req_w, req_h) = desired_vdd_initial_dims(cur_res, last_window);
+            if out
+                .send(ControlMessage::SetVirtualDisplayEnabled {
+                    enabled: enable,
+                    width: req_w,
+                    height: req_h,
+                    refresh_hz: u16::from(plan_fps.max(60)),
+                })
+                .is_err()
+            {
+                return false;
+            }
+            *hud_note.lock() = Some((
+                if enable {
+                    format!("Opening virtual screen ({req_w}x{req_h})...")
+                } else {
+                    "Closing virtual screen...".to_string()
+                },
+                Instant::now(),
+            ));
             hud_notify.notify_one();
         }
         ViewportAction::ToggleAudioMute => {
@@ -739,14 +824,13 @@ async fn drive_viewport_controls(
     proxy: ViewportProxy,
     resolution: Arc<Mutex<StreamResolution>>,
     scale_mode: Arc<Mutex<DisplayScaleMode>>,
-    host: (u32, u32),
+    topology: Arc<SharedDisplayTopology>,
     yuv444: bool,
     hevc: bool,
     fps: u8,
     bitrate_mbps: u32,
     fluid_motion: bool,
     mut last: StreamPlan,
-    monitor_count: u8,
     active_monitor: Arc<AtomicU8>,
     audio_handle: Option<Arc<ViewerAudioHandle>>,
     audio_muted: Arc<AtomicBool>,
@@ -758,13 +842,24 @@ async fn drive_viewport_controls(
     let mut last_window: Option<(u32, u32)> = None;
     let mut pending_resize: Option<tokio::time::Instant> = None;
 
-    let _ = proxy.send_event(ViewportEvent::UpdateToolbarState {
-        resolution_label: resolution.lock().label().to_string(),
-        scale_label: scale_mode.lock().short_label().to_string(),
-        monitor_label: format!("Mon {}", active_monitor.load(Ordering::Relaxed) + 1),
-        audio_muted: audio_muted.load(Ordering::Relaxed),
-        show_stats: false,
-    });
+    let emit_toolbar = || {
+        let mon_total = topology.monitor_count.load(Ordering::Relaxed).max(1);
+        let mon_idx = active_monitor.load(Ordering::Relaxed);
+        let mon_lbl = if mon_total > 1 {
+            format!("Mon {}/{mon_total}", mon_idx + 1)
+        } else {
+            format!("Mon {}", mon_idx + 1)
+        };
+        let _ = proxy.send_event(ViewportEvent::UpdateToolbarState {
+            resolution_label: resolution.lock().label().to_string(),
+            scale_label: scale_mode.lock().short_label().to_string(),
+            monitor_label: mon_lbl,
+            vdd_enabled: topology.vdd_enabled.load(Ordering::Relaxed),
+            audio_muted: audio_muted.load(Ordering::Relaxed),
+            show_stats: None,
+        });
+    };
+    emit_toolbar();
 
     loop {
         let sleep_fut = async {
@@ -776,6 +871,28 @@ async fn drive_viewport_controls(
         };
 
         tokio::select! {
+            _ = topology.notify.notified() => {
+                emit_toolbar();
+                let cur_res = *resolution.lock();
+                let host = *topology.effective_host_dims.lock();
+                let is_owned_vdd = topology.active_is_owned_vdd.load(Ordering::Relaxed);
+                let plan = cur_res.plan(host, last_window, plan_fps);
+                if plan.output != last.output || plan.max_output != last.max_output {
+                    last = plan;
+                    for msg in stream_control_messages_with_policy(plan, fps, bitrate_mbps, yuv444, hevc, fluid_motion) {
+                        // Do not re-emit `SetVirtualDisplayMode` in response to `DisplayTopologyChanged`:
+                        // the virtual display just reported its newly applied mode, so only update
+                        // encoder `StreamViewport` + `ConfigureStream` bitrate/FPS!
+                        if matches!(msg, ControlMessage::SetVirtualDisplayMode { .. }) {
+                            continue;
+                        }
+                        let _ = is_owned_vdd;
+                        if out.send(msg).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
             maybe_size = size_rx.recv() => {
                 let Some(size) = maybe_size else {
                     break;
@@ -791,10 +908,15 @@ async fn drive_viewport_controls(
                 pending_resize = None;
                 let cur_res = *resolution.lock();
                 if cur_res.follows_window() {
+                    let host = *topology.effective_host_dims.lock();
+                    let is_owned_vdd = topology.active_is_owned_vdd.load(Ordering::Relaxed);
                     let plan = cur_res.plan(host, last_window, plan_fps);
                     if plan.output != last.output {
                         last = plan;
                         for msg in stream_control_messages_with_policy(plan, fps, bitrate_mbps, yuv444, hevc, fluid_motion) {
+                            if !is_owned_vdd && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. }) {
+                                continue;
+                            }
                             if out.send(msg).is_err() {
                                 return;
                             }
@@ -814,7 +936,7 @@ async fn drive_viewport_controls(
                     &proxy,
                     &resolution,
                     &scale_mode,
-                    host,
+                    &topology,
                     yuv444,
                     hevc,
                     fps,
@@ -823,7 +945,6 @@ async fn drive_viewport_controls(
                     &mut last,
                     last_window,
                     &mut pending_resize,
-                    monitor_count,
                     &active_monitor,
                     &audio_handle,
                     &audio_muted,
@@ -919,6 +1040,9 @@ async fn run_viewer_streams(
     let fm_ctrl = setup.fluid_motion;
     let plan_ctrl = setup.initial_plan;
     let host_dims = (session.desktop_width, session.desktop_height);
+    let topology = Arc::new(SharedDisplayTopology::new(monitor_count, host_dims));
+    let topology_ctrl = topology.clone();
+    let topology_hud = topology.clone();
 
     let note_files = transfer_note.clone();
     let file_allowed = (granted_caps & CAP_FILE_TRANSFER) != 0;
@@ -1390,8 +1514,17 @@ async fn run_viewer_streams(
             } else {
                 format!("{bitrate_mbps}M")
             };
-            let mon_str = if monitor_count > 1 {
-                format!(" | Mon {}/{monitor_count}", mon_hud.load(Ordering::Relaxed) + 1)
+            let live_mon_count = topology_hud.monitor_count.load(Ordering::Relaxed).max(1);
+            let vdd_tag = if topology_hud.active_is_owned_vdd.load(Ordering::Relaxed) {
+                " [VDD]"
+            } else {
+                ""
+            };
+            let mon_str = if live_mon_count > 1 || !vdd_tag.is_empty() {
+                format!(
+                    " | Mon {}/{live_mon_count}{vdd_tag}",
+                    mon_hud.load(Ordering::Relaxed) + 1
+                )
             } else {
                 String::new()
             };
@@ -1531,9 +1664,11 @@ async fn run_viewer_streams(
     let fast_sender = input_sender.fast_move_sender();
     {
         let fast_for_ui = fast_sender.clone();
-        let _ = setup
+        *setup
             .fast_move
-            .set(Box::new(move |x, y| fast_for_ui.send_move(x, y)));
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) =
+            Some(Box::new(move |x, y| fast_for_ui.send_move(x, y)));
     }
     let input_send_task = tokio::spawn(async move {
         let mut input_rx = input_rx.lock().await;
@@ -1608,14 +1743,13 @@ async fn run_viewer_streams(
         proxy_ctrl,
         res_ctrl,
         scale_ctrl,
-        host_dims,
+        topology_ctrl,
         yuv_ctrl,
         hevc_ctrl,
         fps_ctrl,
         br_ctrl,
         fm_ctrl,
         plan_ctrl,
-        monitor_count,
         mon_ctrl,
         audio_ctrl,
         muted_ctrl,
@@ -1700,6 +1834,30 @@ async fn run_viewer_streams(
                     }
                     ControlMessage::HostNotice { text } => {
                         *transfer_note.lock() = Some((text, Instant::now()));
+                        hud_notify.notify_one();
+                    }
+                    ControlMessage::DisplayTopologyChanged {
+                        monitor_count: new_count,
+                        active_monitor: new_active,
+                        active_width,
+                        active_height,
+                        vdd_enabled,
+                        active_is_owned_vdd,
+                    } => {
+                        topology
+                            .monitor_count
+                            .store(new_count.max(1), Ordering::Relaxed);
+                        active_monitor.store(new_active, Ordering::Relaxed);
+                        topology.vdd_enabled.store(vdd_enabled, Ordering::Relaxed);
+                        topology
+                            .active_is_owned_vdd
+                            .store(active_is_owned_vdd, Ordering::Relaxed);
+                        *topology.effective_host_dims.lock() = if active_is_owned_vdd {
+                            MAX_STREAM_DIMS
+                        } else {
+                            (active_width.max(2), active_height.max(2))
+                        };
+                        topology.notify.notify_one();
                         hud_notify.notify_one();
                     }
                     ControlMessage::UdpFastPathOffer {
@@ -1867,5 +2025,34 @@ mod tests {
             fluid_msgs[5],
             ControlMessage::SetDegradePolicy { fluid_motion: true }
         ));
+    }
+
+    #[test]
+    fn test_desired_vdd_initial_dims_and_dynamic_super_res_plan() {
+        // Opening second virtual screen in Native or 4K mode unlocks 3840x2160 super-resolution.
+        assert_eq!(
+            desired_vdd_initial_dims(StreamResolution::Native, Some((1920, 1080))),
+            (3840, 2160)
+        );
+        assert_eq!(
+            desired_vdd_initial_dims(StreamResolution::Fixed2160p, None),
+            (3840, 2160)
+        );
+        assert_eq!(
+            desired_vdd_initial_dims(StreamResolution::Fixed1440p, None),
+            (2560, 1440)
+        );
+        assert_eq!(
+            desired_vdd_initial_dims(StreamResolution::Auto, Some((2881, 1801))),
+            (2880, 1800)
+        );
+
+        // On a 1080p physical/borrowed monitor, Fixed2160p caps output at 1920x1080;
+        // once DisplayTopologyChanged flips active_is_owned_vdd=true, MAX_STREAM_DIMS unlocks 4K.
+        let phy_plan = StreamResolution::Fixed2160p.plan((1920, 1080), None, 60);
+        assert_eq!(phy_plan.output, (1920, 1080));
+        let vdd_plan = StreamResolution::Fixed2160p.plan(MAX_STREAM_DIMS, None, 60);
+        assert_eq!(vdd_plan.output, (3840, 2160));
+        assert!(vdd_plan.bitrate_kbps > phy_plan.bitrate_kbps);
     }
 }

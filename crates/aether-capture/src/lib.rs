@@ -119,6 +119,17 @@ impl DesktopCapturer {
         }
     }
 
+    pub fn monitor_index(&self) -> u32 {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.monitor_index()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0
+        }
+    }
+
     pub fn desktop_rect(&self) -> (i32, i32, i32, i32) {
         #[cfg(target_os = "windows")]
         {
@@ -218,6 +229,20 @@ impl DesktopCapturer {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = monitor_index;
+        }
+        Ok(())
+    }
+
+    /// Switches DXGI capture directly to `device_name` (`\.\DISPLAYn`) and pins future
+    /// re-acquires by name so third-party virtual display hot-plugs never shift our target screen.
+    pub fn switch_device(&mut self, device_name: &str) -> anyhow::Result<()> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner = win_dxgi::DxgiCapturer::open_device(device_name)?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = device_name;
         }
         Ok(())
     }

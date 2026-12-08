@@ -1645,7 +1645,17 @@ impl ScreenEncoder {
                 .hw
                 .as_ref()
                 .is_some_and(|hw| hw.uses_d3d11_surfaces());
-            if self.hw.as_ref().is_some_and(HwEncoder::is_nvenc)
+            // Route NVENC Direct uniformly through VRAM `D3d11VideoConverter` (`~0.15ms` zero-copy
+            // `BGRA/RGBA/R10G10B10A2/FP16 -> BT.709 Studio NV12`) by default. Bypassing CSC when
+            // `input.dims == enc.dims` flipped an active `NvencEncoder` session mid-stream between
+            // `NV_ENC_BUFFER_FORMAT_NV12` (scaled) and `NV_ENC_BUFFER_FORMAT_ARGB` (1:1) on
+            // resolution switches and caused U/V channel-swap purple screens on IddCx RGBA/10-bit
+            // virtual display swapchains (such as NetEase UU Remote `GameViewerIddDriver`).
+            let allow_nvenc_raw_bgra = std::env::var("AETHER_NVENC_RAW_BGRA")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+            if allow_nvenc_raw_bgra
+                && self.hw.as_ref().is_some_and(HwEncoder::is_nvenc)
                 && input.width == enc_w
                 && input.height == enc_h
                 && !self.nvenc_direct_bgra_failed
