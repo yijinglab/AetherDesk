@@ -54,13 +54,26 @@ static NEXT_DEVICE_GEN: AtomicU64 = AtomicU64::new(1);
 /// RAII guard ensuring `IDXGIOutputDuplication::ReleaseFrame` is always invoked under the
 /// shared `ID3D11Multithread` lock once `AcquireNextFrame` succeeds, preventing WDDM/UMD
 /// (`atidxx64.dll`) surface-unmap races against `VideoProcessorBlt` and `AMF::SubmitInput`.
-struct FrameReleaseGuard(IDXGIOutputDuplication, ID3D11Device);
+struct FrameReleaseGuard(Option<IDXGIOutputDuplication>, ID3D11Device);
+
+impl FrameReleaseGuard {
+    fn release_explicit(&mut self) -> windows::core::Result<()> {
+        if let Some(dupl) = self.0.take() {
+            let _lock = D3d11LockGuard::acquire(&self.1);
+            unsafe { dupl.ReleaseFrame() }
+        } else {
+            Ok(())
+        }
+    }
+}
 
 impl Drop for FrameReleaseGuard {
     fn drop(&mut self) {
-        let _lock = D3d11LockGuard::acquire(&self.1);
-        unsafe {
-            let _ = self.0.ReleaseFrame();
+        if let Some(dupl) = self.0.take() {
+            let _lock = D3d11LockGuard::acquire(&self.1);
+            unsafe {
+                let _ = dupl.ReleaseFrame();
+            }
         }
     }
 }
@@ -213,10 +226,23 @@ pub struct DxgiCapturer {
     last_cursor_visible: bool,
     consecutive_reacquires: u32,
     reacquire_generation: u64,
+    quiet_same_device_reacquires: u64,
+    last_reacquire_summary_at: Instant,
     /// GDI name (`\\.\DISPLAYn`) this capture is pinned to. Flat DXGI indices float whenever any
     /// app hot-plugs a virtual screen, so every re-acquire re-resolves the index by name.
     bound_name: Option<String>,
     bound_missing_since: Option<Instant>,
+}
+
+fn output_desc_device_name(
+    desc: &windows::Win32::Graphics::Dxgi::DXGI_OUTPUT_DESC,
+) -> String {
+    let len = desc
+        .DeviceName
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.DeviceName.len());
+    String::from_utf16_lossy(&desc.DeviceName[..len])
 }
 
 impl DxgiCapturer {
@@ -269,6 +295,8 @@ impl DxgiCapturer {
             last_cursor_visible: true,
             consecutive_reacquires: 0,
             reacquire_generation: 0,
+            quiet_same_device_reacquires: 0,
+            last_reacquire_summary_at: Instant::now(),
             bound_name,
             bound_missing_since: None,
         })
@@ -496,6 +524,59 @@ impl DxgiCapturer {
     /// dynamic refresh rate switch / UAC prompt / fullscreen transition). Preserving `self.device`
     /// keeps downstream Intel QSV / AMD AMF / NVENC hardware encoders bound to the same device so
     /// zero-copy VRAM textures never become cross-device invalid.
+    fn install_reacquired_dupl(
+        &mut self,
+        output1: IDXGIOutput1,
+        dupl: IDXGIOutputDuplication,
+    ) {
+        let (w, h, desktop_rect) = Self::query_output_geometry(&output1, &dupl);
+        let geometry_changed =
+            (w, h) != (self.width, self.height) || desktop_rect != self.desktop_rect;
+        if self.ring_dims != (w, h) {
+            self.gpu_ring = Default::default();
+            self.ring_cursor = 0;
+            self.ring_dims = (0, 0);
+        }
+        self.width = w;
+        self.height = h;
+        self.desktop_rect = desktop_rect;
+        self.output = output1;
+        self.dupl = Some(dupl);
+        // Only force a blocking 16 ms static VBlank refresh if we have never captured an initial
+        // frame yet OR display geometry changed. Third-party IddCx drivers (e.g. NetEase UU
+        // `GameViewerIddDriver`) invalidate DXGI duplication every 5.00 s at identical resolution;
+        // forcing `needs_static_refresh = true` previously stalled the shared `ID3D11Device` lock
+        // for 16 ms inside `AcquireNextFrame(16)` every 5 seconds!
+        self.needs_static_refresh = !self.has_captured_initial || geometry_changed;
+        self.dupl_opened_at = Instant::now();
+        self.reacquire_generation = self.reacquire_generation.saturating_add(1);
+
+        if !self.has_captured_initial || geometry_changed || self.consecutive_reacquires >= 2 {
+            tracing::info!(
+                "DXGI output duplication re-acquired on existing D3D11Device ({w}x{h})"
+            );
+        } else {
+            self.quiet_same_device_reacquires =
+                self.quiet_same_device_reacquires.saturating_add(1);
+            if self.quiet_same_device_reacquires == 1 {
+                tracing::info!(
+                    "DXGI output duplication fast-refreshed on existing D3D11Device ({w}x{h}); coalescing periodic virtual-display refresh logs"
+                );
+            } else if self.last_reacquire_summary_at.elapsed() >= Duration::from_secs(300) {
+                self.last_reacquire_summary_at = Instant::now();
+                tracing::info!(
+                    "DXGI output duplication fast-refreshed {} times on existing D3D11Device ({w}x{h}) with 0 stalls",
+                    self.quiet_same_device_reacquires
+                );
+            } else {
+                tracing::debug!(
+                    "DXGI output duplication fast-refreshed on existing D3D11Device ({w}x{h}, count={})",
+                    self.quiet_same_device_reacquires
+                );
+            }
+        }
+    }
+
     fn reacquire_duplication_same_device(&mut self) -> anyhow::Result<()> {
         self.dupl = None;
 
@@ -503,6 +584,42 @@ impl DxgiCapturer {
             if self.device.GetDeviceRemovedReason().is_err() {
                 return self.rebuild_device_pipeline();
             }
+
+            // Fast cached-output path (<1 ms, OBS / Sunshine pattern): skip two full WDDM
+            // `CreateDXGIFactory1` adapter/output bus scans (~20 ms) and `OpenInputDesktop`
+            // syscalls when our cached `IDXGIOutput1` is still attached with the same GDI name.
+            if self.consecutive_reacquires <= 1 {
+                if let Ok(desc) = self.output.GetDesc() {
+                    let name_matches = self
+                        .bound_name
+                        .as_deref()
+                        .is_none_or(|b| output_desc_device_name(&desc).eq_ignore_ascii_case(b));
+                    if desc.AttachedToDesktop.as_bool() && name_matches {
+                        let cached_out = self.output.clone();
+                        let fast_dupl = {
+                            let _lock = D3d11LockGuard::acquire(&self.device);
+                            cached_out.DuplicateOutput(&self.device)
+                        };
+                        match fast_dupl {
+                            Ok(dupl) => {
+                                self.install_reacquired_dupl(cached_out, dupl);
+                                return Ok(());
+                            }
+                            Err(e)
+                                if e.code() == DXGI_ERROR_DEVICE_REMOVED
+                                    || e.code() == DXGI_ERROR_DEVICE_RESET =>
+                            {
+                                return self.rebuild_device_pipeline();
+                            }
+                            Err(_) => {
+                                // Fall through to input-desktop rebind + full DXGI enumeration.
+                            }
+                        }
+                    }
+                }
+            }
+
+            Self::rebind_thread_to_input_desktop();
 
             let Some(target_idx) = self.resolve_target_index() else {
                 std::thread::sleep(Duration::from_millis(25));
@@ -535,23 +652,7 @@ impl DxgiCapturer {
             };
             match new_dupl {
                 Ok(dupl) => {
-                    let (w, h, desktop_rect) = Self::query_output_geometry(&output1, &dupl);
-                    if self.ring_dims != (w, h) {
-                        self.gpu_ring = Default::default();
-                        self.ring_cursor = 0;
-                        self.ring_dims = (0, 0);
-                    }
-                    self.width = w;
-                    self.height = h;
-                    self.desktop_rect = desktop_rect;
-                    self.output = output1;
-                    self.dupl = Some(dupl);
-                    self.needs_static_refresh = true;
-                    self.dupl_opened_at = Instant::now();
-                    self.reacquire_generation = self.reacquire_generation.saturating_add(1);
-                    tracing::info!(
-                        "DXGI output duplication re-acquired on existing D3D11Device ({w}x{h})"
-                    );
+                    self.install_reacquired_dupl(output1, dupl);
                     Ok(())
                 }
                 Err(e)
@@ -615,7 +716,14 @@ impl DxgiCapturer {
 
     pub fn poll_next(&mut self, timeout_ms: u32) -> anyhow::Result<CaptureTick> {
         if self.dupl.is_none() {
-            self.reacquire_duplication_same_device()?;
+            self.consecutive_reacquires = self.consecutive_reacquires.saturating_add(1);
+            if self.consecutive_reacquires <= 2 {
+                self.reacquire_duplication_same_device()?;
+            } else {
+                let backoff_ms = (self.consecutive_reacquires.min(10) as u64) * 80;
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                self.rebuild_device_pipeline()?;
+            }
             if self.dupl.is_none() {
                 return Ok(CaptureTick {
                     frame: None,
@@ -660,7 +768,12 @@ impl DxgiCapturer {
                 {
                     self.consecutive_reacquires = self.consecutive_reacquires.saturating_add(1);
                     let attempt = self.consecutive_reacquires;
-                    if attempt <= 3 || attempt % 20 == 0 {
+                    if attempt == 1 && self.has_captured_initial {
+                        tracing::debug!(
+                            "DXGI AcquireNextFrame transient refresh ({:?}); fast-reacquiring...",
+                            e.code()
+                        );
+                    } else if attempt <= 3 || attempt % 20 == 0 {
                         tracing::warn!(
                             "DXGI AcquireNextFrame failed ({:?}, consecutive={attempt}); recovering...",
                             e.code()
@@ -668,7 +781,6 @@ impl DxgiCapturer {
                     }
                     // Drop the stale duplication handle BEFORE re-acquiring or rebuilding.
                     drop(dupl);
-                    Self::rebind_thread_to_input_desktop();
                     if attempt == 1 {
                         self.reacquire_duplication_same_device()?;
                     } else if attempt == 2 {
@@ -701,7 +813,7 @@ impl DxgiCapturer {
 
             // Guarantee `ReleaseFrame()` runs on every exit path under `ID3D11Multithread`,
             // preventing `DXGI_ERROR_INVALID_CALL` deadlocks and shared-device UMD races.
-            let _release_guard = FrameReleaseGuard(dupl, self.device.clone());
+            let mut release_guard = FrameReleaseGuard(Some(dupl), self.device.clone());
 
             let captured_at = Instant::now();
             let timestamp_us = captured_at.duration_since(self.epoch).as_micros() as u64;
@@ -811,6 +923,16 @@ impl DxgiCapturer {
             } else {
                 None
             };
+
+            if let Err(rel_err) = release_guard.release_explicit() {
+                let code = rel_err.code();
+                if code == DXGI_ERROR_ACCESS_LOST || code == DXGI_ERROR_INVALID_CALL_HR {
+                    // Third-party IddCx 5s heartbeat or DWM invalidated the duplication while
+                    // releasing the frame; clear `self.dupl` proactively so the next tick
+                    // fast-reacquires cleanly without tripping `0x887A0001` (`INVALID_CALL`).
+                    self.dupl = None;
+                }
+            }
 
             Ok(CaptureTick { frame, cursor })
         }
