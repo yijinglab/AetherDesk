@@ -111,6 +111,12 @@ codegen-units = 16
 panic = "abort"
 strip = "symbols"
 
+# Keep peak LLVM memory low on the ~50k-line Slint UI launcher binary while preserving full
+# opt-level = 3 across every codec, FEC, network, capture, audio, and wgpu render crate.
+[profile.release.package.aether-desktop]
+opt-level = 2
+codegen-units = 4
+
 # Dedicated Fat-LTO single-codegen profile for the lightweight aether-relay & aether-signal
 # server binaries (avoids OOM/slowdowns on the heavy Slint+wgpu aether-desktop CI build).
 [profile.release-relay]

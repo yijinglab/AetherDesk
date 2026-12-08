@@ -368,7 +368,8 @@ mod win_text {
             true
         }
 
-        pub fn shape_and_rasterize(&mut self, text: &str, px_height: u16, bold: bool) -> &GlyphRun {
+        #[inline(never)]
+pub fn shape_and_rasterize(&mut self, text: &str, px_height: u16, bold: bool) -> &GlyphRun {
             let key = (text.to_string(), px_height.max(10), bold);
             if !self.cache.contains_key(&key) {
                 if self.cache.len() >= 384 {
@@ -380,7 +381,8 @@ mod win_text {
             self.cache.get(&key).expect("cached glyph run")
         }
 
-        fn rasterize_uncached(&mut self, text: &str, px_height: u16, bold: bool) -> GlyphRun {
+        #[inline(never)]
+fn rasterize_uncached(&mut self, text: &str, px_height: u16, bold: bool) -> GlyphRun {
             if text.is_empty() || self.hdc == 0 {
                 return GlyphRun {
                     width: 0,
@@ -458,7 +460,8 @@ mod fallback_text {
     pub struct TextEngine;
 
     impl TextEngine {
-        pub fn shape_and_rasterize(&mut self, text: &str, px_height: u16, _bold: bool) -> GlyphRun {
+        #[inline(never)]
+pub fn shape_and_rasterize(&mut self, text: &str, px_height: u16, _bold: bool) -> GlyphRun {
             let scale = ((px_height as u32) / 7).max(1);
             let chars: Vec<char> = text.chars().collect();
             if chars.is_empty() {
@@ -777,12 +780,14 @@ fn sc(px: u32, s: f32) -> u32 {
     ((px as f32) * s).round().max(1.0) as u32
 }
 
+#[inline(never)]
 fn measure_text(te: &mut TextEngine, text: &str, px: u16, bold: bool) -> (u32, u32) {
     let run = te.shape_and_rasterize(text, px, bold);
     (run.width, run.height)
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn draw_label(
     buf: &mut [u8],
     te: &mut TextEngine,
@@ -827,6 +832,7 @@ pub fn rasterize_overlay_for_test(state: &mut OverlayState, w: u32, h: u32) {
     rasterize_scene(&mut pixels, &mut te, w, h, 1.0, state, show_bar);
 }
 
+#[inline(never)]
 fn rasterize_scene(
     buf: &mut [u8],
     te: &mut TextEngine,
@@ -972,17 +978,17 @@ fn rasterize_scene(
         let qual_lbl = format!("{} · {} v", state.resolution_label, state.scale_label);
         let aud_lbl = if state.audio_muted { "静音" } else { "声音" };
 
-        let pills: Vec<(OverlayClick, String, [u8; 4], [u8; 4], bool)> = vec![
+        let pills: [(OverlayClick, &str, [u8; 4], [u8; 4], bool); 8] = [
             (
                 OverlayClick::CollapseToolbar,
-                "^".into(),
+                "^",
                 [30, 41, 59, 165],
                 [203, 213, 225, 245],
                 true,
             ),
             (
                 OverlayClick::ToggleHud,
-                hud_btn_lbl,
+                &hud_btn_lbl,
                 if state.show_stats {
                     [37, 99, 235, 88]
                 } else {
@@ -997,7 +1003,7 @@ fn rasterize_scene(
             ),
             (
                 OverlayClick::TogglePopover(OverlayPopover::Display),
-                mon_lbl,
+                &mon_lbl,
                 if state.open_popover == Some(OverlayPopover::Display) {
                     [37, 99, 235, 235]
                 } else if state.vdd_enabled {
@@ -1010,7 +1016,7 @@ fn rasterize_scene(
             ),
             (
                 OverlayClick::TogglePopover(OverlayPopover::Quality),
-                qual_lbl,
+                &qual_lbl,
                 if state.open_popover == Some(OverlayPopover::Quality) {
                     [37, 99, 235, 235]
                 } else {
@@ -1021,7 +1027,7 @@ fn rasterize_scene(
             ),
             (
                 OverlayClick::ToggleAudio,
-                aud_lbl.into(),
+                aud_lbl,
                 if state.audio_muted {
                     [190, 24, 93, 130]
                 } else {
@@ -1036,7 +1042,7 @@ fn rasterize_scene(
             ),
             (
                 OverlayClick::TogglePopover(OverlayPopover::Actions),
-                "控制 v".into(),
+                "控制 v",
                 if state.open_popover == Some(OverlayPopover::Actions) {
                     [37, 99, 235, 235]
                 } else {
@@ -1047,7 +1053,7 @@ fn rasterize_scene(
             ),
             (
                 OverlayClick::ToggleFiles,
-                "文件".into(),
+                "文件",
                 if state.show_files {
                     [37, 99, 235, 235]
                 } else {
@@ -1058,7 +1064,7 @@ fn rasterize_scene(
             ),
             (
                 OverlayClick::Disconnect,
-                "断开".into(),
+                "断开",
                 [225, 29, 72, 220],
                 [255, 255, 255, 255],
                 true,
@@ -1107,7 +1113,12 @@ fn rasterize_scene(
         let mut cx = bar_x + bar_pad;
         let cy = bar_y + bar_pad;
         let pill_rad = sc(9, s);
-        for ((act, lbl, bg, fg, bold), (bw, th)) in pills.into_iter().zip(measured.into_iter()) {
+        for ((act, lbl, bg, fg, bold), &(bw, th)) in std::hint::black_box(&pills[..]).iter().zip(measured.iter()) {
+            let act = act.clone();
+            let lbl = *lbl;
+            let bg = *bg;
+            let fg = *fg;
+            let bold = *bold;
             blend_rounded_rect(buf, w, h, cx, cy, bw, btn_h, pill_rad, bg);
             if matches!(act, OverlayClick::ToggleHud) && state.show_stats {
                 stroke_rounded_rect(buf, w, h, cx, cy, bw, btn_h, pill_rad, [96, 165, 250, 140]);
@@ -1120,7 +1131,7 @@ fn rasterize_scene(
                 cx + pad_x,
                 cy + (btn_h.saturating_sub(th)) / 2,
                 bw.saturating_sub(pad_x),
-                &lbl,
+                lbl,
                 f_md,
                 bold,
                 fg,
@@ -1190,6 +1201,7 @@ fn rasterize_scene(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn draw_choice_btn(
     buf: &mut [u8],
     te: &mut TextEngine,
@@ -1245,6 +1257,7 @@ fn draw_choice_btn(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn draw_display_popover(
     buf: &mut [u8],
     te: &mut TextEngine,
@@ -1445,7 +1458,7 @@ fn draw_display_popover(
         ];
         let bw = sc(62, s);
         let mut rx = px + pad + inner_w - (bw * 3 + sc(6, s) * 2);
-        for (lbl, rw, rh) in res_opts {
+        for &(lbl, rw, rh) in std::hint::black_box(&res_opts[..]).iter() {
             draw_choice_btn(
                 buf,
                 te,
@@ -1482,7 +1495,7 @@ fn draw_display_popover(
         let dpi_opts = [100u16, 150, 200, 250];
         let dw = sc(48, s);
         let mut dx = px + pad + inner_w - (dw * 4 + sc(5, s) * 3);
-        for d in dpi_opts {
+        for &d in std::hint::black_box(&dpi_opts[..]).iter() {
             let dlbl = format!("{d}%");
             draw_choice_btn(
                 buf,
@@ -1506,6 +1519,7 @@ fn draw_display_popover(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn draw_quality_popover(
     buf: &mut [u8],
     te: &mut TextEngine,
@@ -1554,8 +1568,8 @@ fn draw_quality_popover(
     let gap = sc(6, s);
     let sw = (inner_w - gap * 2) / 3;
     let sh = sc(30, s);
-    for (idx, (mode, lbl)) in [(0u8, "办公锐利"), (1, "极致跟手"), (2, "4:4:4原画")]
-        .into_iter()
+    for (idx, &(mode, lbl)) in std::hint::black_box(&[(0u8, "办公锐利"), (1, "极致跟手"), (2, "4:4:4原画")][..])
+        .iter()
         .enumerate()
     {
         draw_choice_btn(
@@ -1602,7 +1616,7 @@ fn draw_quality_popover(
     ];
     let rw = (inner_w - gap * 2) / 3;
     let rh = sc(26, s);
-    for (i, (r, lbl)) in res_items.into_iter().enumerate() {
+    for (i, &(r, lbl)) in std::hint::black_box(&res_items[..]).iter().enumerate() {
         let col = (i % 3) as u32;
         let row = (i / 3) as u32;
         draw_choice_btn(
@@ -1646,7 +1660,7 @@ fn draw_quality_popover(
         (DisplayScaleMode::Stretch, "铺满"),
     ];
     let sc_w = (inner_w - gap * 3) / 4;
-    for (i, (m, lbl)) in scale_items.into_iter().enumerate() {
+    for (i, &(m, lbl)) in std::hint::black_box(&scale_items[..]).iter().enumerate() {
         draw_choice_btn(
             buf,
             te,
@@ -1682,7 +1696,7 @@ fn draw_quality_popover(
     let fw = sc(52, s);
     let fps_opts = [(0u8, "Auto"), (30, "30fps"), (60, "60fps"), (120, "120fps")];
     let mut fx = px + pad + inner_w - (fw * 4 + sc(5, s) * 3);
-    for (f, lbl) in fps_opts {
+    for &(f, lbl) in std::hint::black_box(&fps_opts[..]).iter() {
         draw_choice_btn(
             buf,
             te,
@@ -1704,6 +1718,7 @@ fn draw_quality_popover(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn draw_actions_popover(
     buf: &mut [u8],
     te: &mut TextEngine,
@@ -1757,7 +1772,7 @@ fn draw_actions_popover(
         ("任务管理器", OverlayClick::SendCombo("taskmgr")),
         ("锁定电脑 (Win+L)", OverlayClick::SendCombo("lock")),
     ];
-    for (i, (lbl, act)) in combos.into_iter().enumerate() {
+    for (i, &(lbl, ref act)) in std::hint::black_box(&combos[..]).iter().enumerate() {
         let col = (i % 2) as u32;
         let row = (i / 2) as u32;
         draw_choice_btn(
@@ -1774,7 +1789,7 @@ fn draw_actions_popover(
             lbl,
             f_sm,
             false,
-            act,
+            act.clone(),
         );
     }
     cy += bh * 2 + sc(14, s);
@@ -1826,6 +1841,7 @@ fn draw_actions_popover(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn draw_files_drawer(
     buf: &mut [u8],
     te: &mut TextEngine,
@@ -1877,7 +1893,7 @@ fn draw_files_drawer(
     ];
     let mut nx = px + pw - pad;
     let btn_h = sc(24, s);
-    for (lbl, bw, act) in nav_btns.into_iter().rev() {
+    for &(lbl, bw, ref act) in std::hint::black_box(&nav_btns[..]).iter().rev() {
         nx = nx.saturating_sub(bw);
         draw_choice_btn(
             buf,
@@ -1893,7 +1909,7 @@ fn draw_files_drawer(
             lbl,
             f_sm,
             false,
-            act,
+            act.clone(),
         );
         nx = nx.saturating_sub(sc(5, s));
     }
@@ -2080,6 +2096,7 @@ fn rounded_rect_sdf_alpha(px: f32, py: f32, x: f32, y: f32, rw: f32, rh: f32, r:
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn blend_rounded_rect(
     buf: &mut [u8],
     w: u32,
@@ -2121,6 +2138,7 @@ fn blend_rounded_rect(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn stroke_rounded_rect(
     buf: &mut [u8],
     w: u32,
@@ -2166,6 +2184,7 @@ fn stroke_rounded_rect(
     }
 }
 
+#[inline(never)]
 fn fill_circle(buf: &mut [u8], w: u32, h: u32, cx: i32, cy: i32, r: i32, c: [u8; 4]) {
     let rf = r as f32 + 0.5;
     for py in (cy - r - 1).max(0)..=(cy + r + 1).min(h as i32 - 1) {
