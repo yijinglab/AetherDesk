@@ -326,9 +326,30 @@ async fn apply_signal_and_relay_live(
 }
 
 fn refresh_known_peers_ui(ui: &MainWindow, store: &KnownPeerStore) {
-    let items: Vec<KnownPeerItem> = store
-        .list()
+    let all = store.list();
+    ui.set_total_known_peers(all.len() as i32);
+    let q_raw = ui.get_peer_search_query().to_string();
+    let q = q_raw.trim().to_ascii_lowercase();
+    let q_digits: String = q.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let fav_only = ui.get_peer_filter_favorites();
+    let items: Vec<KnownPeerItem> = all
         .into_iter()
+        .filter(|p| !fav_only || p.favorite)
+        .filter(|p| {
+            if q.is_empty() {
+                return true;
+            }
+            let code_pretty = format_short_code_pretty(&p.short_code).to_ascii_lowercase();
+            let code_digits: String = p
+                .short_code
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            p.alias.to_ascii_lowercase().contains(&q)
+                || code_pretty.contains(&q)
+                || (!q_digits.is_empty() && code_digits.contains(&q_digits))
+        })
         .map(|p| KnownPeerItem {
             short_code: format_short_code_pretty(&p.short_code).into(),
             alias: p.alias.into(),
@@ -625,6 +646,14 @@ fn setup_peer_and_service_callbacks(
         kp_al.set_alias_and_favorite(&code.to_string(), Some(alias.to_string()), None);
         if let Some(w) = ui_al.upgrade() {
             refresh_known_peers_ui(&w, &kp_al);
+        }
+    });
+
+    let kp_flt = known_peers_store.clone();
+    let ui_flt = ui.as_weak();
+    ui.on_filter_known_peers(move |_query, _fav_only| {
+        if let Some(w) = ui_flt.upgrade() {
+            refresh_known_peers_ui(&w, &kp_flt);
         }
     });
 
@@ -1119,7 +1148,7 @@ fn main() -> anyhow::Result<()> {
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(w) = ui_on.upgrade() {
                                 w.set_active_sharing_banner(
-                                    format!("Sharing screen with peer {peer_short}...").into(),
+                                    format!("正在共享本机桌面给控制端 ({peer_short}...)").into(),
                                 );
                             }
                         });

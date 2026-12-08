@@ -91,6 +91,75 @@ impl SharedDisplayTopology {
     }
 }
 
+/// Live user-adjustable stream & virtual-display preferences controlled from the floating capsule toolbar.
+struct RuntimeToolbarPrefs {
+    fps: AtomicU8,
+    yuv444: AtomicBool,
+    fluid_motion: AtomicBool,
+    vdd_dims: Mutex<(u32, u32)>,
+    vdd_dpi: std::sync::atomic::AtomicU16,
+}
+
+impl RuntimeToolbarPrefs {
+    fn new(fps: u8, yuv444: bool, fluid_motion: bool, init_vdd_dims: (u32, u32)) -> Self {
+        Self {
+            fps: AtomicU8::new(fps),
+            yuv444: AtomicBool::new(yuv444),
+            fluid_motion: AtomicBool::new(fluid_motion),
+            vdd_dims: Mutex::new(init_vdd_dims),
+            vdd_dpi: std::sync::atomic::AtomicU16::new(200),
+        }
+    }
+
+    fn degrade_mode(&self) -> u8 {
+        if self.yuv444.load(Ordering::Relaxed) {
+            2
+        } else if self.fluid_motion.load(Ordering::Relaxed) {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+fn summarize_codec_short(enc_raw: &str, dec_raw: &str, yuv444: bool, hevc: bool) -> String {
+    let enc_u = enc_raw.to_ascii_uppercase();
+    let vendor = if enc_u.contains("NVENC") || enc_u.contains("NVIDIA") {
+        "NVENC"
+    } else if enc_u.contains("AMF") || enc_u.contains("AMD") {
+        "AMF"
+    } else if enc_u.contains("VPL") || enc_u.contains("QSV") || enc_u.contains("INTEL") {
+        "oneVPL"
+    } else if enc_u.contains("MF") || enc_u.contains("D3D11") {
+        "D3D11"
+    } else if !enc_raw.is_empty() {
+        "软编"
+    } else {
+        ""
+    };
+    let std_tag = if yuv444 {
+        "YUV444"
+    } else if enc_u.contains("HEVC") || enc_u.contains("265") || (enc_raw.is_empty() && hevc) {
+        "HEVC"
+    } else {
+        "H.264"
+    };
+    let dec_u = dec_raw.to_ascii_uppercase();
+    let dec_tag = if dec_u.contains("D3D11") || dec_u.contains("DXVA") || dec_u.contains("HW") || dec_u.contains("NVDEC") {
+        "硬解"
+    } else if !dec_raw.is_empty() {
+        "软解"
+    } else {
+        ""
+    };
+    match (vendor.is_empty(), dec_tag.is_empty()) {
+        (false, false) => format!("{std_tag} ({vendor}/{dec_tag})"),
+        (false, true) => format!("{std_tag} ({vendor})"),
+        (true, false) => format!("{std_tag} ({dec_tag})"),
+        (true, true) => std_tag.to_string(),
+    }
+}
+
 fn desired_vdd_initial_dims(res: StreamResolution, window: Option<(u32, u32)>) -> (u32, u32) {
     match res {
         StreamResolution::Fixed2160p | StreamResolution::Native => (3840, 2160),
@@ -620,6 +689,52 @@ fn handle_file_overlay_action(
     }
 }
 
+fn emit_full_toolbar_state(
+    proxy: &ViewportProxy,
+    resolution: StreamResolution,
+    scale: DisplayScaleMode,
+    topology: &SharedDisplayTopology,
+    active_mon: u8,
+    prefs: &RuntimeToolbarPrefs,
+    audio_muted: bool,
+) {
+    let mon_total = topology.monitor_count.load(Ordering::Relaxed).max(1);
+    let vdd_on = topology.vdd_enabled.load(Ordering::Relaxed);
+    let is_vdd = topology.active_is_owned_vdd.load(Ordering::Relaxed);
+    let mon_lbl = if is_vdd {
+        let (vw, _vh) = *prefs.vdd_dims.lock();
+        let tag = if vw >= 3800 {
+            "4K"
+        } else if vw >= 2500 {
+            "2K"
+        } else {
+            "1080P"
+        };
+        format!("虚拟屏 {tag}")
+    } else if mon_total > 1 {
+        format!("屏幕 {}/{mon_total}", active_mon + 1)
+    } else {
+        "主屏幕 1".to_string()
+    };
+    let _ = proxy.send_event(ViewportEvent::UpdateToolbarState {
+        resolution,
+        resolution_label: resolution.label().to_string(),
+        scale_mode: scale,
+        scale_label: scale.zh_label().to_string(),
+        monitor_count: mon_total,
+        active_monitor: active_mon,
+        monitor_label: mon_lbl,
+        vdd_enabled: vdd_on,
+        active_is_vdd: is_vdd,
+        vdd_dims: *prefs.vdd_dims.lock(),
+        vdd_dpi: prefs.vdd_dpi.load(Ordering::Relaxed),
+        degrade_mode: prefs.degrade_mode(),
+        fps_cap: prefs.fps.load(Ordering::Relaxed),
+        audio_muted,
+        show_stats: None,
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_viewport_action(
     action: ViewportAction,
@@ -630,11 +745,9 @@ async fn handle_viewport_action(
     resolution: &Arc<Mutex<StreamResolution>>,
     scale_mode: &Arc<Mutex<DisplayScaleMode>>,
     topology: &Arc<SharedDisplayTopology>,
-    yuv444: bool,
+    prefs: &Arc<RuntimeToolbarPrefs>,
     hevc: bool,
-    fps: u8,
     bitrate_mbps: u32,
-    fluid_motion: bool,
     last: &mut StreamPlan,
     last_window: Option<(u32, u32)>,
     pending_resize: &mut Option<tokio::time::Instant>,
@@ -645,36 +758,111 @@ async fn handle_viewport_action(
     hud_note: &Arc<Mutex<Option<(String, Instant)>>>,
     hud_notify: &Arc<Notify>,
 ) -> bool {
+    let fps = prefs.fps.load(Ordering::Relaxed);
+    let yuv444 = prefs.yuv444.load(Ordering::Relaxed);
+    let fluid_motion = prefs.fluid_motion.load(Ordering::Relaxed);
     let plan_fps = if fps == 0 { 60 } else { fps };
     let sync_toolbar = |res: StreamResolution, scale: DisplayScaleMode, mon: u8, muted: bool| {
-        let mon_total = topology.monitor_count.load(Ordering::Relaxed).max(1);
-        let mon_lbl = if mon_total > 1 {
-            format!("Mon {}/{mon_total}", mon + 1)
-        } else {
-            format!("Mon {}", mon + 1)
-        };
-        let _ = proxy.send_event(ViewportEvent::UpdateToolbarState {
-            resolution_label: res.label().to_string(),
-            scale_label: scale.short_label().to_string(),
-            monitor_label: mon_lbl,
-            vdd_enabled: topology.vdd_enabled.load(Ordering::Relaxed),
-            audio_muted: muted,
-            show_stats: None,
-        });
+        emit_full_toolbar_state(proxy, res, scale, topology, mon, prefs, muted);
     };
+
+    let apply_resolution = |next_res: StreamResolution,
+                            last: &mut StreamPlan,
+                            pending_resize: &mut Option<tokio::time::Instant>|
+     -> bool {
+        *resolution.lock() = next_res;
+        *pending_resize = None;
+        let host = *topology.effective_host_dims.lock();
+        let is_owned_vdd = topology.active_is_owned_vdd.load(Ordering::Relaxed);
+        let cur_fps = prefs.fps.load(Ordering::Relaxed);
+        let cur_plan_fps = if cur_fps == 0 { 60 } else { cur_fps };
+        let cur_yuv = prefs.yuv444.load(Ordering::Relaxed);
+        let cur_fluid = prefs.fluid_motion.load(Ordering::Relaxed);
+        let plan = next_res.plan(host, last_window, cur_plan_fps);
+        *last = plan;
+        for msg in stream_control_messages_with_policy(
+            plan,
+            cur_fps,
+            bitrate_mbps,
+            cur_yuv,
+            hevc,
+            cur_fluid,
+        ) {
+            if !is_owned_vdd && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. }) {
+                continue;
+            }
+            if out.send(msg).is_err() {
+                return false;
+            }
+        }
+        if is_owned_vdd && plan.max_output.0 < 65_535 && plan.max_output.1 < 65_535 {
+            *prefs.vdd_dims.lock() = (plan.max_output.0, plan.max_output.1);
+        }
+        let req_max = next_res.max_output(last_window.unwrap_or(host));
+        let note = if !is_owned_vdd
+            && (req_max.0 > host.0 || req_max.1 > host.1)
+            && next_res != StreamResolution::Native
+        {
+            format!(
+                "分辨率 {} (受物理屏上限 {}x{} 约束 · 可在屏幕菜单开启4K虚拟屏)",
+                next_res.label(),
+                plan.output.0,
+                plan.output.1
+            )
+        } else {
+            format!("分辨率 {} ({}x{})", next_res.label(), plan.output.0, plan.output.1)
+        };
+        *hud_note.lock() = Some((note, Instant::now()));
+        sync_toolbar(
+            next_res,
+            *scale_mode.lock(),
+            active_monitor.load(Ordering::Relaxed),
+            audio_muted.load(Ordering::Relaxed),
+        );
+        hud_notify.notify_one();
+        true
+    };
+
     match action {
         ViewportAction::CycleResolution => {
-            let next_res = {
-                let mut g = resolution.lock();
-                *g = g.next();
-                *g
-            };
-            *pending_resize = None;
+            let next_res = resolution.lock().next();
+            if !apply_resolution(next_res, last, pending_resize) {
+                return false;
+            }
+        }
+        ViewportAction::SetResolution(next_res) => {
+            if !apply_resolution(next_res, last, pending_resize) {
+                return false;
+            }
+        }
+        ViewportAction::ScaleChanged(mode) => {
+            *scale_mode.lock() = mode;
+            *scale_label.lock() = mode.zh_label().to_string();
+            *hud_note.lock() = Some((format!("画面缩放: {}", mode.zh_label()), Instant::now()));
+            sync_toolbar(
+                *resolution.lock(),
+                mode,
+                active_monitor.load(Ordering::Relaxed),
+                audio_muted.load(Ordering::Relaxed),
+            );
+            hud_notify.notify_one();
+        }
+        ViewportAction::SetFpsCap(new_fps) => {
+            prefs.fps.store(new_fps, Ordering::Relaxed);
+            let cur_res = *resolution.lock();
             let host = *topology.effective_host_dims.lock();
             let is_owned_vdd = topology.active_is_owned_vdd.load(Ordering::Relaxed);
-            let plan = next_res.plan(host, last_window, plan_fps);
+            let next_plan_fps = if new_fps == 0 { 60 } else { new_fps };
+            let plan = cur_res.plan(host, last_window, next_plan_fps);
             *last = plan;
-            for msg in stream_control_messages_with_policy(plan, fps, bitrate_mbps, yuv444, hevc, fluid_motion) {
+            for msg in stream_control_messages_with_policy(
+                plan,
+                new_fps,
+                bitrate_mbps,
+                yuv444,
+                hevc,
+                fluid_motion,
+            ) {
                 if !is_owned_vdd && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. }) {
                     continue;
                 }
@@ -682,33 +870,55 @@ async fn handle_viewport_action(
                     return false;
                 }
             }
-            let req_max = next_res.max_output(last_window.unwrap_or(host));
-            let note = if !is_owned_vdd && (req_max.0 > host.0 || req_max.1 > host.1) && next_res != StreamResolution::Native {
-                format!(
-                    "Res: {} (capped {}x{} — click VDD for 4K virtual screen)",
-                    next_res.label(),
-                    plan.output.0,
-                    plan.output.1
-                )
+            let lbl = if new_fps == 0 {
+                "Auto".to_string()
             } else {
-                format!("Res: {} ({}x{})", next_res.label(), plan.output.0, plan.output.1)
+                format!("{new_fps} FPS")
             };
-            *hud_note.lock() = Some((note, Instant::now()));
+            *hud_note.lock() = Some((format!("帧率上限: {lbl}"), Instant::now()));
             sync_toolbar(
-                next_res,
+                cur_res,
                 *scale_mode.lock(),
                 active_monitor.load(Ordering::Relaxed),
                 audio_muted.load(Ordering::Relaxed),
             );
             hud_notify.notify_one();
         }
-        ViewportAction::ScaleChanged(mode) => {
-            *scale_mode.lock() = mode;
-            *scale_label.lock() = mode.short_label().to_string();
-            *hud_note.lock() = Some((format!("Scale: {}", mode.short_label()), Instant::now()));
+        ViewportAction::SetDegradeMode(mode) => {
+            let (new_yuv, new_fluid, desc) = match mode {
+                1 => (false, true, "极致跟手流畅"),
+                2 => (true, false, "YUV 4:4:4 原画"),
+                _ => (false, false, "文字办公锐利"),
+            };
+            prefs.yuv444.store(new_yuv, Ordering::Relaxed);
+            prefs.fluid_motion.store(new_fluid, Ordering::Relaxed);
+            let cur_res = *resolution.lock();
+            let host = *topology.effective_host_dims.lock();
+            let is_owned_vdd = topology.active_is_owned_vdd.load(Ordering::Relaxed);
+            let plan = cur_res.plan(host, last_window, plan_fps);
+            *last = plan;
+            for msg in stream_control_messages_with_policy(
+                plan,
+                fps,
+                bitrate_mbps,
+                new_yuv,
+                hevc,
+                new_fluid,
+            ) {
+                if !is_owned_vdd && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. }) {
+                    continue;
+                }
+                if out.send(msg).is_err() {
+                    return false;
+                }
+            }
+            if !new_fluid && out.send(ControlMessage::SetDegradePolicy { fluid_motion: false }).is_err() {
+                return false;
+            }
+            *hud_note.lock() = Some((format!("画质模式: {desc}"), Instant::now()));
             sync_toolbar(
-                *resolution.lock(),
-                mode,
+                cur_res,
+                *scale_mode.lock(),
                 active_monitor.load(Ordering::Relaxed),
                 audio_muted.load(Ordering::Relaxed),
             );
@@ -729,7 +939,7 @@ async fn handle_viewport_action(
                         return false;
                     }
                     *hud_note.lock() = Some((
-                        format!("Monitor {}/{}", next + 1, monitor_count),
+                        format!("已切换至屏幕 {}/{}", next + 1, monitor_count),
                         Instant::now(),
                     ));
                     sync_toolbar(
@@ -747,8 +957,7 @@ async fn handle_viewport_action(
         }
         ViewportAction::ToggleVirtualDisplay => {
             let enable = !topology.vdd_enabled.load(Ordering::Relaxed);
-            let cur_res = *resolution.lock();
-            let (req_w, req_h) = desired_vdd_initial_dims(cur_res, last_window);
+            let (req_w, req_h) = *prefs.vdd_dims.lock();
             if out
                 .send(ControlMessage::SetVirtualDisplayEnabled {
                     enabled: enable,
@@ -762,12 +971,96 @@ async fn handle_viewport_action(
             }
             *hud_note.lock() = Some((
                 if enable {
-                    format!("Opening virtual screen ({req_w}x{req_h})...")
+                    format!("正在开启虚拟第二屏 ({req_w}x{req_h})...")
                 } else {
-                    "Closing virtual screen...".to_string()
+                    "正在关闭虚拟第二屏...".to_string()
                 },
                 Instant::now(),
             ));
+            hud_notify.notify_one();
+        }
+        ViewportAction::SetVddResolution { width, height } => {
+            *prefs.vdd_dims.lock() = (width, height);
+            let target_stream_res = if width >= 3800 {
+                StreamResolution::Fixed2160p
+            } else if width >= 2500 {
+                StreamResolution::Fixed1440p
+            } else {
+                StreamResolution::Fixed1080p
+            };
+            *resolution.lock() = target_stream_res;
+            if topology.vdd_enabled.load(Ordering::Relaxed) {
+                if out
+                    .send(ControlMessage::SetVirtualDisplayMode {
+                        width,
+                        height,
+                        refresh_hz: u16::from(plan_fps.max(60)),
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+                let plan = target_stream_res.plan(MAX_STREAM_DIMS, last_window, plan_fps);
+                *last = plan;
+                for msg in stream_control_messages_with_policy(
+                    plan,
+                    fps,
+                    bitrate_mbps,
+                    yuv444,
+                    hevc,
+                    fluid_motion,
+                ) {
+                    if matches!(msg, ControlMessage::SetVirtualDisplayMode { .. }) {
+                        continue;
+                    }
+                    if out.send(msg).is_err() {
+                        return false;
+                    }
+                }
+                *hud_note.lock() = Some((
+                    format!("虚拟屏已切换至 {width}x{height}"),
+                    Instant::now(),
+                ));
+            } else {
+                if out
+                    .send(ControlMessage::SetVirtualDisplayEnabled {
+                        enabled: true,
+                        width,
+                        height,
+                        refresh_hz: u16::from(plan_fps.max(60)),
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+                *hud_note.lock() = Some((
+                    format!("正在开启 {width}x{height} 虚拟第二屏..."),
+                    Instant::now(),
+                ));
+            }
+            sync_toolbar(
+                target_stream_res,
+                *scale_mode.lock(),
+                active_monitor.load(Ordering::Relaxed),
+                audio_muted.load(Ordering::Relaxed),
+            );
+            hud_notify.notify_one();
+        }
+        ViewportAction::SetVddDpi(dpi) => {
+            prefs.vdd_dpi.store(dpi, Ordering::Relaxed);
+            if out
+                .send(ControlMessage::SetVirtualDisplayDpi { dpi_percent: dpi })
+                .is_err()
+            {
+                return false;
+            }
+            *hud_note.lock() = Some((format!("虚拟屏 DPI 缩放: {dpi}%"), Instant::now()));
+            sync_toolbar(
+                *resolution.lock(),
+                *scale_mode.lock(),
+                active_monitor.load(Ordering::Relaxed),
+                audio_muted.load(Ordering::Relaxed),
+            );
             hud_notify.notify_one();
         }
         ViewportAction::ToggleAudioMute => {
@@ -775,7 +1068,7 @@ async fn handle_viewport_action(
                 let muted = audio.toggle_muted();
                 audio_muted.store(muted, Ordering::Relaxed);
                 *hud_note.lock() = Some((
-                    if muted { "Audio: Muted" } else { "Audio: On" }.to_string(),
+                    if muted { "音频: 已静音" } else { "音频: 已开启" }.to_string(),
                     Instant::now(),
                 ));
                 sync_toolbar(
@@ -786,7 +1079,7 @@ async fn handle_viewport_action(
                 );
             } else {
                 *hud_note.lock() = Some((
-                    "Audio disabled for this session".to_string(),
+                    "当前会话未开启远程音频".to_string(),
                     Instant::now(),
                 ));
             }
@@ -794,20 +1087,53 @@ async fn handle_viewport_action(
         }
         ViewportAction::SendCtrlAltDel => {
             let _ = out.send(ControlMessage::SendCtrlAltDel);
-            *hud_note.lock() = Some(("Sent Ctrl+Alt+Del".into(), Instant::now()));
+            *hud_note.lock() = Some(("已发送 Ctrl+Alt+Del".into(), Instant::now()));
             hud_notify.notify_one();
         }
         ViewportAction::SendCombo("win") => {
-            let _ = input_tx_ctrl.send(InputEvent::KeyScanCode {
-                scan_code: 0x5B,
-                extended: true,
-                pressed: true,
-            });
-            let _ = input_tx_ctrl.send(InputEvent::KeyScanCode {
-                scan_code: 0x5B,
-                extended: true,
-                pressed: false,
-            });
+            for pressed in [true, false] {
+                let _ = input_tx_ctrl.send(InputEvent::KeyScanCode {
+                    scan_code: 0x5B,
+                    extended: true,
+                    pressed,
+                });
+            }
+        }
+        ViewportAction::SendCombo("taskmgr") => {
+            // Ctrl (0x1D) + Shift (0x2A) + Esc (0x01)
+            for &(sc, ext, pressed) in &[
+                (0x1Du16, false, true),
+                (0x2A, false, true),
+                (0x01, false, true),
+                (0x01, false, false),
+                (0x2A, false, false),
+                (0x1D, false, false),
+            ] {
+                let _ = input_tx_ctrl.send(InputEvent::KeyScanCode {
+                    scan_code: sc,
+                    extended: ext,
+                    pressed,
+                });
+            }
+            *hud_note.lock() = Some(("已发送任务管理器快捷键".into(), Instant::now()));
+            hud_notify.notify_one();
+        }
+        ViewportAction::SendCombo("lock") => {
+            // Win (0x5B ext) + L (0x26)
+            for &(sc, ext, pressed) in &[
+                (0x5Bu16, true, true),
+                (0x26, false, true),
+                (0x26, false, false),
+                (0x5B, true, false),
+            ] {
+                let _ = input_tx_ctrl.send(InputEvent::KeyScanCode {
+                    scan_code: sc,
+                    extended: ext,
+                    pressed,
+                });
+            }
+            *hud_note.lock() = Some(("已发送 Win+L 远程锁屏".into(), Instant::now()));
+            hud_notify.notify_one();
         }
         other => handle_file_overlay_action(other, conn_files, proxy),
     }
@@ -825,11 +1151,9 @@ async fn drive_viewport_controls(
     resolution: Arc<Mutex<StreamResolution>>,
     scale_mode: Arc<Mutex<DisplayScaleMode>>,
     topology: Arc<SharedDisplayTopology>,
-    yuv444: bool,
+    prefs: Arc<RuntimeToolbarPrefs>,
     hevc: bool,
-    fps: u8,
     bitrate_mbps: u32,
-    fluid_motion: bool,
     mut last: StreamPlan,
     active_monitor: Arc<AtomicU8>,
     audio_handle: Option<Arc<ViewerAudioHandle>>,
@@ -838,26 +1162,19 @@ async fn drive_viewport_controls(
     hud_note: Arc<Mutex<Option<(String, Instant)>>>,
     hud_notify: Arc<Notify>,
 ) {
-    let plan_fps = if fps == 0 { 60 } else { fps };
     let mut last_window: Option<(u32, u32)> = None;
     let mut pending_resize: Option<tokio::time::Instant> = None;
 
     let emit_toolbar = || {
-        let mon_total = topology.monitor_count.load(Ordering::Relaxed).max(1);
-        let mon_idx = active_monitor.load(Ordering::Relaxed);
-        let mon_lbl = if mon_total > 1 {
-            format!("Mon {}/{mon_total}", mon_idx + 1)
-        } else {
-            format!("Mon {}", mon_idx + 1)
-        };
-        let _ = proxy.send_event(ViewportEvent::UpdateToolbarState {
-            resolution_label: resolution.lock().label().to_string(),
-            scale_label: scale_mode.lock().short_label().to_string(),
-            monitor_label: mon_lbl,
-            vdd_enabled: topology.vdd_enabled.load(Ordering::Relaxed),
-            audio_muted: audio_muted.load(Ordering::Relaxed),
-            show_stats: None,
-        });
+        emit_full_toolbar_state(
+            &proxy,
+            *resolution.lock(),
+            *scale_mode.lock(),
+            &topology,
+            active_monitor.load(Ordering::Relaxed),
+            &prefs,
+            audio_muted.load(Ordering::Relaxed),
+        );
     };
     emit_toolbar();
 
@@ -876,6 +1193,10 @@ async fn drive_viewport_controls(
                 let cur_res = *resolution.lock();
                 let host = *topology.effective_host_dims.lock();
                 let is_owned_vdd = topology.active_is_owned_vdd.load(Ordering::Relaxed);
+                let fps = prefs.fps.load(Ordering::Relaxed);
+                let plan_fps = if fps == 0 { 60 } else { fps };
+                let yuv444 = prefs.yuv444.load(Ordering::Relaxed);
+                let fluid_motion = prefs.fluid_motion.load(Ordering::Relaxed);
                 let plan = cur_res.plan(host, last_window, plan_fps);
                 if plan.output != last.output || plan.max_output != last.max_output {
                     last = plan;
@@ -910,6 +1231,10 @@ async fn drive_viewport_controls(
                 if cur_res.follows_window() {
                     let host = *topology.effective_host_dims.lock();
                     let is_owned_vdd = topology.active_is_owned_vdd.load(Ordering::Relaxed);
+                    let fps = prefs.fps.load(Ordering::Relaxed);
+                    let plan_fps = if fps == 0 { 60 } else { fps };
+                    let yuv444 = prefs.yuv444.load(Ordering::Relaxed);
+                    let fluid_motion = prefs.fluid_motion.load(Ordering::Relaxed);
                     let plan = cur_res.plan(host, last_window, plan_fps);
                     if plan.output != last.output {
                         last = plan;
@@ -937,11 +1262,9 @@ async fn drive_viewport_controls(
                     &resolution,
                     &scale_mode,
                     &topology,
-                    yuv444,
+                    &prefs,
                     hevc,
-                    fps,
                     bitrate_mbps,
-                    fluid_motion,
                     &mut last,
                     last_window,
                     &mut pending_resize,
@@ -993,7 +1316,7 @@ async fn run_viewer_streams(
     let transfer_note = Arc::new(Mutex::new(
         setup.initial_note.map(|note| (note, Instant::now())),
     ));
-    let scale_label = Arc::new(Mutex::new(setup.initial_scale.short_label().to_string()));
+    let scale_label = Arc::new(Mutex::new(setup.initial_scale.zh_label().to_string()));
     let video_dims = Arc::new(Mutex::new((
         setup.initial_plan.output.0,
         setup.initial_plan.output.1,
@@ -1033,13 +1356,19 @@ async fn run_viewer_streams(
     let note_ctrl = transfer_note.clone();
     let notify_ctrl = hud_notify.clone();
     let ctrl_out_ctrl = ctrl_out_tx.clone();
-    let yuv_ctrl = setup.yuv444;
     let hevc_ctrl = setup.hevc;
-    let fps_ctrl = setup.fps;
     let br_ctrl = setup.bitrate_mbps;
-    let fm_ctrl = setup.fluid_motion;
     let plan_ctrl = setup.initial_plan;
     let host_dims = (session.desktop_width, session.desktop_height);
+    let init_vdd_dims = desired_vdd_initial_dims(setup.resolution, None);
+    let runtime_prefs = Arc::new(RuntimeToolbarPrefs::new(
+        setup.fps,
+        setup.yuv444,
+        setup.fluid_motion,
+        init_vdd_dims,
+    ));
+    let prefs_ctrl = runtime_prefs.clone();
+    let prefs_hud = runtime_prefs.clone();
     let topology = Arc::new(SharedDisplayTopology::new(monitor_count, host_dims));
     let topology_ctrl = topology.clone();
     let topology_hud = topology.clone();
@@ -1451,8 +1780,7 @@ async fn run_viewer_streams(
     let rx_kf_fb = rx_keyframes.clone();
     let rx_last_hud_fb = rx_last_hud_us.clone();
     let latest_fb = setup.latest_frame.clone();
-    let target_fps = setup.fps;
-    let bitrate_mbps = setup.bitrate_mbps;
+    let hevc_hud = setup.hevc;
     let feedback_task = tokio::spawn(async move {
         let _ = aether_net::write_control_msg(
             &mut ctrl_tx,
@@ -1469,112 +1797,105 @@ async fn run_viewer_streams(
         let session_started = Instant::now();
         let mut p2p_announced = false;
         let mut relay_explained = false;
+        let mut last_rx_mbps = 0.0f64;
 
-        let emit_hud = |fps: u32| {
+        let emit_hud = |fps: u32, rx_mbps_cached: &mut f64| {
             let loss_pct = (loss_fb.load(Ordering::Relaxed) as f32) / 10.0;
             let path = aether_net::active_path_stats(&conn_hud);
             let rtt_us = path
                 .as_ref()
                 .map(|p| p.rtt.as_micros().min(u128::from(u32::MAX)) as u32)
                 .unwrap_or_else(|| rtt_fb.load(Ordering::Relaxed));
-            let path_str = match &path {
-                Some(p) => format!(
-                    "{} {:.1}ms {}",
-                    p.mode_label,
-                    p.rtt.as_secs_f32() * 1000.0,
-                    p.peer_addr
-                ),
+            let rtt_ms = f64::from(rtt_us) / 1000.0;
+            let mode_short = match &path {
+                Some(p) => p.mode_label,
                 None => {
-                    let rtt_ms = (rtt_us as f32) / 1000.0;
                     if rtt_ms > 0.05 {
-                        format!("RTT {rtt_ms:.1}ms")
+                        "QUIC"
                     } else {
-                        "Connecting".into()
+                        "连接中"
                     }
                 }
             };
+
             let telemetry = telemetry_fb.lock().clone();
             let (wait_us, present_us) = latest_fb.render_timings_us();
-            let latency_str = format_latency_stages(
-                telemetry.pipeline_us,
-                rtt_us,
-                decode_us_fb.load(Ordering::Relaxed),
-                wait_us,
-                present_us,
-            );
-            let (vw, vh) = *dims_fb.lock();
-            let scale_str = scale_fb.lock().clone();
-            let fps_cap_str = if target_fps == 0 {
-                "Auto".to_string()
-            } else {
-                target_fps.to_string()
-            };
-            let br_str = if bitrate_mbps == 0 {
-                "Auto".to_string()
-            } else {
-                format!("{bitrate_mbps}M")
-            };
-            let live_mon_count = topology_hud.monitor_count.load(Ordering::Relaxed).max(1);
-            let vdd_tag = if topology_hud.active_is_owned_vdd.load(Ordering::Relaxed) {
-                " [VDD]"
-            } else {
-                ""
-            };
-            let mon_str = if live_mon_count > 1 || !vdd_tag.is_empty() {
-                format!(
-                    " | Mon {}/{live_mon_count}{vdd_tag}",
-                    mon_hud.load(Ordering::Relaxed) + 1
-                )
-            } else {
-                String::new()
-            };
-            let audio_str = if audio_active {
-                if muted_hud.load(Ordering::Relaxed) {
-                    " | Muted"
-                } else {
-                    " | Audio"
-                }
-            } else {
-                ""
-            };
-            let mut hud = format!(
-                "{path_str} | {latency_str} | {vw}x{vh} [{scale_str}]{mon_str}{audio_str} | {fps}/{fps_cap_str} FPS | {br_str} | Loss {loss_pct:.1}%"
-            );
-            if let Some((note, at)) = note_fb.lock().as_ref() {
-                if at.elapsed() < TRANSFER_NOTE_TTL {
-                    hud.push_str(" | ");
-                    hud.push_str(note);
-                }
-            }
-            let dec_in = decode_in_fb.swap(0, Ordering::Relaxed);
-            let dec_out = decode_out_fb.swap(0, Ordering::Relaxed);
-            hud.push_str(&format!(
-                " | enc {:.1}ms {}fps drop {} | dec {dec_in}/{dec_out}",
-                f64::from(telemetry.encode_us) / 1000.0,
-                telemetry.encoded_fps,
-                telemetry.drops
-            ));
-            // Actual received video rate over the last HUD interval and the keyframes it held. This
-            // is what the stream really costs; the Host's "cap" is only a ceiling.
+            let dec_us = decode_us_fb.load(Ordering::Relaxed);
+            let net_us = rtt_us / 2;
+            let total_us = u64::from(telemetry.pipeline_us)
+                + u64::from(net_us)
+                + u64::from(dec_us)
+                + u64::from(wait_us)
+                + u64::from(present_us);
+            let total_ms = total_us as f64 / 1000.0;
+            let enc_ms = f64::from(telemetry.encode_us.max(telemetry.pipeline_us)) / 1000.0;
+            let net_ms = f64::from(net_us) / 1000.0;
+            let dec_ms = f64::from(dec_us + present_us) / 1000.0;
+
+            let _ = decode_in_fb.swap(0, Ordering::Relaxed);
+            let _ = decode_out_fb.swap(0, Ordering::Relaxed);
+            let _ = rx_kf_fb.swap(0, Ordering::Relaxed);
             let now_us = epoch.elapsed().as_micros() as u64;
             let prev_us = rx_last_hud_fb.swap(now_us, Ordering::Relaxed);
             let rx_bytes = rx_bytes_fb.swap(0, Ordering::Relaxed);
-            let rx_kf = rx_kf_fb.swap(0, Ordering::Relaxed);
-            if prev_us > 0 && now_us > prev_us {
+            if prev_us > 0 && now_us > prev_us + 80_000 {
                 let secs = (now_us - prev_us) as f64 / 1_000_000.0;
-                let rx_kbps = rx_bytes as f64 * 8.0 / 1_000.0 / secs;
-                hud.push_str(&format!(" | rx {rx_kbps:.0}kbps kf{rx_kf}"));
+                *rx_mbps_cached = (rx_bytes as f64 * 8.0 / 1_000_000.0 / secs).max(0.0);
             }
-            if !telemetry.encoder.is_empty() {
-                hud.push_str(" | ");
-                hud.push_str(&telemetry.encoder);
-            }
+            let rate_str = if *rx_mbps_cached >= 1.0 {
+                format!("{:.1} Mbps", *rx_mbps_cached)
+            } else {
+                format!("{:.0} kbps", *rx_mbps_cached * 1000.0)
+            };
+
+            let (vw, vh) = *dims_fb.lock();
+            let scale_str = scale_fb.lock().clone();
+            let live_mon_count = topology_hud.monitor_count.load(Ordering::Relaxed).max(1);
+            let is_vdd = topology_hud.active_is_owned_vdd.load(Ordering::Relaxed);
+            let mon_idx = mon_hud.load(Ordering::Relaxed);
+            let mon_tag = if is_vdd {
+                "  ·  虚拟副屏".to_string()
+            } else if live_mon_count > 1 {
+                format!("  ·  屏幕 {}/{live_mon_count}", mon_idx + 1)
+            } else {
+                String::new()
+            };
             let decoder_name = decoder_label_hud.lock().clone();
-            if !decoder_name.is_empty() {
-                hud.push_str(" | ");
-                hud.push_str(&decoder_name);
-            }
-            let _ = proxy_stats.send_event(ViewportEvent::UpdateTitleStats(hud));
+            let codec_short = summarize_codec_short(
+                &telemetry.encoder,
+                &decoder_name,
+                prefs_hud.yuv444.load(Ordering::Relaxed),
+                hevc_hud,
+            );
+            let note_str = note_fb
+                .lock()
+                .as_ref()
+                .filter(|(_, at)| at.elapsed() < TRANSFER_NOTE_TTL)
+                .map(|(n, _)| format!("  ·  {n}"))
+                .unwrap_or_default();
+
+            let pill_text = if total_ms > 0.05 {
+                format!("{total_ms:.0}ms · {fps}fps")
+            } else {
+                format!("--ms · {fps}fps")
+            };
+            let line1 = format!(
+                "{mode_short} {rtt_ms:.1}ms  |  {total_ms:.1}ms (编{enc_ms:.1} 网{net_ms:.1} 解{dec_ms:.1})  |  {fps} FPS  |  {rate_str}  |  丢包 {loss_pct:.1}%"
+            );
+            let line2 = format!("{vw}x{vh} [{scale_str}]  ·  {codec_short}{mon_tag}{note_str}");
+            let title_suffix = format!("{vw}x{vh} [{scale_str}]  ·  {mode_short}");
+            let warn = loss_pct >= 2.0 || total_ms >= 90.0;
+            let _ = (format_latency_stages, telemetry.encoded_fps, telemetry.drops);
+            let _ = audio_active;
+            let _ = muted_hud.load(Ordering::Relaxed);
+
+            let _ = proxy_stats.send_event(ViewportEvent::UpdateHudTelemetry {
+                title_suffix,
+                pill_text,
+                line1,
+                line2,
+                warn,
+            });
         };
 
         loop {
@@ -1597,7 +1918,7 @@ async fn run_viewer_streams(
                     }
                 }
                 _ = hud_wake.notified() => {
-                    emit_hud(last_fps);
+                    emit_hud(last_fps, &mut last_rx_mbps);
                 }
                 _ = ping_hud_interval.tick() => {
                     half_ticks = half_ticks.wrapping_add(1);
@@ -1647,7 +1968,7 @@ async fn run_viewer_streams(
 
                     if half_ticks % 2 == 0 {
                         last_fps = fps_fb.swap(0, Ordering::Relaxed);
-                        emit_hud(last_fps);
+                        emit_hud(last_fps, &mut last_rx_mbps);
                     }
                 }
             }
@@ -1744,11 +2065,9 @@ async fn run_viewer_streams(
         res_ctrl,
         scale_ctrl,
         topology_ctrl,
-        yuv_ctrl,
+        prefs_ctrl,
         hevc_ctrl,
-        fps_ctrl,
         br_ctrl,
-        fm_ctrl,
         plan_ctrl,
         mon_ctrl,
         audio_ctrl,
@@ -2054,5 +2373,21 @@ mod tests {
         let vdd_plan = StreamResolution::Fixed2160p.plan(MAX_STREAM_DIMS, None, 60);
         assert_eq!(vdd_plan.output, (3840, 2160));
         assert!(vdd_plan.bitrate_kbps > phy_plan.bitrate_kbps);
+    }
+
+    #[test]
+    fn test_summarize_codec_short_and_runtime_toolbar_prefs() {
+        assert_eq!(
+            summarize_codec_short("NVENC Direct (HEVC P4 ULL)", "D3D11VA HEVC", false, true),
+            "HEVC (NVENC/硬解)"
+        );
+        assert_eq!(
+            summarize_codec_short("AMD AMF Direct", "D3D11VA", true, true),
+            "YUV444 (AMF/硬解)"
+        );
+        let prefs = RuntimeToolbarPrefs::new(60, false, true, (3840, 2160));
+        assert_eq!(prefs.degrade_mode(), 1);
+        prefs.yuv444.store(true, Ordering::Relaxed);
+        assert_eq!(prefs.degrade_mode(), 2);
     }
 }

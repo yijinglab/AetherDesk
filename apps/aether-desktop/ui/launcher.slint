@@ -176,6 +176,7 @@ component NavTabButton inherits Rectangle {
     in property <int> icon-kind; // 0 = remote, 1 = devices, 2 = security, 3 = settings
     in property <bool> active;
     in property <bool> dark-mode;
+    in property <int> badge-count: 0;
     callback clicked();
 
     height: 50px;
@@ -259,6 +260,27 @@ component NavTabButton inherits Rectangle {
             color: root.fg;
         }
     }
+
+    if root.badge-count > 0 : Rectangle {
+        x: parent.width - self.width - 4px;
+        y: 3px;
+        height: 15px;
+        min-width: 15px;
+        border-radius: 7.5px;
+        background: root.active ? #2563eb : (root.dark-mode ? #263248 : #cbd5e1);
+        HorizontalLayout {
+            padding-left: 4px;
+            padding-right: 4px;
+            Text {
+                text: root.badge-count;
+                font-size: 9.5px;
+                font-weight: 700;
+                color: root.active ? #ffffff : (root.dark-mode ? #cbd5e1 : #334155);
+                vertical-alignment: center;
+                horizontal-alignment: center;
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -312,6 +334,10 @@ export component MainWindow inherits Window {
     in-out property <string> trust-pubkey-input: "";
     in-out property <string> trust-alias-input: "";
     in property <[KnownPeerItem]> known-peers: [];
+    in property <int> total-known-peers: 0;
+    in-out property <string> peer-search-query: "";
+    in-out property <bool> peer-filter-favorites: false;
+    callback filter-known-peers(string, bool);
     in property <[TrustedPeerItem]> trusted-peers: [];
     in-out property <string> remote-target-input: "";
     in-out property <string> remote-passcode-input: "";
@@ -432,53 +458,6 @@ export component MainWindow inherits Window {
                     spacing: 8px;
                     alignment: end;
 
-                    // Active Sharing Emerald Pill with sleek embedded Stop button
-                    if root.active-sharing-banner != "" : Rectangle {
-                        background: #059669;
-                        border-radius: 8px;
-                        height: 28px;
-                        y: (parent.height - self.height) / 2;
-
-                        HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 4px;
-                            spacing: 8px;
-
-                            Text {
-                                text: root.active-sharing-banner;
-                                color: #ffffff;
-                                font-size: 11.5px;
-                                font-weight: 500;
-                                vertical-alignment: center;
-                                max-width: 195px;
-                                overflow: elide;
-                            }
-
-                            Rectangle {
-                                height: 20px;
-                                y: (parent.height - self.height) / 2;
-                                border-radius: 5px;
-                                background: stop-ta.has-hover ? #00000055 : #00000033;
-
-                                stop-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.disconnect-active-sharing(); }
-                                }
-                                HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 8px;
-                                    Text {
-                                        text: "断开";
-                                        color: #ffffff;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
                     if !root.is-elevated : GhostButton {
                         text: "管理员提权";
                         dark-mode: root.dark-mode;
@@ -492,8 +471,8 @@ export component MainWindow inherits Window {
                         height: 28px;
                         y: (parent.height - self.height) / 2;
                         border-radius: 8px;
-                        background: root.bg-card;
-                        border-color: root.border-col;
+                        background: root.emerald-soft;
+                        border-color: root.dark-mode ? #065f46 : #a7f3d0;
                         border-width: 1px;
                         HorizontalLayout {
                             padding-left: 10px;
@@ -509,8 +488,8 @@ export component MainWindow inherits Window {
                             Text {
                                 text: "管理员模式";
                                 font-size: 11.5px;
-                                font-weight: 500;
-                                color: root.text-secondary;
+                                font-weight: 600;
+                                color: root.emerald;
                                 vertical-alignment: center;
                             }
                         }
@@ -553,35 +532,48 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     padding: 9px;
                     spacing: 6px;
-                    alignment: start;
+                    alignment: space-between;
 
-                    NavTabButton {
-                        icon-kind: 0;
-                        label: "远程";
-                        active: root.active-tab == 0;
-                        dark-mode: root.dark-mode;
-                        clicked => { root.active-tab = 0; }
+                    VerticalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        NavTabButton {
+                            icon-kind: 0;
+                            label: "远程";
+                            active: root.active-tab == 0;
+                            dark-mode: root.dark-mode;
+                            clicked => { root.active-tab = 0; }
+                        }
+                        NavTabButton {
+                            icon-kind: 1;
+                            label: "设备";
+                            active: root.active-tab == 1;
+                            dark-mode: root.dark-mode;
+                            badge-count: root.total-known-peers;
+                            clicked => { root.active-tab = 1; }
+                        }
+                        NavTabButton {
+                            icon-kind: 2;
+                            label: "安全";
+                            active: root.active-tab == 2;
+                            dark-mode: root.dark-mode;
+                            clicked => { root.active-tab = 2; }
+                        }
+                        NavTabButton {
+                            icon-kind: 3;
+                            label: "设置";
+                            active: root.active-tab == 3;
+                            dark-mode: root.dark-mode;
+                            clicked => { root.active-tab = 3; }
+                        }
                     }
-                    NavTabButton {
-                        icon-kind: 1;
-                        label: "设备";
-                        active: root.active-tab == 1;
-                        dark-mode: root.dark-mode;
-                        clicked => { root.active-tab = 1; }
-                    }
-                    NavTabButton {
-                        icon-kind: 2;
-                        label: "安全";
-                        active: root.active-tab == 2;
-                        dark-mode: root.dark-mode;
-                        clicked => { root.active-tab = 2; }
-                    }
-                    NavTabButton {
-                        icon-kind: 3;
-                        label: "设置";
-                        active: root.active-tab == 3;
-                        dark-mode: root.dark-mode;
-                        clicked => { root.active-tab = 3; }
+
+                    Text {
+                        text: root.app-version;
+                        font-size: 10px;
+                        color: root.text-muted;
+                        horizontal-alignment: center;
                     }
                 }
 
@@ -599,12 +591,70 @@ export component MainWindow inherits Window {
                 horizontal-stretch: 1;
                 padding-left: 22px;
                 padding-right: 22px;
-                padding-top: 18px;
+                padding-top: 16px;
                 padding-bottom: 10px;
-                spacing: 14px;
+                spacing: 12px;
+
+                // Dedicated Full-Width Active Screen Sharing Banner (never collides with header!)
+                if root.active-sharing-banner != "" : Rectangle {
+                    height: 38px;
+                    border-radius: 11px;
+                    background: #059669;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 10px;
+                        spacing: 10px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            horizontal-stretch: 1;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: #a7f3d0;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.active-sharing-banner;
+                                color: #ffffff;
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+
+                        Rectangle {
+                            height: 26px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 7px;
+                            background: stop-banner-ta.has-hover ? #00000055 : #00000033;
+
+                            stop-banner-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.disconnect-active-sharing(); }
+                            }
+                            HorizontalLayout {
+                                padding-left: 11px;
+                                padding-right: 11px;
+                                Text {
+                                    text: "立即断开";
+                                    color: #ffffff;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
 
                 // ===========================================================
-                // TAB 0: 远程 (Matches Fig. 1)
+                // TAB 0: 远程 (Left-Right 2-Column Side-by-Side)
                 // ===========================================================
                 if root.active-tab == 0 : VerticalLayout {
                     vertical-stretch: 1;
@@ -689,11 +739,31 @@ export component MainWindow inherits Window {
                                                 color: root.accent;
                                             }
                                         }
-                                        GhostButton {
-                                            text: "复制";
-                                            dark-mode: root.dark-mode;
-                                            y: (parent.height - self.height) / 2;
-                                            clicked => { root.copy-to-clipboard(root.local-short-code); }
+                                        HorizontalLayout {
+                                            spacing: 5px;
+                                            alignment: end;
+                                            GhostButton {
+                                                text: "复制";
+                                                dark-mode: root.dark-mode;
+                                                height: 29px;
+                                                y: (parent.height - self.height) / 2;
+                                                clicked => { root.copy-to-clipboard(root.local-short-code); }
+                                            }
+                                            GhostButton {
+                                                text: "复制邀请";
+                                                dark-mode: root.dark-mode;
+                                                height: 29px;
+                                                y: (parent.height - self.height) / 2;
+                                                text-color-override: root.accent;
+                                                clicked => {
+                                                    root.copy-to-clipboard(
+                                                        "AetherDesk 远程协助邀请\n设备代码: "
+                                                        + root.local-short-code
+                                                        + "\n连接密码: "
+                                                        + root.local-passcode
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -773,11 +843,19 @@ export component MainWindow inherits Window {
                                             vertical-alignment: center;
                                         }
                                     }
-                                    Text {
-                                        text: root.unattended-enabled ? "DPAPI 无人值守: 开" : "DPAPI 无人值守: 关";
-                                        font-size: 11px;
-                                        color: root.unattended-enabled ? root.emerald : root.text-muted;
-                                        vertical-alignment: center;
+                                    Rectangle {
+                                        height: 20px;
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.active-tab = 2; }
+                                        }
+                                        Text {
+                                            text: root.unattended-enabled ? "DPAPI 无人值守: 开 →" : "DPAPI 无人值守: 关 →";
+                                            font-size: 11px;
+                                            font-weight: 500;
+                                            color: root.unattended-enabled ? root.emerald : root.text-muted;
+                                            vertical-alignment: center;
+                                        }
                                     }
                                 }
                             }
@@ -817,12 +895,34 @@ export component MainWindow inherits Window {
                                         height: 38px;
                                         placeholder-text: "输入设备代码，如 712 904 331";
                                         text <=> root.remote-target-input;
+                                        accepted => {
+                                            root.connect-remote(
+                                                root.remote-target-input,
+                                                root.remote-passcode-input,
+                                                root.yuv444-enabled,
+                                                root.stream-resolution-index,
+                                                root.display-scale-index,
+                                                root.stream-fps-index,
+                                                root.stream-bitrate-input
+                                            );
+                                        }
                                     }
                                     LineEdit {
                                         height: 38px;
                                         placeholder-text: "6位密码/无人值守密码(白名单可留空)";
                                         input-type: password;
                                         text <=> root.remote-passcode-input;
+                                        accepted => {
+                                            root.connect-remote(
+                                                root.remote-target-input,
+                                                root.remote-passcode-input,
+                                                root.yuv444-enabled,
+                                                root.stream-resolution-index,
+                                                root.display-scale-index,
+                                                root.stream-fps-index,
+                                                root.stream-bitrate-input
+                                            );
+                                        }
                                     }
                                     PrimaryButton {
                                         height: 40px;
@@ -843,41 +943,83 @@ export component MainWindow inherits Window {
 
                                 Rectangle { height: 1px; background: root.border-col; }
 
-                                // 4 Quick Quality Pills (matches Fig. 1)
+                                // In-place Quick Quality Pills + Advanced Link
                                 HorizontalLayout {
                                     spacing: 6px;
-                                    alignment: start;
+                                    alignment: space-between;
 
-                                    PillToggle {
-                                        text: root.stream-resolution-index == 0 ? "原生分辨率"
-                                            : root.stream-resolution-index == 1 ? "自动分辨率"
-                                            : root.stream-resolution-index == 2 ? "4K"
-                                            : root.stream-resolution-index == 3 ? "2K"
-                                            : root.stream-resolution-index == 4 ? "1080p" : "720p";
-                                        active: true;
-                                        dark-mode: root.dark-mode;
-                                        clicked => { root.active-tab = 3; }
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        alignment: start;
+
+                                        PillToggle {
+                                            text: root.stream-resolution-index == 0 ? "原生分辨率"
+                                                : root.stream-resolution-index == 1 ? "自动分辨率"
+                                                : root.stream-resolution-index == 2 ? "4K"
+                                                : root.stream-resolution-index == 3 ? "2K"
+                                                : root.stream-resolution-index == 4 ? "1080p" : "720p";
+                                            active: true;
+                                            dark-mode: root.dark-mode;
+                                            clicked => {
+                                                root.stream-resolution-index = root.stream-resolution-index >= 5
+                                                    ? 0
+                                                    : root.stream-resolution-index + 1;
+                                            }
+                                        }
+                                        PillToggle {
+                                            text: root.stream-fps-index == 0 ? "Auto FPS"
+                                                : root.stream-fps-index == 1 ? "30 FPS"
+                                                : root.stream-fps-index == 2 ? "60 FPS"
+                                                : root.stream-fps-index == 3 ? "90 FPS" : "120 FPS";
+                                            active: true;
+                                            dark-mode: root.dark-mode;
+                                            clicked => {
+                                                root.stream-fps-index = root.stream-fps-index == 0 ? 2
+                                                    : root.stream-fps-index == 2 ? 4
+                                                    : root.stream-fps-index == 4 ? 1 : 0;
+                                            }
+                                        }
+                                        PillToggle {
+                                            text: root.yuv444-enabled ? "4:4:4 原画"
+                                                : (root.degrade-policy-index == 1 ? "极致跟手" : "办公锐利");
+                                            active: true;
+                                            dark-mode: root.dark-mode;
+                                            clicked => {
+                                                if (!root.yuv444-enabled && root.degrade-policy-index == 0) {
+                                                    root.degrade-policy-index = 1;
+                                                    root.save-degrade-policy(1);
+                                                } else if (!root.yuv444-enabled && root.degrade-policy-index == 1) {
+                                                    root.yuv444-enabled = true;
+                                                    root.degrade-policy-index = 0;
+                                                    root.save-degrade-policy(0);
+                                                } else {
+                                                    root.yuv444-enabled = false;
+                                                    root.degrade-policy-index = 0;
+                                                    root.save-degrade-policy(0);
+                                                }
+                                            }
+                                        }
+                                        PillToggle {
+                                            text: root.audio-enabled ? "音频 开" : "音频 关";
+                                            active: root.audio-enabled;
+                                            dark-mode: root.dark-mode;
+                                            clicked => { root.audio-enabled = !root.audio-enabled; }
+                                        }
                                     }
-                                    PillToggle {
-                                        text: root.stream-fps-index == 0 ? "Auto FPS"
-                                            : root.stream-fps-index == 1 ? "30 FPS"
-                                            : root.stream-fps-index == 2 ? "60 FPS"
-                                            : root.stream-fps-index == 3 ? "90 FPS" : "120 FPS";
-                                        active: true;
-                                        dark-mode: root.dark-mode;
-                                        clicked => { root.active-tab = 3; }
-                                    }
-                                    PillToggle {
-                                        text: root.stream-codec-index == 1 ? "H.264" : "HEVC";
-                                        active: true;
-                                        dark-mode: root.dark-mode;
-                                        clicked => { root.active-tab = 3; }
-                                    }
-                                    PillToggle {
-                                        text: root.audio-enabled ? "音频 开" : "音频 关";
-                                        active: root.audio-enabled;
-                                        dark-mode: root.dark-mode;
-                                        clicked => { root.audio-enabled = !root.audio-enabled; }
+
+                                    Rectangle {
+                                        height: 28px;
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.active-tab = 3; }
+                                        }
+                                        Text {
+                                            text: "高级 →";
+                                            font-size: 11.5px;
+                                            font-weight: 600;
+                                            color: root.accent;
+                                            vertical-alignment: center;
+                                        }
                                     }
                                 }
                             }
@@ -918,7 +1060,7 @@ export component MainWindow inherits Window {
                                             padding-left: 7px;
                                             padding-right: 7px;
                                             Text {
-                                                text: root.known-peers.length;
+                                                text: root.total-known-peers;
                                                 font-size: 11px;
                                                 color: root.text-secondary;
                                                 vertical-alignment: center;
@@ -1009,12 +1151,46 @@ export component MainWindow inherits Window {
                                                     color: root.text-secondary;
                                                     vertical-alignment: center;
                                                 }
-                                                Text {
-                                                    text: "填入 →";
-                                                    font-size: 11px;
-                                                    font-weight: 600;
-                                                    color: root.accent;
-                                                    vertical-alignment: center;
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    Text {
+                                                        text: "填入";
+                                                        font-size: 11px;
+                                                        font-weight: 500;
+                                                        color: root.text-secondary;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    Rectangle {
+                                                        height: 20px;
+                                                        border-radius: 6px;
+                                                        background: direct-ta.has-hover ? root.accent : root.accent-soft;
+                                                        direct-ta := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => {
+                                                                root.select-known-peer(peer.short-code);
+                                                                root.connect-remote(
+                                                                    peer.short-code,
+                                                                    root.remote-passcode-input,
+                                                                    root.yuv444-enabled,
+                                                                    root.stream-resolution-index,
+                                                                    root.display-scale-index,
+                                                                    root.stream-fps-index,
+                                                                    root.stream-bitrate-input
+                                                                );
+                                                            }
+                                                        }
+                                                        HorizontalLayout {
+                                                            padding-left: 7px;
+                                                            padding-right: 7px;
+                                                            Text {
+                                                                text: "直连 →";
+                                                                font-size: 10.5px;
+                                                                font-weight: 600;
+                                                                color: direct-ta.has-hover ? #ffffff : root.accent;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -1032,18 +1208,57 @@ export component MainWindow inherits Window {
                     vertical-stretch: 1;
                     spacing: 12px;
 
-                    VerticalLayout {
-                        spacing: 2px;
-                        Text {
-                            text: "设备列表";
-                            font-size: 16px;
-                            font-weight: 700;
-                            color: root.text-primary;
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 12px;
+
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "设备列表";
+                                font-size: 16px;
+                                font-weight: 700;
+                                color: root.text-primary;
+                            }
+                            Text {
+                                text: "一键发起直连、星标置顶或修改备注名（回车保存）";
+                                font-size: 12px;
+                                color: root.text-muted;
+                            }
                         }
-                        Text {
-                            text: "一键发起连接、星标置顶或修改备注名（回车保存）";
-                            font-size: 12px;
-                            color: root.text-muted;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+
+                            LineEdit {
+                                width: 195px;
+                                height: 32px;
+                                y: (parent.height - self.height) / 2;
+                                placeholder-text: "搜索备注名或设备代码...";
+                                text <=> root.peer-search-query;
+                                edited(q) => { root.filter-known-peers(q, root.peer-filter-favorites); }
+                            }
+                            PillToggle {
+                                text: "全部";
+                                active: !root.peer-filter-favorites;
+                                dark-mode: root.dark-mode;
+                                y: (parent.height - self.height) / 2;
+                                clicked => {
+                                    root.peer-filter-favorites = false;
+                                    root.filter-known-peers(root.peer-search-query, false);
+                                }
+                            }
+                            PillToggle {
+                                text: "★ 收藏";
+                                active: root.peer-filter-favorites;
+                                dark-mode: root.dark-mode;
+                                y: (parent.height - self.height) / 2;
+                                clicked => {
+                                    root.peer-filter-favorites = true;
+                                    root.filter-known-peers(root.peer-search-query, true);
+                                }
+                            }
                         }
                     }
 
@@ -1157,14 +1372,32 @@ export component MainWindow inherits Window {
                                             y: (parent.height - self.height) / 2;
                                             clicked => { root.toggle-peer-favorite(peer.short-code, !peer.favorite); }
                                         }
-                                        PrimaryButton {
-                                            text: "连接";
+                                        GhostButton {
+                                            text: "填入";
+                                            dark-mode: root.dark-mode;
                                             height: 32px;
-                                            width: 68px;
                                             y: (parent.height - self.height) / 2;
                                             clicked => {
                                                 root.select-known-peer(peer.short-code);
                                                 root.active-tab = 0;
+                                            }
+                                        }
+                                        PrimaryButton {
+                                            text: "立即连接";
+                                            height: 32px;
+                                            width: 82px;
+                                            y: (parent.height - self.height) / 2;
+                                            clicked => {
+                                                root.select-known-peer(peer.short-code);
+                                                root.connect-remote(
+                                                    peer.short-code,
+                                                    root.remote-passcode-input,
+                                                    root.yuv444-enabled,
+                                                    root.stream-resolution-index,
+                                                    root.display-scale-index,
+                                                    root.stream-fps-index,
+                                                    root.stream-bitrate-input
+                                                );
                                             }
                                         }
                                         GhostButton {
@@ -1586,6 +1819,44 @@ export component MainWindow inherits Window {
                                         font-size: 14px;
                                         font-weight: 700;
                                         color: root.text-primary;
+                                    }
+
+                                    // 3 One-Click Scenario Mode Presets
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        PillToggle {
+                                            horizontal-stretch: 1;
+                                            text: "文字办公锐利";
+                                            active: !root.yuv444-enabled && root.degrade-policy-index == 0;
+                                            dark-mode: root.dark-mode;
+                                            clicked => {
+                                                root.yuv444-enabled = false;
+                                                root.degrade-policy-index = 0;
+                                                root.save-degrade-policy(0);
+                                            }
+                                        }
+                                        PillToggle {
+                                            horizontal-stretch: 1;
+                                            text: "极致跟手流畅";
+                                            active: !root.yuv444-enabled && root.degrade-policy-index == 1;
+                                            dark-mode: root.dark-mode;
+                                            clicked => {
+                                                root.yuv444-enabled = false;
+                                                root.degrade-policy-index = 1;
+                                                root.save-degrade-policy(1);
+                                            }
+                                        }
+                                        PillToggle {
+                                            horizontal-stretch: 1;
+                                            text: "4:4:4 原画";
+                                            active: root.yuv444-enabled;
+                                            dark-mode: root.dark-mode;
+                                            clicked => {
+                                                root.yuv444-enabled = true;
+                                                root.degrade-policy-index = 0;
+                                                root.save-degrade-policy(0);
+                                            }
+                                        }
                                     }
 
                                     // 2x2 ComboBox Grid (matches Fig. 4)

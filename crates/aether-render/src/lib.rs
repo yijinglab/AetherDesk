@@ -266,6 +266,15 @@ impl DisplayScaleMode {
         }
     }
 
+    pub fn zh_label(self) -> &'static str {
+        match self {
+            Self::Fit => "适应",
+            Self::Original100 => "100%",
+            Self::Zoom150 => "150%",
+            Self::Stretch => "拉伸",
+        }
+    }
+
     pub fn next(self) -> Self {
         match self {
             Self::Fit => Self::Original100,
@@ -377,14 +386,23 @@ impl LatestFrameQueue {
     }
 }
 
-/// Interactive actions triggered inside the viewport window (hotkeys or floating toolbar) for the network worker.
+/// Interactive actions triggered inside the viewport window (hotkeys or floating capsule toolbar) for the network worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewportAction {
     CycleResolution,
+    SetResolution(aether_codec::StreamResolution),
     ScaleChanged(DisplayScaleMode),
+    SetFpsCap(u8),
+    /// `0` = OfficeSharp, `1` = FluidMotion, `2` = YUV 4:4:4 lossless chroma
+    SetDegradeMode(u8),
     CycleMonitor,
     SelectMonitor(u8),
     ToggleVirtualDisplay,
+    SetVddResolution {
+        width: u32,
+        height: u32,
+    },
+    SetVddDpi(u16),
     ToggleAudioMute,
     SendCtrlAltDel,
     SendCombo(&'static str),
@@ -414,14 +432,31 @@ pub enum ViewportEvent {
         visible: bool,
     },
     UpdateTitleStats(String),
+    /// Updates concise 2-line top-left click-through telemetry HUD + capsule latency pill + clean OS window title.
+    UpdateHudTelemetry {
+        title_suffix: String,
+        pill_text: String,
+        line1: String,
+        line2: String,
+        warn: bool,
+    },
     /// Network/reconnect status overlay banner (`None` clears the banner).
     SetOverlayStatus(Option<String>),
-    /// Updates the floating toolbar state badges.
+    /// Updates the floating capsule toolbar & popover active selections.
     UpdateToolbarState {
+        resolution: aether_codec::StreamResolution,
         resolution_label: String,
+        scale_mode: DisplayScaleMode,
         scale_label: String,
+        monitor_count: u8,
+        active_monitor: u8,
         monitor_label: String,
         vdd_enabled: bool,
+        active_is_vdd: bool,
+        vdd_dims: (u32, u32),
+        vdd_dpi: u16,
+        degrade_mode: u8,
+        fps_cap: u8,
         audio_muted: bool,
         show_stats: Option<bool>,
     },
@@ -498,6 +533,7 @@ struct GpuVideoState {
     pan_x: f64,
     pan_y: f64,
     has_first_frame: bool,
+    last_window_title: String,
     overlay_renderer: overlay::OverlayRenderer,
     overlay_state: overlay::OverlayState,
 }
@@ -742,7 +778,12 @@ impl GpuVideoState {
 
         let overlay_renderer = overlay::OverlayRenderer::new(&device, surface_format);
         let mut overlay_state = overlay::OverlayState::default();
-        overlay_state.scale_label = scale_mode.short_label().to_string();
+        overlay_state.scale_mode = scale_mode;
+        overlay_state.scale_label = scale_mode.zh_label().to_string();
+        #[cfg(target_os = "windows")]
+        {
+            overlay_state.sys_key_grab = win_ll_hook::is_grabbing();
+        }
 
         Ok(Self {
             window,
@@ -769,6 +810,7 @@ impl GpuVideoState {
             pan_x: 0.0,
             pan_y: 0.0,
             has_first_frame: false,
+            last_window_title: String::new(),
             overlay_renderer,
             overlay_state,
         })
@@ -1072,12 +1114,14 @@ impl GpuVideoState {
                 rpass.set_bind_group(0, group, &[]);
                 rpass.draw(0..3, 0..1);
             }
+            let ui_scale = self.window.scale_factor().clamp(1.0, 2.25) as f32;
             self.overlay_renderer.prepare_and_draw(
                 &self.device,
                 &self.queue,
                 &mut rpass,
                 tex_w,
                 tex_h,
+                ui_scale,
                 &mut self.overlay_state,
             );
         }
@@ -1644,10 +1688,165 @@ impl ViewportApp {
     /// Win32 client cursor position on Windows) so clicks and scroll wheels never drop on initial
     /// window open, after `Alt+Tab` refocus, or after spurious `WM_MOUSELEAVE` notifications.
     fn handle_overlay_click(&mut self, event_loop: &ActiveEventLoop, click: overlay::OverlayClick) {
+        use overlay::OverlayClick as C;
         self.release_forwarded_input();
         match click {
-            overlay::OverlayClick::Toolbar(btn) => self.handle_toolbar_button(event_loop, btn),
-            overlay::OverlayClick::FileUp => {
+            C::Swallow => {}
+            C::CollapseToolbar => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.collapsed = true;
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+            }
+            C::ExpandToolbar => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.collapsed = false;
+                    gpu.overlay_state.last_hover_at = Instant::now();
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+            }
+            C::ToggleHud => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.show_stats = !gpu.overlay_state.show_stats;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+            }
+            C::TogglePopover(pop) => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.open_popover = if gpu.overlay_state.open_popover == Some(pop) {
+                        None
+                    } else {
+                        Some(pop)
+                    };
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+            }
+            C::SelectMonitor(idx) => {
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::SelectMonitor(idx));
+                }
+            }
+            C::ToggleVdd => {
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::ToggleVirtualDisplay);
+                }
+            }
+            C::SetVddRes(width, height) => {
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::SetVddResolution { width, height });
+                }
+            }
+            C::SetVddDpi(dpi) => {
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::SetVddDpi(dpi));
+                }
+            }
+            C::SetDegradeMode(mode) => {
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::SetDegradeMode(mode));
+                }
+            }
+            C::SetResolution(res) => {
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::SetResolution(res));
+                }
+            }
+            C::SetScale(mode) => {
+                self.scale_mode = mode;
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.set_scale_mode(self.scale_mode);
+                    gpu.overlay_state.scale_mode = self.scale_mode;
+                    gpu.overlay_state.scale_label = self.scale_mode.zh_label().to_string();
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                self.apply_scaled_cursor(event_loop);
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::ScaleChanged(self.scale_mode));
+                }
+            }
+            C::SetFpsCap(fps) => {
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::SetFpsCap(fps));
+                }
+            }
+            C::ToggleAudio => {
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::ToggleAudioMute);
+                }
+            }
+            C::SendCtrlAltDel => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::SendCtrlAltDel);
+                }
+            }
+            C::SendCombo(combo) => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::SendCombo(combo));
+                }
+            }
+            C::ToggleRelativeMouse => {
+                let enable = !self.relative_mouse;
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.relative_mouse = enable;
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                self.set_relative_mouse(event_loop, enable);
+            }
+            C::ToggleSysKeyGrab => {
+                #[cfg(target_os = "windows")]
+                let enabled = win_ll_hook::toggle_capture();
+                #[cfg(not(target_os = "windows"))]
+                let enabled = self
+                    .gpu
+                    .as_ref()
+                    .map(|g| !g.overlay_state.sys_key_grab)
+                    .unwrap_or(true);
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.sys_key_grab = enabled;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+            }
+            C::ToggleFiles => {
+                let fetch_initial = if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.show_files = !gpu.overlay_state.show_files;
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.dirty = true;
+                    let is_open = gpu.overlay_state.show_files;
+                    let empty = gpu.overlay_state.file_cwd.is_empty();
+                    gpu.render_current();
+                    is_open && empty
+                } else {
+                    false
+                };
+                if fetch_initial {
+                    if let Some(tx) = &self.action_tx {
+                        let _ = tx.send(ViewportAction::ListRemoteDir(None));
+                    }
+                }
+            }
+            C::Disconnect => {
+                event_loop.exit();
+            }
+            C::FileUp => {
                 let parent = self
                     .gpu
                     .as_ref()
@@ -1656,12 +1855,12 @@ impl ViewportApp {
                     let _ = tx.send(ViewportAction::ListRemoteDir(parent));
                 }
             }
-            overlay::OverlayClick::FileRoots => {
+            C::FileRoots => {
                 if let Some(tx) = &self.action_tx {
                     let _ = tx.send(ViewportAction::ListRemoteDir(Some(String::new())));
                 }
             }
-            overlay::OverlayClick::FileRefresh => {
+            C::FileRefresh => {
                 let cwd = self
                     .gpu
                     .as_ref()
@@ -1671,119 +1870,27 @@ impl ViewportApp {
                     let _ = tx.send(ViewportAction::ListRemoteDir(cwd));
                 }
             }
-            overlay::OverlayClick::FileClose => {
+            C::FileClose => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.overlay_state.show_files = false;
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
                 }
             }
-            overlay::OverlayClick::FileOpenDir(path) => {
+            C::FileOpenDir(path) => {
                 if let Some(tx) = &self.action_tx {
                     let _ = tx.send(ViewportAction::ListRemoteDir(Some(path)));
                 }
             }
-            overlay::OverlayClick::FilePull(path) => {
+            C::FilePull(path) => {
                 if let Some(gpu) = &mut self.gpu {
-                    gpu.overlay_state.file_status = Some("Downloading...".into());
+                    gpu.overlay_state.file_status = Some("正在拉取文件...".into());
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
                 }
                 if let Some(tx) = &self.action_tx {
                     let _ = tx.send(ViewportAction::PullRemoteFile(path));
                 }
-            }
-        }
-    }
-
-    fn handle_toolbar_button(&mut self, event_loop: &ActiveEventLoop, btn: overlay::ToolbarButtonId) {
-        use overlay::ToolbarButtonId as B;
-        match btn {
-            B::Pin => {
-                if let Some(gpu) = &mut self.gpu {
-                    gpu.overlay_state.pinned = !gpu.overlay_state.pinned;
-                    gpu.overlay_state.dirty = true;
-                    gpu.render_current();
-                }
-            }
-            B::Monitor => {
-                if let Some(tx) = &self.action_tx {
-                    let _ = tx.send(ViewportAction::CycleMonitor);
-                }
-            }
-            B::VirtualDisplay => {
-                if let Some(tx) = &self.action_tx {
-                    let _ = tx.send(ViewportAction::ToggleVirtualDisplay);
-                }
-            }
-            B::Audio => {
-                if let Some(tx) = &self.action_tx {
-                    let _ = tx.send(ViewportAction::ToggleAudioMute);
-                }
-            }
-            B::Resolution => {
-                if let Some(tx) = &self.action_tx {
-                    let _ = tx.send(ViewportAction::CycleResolution);
-                }
-            }
-            B::Scale => {
-                self.scale_mode = self.scale_mode.next();
-                if let Some(gpu) = &mut self.gpu {
-                    gpu.set_scale_mode(self.scale_mode);
-                    gpu.overlay_state.scale_label = self.scale_mode.short_label().to_string();
-                    gpu.overlay_state.dirty = true;
-                    gpu.render_current();
-                }
-                self.apply_scaled_cursor(event_loop);
-                if let Some(tx) = &self.action_tx {
-                    let _ = tx.send(ViewportAction::ScaleChanged(self.scale_mode));
-                }
-            }
-            B::RelativeMouse => {
-                let enable = !self.relative_mouse;
-                self.set_relative_mouse(event_loop, enable);
-                if let Some(gpu) = &mut self.gpu {
-                    gpu.overlay_state.relative_mouse = enable;
-                    gpu.overlay_state.dirty = true;
-                    gpu.render_current();
-                }
-            }
-            B::ComboWin => {
-                if let Some(tx) = &self.action_tx {
-                    let _ = tx.send(ViewportAction::SendCombo("win"));
-                }
-            }
-            B::CtrlAltDel => {
-                if let Some(tx) = &self.action_tx {
-                    let _ = tx.send(ViewportAction::SendCtrlAltDel);
-                }
-            }
-            B::Files => {
-                let open = if let Some(gpu) = &mut self.gpu {
-                    gpu.overlay_state.show_files = !gpu.overlay_state.show_files;
-                    gpu.overlay_state.dirty = true;
-                    let is_open = gpu.overlay_state.show_files;
-                    let empty = gpu.overlay_state.file_cwd.is_empty();
-                    gpu.render_current();
-                    is_open && empty
-                } else {
-                    false
-                };
-                if open {
-                    if let Some(tx) = &self.action_tx {
-                        let _ = tx.send(ViewportAction::ListRemoteDir(None));
-                    }
-                }
-            }
-            B::Stats => {
-                if let Some(gpu) = &mut self.gpu {
-                    gpu.overlay_state.show_stats = !gpu.overlay_state.show_stats;
-                    gpu.overlay_state.dirty = true;
-                    gpu.render_current();
-                }
-            }
-            B::Disconnect => {
-                event_loop.exit();
             }
         }
     }
@@ -1923,15 +2030,52 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             }
             ViewportEvent::UpdateTitleStats(stats) => {
                 if let Some(gpu) = &mut self.gpu {
-                    gpu.window
-                        .set_title(&format!("{} | {}", self.window_title_prefix, stats));
-                    let short_hud: String = stats.chars().take(130).collect();
-                    if gpu.overlay_state.stats_text != short_hud {
-                        gpu.overlay_state.stats_text = short_hud;
+                    let full_title = format!("{} | {}", self.window_title_prefix, stats);
+                    if gpu.last_window_title != full_title {
+                        gpu.window.set_title(&full_title);
+                        gpu.last_window_title = full_title;
+                    }
+                    let short_hud: String = stats.chars().take(120).collect();
+                    if gpu.overlay_state.hud_line1 != short_hud {
+                        gpu.overlay_state.hud_line1 = short_hud;
                         if gpu.overlay_state.show_stats {
                             gpu.overlay_state.dirty = true;
                             gpu.render_current();
                         }
+                    }
+                }
+            }
+            ViewportEvent::UpdateHudTelemetry {
+                title_suffix,
+                pill_text,
+                line1,
+                line2,
+                warn,
+            } => {
+                if let Some(gpu) = &mut self.gpu {
+                    let full_title = if title_suffix.is_empty() {
+                        self.window_title_prefix.clone()
+                    } else {
+                        format!("{}  ·  {}", self.window_title_prefix, title_suffix)
+                    };
+                    if gpu.last_window_title != full_title {
+                        gpu.window.set_title(&full_title);
+                        gpu.last_window_title = full_title;
+                    }
+                    let pill_changed = gpu.overlay_state.hud_pill_text != pill_text
+                        || gpu.overlay_state.hud_warn != warn;
+                    let hud_changed = gpu.overlay_state.hud_line1 != line1
+                        || gpu.overlay_state.hud_line2 != line2
+                        || gpu.overlay_state.hud_warn != warn;
+                    gpu.overlay_state.hud_pill_text = pill_text;
+                    gpu.overlay_state.hud_line1 = line1;
+                    gpu.overlay_state.hud_line2 = line2;
+                    gpu.overlay_state.hud_warn = warn;
+                    let need_redraw = (pill_changed && gpu.overlay_state.should_show_toolbar())
+                        || (hud_changed && gpu.overlay_state.show_stats);
+                    if need_redraw {
+                        gpu.overlay_state.dirty = true;
+                        gpu.render_current();
                     }
                 }
             }
@@ -1943,18 +2087,36 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
             }
             ViewportEvent::UpdateToolbarState {
+                resolution,
                 resolution_label,
+                scale_mode,
                 scale_label,
+                monitor_count,
+                active_monitor,
                 monitor_label,
                 vdd_enabled,
+                active_is_vdd,
+                vdd_dims,
+                vdd_dpi,
+                degrade_mode,
+                fps_cap,
                 audio_muted,
                 show_stats,
             } => {
                 if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.resolution = resolution;
                     gpu.overlay_state.resolution_label = resolution_label;
+                    gpu.overlay_state.scale_mode = scale_mode;
                     gpu.overlay_state.scale_label = scale_label;
+                    gpu.overlay_state.monitor_count = monitor_count;
+                    gpu.overlay_state.active_monitor = active_monitor;
                     gpu.overlay_state.monitor_label = monitor_label;
                     gpu.overlay_state.vdd_enabled = vdd_enabled;
+                    gpu.overlay_state.active_is_vdd = active_is_vdd;
+                    gpu.overlay_state.vdd_dims = vdd_dims;
+                    gpu.overlay_state.vdd_dpi = vdd_dpi;
+                    gpu.overlay_state.degrade_mode = degrade_mode;
+                    gpu.overlay_state.fps_cap = fps_cap;
                     gpu.overlay_state.audio_muted = audio_muted;
                     if let Some(show) = show_stats {
                         gpu.overlay_state.show_stats = show;
@@ -2012,6 +2174,10 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 self.release_forwarded_input();
                 if self.relative_mouse {
                     self.set_relative_mouse(event_loop, false);
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.overlay_state.relative_mouse = false;
+                        gpu.overlay_state.dirty = true;
+                    }
                 }
                 self.show_local_default_cursor();
             }
@@ -2068,7 +2234,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 self.last_cursor_pos = Some(position);
                 if !self.relative_mouse {
                     if let Some(gpu) = &mut self.gpu {
-                        let in_top = position.y <= 56.0;
+                        let in_top = position.y <= 56.0 * gpu.window.scale_factor().clamp(1.0, 2.25);
                         let was_top = gpu.overlay_state.hover_top_zone;
                         gpu.overlay_state.hover_top_zone = in_top;
                         if in_top {
@@ -2187,6 +2353,14 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                                 self.handle_overlay_click(event_loop, act);
                                 return;
                             }
+                            if let Some(gpu) = &mut self.gpu {
+                                if gpu.overlay_state.open_popover.is_some() {
+                                    gpu.overlay_state.open_popover = None;
+                                    gpu.overlay_state.dirty = true;
+                                    gpu.render_current();
+                                    return;
+                                }
+                            }
                         }
                     }
                     let bit = button_bit(kind);
@@ -2267,10 +2441,23 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             self.scale_mode = self.scale_mode.next();
                             if let Some(gpu) = &mut self.gpu {
                                 gpu.set_scale_mode(self.scale_mode);
+                                gpu.overlay_state.scale_mode = self.scale_mode;
+                                gpu.overlay_state.scale_label = self.scale_mode.zh_label().to_string();
+                                gpu.overlay_state.dirty = true;
+                                gpu.render_current();
                             }
                             self.apply_scaled_cursor(event_loop);
                             if let Some(tx) = &self.action_tx {
                                 let _ = tx.send(ViewportAction::ScaleChanged(self.scale_mode));
+                            }
+                            return;
+                        }
+                        PhysicalKey::Code(KeyCode::KeyH) => {
+                            self.release_forwarded_input();
+                            if let Some(gpu) = &mut self.gpu {
+                                gpu.overlay_state.show_stats = !gpu.overlay_state.show_stats;
+                                gpu.overlay_state.dirty = true;
+                                gpu.render_current();
                             }
                             return;
                         }
@@ -2344,6 +2531,11 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         }
                         PhysicalKey::Code(KeyCode::KeyZ) if self.modifiers.shift_key() => {
                             let enable = !self.relative_mouse;
+                            if let Some(gpu) = &mut self.gpu {
+                                gpu.overlay_state.relative_mouse = enable;
+                                gpu.overlay_state.dirty = true;
+                                gpu.render_current();
+                            }
                             self.set_relative_mouse(event_loop, enable);
                             return;
                         }
@@ -2355,6 +2547,11 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             #[cfg(target_os = "windows")]
                             {
                                 let enabled = win_ll_hook::toggle_capture();
+                                if let Some(gpu) = &mut self.gpu {
+                                    gpu.overlay_state.sys_key_grab = enabled;
+                                    gpu.overlay_state.dirty = true;
+                                    gpu.render_current();
+                                }
                                 tracing::info!(
                                     "System key grab (Win / Alt+Tab) {}",
                                     if enabled { "ENABLED" } else { "PAUSED (local desktop unlocked)" }
