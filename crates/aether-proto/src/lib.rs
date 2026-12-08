@@ -55,6 +55,9 @@ pub const CAP_VIRTUAL_DISPLAY: u32 = 1 << 8;
 /// Indicates peer support for closed-loop 3-tier codec probing & automatic degradation
 /// (`HEVC HW -> AVC HW -> OpenH264 1080p SW`) via `RequestCodecTier` / `ReportActiveCodecTier`.
 pub const CAP_CODEC_NEGOTIATION: u32 = 1 << 9;
+/// Indicates peer support for bidirectional rich clipboard synchronization (lossless PNG images
+/// and `CF_HDROP` multi-file/folder batches) over low-priority dynamic QUIC BiStreams.
+pub const CAP_CLIPBOARD_MEDIA: u32 = 1 << 10;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
@@ -818,6 +821,25 @@ pub const FILE_CHUNK_BYTES: usize = 64 * 1024;
 pub const MAX_FILE_TRANSFER_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Largest clipboard text synchronized in one `ControlMessage::ClipboardText` (1 MiB of UTF-8).
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
+/// Largest compressed PNG clipboard image synchronized automatically (32 MiB).
+pub const MAX_CLIPBOARD_IMAGE_PNG_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum pixel count (`width * height`) allowed for a clipboard image (64 MP, ~8K UHD+).
+pub const MAX_CLIPBOARD_IMAGE_PIXELS: u64 = 64_000_000;
+/// Maximum number of files/directories synchronized in a single `Ctrl+C` clipboard batch.
+pub const MAX_CLIPBOARD_FILE_BATCH_ITEMS: usize = 128;
+/// Maximum total bytes synchronized automatically in a single `Ctrl+C` file clipboard batch (512 MiB).
+pub const MAX_CLIPBOARD_FILE_BATCH_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Metadata for a single file or empty directory in a synchronized `CF_HDROP` clipboard batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardFileEntry {
+    /// Sanitized forward-slash relative path under the batch staging root
+    /// (e.g. `"report.pdf"` or `"ProjectA/src/main.rs"`).
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub file_size: u64,
+    pub blake3_hash: [u8; 32],
+}
 
 /// Metadata for a single file or directory returned by `FileTransferFrame::ListDirResponse`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -864,6 +886,25 @@ pub enum FileTransferFrame {
     /// Viewer requests to download (`pull`) a file from the Host (`Host` responds with `Offer`).
     PullRequest {
         remote_path: String,
+    },
+    /// Offers a lossless PNG clipboard image (`width x height`) over a low-priority BiStream,
+    /// followed by `Chunk` frames totaling `png_size` bytes verified against `blake3_hash`,
+    /// and answered with `Complete`. Sent only when `CAP_CLIPBOARD_MEDIA` is granted; appended
+    /// last to preserve earlier bincode variant discriminants.
+    ClipboardImageOffer {
+        width: u32,
+        height: u32,
+        png_size: u64,
+        blake3_hash: [u8; 32],
+    },
+    /// Offers a batch of copied files/directories (`CF_HDROP`) over a low-priority BiStream.
+    /// Receiver replies with `Accept`, sender streams each non-directory entry's bytes as `Chunk`
+    /// frames (verified per-entry against `blake3_hash`), and receiver replies with `Complete` and
+    /// injects `CF_HDROP` into the OS clipboard. Sent only when `CAP_CLIPBOARD_MEDIA` and
+    /// `CAP_FILE_TRANSFER` are granted; appended last for wire compatibility.
+    ClipboardFilesOffer {
+        entries: Vec<ClipboardFileEntry>,
+        total_bytes: u64,
     },
 }
 
@@ -928,6 +969,35 @@ pub fn sanitize_filename(raw: &str) -> Option<String> {
         Some(format!("file_{cleaned}"))
     } else {
         Some(cleaned)
+    }
+}
+
+/// Sanitizes a multi-segment relative path inside a clipboard file/folder batch
+/// (e.g. `"Docs\\2026/report.pdf"` -> `Some("Docs/2026/report.pdf")`), rejecting empty paths,
+/// traversal (`..`, `.`), drive letters (`:`), deep nesting (`> 16`), or Windows reserved names.
+pub fn sanitize_relative_clipboard_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed.contains(':') {
+        return None;
+    }
+    let mut clean_segments = Vec::new();
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        let clean = sanitize_filename(seg)?;
+        if clean != seg.trim().trim_matches('.') {
+            return None;
+        }
+        clean_segments.push(clean);
+        if clean_segments.len() > 16 {
+            return None;
+        }
+    }
+    if clean_segments.is_empty() {
+        None
+    } else {
+        Some(clean_segments.join("/"))
     }
 }
 
@@ -1541,6 +1611,66 @@ mod tests {
                 assert!(reason.contains("HEVC"));
             }
             other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_clipboard_media_frames_and_relative_path_sanitization() {
+        assert_eq!(
+            sanitize_relative_clipboard_path("ProjectA\\src/main.rs").as_deref(),
+            Some("ProjectA/src/main.rs")
+        );
+        assert_eq!(
+            sanitize_relative_clipboard_path("项目文档/测试 (1).pdf").as_deref(),
+            Some("项目文档/测试 (1).pdf")
+        );
+        assert!(sanitize_relative_clipboard_path("../secret.txt").is_none());
+        assert!(sanitize_relative_clipboard_path("Docs/../../etc/passwd").is_none());
+        assert!(sanitize_relative_clipboard_path("C:\\Windows\\System32\\cmd.exe").is_none());
+        assert!(sanitize_relative_clipboard_path("Docs/CON.txt").is_none());
+        assert!(sanitize_relative_clipboard_path("").is_none());
+
+        let img_offer = FileTransferFrame::ClipboardImageOffer {
+            width: 1920,
+            height: 1080,
+            png_size: 245_120,
+            blake3_hash: [0x42; 32],
+        };
+        let framed_img = img_offer.encode_framed().unwrap();
+        match FileTransferFrame::decode_payload(&framed_img[4..]).unwrap() {
+            FileTransferFrame::ClipboardImageOffer {
+                width,
+                height,
+                png_size,
+                blake3_hash,
+            } => {
+                assert_eq!((width, height), (1920, 1080));
+                assert_eq!(png_size, 245_120);
+                assert_eq!(blake3_hash, [0x42; 32]);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let files_offer = FileTransferFrame::ClipboardFilesOffer {
+            entries: vec![ClipboardFileEntry {
+                rel_path: "Notes/todo.md".into(),
+                is_dir: false,
+                file_size: 128,
+                blake3_hash: [0xAB; 32],
+            }],
+            total_bytes: 128,
+        };
+        let framed_files = files_offer.encode_framed().unwrap();
+        match FileTransferFrame::decode_payload(&framed_files[4..]).unwrap() {
+            FileTransferFrame::ClipboardFilesOffer {
+                entries,
+                total_bytes,
+            } => {
+                assert_eq!(total_bytes, 128);
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].rel_path, "Notes/todo.md");
+            }
+            other => panic!("unexpected frame: {other:?}"),
         }
     }
 }

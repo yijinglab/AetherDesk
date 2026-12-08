@@ -71,7 +71,8 @@ pollster = "0.4"
 # Native Declarative Control Shell & Cross-Platform Clipboard
 slint = { version = "1.10", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
 slint-build = "1.10"
-arboard = { version = "3.4", default-features = false }
+arboard = { version = "3.4", default-features = false, features = ["image-data"] }
+png = "0.18"
 
 # Windows 10/11 Native Platform Bindings (DXGI / D3D11 / MediaFoundation / SendInput / DPAPI)
 windows = { version = "0.58", features = [

@@ -5,12 +5,12 @@ use aether_codec::{
     StreamResolution, TierDegradeTransition, MAX_STREAM_DIMS,
 };
 use aether_crypto::DeviceIdentity;
-use aether_input::ClipboardBridge;
+use aether_input::{clipboard_staging_root, ClipboardBridge, ClipboardItem};
 use aether_media::FrameReassembler;
 use aether_net::{AetherNode, DualPathInputSender, IncomingDatagram, QuicConnection, ViewerSession};
 use aether_proto::{
-    summarize_target_label, ControlMessage, InputEvent, CAP_AUDIO_STREAM, CAP_CLIPBOARD_SYNC,
-    CAP_CODEC_NEGOTIATION, CAP_DEFAULT_INTERACTIVE, CAP_FILE_TRANSFER,
+    summarize_target_label, ControlMessage, InputEvent, CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA,
+    CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION, CAP_DEFAULT_INTERACTIVE, CAP_FILE_TRANSFER,
 };
 use aether_render::{
     build_viewport_loop, run_viewport_blocking, DisplayScaleMode, FastMoveSlot, LatestFrameQueue,
@@ -1516,12 +1516,19 @@ async fn run_viewer_streams(
     let audio_active = audio_handle.is_some();
     let audio_muted = Arc::new(AtomicBool::new(false));
 
-    // Two-way text clipboard sync
-    let clipboard = if (granted_caps & CAP_CLIPBOARD_SYNC) != 0 {
-        let out = ctrl_out_tx.clone();
-        match ClipboardBridge::spawn(move |text| {
-            out.send(ControlMessage::ClipboardText { text }).is_ok()
-        }) {
+    // Two-way rich clipboard sync (UTF-8 text + lossless PNG images + CF_HDROP files/folders)
+    let clip_sync_allowed = (granted_caps & CAP_CLIPBOARD_SYNC) != 0;
+    let clip_media_allowed = clip_sync_allowed && (granted_caps & CAP_CLIPBOARD_MEDIA) != 0;
+    let clip_files_allowed = clip_media_allowed && (granted_caps & CAP_FILE_TRANSFER) != 0;
+    let viewer_clip_cache = clipboard_staging_root();
+    let (clip_local_tx, mut clip_local_rx) =
+        tokio::sync::mpsc::unbounded_channel::<ClipboardItem>();
+    let clipboard = if clip_sync_allowed {
+        match ClipboardBridge::spawn_rich(
+            viewer_clip_cache.clone(),
+            clip_files_allowed,
+            move |item| clip_local_tx.send(item).is_ok(),
+        ) {
             Ok(bridge) => Some(bridge),
             Err(err) => {
                 tracing::warn!("clipboard sync disabled: {err:#}");
@@ -1531,6 +1538,191 @@ async fn run_viewer_streams(
     } else {
         None
     };
+
+    let conn_clip_out = session.conn.clone();
+    let ctrl_out_clip = ctrl_out_tx.clone();
+    let note_clip_out = transfer_note.clone();
+    let hud_clip_out = hud_notify.clone();
+    let clip_send_task = tokio::spawn(async move {
+        let active_gen = Arc::new(AtomicU64::new(0));
+        let mut active_transfer: Option<tokio::task::JoinHandle<()>> = None;
+        while let Some(item) = clip_local_rx.recv().await {
+            let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(prev) = active_transfer.take() {
+                prev.abort();
+            }
+            match item {
+                ClipboardItem::Text(text) => {
+                    if ctrl_out_clip
+                        .send(ControlMessage::ClipboardText { text })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                ClipboardItem::OversizedNotice(msg) => {
+                    *note_clip_out.lock() = Some((msg, Instant::now()));
+                    hud_clip_out.notify_one();
+                }
+                ClipboardItem::ImagePng {
+                    width,
+                    height,
+                    png_bytes,
+                } => {
+                    if !clip_media_allowed {
+                        continue;
+                    }
+                    let conn = conn_clip_out.clone();
+                    let gen_ref = active_gen.clone();
+                    let note = note_clip_out.clone();
+                    let hud = hud_clip_out.clone();
+                    active_transfer = Some(tokio::spawn(async move {
+                        let size_kb = png_bytes.len() / 1024;
+                        if size_kb >= 256 {
+                            *note.lock() = Some((
+                                format!("正在同步剪贴板图片 ({width}x{height})..."),
+                                Instant::now(),
+                            ));
+                            hud.notify_one();
+                        }
+                        match aether_net::send_clipboard_image(
+                            &conn, width, height, &png_bytes, &gen_ref, my_gen,
+                        )
+                        .await
+                        {
+                            Ok(true) => {
+                                *note.lock() = Some((
+                                    format!("剪贴板图片已同步至远端 ({width}x{height})"),
+                                    Instant::now(),
+                                ));
+                                hud.notify_one();
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                tracing::debug!("clipboard image send failed: {err:#}");
+                            }
+                        }
+                    }));
+                }
+                ClipboardItem::Files(paths) => {
+                    if !clip_files_allowed {
+                        continue;
+                    }
+                    let conn = conn_clip_out.clone();
+                    let gen_ref = active_gen.clone();
+                    let note = note_clip_out.clone();
+                    let hud = hud_clip_out.clone();
+                    active_transfer = Some(tokio::spawn(async move {
+                        let note_prog = note.clone();
+                        let hud_prog = hud.clone();
+                        let mut last_pct = u64::MAX;
+                        let res = aether_net::send_clipboard_files(
+                            &conn,
+                            &paths,
+                            &gen_ref,
+                            my_gen,
+                            move |sent, total| {
+                                if total >= 512 * 1024 {
+                                    let pct = (sent * 100 / total.max(1)) / 10 * 10;
+                                    if pct != last_pct {
+                                        last_pct = pct;
+                                        *note_prog.lock() = Some((
+                                            format!("剪贴板文件同步中 {pct}%..."),
+                                            Instant::now(),
+                                        ));
+                                        hud_prog.notify_one();
+                                    }
+                                }
+                            },
+                        )
+                        .await;
+                        match res {
+                            Ok(Some(count)) => {
+                                *note.lock() = Some((
+                                    format!("剪贴板已同步 {count} 项文件至远端，远端可直接 Ctrl+V"),
+                                    Instant::now(),
+                                ));
+                                hud.notify_one();
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                tracing::warn!("clipboard files send failed: {err:#}");
+                                *note.lock() =
+                                    Some((format!("剪贴板文件同步失败: {err}"), Instant::now()));
+                                hud.notify_one();
+                            }
+                        }
+                    }));
+                }
+            }
+        }
+        if let Some(prev) = active_transfer {
+            prev.abort();
+        }
+    });
+
+    // Accept incoming Host-opened low-priority BiStreams for Host->Viewer clipboard images & files
+    let conn_peer_bi = session.conn.clone();
+    let clip_for_bi = clipboard.clone();
+    let note_peer_bi = transfer_note.clone();
+    let hud_peer_bi = hud_notify.clone();
+    let cache_peer_bi = viewer_clip_cache;
+    let peer_bi_accept_task = tokio::spawn(async move {
+        let dummy_dl = cache_peer_bi.join("unused_dl");
+        while let Ok((tx, rx)) = conn_peer_bi.accept_bi().await {
+            let cb = clip_for_bi.clone();
+            let note = note_peer_bi.clone();
+            let hud = hud_peer_bi.clone();
+            let cache_dir = cache_peer_bi.clone();
+            let dl_dir = dummy_dl.clone();
+            tokio::spawn(async move {
+                match aether_net::handle_peer_bistream(
+                    tx,
+                    rx,
+                    &dl_dir,
+                    &cache_dir,
+                    clip_files_allowed,
+                    clip_media_allowed,
+                    false, // Never expose Viewer filesystem browse/pull to remote Host
+                )
+                .await
+                {
+                    Ok(aether_net::IncomingTransferOutcome::ClipboardImage {
+                        width,
+                        height,
+                        png_bytes,
+                    }) => {
+                        if let Some(ref bridge) = cb {
+                            bridge.apply_remote_image_png(png_bytes);
+                            *note.lock() = Some((
+                                format!("远端剪贴板图片已同步 ({width}x{height})，可直接 Ctrl+V"),
+                                Instant::now(),
+                            ));
+                            hud.notify_one();
+                        }
+                    }
+                    Ok(aether_net::IncomingTransferOutcome::ClipboardFiles {
+                        top_level_paths,
+                        ..
+                    }) => {
+                        let count = top_level_paths.len();
+                        if let Some(ref bridge) = cb {
+                            bridge.apply_remote_files(top_level_paths);
+                            *note.lock() = Some((
+                                format!("远端剪贴板已就绪 ({count} 项文件)，可直接 Ctrl+V 粘贴"),
+                                Instant::now(),
+                            ));
+                            hud.notify_one();
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!("incoming host clipboard BiStream failed: {err:#}");
+                    }
+                }
+            });
+        }
+    });
 
     let res_ctrl = resolution_state.clone();
     let scale_ctrl = scale_state.clone();
@@ -2602,6 +2794,8 @@ async fn run_viewer_streams(
 
     drop(ctrl_fut);
     drop(upload_fut);
+    clip_send_task.abort();
+    peer_bi_accept_task.abort();
     drop(clipboard);
     if let Some(ref audio) = audio_handle {
         audio.signal_stop();

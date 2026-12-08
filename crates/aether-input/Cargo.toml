@@ -8,6 +8,8 @@ license.workspace = true
 aether-proto = { path = "../aether-proto" }
 anyhow.workspace = true
 arboard.workspace = true
+blake3.workspace = true
+png.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
