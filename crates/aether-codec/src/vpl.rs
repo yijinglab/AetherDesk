@@ -18,8 +18,8 @@ use windows::Win32::Graphics::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource,
         ID3D11Texture2D, D3D11_BIND_DECODER, D3D11_BIND_RENDER_TARGET,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
-        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-        D3D11_USAGE_DEFAULT,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     },
     Dxgi::{
         Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
@@ -476,8 +476,13 @@ impl VplEncoder {
             }
 
             let enc_fps = fps.clamp(15, 120);
-            let clamped_kbps = bitrate_kbps.clamp(1_000, 120_000);
-            let default_surf_w = align16(width);
+            let clamped_kbps = bitrate_kbps.clamp(1_000, 185_000);
+            // Intel HEVC VDENC uses 32x32 CTUs on Gen11/Gen12/Xe: align both surface width and
+            // height to 32 pixels for HEVC (16 for AVC) while `CropW x CropH` signals exact size.
+            let default_surf_w = match codec {
+                VideoCodec::Hevc => align32(width),
+                VideoCodec::H264 => align16(width),
+            };
             let default_surf_h = match codec {
                 VideoCodec::Hevc => align32(height),
                 VideoCodec::H264 => align16(height),
@@ -498,10 +503,11 @@ impl VplEncoder {
             let mut chosen: Option<(mfxVideoParam, u16, u16, u8, u16, u16, u32)> = None;
             let mut last_init_sts = MFX_ERR_UNSUPPORTED;
 
+            let is_high_res = (width as u64) * (height as u64) > 1920 * 1200;
             for &(lp, tu, ext_tier) in combos {
                 let mut co1 = Self::build_co1();
                 let mut co2 = Self::build_co2(false, false);
-                let mut co3 = Self::build_co3();
+                let mut co3 = Self::build_co3(is_high_res);
                 let mut ext_ptrs = Self::collect_ext_ptrs(ext_tier, &mut co1, &mut co2, &mut co3);
 
                 let mut par = Self::build_video_param(
@@ -527,7 +533,7 @@ impl VplEncoder {
                     if iosurf_req.Info.Width >= default_surf_w {
                         req_w = iosurf_req.Info.Width;
                     }
-                    if iosurf_req.Info.Height >= align16(height) {
+                    if iosurf_req.Info.Height >= default_surf_h {
                         req_h = iosurf_req.Info.Height;
                     }
                     if (iosurf_req.Type & MFX_MEMTYPE_VIDEO_MEMORY_PROCESSOR_TARGET) != 0 {
@@ -640,7 +646,7 @@ impl VplEncoder {
     }
 
     pub fn reconfigure_rate(&mut self, bitrate_kbps: u32, fps: u32) -> Result<(), String> {
-        let clamped_kbps = bitrate_kbps.clamp(1_000, 120_000);
+        let clamped_kbps = bitrate_kbps.clamp(1_000, 185_000);
         let enc_fps = fps.clamp(15, 120);
         let delta = self.applied_kbps.abs_diff(clamped_kbps);
         let is_reduction = clamped_kbps < self.applied_kbps;
@@ -669,9 +675,10 @@ impl VplEncoder {
             return Ok(());
         }
         unsafe {
+            let is_high_res = (self.width as u64) * (self.height as u64) > 1920 * 1200;
             let mut co1 = Self::build_co1();
             let mut co2 = Self::build_co2(self.qp_cap_released, self.sharpness_boost);
-            let mut co3 = Self::build_co3();
+            let mut co3 = Self::build_co3(is_high_res);
             let mut ext_ptrs =
                 Self::collect_ext_ptrs(self.ext_tier, &mut co1, &mut co2, &mut co3);
 
@@ -737,10 +744,15 @@ impl VplEncoder {
         co2
     }
 
-    fn build_co3() -> mfxExtCodingOption3 {
+    fn build_co3(is_high_res: bool) -> mfxExtCodingOption3 {
         let mut co3 = mfxExtCodingOption3::default();
         co3.set_gpb(MFX_CODINGOPTION_OFF);
-        co3.set_low_delay_brc(MFX_CODINGOPTION_ON);
+        // On single-pipe Intel UHD Graphics / Alder Lake-N (N100), HuC `LowDelayBRC` triggers
+        // multi-pass PAK re-encoding at >1080p (inflating 2880x1920 encode from ~12ms to ~26-31ms).
+        // Keep strict `GPB = OFF` (0-reorder P-frames) while running single-pass VBR above 1080p.
+        if !is_high_res {
+            co3.set_low_delay_brc(MFX_CODINGOPTION_ON);
+        }
         co3
     }
 
@@ -785,7 +797,7 @@ impl VplEncoder {
 
         let peak_kbps = ((target_kbps.saturating_mul(13)) / 10)
             .max(target_kbps)
-            .min(140_000);
+            .min(200_000);
         // Size VBV in kilobytes (1 KB = 8 kbit) with enough headroom for clean IDR keyframes
         // while keeping single-frame low-delay pacing tight.
         let frame_kb = (target_kbps / fps.max(1) / 8).max(16);
@@ -852,12 +864,27 @@ impl VplEncoder {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
+        // Pre-fill NV12 ring surfaces with studio-range neutral black (`Y=16`, `UV=128`) so
+        // 32-pixel CTU padding rows/columns outside `width x height` never hold `0x00` (neon green).
+        let w_usize = usize::from(self.surf_w);
+        let h_usize = usize::from(self.surf_h);
+        let luma_len = w_usize * h_usize;
+        let uv_len = w_usize * (h_usize / 2);
+        let mut init_nv12 = vec![128u8; luma_len + uv_len];
+        init_nv12[..luma_len].fill(16u8);
+        let init_data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: init_nv12.as_ptr() as *const _,
+            SysMemPitch: u32::from(self.surf_w),
+            SysMemSlicePitch: 0,
+        };
         unsafe {
             for _ in 0..INPUT_RING_LEN {
                 let mut tex: Option<ID3D11Texture2D> = None;
-                self.device
-                    .CreateTexture2D(&desc, None, Some(&mut tex))
-                    .map_err(|e| format!("CreateTexture2D(VPL VRAM ring) failed: {e}"))?;
+                let res = self
+                    .device
+                    .CreateTexture2D(&desc, Some(&init_data), Some(&mut tex))
+                    .or_else(|_| self.device.CreateTexture2D(&desc, None, Some(&mut tex)));
+                res.map_err(|e| format!("CreateTexture2D(VPL VRAM ring) failed: {e}"))?;
                 let t = tex.ok_or("VPL VRAM ring texture is None")?;
                 let mid = self.alloc_state.register_texture(t.clone());
                 self.input_ring.push((t, mid));
@@ -876,15 +903,12 @@ impl VplEncoder {
             let _lock = D3d11MtGuard::acquire(self.multithread.as_ref());
             let dst_res: ID3D11Resource = dst_tex.cast().map_err(|e| e.to_string())?;
             let src_res: ID3D11Resource = nv12_tex.cast().map_err(|e| e.to_string())?;
-            if src_desc.Width == u32::from(self.surf_w) && src_desc.Height == u32::from(self.surf_h)
-            {
-                self.imm_context.CopyResource(&dst_res, &src_res);
-            } else {
-                // `pSrcBox = None` copies the entire unpadded NV12 source (e.g. 1920x1080) into
-                // `(0, 0)` of the CTU-padded VRAM ring surface (e.g. 1920x1088) in <0.15ms on GPU.
-                self.imm_context
-                    .CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, 0, None);
-            }
+            // Always use `CopySubresourceRegion` (even when `src_desc` matches `surf_w x surf_h`,
+            // such as 2880x1920 / 2624x1760 / 2560x1440 where height % 32 == 0) so Intel Gen11/12/Xe
+            // WDDM resolves VEBOX Render-Target Aux-CCS compression identically to 1600x1080.
+            let _ = src_desc;
+            self.imm_context
+                .CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, 0, None);
             self.imm_context.Flush();
         }
         Ok(mid)
@@ -1042,8 +1066,11 @@ pub struct VplDecoder {
     decoder_open: bool,
     surface_pool: Vec<mfxFrameSurface1>,
     surface_storage: Vec<Vec<u8>>,
+    surface_luma_bytes: usize,
+    surface_total_bytes: usize,
     stream_buf: Vec<u8>,
     init_dims: (u16, u16),
+    stream_dims: (u32, u32),
     label: String,
 }
 
@@ -1161,8 +1188,11 @@ impl VplDecoder {
                 decoder_open: false,
                 surface_pool: Vec::new(),
                 surface_storage: Vec::new(),
+                surface_luma_bytes: 0,
+                surface_total_bytes: 0,
                 stream_buf: Vec::with_capacity(512 * 1024),
                 init_dims: (0, 0),
+                stream_dims: (0, 0),
                 label,
             })
         }
@@ -1172,7 +1202,7 @@ impl VplDecoder {
         &self.label
     }
 
-    unsafe fn init_from_header(&mut self) -> Result<(), String> {
+    unsafe fn init_from_header(&mut self, req_w: u32, req_h: u32) -> Result<(), String> {
         if self.decoder_open {
             let _ = (self.lib.MFXVideoDECODE_Close)(self.session);
             self.decoder_open = false;
@@ -1203,10 +1233,30 @@ impl VplDecoder {
             ));
         }
 
+        let min_surf_w = match self.codec {
+            VideoCodec::Hevc => align32(req_w.max(16)),
+            VideoCodec::H264 => align16(req_w.max(16)),
+        };
+        let min_surf_h = match self.codec {
+            VideoCodec::Hevc => align32(req_h.max(16)),
+            VideoCodec::H264 => align16(req_h.max(16)),
+        };
         par.AsyncDepth = 1;
         par.IOPattern = MFX_IOPATTERN_OUT_SYSTEM_MEMORY;
         par.u.mfx.FrameInfo.FourCC = MFX_FOURCC_NV12;
         par.u.mfx.FrameInfo.ChromaFormat = MFX_CHROMAFORMAT_YUV420;
+        if par.u.mfx.FrameInfo.Width < min_surf_w {
+            par.u.mfx.FrameInfo.Width = min_surf_w;
+        }
+        if par.u.mfx.FrameInfo.Height < min_surf_h {
+            par.u.mfx.FrameInfo.Height = min_surf_h;
+        }
+        if par.u.mfx.FrameInfo.CropW < 2 && req_w >= 2 {
+            par.u.mfx.FrameInfo.CropW = req_w as u16;
+        }
+        if par.u.mfx.FrameInfo.CropH < 2 && req_h >= 2 {
+            par.u.mfx.FrameInfo.CropH = req_h as u16;
+        }
 
         // Request immediate 1-in-1-out output (`DecodedOrder = 1` at offset 110, plus
         // `MaxDecFrameBuffering = 1` at `IdrInterval` union offset 118 per Intel `mfxstructures.h`),
@@ -1242,12 +1292,30 @@ impl VplDecoder {
             return Err(format!("VplDecoder Init failed: sts={init_sts}"));
         }
 
-        let surf_w = par.u.mfx.FrameInfo.Width.max(16);
-        let surf_h = par.u.mfx.FrameInfo.Height.max(16);
+        let surf_w = par
+            .u
+            .mfx
+            .FrameInfo
+            .Width
+            .max(req.Info.Width)
+            .max(min_surf_w)
+            .max(16);
+        let surf_h = par
+            .u
+            .mfx
+            .FrameInfo
+            .Height
+            .max(req.Info.Height)
+            .max(min_surf_h)
+            .max(16);
         let pitch = ((usize::from(surf_w) + 63) & !63).max(64);
         let luma_bytes = pitch * usize::from(surf_h);
         let total_bytes = luma_bytes + pitch * (usize::from(surf_h) / 2);
         let num_surfaces = (req.NumFrameSuggested.max(req.NumFrameMin).max(6) + 2) as usize;
+
+        let mut surf_info = par.u.mfx.FrameInfo;
+        surf_info.Width = surf_w;
+        surf_info.Height = surf_h;
 
         self.surface_storage.clear();
         self.surface_pool.clear();
@@ -1255,7 +1323,7 @@ impl VplDecoder {
             let mut buf = vec![0u8; total_bytes];
             let base_ptr = buf.as_mut_ptr();
             let mut surf = mfxFrameSurface1::default();
-            surf.Info = par.u.mfx.FrameInfo;
+            surf.Info = surf_info;
             surf.Data.Y = base_ptr;
             surf.Data.UV = base_ptr.add(luma_bytes);
             surf.Data.PitchLow = (pitch & 0xFFFF) as u16;
@@ -1264,7 +1332,10 @@ impl VplDecoder {
             self.surface_pool.push(surf);
         }
 
+        self.surface_luma_bytes = luma_bytes;
+        self.surface_total_bytes = total_bytes;
         self.init_dims = (surf_w, surf_h);
+        self.stream_dims = (req_w, req_h);
         self.decoder_open = true;
         Ok(())
     }
@@ -1275,6 +1346,8 @@ impl VplDecoder {
 
     unsafe fn extract_nv12_planes(
         surf: *const mfxFrameSurface1,
+        luma_cap: usize,
+        total_cap: usize,
         req_w: u32,
         req_h: u32,
         bt709: bool,
@@ -1288,15 +1361,23 @@ impl VplDecoder {
             return None;
         }
         let pitch = (usize::from(s.Data.PitchHigh) << 16) | usize::from(s.Data.PitchLow);
+        let surf_w = usize::from(s.Info.Width);
+        let surf_h = usize::from(s.Info.Height);
+        // Never read a stale pre-resize surface whose backing allocation is smaller than the stream.
+        if (req_w >= 2 && surf_w + 32 < req_w as usize)
+            || (req_h >= 2 && surf_h + 32 < req_h as usize)
+        {
+            return None;
+        }
         let crop_w = if s.Info.CropW >= 2 {
             usize::from(s.Info.CropW)
         } else {
-            usize::from(s.Info.Width)
+            surf_w
         };
         let crop_h = if s.Info.CropH >= 2 {
             usize::from(s.Info.CropH)
         } else {
-            usize::from(s.Info.Height)
+            surf_h
         };
         let w = (if req_w >= 2 {
             (req_w as usize).min(crop_w)
@@ -1322,6 +1403,13 @@ impl VplDecoder {
         let uv_start = (crop_y / 2) * pitch + crop_x;
         let y_bytes = (h - 1) * pitch + w;
         let uv_bytes = uv_h.saturating_sub(1) * pitch + w;
+        let uv_cap = total_cap.saturating_sub(luma_cap);
+        if luma_cap > 0
+            && (y_start.saturating_add(y_bytes) > luma_cap
+                || uv_start.saturating_add(uv_bytes) > uv_cap)
+        {
+            return None;
+        }
 
         let y_slice = std::slice::from_raw_parts(s.Data.Y.add(y_start), y_bytes);
         let uv_slice = std::slice::from_raw_parts(s.Data.UV.add(uv_start), uv_bytes);
@@ -1357,15 +1445,21 @@ impl VplDecoder {
             return Ok(None);
         }
 
-        // Compact residual bytes and append incoming complete access unit.
-        if self.stream_buf.len() > 8 * 1024 * 1024 {
-            self.stream_buf.clear();
-        }
-        self.stream_buf.extend_from_slice(annexb);
-
+        let dims_changed = width >= 2 && height >= 2 && self.stream_dims != (width, height);
         unsafe {
-            if !self.decoder_open {
-                self.init_from_header()?;
+            if !self.decoder_open || dims_changed {
+                // Stream resolution changed (e.g. initial 1600x1080 -> 2624x1760 / 2880x1920 / 4K):
+                // drop residual bytes from the previous resolution and re-initialize `surface_pool`
+                // BEFORE `DecodeFrameAsync` so Intel GPU DMA never writes a >1080p frame into a
+                // 1080p system-memory surface!
+                self.stream_buf.clear();
+                self.stream_buf.extend_from_slice(annexb);
+                self.init_from_header(width, height)?;
+            } else {
+                if self.stream_buf.len() > 8 * 1024 * 1024 {
+                    self.stream_buf.clear();
+                }
+                self.stream_buf.extend_from_slice(annexb);
             }
 
             let codec_id = match self.codec {
@@ -1406,6 +1500,28 @@ impl VplDecoder {
 
                 match sts {
                     MFX_ERR_NONE | MFX_WRN_VIDEO_PARAM_CHANGED => {
+                        if sts == MFX_WRN_VIDEO_PARAM_CHANGED && !reinit_attempted {
+                            if let Some(get_par) = self.lib.MFXVideoDECODE_GetVideoParam {
+                                let mut cur_par = mfxVideoParam::default();
+                                if get_par(self.session, &mut cur_par) >= MFX_ERR_NONE
+                                    && (cur_par.u.mfx.FrameInfo.Width > self.init_dims.0
+                                        || cur_par.u.mfx.FrameInfo.Height > self.init_dims.1)
+                                {
+                                    reinit_attempted = true;
+                                    let new_w = width.max(u32::from(cur_par.u.mfx.FrameInfo.CropW));
+                                    let new_h =
+                                        height.max(u32::from(cur_par.u.mfx.FrameInfo.CropH));
+                                    self.stream_buf.clear();
+                                    self.stream_buf.extend_from_slice(annexb);
+                                    self.init_from_header(new_w, new_h)?;
+                                    bs.Data = self.stream_buf.as_mut_ptr();
+                                    bs.DataOffset = 0;
+                                    bs.DataLength = self.stream_buf.len() as u32;
+                                    bs.MaxLength = self.stream_buf.len() as u32;
+                                    continue;
+                                }
+                            }
+                        }
                         if !syncp.is_null() && !out_surf.is_null() {
                             loop {
                                 let s_sts =
@@ -1422,9 +1538,15 @@ impl VplDecoder {
                                 break;
                             }
                             let reuse = latest.take().or_else(|| recycle_slot.take());
-                            if let Some(planes) =
-                                Self::extract_nv12_planes(out_surf, width, height, bt709, reuse)
-                            {
+                            if let Some(planes) = Self::extract_nv12_planes(
+                                out_surf,
+                                self.surface_luma_bytes,
+                                self.surface_total_bytes,
+                                width,
+                                height,
+                                bt709,
+                                reuse,
+                            ) {
                                 latest = Some(planes);
                             }
                         }
@@ -1451,7 +1573,7 @@ impl VplDecoder {
                             self.stream_buf.copy_within(unread_start..unread_end, 0);
                             self.stream_buf.truncate(unread_end - unread_start);
                         }
-                        self.init_from_header()?;
+                        self.init_from_header(width, height)?;
                         bs.Data = self.stream_buf.as_mut_ptr();
                         bs.DataOffset = 0;
                         bs.DataLength = self.stream_buf.len() as u32;
@@ -1504,7 +1626,13 @@ impl VplDecoder {
                                     if s_sts >= MFX_ERR_NONE {
                                         let reuse = recycle_slot.take();
                                         latest = Self::extract_nv12_planes(
-                                            out_surf, width, height, bt709, reuse,
+                                            out_surf,
+                                            self.surface_luma_bytes,
+                                            self.surface_total_bytes,
+                                            width,
+                                            height,
+                                            bt709,
+                                            reuse,
                                         );
                                     }
                                     break;

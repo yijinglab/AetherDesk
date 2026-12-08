@@ -656,6 +656,8 @@ pub type FnMFXVideoDECODE_Init =
 pub type FnMFXVideoDECODE_Reset =
     unsafe extern "C" fn(session: mfxSession, par: *mut mfxVideoParam) -> mfxStatus;
 pub type FnMFXVideoDECODE_Close = unsafe extern "C" fn(session: mfxSession) -> mfxStatus;
+pub type FnMFXVideoDECODE_GetVideoParam =
+    unsafe extern "C" fn(session: mfxSession, par: *mut mfxVideoParam) -> mfxStatus;
 pub type FnMFXVideoDECODE_DecodeFrameAsync = unsafe extern "C" fn(
     session: mfxSession,
     bs: *mut mfxBitstream,
@@ -697,6 +699,7 @@ pub struct VplLibrary {
     pub MFXVideoDECODE_Init: FnMFXVideoDECODE_Init,
     pub MFXVideoDECODE_Reset: FnMFXVideoDECODE_Reset,
     pub MFXVideoDECODE_Close: FnMFXVideoDECODE_Close,
+    pub MFXVideoDECODE_GetVideoParam: Option<FnMFXVideoDECODE_GetVideoParam>,
     pub MFXVideoDECODE_DecodeFrameAsync: FnMFXVideoDECODE_DecodeFrameAsync,
 }
 
@@ -808,6 +811,10 @@ impl VplLibrary {
                 MFXVideoDECODE_Init: get_sym(module, b"MFXVideoDECODE_Init\0")?,
                 MFXVideoDECODE_Reset: get_sym(module, b"MFXVideoDECODE_Reset\0")?,
                 MFXVideoDECODE_Close: get_sym(module, b"MFXVideoDECODE_Close\0")?,
+                MFXVideoDECODE_GetVideoParam: try_get_sym(
+                    module,
+                    b"MFXVideoDECODE_GetVideoParam\0",
+                ),
                 MFXVideoDECODE_DecodeFrameAsync: get_sym(
                     module,
                     b"MFXVideoDECODE_DecodeFrameAsync\0",

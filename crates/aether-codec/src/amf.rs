@@ -980,6 +980,39 @@ impl AmfDecoder {
         *AVAIL.get_or_init(|| Self::new(VideoCodec::Hevc).is_ok())
     }
 
+    unsafe fn create_configured_component(
+        context: *mut AMFContext,
+        codec: VideoCodec,
+    ) -> Result<*mut AMFComponent, String> {
+        let rt = get_amf_runtime()?;
+        let comp_id = match codec {
+            VideoCodec::Hevc => wide_z("AMFVideoDecoderHW_H265_HEVC"),
+            VideoCodec::H264 => wide_z("AMFVideoDecoderUVD_H264_AVC"),
+        };
+        let mut decoder: *mut AMFComponent = std::ptr::null_mut();
+        let rc = ((*(*rt.factory).pVtbl).CreateComponent)(
+            rt.factory,
+            context,
+            comp_id.as_ptr(),
+            &mut decoder,
+        );
+        if rc != AMF_OK || decoder.is_null() {
+            return Err(format!(
+                "AMF CreateComponent({} decoder) failed: {rc}",
+                codec.label()
+            ));
+        }
+
+        // Per AMD official `VideoDecoderUVD.h`:
+        // - `AMF_VIDEO_DECODER_MODE_LOW_LATENCY = 2` (0-frame DPB delay; `1` is `COMPLIANT`)
+        // - `AMF_TS_DECODE = 2` (decode-order output; `1` is `AMF_TS_SORT`).
+        set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_bool(true));
+        set_prop(decoder, "ReorderMode", AMFVariantStruct::from_i64(2));
+        set_prop(decoder, "TimestampMode", AMFVariantStruct::from_i64(2));
+        set_prop(decoder, "SurfaceCopy", AMFVariantStruct::from_bool(false));
+        Ok(decoder)
+    }
+
     pub fn new(codec: VideoCodec) -> Result<Self, String> {
         let rt = get_amf_runtime()?;
         unsafe {
@@ -994,31 +1027,14 @@ impl AmfDecoder {
                 return Err(format!("AMF decoder InitDX11 failed: {rc}"));
             }
 
-            let comp_id = match codec {
-                VideoCodec::Hevc => wide_z("AMFVideoDecoderHW_H265_HEVC"),
-                VideoCodec::H264 => wide_z("AMFVideoDecoderUVD_H264_AVC"),
+            let decoder = match Self::create_configured_component(context, codec) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = ((*(*context).pVtbl).Terminate)(context);
+                    let _ = ((*(*context).pVtbl).Release)(context);
+                    return Err(e);
+                }
             };
-            let mut decoder: *mut AMFComponent = std::ptr::null_mut();
-            let rc = ((*(*rt.factory).pVtbl).CreateComponent)(
-                rt.factory,
-                context,
-                comp_id.as_ptr(),
-                &mut decoder,
-            );
-            if rc != AMF_OK || decoder.is_null() {
-                let _ = ((*(*context).pVtbl).Terminate)(context);
-                let _ = ((*(*context).pVtbl).Release)(context);
-                return Err(format!("AMF CreateComponent({} decoder) failed: {rc}", codec.label()));
-            }
-
-            // Per AMD official `VideoDecoderUVD.h`:
-            // - `AMF_VIDEO_DECODER_MODE_LOW_LATENCY = 2` (0-frame DPB delay; `1` is `COMPLIANT`
-            //   with up to 16-frame DPB delay, which froze single typed characters!)
-            // - `AMF_TS_DECODE = 2` (decode-order output; `1` is `AMF_TS_SORT`).
-            set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_bool(true));
-            set_prop(decoder, "ReorderMode", AMFVariantStruct::from_i64(2));
-            set_prop(decoder, "TimestampMode", AMFVariantStruct::from_i64(2));
-            set_prop(decoder, "SurfaceCopy", AMFVariantStruct::from_bool(false));
 
             Ok(Self {
                 context,
@@ -1034,30 +1050,62 @@ impl AmfDecoder {
         &self.label
     }
 
+    unsafe fn recreate_and_init(&mut self, width: u32, height: u32) -> Result<(), String> {
+        if !self.decoder.is_null() {
+            let _ = ((*(*self.decoder).pVtbl).Flush)(self.decoder);
+            let _ = ((*(*self.decoder).pVtbl).Terminate)(self.decoder);
+            let _ = ((*(*self.decoder).pVtbl).Release)(self.decoder);
+            self.decoder = std::ptr::null_mut();
+        }
+        self.initialized_dims = (0, 0);
+        let dec = Self::create_configured_component(self.context, self.codec)?;
+        let rc = ((*(*dec).pVtbl).Init)(
+            dec,
+            AMF_SURFACE_NV12,
+            width as i32,
+            height as i32,
+        );
+        if rc != AMF_OK {
+            let _ = ((*(*dec).pVtbl).Terminate)(dec);
+            let _ = ((*(*dec).pVtbl).Release)(dec);
+            return Err(format!(
+                "AMF {} decoder recreate Init({width}x{height}) failed: {rc}",
+                self.codec.label()
+            ));
+        }
+        self.decoder = dec;
+        self.initialized_dims = (width, height);
+        Ok(())
+    }
+
     fn ensure_init(&mut self, width: u32, height: u32) -> Result<(), String> {
-        if self.initialized_dims == (width, height) {
+        if self.initialized_dims == (width, height) && !self.decoder.is_null() {
             return Ok(());
         }
         unsafe {
-            let rc = if self.initialized_dims == (0, 0) {
-                ((*(*self.decoder).pVtbl).Init)(
+            if self.initialized_dims == (0, 0) && !self.decoder.is_null() {
+                let rc = ((*(*self.decoder).pVtbl).Init)(
                     self.decoder,
                     AMF_SURFACE_NV12,
                     width as i32,
                     height as i32,
-                )
+                );
+                if rc != AMF_OK {
+                    return Err(format!(
+                        "AMF {} decoder Init({width}x{height}) failed: {rc}",
+                        self.codec.label()
+                    ));
+                }
+                self.initialized_dims = (width, height);
+                Ok(())
             } else {
-                ((*(*self.decoder).pVtbl).ReInit)(self.decoder, width as i32, height as i32)
-            };
-            if rc != AMF_OK {
-                return Err(format!(
-                    "AMF {} decoder Init/ReInit({width}x{height}) failed: {rc}",
-                    self.codec.label()
-                ));
+                // AMD `AMFComponent::ReInit(w, h)` does NOT grow the internal UVD/VCN DX11
+                // surface pool above the initial `Init()` dimensions (e.g. initial 1600x1088
+                // corrupts 2624x1760 / 2880x1920 / 3840x2160 with luma-over-UV pink/green tint)
+                // and can reset low-latency properties. Always recreate the component cleanly.
+                self.recreate_and_init(width, height)
             }
         }
-        self.initialized_dims = (width, height);
-        Ok(())
     }
 
     pub fn decode_into(
@@ -1109,6 +1157,16 @@ impl AmfDecoder {
                 }
                 let surf_w = ((*(*y_plane_obj).pVtbl).GetWidth)(y_plane_obj).max(2) as usize;
                 let surf_h = ((*(*y_plane_obj).pVtbl).GetHeight)(y_plane_obj).max(2) as usize;
+                // Reject stale/undersized surfaces if the driver ever returns a pre-resize buffer
+                // smaller than the active stream (prevents 1600x1088 pink/green stride wrap on 2.8K/4K).
+                if (req_w >= 2 && surf_w + 32 < req_w as usize)
+                    || (req_h >= 2 && surf_h + 32 < req_h as usize)
+                {
+                    let _ = ((*(*surf).pVtbl).Release)(surf);
+                    return Err(format!(
+                        "AMF output surface {surf_w}x{surf_h} smaller than stream {req_w}x{req_h}"
+                    ));
+                }
                 // Crop away any hardware CTU/macroblock alignment padding (e.g. 2176 -> 2160 on 4K
                 // HEVC or 1088 -> 1080) so bottom chroma padding never appears as green/blue bars.
                 let w =
@@ -1184,12 +1242,10 @@ impl AmfDecoder {
                         continue;
                     }
                     if qrc == crate::amf_ffi::AMF_RESOLUTION_CHANGED {
-                        let _ = ((*(*self.decoder).pVtbl).ReInit)(
-                            self.decoder,
-                            width.max(2) as i32,
-                            height.max(2) as i32,
-                        );
-                        self.initialized_dims = (width.max(2), height.max(2));
+                        if let Err(e) = self.recreate_and_init(width.max(2), height.max(2)) {
+                            let _ = ((*(*buf).pVtbl).Release)(buf);
+                            return Err(e);
+                        }
                         continue;
                     }
                     std::thread::sleep(Duration::from_millis(1));
@@ -1215,12 +1271,25 @@ impl AmfDecoder {
                     continue;
                 }
                 if rc == crate::amf_ffi::AMF_RESOLUTION_CHANGED {
-                    let _ = ((*(*self.decoder).pVtbl).ReInit)(
-                        self.decoder,
-                        width.max(2) as i32,
-                        height.max(2) as i32,
+                    self.recreate_and_init(width.max(2), height.max(2))?;
+                    let mut retry_buf: *mut AMFBuffer = std::ptr::null_mut();
+                    let arc = ((*(*self.context).pVtbl).AllocBuffer)(
+                        self.context,
+                        AMF_MEMORY_HOST,
+                        annexb.len(),
+                        &mut retry_buf,
                     );
-                    self.initialized_dims = (width.max(2), height.max(2));
+                    if arc == AMF_OK && !retry_buf.is_null() {
+                        let rdst = ((*(*retry_buf).pVtbl).GetNative)(retry_buf) as *mut u8;
+                        if !rdst.is_null() {
+                            std::ptr::copy_nonoverlapping(annexb.as_ptr(), rdst, annexb.len());
+                        }
+                        let _ = ((*(*self.decoder).pVtbl).SubmitInput)(
+                            self.decoder,
+                            retry_buf as *mut AMFData,
+                        );
+                        let _ = ((*(*retry_buf).pVtbl).Release)(retry_buf);
+                    }
                     continue;
                 }
                 if rc == AMF_REPEAT && latest.is_none() && Instant::now() < deadline {

@@ -58,9 +58,10 @@ fn hr_err(context: &str, err: windows::core::Error) -> String {
     format!("{context}: {err}")
 }
 
-/// Height of the D3D11 surface behind a DXVA output buffer. When such a buffer is locked, the
-/// NV12 chroma plane starts after this many luma rows, which can exceed the picture height.
-unsafe fn dxgi_surface_height(buffer: &IMFMediaBuffer) -> Option<u32> {
+/// `(Width, Height)` of the D3D11 surface behind a DXVA output buffer. Querying live per-sample
+/// dimensions avoids stale `cached_surface_height` or stale `1920x1080` `MF_MT_FRAME_SIZE` after
+/// a dynamic upswitch to 2.8K / 4K.
+unsafe fn dxgi_surface_dims(buffer: &IMFMediaBuffer) -> Option<(u32, u32)> {
     let dxgi = buffer.cast::<IMFDXGIBuffer>().ok()?;
     let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
     dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw).ok()?;
@@ -70,7 +71,7 @@ unsafe fn dxgi_surface_height(buffer: &IMFMediaBuffer) -> Option<u32> {
     let texture = ID3D11Texture2D::from_raw(raw);
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     texture.GetDesc(&mut desc);
-    Some(desc.Height)
+    Some((desc.Width, desc.Height))
 }
 
 pub struct MfH264Decoder {
@@ -86,7 +87,8 @@ pub struct MfH264Decoder {
     /// Decoder output surface size; the height is usually padded to a multiple of 16.
     coded: (u32, u32),
     frame_index: i64,
-    cached_surface_height: Option<u32>,
+    stream_changed: bool,
+    initial_coded_placeholder: bool,
     input_ring: [Option<(IMFSample, IMFMediaBuffer, u32)>; 4],
     input_cursor: usize,
     output_sample: Option<(IMFSample, u32)>,
@@ -264,13 +266,19 @@ impl MfH264Decoder {
                 .map_err(|e| hr_err("MF_MT_SUBTYPE", e))?;
             let _ =
                 in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
+            let mut used_size_placeholder = false;
             if let Err(first_err) = transform.SetInputType(0, &in_type, 0) {
                 // OEM hardware decoder MFTs (e.g. Intel Hardware H265 Decoder MFT) require an
                 // initial non-zero MF_MT_FRAME_SIZE before dynamic stream-change negotiation.
-                let _ = in_type.SetUINT64(&MF_MT_FRAME_SIZE, (1920u64 << 32) | 1080u64);
-                transform
-                    .SetInputType(0, &in_type, 0)
-                    .map_err(|_| hr_err("SetInputType", first_err))?;
+                // Prefer 4K (3840x2160) first so OEM DXVA pools never cap max resolution at 1080p!
+                let _ = in_type.SetUINT64(&MF_MT_FRAME_SIZE, (3840u64 << 32) | 2160u64);
+                if transform.SetInputType(0, &in_type, 0).is_err() {
+                    let _ = in_type.SetUINT64(&MF_MT_FRAME_SIZE, (1920u64 << 32) | 1080u64);
+                    transform
+                        .SetInputType(0, &in_type, 0)
+                        .map_err(|_| hr_err("SetInputType", first_err))?;
+                }
+                used_size_placeholder = true;
             }
 
             let mut dec = Self {
@@ -285,12 +293,17 @@ impl MfH264Decoder {
                 output_buffer_size: 0,
                 coded: (0, 0),
                 frame_index: 0,
-                cached_surface_height: None,
+                stream_changed: false,
+                initial_coded_placeholder: used_size_placeholder,
                 input_ring: Default::default(),
                 input_cursor: 0,
                 output_sample: None,
             };
             dec.select_nv12_output()?;
+            if dec.initial_coded_placeholder {
+                // Do not treat the dummy pre-stream SetInputType placeholder as a real SPS bound.
+                dec.coded = (0, 0);
+            }
             dec.transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
                 .map_err(|e| hr_err("BEGIN_STREAMING", e))?;
@@ -366,7 +379,7 @@ impl MfH264Decoder {
             | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
         self.provides_samples = (info.dwFlags & provides_flags) != 0;
         self.output_buffer_size = info.cbSize;
-        self.cached_surface_height = None;
+        self.initial_coded_placeholder = false;
         self.output_sample = None;
         Ok(())
     }
@@ -450,9 +463,14 @@ impl MfH264Decoder {
         self.frame_index += 1;
 
         let start_out = Instant::now();
-        let deadline_out = start_out + Duration::from_millis(20);
+        let mut deadline_out = start_out + Duration::from_millis(20);
         loop {
+            self.stream_changed = false;
             self.pump_async_events(width, height, bt709, &mut recycle, &mut latest)?;
+            if self.stream_changed {
+                // Give DXVA 45 ms to allocate new >1080p/4K NV12 surfaces and emit the IDR frame.
+                deadline_out = Instant::now() + Duration::from_millis(45);
+            }
             if latest.is_some() || Instant::now() >= deadline_out {
                 break;
             }
@@ -546,6 +564,7 @@ impl MfH264Decoder {
             Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(false),
             Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                 self.select_nv12_output()?;
+                self.stream_changed = true;
                 // Return without calling ProcessOutput recursively so Async MFTs never fail with
                 // E_UNEXPECTED (0x8000FFFF); sync callers loop in `drain_outputs`.
                 Ok(true)
@@ -672,22 +691,29 @@ impl MfH264Decoder {
         };
 
         let pitch = pitch as usize;
-        let surface_rows = if locked_2d {
-            match self.cached_surface_height {
-                Some(cached) => cached,
-                None => {
-                    let h_surf = dxgi_surface_height(&buffer).unwrap_or(coded_h);
-                    self.cached_surface_height = Some(h_surf);
-                    h_surf
-                }
-            }
+        let live_dxgi_dims = if locked_2d {
+            dxgi_surface_dims(&buffer)
         } else {
-            coded_h
-        } as usize;
+            None
+        };
+        if let Some((tex_w, tex_h)) = live_dxgi_dims {
+            // Reject stale pre-resize surfaces smaller than the active >1080p stream.
+            if (width >= 2 && tex_w + 32 < width) || (height >= 2 && tex_h + 32 < height) {
+                unlock();
+                return Err(format!(
+                    "stale DXVA surface {tex_w}x{tex_h} for stream {width}x{height}"
+                ));
+            }
+        }
+        let effective_coded = match live_dxgi_dims {
+            Some((tex_w, tex_h)) if tex_w > self.coded.0 || tex_h > self.coded.1 => (tex_w, tex_h),
+            _ => self.coded,
+        };
+        let surface_rows = live_dxgi_dims.map_or(coded_h, |(_, th)| th) as usize;
         // Every byte range read below must lie inside the mapped surface (bounds are unit-tested in
         // `nv12_layout`); a mismatch becomes a decode error, which makes the viewer ask for a
         // keyframe, instead of a panic that ends the session.
-        let plan = match plan_nv12_copy((width, height), self.coded, pitch, surface_rows) {
+        let plan = match plan_nv12_copy((width, height), effective_coded, pitch, surface_rows) {
             Ok(plan) => plan,
             Err(err) => {
                 unlock();
