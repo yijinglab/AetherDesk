@@ -2401,7 +2401,7 @@ pub async fn serve_authenticated_peer(
                         tracing::info!("video encoder: {reported_backend}");
                         let _ = notice_enc.send(format!("Video encoder: {reported_backend}"));
                     }
-                    if let Some(actual_tier) = encoder.active_codec_tier() {
+                    if let Some(perm_floor) = encoder.permanent_codec_tier_floor() {
                         let expected_tier = if applied_force_openh264 {
                             CodecTier::OpenH264Software
                         } else if applied_hevc {
@@ -2409,30 +2409,35 @@ pub async fn serve_authenticated_peer(
                         } else {
                             CodecTier::AvcHardware
                         };
-                        let should_report = actual_tier > expected_tier
-                            && last_reported_codec_tier.is_none_or(|prev| actual_tier > prev);
+                        let should_report = perm_floor > expected_tier
+                            && last_reported_codec_tier.is_none_or(|prev| perm_floor > prev);
                         if should_report {
-                            last_reported_codec_tier = Some(actual_tier);
+                            last_reported_codec_tier = Some(perm_floor);
                             {
                                 let mut g = shared_cfg.lock();
-                                if actual_tier > g.min_locked_tier {
-                                    g.min_locked_tier = actual_tier;
-                                }
-                                g.hevc = g.min_locked_tier.uses_hevc();
-                                g.force_openh264 = g.min_locked_tier.forces_openh264();
-                                if g.min_locked_tier.clamps_to_1080p() {
+                                if perm_floor == CodecTier::AvcHardware
+                                    && g.min_locked_tier < CodecTier::AvcHardware
+                                {
+                                    // GPU genuinely lacks HEVC hardware encode -> step down to H.264 HW.
+                                    g.min_locked_tier = CodecTier::AvcHardware;
+                                    g.hevc = false;
+                                } else if perm_floor == CodecTier::OpenH264Software {
+                                    // Clamp stream output to 1080p for CPU fluidity WITHOUT setting
+                                    // `g.force_openh264 = true` so if D3D11Device later rebuilds onto
+                                    // a real hardware GPU (`device_generation + 1`), AMF/NVENC/VPL
+                                    // automatically self-heals!
+                                    g.hevc = false;
                                     g.max_output = clamp_max_dims_for_tier(
                                         g.max_output.0,
                                         g.max_output.1,
-                                        g.min_locked_tier,
+                                        CodecTier::OpenH264Software,
                                     );
                                 }
                             }
-                            applied_hevc = actual_tier.uses_hevc();
-                            applied_force_openh264 = actual_tier.forces_openh264();
+                            applied_hevc = perm_floor.uses_hevc();
                             if (granted_caps & CAP_CODEC_NEGOTIATION) != 0 {
                                 let rep = ControlMessage::ReportActiveCodecTier {
-                                    tier: actual_tier.to_u8(),
+                                    tier: perm_floor.to_u8(),
                                     reason: reported_backend.clone(),
                                 };
                                 let tx = ctrl_tx_fallback.clone();

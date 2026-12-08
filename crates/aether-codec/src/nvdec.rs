@@ -2,14 +2,20 @@
 //!
 //! Works on any NVIDIA GPU with standard drivers — does NOT require the Microsoft Store
 //! "HEVC Video Extensions" package.
+//!
+//! Implements official NVIDIA Video Codec SDK `NvDecoder::m_bForce_zero_latency` (`pfnDisplayPicture
+//! = None` + immediate `CurrPicIdx` harvest inside `on_decode_picture`), eliminating the 2..4-frame
+//! SPS DPB reorder delay triggered when decoding AMD AMF VCE/VCN (`Usage=LOW_LATENCY`, e.g. RX 480
+//! Polaris through RDNA) streams whose SPS headers omit `max_num_reorder_frames = 0`.
 
+use crate::nv12_layout::is_nv12_zero_poisoned;
 use crate::nvdec_ffi::{
     CUcontext, CUdevice, CUvideodecoder, CUvideoparser, CUvideoctxlock, CudaRectI16,
-    CUDA_MEMCPY2D, CUDA_SUCCESS, CUDA_VIDEO_CHROMA_420, CUDA_VIDEO_CODEC_H264,
-    CUDA_VIDEO_CODEC_HEVC, CUDA_VIDEO_CREATE_PREFER_CUVID, CUDA_VIDEO_DEINTERLACE_WEAVE,
-    CUDA_VIDEO_SURFACE_NV12, CUVIDDECODECREATEINFO, CUVIDPARSERDISPINFO, CUVIDPARSERPARAMS,
-    CUVIDPROCPARAMS, CUVIDSOURCEDATAPACKET, CUVIDEOFORMAT, CU_MEMORYTYPE_DEVICE,
-    CU_MEMORYTYPE_HOST, CUVID_PKT_ENDOFPICTURE, NvdecApi,
+    CuvidPicParamsPrefix, NvdecApi, CUDA_MEMCPY2D, CUDA_SUCCESS, CUDA_VIDEO_CHROMA_420,
+    CUDA_VIDEO_CODEC_H264, CUDA_VIDEO_CODEC_HEVC, CUDA_VIDEO_CREATE_PREFER_CUVID,
+    CUDA_VIDEO_DEINTERLACE_WEAVE, CUDA_VIDEO_SURFACE_NV12, CUVIDDECODECREATEINFO,
+    CUVIDPARSERDISPINFO, CUVIDPARSERPARAMS, CUVIDPROCPARAMS, CUVIDSOURCEDATAPACKET, CUVIDEOFORMAT,
+    CUVID_PKT_ENDOFPICTURE, CU_MEMORYTYPE_DEVICE, CU_MEMORYTYPE_HOST,
 };
 use crate::{ChromaMode, DecodedYuvPlanes, VideoCodec};
 use std::ffi::c_void;
@@ -112,31 +118,17 @@ unsafe extern "system" fn on_video_sequence(
     num_surfaces as i32
 }
 
-unsafe extern "system" fn on_decode_picture(
-    user_data: *mut c_void,
-    pic_params: *mut c_void,
+unsafe fn map_and_copy_decoded_frame(
+    state: &mut ParserCallbackState,
+    info: &CUVIDPARSERDISPINFO,
 ) -> i32 {
-    let state = &mut *(user_data as *mut ParserCallbackState);
-    if state.decoder.is_null() {
+    if state.decoder.is_null() || info.picture_index < 0 {
+        state.last_error = Some(format!(
+            "invalid NVDEC picture_index={}",
+            info.picture_index
+        ));
         return 0;
     }
-    let rc = (state.api.cuvidDecodePicture)(state.decoder, pic_params);
-    if rc != CUDA_SUCCESS {
-        state.last_error = Some(format!("cuvidDecodePicture failed: CUresult={rc}"));
-        return 0;
-    }
-    1
-}
-
-unsafe extern "system" fn on_display_picture(
-    user_data: *mut c_void,
-    disp_info: *mut CUVIDPARSERDISPINFO,
-) -> i32 {
-    let state = &mut *(user_data as *mut ParserCallbackState);
-    if disp_info.is_null() || state.decoder.is_null() {
-        return 1;
-    }
-    let info = &*disp_info;
     let mut proc_params = CUVIDPROCPARAMS {
         progressive_frame: info.progressive_frame,
         top_field_first: info.top_field_first,
@@ -213,7 +205,44 @@ unsafe extern "system" fn on_display_picture(
         return 0;
     }
 
+    if is_nv12_zero_poisoned(&out.y_plane, &out.u_plane, w, h) {
+        state.last_error = Some(format!(
+            "NVDEC surface {w}x{h} returned poisoned all-zero YUV (driver green-screen guard)"
+        ));
+        return 0;
+    }
+
     state.output = Some(out);
+    1
+}
+
+unsafe extern "system" fn on_decode_picture(
+    user_data: *mut c_void,
+    pic_params: *mut c_void,
+) -> i32 {
+    let state = &mut *(user_data as *mut ParserCallbackState);
+    if state.decoder.is_null() || pic_params.is_null() {
+        return 0;
+    }
+    let rc = (state.api.cuvidDecodePicture)(state.decoder, pic_params);
+    if rc != CUDA_SUCCESS {
+        state.last_error = Some(format!("cuvidDecodePicture failed: CUresult={rc}"));
+        return 0;
+    }
+    // Official NVIDIA `NvDecoder::HandlePictureDecode` `m_bForce_zero_latency` path for zero-B-frame
+    // live IPPP streams: harvest `CurrPicIdx` immediately upon decode completion instead of waiting
+    // 2..4 frames for `pfnDisplayPicture` when AMD VCE/VCN SPS headers omit `num_reorder_frames=0`.
+    let pic = &*(pic_params as *const CuvidPicParamsPrefix);
+    if pic.field_pic_flag == 0 || pic.second_field != 0 {
+        let disp_info = CUVIDPARSERDISPINFO {
+            picture_index: pic.CurrPicIdx,
+            progressive_frame: i32::from(pic.field_pic_flag == 0),
+            top_field_first: i32::from(pic.bottom_field_flag == 0),
+            repeat_first_field: 0,
+            timestamp: 0,
+        };
+        return map_and_copy_decoded_frame(state, &disp_info);
+    }
     1
 }
 
@@ -314,7 +343,10 @@ impl NvdecDecoder {
                 pUserData: (&mut *state as *mut ParserCallbackState) as *mut c_void,
                 pfnSequenceCallback: Some(on_video_sequence),
                 pfnDecodePicture: Some(on_decode_picture),
-                pfnDisplayPicture: Some(on_display_picture),
+                // Disabled (`m_bForce_zero_latency = true`): `on_decode_picture` maps `CurrPicIdx`
+                // directly so `nvcuvid` never holds IDR #1 or P-frames in a 2..4-frame reorder queue
+                // and never fires delayed duplicate display callbacks.
+                pfnDisplayPicture: None,
                 ..Default::default()
             };
 

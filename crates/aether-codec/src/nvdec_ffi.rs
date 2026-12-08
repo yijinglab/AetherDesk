@@ -8,7 +8,7 @@
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
 use std::ffi::c_void;
-use windows::core::{PCWSTR, PCSTR};
+use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
@@ -83,6 +83,30 @@ pub struct CUVIDEOFORMAT {
     pub chroma_format: cudaVideoChromaFormat,
     pub bitrate: u32,
 }
+
+/// Leading 6 `i32` header fields of `CUVIDPICPARAMS` from official NVIDIA `cuviddec.h`.
+/// Passed by pointer from `nvcuvid.dll` into `pfnDecodePicture` (`on_decode_picture`), enabling
+/// official `NvDecoder::m_bForce_zero_latency` immediate `CurrPicIdx` harvest without waiting
+/// 2..4 frames on `nvcuvid`'s SPS DPB reorder display queue.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CuvidPicParamsPrefix {
+    pub PicWidthInMbs: i32,
+    pub FrameHeightInMbs: i32,
+    pub CurrPicIdx: i32,
+    pub field_pic_flag: i32,
+    pub bottom_field_flag: i32,
+    pub second_field: i32,
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(CuvidPicParamsPrefix, PicWidthInMbs) == 0);
+    assert!(std::mem::offset_of!(CuvidPicParamsPrefix, FrameHeightInMbs) == 4);
+    assert!(std::mem::offset_of!(CuvidPicParamsPrefix, CurrPicIdx) == 8);
+    assert!(std::mem::offset_of!(CuvidPicParamsPrefix, field_pic_flag) == 12);
+    assert!(std::mem::offset_of!(CuvidPicParamsPrefix, bottom_field_flag) == 16);
+    assert!(std::mem::offset_of!(CuvidPicParamsPrefix, second_field) == 20);
+};
 
 /// Exact Windows x64 `CUVIDDECODECREATEINFO` layout (`tcu_ulong` = `u32`).
 #[repr(C)]

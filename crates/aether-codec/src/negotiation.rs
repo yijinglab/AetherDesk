@@ -1,22 +1,24 @@
-//! Closed-loop dual-end codec probing & monotonic degradation state machine:
+//! Closed-loop dual-end codec probing, hardware warm-up/fault isolation, transient Host
+//! self-healing, and monotonic degradation state machine:
 //! `Tier 0: HevcHardware` -> `Tier 1: AvcHardware` -> `Tier 2: OpenH264Software`.
 //!
 //! Guarantees:
 //! 1. **Never Black-Screens (`永不黑屏优先`)**: Both `Auto` and manual `Hevc`/`H264` preferences
 //!    automatically step down along the DAG whenever data-plane probing proves a tier broken
-//!    (repeated IDR decode errors, poisoned zero-filled green surfaces, or >850 ms silent probe
-//!    timeout after packets arrive without a single decoded frame), surfacing an explicit HUD
-//!    badge and warning toast so users and testers always see what degraded and why.
-//! 2. **CABAC Trap Elimination**: Stepping down to `OpenH264Software` signals the Host to switch
-//!    from H.264 High-Profile CABAC hardware encoding to Cisco `OpenH264` Constrained-Baseline
-//!    CAVLC encoding so the Viewer's `OpenH264` software decoder can decode every NAL unit.
-//! 3. **Responsive 1080p Software Ceiling (`保流畅跟手优先`)**: Whenever `OpenH264Software` is
-//!    active on either end, stream encoding dimensions are clamped to `<= 1920x1080` (aspect ratio
-//!    preserved, Host physical/virtual desktop resolution untouched) for smooth 30-60 FPS CPU
-//!    operation without hitting OpenH264's macroblock ceiling on 4K desktops.
-//! 4. **Monotonic Anti-Flapping**: Within a session, `active_tier` only moves monotonically
-//!    (`0 -> 1 -> 2`), preventing `HEVC <-> AVC` oscillation flashes on window resizes or toolbar
-//!    updates.
+//!    (repeated hard IDR decode errors, poisoned zero-filled green surfaces, 12-packet silent
+//!    hardware stalls, or >850 ms probe timeout after packets arrive without a decoded frame),
+//!    surfacing an explicit HUD badge and warning toast.
+//! 2. **Warm-Up vs. Hard-Fault Isolation (No Ping-Pong Teardown)**: Initial DPB buffering (`Ok(None)`
+//!    before frame #1 on synchronous MFT / SPS reorder streams) is never misclassified as a dead
+//!    decoder; P-frames are allowed through to flush the DPB, and hardware backend failover is
+//!    strictly one-way (`Vendor Direct -> MF-DXVA`, never `MF <-> Vendor` ping-pong).
+//! 3. **Transient Host Self-Healing (`瞬态自愈保硬编`)**: Temporary Host DXGI interruptions (UAC
+//!    secure desktop, lock screen, virtual display mode switches, or 2 s cooldowns) bridge
+//!    seamlessly without latching the session to `OpenH264Software`, automatically resuming
+//!    hardware H.265/H.264 (`AMF` / `NVENC` / `oneVPL`) as soon as the desktop GPU surface recovers.
+//! 4. **CABAC Trap Elimination & 1080p Software Ceiling (`保流畅跟手优先`)**: Stepping down to
+//!    `OpenH264Software` signals the Host to emit Constrained-Baseline CAVLC clamped to `<= 1080p`
+//!    (aspect ratio preserved, physical/virtual desktop untouched) for 30-60 FPS CPU responsiveness.
 
 use crate::{CodecPreference, VideoCodec};
 use std::time::{Duration, Instant};
@@ -29,6 +31,14 @@ pub const OPENH264_FALLBACK_MAX_DIMS: (u32, u32) = (1920, 1080);
 /// Maximum wait after undecoded packets/keyframes arrive for a hardware tier before automatically
 /// stepping down to the next tier.
 pub const CODEC_PROBE_TIMEOUT: Duration = Duration::from_millis(850);
+
+/// Maximum consecutive packets accepted by a hardware decoder with `0` output surfaces before
+/// declaring a silent hardware stall.
+pub const HW_DECODE_MAX_EMPTY_STREAK: u8 = 12;
+
+/// Number of consecutive full hardware-encoder open failure cycles on the same D3D11 device
+/// generation before declaring hardware encoding permanently unavailable on that adapter.
+pub const HOST_HW_MAX_OPEN_FAILURES: u8 = 3;
 
 /// Monotonic 3-tier codec negotiation ladder (`0 < 1 < 2`).
 #[repr(u8)]
@@ -96,11 +106,136 @@ pub fn clamp_max_dims_for_tier(max_w: u32, max_h: u32, tier: CodecTier) -> (u32,
     }
 }
 
+/// Classification of an `Ok(None)` return from a hardware decoder backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwDecodeEmptyOutcome {
+    /// Decoder accepted the packet during initial DPB warm-up (`emitted_any == false`); keep
+    /// `awaiting_keyframe = false` so subsequent P-frames enter the decoder and flush frame #1.
+    WarmupBuffering,
+    /// Decoder had already emitted frames earlier; `Ok(None)` indicates a corrupted/dropped access
+    /// unit in steady state, so request a fresh IDR without destroying the hardware decoder.
+    SteadyPacketDropped,
+    /// Decoder accepted [`HW_DECODE_MAX_EMPTY_STREAK`] consecutive packets with 0 output surfaces.
+    SilentStallFault,
+}
+
+/// Per-codec hardware decoder slot health tracker (decouples normal DPB warm-up from hard faults
+/// and enforces strictly one-way `Vendor Direct -> MF-DXVA` failover without ping-pong teardown).
+#[derive(Debug, Clone, Default)]
+pub struct HwDecodeSlotTracker {
+    emitted_any: bool,
+    empty_streak: u8,
+    hard_idr_errors: u8,
+    on_secondary_backend: bool,
+}
+
+impl HwDecodeSlotTracker {
+    pub fn on_stream_reset(&mut self) {
+        self.emitted_any = false;
+        self.empty_streak = 0;
+    }
+
+    pub fn on_frame_emitted(&mut self) {
+        self.emitted_any = true;
+        self.empty_streak = 0;
+        self.hard_idr_errors = 0;
+    }
+
+    pub fn on_empty_output(&mut self) -> HwDecodeEmptyOutcome {
+        self.empty_streak = self.empty_streak.saturating_add(1);
+        if self.empty_streak >= HW_DECODE_MAX_EMPTY_STREAK {
+            HwDecodeEmptyOutcome::SilentStallFault
+        } else if !self.emitted_any {
+            HwDecodeEmptyOutcome::WarmupBuffering
+        } else {
+            HwDecodeEmptyOutcome::SteadyPacketDropped
+        }
+    }
+
+    pub fn can_failover_to_secondary(&self) -> bool {
+        !self.on_secondary_backend
+    }
+
+    pub fn mark_switched_to_secondary(&mut self) {
+        self.on_secondary_backend = true;
+        self.emitted_any = false;
+        self.empty_streak = 0;
+    }
+
+    /// Records a genuine hardware decode fault (driver error, Studio-Zero green-screen canary, or
+    /// 12-packet silent stall). Returns `true` when this codec's hardware tier must be retired.
+    pub fn on_hard_fault(&mut self, counts_toward_tier_retire: bool) -> bool {
+        self.empty_streak = 0;
+        if counts_toward_tier_retire {
+            self.hard_idr_errors = self.hard_idr_errors.saturating_add(1);
+            self.hard_idr_errors >= 2
+        } else {
+            false
+        }
+    }
+}
+
+/// Host-side hardware encoder health tracker enforcing transient self-healing (`瞬态自愈保硬编`):
+/// UAC prompts, lock screens, virtual display mode switches, and single-frame resets never weld
+/// the session to `OpenH264Software`; permanent downgrade is reported only when the adapter is a
+/// software rasterizer, hardware encoding is disabled, or all hardware backends fail across
+/// [`HOST_HW_MAX_OPEN_FAILURES`] consecutive open cycles on the same D3D11 device generation.
+#[derive(Debug, Clone, Default)]
+pub struct HostHwHealthTracker {
+    open_failure_cycles: u8,
+    permanently_unavailable: bool,
+}
+
+impl HostHwHealthTracker {
+    pub fn on_device_rebuilt(&mut self, hw_allowed: bool, is_software_adapter: bool) {
+        self.open_failure_cycles = 0;
+        self.permanently_unavailable = !hw_allowed || is_software_adapter;
+    }
+
+    pub fn on_hw_packet_emitted(&mut self) {
+        self.open_failure_cycles = 0;
+        self.permanently_unavailable = false;
+    }
+
+    pub fn on_all_hw_backends_failed(&mut self) {
+        self.open_failure_cycles = self.open_failure_cycles.saturating_add(1);
+        if self.open_failure_cycles >= HOST_HW_MAX_OPEN_FAILURES {
+            self.permanently_unavailable = true;
+        }
+    }
+
+    pub fn is_permanently_unavailable(&self) -> bool {
+        self.permanently_unavailable
+    }
+
+    /// Returns a permanent tier floor ONLY when hardware encoding (or HEVC specifically) is
+    /// genuinely unavailable — returning `None` during transient UAC/GDI/cooldown bridges so the
+    /// Host automatically self-heals back to hardware H.265/H.264 upon desktop recovery.
+    pub fn permanent_tier_floor(
+        &self,
+        force_openh264: bool,
+        hw_allowed: bool,
+        hevc_requested: bool,
+        hevc_failed: bool,
+    ) -> Option<CodecTier> {
+        if force_openh264 || !hw_allowed || self.permanently_unavailable {
+            Some(CodecTier::OpenH264Software)
+        } else if hevc_requested && hevc_failed {
+            Some(CodecTier::AvcHardware)
+        } else {
+            None
+        }
+    }
+}
+
 /// Transition emitted whenever [`CodecNegotiator`] steps down to a safer codec tier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TierDegradeTransition {
     pub from: CodecTier,
     pub to: CodecTier,
+    /// True when the transition was reported by the Host (`ReportActiveCodecTier`) rather than
+    /// initiated by a Viewer-side decoder failure (prevents echoing `RequestCodecTier` back to Host).
+    pub from_host: bool,
     /// Concise persistent badge shown on HUD line 2 so testers immediately see a downgrade happened.
     pub hud_badge: String,
     /// Prominent HUD toast explanation shown for 6 seconds upon transition.
@@ -304,8 +439,9 @@ impl CodecNegotiator {
         self.apply_degrade(target, detail, false)
     }
 
-    /// Monotonically advances to `host_tier` when the Host reports an encoder-side downgrade
-    /// (e.g. Host has no HEVC hardware encoder -> `AvcHardware`, or Host fell back to `OpenH264`).
+    /// Monotonically advances to `host_tier` when the Host reports a permanent encoder-side
+    /// downgrade (e.g. Host has no HEVC hardware encoder -> `AvcHardware`, or headless VM without
+    /// GPU hardware encoder -> `OpenH264Software`).
     pub fn on_host_reported_tier(
         &mut self,
         host_tier: CodecTier,
@@ -349,6 +485,7 @@ impl CodecNegotiator {
         Some(TierDegradeTransition {
             from,
             to: target,
+            from_host,
             hud_badge: badge,
             hud_alert: alert,
             wire_reason: detail.to_string(),
@@ -362,52 +499,53 @@ mod tests {
 
     #[test]
     fn test_monotonic_three_tier_degradation_hevc_to_avc_to_openh264() {
-        // Starts at HevcHardware even when manually selecting Hevc, and degrades safely without black screen.
         let (mut neg, init_note) =
             CodecNegotiator::from_capabilities(CodecPreference::Hevc, true, true);
         assert!(init_note.is_none());
         assert_eq!(neg.active_tier(), CodecTier::HevcHardware);
-        assert_eq!(clamp_max_dims_for_tier(3840, 2160, neg.active_tier()), (3840, 2160));
+        assert_eq!(
+            clamp_max_dims_for_tier(3840, 2160, neg.active_tier()),
+            (3840, 2160)
+        );
 
-        // Step 1: AMD HEVC hardware decode fails / green-frame canary trips -> degrades to AvcHardware!
         let t1 = neg
             .on_local_hw_failure(VideoCodec::Hevc, "poisoned zero NV12 surface")
             .expect("must degrade HEVC -> AVC");
-        assert_eq!((t1.from, t1.to), (CodecTier::HevcHardware, CodecTier::AvcHardware));
+        assert_eq!(
+            (t1.from, t1.to, t1.from_host),
+            (CodecTier::HevcHardware, CodecTier::AvcHardware, false)
+        );
         assert_eq!(neg.active_tier(), CodecTier::AvcHardware);
         assert_eq!(neg.hud_badge(), Some("HEVC→H.264降级"));
-        // Duplicate HEVC failure or stale packet cannot re-trigger or regress backwards.
         assert!(neg.on_local_hw_failure(VideoCodec::Hevc, "duplicate").is_none());
         assert!(neg
             .on_host_reported_tier(CodecTier::HevcHardware, "host wants hevc")
             .is_none());
 
-        // Step 2: H.264 hardware decode ALSO fails -> degrades to OpenH264Software + 1080p clamp!
         let t2 = neg
             .on_local_hw_failure(VideoCodec::H264, "DXVA IDR failure")
             .expect("must degrade AVC -> OpenH264");
-        assert_eq!((t2.from, t2.to), (CodecTier::AvcHardware, CodecTier::OpenH264Software));
+        assert_eq!(
+            (t2.from, t2.to, t2.from_host),
+            (CodecTier::AvcHardware, CodecTier::OpenH264Software, false)
+        );
         assert_eq!(neg.active_tier(), CodecTier::OpenH264Software);
         assert_eq!(neg.hud_badge(), Some("OpenH264·1080P兜底"));
         assert_eq!(
             clamp_max_dims_for_tier(3840, 2160, neg.active_tier()),
-            (1920, 1080),
-            "OpenH264 fallback tier MUST clamp 4K stream output to 1080p for 30-60 FPS fluidity"
+            (1920, 1080)
         );
     }
 
     #[test]
     fn test_silent_probe_timeout_degrades_only_after_real_packets_arrive_without_frames() {
-        let (mut neg, _) =
-            CodecNegotiator::from_capabilities(CodecPreference::Auto, true, true);
+        let (mut neg, _) = CodecNegotiator::from_capabilities(CodecPreference::Auto, true, true);
         let t0 = Instant::now();
 
-        // YUV444 mode pauses H.265/H.264 hardware probe timeout so lossless mode never false-degrades.
         assert!(neg
             .on_packet_observed(VideoCodec::Hevc, true, true, t0)
             .is_none());
 
-        // First HEVC keyframe arrives at t0, second at t0 + 900ms with 0 decoded frames -> degrades!
         assert!(neg
             .on_packet_observed(VideoCodec::Hevc, true, false, t0)
             .is_none());
@@ -416,7 +554,6 @@ mod tests {
             .expect("silent HEVC black-screen must auto-degrade after >850ms");
         assert_eq!(degraded.to, CodecTier::AvcHardware);
 
-        // Once AVC decodes even 1 valid frame, probe timeout is permanently disarmed for that tier.
         let t1 = t0 + Duration::from_secs(1);
         assert!(neg
             .on_packet_observed(VideoCodec::H264, true, false, t1)
@@ -429,14 +566,109 @@ mod tests {
     }
 
     #[test]
-    fn test_host_side_downgrade_syncs_viewer_tier_monotonically() {
-        let (mut neg, _) =
-            CodecNegotiator::from_capabilities(CodecPreference::Auto, true, true);
+    fn test_host_side_downgrade_marks_from_host_and_clamps_monotonically() {
+        let (mut neg, _) = CodecNegotiator::from_capabilities(CodecPreference::Auto, true, true);
         let tr = neg
             .on_host_reported_tier(CodecTier::OpenH264Software, "Host headless VM without GPU")
             .expect("must adopt Host OpenH264 fallback");
+        assert!(tr.from_host);
         assert_eq!(tr.to, CodecTier::OpenH264Software);
         assert!(tr.hud_alert.contains("被控端"));
-        assert_eq!(clamp_max_dims_for_tier(2560, 1440, neg.active_tier()), (1920, 1080));
+        assert_eq!(
+            clamp_max_dims_for_tier(2560, 1440, neg.active_tier()),
+            (1920, 1080)
+        );
+    }
+
+    #[test]
+    fn test_hw_decode_slot_tracker_allows_dpb_warmup_and_prevents_ping_pong() {
+        let mut tracker = HwDecodeSlotTracker::default();
+
+        // Counterexample 1 proof: 3-frame SPS DPB reorder warm-up (`Ok(None)` on IDR #1 + P #2 + P #3)
+        // stays in `WarmupBuffering` without destroying the decoder or triggering hard errors!
+        assert_eq!(
+            tracker.on_empty_output(),
+            HwDecodeEmptyOutcome::WarmupBuffering
+        );
+        assert_eq!(
+            tracker.on_empty_output(),
+            HwDecodeEmptyOutcome::WarmupBuffering
+        );
+        assert_eq!(
+            tracker.on_empty_output(),
+            HwDecodeEmptyOutcome::WarmupBuffering
+        );
+        tracker.on_frame_emitted();
+
+        // Once steady-state frames have emitted, a dropped corrupted P-frame (`Ok(None)`) requests
+        // an IDR (`SteadyPacketDropped`) without retiring hardware decode.
+        assert_eq!(
+            tracker.on_empty_output(),
+            HwDecodeEmptyOutcome::SteadyPacketDropped
+        );
+        tracker.on_frame_emitted();
+
+        // Hard error failover is strictly one-way (`Vendor Direct -> MF-DXVA`), never ping-pong!
+        assert!(tracker.can_failover_to_secondary());
+        tracker.mark_switched_to_secondary();
+        assert!(!tracker.can_failover_to_secondary());
+
+        // Secondary backend ALSO gets clean warm-up on IDR #1, and retires tier only after 2 hard faults.
+        assert_eq!(
+            tracker.on_empty_output(),
+            HwDecodeEmptyOutcome::WarmupBuffering
+        );
+        assert!(!tracker.on_hard_fault(true));
+        assert!(tracker.on_hard_fault(true));
+    }
+
+    #[test]
+    fn test_hw_decode_slot_tracker_catches_12_packet_silent_stall() {
+        let mut tracker = HwDecodeSlotTracker::default();
+        for _ in 0..(HW_DECODE_MAX_EMPTY_STREAK - 1) {
+            assert_eq!(
+                tracker.on_empty_output(),
+                HwDecodeEmptyOutcome::WarmupBuffering
+            );
+        }
+        assert_eq!(
+            tracker.on_empty_output(),
+            HwDecodeEmptyOutcome::SilentStallFault
+        );
+    }
+
+    #[test]
+    fn test_host_hw_health_tracker_self_heals_transient_uac_without_locking_openh264() {
+        // Counterexample 2 proof: RX 480 Host experiences transient UAC / mode-switch / single open
+        // glitch — `permanent_tier_floor` remains `None` so session NEVER locks to OpenH264!
+        let mut host = HostHwHealthTracker::default();
+        host.on_device_rebuilt(true, false);
+        assert_eq!(host.permanent_tier_floor(false, true, true, false), None);
+
+        // 1 or 2 transient open/cooldown glitches do NOT permanently disable hardware encoding.
+        host.on_all_hw_backends_failed();
+        host.on_all_hw_backends_failed();
+        assert!(!host.is_permanently_unavailable());
+        assert_eq!(host.permanent_tier_floor(false, true, true, false), None);
+
+        // Desktop recovers and RX 480 AMF emits a packet -> failure counter resets to 0!
+        host.on_hw_packet_emitted();
+        assert_eq!(host.permanent_tier_floor(false, true, true, false), None);
+
+        // Only 3 consecutive full hardware-open failure cycles (or a software adapter) report OpenH264.
+        host.on_all_hw_backends_failed();
+        host.on_all_hw_backends_failed();
+        host.on_all_hw_backends_failed();
+        assert!(host.is_permanently_unavailable());
+        assert_eq!(
+            host.permanent_tier_floor(false, true, true, false),
+            Some(CodecTier::OpenH264Software)
+        );
+
+        // And if D3D11Device later rebuilds onto a real hardware GPU (`device_generation + 1`),
+        // hardware encoding automatically self-heals!
+        host.on_device_rebuilt(true, false);
+        assert!(!host.is_permanently_unavailable());
+        assert_eq!(host.permanent_tier_floor(false, true, true, false), None);
     }
 }

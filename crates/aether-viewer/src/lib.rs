@@ -1400,7 +1400,10 @@ async fn drive_viewport_controls(
                 }
             }
             Some(tr) = degrade_rx.recv() => {
-                if (granted_caps & CAP_CODEC_NEGOTIATION) != 0
+                // Only send `RequestCodecTier` when the Viewer's own decoder degraded (`!tr.from_host`);
+                // never echo a Host-originated `ReportActiveCodecTier` back as a permanent CAVLC lock.
+                if !tr.from_host
+                    && (granted_caps & CAP_CODEC_NEGOTIATION) != 0
                     && out
                         .send(ControlMessage::RequestCodecTier {
                             tier: tr.to.to_u8(),
@@ -1911,10 +1914,12 @@ async fn run_viewer_streams(
                         }
                         notify_one.notify_one();
                         true
+                    } else if !decoder.is_awaiting_keyframe() {
+                        // Hardware decoder cleanly accepted the IDR / warm-up frame into its DPB
+                        // lookahead queue: allow sequential P-frames to enter and flush frame #1!
+                        *awaiting_recovery = false;
+                        true
                     } else {
-                        // A 1-in-1-out ULL decoder returning `Ok(None)` means the access unit was
-                        // incomplete, lacked SPS/PPS, or was dropped by error concealment: never
-                        // advance `last_decoded_seq` as if a valid reference picture existed.
                         *awaiting_recovery = true;
                         if last_pli_at.elapsed() >= Duration::from_millis(180) {
                             *last_pli_at = Instant::now();

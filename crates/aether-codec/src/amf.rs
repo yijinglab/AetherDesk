@@ -883,7 +883,16 @@ impl AmfEncoder {
             // when VCE finishes so both 1080p/2K (~2-4ms) and 4K (~9-15ms) return in the same call
             // (`in_flight == 0`), avoiding 1-frame pipeline lag and concurrent CSC+VCE contention.
             if drained_older_pkt.is_none() {
-                let harvest_budget = Duration::from_millis(if self.width >= 3200 { 18 } else { 6 });
+                // Allow up to 45 ms on the very first cold IDR (`frames_emitted == 0`) so Polaris
+                // RX 480 VCE 3.4 / sleeping PCIe dGPUs waking from 300 MHz DPM ULV emit IDR #1 on
+                // Frame #1 (`poll_until_output` returns immediately as soon as VCE/VCN finishes).
+                let harvest_budget = Duration::from_millis(if self.frames_emitted == 0 {
+                    45
+                } else if self.width >= 3200 {
+                    18
+                } else {
+                    6
+                });
                 drained_older_pkt = self.poll_until_output(harvest_budget)?;
             }
 
@@ -970,43 +979,59 @@ unsafe fn create_amd_decoder_d3d11_device() -> Result<
     let factory: IDXGIFactory1 =
         CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
     let mut index = 0u32;
-    let mut amd_adapter: Option<IDXGIAdapter> = None;
+    let mut candidates: Vec<(bool, usize, IDXGIAdapter)> = Vec::new();
     while let Ok(adapter1) = factory.EnumAdapters1(index) {
         index += 1;
         if let Ok(desc) = adapter1.GetDesc1() {
             let is_sw = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
             if !is_sw && desc.VendorId == AMD_VENDOR_ID {
+                let has_output = adapter1.EnumOutputs(0).is_ok();
                 if let Ok(base) = adapter1.cast::<IDXGIAdapter>() {
-                    amd_adapter = Some(base);
-                    break;
+                    candidates.push((has_output, desc.DedicatedVideoMemory, base));
                 }
             }
         }
     }
-    let adapter = amd_adapter.ok_or_else(|| "no AMD hardware DXGI adapter found".to_string())?;
-    let mut device: Option<ID3D11Device> = None;
-    let mut context: Option<ID3D11DeviceContext> = None;
-    D3D11CreateDevice(
-        Some(&adapter),
-        D3D_DRIVER_TYPE_UNKNOWN,
-        None,
-        D3D11_CREATE_DEVICE_FLAG(
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 | D3D11_CREATE_DEVICE_BGRA_SUPPORT.0,
-        ),
-        Some(&[D3D_FEATURE_LEVEL_11_0]),
-        D3D11_SDK_VERSION,
-        Some(&mut device),
-        None,
-        Some(&mut context),
-    )
-    .map_err(|e| format!("D3D11CreateDevice(AMD video decoder) failed: {e}"))?;
-    let device = device.ok_or("AMD D3D11Device is None")?;
-    let context = context.ok_or("AMD ID3D11DeviceContext is None")?;
-    let multithread = device.cast::<ID3D11Multithread>().ok();
-    if let Some(ref mt) = multithread {
-        let _ = mt.SetMultithreadProtected(BOOL(1));
+    if candidates.is_empty() {
+        return Err("no AMD hardware DXGI adapter found".to_string());
     }
-    Ok((device, context, multithread))
+    // On dual-AMD AM5 desktops (`Ryzen 7000/9000 2CU iGPU + Radeon RX dGPU`), prefer the adapter
+    // with active display outputs and the largest dedicated VRAM pool so VCN binds the primary GPU.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut last_err = String::new();
+    for (_, _, adapter) in candidates {
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        match D3D11CreateDevice(
+            Some(&adapter),
+            D3D_DRIVER_TYPE_UNKNOWN,
+            None,
+            D3D11_CREATE_DEVICE_FLAG(
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 | D3D11_CREATE_DEVICE_BGRA_SUPPORT.0,
+            ),
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        ) {
+            Ok(()) => {
+                if let (Some(device), Some(context)) = (device, context) {
+                    let multithread = device.cast::<ID3D11Multithread>().ok();
+                    if let Some(ref mt) = multithread {
+                        let _ = mt.SetMultithreadProtected(BOOL(1));
+                    }
+                    return Ok((device, context, multithread));
+                }
+                last_err = "AMD D3D11Device or ID3D11DeviceContext was None".to_string();
+            }
+            Err(e) => {
+                last_err = format!("D3D11CreateDevice(AMD video decoder) failed: {e}");
+            }
+        }
+    }
+    Err(last_err)
 }
 
 /// Direct AMD AMF (`amfrt64.dll`) hardware H.265/H.264 decoder (works without MS Store HEVC extension).
@@ -1030,6 +1055,7 @@ pub struct AmfDecoder {
     codec: VideoCodec,
     initialized_dims: (u32, u32),
     pts_counter: i64,
+    frames_decoded: u64,
     label: String,
 }
 
@@ -1093,6 +1119,10 @@ impl AmfDecoder {
         if !try_set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_i64(1)) {
             set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_bool(true));
         }
+        // `FullAccessUnit = true` (`AMF_VIDEO_DECODER_FULL_ACCESS_UNIT` in `VideoDecoderUVD.h`):
+        // informs UVD/VCN that each `SubmitInput` buffer is a complete single-frame access unit so
+        // discrete/integrated VCN firmware decodes immediately without waiting for frame N+1's start code.
+        let _ = try_set_prop(decoder, "FullAccessUnit", AMFVariantStruct::from_bool(true));
         set_prop(decoder, "ReorderMode", AMFVariantStruct::from_i64(2));
         set_prop(decoder, "TimestampMode", AMFVariantStruct::from_i64(0));
         set_prop(decoder, "SurfaceCopy", AMFVariantStruct::from_bool(true));
@@ -1135,6 +1165,7 @@ impl AmfDecoder {
                 codec,
                 initialized_dims: (0, 0),
                 pts_counter: 0,
+                frames_decoded: 0,
                 label: format!("AMD AMF Direct ({} HW)", codec.label()),
             })
         }
@@ -1153,6 +1184,7 @@ impl AmfDecoder {
         }
         self.initialized_dims = (0, 0);
         self.staging_nv12 = None;
+        self.frames_decoded = 0;
         let dec = Self::create_configured_component(self.context, self.codec)?;
         let rc = ((*(*dec).pVtbl).Init)(
             dec,
@@ -1368,7 +1400,9 @@ impl AmfDecoder {
             self.try_read_dx11_surface_staged(surf, req_w, req_h, bt709, reuse.take())
         {
             let _ = ((*(*surf).pVtbl).Release)(surf);
-            return staged_res.map(Some);
+            let planes = staged_res?;
+            self.frames_decoded = self.frames_decoded.saturating_add(1);
+            return Ok(Some(planes));
         }
 
         // Fallback path: host memory conversion (safe because `SurfaceCopy = true` detached DPB).
@@ -1482,6 +1516,7 @@ impl AmfDecoder {
         out.chroma = ChromaMode::Nv12;
         out.bt709 = bt709;
         out.v_plane.clear();
+        self.frames_decoded = self.frames_decoded.saturating_add(1);
         Ok(Some(out))
     }
 
@@ -1533,7 +1568,10 @@ impl AmfDecoder {
             let mut latest: Option<DecodedYuvPlanes> = None;
             let mut pending_null_repeat = false;
 
-            let submit_deadline = Instant::now() + Duration::from_millis(25);
+            // PCIe L1 / ZeroCore power-gated AMD discrete GPUs take ~35-90 ms on cold IDR #1 to
+            // wake VCN firmware and allocate VRAM DPB pools; steady-state frames finish in ~1-3 ms.
+            let wait_budget = Duration::from_millis(if self.frames_decoded == 0 { 120 } else { 25 });
+            let submit_deadline = Instant::now() + wait_budget;
             loop {
                 let in_ptr = if pending_null_repeat {
                     std::ptr::null_mut()
@@ -1587,7 +1625,7 @@ impl AmfDecoder {
             }
             let _ = ((*(*buf).pVtbl).Release)(buf);
 
-            let deadline = Instant::now() + Duration::from_millis(25);
+            let deadline = Instant::now() + wait_budget;
             loop {
                 let mut out_data: *mut AMFData = std::ptr::null_mut();
                 let rc = ((*(*self.decoder).pVtbl).QueryOutput)(self.decoder, &mut out_data);
