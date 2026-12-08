@@ -228,6 +228,7 @@ fn set_bt709_vui(vui: &mut NvEncConfigH264VuiParameters) {
 
 fn configure_low_latency_config(
     cfg: &mut NvEncConfig,
+    #[allow(dead_code)]
     codec: VideoCodec,
     plan: &RatePlan,
     idr_scale: u8,
@@ -497,6 +498,7 @@ impl NvencEncoder {
         })
     }
 
+    #[allow(dead_code)]
     pub fn codec(&self) -> VideoCodec {
         self.codec
     }

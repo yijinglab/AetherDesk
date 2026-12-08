@@ -3,24 +3,29 @@
 //! without Microsoft Store HEVC Video Extensions).
 
 use crate::amf_ffi::{
-    wide_z, AMFBuffer, AMFComponent, AMFContext, AMFData, AMFSurface, AMFVariantStruct,
-    AmfRuntime, AMF_DX11_0, AMF_EOF, AMF_INPUT_FULL, AMF_MEMORY_HOST, AMF_OK, AMF_REPEAT,
-    AMF_SURFACE_NV12,
+    query_amf_buffer_and_release, query_amf_surface_and_release, wide_z, AMFBuffer, AMFComponent,
+    AMFContext, AMFData, AMFSurface, AMFVariantStruct, AmfRuntime, AMF_DECODER_NO_FREE_SURFACES,
+    AMF_DX11_0, AMF_EOF, AMF_INPUT_FULL, AMF_MEMORY_DX11, AMF_MEMORY_HOST, AMF_NEED_MORE_INPUT,
+    AMF_OK, AMF_REPEAT, AMF_RESOLUTION_CHANGED, AMF_SURFACE_NV12, AMF_VARIANT_INT64,
 };
+use crate::nv12_layout::{is_nv12_zero_poisoned, plan_nv12_copy};
 use crate::rate_plan::single_frame_vbv_bits;
 use crate::{copy_strided_plane_into, ChromaMode, DecodedYuvPlanes, VideoCodec};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::BOOL;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource, ID3D11Texture2D,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource,
+    ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::{
     Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
-    IDXGIDevice,
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
 };
 
 const AMD_VENDOR_ID: u32 = 0x1002;
@@ -105,7 +110,7 @@ fn check_amd_device(device: &ID3D11Device) -> Result<u32, String> {
 }
 
 unsafe fn extract_amf_packet(out_data: *mut AMFData, codec: VideoCodec) -> Option<(Vec<u8>, bool)> {
-    let buf = out_data as *mut AMFBuffer;
+    let buf = query_amf_buffer_and_release(out_data)?;
     let size = ((*(*buf).pVtbl).GetSize)(buf);
     let ptr = ((*(*buf).pVtbl).GetNative)(buf) as *const u8;
     let mut payload = Vec::new();
@@ -948,12 +953,83 @@ impl AmfEncoder {
     }
 }
 
+/// Enumerates DXGI hardware adapters to locate an authentic AMD GPU/APU (`VendorId == 0x1002`)
+/// and creates a dedicated video-enabled, multithread-protected `ID3D11Device`.
+///
+/// Passing `NULL` to `AMFContext::InitDX11` on hybrid AMD APU + discrete GPU laptops can bind the
+/// wrong adapter or create a non-multithread-protected device that crashes or returns all-zero
+/// green surfaces during VCN decode readback.
+unsafe fn create_amd_decoder_d3d11_device() -> Result<
+    (
+        ID3D11Device,
+        ID3D11DeviceContext,
+        Option<ID3D11Multithread>,
+    ),
+    String,
+> {
+    let factory: IDXGIFactory1 =
+        CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
+    let mut index = 0u32;
+    let mut amd_adapter: Option<IDXGIAdapter> = None;
+    while let Ok(adapter1) = factory.EnumAdapters1(index) {
+        index += 1;
+        if let Ok(desc) = adapter1.GetDesc1() {
+            let is_sw = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
+            if !is_sw && desc.VendorId == AMD_VENDOR_ID {
+                if let Ok(base) = adapter1.cast::<IDXGIAdapter>() {
+                    amd_adapter = Some(base);
+                    break;
+                }
+            }
+        }
+    }
+    let adapter = amd_adapter.ok_or_else(|| "no AMD hardware DXGI adapter found".to_string())?;
+    let mut device: Option<ID3D11Device> = None;
+    let mut context: Option<ID3D11DeviceContext> = None;
+    D3D11CreateDevice(
+        Some(&adapter),
+        D3D_DRIVER_TYPE_UNKNOWN,
+        None,
+        D3D11_CREATE_DEVICE_FLAG(
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 | D3D11_CREATE_DEVICE_BGRA_SUPPORT.0,
+        ),
+        Some(&[D3D_FEATURE_LEVEL_11_0]),
+        D3D11_SDK_VERSION,
+        Some(&mut device),
+        None,
+        Some(&mut context),
+    )
+    .map_err(|e| format!("D3D11CreateDevice(AMD video decoder) failed: {e}"))?;
+    let device = device.ok_or("AMD D3D11Device is None")?;
+    let context = context.ok_or("AMD ID3D11DeviceContext is None")?;
+    let multithread = device.cast::<ID3D11Multithread>().ok();
+    if let Some(ref mt) = multithread {
+        let _ = mt.SetMultithreadProtected(BOOL(1));
+    }
+    Ok((device, context, multithread))
+}
+
 /// Direct AMD AMF (`amfrt64.dll`) hardware H.265/H.264 decoder (works without MS Store HEVC extension).
+///
+/// Hardened for AMD Ryzen APU / Radeon iGPU UMA drivers:
+/// 1. Binds an explicit `VendorId == 0x1002` `ID3D11Device` with `VIDEO_SUPPORT` + `ID3D11Multithread`.
+/// 2. Queries output `AMFSurface` via official `QueryInterface(IID_AMFSurface)` instead of raw
+///    pointer casts across C++ multiple-inheritance bases (eliminates `0xC0000005` vtable crashes).
+/// 3. Enables `SurfaceCopy = true` + `TimestampMode = AMF_TS_PRESENTATION (0)` so output frames are
+///    detached from live VCN DPB reference textures and never hit `AMF_DECODER_NO_FREE_SURFACES`.
+/// 4. Copies DX11 output textures via GPU `CopySubresourceRegion` into a dedicated linear
+///    `D3D11_USAGE_STAGING` NV12 texture (avoiding `Convert(AMF_MEMORY_HOST)` DPB corruption) and
+///    validates output against the Studio-Zero green-frame canary.
 pub struct AmfDecoder {
     context: *mut AMFContext,
     decoder: *mut AMFComponent,
+    d3d_device: ID3D11Device,
+    d3d_context: ID3D11DeviceContext,
+    multithread: Option<ID3D11Multithread>,
+    staging_nv12: Option<(ID3D11Texture2D, u32, u32)>,
     codec: VideoCodec,
     initialized_dims: (u32, u32),
+    pts_counter: i64,
     label: String,
 }
 
@@ -963,6 +1039,7 @@ impl Drop for AmfDecoder {
     fn drop(&mut self) {
         unsafe {
             if !self.decoder.is_null() {
+                let _ = ((*(*self.decoder).pVtbl).Flush)(self.decoder);
                 let _ = ((*(*self.decoder).pVtbl).Terminate)(self.decoder);
                 let _ = ((*(*self.decoder).pVtbl).Release)(self.decoder);
             }
@@ -977,7 +1054,11 @@ impl Drop for AmfDecoder {
 impl AmfDecoder {
     pub fn hevc_available() -> bool {
         static AVAIL: OnceLock<bool> = OnceLock::new();
-        *AVAIL.get_or_init(|| Self::new(VideoCodec::Hevc).is_ok())
+        *AVAIL.get_or_init(|| {
+            std::thread::spawn(|| Self::new(VideoCodec::Hevc).is_ok())
+                .join()
+                .unwrap_or(false)
+        })
     }
 
     unsafe fn create_configured_component(
@@ -1003,25 +1084,33 @@ impl AmfDecoder {
             ));
         }
 
-        // Per AMD official `VideoDecoderUVD.h`:
-        // - `AMF_VIDEO_DECODER_MODE_LOW_LATENCY = 2` (0-frame DPB delay; `1` is `COMPLIANT`)
-        // - `AMF_TS_DECODE = 2` (decode-order output; `1` is `AMF_TS_SORT`).
-        set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_bool(true));
+        // Official AMD `AMF_Video_Decode_API.md` & FFmpeg `amfdec.c`:
+        // - `LowLatencyDecode`: int64(1) on AMF >= 1.4.33, fallback bool(true) on legacy drivers.
+        // - `ReorderMode = 2` (`AMF_VIDEO_DECODER_MODE_LOW_LATENCY`, 0-frame DPB reorder delay).
+        // - `TimestampMode = 0` (`AMF_TS_PRESENTATION`, required reliable mode for Annex-B streams).
+        // - `SurfaceCopy = true`: detaches output textures from VCN's live DPB reference pool so
+        //   host readback never corrupts DPB references into green screens or exhausts pool slots.
+        if !try_set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_i64(1)) {
+            set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_bool(true));
+        }
         set_prop(decoder, "ReorderMode", AMFVariantStruct::from_i64(2));
-        set_prop(decoder, "TimestampMode", AMFVariantStruct::from_i64(2));
-        set_prop(decoder, "SurfaceCopy", AMFVariantStruct::from_bool(false));
+        set_prop(decoder, "TimestampMode", AMFVariantStruct::from_i64(0));
+        set_prop(decoder, "SurfaceCopy", AMFVariantStruct::from_bool(true));
+        let _ = try_set_prop(decoder, "DPBSize", AMFVariantStruct::from_i64(2));
+        let _ = try_set_prop(decoder, "SurfacePoolSize", AMFVariantStruct::from_i64(20));
         Ok(decoder)
     }
 
     pub fn new(codec: VideoCodec) -> Result<Self, String> {
         let rt = get_amf_runtime()?;
         unsafe {
+            let (d3d_device, d3d_context, multithread) = create_amd_decoder_d3d11_device()?;
             let mut context: *mut AMFContext = std::ptr::null_mut();
             let rc = ((*(*rt.factory).pVtbl).CreateContext)(rt.factory, &mut context);
             if rc != AMF_OK || context.is_null() {
                 return Err(format!("AMF decoder CreateContext failed: {rc}"));
             }
-            let rc = ((*(*context).pVtbl).InitDX11)(context, std::ptr::null_mut(), AMF_DX11_0);
+            let rc = ((*(*context).pVtbl).InitDX11)(context, d3d_device.as_raw(), AMF_DX11_0);
             if rc != AMF_OK {
                 let _ = ((*(*context).pVtbl).Release)(context);
                 return Err(format!("AMF decoder InitDX11 failed: {rc}"));
@@ -1039,8 +1128,13 @@ impl AmfDecoder {
             Ok(Self {
                 context,
                 decoder,
+                d3d_device,
+                d3d_context,
+                multithread,
+                staging_nv12: None,
                 codec,
                 initialized_dims: (0, 0),
+                pts_counter: 0,
                 label: format!("AMD AMF Direct ({} HW)", codec.label()),
             })
         }
@@ -1058,6 +1152,7 @@ impl AmfDecoder {
             self.decoder = std::ptr::null_mut();
         }
         self.initialized_dims = (0, 0);
+        self.staging_nv12 = None;
         let dec = Self::create_configured_component(self.context, self.codec)?;
         let rc = ((*(*dec).pVtbl).Init)(
             dec,
@@ -1099,13 +1194,324 @@ impl AmfDecoder {
                 self.initialized_dims = (width, height);
                 Ok(())
             } else {
-                // AMD `AMFComponent::ReInit(w, h)` does NOT grow the internal UVD/VCN DX11
-                // surface pool above the initial `Init()` dimensions (e.g. initial 1600x1088
-                // corrupts 2624x1760 / 2880x1920 / 3840x2160 with luma-over-UV pink/green tint)
-                // and can reset low-latency properties. Always recreate the component cleanly.
                 self.recreate_and_init(width, height)
             }
         }
+    }
+
+    /// Reads an `AMF_MEMORY_DX11` decoded `AMFSurface` via GPU `CopySubresourceRegion` into a
+    /// dedicated linear `D3D11_USAGE_STAGING` NV12 texture (avoiding `AMFSurface::Convert(HOST)`).
+    unsafe fn try_read_dx11_surface_staged(
+        &mut self,
+        surf: *mut AMFSurface,
+        req_w: u32,
+        req_h: u32,
+        bt709: bool,
+        recycle: Option<DecodedYuvPlanes>,
+    ) -> Option<Result<DecodedYuvPlanes, String>> {
+        if ((*(*surf).pVtbl).GetMemoryType)(surf) != AMF_MEMORY_DX11 {
+            return None;
+        }
+        let plane0 = ((*(*surf).pVtbl).GetPlaneAt)(surf, 0);
+        if plane0.is_null() {
+            return None;
+        }
+        let raw_native = ((*(*plane0).pVtbl).GetNative)(plane0);
+        if raw_native.is_null() {
+            return None;
+        }
+        // QueryInterface via borrowed IUnknown to verify it is a genuine ID3D11Texture2D without
+        // stealing AMF's internal reference count.
+        let unknown = windows::core::IUnknown::from_raw_borrowed(&raw_native)?;
+        let src_tex: ID3D11Texture2D = unknown.cast().ok()?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        src_tex.GetDesc(&mut desc);
+        if desc.Format != DXGI_FORMAT_NV12 || desc.Width < 2 || desc.Height < 2 {
+            return None;
+        }
+        if (req_w >= 2 && desc.Width + 32 < req_w) || (req_h >= 2 && desc.Height + 32 < req_h) {
+            return Some(Err(format!(
+                "AMF DX11 surface {}x{} smaller than stream {req_w}x{req_h}",
+                desc.Width, desc.Height
+            )));
+        }
+
+        // Check optional `AMFTextureArrayIndex` property if AMF returned an array slice.
+        let mut subresource = 0u32;
+        let idx_name = wide_z("AMFTextureArrayIndex");
+        let mut idx_var = AMFVariantStruct::zeroed();
+        if ((*(*surf).pVtbl).GetProperty)(surf, idx_name.as_ptr(), &mut idx_var) == AMF_OK
+            && idx_var.r#type == AMF_VARIANT_INT64
+            && idx_var.value.int64_val >= 0
+        {
+            subresource = (idx_var.value.int64_val as u32).min(desc.ArraySize.max(1) - 1);
+        }
+
+        let _lock = AmfD3d11Lock::acquire(self.multithread.as_ref());
+        let need_staging = !matches!(
+            self.staging_nv12,
+            Some((_, sw, sh)) if sw == desc.Width && sh == desc.Height
+        );
+        if need_staging {
+            self.staging_nv12 = None;
+            let st_desc = D3D11_TEXTURE2D_DESC {
+                Width: desc.Width,
+                Height: desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            if self
+                .d3d_device
+                .CreateTexture2D(&st_desc, None, Some(&mut tex))
+                .is_err()
+            {
+                return None;
+            }
+            self.staging_nv12 = tex.map(|t| (t, desc.Width, desc.Height));
+        }
+        let (staging_tex, st_w, st_h) = self.staging_nv12.as_ref()?;
+        let dst_res: ID3D11Resource = staging_tex.cast().ok()?;
+        let src_res: ID3D11Resource = src_tex.cast().ok()?;
+        self.d3d_context
+            .CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, subresource, None);
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        if self
+            .d3d_context
+            .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .is_err()
+        {
+            return None;
+        }
+        if mapped.pData.is_null() || mapped.RowPitch == 0 {
+            self.d3d_context.Unmap(&dst_res, 0);
+            return None;
+        }
+
+        let pitch = mapped.RowPitch as usize;
+        let announced = (
+            if req_w >= 2 { req_w } else { *st_w },
+            if req_h >= 2 { req_h } else { *st_h },
+        );
+        let plan = match plan_nv12_copy(announced, (*st_w, *st_h), pitch, *st_h as usize) {
+            Ok(p) => p,
+            Err(err) => {
+                self.d3d_context.Unmap(&dst_res, 0);
+                return Some(Err(err));
+            }
+        };
+        let (w, h, uv_base, total_needed) = (plan.width, plan.height, plan.uv_base, plan.total);
+        let ch = h / 2;
+        let src = std::slice::from_raw_parts(mapped.pData as *const u8, total_needed);
+        let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
+            width: w as u32,
+            height: h as u32,
+            chroma: ChromaMode::Nv12,
+            bt709,
+            y_plane: Vec::new(),
+            u_plane: Vec::new(),
+            v_plane: Vec::new(),
+        });
+        copy_strided_plane_into(&src[..], pitch, w, h, &mut out.y_plane);
+        copy_strided_plane_into(&src[uv_base..], pitch, w, ch, &mut out.u_plane);
+        self.d3d_context.Unmap(&dst_res, 0);
+
+        if is_nv12_zero_poisoned(&out.y_plane, &out.u_plane, w, h) {
+            return Some(Err(format!(
+                "AMF {} DX11 surface {}x{} returned poisoned all-zero YUV (driver green-screen guard)",
+                self.codec.label(),
+                w,
+                h
+            )));
+        }
+
+        out.width = w as u32;
+        out.height = h as u32;
+        out.chroma = ChromaMode::Nv12;
+        out.bt709 = bt709;
+        out.v_plane.clear();
+        Some(Ok(out))
+    }
+
+    unsafe fn drain_one_surface(
+        &mut self,
+        out_data: *mut AMFData,
+        req_w: u32,
+        req_h: u32,
+        bt709: bool,
+        mut reuse: Option<DecodedYuvPlanes>,
+    ) -> Result<Option<DecodedYuvPlanes>, String> {
+        let Some(surf) = query_amf_surface_and_release(out_data) else {
+            return Err("AMF decoder QueryOutput object does not implement IID_AMFSurface".into());
+        };
+        let fmt = ((*(*surf).pVtbl).GetFormat)(surf);
+        if fmt != AMF_SURFACE_NV12 {
+            let _ = ((*(*surf).pVtbl).Release)(surf);
+            return Err(format!(
+                "AMF {} decoder returned unsupported surface format {fmt} (expected NV12=1)",
+                self.codec.label()
+            ));
+        }
+
+        // Primary path: explicit DX11 subresource staging readback on our multithread-protected AMD device.
+        if let Some(staged_res) =
+            self.try_read_dx11_surface_staged(surf, req_w, req_h, bt709, reuse.take())
+        {
+            let _ = ((*(*surf).pVtbl).Release)(surf);
+            return staged_res.map(Some);
+        }
+
+        // Fallback path: host memory conversion (safe because `SurfaceCopy = true` detached DPB).
+        let conv_rc = ((*(*surf).pVtbl).Convert)(surf, AMF_MEMORY_HOST);
+        if conv_rc != AMF_OK {
+            let _ = ((*(*surf).pVtbl).Release)(surf);
+            return Err(format!("AMF surface Convert(HOST) failed: {conv_rc}"));
+        }
+        let y_plane_obj = ((*(*surf).pVtbl).GetPlaneAt)(surf, 0);
+        let uv_plane_obj = ((*(*surf).pVtbl).GetPlaneAt)(surf, 1);
+        if y_plane_obj.is_null() || uv_plane_obj.is_null() {
+            let _ = ((*(*surf).pVtbl).Release)(surf);
+            return Ok(None);
+        }
+        if ((*(*y_plane_obj).pVtbl).IsTiled)(y_plane_obj) != 0
+            || ((*(*uv_plane_obj).pVtbl).IsTiled)(uv_plane_obj) != 0
+        {
+            let _ = ((*(*surf).pVtbl).Release)(surf);
+            return Err("AMF host surface remained hardware-tiled".into());
+        }
+        let raw_yw = ((*(*y_plane_obj).pVtbl).GetWidth)(y_plane_obj);
+        let raw_yh = ((*(*y_plane_obj).pVtbl).GetHeight)(y_plane_obj);
+        let raw_yp = ((*(*y_plane_obj).pVtbl).GetHPitch)(y_plane_obj);
+        let raw_uvh = ((*(*uv_plane_obj).pVtbl).GetHeight)(uv_plane_obj);
+        let raw_uvp = ((*(*uv_plane_obj).pVtbl).GetHPitch)(uv_plane_obj);
+        if raw_yw < 2 || raw_yh < 2 || raw_yp <= 0 || raw_uvh < 1 || raw_uvp <= 0 {
+            let _ = ((*(*surf).pVtbl).Release)(surf);
+            return Err(format!(
+                "AMF invalid plane geometry ({raw_yw}x{raw_yh}, pitch {raw_yp}/{raw_uvp})"
+            ));
+        }
+        let surf_w = raw_yw as usize;
+        let surf_h = raw_yh as usize;
+        if (req_w >= 2 && surf_w + 32 < req_w as usize)
+            || (req_h >= 2 && surf_h + 32 < req_h as usize)
+        {
+            let _ = ((*(*surf).pVtbl).Release)(surf);
+            return Err(format!(
+                "AMF output surface {surf_w}x{surf_h} smaller than stream {req_w}x{req_h}"
+            ));
+        }
+        let w = (if req_w >= 2 {
+            (req_w as usize).min(surf_w)
+        } else {
+            surf_w
+        } & !1)
+            .max(2);
+        let h = (if req_h >= 2 {
+            (req_h as usize).min(surf_h)
+        } else {
+            surf_h
+        } & !1)
+            .max(2);
+        let uv_h = h / 2;
+        let y_pitch = raw_yp as usize;
+        let uv_pitch = raw_uvp as usize;
+        let y_off_x = ((*(*y_plane_obj).pVtbl).GetOffsetX)(y_plane_obj).max(0) as usize;
+        let y_off_y = ((*(*y_plane_obj).pVtbl).GetOffsetY)(y_plane_obj).max(0) as usize;
+        let uv_off_x = ((*(*uv_plane_obj).pVtbl).GetOffsetX)(uv_plane_obj).max(0) as usize;
+        let uv_off_y = ((*(*uv_plane_obj).pVtbl).GetOffsetY)(uv_plane_obj).max(0) as usize;
+        let y_rows_avail = ((*(*y_plane_obj).pVtbl).GetVPitch)(y_plane_obj).max(raw_yh) as usize;
+        let uv_rows_avail =
+            ((*(*uv_plane_obj).pVtbl).GetVPitch)(uv_plane_obj).max(raw_uvh) as usize;
+        if y_off_x + w > y_pitch
+            || uv_off_x + w > uv_pitch
+            || y_off_y + h > y_rows_avail
+            || uv_off_y + uv_h > uv_rows_avail
+        {
+            let _ = ((*(*surf).pVtbl).Release)(surf);
+            return Err(format!(
+                "AMF plane crop ({w}x{h}) exceeds host plane bounds (pitch {y_pitch}/{uv_pitch}, rows {y_rows_avail}/{uv_rows_avail})"
+            ));
+        }
+        let y_ptr = ((*(*y_plane_obj).pVtbl).GetNative)(y_plane_obj) as *const u8;
+        let uv_ptr = ((*(*uv_plane_obj).pVtbl).GetNative)(uv_plane_obj) as *const u8;
+        if y_ptr.is_null() || uv_ptr.is_null() {
+            let _ = ((*(*surf).pVtbl).Release)(surf);
+            return Ok(None);
+        }
+
+        let mut out = reuse.unwrap_or_else(|| DecodedYuvPlanes {
+            width: w as u32,
+            height: h as u32,
+            chroma: ChromaMode::Nv12,
+            bt709,
+            y_plane: Vec::new(),
+            u_plane: Vec::new(),
+            v_plane: Vec::new(),
+        });
+        let y_start = y_off_y * y_pitch + y_off_x;
+        let uv_start = uv_off_y * uv_pitch + uv_off_x;
+        let y_bytes = (h - 1) * y_pitch + w;
+        let uv_bytes = uv_h.saturating_sub(1) * uv_pitch + w;
+        let y_slice = std::slice::from_raw_parts(y_ptr.add(y_start), y_bytes);
+        let uv_slice = std::slice::from_raw_parts(uv_ptr.add(uv_start), uv_bytes);
+        copy_strided_plane_into(y_slice, y_pitch, w, h, &mut out.y_plane);
+        copy_strided_plane_into(uv_slice, uv_pitch, w, uv_h, &mut out.u_plane);
+        let _ = ((*(*surf).pVtbl).Release)(surf);
+
+        if is_nv12_zero_poisoned(&out.y_plane, &out.u_plane, w, h) {
+            return Err(format!(
+                "AMF {} host surface {}x{} returned poisoned all-zero YUV (driver green-screen guard)",
+                self.codec.label(),
+                w,
+                h
+            ));
+        }
+
+        out.width = w as u32;
+        out.height = h as u32;
+        out.chroma = ChromaMode::Nv12;
+        out.bt709 = bt709;
+        out.v_plane.clear();
+        Ok(Some(out))
+    }
+
+    unsafe fn alloc_padded_input_buffer(&mut self, annexb: &[u8]) -> Result<*mut AMFBuffer, String> {
+        const PADDING: usize = 64;
+        let mut buf: *mut AMFBuffer = std::ptr::null_mut();
+        let rc = ((*(*self.context).pVtbl).AllocBuffer)(
+            self.context,
+            AMF_MEMORY_HOST,
+            annexb.len() + PADDING,
+            &mut buf,
+        );
+        if rc != AMF_OK || buf.is_null() {
+            return Err(format!("AMF AllocBuffer failed: {rc}"));
+        }
+        let set_rc = ((*(*buf).pVtbl).SetSize)(buf, annexb.len());
+        if set_rc != AMF_OK {
+            let _ = ((*(*buf).pVtbl).Release)(buf);
+            return Err(format!("AMF AMFBuffer::SetSize failed: {set_rc}"));
+        }
+        let dst = ((*(*buf).pVtbl).GetNative)(buf) as *mut u8;
+        if dst.is_null() {
+            let _ = ((*(*buf).pVtbl).Release)(buf);
+            return Err("AMF AMFBuffer::GetNative returned null".into());
+        }
+        std::ptr::copy_nonoverlapping(annexb.as_ptr(), dst, annexb.len());
+        std::ptr::write_bytes(dst.add(annexb.len()), 0, PADDING);
+        ((*(*buf).pVtbl).SetPts)(buf, self.pts_counter * 166_667);
+        self.pts_counter = self.pts_counter.wrapping_add(1);
+        Ok(buf)
     }
 
     pub fn decode_into(
@@ -1122,133 +1528,58 @@ impl AmfDecoder {
         self.ensure_init(width.max(2), height.max(2))?;
 
         unsafe {
-            let mut buf: *mut AMFBuffer = std::ptr::null_mut();
-            let rc = ((*(*self.context).pVtbl).AllocBuffer)(
-                self.context,
-                AMF_MEMORY_HOST,
-                annexb.len(),
-                &mut buf,
-            );
-            if rc != AMF_OK || buf.is_null() {
-                return Err(format!("AMF AllocBuffer failed: {rc}"));
-            }
-            let dst = ((*(*buf).pVtbl).GetNative)(buf) as *mut u8;
-            if !dst.is_null() {
-                std::ptr::copy_nonoverlapping(annexb.as_ptr(), dst, annexb.len());
-            }
+            let mut buf = self.alloc_padded_input_buffer(annexb)?;
             let mut recycle_slot = recycle;
             let mut latest: Option<DecodedYuvPlanes> = None;
+            let mut pending_null_repeat = false;
 
-            let drain_one_surface = |surf: *mut AMFSurface,
-                                     req_w: u32,
-                                     req_h: u32,
-                                     reuse: Option<DecodedYuvPlanes>|
-             -> Result<Option<DecodedYuvPlanes>, String> {
-                let conv_rc = ((*(*surf).pVtbl).Convert)(surf, AMF_MEMORY_HOST);
-                if conv_rc != AMF_OK {
-                    let _ = ((*(*surf).pVtbl).Release)(surf);
-                    return Err(format!("AMF surface Convert(HOST) failed: {conv_rc}"));
-                }
-                let y_plane_obj = ((*(*surf).pVtbl).GetPlaneAt)(surf, 0);
-                let uv_plane_obj = ((*(*surf).pVtbl).GetPlaneAt)(surf, 1);
-                if y_plane_obj.is_null() || uv_plane_obj.is_null() {
-                    let _ = ((*(*surf).pVtbl).Release)(surf);
-                    return Ok(None);
-                }
-                let surf_w = ((*(*y_plane_obj).pVtbl).GetWidth)(y_plane_obj).max(2) as usize;
-                let surf_h = ((*(*y_plane_obj).pVtbl).GetHeight)(y_plane_obj).max(2) as usize;
-                // Reject stale/undersized surfaces if the driver ever returns a pre-resize buffer
-                // smaller than the active stream (prevents 1600x1088 pink/green stride wrap on 2.8K/4K).
-                if (req_w >= 2 && surf_w + 32 < req_w as usize)
-                    || (req_h >= 2 && surf_h + 32 < req_h as usize)
-                {
-                    let _ = ((*(*surf).pVtbl).Release)(surf);
-                    return Err(format!(
-                        "AMF output surface {surf_w}x{surf_h} smaller than stream {req_w}x{req_h}"
-                    ));
-                }
-                // Crop away any hardware CTU/macroblock alignment padding (e.g. 2176 -> 2160 on 4K
-                // HEVC or 1088 -> 1080) so bottom chroma padding never appears as green/blue bars.
-                let w =
-                    (if req_w >= 2 { (req_w as usize).min(surf_w) } else { surf_w } & !1)
-                        .max(2);
-                let h =
-                    (if req_h >= 2 { (req_h as usize).min(surf_h) } else { surf_h } & !1)
-                        .max(2);
-                let y_pitch =
-                    ((*(*y_plane_obj).pVtbl).GetHPitch)(y_plane_obj).max(w as i32) as usize;
-                let uv_pitch =
-                    ((*(*uv_plane_obj).pVtbl).GetHPitch)(uv_plane_obj).max(w as i32) as usize;
-                let y_off_x = ((*(*y_plane_obj).pVtbl).GetOffsetX)(y_plane_obj).max(0) as usize;
-                let y_off_y = ((*(*y_plane_obj).pVtbl).GetOffsetY)(y_plane_obj).max(0) as usize;
-                let uv_off_x =
-                    ((*(*uv_plane_obj).pVtbl).GetOffsetX)(uv_plane_obj).max(0) as usize;
-                let uv_off_y =
-                    ((*(*uv_plane_obj).pVtbl).GetOffsetY)(uv_plane_obj).max(0) as usize;
-                let y_ptr = ((*(*y_plane_obj).pVtbl).GetNative)(y_plane_obj) as *const u8;
-                let uv_ptr = ((*(*uv_plane_obj).pVtbl).GetNative)(uv_plane_obj) as *const u8;
-
-                if y_ptr.is_null() || uv_ptr.is_null() {
-                    let _ = ((*(*surf).pVtbl).Release)(surf);
-                    return Ok(None);
-                }
-
-                let mut out = reuse.unwrap_or_else(|| DecodedYuvPlanes {
-                    width: w as u32,
-                    height: h as u32,
-                    chroma: ChromaMode::Nv12,
-                    bt709,
-                    y_plane: Vec::new(),
-                    u_plane: Vec::new(),
-                    v_plane: Vec::new(),
-                });
-                out.width = w as u32;
-                out.height = h as u32;
-                out.chroma = ChromaMode::Nv12;
-                out.bt709 = bt709;
-                out.v_plane.clear();
-
-                let uv_h = h / 2;
-                let y_start = y_off_y * y_pitch + y_off_x;
-                let uv_start = uv_off_y * uv_pitch + uv_off_x;
-                let y_bytes = (h - 1) * y_pitch + w;
-                let uv_bytes = (uv_h.saturating_sub(1)) * uv_pitch + w;
-                let y_slice = std::slice::from_raw_parts(y_ptr.add(y_start), y_bytes);
-                let uv_slice = std::slice::from_raw_parts(uv_ptr.add(uv_start), uv_bytes);
-                copy_strided_plane_into(y_slice, y_pitch, w, h, &mut out.y_plane);
-                copy_strided_plane_into(uv_slice, uv_pitch, w, uv_h, &mut out.u_plane);
-                let _ = ((*(*surf).pVtbl).Release)(surf);
-                Ok(Some(out))
-            };
-
-            // Never silently drop an input packet on `AMF_INPUT_FULL`: drain queued surfaces first
-            // and retry `SubmitInput` so the decoder's DPB reference chain stays 100% intact.
             let submit_deadline = Instant::now() + Duration::from_millis(25);
             loop {
-                let rc = ((*(*self.decoder).pVtbl).SubmitInput)(self.decoder, buf as *mut AMFData);
-                if rc == AMF_OK {
+                let in_ptr = if pending_null_repeat {
+                    std::ptr::null_mut()
+                } else {
+                    buf as *mut AMFData
+                };
+                let rc = ((*(*self.decoder).pVtbl).SubmitInput)(self.decoder, in_ptr);
+                if rc == AMF_OK || rc == AMF_NEED_MORE_INPUT {
                     break;
                 }
-                if rc == AMF_INPUT_FULL && Instant::now() < submit_deadline {
+                if rc == AMF_REPEAT {
+                    // Per AMD `AMF_Video_Decode_API.md` §2.3: buffer held >1 access unit;
+                    // drain output and invoke `SubmitInput(NULL)` to finish remaining bytes.
+                    pending_null_repeat = true;
+                }
+                if (rc == AMF_INPUT_FULL
+                    || rc == AMF_DECODER_NO_FREE_SURFACES
+                    || rc == AMF_REPEAT)
+                    && Instant::now() < submit_deadline
+                {
                     let mut out_data: *mut AMFData = std::ptr::null_mut();
                     let qrc = ((*(*self.decoder).pVtbl).QueryOutput)(self.decoder, &mut out_data);
                     if qrc == AMF_OK && !out_data.is_null() {
                         let reuse = latest.take().or_else(|| recycle_slot.take());
                         if let Some(planes) =
-                            drain_one_surface(out_data as *mut AMFSurface, width, height, reuse)?
+                            self.drain_one_surface(out_data, width, height, bt709, reuse)?
                         {
                             latest = Some(planes);
                         }
                         continue;
                     }
-                    if qrc == crate::amf_ffi::AMF_RESOLUTION_CHANGED {
-                        if let Err(e) = self.recreate_and_init(width.max(2), height.max(2)) {
-                            let _ = ((*(*buf).pVtbl).Release)(buf);
-                            return Err(e);
-                        }
+                    if qrc == AMF_RESOLUTION_CHANGED {
+                        let _ = ((*(*buf).pVtbl).Release)(buf);
+                        self.recreate_and_init(width.max(2), height.max(2))?;
+                        buf = self.alloc_padded_input_buffer(annexb)?;
+                        pending_null_repeat = false;
                         continue;
                     }
                     std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                if rc == AMF_RESOLUTION_CHANGED {
+                    let _ = ((*(*buf).pVtbl).Release)(buf);
+                    self.recreate_and_init(width.max(2), height.max(2))?;
+                    buf = self.alloc_padded_input_buffer(annexb)?;
+                    pending_null_repeat = false;
                     continue;
                 }
                 let _ = ((*(*buf).pVtbl).Release)(buf);
@@ -1263,33 +1594,20 @@ impl AmfDecoder {
                 if rc == AMF_OK && !out_data.is_null() {
                     let reuse = latest.take().or_else(|| recycle_slot.take());
                     if let Some(planes) =
-                        drain_one_surface(out_data as *mut AMFSurface, width, height, reuse)?
+                        self.drain_one_surface(out_data, width, height, bt709, reuse)?
                     {
                         latest = Some(planes);
                     }
-                    // Continue non-blocking drain in case an earlier surface was still queued.
                     continue;
                 }
-                if rc == crate::amf_ffi::AMF_RESOLUTION_CHANGED {
+                if rc == AMF_RESOLUTION_CHANGED {
                     self.recreate_and_init(width.max(2), height.max(2))?;
-                    let mut retry_buf: *mut AMFBuffer = std::ptr::null_mut();
-                    let arc = ((*(*self.context).pVtbl).AllocBuffer)(
-                        self.context,
-                        AMF_MEMORY_HOST,
-                        annexb.len(),
-                        &mut retry_buf,
+                    let retry_buf = self.alloc_padded_input_buffer(annexb)?;
+                    let _ = ((*(*self.decoder).pVtbl).SubmitInput)(
+                        self.decoder,
+                        retry_buf as *mut AMFData,
                     );
-                    if arc == AMF_OK && !retry_buf.is_null() {
-                        let rdst = ((*(*retry_buf).pVtbl).GetNative)(retry_buf) as *mut u8;
-                        if !rdst.is_null() {
-                            std::ptr::copy_nonoverlapping(annexb.as_ptr(), rdst, annexb.len());
-                        }
-                        let _ = ((*(*self.decoder).pVtbl).SubmitInput)(
-                            self.decoder,
-                            retry_buf as *mut AMFData,
-                        );
-                        let _ = ((*(*retry_buf).pVtbl).Release)(retry_buf);
-                    }
+                    let _ = ((*(*retry_buf).pVtbl).Release)(retry_buf);
                     continue;
                 }
                 if rc == AMF_REPEAT && latest.is_none() && Instant::now() < deadline {

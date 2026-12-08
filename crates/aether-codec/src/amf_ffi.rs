@@ -1,9 +1,9 @@
 //! Minimal, zero-dependency C ABI FFI bindings for AMD Advanced Media Framework (`amfrt64.dll`).
 //!
-//! All vtable layouts, struct sizes, result codes, and property strings are verified against
-//! official `GPUOpen-LibrariesAndSDKs/AMF` headers (`Factory.h`, `Context.h`, `Component.h`,
-//! `Buffer.h`, `Surface.h`, `Plane.h`, `Variant.h`, `VideoEncoderHEVC.h`, `VideoEncoderVCE.h`,
-//! `VideoDecoderUVD.h`).
+//! All vtable layouts, interface GUIDs, struct sizes, result codes, and property strings are
+//! verified against official `GPUOpen-LibrariesAndSDKs/AMF` headers (`Interface.h`, `Result.h`,
+//! `Factory.h`, `Context.h`, `Component.h`, `Data.h`, `Buffer.h`, `Surface.h`, `Plane.h`,
+//! `Variant.h`, `VideoEncoderHEVC.h`, `VideoEncoderVCE.h`, `VideoDecoderUVD.h`).
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
@@ -16,20 +16,24 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 pub const AMF_FULL_VERSION: u64 = (1u64 << 48) | (4u64 << 32) | (30u64 << 16);
 
 pub type AMF_RESULT = i32;
-// Runtime-verified against amfrt64.dll (AMF 1.4.30):
+// Verified against official `amf/public/include/core/Result.h`:
 pub const AMF_OK: AMF_RESULT = 0;
 pub const AMF_ALREADY_INITIALIZED: AMF_RESULT = 12;
 pub const AMF_EOF: AMF_RESULT = 23;
 pub const AMF_REPEAT: AMF_RESULT = 24;
 pub const AMF_INPUT_FULL: AMF_RESULT = 25;
 pub const AMF_RESOLUTION_CHANGED: AMF_RESULT = 26;
+pub const AMF_RESOLUTION_UPDATED: AMF_RESULT = 27;
+pub const AMF_DECODER_NO_FREE_SURFACES: AMF_RESULT = 35;
 pub const AMF_NEED_MORE_INPUT: AMF_RESULT = 44;
 
 pub type AMF_MEMORY_TYPE = i32;
+pub const AMF_MEMORY_UNKNOWN: AMF_MEMORY_TYPE = 0;
 pub const AMF_MEMORY_HOST: AMF_MEMORY_TYPE = 1;
 pub const AMF_MEMORY_DX11: AMF_MEMORY_TYPE = 3;
 
 pub type AMF_SURFACE_FORMAT = i32;
+pub const AMF_SURFACE_UNKNOWN: AMF_SURFACE_FORMAT = 0;
 pub const AMF_SURFACE_NV12: AMF_SURFACE_FORMAT = 1;
 
 pub type AMF_DX_VERSION = i32;
@@ -40,6 +44,34 @@ pub const AMF_VARIANT_BOOL: AMF_VARIANT_TYPE = 1;
 pub const AMF_VARIANT_INT64: AMF_VARIANT_TYPE = 2;
 pub const AMF_VARIANT_SIZE: AMF_VARIANT_TYPE = 5;
 pub const AMF_VARIANT_RATE: AMF_VARIANT_TYPE = 7;
+
+/// Official `amf::AMFGuid` (`Interface.h`), binary-compatible with Win32 `GUID`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AMFGuid {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+/// Official `IID_AMFBuffer` from `amf/public/include/core/Buffer.h`:
+/// `(0xb04b7248, 0xb6f0, 0x4321, 0xb6, 0x91, 0xba, 0xa4, 0x74, 0x0f, 0x9f, 0xcb)`.
+pub const IID_AMF_BUFFER: AMFGuid = AMFGuid {
+    data1: 0xb04b_7248,
+    data2: 0xb6f0,
+    data3: 0x4321,
+    data4: [0xb6, 0x91, 0xba, 0xa4, 0x74, 0x0f, 0x9f, 0xcb],
+};
+
+/// Official `IID_AMFSurface` from `amf/public/include/core/Surface.h`:
+/// `(0x3075dbe3, 0x8718, 0x4cfa, 0x86, 0xfb, 0x21, 0x14, 0xc0, 0xa5, 0xa4, 0x51)`.
+pub const IID_AMF_SURFACE: AMFGuid = AMFGuid {
+    data1: 0x3075_dbe3,
+    data2: 0x8718,
+    data3: 0x4cfa,
+    data4: [0x86, 0xfb, 0x21, 0x14, 0xc0, 0xa5, 0xa4, 0x51],
+};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -73,6 +105,13 @@ pub struct AMFVariantStruct {
 }
 
 impl AMFVariantStruct {
+    pub fn zeroed() -> Self {
+        Self {
+            r#type: 0,
+            value: AMFVariantValue { _pad: [0; 16] },
+        }
+    }
+
     pub fn from_bool(v: bool) -> Self {
         let mut s = Self {
             r#type: AMF_VARIANT_BOOL,
@@ -169,10 +208,10 @@ pub struct AMFComponent {
 pub struct AMFComponentVtbl {
     pub Acquire: unsafe extern "system" fn(*mut AMFComponent) -> i64,             // 0
     pub Release: unsafe extern "system" fn(*mut AMFComponent) -> i64,             // 1
-    pub QueryInterface: *const c_void,                                            // 2
+    pub QueryInterface: unsafe extern "system" fn(*mut AMFComponent, *const AMFGuid, *mut *mut c_void) -> AMF_RESULT, // 2
     pub SetProperty: unsafe extern "system" fn(*mut AMFComponent, *const u16, AMFVariantStruct) -> AMF_RESULT, // 3
     pub GetProperty: unsafe extern "system" fn(*mut AMFComponent, *const u16, *mut AMFVariantStruct) -> AMF_RESULT, // 4
-    pub _pad_5_16: [*const c_void; 12],                                           // 5..=16 (5..12 PropertyStorage + 13..16 PropertyStorageEx on _WIN32)
+    pub _pad_5_16: [*const c_void; 12],                                           // 5..=16
     pub Init: unsafe extern "system" fn(*mut AMFComponent, AMF_SURFACE_FORMAT, i32, i32) -> AMF_RESULT, // 17
     pub ReInit: unsafe extern "system" fn(*mut AMFComponent, i32, i32) -> AMF_RESULT, // 18
     pub Terminate: unsafe extern "system" fn(*mut AMFComponent) -> AMF_RESULT,    // 19
@@ -192,11 +231,16 @@ pub struct AMFData {
 pub struct AMFDataVtbl {
     pub Acquire: unsafe extern "system" fn(*mut AMFData) -> i64,                  // 0
     pub Release: unsafe extern "system" fn(*mut AMFData) -> i64,                  // 1
-    pub QueryInterface: *const c_void,                                            // 2
+    pub QueryInterface: unsafe extern "system" fn(*mut AMFData, *const AMFGuid, *mut *mut c_void) -> AMF_RESULT, // 2
     pub SetProperty: unsafe extern "system" fn(*mut AMFData, *const u16, AMFVariantStruct) -> AMF_RESULT, // 3
-    pub _pad_4_14: [*const c_void; 11],                                           // 4..=14
+    pub GetProperty: unsafe extern "system" fn(*mut AMFData, *const u16, *mut AMFVariantStruct) -> AMF_RESULT, // 4
+    pub _pad_5_12: [*const c_void; 8],                                            // 5..=12
+    pub GetMemoryType: unsafe extern "system" fn(*mut AMFData) -> AMF_MEMORY_TYPE, // 13
+    pub Duplicate: *const c_void,                                                 // 14
     pub Convert: unsafe extern "system" fn(*mut AMFData, AMF_MEMORY_TYPE) -> AMF_RESULT, // 15
-    pub _pad_16_22: [*const c_void; 7],                                           // 16..=22
+    pub _pad_16_18: [*const c_void; 3],                                           // 16..=18
+    pub SetPts: unsafe extern "system" fn(*mut AMFData, i64),                     // 19
+    pub _pad_20_22: [*const c_void; 3],                                           // 20..=22
 }
 
 #[repr(C)]
@@ -208,9 +252,16 @@ pub struct AMFBuffer {
 pub struct AMFBufferVtbl {
     pub Acquire: unsafe extern "system" fn(*mut AMFBuffer) -> i64,                // 0
     pub Release: unsafe extern "system" fn(*mut AMFBuffer) -> i64,                // 1
-    pub _pad_2_14: [*const c_void; 13],                                           // 2..=14
+    pub QueryInterface: unsafe extern "system" fn(*mut AMFBuffer, *const AMFGuid, *mut *mut c_void) -> AMF_RESULT, // 2
+    pub SetProperty: unsafe extern "system" fn(*mut AMFBuffer, *const u16, AMFVariantStruct) -> AMF_RESULT, // 3
+    pub GetProperty: unsafe extern "system" fn(*mut AMFBuffer, *const u16, *mut AMFVariantStruct) -> AMF_RESULT, // 4
+    pub _pad_5_12: [*const c_void; 8],                                            // 5..=12
+    pub GetMemoryType: unsafe extern "system" fn(*mut AMFBuffer) -> AMF_MEMORY_TYPE, // 13
+    pub Duplicate: *const c_void,                                                 // 14
     pub Convert: unsafe extern "system" fn(*mut AMFBuffer, AMF_MEMORY_TYPE) -> AMF_RESULT, // 15
-    pub _pad_16_22: [*const c_void; 7],                                           // 16..=22
+    pub _pad_16_18: [*const c_void; 3],                                           // 16..=18
+    pub SetPts: unsafe extern "system" fn(*mut AMFBuffer, i64),                   // 19
+    pub _pad_20_22: [*const c_void; 3],                                           // 20..=22
     pub SetSize: unsafe extern "system" fn(*mut AMFBuffer, usize) -> AMF_RESULT,  // 23
     pub GetSize: unsafe extern "system" fn(*mut AMFBuffer) -> usize,              // 24
     pub GetNative: unsafe extern "system" fn(*mut AMFBuffer) -> *mut c_void,      // 25
@@ -226,9 +277,12 @@ pub struct AMFSurface {
 pub struct AMFSurfaceVtbl {
     pub Acquire: unsafe extern "system" fn(*mut AMFSurface) -> i64,               // 0
     pub Release: unsafe extern "system" fn(*mut AMFSurface) -> i64,               // 1
-    pub QueryInterface: *const c_void,                                            // 2
+    pub QueryInterface: unsafe extern "system" fn(*mut AMFSurface, *const AMFGuid, *mut *mut c_void) -> AMF_RESULT, // 2
     pub SetProperty: unsafe extern "system" fn(*mut AMFSurface, *const u16, AMFVariantStruct) -> AMF_RESULT, // 3
-    pub _pad_4_14: [*const c_void; 11],                                           // 4..=14
+    pub GetProperty: unsafe extern "system" fn(*mut AMFSurface, *const u16, *mut AMFVariantStruct) -> AMF_RESULT, // 4
+    pub _pad_5_12: [*const c_void; 8],                                            // 5..=12
+    pub GetMemoryType: unsafe extern "system" fn(*mut AMFSurface) -> AMF_MEMORY_TYPE, // 13
+    pub Duplicate: *const c_void,                                                 // 14
     pub Convert: unsafe extern "system" fn(*mut AMFSurface, AMF_MEMORY_TYPE) -> AMF_RESULT, // 15
     pub _pad_16_22: [*const c_void; 7],                                           // 16..=22
     pub GetFormat: unsafe extern "system" fn(*mut AMFSurface) -> AMF_SURFACE_FORMAT, // 23
@@ -246,7 +300,7 @@ pub struct AMFPlane {
 pub struct AMFPlaneVtbl {
     pub Acquire: unsafe extern "system" fn(*mut AMFPlane) -> i64,                 // 0
     pub Release: unsafe extern "system" fn(*mut AMFPlane) -> i64,                 // 1
-    pub QueryInterface: *const c_void,                                            // 2
+    pub QueryInterface: unsafe extern "system" fn(*mut AMFPlane, *const AMFGuid, *mut *mut c_void) -> AMF_RESULT, // 2
     pub GetType: unsafe extern "system" fn(*mut AMFPlane) -> i32,                 // 3
     pub GetNative: unsafe extern "system" fn(*mut AMFPlane) -> *mut c_void,       // 4
     pub GetPixelSizeInBytes: unsafe extern "system" fn(*mut AMFPlane) -> i32,     // 5
@@ -257,6 +311,38 @@ pub struct AMFPlaneVtbl {
     pub GetHPitch: unsafe extern "system" fn(*mut AMFPlane) -> i32,               // 10
     pub GetVPitch: unsafe extern "system" fn(*mut AMFPlane) -> i32,               // 11
     pub IsTiled: unsafe extern "system" fn(*mut AMFPlane) -> u8,                  // 12
+}
+
+/// Safely queries `AMFData*` for `IID_AMFBuffer` via `QueryInterface` and releases `data`.
+/// Never performs an unchecked `data as *mut AMFBuffer` cast across C++ multiple-inheritance bases.
+pub unsafe fn query_amf_buffer_and_release(data: *mut AMFData) -> Option<*mut AMFBuffer> {
+    if data.is_null() {
+        return None;
+    }
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let rc = ((*(*data).pVtbl).QueryInterface)(data, &IID_AMF_BUFFER, &mut raw);
+    let _ = ((*(*data).pVtbl).Release)(data);
+    if rc == AMF_OK && !raw.is_null() {
+        Some(raw as *mut AMFBuffer)
+    } else {
+        None
+    }
+}
+
+/// Safely queries `AMFData*` for `IID_AMFSurface` via `QueryInterface` and releases `data`.
+/// Prevents `0xC0000005` vtable crashes when `AMFData*` points to a non-primary C++ subobject.
+pub unsafe fn query_amf_surface_and_release(data: *mut AMFData) -> Option<*mut AMFSurface> {
+    if data.is_null() {
+        return None;
+    }
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let rc = ((*(*data).pVtbl).QueryInterface)(data, &IID_AMF_SURFACE, &mut raw);
+    let _ = ((*(*data).pVtbl).Release)(data);
+    if rc == AMF_OK && !raw.is_null() {
+        Some(raw as *mut AMFSurface)
+    } else {
+        None
+    }
 }
 
 pub type AmfInitFn = unsafe extern "C" fn(u64, *mut *mut AMFFactory) -> AMF_RESULT;

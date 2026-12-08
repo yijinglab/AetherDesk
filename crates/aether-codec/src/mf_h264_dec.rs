@@ -1,14 +1,19 @@
-//! Hardware H.264 decoding through the Microsoft H.264 decoder MFT with DXVA (D3D11) acceleration.
+//! Hardware H.264 & H.265/HEVC decoding through Microsoft / OEM Media Foundation decoder MFTs
+//! with explicit D3D11VA (`IMFDXGIBuffer` -> `CopySubresourceRegion` staging) acceleration.
 //!
-//! Decodes on the GPU when a D3D11 video device is available and falls back to the MFT's own
-//! multithreaded software path otherwise. Output surfaces are locked read-only via `IMF2DBuffer2`
-//! (`MF2DBuffer_LockFlags_Read`, avoiding any writeback copy on unlock) and returned directly as
-//! semi-planar `NV12` (`Y` + interleaved `UV`) so `wgpu` uploads `R8Unorm` + `Rg8Unorm` textures
-//! without per-pixel CPU deinterleaving.
+//! Why explicit `CopySubresourceRegion` staging is critical on AMD Ryzen APU / Radeon iGPUs:
+//! DXVA D3D11 decoder MFTs emit output frames as slices (`GetSubresourceIndex()`) inside a
+//! `D3D11_BIND_DECODER` `Texture2DArray`. Calling `IMF2DBuffer2::Lock2DSize` directly on that
+//! decoder texture on AMD WDDM drivers either fails to detile VCN DCC memory (returning all-zero
+//! `Y=0, U=0, V=0` bytes -> solid green screen) or maps a single-frame staging buffer smaller than
+//! a pre-allocated 4K texture descriptor (`0xC0000005` out-of-bounds read crash). Copying the exact
+//! subresource slice via `ID3D11DeviceContext::CopySubresourceRegion` into a linear
+//! `D3D11_USAGE_STAGING` NV12 texture forces WDDM to detile and synchronize VCN hardware cleanly.
 
 use crate::{
-    mf_h264::ensure_media_foundation, nv12_layout::plan_nv12_copy, ChromaMode, DecodedYuvPlanes,
-    VideoCodec,
+    mf_h264::ensure_media_foundation,
+    nv12_layout::{is_nv12_zero_poisoned, plan_nv12_copy, plan_nv12_copy_bounded},
+    ChromaMode, DecodedYuvPlanes, VideoCodec,
 };
 use std::{
     mem::ManuallyDrop,
@@ -22,10 +27,13 @@ use windows::{
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0},
             Direct3D11::{
-                D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D,
+                D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+                ID3D11Resource, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
-                D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+                D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
             },
+            Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
         },
         Media::MediaFoundation::{
             ICodecAPI, IMF2DBuffer, IMF2DBuffer2, IMFActivate, IMFDXGIBuffer,
@@ -58,10 +66,33 @@ fn hr_err(context: &str, err: windows::core::Error) -> String {
     format!("{context}: {err}")
 }
 
-/// `(Width, Height)` of the D3D11 surface behind a DXVA output buffer. Querying live per-sample
-/// dimensions avoids stale `cached_surface_height` or stale `1920x1080` `MF_MT_FRAME_SIZE` after
-/// a dynamic upswitch to 2.8K / 4K.
-unsafe fn dxgi_surface_dims(buffer: &IMFMediaBuffer) -> Option<(u32, u32)> {
+struct MfD3d11LockGuard<'a>(Option<&'a ID3D11Multithread>);
+
+impl<'a> MfD3d11LockGuard<'a> {
+    fn acquire(mt: Option<&'a ID3D11Multithread>) -> Self {
+        if let Some(m) = mt {
+            unsafe {
+                m.Enter();
+            }
+        }
+        Self(mt)
+    }
+}
+
+impl Drop for MfD3d11LockGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(m) = self.0 {
+            unsafe {
+                m.Leave();
+            }
+        }
+    }
+}
+
+/// Extracts `(ID3D11Texture2D, subresource_index, D3D11_TEXTURE2D_DESC)` from a DXVA output buffer.
+unsafe fn extract_dxgi_texture_slice(
+    buffer: &IMFMediaBuffer,
+) -> Option<(ID3D11Texture2D, u32, D3D11_TEXTURE2D_DESC)> {
     let dxgi = buffer.cast::<IMFDXGIBuffer>().ok()?;
     let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
     dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw).ok()?;
@@ -69,9 +100,10 @@ unsafe fn dxgi_surface_dims(buffer: &IMFMediaBuffer) -> Option<(u32, u32)> {
         return None;
     }
     let texture = ID3D11Texture2D::from_raw(raw);
+    let subresource = dxgi.GetSubresourceIndex().unwrap_or(0);
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     texture.GetDesc(&mut desc);
-    Some((desc.Width, desc.Height))
+    Some((texture, subresource, desc))
 }
 
 pub struct MfH264Decoder {
@@ -79,8 +111,12 @@ pub struct MfH264Decoder {
     transform: IMFTransform,
     events: Option<IMFMediaEventGenerator>,
     need_input: u32,
-    _device: Option<ID3D11Device>,
+    device: Option<ID3D11Device>,
+    d3d_context: Option<ID3D11DeviceContext>,
+    multithread: Option<ID3D11Multithread>,
     _manager: Option<IMFDXGIDeviceManager>,
+    staging_nv12: Option<(ID3D11Texture2D, u32, u32)>,
+    is_hw_dxva: bool,
     name: String,
     provides_samples: bool,
     output_buffer_size: u32,
@@ -95,7 +131,7 @@ pub struct MfH264Decoder {
 }
 
 // SAFETY: every object here is created after joining the COM multithreaded apartment and is
-// free-threaded (the Microsoft H.264 MFT is registered `Both`, and the D3D11 device has
+// free-threaded (the Microsoft H.264/HEVC MFTs are registered `Both`, and the D3D11 device has
 // multithread protection enabled). The decoder is only ever used by one task at a time.
 unsafe impl Send for MfH264Decoder {}
 
@@ -165,21 +201,30 @@ impl MfH264Decoder {
         Err("registered HEVC decoder MFTs failed to activate".into())
     }
 
-    /// Whether the Microsoft HEVC decoder MFT can be created (requires the HEVC Video Extension
-    /// on some Windows editions). Cached for the process lifetime.
+    /// Whether a genuine DXVA D3D11 hardware HEVC decoder MFT can be created. Cached per process.
     pub fn hevc_available() -> bool {
         static AVAILABLE: OnceLock<bool> = OnceLock::new();
         *AVAILABLE.get_or_init(|| {
-            // Probe on a dedicated thread: `MfH264Decoder::new` calls CoInitializeEx(MTA). If the
-            // caller is the winit main thread, winit's later OleInitialize (drag-and-drop) fails
-            // with RPC_E_CHANGED_MODE and panics, aborting the viewer process.
-            std::thread::spawn(|| Self::new(VideoCodec::Hevc).is_ok())
+            // Probe on a dedicated thread: `CoInitializeEx(MTA)` on winit's main STA thread would
+            // break `OleInitialize` drag-and-drop with `RPC_E_CHANGED_MODE`.
+            std::thread::spawn(|| Self::new_hardware_only(VideoCodec::Hevc).is_ok())
                 .join()
                 .unwrap_or(false)
         })
     }
 
+    /// Opens the Media Foundation decoder requiring genuine D3D11 DXVA hardware acceleration
+    /// (rejecting silent CPU software MFT fallback so hardware tier probing stays truthful).
+    pub fn new_hardware_only(codec: VideoCodec) -> Result<Self, String> {
+        Self::open_internal(codec, true)
+    }
+
+    #[allow(dead_code)]
     pub fn new(codec: VideoCodec) -> Result<Self, String> {
+        Self::open_internal(codec, false)
+    }
+
+    fn open_internal(codec: VideoCodec, require_dxva_hw: bool) -> Result<Self, String> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             ensure_media_foundation()?;
@@ -192,8 +237,6 @@ impl MfH264Decoder {
                 match CoCreateInstance(clsid, None, CLSCTX_INPROC_SERVER) {
                     Ok(t) => (t, None, None),
                     Err(ms_err) if codec == VideoCodec::Hevc => {
-                        // Fallback when Microsoft Store "HEVC Video Extensions" is not installed:
-                        // probe any OEM/GPU-registered hardware HEVC decoder MFT (e.g. Intel QSV).
                         let (t, act, fname) = Self::open_fallback_hevc_decoder().map_err(|fb_err| {
                             format!(
                                 "{}; fallback MFT: {fb_err}",
@@ -230,22 +273,37 @@ impl MfH264Decoder {
                 let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
             }
 
-            // DXVA: hand the MFT a D3D11 video device. Without it the MFT decodes in software.
+            // DXVA: hand the MFT a D3D11 video device + immediate context for subresource staging.
             let mut device = None;
+            let mut d3d_context = None;
+            let mut multithread = None;
             let mut manager = None;
             if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0 {
-                if let Ok((dev, mgr)) = Self::create_dxva_manager() {
+                if let Ok((dev, ctx, mt, mgr)) = Self::create_dxva_manager() {
                     if transform
                         .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)
                         .is_ok()
                     {
                         device = Some(dev);
+                        d3d_context = Some(ctx);
+                        multithread = mt;
                         manager = Some(mgr);
                     }
                 }
             }
+            let is_hw_dxva = manager.is_some();
+            if require_dxva_hw && !is_hw_dxva {
+                if let Some(ref act) = activate {
+                    let _ = act.ShutdownObject();
+                }
+                return Err(format!(
+                    "Media Foundation {} MFT lacks D3D11 DXVA hardware acceleration",
+                    codec.label()
+                ));
+            }
+
             let base_label = oem_name.unwrap_or_else(|| format!("Microsoft {} decoder", codec.label()));
-            let name = if manager.is_some() {
+            let name = if is_hw_dxva {
                 format!("{base_label} (DXVA NV12)")
             } else {
                 format!("{base_label} (NV12 software)")
@@ -268,9 +326,6 @@ impl MfH264Decoder {
                 in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
             let mut used_size_placeholder = false;
             if let Err(first_err) = transform.SetInputType(0, &in_type, 0) {
-                // OEM hardware decoder MFTs (e.g. Intel Hardware H265 Decoder MFT) require an
-                // initial non-zero MF_MT_FRAME_SIZE before dynamic stream-change negotiation.
-                // Prefer 4K (3840x2160) first so OEM DXVA pools never cap max resolution at 1080p!
                 let _ = in_type.SetUINT64(&MF_MT_FRAME_SIZE, (3840u64 << 32) | 2160u64);
                 if transform.SetInputType(0, &in_type, 0).is_err() {
                     let _ = in_type.SetUINT64(&MF_MT_FRAME_SIZE, (1920u64 << 32) | 1080u64);
@@ -286,8 +341,12 @@ impl MfH264Decoder {
                 transform,
                 events,
                 need_input: 0,
-                _device: device,
+                device,
+                d3d_context,
+                multithread,
                 _manager: manager,
+                staging_nv12: None,
+                is_hw_dxva,
                 name,
                 provides_samples: false,
                 output_buffer_size: 0,
@@ -301,7 +360,6 @@ impl MfH264Decoder {
             };
             dec.select_nv12_output()?;
             if dec.initial_coded_placeholder {
-                // Do not treat the dummy pre-stream SetInputType placeholder as a real SPS bound.
                 dec.coded = (0, 0);
             }
             dec.transform
@@ -314,8 +372,17 @@ impl MfH264Decoder {
         }
     }
 
-    unsafe fn create_dxva_manager() -> Result<(ID3D11Device, IMFDXGIDeviceManager), String> {
+    unsafe fn create_dxva_manager() -> Result<
+        (
+            ID3D11Device,
+            ID3D11DeviceContext,
+            Option<ID3D11Multithread>,
+            IMFDXGIDeviceManager,
+        ),
+        String,
+    > {
         let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
         D3D11CreateDevice(
             None,
             D3D_DRIVER_TYPE_HARDWARE,
@@ -327,11 +394,13 @@ impl MfH264Decoder {
             D3D11_SDK_VERSION,
             Some(&mut device),
             None,
-            None,
+            Some(&mut context),
         )
         .map_err(|e| hr_err("D3D11CreateDevice (video)", e))?;
         let device = device.ok_or("D3D11 device is None")?;
-        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+        let context = context.ok_or("D3D11 immediate context is None")?;
+        let multithread = device.cast::<ID3D11Multithread>().ok();
+        if let Some(ref mt) = multithread {
             let _ = mt.SetMultithreadProtected(BOOL(1));
         }
 
@@ -343,11 +412,16 @@ impl MfH264Decoder {
         manager
             .ResetDevice(&device, token)
             .map_err(|e| hr_err("ResetDevice", e))?;
-        Ok((device, manager))
+        Ok((device, context, multithread, manager))
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    #[allow(dead_code)]
+    pub fn is_hardware(&self) -> bool {
+        self.is_hw_dxva
     }
 
     /// Picks NV12 among the decoder's output types and refreshes the output buffer requirements.
@@ -385,6 +459,7 @@ impl MfH264Decoder {
     }
 
     /// Decodes one Annex-B access unit into dual-plane `NV12` (`y_plane` + interleaved `u_plane`).
+    #[allow(dead_code)]
     pub fn decode(
         &mut self,
         annexb: &[u8],
@@ -468,7 +543,6 @@ impl MfH264Decoder {
             self.stream_changed = false;
             self.pump_async_events(width, height, bt709, &mut recycle, &mut latest)?;
             if self.stream_changed {
-                // Give DXVA 45 ms to allocate new >1080p/4K NV12 surfaces and emit the IDR frame.
                 deadline_out = Instant::now() + Duration::from_millis(45);
             }
             if latest.is_some() || Instant::now() >= deadline_out {
@@ -565,8 +639,6 @@ impl MfH264Decoder {
             Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                 self.select_nv12_output()?;
                 self.stream_changed = true;
-                // Return without calling ProcessOutput recursively so Async MFTs never fail with
-                // E_UNEXPECTED (0x8000FFFF); sync callers loop in `drain_outputs`.
                 Ok(true)
             }
             Err(err) => Err(hr_err("ProcessOutput", err)),
@@ -575,7 +647,9 @@ impl MfH264Decoder {
 
     unsafe fn make_input_sample(&mut self, data: &[u8]) -> Result<IMFSample, String> {
         let len = u32::try_from(data.len()).map_err(|_| "packet too large".to_string())?;
-        let need = len.max(1);
+        // Pad allocated buffer by 64 zeroed bytes (`AV_INPUT_BUFFER_PADDING_SIZE`) so hardware
+        // VCN/DXVA bitstream prefetchers never fault across a page boundary.
+        let need = len.saturating_add(64).max(64);
         let slot_idx = self.input_cursor % self.input_ring.len();
         self.input_cursor = self.input_cursor.wrapping_add(1);
         let need_alloc = match self.input_ring[slot_idx] {
@@ -601,6 +675,7 @@ impl MfH264Decoder {
         if !data.is_empty() {
             std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
         }
+        std::ptr::write_bytes(ptr.add(data.len()), 0, 64);
         let _ = buffer.Unlock();
         buffer
             .SetCurrentLength(len)
@@ -610,7 +685,6 @@ impl MfH264Decoder {
         Ok(sample.clone())
     }
 
-    /// Pulls every ready output picture on a synchronous decoder MFT and returns the newest one.
     unsafe fn drain_outputs(
         &mut self,
         width: u32,
@@ -627,6 +701,147 @@ impl MfH264Decoder {
         Ok(latest)
     }
 
+    /// Reads an `IMFDXGIBuffer` decoder `Texture2DArray` slice (`GetSubresourceIndex()`) by copying
+    /// it via GPU `CopySubresourceRegion` into a linear `D3D11_USAGE_STAGING` NV12 texture.
+    /// Eliminates AMD Ryzen APU `Lock2DSize` all-zero green screens and `buf_len` OOB crashes.
+    unsafe fn try_read_dxgi_subresource_staged(
+        &mut self,
+        buffer: &IMFMediaBuffer,
+        width: u32,
+        height: u32,
+        bt709: bool,
+        recycle: Option<DecodedYuvPlanes>,
+    ) -> Option<Result<DecodedYuvPlanes, String>> {
+        let device = self.device.as_ref()?.clone();
+        let ctx = self.d3d_context.as_ref()?.clone();
+        let (src_tex, subresource, desc) = extract_dxgi_texture_slice(buffer)?;
+        if desc.Format != DXGI_FORMAT_NV12 || desc.Width < 2 || desc.Height < 2 {
+            return None;
+        }
+        if subresource >= desc.ArraySize.max(1) {
+            return Some(Err(format!(
+                "DXVA subresource index {subresource} out of bounds (ArraySize={})",
+                desc.ArraySize
+            )));
+        }
+        if (width >= 2 && desc.Width + 32 < width) || (height >= 2 && desc.Height + 32 < height) {
+            return Some(Err(format!(
+                "stale DXVA surface {}x{} for stream {width}x{height}",
+                desc.Width, desc.Height
+            )));
+        }
+
+        let need_staging = !matches!(
+            self.staging_nv12,
+            Some((_, sw, sh)) if sw == desc.Width && sh == desc.Height
+        );
+        let _lock = MfD3d11LockGuard::acquire(self.multithread.as_ref());
+        if need_staging {
+            self.staging_nv12 = None;
+            let st_desc = D3D11_TEXTURE2D_DESC {
+                Width: desc.Width,
+                Height: desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            if let Err(e) = device.CreateTexture2D(&st_desc, None, Some(&mut tex)) {
+                tracing::debug!("DXVA NV12 staging CreateTexture2D failed ({e}); falling back to Lock2D");
+                return None;
+            }
+            self.staging_nv12 = tex.map(|t| (t, desc.Width, desc.Height));
+        }
+        let (staging_tex, st_w, st_h) = self.staging_nv12.as_ref()?;
+        let dst_res: ID3D11Resource = match staging_tex.cast() {
+            Ok(r) => r,
+            Err(_) => return None,
+        };
+        let src_res: ID3D11Resource = match src_tex.cast() {
+            Ok(r) => r,
+            Err(_) => return None,
+        };
+        ctx.CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, subresource, None);
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        if let Err(e) = ctx.Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) {
+            tracing::debug!("DXVA NV12 staging Map failed ({e}); falling back to Lock2D");
+            return None;
+        }
+        if mapped.pData.is_null() || mapped.RowPitch == 0 {
+            ctx.Unmap(&dst_res, 0);
+            return None;
+        }
+
+        let effective_coded = (
+            if self.coded.0 > 0 { self.coded.0.min(*st_w) } else { *st_w },
+            if self.coded.1 > 0 { self.coded.1.min(*st_h) } else { *st_h },
+        );
+        let pitch = mapped.RowPitch as usize;
+        let plan = match plan_nv12_copy((width, height), effective_coded, pitch, *st_h as usize) {
+            Ok(p) => p,
+            Err(err) => {
+                ctx.Unmap(&dst_res, 0);
+                return Some(Err(err));
+            }
+        };
+
+        let (w, h, uv_base, total_needed) = (plan.width, plan.height, plan.uv_base, plan.total);
+        let ch = h / 2;
+        let src = std::slice::from_raw_parts(mapped.pData as *const u8, total_needed);
+        let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
+            width: 0,
+            height: 0,
+            chroma: ChromaMode::Nv12,
+            bt709,
+            y_plane: Vec::new(),
+            u_plane: Vec::new(),
+            v_plane: Vec::new(),
+        });
+        out.y_plane.resize(w * h, 0);
+        if pitch == w {
+            out.y_plane.copy_from_slice(&src[..w * h]);
+        } else {
+            for row in 0..h {
+                out.y_plane[row * w..(row + 1) * w]
+                    .copy_from_slice(&src[row * pitch..row * pitch + w]);
+            }
+        }
+        out.u_plane.resize(w * ch, 0);
+        if pitch == w {
+            out.u_plane.copy_from_slice(&src[uv_base..uv_base + w * ch]);
+        } else {
+            for row in 0..ch {
+                let row_start = uv_base + row * pitch;
+                out.u_plane[row * w..(row + 1) * w]
+                    .copy_from_slice(&src[row_start..row_start + w]);
+            }
+        }
+        ctx.Unmap(&dst_res, 0);
+
+        if is_nv12_zero_poisoned(&out.y_plane, &out.u_plane, w, h) {
+            return Some(Err(format!(
+                "DXVA {} surface {}x{} returned poisoned all-zero YUV (driver green-screen guard)",
+                self.name, w, h
+            )));
+        }
+
+        out.width = w as u32;
+        out.height = h as u32;
+        out.chroma = ChromaMode::Nv12;
+        out.bt709 = bt709;
+        out.v_plane.clear();
+        Some(Ok(out))
+    }
+
     /// Copies a decoded NV12 surface (cropped to `width x height`) directly into dual-plane `NV12`
     /// (`y_plane` + interleaved `UV` in `u_plane`) without CPU chroma deinterleaving.
     unsafe fn read_nv12_picture(
@@ -635,38 +850,66 @@ impl MfH264Decoder {
         width: u32,
         height: u32,
         bt709: bool,
-        recycle: Option<DecodedYuvPlanes>,
+        mut recycle: Option<DecodedYuvPlanes>,
     ) -> Result<DecodedYuvPlanes, String> {
         let buffer = sample
             .GetBufferByIndex(0)
             .map_err(|e| hr_err("GetBufferByIndex", e))?;
-        // Size of the picture the decoder actually produced. The packet header carries the size the
-        // Host *announced*, and the two differ for the output that is still in flight when the
-        // stream is resized: the decoder then hands back a picture of the previous size while the
-        // header already names the new one. Trusting the header there read past the surface
-        // (`range end index .. out of range`), so the decoder-reported size always wins.
+
+        // Primary hardware DXVA path: explicit subresource staging copy (detiles AMD VCN cleanly).
+        if self.is_hw_dxva {
+            if let Some(res) =
+                self.try_read_dxgi_subresource_staged(&buffer, width, height, bt709, recycle.take())
+            {
+                return res;
+            }
+        }
+
         let coded_w = if self.coded.0 > 0 { self.coded.0 } else { width };
         let coded_h = if self.coded.1 > 0 { self.coded.1 } else { height };
 
-        // Prefer IMF2DBuffer2::Lock2DSize(Read) so Unlock2D never writes CPU memory back to VRAM.
         let mut base: *mut u8 = std::ptr::null_mut();
         let mut pitch = 0i32;
+        let mut mapped_2d_len: Option<usize> = None;
         let two_d2 = buffer.cast::<IMF2DBuffer2>().ok();
         let two_d = buffer.cast::<IMF2DBuffer>().ok();
         let locked_2d = if let Some(ref b2d2) = two_d2 {
             let mut buf_start: *mut u8 = std::ptr::null_mut();
             let mut buf_len = 0u32;
-            b2d2.Lock2DSize(
-                MF2DBuffer_LockFlags_Read,
-                &mut base,
-                &mut pitch,
-                &mut buf_start,
-                &mut buf_len,
-            )
-            .is_ok()
-                && pitch > 0
+            let ok = b2d2
+                .Lock2DSize(
+                    MF2DBuffer_LockFlags_Read,
+                    &mut base,
+                    &mut pitch,
+                    &mut buf_start,
+                    &mut buf_len,
+                )
+                .is_ok();
+            if ok && (pitch <= 0 || base.is_null()) {
+                let _ = b2d2.Unlock2D();
+                false
+            } else if ok {
+                // Respect any positive offset between `buf_start` and `base` when computing remaining bytes.
+                let rem = if !buf_start.is_null() && (base as usize) >= (buf_start as usize) {
+                    (buf_len as usize).saturating_sub((base as usize) - (buf_start as usize))
+                } else {
+                    buf_len as usize
+                };
+                if rem > 0 {
+                    mapped_2d_len = Some(rem);
+                }
+                true
+            } else {
+                false
+            }
         } else if let Some(ref b2d) = two_d {
-            b2d.Lock2D(&mut base, &mut pitch).is_ok() && pitch > 0
+            let ok = b2d.Lock2D(&mut base, &mut pitch).is_ok();
+            if ok && (pitch <= 0 || base.is_null()) {
+                let _ = b2d.Unlock2D();
+                false
+            } else {
+                ok
+            }
         } else {
             false
         };
@@ -676,6 +919,10 @@ impl MfH264Decoder {
             buffer
                 .Lock(&mut base, None, Some(&mut contiguous_len as *mut u32))
                 .map_err(|e| hr_err("output Lock", e))?;
+            if base.is_null() {
+                let _ = buffer.Unlock();
+                return Err("output Lock returned null pointer".into());
+            }
             pitch = coded_w as i32;
         }
         let unlock = || {
@@ -692,12 +939,11 @@ impl MfH264Decoder {
 
         let pitch = pitch as usize;
         let live_dxgi_dims = if locked_2d {
-            dxgi_surface_dims(&buffer)
+            extract_dxgi_texture_slice(&buffer).map(|(_, _, d)| (d.Width, d.Height))
         } else {
             None
         };
         if let Some((tex_w, tex_h)) = live_dxgi_dims {
-            // Reject stale pre-resize surfaces smaller than the active >1080p stream.
             if (width >= 2 && tex_w + 32 < width) || (height >= 2 && tex_h + 32 < height) {
                 unlock();
                 return Err(format!(
@@ -710,23 +956,19 @@ impl MfH264Decoder {
             _ => self.coded,
         };
         let surface_rows = live_dxgi_dims.map_or(coded_h, |(_, th)| th) as usize;
-        // Every byte range read below must lie inside the mapped surface (bounds are unit-tested in
-        // `nv12_layout`); a mismatch becomes a decode error, which makes the viewer ask for a
-        // keyframe, instead of a panic that ends the session.
-        let plan = match plan_nv12_copy((width, height), effective_coded, pitch, surface_rows) {
-            Ok(plan) => plan,
-            Err(err) => {
-                unlock();
-                return Err(err);
-            }
+        let bound_len = if locked_2d {
+            mapped_2d_len
+        } else {
+            Some(contiguous_len as usize)
         };
-        if !locked_2d && (contiguous_len as usize) < plan.total {
-            unlock();
-            return Err(format!(
-                "decoded buffer too small ({contiguous_len} < {})",
-                plan.total
-            ));
-        }
+        let plan =
+            match plan_nv12_copy_bounded((width, height), effective_coded, pitch, surface_rows, bound_len) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    unlock();
+                    return Err(err);
+                }
+            };
         let (w, h, uv_base, total_needed) = (plan.width, plan.height, plan.uv_base, plan.total);
         let ch = h / 2;
         let src = std::slice::from_raw_parts(base, total_needed);
@@ -749,7 +991,6 @@ impl MfH264Decoder {
             }
         }
 
-        // Interleaved UV rows: `(h / 2)` lines, each `w` bytes (`(w / 2)` `[U, V]` pairs).
         out.u_plane.resize(w * ch, 0);
         if pitch == w {
             out.u_plane.copy_from_slice(&src[uv_base..uv_base + w * ch]);
@@ -761,6 +1002,13 @@ impl MfH264Decoder {
             }
         }
         unlock();
+
+        if is_nv12_zero_poisoned(&out.y_plane, &out.u_plane, w, h) {
+            return Err(format!(
+                "{} output {}x{} returned poisoned all-zero YUV (driver green-screen guard)",
+                self.name, w, h
+            ));
+        }
 
         out.width = w as u32;
         out.height = h as u32;

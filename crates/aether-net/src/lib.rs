@@ -8,7 +8,7 @@ use aether_crypto::{
 use aether_proto::{
     normalize_short_code, sanitize_filename, AudioDatagram, ControlMessage, CursorPosDatagram,
     FileTransferFrame, InputEvent, RemoteDirEntry, SequencedInputFrame, SignedNodeLease,
-    AETHER_ALPN, CAP_DEFAULT_INTERACTIVE, CAP_TRUSTED_AUTH, FILE_CHUNK_BYTES,
+    AETHER_ALPN, CAP_CODEC_NEGOTIATION, CAP_DEFAULT_INTERACTIVE, CAP_TRUSTED_AUTH, FILE_CHUNK_BYTES,
     MAX_FILE_TRANSFER_BYTES, PACKET_TYPE_AUDIO, PACKET_TYPE_CURSOR_POS, PACKET_TYPE_URGENT_INPUT,
     PACKET_TYPE_VIDEO, PROTOCOL_VERSION, SEQUENCED_INPUT_STREAM_MAGIC,
 };
@@ -1564,7 +1564,7 @@ impl AetherNode {
                 protocol_version: PROTOCOL_VERSION,
                 viewer_endpoint_id: self.identity.public_bytes(),
                 short_code: normalized_code.clone(),
-                requested_caps: requested_caps | CAP_TRUSTED_AUTH,
+                requested_caps: requested_caps | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION,
             },
         )
         .await?;
@@ -1872,7 +1872,7 @@ impl AetherNode {
 
         match host_pake.verify_viewer_response(&pake_msg_a, &client_confirm_mac) {
             Ok((server_confirm_mac, _audit_key)) => {
-                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH);
+                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -1942,7 +1942,7 @@ impl AetherNode {
             &signature,
         ) {
             Ok(()) => {
-                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH);
+                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -2038,7 +2038,7 @@ impl AetherNode {
             _ => None,
         };
         if let Some(server_confirm_mac) = server_confirm_mac {
-            let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH);
+            let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION);
             write_control_msg(
                 &mut ctrl_tx,
                 &ControlMessage::AuthResult {

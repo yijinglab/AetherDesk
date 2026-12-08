@@ -1,7 +1,8 @@
 use aether_audio::ViewerAudioHandle;
 use aether_codec::{
-    is_keyframe_packet, CodecPreference, ScreenDecoder, StreamPlan, StreamResolution,
-    MAX_STREAM_DIMS,
+    clamp_max_dims_for_tier, is_hardware_decoding_allowed, is_keyframe_packet, packet_video_codec,
+    CodecError, CodecNegotiator, CodecPreference, CodecTier, ScreenDecoder, StreamPlan,
+    StreamResolution, TierDegradeTransition, MAX_STREAM_DIMS,
 };
 use aether_crypto::DeviceIdentity;
 use aether_input::ClipboardBridge;
@@ -9,7 +10,7 @@ use aether_media::FrameReassembler;
 use aether_net::{AetherNode, DualPathInputSender, IncomingDatagram, QuicConnection, ViewerSession};
 use aether_proto::{
     summarize_target_label, ControlMessage, InputEvent, CAP_AUDIO_STREAM, CAP_CLIPBOARD_SYNC,
-    CAP_DEFAULT_INTERACTIVE, CAP_FILE_TRANSFER,
+    CAP_CODEC_NEGOTIATION, CAP_DEFAULT_INTERACTIVE, CAP_FILE_TRANSFER,
 };
 use aether_render::{
     build_viewport_loop, run_viewport_blocking, DisplayScaleMode, FastMoveSlot, LatestFrameQueue,
@@ -98,17 +99,32 @@ struct RuntimeToolbarPrefs {
     fluid_motion: AtomicBool,
     vdd_dims: Mutex<(u32, u32)>,
     vdd_dpi: std::sync::atomic::AtomicU16,
+    codec_tier: AtomicU8,
+    codec_degrade_badge: Mutex<Option<String>>,
 }
 
 impl RuntimeToolbarPrefs {
-    fn new(fps: u8, yuv444: bool, fluid_motion: bool, init_vdd_dims: (u32, u32)) -> Self {
+    fn new(
+        fps: u8,
+        yuv444: bool,
+        fluid_motion: bool,
+        init_vdd_dims: (u32, u32),
+        init_tier: CodecTier,
+        init_badge: Option<String>,
+    ) -> Self {
         Self {
             fps: AtomicU8::new(fps),
             yuv444: AtomicBool::new(yuv444),
             fluid_motion: AtomicBool::new(fluid_motion),
             vdd_dims: Mutex::new(init_vdd_dims),
             vdd_dpi: std::sync::atomic::AtomicU16::new(200),
+            codec_tier: AtomicU8::new(init_tier.to_u8()),
+            codec_degrade_badge: Mutex::new(init_badge),
         }
+    }
+
+    fn active_tier(&self) -> CodecTier {
+        CodecTier::from_u8(self.codec_tier.load(Ordering::Relaxed))
     }
 
     fn degrade_mode(&self) -> u8 {
@@ -122,6 +138,25 @@ impl RuntimeToolbarPrefs {
     }
 }
 
+/// Computes a tier-clamped [`StreamPlan`]: when running on Tier-2 `OpenH264Software`, stream
+/// output dimensions are automatically capped to `<= 1920x1080` (preserving aspect ratio without
+/// shrinking the Host's physical or virtual desktop) for responsive 30-60 FPS CPU encoding.
+fn plan_for_tier(
+    res: StreamResolution,
+    host: (u32, u32),
+    window: Option<(u32, u32)>,
+    fps: u8,
+    tier: CodecTier,
+) -> StreamPlan {
+    let mut plan = res.plan(host, window, fps);
+    if tier.clamps_to_1080p() {
+        plan.max_output = clamp_max_dims_for_tier(plan.max_output.0, plan.max_output.1, tier);
+        plan.output = clamp_max_dims_for_tier(plan.output.0, plan.output.1, tier);
+        plan.bitrate_kbps = plan.bitrate_kbps.min(18_000);
+    }
+    plan
+}
+
 fn summarize_codec_short(enc_raw: &str, dec_raw: &str, yuv444: bool, hevc: bool) -> String {
     let enc_u = enc_raw.to_ascii_uppercase();
     let vendor = if enc_u.contains("NVENC") || enc_u.contains("NVIDIA") {
@@ -132,6 +167,8 @@ fn summarize_codec_short(enc_raw: &str, dec_raw: &str, yuv444: bool, hevc: bool)
         "oneVPL"
     } else if enc_u.contains("MF") || enc_u.contains("D3D11") {
         "D3D11"
+    } else if enc_u.contains("OPENH264") {
+        "OpenH264"
     } else if !enc_raw.is_empty() {
         "软编"
     } else {
@@ -145,7 +182,16 @@ fn summarize_codec_short(enc_raw: &str, dec_raw: &str, yuv444: bool, hevc: bool)
         "H.264"
     };
     let dec_u = dec_raw.to_ascii_uppercase();
-    let dec_tag = if dec_u.contains("D3D11") || dec_u.contains("DXVA") || dec_u.contains("HW") || dec_u.contains("NVDEC") {
+    let dec_tag = if dec_u.contains("D3D11")
+        || dec_u.contains("DXVA")
+        || dec_u.contains("HW")
+        || dec_u.contains("NVDEC")
+        || dec_u.contains("AMF")
+        || dec_u.contains("VPL")
+        || dec_u.contains("UVD")
+        || dec_u.contains("VCN")
+        || dec_u.contains("QSV")
+    {
         "硬解"
     } else if !dec_raw.is_empty() {
         "软解"
@@ -316,10 +362,15 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     };
     let plan_fps = if fps == 0 { 60 } else { fps };
     let fluid_motion = config.fluid_motion;
-    let (hevc, codec_note) = config.codec.resolve_hevc();
-    if let Some(note) = codec_note {
+    let (init_negotiator, codec_note) = CodecNegotiator::from_capabilities(
+        config.codec,
+        ScreenDecoder::hevc_available(),
+        is_hardware_decoding_allowed(),
+    );
+    if let Some(ref note) = codec_note {
         tracing::warn!("{note}");
     }
+    let shared_negotiator = Arc::new(Mutex::new(init_negotiator));
 
     let (event_loop, proxy) = build_viewport_loop()?;
 
@@ -351,10 +402,34 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         let mut s = node
             .connect_viewer_with_caps(&config.target, &config.passcode, requested_caps)
             .await?;
-        let plan = config
-            .resolution
-            .plan((s.desktop_width, s.desktop_height), None, plan_fps);
-        for msg in stream_control_messages_with_policy(plan, fps, bitrate_mbps, config.yuv444, hevc, fluid_motion) {
+        let start_tier = shared_negotiator.lock().active_tier();
+        let plan = plan_for_tier(
+            config.resolution,
+            (s.desktop_width, s.desktop_height),
+            None,
+            plan_fps,
+            start_tier,
+        );
+        if (s.granted_caps & CAP_CODEC_NEGOTIATION) != 0 && start_tier > CodecTier::HevcHardware {
+            s.send_control(&ControlMessage::RequestCodecTier {
+                tier: start_tier.to_u8(),
+                reason: format!("viewer startup tier {}", start_tier.short_label()),
+            })
+            .await?;
+        }
+        for msg in stream_control_messages_with_policy(
+            plan,
+            fps,
+            bitrate_mbps,
+            config.yuv444,
+            start_tier.uses_hevc(),
+            fluid_motion,
+        ) {
+            if start_tier.clamps_to_1080p()
+                && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. })
+            {
+                continue;
+            }
             s.send_control(&msg).await?;
         }
         let mon_total = s.monitor_count.max(1);
@@ -388,7 +463,8 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     let proxy_net = proxy.clone();
     let latest_net = latest_frame.clone();
     let fast_net = fast_move.clone();
-    let initial_note = codec_note.map(str::to_string);
+    let initial_note = codec_note;
+    let neg_net = shared_negotiator.clone();
     let net_handle = rt.spawn(async move {
         let mut cur_res = config.resolution;
         let mut cur_scale = config.scale;
@@ -429,9 +505,36 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                     let mut s = node
                         .connect_viewer_with_caps(&config.target, &config.passcode, requested_caps)
                         .await?;
-                    let plan = cur_res.plan((s.desktop_width, s.desktop_height), None, plan_fps);
-                    for msg in stream_control_messages_with_policy(plan, fps, bitrate_mbps, config.yuv444, hevc, fluid_motion)
+                    let cur_tier = neg_net.lock().active_tier();
+                    let plan = plan_for_tier(
+                        cur_res,
+                        (s.desktop_width, s.desktop_height),
+                        None,
+                        plan_fps,
+                        cur_tier,
+                    );
+                    if (s.granted_caps & CAP_CODEC_NEGOTIATION) != 0
+                        && cur_tier > CodecTier::HevcHardware
                     {
+                        s.send_control(&ControlMessage::RequestCodecTier {
+                            tier: cur_tier.to_u8(),
+                            reason: format!("viewer reconnect tier {}", cur_tier.short_label()),
+                        })
+                        .await?;
+                    }
+                    for msg in stream_control_messages_with_policy(
+                        plan,
+                        fps,
+                        bitrate_mbps,
+                        config.yuv444,
+                        cur_tier.uses_hevc(),
+                        fluid_motion,
+                    ) {
+                        if cur_tier.clamps_to_1080p()
+                            && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. })
+                        {
+                            continue;
+                        }
                         s.send_control(&msg).await?;
                     }
                     let mon_total = s.monitor_count.max(1);
@@ -469,7 +572,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                     resolution: cur_res,
                     initial_scale: cur_scale,
                     yuv444: config.yuv444,
-                    hevc,
+                    negotiator: neg_net.clone(),
                     audio_enabled: config.audio_enabled,
                     start_monitor: cur_monitor,
                     initial_note: if attempt == 0 {
@@ -586,7 +689,7 @@ struct ViewerStreamConfig {
     resolution: StreamResolution,
     initial_scale: DisplayScaleMode,
     yuv444: bool,
-    hevc: bool,
+    negotiator: Arc<Mutex<CodecNegotiator>>,
     audio_enabled: bool,
     start_monitor: u8,
     initial_note: Option<String>,
@@ -746,7 +849,6 @@ async fn handle_viewport_action(
     scale_mode: &Arc<Mutex<DisplayScaleMode>>,
     topology: &Arc<SharedDisplayTopology>,
     prefs: &Arc<RuntimeToolbarPrefs>,
-    hevc: bool,
     bitrate_mbps: u32,
     last: &mut StreamPlan,
     last_window: Option<(u32, u32)>,
@@ -761,6 +863,8 @@ async fn handle_viewport_action(
     let fps = prefs.fps.load(Ordering::Relaxed);
     let yuv444 = prefs.yuv444.load(Ordering::Relaxed);
     let fluid_motion = prefs.fluid_motion.load(Ordering::Relaxed);
+    let cur_tier = prefs.active_tier();
+    let hevc = cur_tier.uses_hevc();
     let plan_fps = if fps == 0 { 60 } else { fps };
     let sync_toolbar = |res: StreamResolution, scale: DisplayScaleMode, mon: u8, muted: bool| {
         emit_full_toolbar_state(proxy, res, scale, topology, mon, prefs, muted);
@@ -778,25 +882,43 @@ async fn handle_viewport_action(
         let cur_plan_fps = if cur_fps == 0 { 60 } else { cur_fps };
         let cur_yuv = prefs.yuv444.load(Ordering::Relaxed);
         let cur_fluid = prefs.fluid_motion.load(Ordering::Relaxed);
-        let plan = next_res.plan(host, last_window, cur_plan_fps);
+        let tier_now = prefs.active_tier();
+        let unclamped_plan = next_res.plan(host, last_window, cur_plan_fps);
+        let plan = plan_for_tier(next_res, host, last_window, cur_plan_fps, tier_now);
         *last = plan;
+        if is_owned_vdd
+            && unclamped_plan.max_output.0 < 65_535
+            && unclamped_plan.max_output.1 < 65_535
+        {
+            *prefs.vdd_dims.lock() = (unclamped_plan.max_output.0, unclamped_plan.max_output.1);
+            if tier_now.clamps_to_1080p()
+                && out
+                    .send(ControlMessage::SetVirtualDisplayMode {
+                        width: unclamped_plan.max_output.0,
+                        height: unclamped_plan.max_output.1,
+                        refresh_hz: u16::from(cur_plan_fps.max(60)),
+                    })
+                    .is_err()
+            {
+                return false;
+            }
+        }
         for msg in stream_control_messages_with_policy(
             plan,
             cur_fps,
             bitrate_mbps,
             cur_yuv,
-            hevc,
+            tier_now.uses_hevc(),
             cur_fluid,
         ) {
-            if !is_owned_vdd && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. }) {
+            if (!is_owned_vdd || tier_now.clamps_to_1080p())
+                && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. })
+            {
                 continue;
             }
             if out.send(msg).is_err() {
                 return false;
             }
-        }
-        if is_owned_vdd && plan.max_output.0 < 65_535 && plan.max_output.1 < 65_535 {
-            *prefs.vdd_dims.lock() = (plan.max_output.0, plan.max_output.1);
         }
         let req_max = next_res.max_output(last_window.unwrap_or(host));
         let note = if !is_owned_vdd
@@ -853,7 +975,7 @@ async fn handle_viewport_action(
             let host = *topology.effective_host_dims.lock();
             let is_owned_vdd = topology.active_is_owned_vdd.load(Ordering::Relaxed);
             let next_plan_fps = if new_fps == 0 { 60 } else { new_fps };
-            let plan = cur_res.plan(host, last_window, next_plan_fps);
+            let plan = plan_for_tier(cur_res, host, last_window, next_plan_fps, cur_tier);
             *last = plan;
             for msg in stream_control_messages_with_policy(
                 plan,
@@ -863,7 +985,9 @@ async fn handle_viewport_action(
                 hevc,
                 fluid_motion,
             ) {
-                if !is_owned_vdd && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. }) {
+                if (!is_owned_vdd || cur_tier.clamps_to_1080p())
+                    && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. })
+                {
                     continue;
                 }
                 if out.send(msg).is_err() {
@@ -895,7 +1019,11 @@ async fn handle_viewport_action(
             let cur_res = *resolution.lock();
             let host = *topology.effective_host_dims.lock();
             let is_owned_vdd = topology.active_is_owned_vdd.load(Ordering::Relaxed);
-            let plan = cur_res.plan(host, last_window, plan_fps);
+            let plan = if new_yuv {
+                cur_res.plan(host, last_window, plan_fps)
+            } else {
+                plan_for_tier(cur_res, host, last_window, plan_fps, cur_tier)
+            };
             *last = plan;
             for msg in stream_control_messages_with_policy(
                 plan,
@@ -905,7 +1033,9 @@ async fn handle_viewport_action(
                 hevc,
                 new_fluid,
             ) {
-                if !is_owned_vdd && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. }) {
+                if (!is_owned_vdd || cur_tier.clamps_to_1080p())
+                    && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. })
+                {
                     continue;
                 }
                 if out.send(msg).is_err() {
@@ -1000,7 +1130,8 @@ async fn handle_viewport_action(
                 {
                     return false;
                 }
-                let plan = target_stream_res.plan(MAX_STREAM_DIMS, last_window, plan_fps);
+                let plan =
+                    plan_for_tier(target_stream_res, MAX_STREAM_DIMS, last_window, plan_fps, cur_tier);
                 *last = plan;
                 for msg in stream_control_messages_with_policy(
                     plan,
@@ -1144,6 +1275,8 @@ async fn handle_viewport_action(
 async fn drive_viewport_controls(
     size_rx: &mut UnboundedReceiver<(u32, u32)>,
     action_rx: &mut UnboundedReceiver<ViewportAction>,
+    mut degrade_rx: UnboundedReceiver<TierDegradeTransition>,
+    granted_caps: u32,
     out: UnboundedSender<ControlMessage>,
     input_tx_ctrl: UnboundedSender<InputEvent>,
     conn_files: QuicConnection,
@@ -1152,7 +1285,6 @@ async fn drive_viewport_controls(
     scale_mode: Arc<Mutex<DisplayScaleMode>>,
     topology: Arc<SharedDisplayTopology>,
     prefs: Arc<RuntimeToolbarPrefs>,
-    hevc: bool,
     bitrate_mbps: u32,
     mut last: StreamPlan,
     active_monitor: Arc<AtomicU8>,
@@ -1197,10 +1329,18 @@ async fn drive_viewport_controls(
                 let plan_fps = if fps == 0 { 60 } else { fps };
                 let yuv444 = prefs.yuv444.load(Ordering::Relaxed);
                 let fluid_motion = prefs.fluid_motion.load(Ordering::Relaxed);
-                let plan = cur_res.plan(host, last_window, plan_fps);
+                let tier_now = prefs.active_tier();
+                let plan = plan_for_tier(cur_res, host, last_window, plan_fps, tier_now);
                 if plan.output != last.output || plan.max_output != last.max_output {
                     last = plan;
-                    for msg in stream_control_messages_with_policy(plan, fps, bitrate_mbps, yuv444, hevc, fluid_motion) {
+                    for msg in stream_control_messages_with_policy(
+                        plan,
+                        fps,
+                        bitrate_mbps,
+                        yuv444,
+                        tier_now.uses_hevc(),
+                        fluid_motion,
+                    ) {
                         // Do not re-emit `SetVirtualDisplayMode` in response to `DisplayTopologyChanged`:
                         // the virtual display just reported its newly applied mode, so only update
                         // encoder `StreamViewport` + `ConfigureStream` bitrate/FPS!
@@ -1235,17 +1375,63 @@ async fn drive_viewport_controls(
                     let plan_fps = if fps == 0 { 60 } else { fps };
                     let yuv444 = prefs.yuv444.load(Ordering::Relaxed);
                     let fluid_motion = prefs.fluid_motion.load(Ordering::Relaxed);
-                    let plan = cur_res.plan(host, last_window, plan_fps);
+                    let tier_now = prefs.active_tier();
+                    let plan = plan_for_tier(cur_res, host, last_window, plan_fps, tier_now);
                     if plan.output != last.output {
                         last = plan;
-                        for msg in stream_control_messages_with_policy(plan, fps, bitrate_mbps, yuv444, hevc, fluid_motion) {
-                            if !is_owned_vdd && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. }) {
+                        for msg in stream_control_messages_with_policy(
+                            plan,
+                            fps,
+                            bitrate_mbps,
+                            yuv444,
+                            tier_now.uses_hevc(),
+                            fluid_motion,
+                        ) {
+                            if (!is_owned_vdd || tier_now.clamps_to_1080p())
+                                && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. })
+                            {
                                 continue;
                             }
                             if out.send(msg).is_err() {
                                 return;
                             }
                         }
+                    }
+                }
+            }
+            Some(tr) = degrade_rx.recv() => {
+                if (granted_caps & CAP_CODEC_NEGOTIATION) != 0
+                    && out
+                        .send(ControlMessage::RequestCodecTier {
+                            tier: tr.to.to_u8(),
+                            reason: tr.wire_reason.clone(),
+                        })
+                        .is_err()
+                {
+                    return;
+                }
+                let cur_res = *resolution.lock();
+                let host = *topology.effective_host_dims.lock();
+                let fps = prefs.fps.load(Ordering::Relaxed);
+                let plan_fps = if fps == 0 { 60 } else { fps };
+                let yuv444 = prefs.yuv444.load(Ordering::Relaxed);
+                let fluid_motion = prefs.fluid_motion.load(Ordering::Relaxed);
+                let plan = plan_for_tier(cur_res, host, last_window, plan_fps, tr.to);
+                last = plan;
+                for msg in stream_control_messages_with_policy(
+                    plan,
+                    fps,
+                    bitrate_mbps,
+                    yuv444,
+                    tr.to.uses_hevc(),
+                    fluid_motion,
+                ) {
+                    // Never shrink virtual/physical desktop resolution during codec fallback.
+                    if matches!(msg, ControlMessage::SetVirtualDisplayMode { .. }) {
+                        continue;
+                    }
+                    if out.send(msg).is_err() {
+                        return;
                     }
                 }
             }
@@ -1263,7 +1449,6 @@ async fn drive_viewport_controls(
                     &scale_mode,
                     &topology,
                     &prefs,
-                    hevc,
                     bitrate_mbps,
                     &mut last,
                     last_window,
@@ -1356,19 +1541,28 @@ async fn run_viewer_streams(
     let note_ctrl = transfer_note.clone();
     let notify_ctrl = hud_notify.clone();
     let ctrl_out_ctrl = ctrl_out_tx.clone();
-    let hevc_ctrl = setup.hevc;
     let br_ctrl = setup.bitrate_mbps;
     let plan_ctrl = setup.initial_plan;
     let host_dims = (session.desktop_width, session.desktop_height);
     let init_vdd_dims = desired_vdd_initial_dims(setup.resolution, None);
+    let (init_tier, init_badge) = {
+        let g = setup.negotiator.lock();
+        (g.active_tier(), g.hud_badge().map(str::to_string))
+    };
     let runtime_prefs = Arc::new(RuntimeToolbarPrefs::new(
         setup.fps,
         setup.yuv444,
         setup.fluid_motion,
         init_vdd_dims,
+        init_tier,
+        init_badge,
     ));
     let prefs_ctrl = runtime_prefs.clone();
     let prefs_hud = runtime_prefs.clone();
+    let prefs_decode = runtime_prefs.clone();
+    let (degrade_tx, degrade_rx) =
+        tokio::sync::mpsc::unbounded_channel::<TierDegradeTransition>();
+    let degrade_tx_decode = degrade_tx.clone();
     let topology = Arc::new(SharedDisplayTopology::new(monitor_count, host_dims));
     let topology_ctrl = topology.clone();
     let topology_hud = topology.clone();
@@ -1408,8 +1602,14 @@ async fn run_viewer_streams(
     let decode_in_thread = decode_in.clone();
     let decode_out_thread = decode_out.clone();
     let decode_us_thread = decode_us.clone();
+    let neg_decode = setup.negotiator.clone();
+    let note_decode = transfer_note.clone();
+    let hud_wake_decode = hud_notify.clone();
     let decode_handle = std::thread::spawn(move || {
         let mut decoder = ScreenDecoder::new();
+        if prefs_decode.active_tier().forces_openh264() {
+            decoder.set_force_openh264(true);
+        }
         let mut last_decoded_seq = 0u32;
         let mut last_pli_at = Instant::now();
         // Start gated on the first valid IDR keyframe so zero stray P-frames can ever enter the
@@ -1428,6 +1628,38 @@ async fn run_viewer_streams(
         let latest_one = latest_decode.clone();
         let decode_out_one = decode_out_thread.clone();
         let decode_us_one = decode_us_thread.clone();
+        let neg_one = neg_decode.clone();
+        let prefs_one = prefs_decode.clone();
+        let note_one = note_decode.clone();
+        let hud_one = hud_wake_decode.clone();
+        let deg_tx_one = degrade_tx_decode.clone();
+
+        let commit_degrade = |tr: TierDegradeTransition,
+                              decoder: &mut ScreenDecoder,
+                              prefs_ref: &RuntimeToolbarPrefs,
+                              note_ref: &Mutex<Option<(String, Instant)>>,
+                              hud_ref: &Notify,
+                              pli_ref: &AtomicBool,
+                              notify_ref: &Notify,
+                              deg_tx: &UnboundedSender<TierDegradeTransition>| {
+            tracing::warn!(
+                "viewer closed-loop codec degrade {:?} -> {:?}: {}",
+                tr.from,
+                tr.to,
+                tr.wire_reason
+            );
+            if tr.to.forces_openh264() {
+                decoder.set_force_openh264(true);
+            }
+            prefs_ref.codec_tier.store(tr.to.to_u8(), Ordering::Relaxed);
+            *prefs_ref.codec_degrade_badge.lock() = Some(tr.hud_badge.clone());
+            *note_ref.lock() = Some((tr.hud_alert.clone(), Instant::now()));
+            pli_ref.store(true, Ordering::Relaxed);
+            notify_ref.notify_one();
+            hud_ref.notify_one();
+            let _ = deg_tx.send(tr);
+        };
+
         let decode_one = move |decoder: &mut ScreenDecoder,
                                seq: u32,
                                payload: &[u8],
@@ -1436,15 +1668,35 @@ async fn run_viewer_streams(
                                awaiting_recovery: &mut bool,
                                decode_samples: &mut u32|
               -> bool {
+            let pkt_codec = packet_video_codec(payload);
             let recycle = latest_one.take_recycle();
             let decode_start = Instant::now();
-            match decoder.decode_packet_with_recycle(payload, recycle) {
+            let res = decoder.decode_packet_with_recycle(payload, recycle);
+            if let Some(h264_hw_reason) = decoder.take_h264_hw_degrade_reason() {
+                let maybe_tr = neg_one
+                    .lock()
+                    .on_local_hw_failure(aether_codec::VideoCodec::H264, &h264_hw_reason);
+                if let Some(tr) = maybe_tr {
+                    commit_degrade(
+                        tr,
+                        decoder,
+                        &prefs_one,
+                        &note_one,
+                        &hud_one,
+                        &pli_one,
+                        &notify_one,
+                        &deg_tx_one,
+                    );
+                }
+            }
+            match res {
                 Ok(planes) => {
                     ack_one.fetch_max(seq, Ordering::Relaxed);
                     if let Some(planes) = planes {
                         if is_keyframe {
                             *awaiting_recovery = false;
                         }
+                        neg_one.lock().on_frame_decoded(pkt_codec);
                         *decode_samples = decode_samples.saturating_add(1);
                         if *decode_samples > 3 {
                             let sample =
@@ -1480,7 +1732,22 @@ async fn run_viewer_streams(
                         false
                     }
                 }
-                Err(_) => {
+                Err(err) => {
+                    if let CodecError::CodecDegradeRequired(failed_codec, reason) = err {
+                        let maybe_tr = neg_one.lock().on_local_hw_failure(failed_codec, &reason);
+                        if let Some(tr) = maybe_tr {
+                            commit_degrade(
+                                tr,
+                                decoder,
+                                &prefs_one,
+                                &note_one,
+                                &hud_one,
+                                &pli_one,
+                                &notify_one,
+                                &deg_tx_one,
+                            );
+                        }
+                    }
                     *awaiting_recovery = true;
                     if last_pli_at.elapsed() >= Duration::from_millis(180) {
                         *last_pli_at = Instant::now();
@@ -1509,8 +1776,10 @@ async fn run_viewer_streams(
             }
             if let Some((seq, payload)) = maybe_item {
                 decode_in_thread.fetch_add(1, Ordering::Relaxed);
+                let is_kf = is_keyframe_packet(&payload);
+                let pkt_codec = packet_video_codec(&payload);
                 let mut skip_drain = false;
-                if is_keyframe_packet(&payload) {
+                if is_kf {
                     if last_decoded_seq != 0 && seq <= last_decoded_seq {
                         skip_drain = true;
                     } else if decode_one(
@@ -1589,10 +1858,48 @@ async fn run_viewer_streams(
                         *label = decoder.backend_name().to_string();
                     }
                 }
+
+                if let Some(c) = pkt_codec {
+                    let yuv_now = prefs_decode.yuv444.load(Ordering::Relaxed);
+                    let maybe_tr =
+                        neg_decode
+                            .lock()
+                            .on_packet_observed(c, is_kf, yuv_now, Instant::now());
+                    if let Some(tr) = maybe_tr {
+                        awaiting_recovery_keyframe = true;
+                        pending.clear();
+                        commit_degrade(
+                            tr,
+                            &mut decoder,
+                            &prefs_decode,
+                            &note_decode,
+                            &hud_wake_decode,
+                            &pli_decode,
+                            &notify_decode,
+                            &degrade_tx_decode,
+                        );
+                    }
+                }
             }
 
             if last_stall_check.elapsed() >= Duration::from_millis(10) {
                 last_stall_check = Instant::now();
+                let yuv_now = prefs_decode.yuv444.load(Ordering::Relaxed);
+                let maybe_timeout_tr = neg_decode.lock().poll_probe_timeout(yuv_now, Instant::now());
+                if let Some(tr) = maybe_timeout_tr {
+                    awaiting_recovery_keyframe = true;
+                    pending.clear();
+                    commit_degrade(
+                        tr,
+                        &mut decoder,
+                        &prefs_decode,
+                        &note_decode,
+                        &hud_wake_decode,
+                        &pli_decode,
+                        &notify_decode,
+                        &degrade_tx_decode,
+                    );
+                }
                 if let Some((&oldest_seq, (_, queued_at))) = pending.iter().next() {
                     let is_direct = aether_net::active_path_stats(&conn_decode)
                         .is_some_and(|p| p.is_direct);
@@ -1780,7 +2087,6 @@ async fn run_viewer_streams(
     let rx_kf_fb = rx_keyframes.clone();
     let rx_last_hud_fb = rx_last_hud_us.clone();
     let latest_fb = setup.latest_frame.clone();
-    let hevc_hud = setup.hevc;
     let feedback_task = tokio::spawn(async move {
         let _ = aether_net::write_control_msg(
             &mut ctrl_tx,
@@ -1861,17 +2167,34 @@ async fn run_viewer_streams(
                 String::new()
             };
             let decoder_name = decoder_label_hud.lock().clone();
+            let yuv444_hud = prefs_hud.yuv444.load(Ordering::Relaxed);
+            let live_tier = prefs_hud.active_tier();
             let codec_short = summarize_codec_short(
                 &telemetry.encoder,
                 &decoder_name,
-                prefs_hud.yuv444.load(Ordering::Relaxed),
-                hevc_hud,
+                yuv444_hud,
+                live_tier.uses_hevc(),
             );
-            let note_str = note_fb
+            let badge_str = if yuv444_hud {
+                String::new()
+            } else {
+                prefs_hud
+                    .codec_degrade_badge
+                    .lock()
+                    .as_ref()
+                    .map(|b| format!(" [{b}]"))
+                    .unwrap_or_default()
+            };
+            let active_note = note_fb
                 .lock()
                 .as_ref()
                 .filter(|(_, at)| at.elapsed() < TRANSFER_NOTE_TTL)
-                .map(|(n, _)| format!("  ·  {n}"))
+                .map(|(n, _)| n.clone());
+            let has_alert_note = active_note
+                .as_deref()
+                .is_some_and(|n| n.starts_with("告警:"));
+            let note_str = active_note
+                .map(|n| format!("  ·  {n}"))
                 .unwrap_or_default();
 
             let pill_text = if total_ms > 0.05 {
@@ -1882,9 +2205,10 @@ async fn run_viewer_streams(
             let line1 = format!(
                 "{mode_short} {rtt_ms:.1}ms  |  {total_ms:.1}ms (编{enc_ms:.1} 网{net_ms:.1} 解{dec_ms:.1})  |  {fps} FPS  |  {rate_str}  |  丢包 {loss_pct:.1}%"
             );
-            let line2 = format!("{vw}x{vh} [{scale_str}]  ·  {codec_short}{mon_tag}{note_str}");
+            let line2 =
+                format!("{vw}x{vh} [{scale_str}]  ·  {codec_short}{badge_str}{mon_tag}{note_str}");
             let title_suffix = format!("{vw}x{vh} [{scale_str}]  ·  {mode_short}");
-            let warn = loss_pct >= 2.0 || total_ms >= 90.0;
+            let warn = loss_pct >= 2.0 || total_ms >= 90.0 || has_alert_note;
             let _ = (format_latency_stages, telemetry.encoded_fps, telemetry.drops);
             let _ = audio_active;
             let _ = muted_hud.load(Ordering::Relaxed);
@@ -2055,9 +2379,12 @@ async fn run_viewer_streams(
     // 5. Reliable control stream receiver + in-session file/viewport control multiplexing
     let mut ctrl_rx = session.ctrl_rx;
     let mut host_disconnect_reason: Option<String> = None;
+    let neg_ctrl_rx = setup.negotiator.clone();
     let mut ctrl_fut = Box::pin(drive_viewport_controls(
         size_rx,
         action_rx,
+        degrade_rx,
+        granted_caps,
         ctrl_out_ctrl,
         input_ctrl_tx,
         conn_ctrl_files,
@@ -2066,7 +2393,6 @@ async fn run_viewer_streams(
         scale_ctrl,
         topology_ctrl,
         prefs_ctrl,
-        hevc_ctrl,
         br_ctrl,
         plan_ctrl,
         mon_ctrl,
@@ -2154,6 +2480,26 @@ async fn run_viewer_streams(
                     ControlMessage::HostNotice { text } => {
                         *transfer_note.lock() = Some((text, Instant::now()));
                         hud_notify.notify_one();
+                    }
+                    ControlMessage::ReportActiveCodecTier { tier, reason } => {
+                        let host_tier = CodecTier::from_u8(tier);
+                        let maybe_tr = neg_ctrl_rx.lock().on_host_reported_tier(host_tier, &reason);
+                        if let Some(tr) = maybe_tr {
+                            tracing::warn!(
+                                "host reported encoder downgrade {:?} -> {:?} ({reason})",
+                                tr.from,
+                                tr.to
+                            );
+                            runtime_prefs
+                                .codec_tier
+                                .store(tr.to.to_u8(), Ordering::Relaxed);
+                            *runtime_prefs.codec_degrade_badge.lock() = Some(tr.hud_badge.clone());
+                            *transfer_note.lock() = Some((tr.hud_alert.clone(), Instant::now()));
+                            if tr.to.clamps_to_1080p() {
+                                let _ = degrade_tx.send(tr);
+                            }
+                            hud_notify.notify_one();
+                        }
                     }
                     ControlMessage::DisplayTopologyChanged {
                         monitor_count: new_count,
@@ -2385,9 +2731,44 @@ mod tests {
             summarize_codec_short("AMD AMF Direct", "D3D11VA", true, true),
             "YUV444 (AMF/硬解)"
         );
-        let prefs = RuntimeToolbarPrefs::new(60, false, true, (3840, 2160));
+        assert_eq!(
+            summarize_codec_short("AMD AMF Direct (HEVC)", "AMD AMF Direct (HEVC UVD/VCN)", false, true),
+            "HEVC (AMF/硬解)"
+        );
+        assert_eq!(
+            summarize_codec_short("OpenH264 (software)", "OpenH264 (software)", false, false),
+            "H.264 (OpenH264/软解)"
+        );
+        let prefs = RuntimeToolbarPrefs::new(
+            60,
+            false,
+            true,
+            (3840, 2160),
+            CodecTier::HevcHardware,
+            None,
+        );
         assert_eq!(prefs.degrade_mode(), 1);
+        assert_eq!(prefs.active_tier(), CodecTier::HevcHardware);
         prefs.yuv444.store(true, Ordering::Relaxed);
         assert_eq!(prefs.degrade_mode(), 2);
+
+        // OpenH264 software fallback clamps stream output from 4K to 1080p while keeping aspect ratio.
+        let hw_plan = plan_for_tier(
+            StreamResolution::Fixed2160p,
+            (3840, 2160),
+            None,
+            60,
+            CodecTier::HevcHardware,
+        );
+        assert_eq!(hw_plan.output, (3840, 2160));
+        let sw_plan = plan_for_tier(
+            StreamResolution::Fixed2160p,
+            (3840, 2160),
+            None,
+            60,
+            CodecTier::OpenH264Software,
+        );
+        assert_eq!(sw_plan.output, (1920, 1080));
+        assert_eq!(sw_plan.max_output, (1920, 1080));
     }
 }

@@ -15,8 +15,14 @@ mod mf_h264;
 mod mf_h264_dec;
 pub mod dump;
 pub mod h264_sps;
+pub mod negotiation;
 pub mod nv12_layout;
 pub mod rate_plan;
+
+pub use negotiation::{
+    clamp_max_dims_for_tier, CodecNegotiator, CodecTier, TierDegradeTransition,
+    CODEC_PROBE_TIMEOUT, OPENH264_FALLBACK_MAX_DIMS,
+};
 #[cfg(target_os = "windows")]
 mod amf;
 #[cfg(target_os = "windows")]
@@ -133,19 +139,14 @@ enum HwDecoder {
 
 #[cfg(target_os = "windows")]
 impl HwDecoder {
-    /// Opens the best available hardware decoder across NVIDIA (NVDEC), AMD (AMF),
-    /// Intel (oneVPL Direct), and generic Windows (Media Foundation DXVA).
+    /// Opens the best available genuine hardware decoder across NVIDIA (NVDEC), Intel (oneVPL),
+    /// Windows D3D11VA (`MfH264Decoder::new_hardware_only` with explicit subresource staging),
+    /// and AMD AMF Direct (`amfrt64.dll`, enabling hardware HEVC on AMD without MS Store extensions).
     fn open(codec: VideoCodec) -> Result<Self, String> {
         let mut errs = Vec::new();
         match nvdec::NvdecDecoder::new(codec) {
             Ok(d) => return Ok(Self::Nvdec(d)),
             Err(e) => errs.push(format!("NVDEC: {e}")),
-        }
-        if amf_allowed() {
-            match amf::AmfDecoder::new(codec) {
-                Ok(d) => return Ok(Self::Amf(d)),
-                Err(e) => errs.push(format!("AMF: {e}")),
-            }
         }
         if vpl_allowed() {
             match vpl::VplDecoder::new(codec) {
@@ -153,13 +154,17 @@ impl HwDecoder {
                 Err(e) => errs.push(format!("VPL: {e}")),
             }
         }
-        match mf_h264_dec::MfH264Decoder::new(codec) {
-            Ok(d) => Ok(Self::Mf(d)),
-            Err(e) => {
-                errs.push(format!("MF: {e}"));
-                Err(errs.join("; "))
+        match mf_h264_dec::MfH264Decoder::new_hardware_only(codec) {
+            Ok(d) => return Ok(Self::Mf(d)),
+            Err(e) => errs.push(format!("MF-DXVA: {e}")),
+        }
+        if amf_allowed() {
+            match amf::AmfDecoder::new(codec) {
+                Ok(d) => return Ok(Self::Amf(d)),
+                Err(e) => errs.push(format!("AMF: {e}")),
             }
         }
+        Err(errs.join("; "))
     }
 
     fn name(&self) -> &str {
@@ -464,6 +469,27 @@ pub fn is_keyframe_packet(packet: &[u8]) -> bool {
     packet.len() >= CODEC_HEADER_LEN && (packet[1] & CODEC_FLAG_KEYFRAME) != 0
 }
 
+/// Inspects the 1-byte packet tag to identify `H.264` or `HEVC` (`None` for YUV444 tiles or invalid).
+pub fn packet_video_codec(packet: &[u8]) -> Option<VideoCodec> {
+    match *packet.first()? {
+        CODEC_TAG_H264_I420 => Some(VideoCodec::H264),
+        CODEC_TAG_HEVC_I420 => Some(VideoCodec::Hevc),
+        _ => None,
+    }
+}
+
+/// Public helper exposing whether local hardware decoding is permitted (`AETHER_HW_DECODER != 0`).
+pub fn is_hardware_decoding_allowed() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        hardware_decoding_allowed()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum CodecError {
     #[error("corrupted frame header or unsupported codec tag")]
@@ -478,6 +504,8 @@ pub enum CodecError {
     Hardware(String),
     #[error("decoder needs a keyframe before it can continue")]
     NeedKeyframe,
+    #[error("hardware {0:?} decoder failed ({1}); codec tier downgrade required")]
+    CodecDegradeRequired(VideoCodec, String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -708,6 +736,11 @@ pub struct ScreenEncoder {
     /// Viewer-requested codec; `active_codec` reflects what the hardware actually opened.
     hevc_requested: bool,
     active_codec: VideoCodec,
+    /// Latched when peer negotiation degrades to Tier-2 `OpenH264Software` (Constrained Baseline
+    /// CAVLC @ <= 1920x1080) so the Viewer's OpenH264 software decoder never receives CABAC NALs.
+    force_openh264: bool,
+    #[cfg(target_os = "windows")]
+    consecutive_empty_hw_submits: u32,
     /// VBV multiplier for forced IDR frames on the hardware encoder.
     idr_boost: u32,
     /// QP ceiling lifted because the link is congested; applied to Direct NVENC (see
@@ -786,6 +819,9 @@ impl ScreenEncoder {
             backend: String::new(),
             hevc_requested: false,
             active_codec: VideoCodec::H264,
+            force_openh264: false,
+            #[cfg(target_os = "windows")]
+            consecutive_empty_hw_submits: 0,
             idr_boost: 6,
             qp_cap_released: false,
             sharpness_boost: false,
@@ -969,7 +1005,55 @@ impl ScreenEncoder {
         {
             self.hw = None;
             self.last_d3d11_surface = None;
-            self.hevc_failed = false;
+            self.consecutive_empty_hw_submits = 0;
+            if hevc {
+                self.hevc_failed = false;
+            }
+        }
+    }
+
+    /// Forces (or releases) Tier-2 `OpenH264` Constrained-Baseline software encoding clamped to
+    /// `<= 1920x1080` so a Viewer whose H.264 hardware decoder failed never receives High-Profile
+    /// CABAC streams that `OpenH264` cannot decode.
+    pub fn set_force_openh264(&mut self, force: bool) {
+        if self.force_openh264 == force {
+            return;
+        }
+        self.force_openh264 = force;
+        if force {
+            self.hevc_requested = false;
+            self.active_codec = VideoCodec::H264;
+        }
+        self.force_next_idr = true;
+        self.discard_until_idr = true;
+        self.idr_submitted_since_drop = false;
+        #[cfg(target_os = "windows")]
+        if force {
+            self.hw = None;
+            self.last_d3d11_surface = None;
+            self.consecutive_empty_hw_submits = 0;
+        }
+    }
+
+    /// Reports the actual [`CodecTier`] currently active after at least one frame has initialized
+    /// the encoder (`None` while in YUV444 lossless mode or before frame #1).
+    pub fn active_codec_tier(&self) -> Option<CodecTier> {
+        if self.yuv444 || self.h264_dims.0 == 0 {
+            return None;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if self.force_openh264 || self.hw.is_none() {
+                Some(CodecTier::OpenH264Software)
+            } else if self.active_codec == VideoCodec::Hevc {
+                Some(CodecTier::HevcHardware)
+            } else {
+                Some(CodecTier::AvcHardware)
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Some(CodecTier::OpenH264Software)
         }
     }
 
@@ -1086,7 +1170,11 @@ impl ScreenEncoder {
             self.hw_mft_recoveries = 0;
         }
 
-        if !hardware_encoding_allowed() || self.gpu_csc_failed || !gpu_csc_allowed() {
+        if self.force_openh264
+            || !hardware_encoding_allowed()
+            || self.gpu_csc_failed
+            || !gpu_csc_allowed()
+        {
             return false;
         }
 
@@ -1476,7 +1564,7 @@ impl ScreenEncoder {
     /// Keeps (or opens) the hardware encoder in CPU NV12 mode for `enc_w x enc_h`.
     #[cfg(target_os = "windows")]
     fn ensure_hardware_cpu(&mut self, enc_w: u32, enc_h: u32) -> bool {
-        if !hardware_encoding_allowed() {
+        if self.force_openh264 || !hardware_encoding_allowed() {
             return false;
         }
         if let Some(until) = self.hw_retry_after {
@@ -1575,12 +1663,7 @@ impl ScreenEncoder {
         }
     }
 
-    fn ensure_h264_cpu(&mut self, enc_w: u32, enc_h: u32) -> Result<(), CodecError> {
-        #[cfg(target_os = "windows")]
-        if self.ensure_hardware_cpu(enc_w, enc_h) {
-            return Ok(());
-        }
-
+    fn ensure_openh264_software(&mut self, enc_w: u32, enc_h: u32) -> Result<(), CodecError> {
         let significant_bitrate_shift = self.significant_bitrate_shift();
         if self.h264.is_some()
             && self.h264_dims == (enc_w, enc_h)
@@ -1739,6 +1822,7 @@ impl ScreenEncoder {
                     }
                     match enc_res {
                         Ok(Some((bitstream, is_keyframe))) => {
+                            self.consecutive_empty_hw_submits = 0;
                             self.idr_submitted_since_drop |= force_idr;
                             self.last_d3d11_surface = Some(nv12_tex.clone());
                             let (out_w, out_h) = self.h264_dims;
@@ -1750,12 +1834,36 @@ impl ScreenEncoder {
                             return self.poll_pending_encoded();
                         }
                         Ok(None) => {
-                            // Keep `force_next_idr` latched until an encoded keyframe or confirmed
-                            // IDR submission occurs; `AmfEncoder` and `MfH264Encoder` also latch
-                            // `pending_force_idr` internally so backpressure never drops an IDR.
-                            self.force_next_idr |= force_idr;
-                            self.last_d3d11_surface = Some(nv12_tex.clone());
-                            return Ok(None);
+                            if let Ok(Some(polled)) = self.poll_pending_encoded() {
+                                self.consecutive_empty_hw_submits = 0;
+                                self.last_d3d11_surface = Some(nv12_tex.clone());
+                                return Ok(Some(polled));
+                            }
+                            self.consecutive_empty_hw_submits =
+                                self.consecutive_empty_hw_submits.saturating_add(1);
+                            if self.consecutive_empty_hw_submits >= 20 {
+                                tracing::warn!(
+                                    "hardware {} encoder stalled for 20 consecutive frames (0 output); stepping down",
+                                    self.active_codec.label()
+                                );
+                                self.consecutive_empty_hw_submits = 0;
+                                self.hw = None;
+                                self.last_d3d11_surface = None;
+                                self.force_next_idr = true;
+                                if self.active_codec == VideoCodec::Hevc {
+                                    self.hevc_failed = true;
+                                    self.active_codec = VideoCodec::H264;
+                                } else {
+                                    self.hw_retry_after = Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_secs(3),
+                                    );
+                                }
+                            } else {
+                                self.force_next_idr |= force_idr;
+                                self.last_d3d11_surface = Some(nv12_tex.clone());
+                                return Ok(None);
+                            }
                         }
                         Err(err) => {
                             let was_nvenc = self.hw.as_ref().is_some_and(HwEncoder::is_nvenc);
@@ -1844,10 +1952,67 @@ impl ScreenEncoder {
                 .map(Some);
         }
 
-        let (enc_w, enc_h) = fit_within(width, height, self.max_output.0, self.max_output.1);
-        self.ensure_h264_cpu(enc_w, enc_h)?;
+        #[allow(unused_mut)]
+        let mut force_idr = std::mem::take(&mut self.force_next_idr);
 
-        let (ew, eh) = (enc_w as usize, enc_h as usize);
+        #[cfg(target_os = "windows")]
+        {
+            let (hw_w, hw_h) = fit_within(width, height, self.max_output.0, self.max_output.1);
+            if self.ensure_hardware_cpu(hw_w, hw_h) && self.hw.is_some() {
+                let (ew, eh) = (hw_w as usize, hw_h as usize);
+                self.i420_y.resize(ew * eh, 0);
+                self.i420_u.resize((ew / 2) * (eh / 2), 0);
+                self.i420_v.resize((ew / 2) * (eh / 2), 0);
+                bgra_to_i420_area_scaled(
+                    bgra,
+                    width as usize,
+                    even_h as usize,
+                    ew,
+                    eh,
+                    &mut self.i420_y,
+                    &mut self.i420_u,
+                    &mut self.i420_v,
+                );
+                self.fill_nv12(ew, eh);
+                let result = match self.hw.as_mut() {
+                    Some(hw) => hw.encode_nv12(&self.nv12, force_idr),
+                    None => Ok(None),
+                };
+                match result {
+                    Ok(Some((bitstream, is_keyframe))) => {
+                        self.idr_submitted_since_drop |= force_idr;
+                        if let Some(pkt) =
+                            self.filter_hw_output(bitstream, is_keyframe, hw_w, hw_h, false)
+                        {
+                            return Ok(Some(pkt));
+                        }
+                        return self.poll_pending_encoded();
+                    }
+                    Ok(None) => {
+                        self.force_next_idr |= force_idr;
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "hardware H.264 encoder failed ({err}); falling back to OpenH264 1080p"
+                        );
+                        self.hw = None;
+                        self.hw_retry_after =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                        force_idr = true;
+                    }
+                }
+            }
+        }
+
+        // OpenH264 CPU fallback tier: always clamp output dimensions to <= 1920x1080 (preserving
+        // aspect ratio without altering the Host's real desktop resolution) so 2K/4K desktops run
+        // smoothly at 30-60 FPS and never trip OpenH264's 36,864-macroblock ceiling (`dsInvalidArgument`).
+        let sw_max_w = self.max_output.0.min(OPENH264_FALLBACK_MAX_DIMS.0);
+        let sw_max_h = self.max_output.1.min(OPENH264_FALLBACK_MAX_DIMS.1);
+        let (sw_w, sw_h) = fit_within(width, height, sw_max_w, sw_max_h);
+        self.ensure_openh264_software(sw_w, sw_h)?;
+        let (ew, eh) = (sw_w as usize, sw_h as usize);
         self.i420_y.resize(ew * eh, 0);
         self.i420_u.resize((ew / 2) * (eh / 2), 0);
         self.i420_v.resize((ew / 2) * (eh / 2), 0);
@@ -1861,41 +2026,6 @@ impl ScreenEncoder {
             &mut self.i420_u,
             &mut self.i420_v,
         );
-        #[allow(unused_mut)]
-        let mut force_idr = std::mem::take(&mut self.force_next_idr);
-
-        #[cfg(target_os = "windows")]
-        if self.hw.is_some() {
-            self.fill_nv12(ew, eh);
-            let result = match self.hw.as_mut() {
-                Some(hw) => hw.encode_nv12(&self.nv12, force_idr),
-                None => Ok(None),
-            };
-            match result {
-                Ok(Some((bitstream, is_keyframe))) => {
-                    self.idr_submitted_since_drop |= force_idr;
-                    if let Some(pkt) =
-                        self.filter_hw_output(bitstream, is_keyframe, enc_w, enc_h, false)
-                    {
-                        return Ok(Some(pkt));
-                    }
-                    return self.poll_pending_encoded();
-                }
-                Ok(None) => {
-                    self.force_next_idr |= force_idr;
-                    return Ok(None);
-                }
-                Err(err) => {
-                    tracing::warn!("hardware H.264 encoder failed ({err}); cooling down HW for 2s");
-                    self.hw = None;
-                    self.hw_retry_after =
-                        Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
-                    self.ensure_h264_cpu(enc_w, enc_h)?;
-                    force_idr = true;
-                }
-            }
-        }
-
         Ok(Some(self.encode_cached_openh264(force_idr)?))
     }
 
@@ -2203,6 +2333,9 @@ fn wrap_h264_packet(
 /// available, see `AETHER_HW_DECODER`), falling back to OpenH264; plus the YUV 4:4:4 tile codec.
 pub struct ScreenDecoder {
     h264: Option<Decoder>,
+    force_openh264: bool,
+    h264_hw_degrade_reason: Option<String>,
+    hevc_degrade_reason: Option<String>,
     #[cfg(target_os = "windows")]
     hw: Option<HwDecoder>,
     #[cfg(target_os = "windows")]
@@ -2212,7 +2345,9 @@ pub struct ScreenDecoder {
     #[cfg(target_os = "windows")]
     hevc_failed: bool,
     #[cfg(target_os = "windows")]
-    hw_consecutive_idr_failures: u8,
+    h264_idr_failures: u8,
+    #[cfg(target_os = "windows")]
+    hevc_idr_failures: u8,
     /// Set after switching decoders mid-stream: P-frames are refused until the next keyframe.
     awaiting_keyframe: bool,
     active_stream: Option<(u8, u32, u32)>,
@@ -2234,6 +2369,9 @@ impl ScreenDecoder {
     pub fn new() -> Self {
         Self {
             h264: None,
+            force_openh264: false,
+            h264_hw_degrade_reason: None,
+            hevc_degrade_reason: None,
             #[cfg(target_os = "windows")]
             hw: None,
             #[cfg(target_os = "windows")]
@@ -2243,7 +2381,9 @@ impl ScreenDecoder {
             #[cfg(target_os = "windows")]
             hevc_failed: false,
             #[cfg(target_os = "windows")]
-            hw_consecutive_idr_failures: 0,
+            h264_idr_failures: 0,
+            #[cfg(target_os = "windows")]
+            hevc_idr_failures: 0,
             awaiting_keyframe: true,
             active_stream: None,
             backend: String::new(),
@@ -2253,6 +2393,30 @@ impl ScreenDecoder {
             canvas_u: Vec::new(),
             canvas_v: Vec::new(),
         }
+    }
+
+    /// Forces local decoding onto `OpenH264 (software)` when session negotiation enters Tier-2.
+    pub fn set_force_openh264(&mut self, force: bool) {
+        if self.force_openh264 == force {
+            return;
+        }
+        self.force_openh264 = force;
+        if force {
+            self.awaiting_keyframe = true;
+            #[cfg(target_os = "windows")]
+            {
+                self.hw = None;
+                self.hw_hevc = None;
+                self.hw_failed = true;
+                self.hevc_failed = true;
+            }
+        }
+    }
+
+    /// Returns `Some(reason)` once if the H.264 hardware decoder failed and fell back locally to
+    /// `OpenH264` so the Viewer can request Constrained-Baseline OpenH264 from the Host.
+    pub fn take_h264_hw_degrade_reason(&mut self) -> Option<String> {
+        self.h264_hw_degrade_reason.take()
     }
 
     pub fn decode_packet(&mut self, packet: &[u8]) -> Result<Option<DecodedYuvPlanes>, CodecError> {
@@ -2361,7 +2525,11 @@ impl ScreenDecoder {
                     }
                     return result;
                 }
-                Err(CodecError::InvalidHeader)
+                let reason = self
+                    .hevc_degrade_reason
+                    .clone()
+                    .unwrap_or_else(|| "no HEVC hardware decoder available".to_string());
+                Err(CodecError::CodecDegradeRequired(VideoCodec::Hevc, reason))
             }
             CODEC_TAG_TILE_YUV444 => {
                 if width != self.tile_w || height != self.tile_h {
@@ -2477,21 +2645,20 @@ impl ScreenDecoder {
         is_keyframe: bool,
         recycle: Option<DecodedYuvPlanes>,
     ) -> Option<Result<Option<DecodedYuvPlanes>, CodecError>> {
-        if !hardware_decoding_allowed() {
+        if self.force_openh264 || !hardware_decoding_allowed() {
             return None;
         }
-        let slot = match codec {
-            VideoCodec::H264 => &mut self.hw,
-            VideoCodec::Hevc => &mut self.hw_hevc,
-        };
-        let failed = match codec {
-            VideoCodec::H264 => &mut self.hw_failed,
-            VideoCodec::Hevc => &mut self.hevc_failed,
+        let (slot, failed, idr_failures) = match codec {
+            VideoCodec::H264 => (&mut self.hw, &mut self.hw_failed, &mut self.h264_idr_failures),
+            VideoCodec::Hevc => (
+                &mut self.hw_hevc,
+                &mut self.hevc_failed,
+                &mut self.hevc_idr_failures,
+            ),
         };
         if *failed {
             return None;
         }
-        // Never initialize a fresh hardware decoder on a partial P-frame without SPS/PPS/IDR.
         if slot.is_none() && !is_keyframe {
             self.awaiting_keyframe = true;
             return Some(Err(CodecError::NeedKeyframe));
@@ -2504,79 +2671,113 @@ impl ScreenDecoder {
                     *slot = Some(dec);
                 }
                 Err(err) => {
-                    tracing::warn!(
-                        "Hardware {} decoder unavailable: {err}",
-                        codec.label()
-                    );
+                    tracing::warn!("Hardware {} decoder unavailable: {err}", codec.label());
                     *failed = true;
-                    return None;
+                    match codec {
+                        VideoCodec::Hevc => {
+                            self.hevc_degrade_reason = Some(err.clone());
+                            return Some(Err(CodecError::CodecDegradeRequired(
+                                VideoCodec::Hevc,
+                                err,
+                            )));
+                        }
+                        VideoCodec::H264 => {
+                            self.h264_hw_degrade_reason = Some(err);
+                            return None;
+                        }
+                    }
                 }
             }
         }
         let result = slot
             .as_mut()?
             .decode_into(annexb, width, height, bt709, recycle);
-        match result {
-            Ok(planes) => {
-                if planes.is_some() {
-                    self.awaiting_keyframe = false;
-                    self.hw_consecutive_idr_failures = 0;
-                } else if is_keyframe {
-                    self.awaiting_keyframe = true;
-                }
-                Some(Ok(planes))
+        let failure_err = match result {
+            Ok(Some(planes)) => {
+                self.awaiting_keyframe = false;
+                *idr_failures = 0;
+                return Some(Ok(Some(planes)));
             }
-            Err(err) => {
-                // Never permanently poison the hardware decoder on a transient P-frame / packet-loss
-                // / resize error: request a fresh IDR via PLI instead.
+            Ok(None) if !is_keyframe => {
                 self.awaiting_keyframe = true;
-                if is_keyframe {
-                    self.hw_consecutive_idr_failures =
-                        self.hw_consecutive_idr_failures.saturating_add(1);
-                    tracing::warn!(
-                        "Hardware {} decoder failed on IDR #{}: {err}",
-                        codec.label(),
-                        self.hw_consecutive_idr_failures
-                    );
-                    // Secondary hardware fallback: if AMF/NVDEC fails on an IDR, try Media
-                    // Foundation DXVA hardware before ever falling back to CPU software decode.
-                    if matches!(slot, Some(HwDecoder::Amf(_)) | Some(HwDecoder::Nvdec(_)) | Some(HwDecoder::Vpl(_))) {
-                        if let Ok(mf_dec) = mf_h264_dec::MfH264Decoder::new(codec) {
-                            tracing::info!(
-                                "Switching {} hardware decoder fallback -> {}",
-                                codec.label(),
-                                mf_dec.name()
-                            );
-                            self.backend = mf_dec.name().to_string();
-                            *slot = Some(HwDecoder::Mf(mf_dec));
-                            if let Ok(planes) = slot
-                                .as_mut()
-                                .unwrap()
-                                .decode_into(annexb, width, height, bt709, None)
-                            {
-                                if planes.is_some() {
-                                    self.awaiting_keyframe = false;
-                                    self.hw_consecutive_idr_failures = 0;
-                                }
-                                return Some(Ok(planes));
-                            }
-                        }
+                return Some(Ok(None));
+            }
+            Ok(None) => format!(
+                "{} swallowed IDR keyframe ({width}x{height}) with 0 output surfaces",
+                slot.as_ref().map_or("HW", HwDecoder::name)
+            ),
+            Err(err) => err,
+        };
+
+        self.awaiting_keyframe = true;
+        if is_keyframe {
+            *idr_failures = idr_failures.saturating_add(1);
+            tracing::warn!(
+                "Hardware {} decoder failed on IDR #{}: {failure_err}",
+                codec.label(),
+                *idr_failures
+            );
+
+            // Bidirectional same-IDR hardware backend failover:
+            // - If Windows MF-DXVA failed or returned a zero-poisoned green surface, immediately try
+            //   Direct AMD AMF on this exact same IDR packet.
+            // - If AMF / NVDEC / VPL failed, immediately try Windows MF-DXVA on this exact same IDR.
+            let alternate = match slot {
+                Some(HwDecoder::Mf(_)) if amf_allowed() => {
+                    amf::AmfDecoder::new(codec).ok().map(HwDecoder::Amf)
+                }
+                Some(HwDecoder::Amf(_)) | Some(HwDecoder::Nvdec(_)) | Some(HwDecoder::Vpl(_)) => {
+                    mf_h264_dec::MfH264Decoder::new_hardware_only(codec)
+                        .ok()
+                        .map(HwDecoder::Mf)
+                }
+                _ => None,
+            };
+            if let Some(alt_dec) = alternate {
+                tracing::info!(
+                    "Switching {} hardware decoder failover -> {}",
+                    codec.label(),
+                    alt_dec.name()
+                );
+                self.backend = alt_dec.name().to_string();
+                *slot = Some(alt_dec);
+                if let Ok(Some(planes)) = slot
+                    .as_mut()
+                    .unwrap()
+                    .decode_into(annexb, width, height, bt709, None)
+                {
+                    self.awaiting_keyframe = false;
+                    *idr_failures = 0;
+                    return Some(Ok(Some(planes)));
+                }
+            }
+
+            // Fast 2-IDR (<250ms) closed-loop degradation instead of stalling 8 IDRs (~3s black screen).
+            if *idr_failures >= 2 {
+                tracing::error!(
+                    "Hardware {} decoder failed across 2 consecutive IDRs ({failure_err}); degrading tier",
+                    codec.label()
+                );
+                *slot = None;
+                *failed = true;
+                match codec {
+                    VideoCodec::Hevc => {
+                        self.hevc_degrade_reason = Some(failure_err.clone());
+                        return Some(Err(CodecError::CodecDegradeRequired(
+                            VideoCodec::Hevc,
+                            failure_err,
+                        )));
                     }
-                    if self.hw_consecutive_idr_failures >= 8 {
-                        tracing::error!(
-                            "Hardware {} decoder failed on 8 consecutive IDRs; falling back to software",
-                            codec.label()
-                        );
-                        *slot = None;
-                        *failed = true;
+                    VideoCodec::H264 => {
+                        self.h264_hw_degrade_reason = Some(failure_err);
                         return None;
                     }
-                } else {
-                    tracing::debug!("Transient P-frame decode drop ({err}); requesting IDR");
                 }
-                Some(Err(CodecError::NeedKeyframe))
             }
+        } else {
+            tracing::debug!("Transient P-frame decode drop ({failure_err}); requesting IDR");
         }
+        Some(Err(CodecError::NeedKeyframe))
     }
 }
 
@@ -3142,5 +3343,33 @@ mod tests {
         ));
         let recovered = dec.decode_packet(&idr2.payload).unwrap().expect("recovered 640x360 IDR");
         assert_eq!((recovered.width, recovered.height), (w2, h2));
+    }
+
+    #[test]
+    fn test_openh264_fallback_clamps_4k_and_max_dims_to_1080p_and_decodes_cleanly() {
+        // Counterexample proof: feeding 4096x2304 (36,864 MBs) directly to OpenH264 without our
+        // 1080p software-tier clamp previously failed or crawled at <12 FPS; now it clamps to
+        // 1920x1080 (preserving 16:9 aspect ratio) and roundtrips cleanly.
+        let (w, h) = (4096u32, 2304u32);
+        let bgra = vec![164u8; (w * h * 4) as usize];
+        let mut enc = ScreenEncoder::new(w, h, false);
+        enc.set_force_openh264(true);
+
+        let pkt = enc
+            .encode_bgra(w, h, &bgra)
+            .expect("OpenH264 4K->1080p encode must never fail")
+            .expect("IDR frame emitted");
+        assert!(pkt.is_keyframe);
+        assert_eq!((pkt.width, pkt.height), (1920, 1080));
+        assert_eq!(enc.active_codec_tier(), Some(CodecTier::OpenH264Software));
+        assert_eq!(packet_video_codec(&pkt.payload), Some(VideoCodec::H264));
+
+        let mut dec = ScreenDecoder::new();
+        dec.set_force_openh264(true);
+        let planes = dec
+            .decode_packet(&pkt.payload)
+            .expect("OpenH264 decode must succeed")
+            .expect("decoded 1080p planes");
+        assert_eq!((planes.width, planes.height), (1920, 1080));
     }
 }

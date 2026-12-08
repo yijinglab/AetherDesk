@@ -1,13 +1,13 @@
-//! Geometry of a locked decoder NV12 surface, kept free of COM types so it is unit-testable on any
-//! platform.
+//! Geometry and zero-poison sanity checks for locked/staged decoder NV12 surfaces, kept free of
+//! COM types so they are 100% unit-testable on any platform.
 //!
 //! The decoder hands back a surface whose rows are `pitch` bytes apart. The luma plane occupies
 //! `rows` rows and the interleaved `UV` plane starts right after it (`rows` can exceed the picture
 //! height because decoders pad it). The packet header carries the size the Host *announced*, which
 //! disagrees with the surface for the picture still in flight when the stream is resized, so every
-//! copy bound has to come from the surface, never from the header alone.
+//! copy bound has to come from the surface and mapped buffer ceiling, never from the header alone.
 
-/// Validated copy region inside a locked NV12 surface.
+/// Validated copy region inside a locked or staged NV12 surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Nv12Copy {
     /// Picture width in luma samples (even, never wider than the stride).
@@ -35,6 +35,23 @@ pub fn plan_nv12_copy(
     pitch: usize,
     surface_rows: usize,
 ) -> Result<Nv12Copy, String> {
+    plan_nv12_copy_bounded(announced, decoded, pitch, surface_rows, None)
+}
+
+/// Like [`plan_nv12_copy`], additionally constrained by the physical byte ceiling `mapped_len`
+/// reported by `IMF2DBuffer2::Lock2DSize` / `IMFMediaBuffer::Lock`.
+///
+/// On AMD APU WDDM drivers, `ID3D11Texture2D::GetDesc` on a pre-allocated 4K DXVA pool can report
+/// `Height = 2160` while `Lock2DSize` for an active `1920x1080` frame only maps `pitch * 1088 * 3 / 2`
+/// bytes (`mapped_len`). Clamping `surface_rows` to the mapped NV12 capacity and rejecting any plan
+/// whose read range exceeds `mapped_len` eliminates `0xC0000005` out-of-bounds read crashes.
+pub fn plan_nv12_copy_bounded(
+    announced: (u32, u32),
+    decoded: (u32, u32),
+    pitch: usize,
+    surface_rows: usize,
+    mapped_len: Option<usize>,
+) -> Result<Nv12Copy, String> {
     let limit_w = if decoded.0 > 0 { decoded.0 } else { announced.0 };
     let limit_h = if decoded.1 > 0 { decoded.1 } else { announced.1 };
     let width = ((announced.0.min(limit_w) & !1) as usize).min(pitch & !1);
@@ -45,16 +62,37 @@ pub fn plan_nv12_copy(
         ));
     }
 
-    let rows = surface_rows.max(height);
+    let mut rows = surface_rows.max(height);
+    if let Some(buf_len) = mapped_len {
+        let max_mapped_rows = ((buf_len.saturating_mul(2)) / (3 * pitch.max(1))) & !1;
+        if rows > max_mapped_rows && max_mapped_rows >= height {
+            rows = max_mapped_rows;
+        }
+    }
+
     let uv_base = pitch * rows;
     let total = uv_base + pitch * (rows / 2);
     let luma_end = (height - 1) * pitch + width;
     let chroma_end = uv_base + (height / 2).saturating_sub(1) * pitch + width;
-    if luma_end > total || chroma_end > total {
+    let read_end = luma_end.max(chroma_end);
+    if read_end > total {
         return Err(format!(
-            "decoded picture {width}x{height} exceeds surface (pitch {pitch}, rows {rows}, need {}, have {total})",
-            luma_end.max(chroma_end)
+            "decoded picture {width}x{height} exceeds surface (pitch {pitch}, rows {rows}, need {read_end}, have {total})"
         ));
+    }
+    if let Some(buf_len) = mapped_len {
+        if read_end > buf_len {
+            return Err(format!(
+                "decoded picture {width}x{height} exceeds mapped buffer ({buf_len} < {read_end}, pitch {pitch}, rows {rows})"
+            ));
+        }
+        return Ok(Nv12Copy {
+            width,
+            height,
+            pitch,
+            uv_base,
+            total: total.min(buf_len),
+        });
     }
     Ok(Nv12Copy {
         width,
@@ -63,6 +101,52 @@ pub fn plan_nv12_copy(
         uv_base,
         total,
     })
+}
+
+/// Fast (`<0.01 ms`) 64-point uniform grid canary detecting unmapped/un-detiled zero-filled GPU
+/// NV12 surfaces (`Y <= 1, U <= 1, V <= 1`).
+///
+/// Under every YUV standard (BT.601/BT.709 Studio AND Full-Range), `(Y <= 1, U <= 1, V <= 1)` lies
+/// outside the valid RGB `[0, 255]^3` color cube (pitch-black RGB `(0,0,0)` has neutral chroma
+/// `U = 128, V = 128`; pure green has `Y ~ 173`), and when fed to the YUV->RGB presenter shader
+/// renders as a solid green screen (`RGB(0, 77, 0)`). Catching it here prevents green flashes and
+/// triggers immediate hardware failover / codec degradation.
+pub fn is_nv12_zero_poisoned(
+    y_plane: &[u8],
+    uv_plane: &[u8],
+    width: usize,
+    height: usize,
+) -> bool {
+    let w = width & !1;
+    let h = height & !1;
+    if w == 0 || h == 0 {
+        return true;
+    }
+    let ch = h / 2;
+    if y_plane.len() < w * h || uv_plane.len() < w * ch {
+        return true;
+    }
+
+    const GRID: usize = 8;
+    let mut total_samples = 0usize;
+    let mut illegal_zero_samples = 0usize;
+    for gy in 0..GRID {
+        let py = ((gy * (h - 1)) / (GRID - 1)).min(h - 1);
+        let cy = (py / 2).min(ch - 1);
+        for gx in 0..GRID {
+            let px = ((gx * (w - 1)) / (GRID - 1)).min(w - 1);
+            let uv_x = (px & !1).min(w - 2);
+            let y = y_plane[py * w + px];
+            let u = uv_plane[cy * w + uv_x];
+            let v = uv_plane[cy * w + uv_x + 1];
+            total_samples += 1;
+            if y <= 1 && u <= 1 && v <= 1 {
+                illegal_zero_samples += 1;
+            }
+        }
+    }
+    // >= 61 / 64 (~95%) illegal `(0, 0, 0)` YUV samples indicates an uninitialized/un-detiled GPU buffer.
+    illegal_zero_samples * 20 >= total_samples * 19
 }
 
 #[cfg(test)]
@@ -78,7 +162,6 @@ mod tests {
 
     #[test]
     fn test_normal_picture_is_cropped_out_of_a_padded_surface() {
-        // 1614x908 announced, decoder surface padded to 1616x912, stride 1664.
         let plan = plan_nv12_copy((1614, 908), (1616, 912), 1664, 912).unwrap();
         assert_eq!((plan.width, plan.height), (1614, 908));
         assert_eq!(plan.uv_base, 1664 * 912);
@@ -88,9 +171,6 @@ mod tests {
 
     #[test]
     fn test_in_flight_picture_of_the_old_size_is_not_read_with_the_new_header() {
-        // The crash: after a window resize the header announced 1672 wide while the decoder still
-        // returned a picture from the old 1616x912 stream with a 1664-byte stride. Trusting the
-        // header ran the last chroma row 8 bytes past the surface.
         let plan = plan_nv12_copy((1672, 940), (1616, 912), 1664, 912).unwrap();
         assert_eq!((plan.width, plan.height), (1616, 912));
         assert!(copy_end(&plan) <= plan.total);
@@ -109,6 +189,48 @@ mod tests {
         let plan = plan_nv12_copy((640, 480), (640, 480), 640, 100).unwrap();
         assert_eq!(plan.uv_base, 640 * 480);
         assert!(copy_end(&plan) <= plan.total);
+    }
+
+    #[test]
+    fn test_bounded_copy_clamps_4k_placeholder_rows_to_actual_1080p_mapped_buffer() {
+        // Reproduces the AMD APU Lock2DSize crash: 4K DXVA placeholder reported 2160 surface_rows,
+        // while Lock2DSize mapped a 1920x1088 NV12 staging buffer (buf_len = 1920 * 1088 * 3 / 2).
+        let buf_len = 1920 * 1088 * 3 / 2;
+        let plan =
+            plan_nv12_copy_bounded((1920, 1080), (1920, 1088), 1920, 2160, Some(buf_len)).unwrap();
+        assert_eq!((plan.width, plan.height), (1920, 1080));
+        assert_eq!(plan.uv_base, 1920 * 1088);
+        assert!(copy_end(&plan) <= buf_len);
+        assert!(plan.total <= buf_len);
+
+        // Truly truncated mapped buffer smaller than 1920x1080 NV12 is rejected cleanly instead of crashing.
+        assert!(plan_nv12_copy_bounded((1920, 1080), (1920, 1080), 1920, 1080, Some(1024)).is_err());
+    }
+
+    #[test]
+    fn test_zero_poisoned_green_frame_canary_distinguishes_zero_buffer_from_black_and_green() {
+        let (w, h) = (1920usize, 1080usize);
+        // 1. Un-detiled / unmapped AMD zero buffer (Y=0, U=0, V=0 -> RGB(0, 77, 0) green screen): caught!
+        let zero_y = vec![0u8; w * h];
+        let zero_uv = vec![0u8; w * (h / 2)];
+        assert!(is_nv12_zero_poisoned(&zero_y, &zero_uv, w, h));
+
+        // 2. Valid Studio-range pitch-black desktop (Y=16, U=128, V=128): NOT poisoned!
+        let black_y = vec![16u8; w * h];
+        let neutral_uv = vec![128u8; w * (h / 2)];
+        assert!(!is_nv12_zero_poisoned(&black_y, &neutral_uv, w, h));
+
+        // 3. Valid Full-range pitch-black desktop (Y=0, U=128, V=128): NOT poisoned!
+        assert!(!is_nv12_zero_poisoned(&zero_y, &neutral_uv, w, h));
+
+        // 4. Genuine bright-green desktop wallpaper (BT.709 RGB(0,255,0) -> Y=173, U=42, V=26): NOT poisoned!
+        let green_y = vec![173u8; w * h];
+        let mut green_uv = Vec::with_capacity(w * (h / 2));
+        for _ in 0..(w / 2) * (h / 2) {
+            green_uv.push(42);
+            green_uv.push(26);
+        }
+        assert!(!is_nv12_zero_poisoned(&green_y, &green_uv, w, h));
     }
 
     #[test]

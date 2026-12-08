@@ -52,6 +52,9 @@ pub const CAP_RELATIVE_MOUSE: u32 = 1 << 6;
 pub const CAP_TRUSTED_AUTH: u32 = 1 << 7;
 /// Indicates Host support for Virtual-Display-Driver headless creation and dynamic resolution changes.
 pub const CAP_VIRTUAL_DISPLAY: u32 = 1 << 8;
+/// Indicates peer support for closed-loop 3-tier codec probing & automatic degradation
+/// (`HEVC HW -> AVC HW -> OpenH264 1080p SW`) via `RequestCodecTier` / `ReportActiveCodecTier`.
+pub const CAP_CODEC_NEGOTIATION: u32 = 1 << 9;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
@@ -409,6 +412,21 @@ pub enum ControlMessage {
         active_height: u32,
         vdd_enabled: bool,
         active_is_owned_vdd: bool,
+    },
+    /// Viewer requests the Host to step down monotonically along the 3-tier codec DAG
+    /// (`0 = HevcHardware -> 1 = AvcHardware -> 2 = OpenH264Software @ <=1080p`) when local
+    /// hardware decoding fails, produces poisoned zero-filled green surfaces, or times out.
+    /// Sent only when `CAP_CODEC_NEGOTIATION` is granted; appended last for wire compatibility.
+    RequestCodecTier {
+        tier: u8,
+        reason: String,
+    },
+    /// Host informs the Viewer that the active encoder stepped down monotonically along the
+    /// 3-tier codec DAG (`1 = AvcHardware`, `2 = OpenH264Software @ <=1080p`).
+    /// Sent only when `CAP_CODEC_NEGOTIATION` is granted; appended last for wire compatibility.
+    ReportActiveCodecTier {
+        tier: u8,
+        reason: String,
     },
 }
 
@@ -1495,6 +1513,32 @@ mod tests {
                     ),
                     (2, 1, 3840, 2160, true, true)
                 );
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let req_tier = ControlMessage::RequestCodecTier {
+            tier: 2,
+            reason: "AMD H.264 DXVA zero-surface fallback".into(),
+        };
+        let framed_req = req_tier.encode_framed().unwrap();
+        match ControlMessage::decode_payload(&framed_req[4..]).unwrap() {
+            ControlMessage::RequestCodecTier { tier, reason } => {
+                assert_eq!(tier, 2);
+                assert!(reason.contains("DXVA"));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let rep_tier = ControlMessage::ReportActiveCodecTier {
+            tier: 1,
+            reason: "Host HEVC HW encoder unavailable".into(),
+        };
+        let framed_rep = rep_tier.encode_framed().unwrap();
+        match ControlMessage::decode_payload(&framed_rep[4..]).unwrap() {
+            ControlMessage::ReportActiveCodecTier { tier, reason } => {
+                assert_eq!(tier, 1);
+                assert!(reason.contains("HEVC"));
             }
             other => panic!("unexpected variant: {other:?}"),
         }

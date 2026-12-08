@@ -1,6 +1,6 @@
 use aether_capture::{CapturedDesktopFrame, DesktopCapturer};
 use aether_vdd::{SessionDisplay, VddController, VddResolution};
-use aether_codec::{ScreenEncoder, DEFAULT_MAX_OUTPUT};
+use aether_codec::{clamp_max_dims_for_tier, CodecTier, ScreenEncoder, DEFAULT_MAX_OUTPUT};
 use aether_input::{ClipboardBridge, InputInjector};
 use aether_media::{
     packetize_frame_with_fec, AbrController, AbrDecision, DeliveryRate, NetworkTier, WindowedMin,
@@ -8,8 +8,8 @@ use aether_media::{
 use aether_net::{HostSession, IncomingDatagram, ViewerSession};
 use aether_proto::{
     normalize_cursor_coord, ControlMessage, CursorPosDatagram, InputEvent, InputOrderer,
-    SequencedInputFrame, CAP_AUDIO_STREAM, CAP_CLIPBOARD_SYNC, CAP_FILE_TRANSFER,
-    CAP_INPUT_CONTROL,
+    SequencedInputFrame, CAP_AUDIO_STREAM, CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION,
+    CAP_FILE_TRANSFER, CAP_INPUT_CONTROL,
 };
 use parking_lot::{Condvar, Mutex};
 use std::{
@@ -100,8 +100,12 @@ struct SharedEncoderState {
     /// Excess of the latest send->ACK time over its windowed floor: how long the newest frame sat in
     /// queues on the path (0 when no measurement yet).
     ack_queue_us: u32,
-    /// Viewer requested HEVC (`ConfigureCodec`).
+    /// Viewer requested HEVC (`ConfigureCodec`), masked by monotonic `min_locked_tier`.
     hevc: bool,
+    /// Latched when `RequestCodecTier` or Host HW failure degrades the session to Tier-2 OpenH264.
+    force_openh264: bool,
+    /// Monotonic session codec tier floor (`0 = HevcHardware <= 1 = AvcHardware <= 2 = OpenH264Software`).
+    min_locked_tier: CodecTier,
     /// Largest stream size requested by the Viewer (`ControlMessage::StreamViewport`).
     max_output: (u32, u32),
     /// Pending virtual display resolution request (`SetVirtualDisplayMode` or client Auto match).
@@ -193,6 +197,8 @@ pub async fn serve_authenticated_peer(
         min_ack_rtt_us: 0,
         ack_queue_us: 0,
         hevc: false,
+        force_openh264: false,
+        min_locked_tier: CodecTier::HevcHardware,
         max_output: DEFAULT_MAX_OUTPUT,
         pending_vdd_mode: None,
         pending_vdd_toggle: None,
@@ -521,10 +527,43 @@ pub async fn serve_authenticated_peer(
                     });
                 }
                 ControlMessage::ConfigureCodec { hevc } => {
-                    tracing::info!("viewer codec request: hevc={hevc}");
                     let mut guard = cfg_ctrl.lock();
-                    guard.hevc = hevc;
+                    let allowed_hevc = hevc
+                        && !guard.force_openh264
+                        && guard.min_locked_tier == CodecTier::HevcHardware;
+                    tracing::info!(
+                        "viewer codec request: hevc={hevc} -> effective_hevc={allowed_hevc} (floor={:?})",
+                        guard.min_locked_tier
+                    );
+                    if guard.hevc != allowed_hevc {
+                        guard.hevc = allowed_hevc;
+                    }
                     guard.force_keyframe = true;
+                }
+                ControlMessage::RequestCodecTier { tier, reason } => {
+                    let req_tier = CodecTier::from_u8(tier);
+                    let mut guard = cfg_ctrl.lock();
+                    if req_tier > guard.min_locked_tier {
+                        guard.min_locked_tier = req_tier;
+                    }
+                    let eff_tier = guard.min_locked_tier;
+                    guard.hevc = eff_tier.uses_hevc();
+                    guard.force_openh264 = eff_tier.forces_openh264();
+                    if eff_tier.clamps_to_1080p() {
+                        guard.max_output = clamp_max_dims_for_tier(
+                            guard.max_output.0,
+                            guard.max_output.1,
+                            eff_tier,
+                        );
+                    }
+                    guard.force_keyframe = true;
+                    tracing::warn!(
+                        "viewer requested codec tier {:?} ({reason}) -> active floor {:?}, max_output={}x{}",
+                        req_tier,
+                        eff_tier,
+                        guard.max_output.0,
+                        guard.max_output.1
+                    );
                 }
                 ControlMessage::ConfigureStream {
                     max_fps,
@@ -598,12 +637,18 @@ pub async fn serve_authenticated_peer(
                     max_height,
                 } => {
                     let (cw, ch) = clamp_to_4k_aspect(max_width, max_height);
-                    tracing::info!(
-                        "viewer requested stream size up to {max_width}x{max_height} (clamped {cw}x{ch})"
-                    );
                     let mut g = cfg_ctrl.lock();
-                    g.max_output = (cw, ch);
-                    if max_width < 65_535 && max_height < 65_535 {
+                    let (eff_w, eff_h) = clamp_max_dims_for_tier(cw, ch, g.min_locked_tier);
+                    tracing::info!(
+                        "viewer requested stream size up to {max_width}x{max_height} (clamped {eff_w}x{eff_h}, tier={:?})",
+                        g.min_locked_tier
+                    );
+                    g.max_output = (eff_w, eff_h);
+                    // Preserve virtual display desktop geometry when OpenH264 1080p stream clamp is active.
+                    if !g.min_locked_tier.clamps_to_1080p()
+                        && max_width < 65_535
+                        && max_height < 65_535
+                    {
                         let hz = u32::from(g.decision.max_fps).max(60);
                         g.pending_vdd_mode = Some(VddResolution::clamped(cw, ch, hz));
                     }
@@ -633,7 +678,11 @@ pub async fn serve_authenticated_peer(
                     );
                     let mut g = cfg_ctrl.lock();
                     if enabled {
-                        g.max_output = (g.max_output.0.max(cw), g.max_output.1.max(ch));
+                        g.max_output = clamp_max_dims_for_tier(
+                            g.max_output.0.max(cw),
+                            g.max_output.1.max(ch),
+                            g.min_locked_tier,
+                        );
                     }
                     g.pending_vdd_toggle = Some((enabled, mode));
                 }
@@ -1619,7 +1668,10 @@ pub async fn serve_authenticated_peer(
             // completion accumulates capture+encode time into the period, so a 60fps target
             // actually ran at ~46-51fps and DXGI frames were repeatedly overwritten.
             let mut next_due = Instant::now();
-            let mut last_yuv444_frame: Option<CapturedDesktopFrame> = None;
+            let mut last_desktop_frame: Option<CapturedDesktopFrame> = None;
+            let mut applied_hevc = false;
+            let mut applied_force_openh264 = false;
+            let mut last_reported_codec_tier: Option<CodecTier> = None;
             let mut motion_burst_frames: u32 = 0;
             let mut had_motion_burst = false;
             let mut last_motion_at = Instant::now();
@@ -1941,7 +1993,13 @@ pub async fn serve_authenticated_peer(
                 let epoch_switched = state_snap.capture_epoch != last_encoded_epoch;
                 if epoch_switched {
                     held_async_encoded = None;
-                    last_yuv444_frame = None;
+                    last_desktop_frame = None;
+                }
+                let want_hevc = state_snap.hevc && !state_snap.force_openh264;
+                let codec_switch_pending =
+                    want_hevc != applied_hevc || state_snap.force_openh264 != applied_force_openh264;
+                if codec_switch_pending {
+                    held_async_encoded = None;
                 }
                 let mut frame_is_synthetic = false;
                 let mut frame_captured_at: Option<Instant> = None;
@@ -1951,11 +2009,7 @@ pub async fn serve_authenticated_peer(
                     None
                 } else if let Some(desktop) = frame_slot.take_wait(slot_wait) {
                     last_encoded_epoch = state_snap.capture_epoch;
-                    last_yuv444_frame = if state_snap.yuv444 {
-                        Some(desktop.clone())
-                    } else {
-                        None
-                    };
+                    last_desktop_frame = Some(desktop.clone());
                     let now = Instant::now();
                     if now.saturating_duration_since(last_motion_at) <= Duration::from_millis(150) {
                         motion_burst_frames = motion_burst_frames.saturating_add(1);
@@ -1970,8 +2024,13 @@ pub async fn serve_authenticated_peer(
                     encoder.set_sharpness_boost(false);
                     Some(desktop)
                 } else if !epoch_switched && shared_cfg.lock().force_keyframe {
-                    if state_snap.yuv444 {
-                        if let Some(cached) = last_yuv444_frame.clone() {
+                    if state_snap.yuv444 || codec_switch_pending {
+                        // On a completely static desktop where DXGI emits 0 new frames, a mid-session
+                        // codec tier downgrade (`HEVC -> H.264 HW -> OpenH264 1080p`) tears down the
+                        // old hardware encoder, so `reencode_last_frame()` has no initialized backend
+                        // yet. Re-feeding `last_desktop_frame` through the live encode path immediately
+                        // initializes the new codec tier and delivers a fresh IDR in <10ms!
+                        if let Some(cached) = last_desktop_frame.clone() {
                             had_motion_burst = false;
                             motion_burst_frames = 0;
                             frame_is_synthetic = true;
@@ -2117,7 +2176,7 @@ pub async fn serve_authenticated_peer(
                 } else {
                     let mut desktop = frame_to_encode.expect("frame_to_encode present");
                     frame_captured_at = Some(desktop.captured_at);
-                    let (force_kf, yuv444, hevc, bitrate_kbps, fec_ratio, max_output) = {
+                    let (force_kf, yuv444, hevc, force_openh264, bitrate_kbps, fec_ratio, max_output) = {
                         let mut g = shared_cfg.lock();
                         let fk = g.force_keyframe;
                         g.force_keyframe = false;
@@ -2125,16 +2184,21 @@ pub async fn serve_authenticated_peer(
                             fk,
                             g.yuv444,
                             g.hevc,
+                            g.force_openh264,
                             g.decision.target_bitrate_kbps,
                             g.decision.fec_redundancy_ratio,
                             g.max_output,
                         )
                     };
 
+                    encoder.set_force_openh264(force_openh264);
                     if force_kf {
                         encoder.request_keyframe();
                     }
-                    encoder.set_codec(hevc);
+                    let eff_hevc = hevc && !force_openh264;
+                    encoder.set_codec(eff_hevc);
+                    applied_hevc = eff_hevc;
+                    applied_force_openh264 = force_openh264;
                     // 5-tier IDR burst cap: 6x on L1 LAN, 4x on L2 IPv6, 3x on L3 P2P, 2x on L4 XDP, 1x on L5 n0.
                     encoder.set_idr_boost(state_snap.active_tier.idr_boost());
                     // Keep the sharpness floor (max QP) unless ABR or local backlog signals severe congestion.
@@ -2212,6 +2276,48 @@ pub async fn serve_authenticated_peer(
                         reported_backend = encoder.backend_label().to_string();
                         tracing::info!("video encoder: {reported_backend}");
                         let _ = notice_enc.send(format!("Video encoder: {reported_backend}"));
+                    }
+                    if let Some(actual_tier) = encoder.active_codec_tier() {
+                        let expected_tier = if applied_force_openh264 {
+                            CodecTier::OpenH264Software
+                        } else if applied_hevc {
+                            CodecTier::HevcHardware
+                        } else {
+                            CodecTier::AvcHardware
+                        };
+                        let should_report = actual_tier > expected_tier
+                            && last_reported_codec_tier.is_none_or(|prev| actual_tier > prev);
+                        if should_report {
+                            last_reported_codec_tier = Some(actual_tier);
+                            {
+                                let mut g = shared_cfg.lock();
+                                if actual_tier > g.min_locked_tier {
+                                    g.min_locked_tier = actual_tier;
+                                }
+                                g.hevc = g.min_locked_tier.uses_hevc();
+                                g.force_openh264 = g.min_locked_tier.forces_openh264();
+                                if g.min_locked_tier.clamps_to_1080p() {
+                                    g.max_output = clamp_max_dims_for_tier(
+                                        g.max_output.0,
+                                        g.max_output.1,
+                                        g.min_locked_tier,
+                                    );
+                                }
+                            }
+                            applied_hevc = actual_tier.uses_hevc();
+                            applied_force_openh264 = actual_tier.forces_openh264();
+                            if (granted_caps & CAP_CODEC_NEGOTIATION) != 0 {
+                                let rep = ControlMessage::ReportActiveCodecTier {
+                                    tier: actual_tier.to_u8(),
+                                    reason: reported_backend.clone(),
+                                };
+                                let tx = ctrl_tx_fallback.clone();
+                                rt_enc.spawn(async move {
+                                    let mut guard = tx.lock().await;
+                                    let _ = aether_net::write_control_msg(&mut guard, &rep).await;
+                                });
+                            }
+                        }
                     }
                     // The hardware encoder may need a moment before its first output.
                     let Some(encoded) = encoded else {
