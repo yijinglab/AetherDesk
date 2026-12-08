@@ -11,6 +11,7 @@ use crate::amf_ffi::{
 use crate::nv12_layout::{is_nv12_zero_poisoned, plan_nv12_copy};
 use crate::rate_plan::single_frame_vbv_bits;
 use crate::{copy_strided_plane_into, ChromaMode, DecodedYuvPlanes, VideoCodec};
+use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
@@ -149,7 +150,10 @@ pub struct AmfEncoder {
     label: String,
     frames_submitted: u64,
     frames_emitted: u64,
+    pending_hw_estimate: u32,
+    last_submit_at: Instant,
     last_emitted_at: Instant,
+    ready_queue: VecDeque<(Vec<u8>, bool)>,
     pending_force_idr: bool,
     idr_boost: u32,
     qp_cap_released: bool,
@@ -256,7 +260,10 @@ impl AmfEncoder {
                 label,
                 frames_submitted: 0,
                 frames_emitted: 0,
+                pending_hw_estimate: 0,
+                last_submit_at: Instant::now(),
                 last_emitted_at: Instant::now(),
+                ready_queue: VecDeque::with_capacity(4),
                 pending_force_idr: true,
                 idr_boost: 3,
                 qp_cap_released: false,
@@ -566,7 +573,7 @@ impl AmfEncoder {
     }
 
     pub fn has_pending(&self) -> bool {
-        self.in_flight() > 0
+        !self.ready_queue.is_empty() || self.pending_hw_estimate > 0
     }
 
     fn apply_qp_caps(&mut self) {
@@ -610,7 +617,7 @@ impl AmfEncoder {
             return;
         }
         // Avoid mid-flight AMF property lock contention if an async surface is still encoding.
-        if active && self.in_flight() > 0 {
+        if active && self.pending_hw_estimate > 0 {
             return;
         }
         self.sharpness_boost = active;
@@ -694,51 +701,59 @@ impl AmfEncoder {
         Ok(())
     }
 
-    #[inline]
-    fn in_flight(&self) -> u64 {
-        self.frames_submitted.saturating_sub(self.frames_emitted)
-    }
-
-    /// Single-packet poll; does zero FFI calls when `in_flight == 0`.
-    fn query_one_output(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
-        if self.in_flight() == 0 {
-            return Ok(None);
+    /// Queries `AMFComponent::QueryOutput` once unconditionally (used during `AMF_INPUT_FULL`
+    /// backpressure and active harvest, matching FFmpeg `libavcodec/amfenc.c` `ff_amf_receive_packet`
+    /// without relying on `submitted - emitted` counter arithmetic that drifts if VCE absorbs a frame).
+    fn query_hw_once_into_queue(&mut self, force_call: bool) -> Result<bool, String> {
+        if !force_call && self.pending_hw_estimate == 0 {
+            return Ok(false);
         }
         unsafe {
             let mut out_data: *mut AMFData = std::ptr::null_mut();
             let rc = ((*(*self.encoder).pVtbl).QueryOutput)(self.encoder, &mut out_data);
             if rc == AMF_OK && !out_data.is_null() {
                 self.frames_emitted = self.frames_emitted.saturating_add(1);
+                self.pending_hw_estimate = self.pending_hw_estimate.saturating_sub(1);
                 self.last_emitted_at = Instant::now();
-                return Ok(extract_amf_packet(out_data, self.codec));
+                if let Some(pkt) = extract_amf_packet(out_data, self.codec) {
+                    self.ready_queue.push_back(pkt);
+                    return Ok(true);
+                }
+                return Ok(false);
             }
             if rc == AMF_REPEAT || rc == AMF_OK || rc == AMF_EOF {
-                return Ok(None);
+                // Reconcile estimate silently if VCE internally absorbed/skipped a frame >90 ms ago
+                // so idle polling drops back to 0 FFI calls without ever blocking `SubmitInput`.
+                if self.pending_hw_estimate > 0
+                    && self.last_submit_at.elapsed() >= Duration::from_millis(90)
+                {
+                    self.pending_hw_estimate = 0;
+                }
+                return Ok(false);
             }
             Err(format!("AMF QueryOutput failed: {rc}"))
         }
     }
 
-    /// Hybrid event + wall-clock deadline harvest: uses native `QueryTimeout = 1` event wakeups on
-    /// modern drivers, and smoothly falls back to micro-yield + 1 ms user-space sleeps on older
-    /// Polaris drivers where `HevcQueryTimeout` is ignored (`QueryOutput` returns in ~1 us).
-    fn poll_until_output(&mut self, budget: Duration) -> Result<Option<(Vec<u8>, bool)>, String> {
-        if self.in_flight() == 0 {
-            return Ok(None);
+    /// Hybrid event + wall-clock deadline harvest: wakes immediately (<0.05 ms) on `QueryTimeout = 1`
+    /// drivers and falls back smoothly to 1 ms sleeps on older Polaris drivers.
+    fn poll_hw_into_queue(&mut self, budget: Duration, force_call: bool) -> Result<bool, String> {
+        if !force_call && self.pending_hw_estimate == 0 {
+            return Ok(false);
         }
         let start = Instant::now();
         let deadline = start + budget;
         loop {
             let call_t0 = Instant::now();
-            if let Some(pkt) = self.query_one_output()? {
-                return Ok(Some(pkt));
+            if self.query_hw_once_into_queue(force_call)? {
+                return Ok(true);
             }
-            if self.in_flight() == 0 {
-                return Ok(None);
+            if !force_call && self.pending_hw_estimate == 0 {
+                return Ok(false);
             }
             let now = Instant::now();
             if now >= deadline {
-                return Ok(None);
+                return Ok(false);
             }
             if now.saturating_duration_since(call_t0) < Duration::from_micros(250) {
                 if now.saturating_duration_since(start) < Duration::from_micros(400) {
@@ -757,36 +772,15 @@ impl AmfEncoder {
         force_idr: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
         self.pending_force_idr |= force_idr;
-        const MAX_IN_FLIGHT: u64 = 2;
 
-        let mut drained_older_pkt = self.query_one_output()?;
-
-        if self.in_flight() >= MAX_IN_FLIGHT && drained_older_pkt.is_none() {
-            drained_older_pkt = self.poll_until_output(Duration::from_millis(14))?;
-            if self.in_flight() >= MAX_IN_FLIGHT && drained_older_pkt.is_none() {
-                if self.last_emitted_at.elapsed() >= Duration::from_millis(150) {
-                    tracing::warn!(
-                        "AMF {} in_flight watchdog reset after {}ms (submitted={}, emitted={}); latching IDR",
-                        self.codec.label(),
-                        self.last_emitted_at.elapsed().as_millis(),
-                        self.frames_submitted,
-                        self.frames_emitted,
-                    );
-                    self.frames_emitted = self.frames_submitted;
-                    self.last_emitted_at = Instant::now();
-                    self.pending_force_idr = true;
-                } else {
-                    // Leave `self.pending_force_idr` intact so a forced IDR is never lost!
-                    return Ok(None);
-                }
-            }
+        // 1. FFmpeg `amfenc.c` pattern: harvest any already-completed async packet first without
+        //    gating `SubmitInput` on `submitted - emitted` (which previously leaked +1 whenever
+        //    VCE skipped a frame and caused 150-182 ms stalls + spurious 4K IDR bursts).
+        if self.ready_queue.is_empty() && self.pending_hw_estimate > 0 {
+            let _ = self.query_hw_once_into_queue(false)?;
         }
 
         unsafe {
-            // Match FFmpeg `amf_submit_frame_locked` (`libavcodec/amfenc.c`): hold
-            // `ID3D11Multithread` across `CreateSurfaceFromDX11Native` and `SubmitInput`
-            // (without a redundant second `Flush()`, as `d3d11_csc` / `reencode_last_surface`
-            // already flushed), and release BEFORE `QueryOutput`!
             let mut surface: *mut AMFSurface = std::ptr::null_mut();
             let tag_idr = self.pending_force_idr;
             {
@@ -836,8 +830,11 @@ impl AmfEncoder {
                 }
             }
 
+            // 2. Submit directly to AMF hardware; ONLY drain/wait when VCE/VCN itself signals
+            //    `AMF_INPUT_FULL` (preserving every drained P-frame inside `self.ready_queue`).
             let t0 = Instant::now();
-            let submit_deadline = t0 + Duration::from_millis(12);
+            let submit_budget = Duration::from_millis(if self.width >= 3200 { 45 } else { 20 });
+            let submit_deadline = t0 + submit_budget;
             let mut input_full_retries = 0u32;
             loop {
                 let rc = {
@@ -845,29 +842,23 @@ impl AmfEncoder {
                     ((*(*self.encoder).pVtbl).SubmitInput)(self.encoder, surface as *mut AMFData)
                 };
                 if rc == AMF_OK {
-                    if self.in_flight() == 0 {
-                        self.last_emitted_at = Instant::now();
-                    }
                     self.frames_submitted = self.frames_submitted.saturating_add(1);
+                    self.pending_hw_estimate = self.pending_hw_estimate.saturating_add(1).min(8);
+                    self.last_submit_at = Instant::now();
                     if tag_idr {
-                        // Clear `pending_force_idr` ONLY after AMF actually accepted the IDR surface!
                         self.pending_force_idr = false;
                     }
                     break;
                 }
                 if rc == AMF_INPUT_FULL {
-                    if drained_older_pkt.is_none() {
-                        // `QueryTimeout = 1` waits up to 1ms on AMF's internal Win32 event.
-                        drained_older_pkt = self.query_one_output()?;
-                    }
+                    let _ = self.poll_hw_into_queue(Duration::from_millis(2), true)?;
                     if Instant::now() < submit_deadline {
                         input_full_retries += 1;
-                        std::thread::yield_now();
                         continue;
                     }
                     let _lock = AmfD3d11Lock::acquire(self.multithread.as_ref());
                     let _ = ((*(*surface).pVtbl).Release)(surface);
-                    return Ok(drained_older_pkt);
+                    return Ok(self.ready_queue.pop_front());
                 }
                 let _lock = AmfD3d11Lock::acquire(self.multithread.as_ref());
                 let _ = ((*(*surface).pVtbl).Release)(surface);
@@ -879,35 +870,34 @@ impl AmfEncoder {
                 let _ = ((*(*surface).pVtbl).Release)(surface);
             }
 
-            // Event-driven harvest (`QueryTimeout = 1` ms per poll): wakes immediately (<0.05ms)
-            // when VCE finishes so both 1080p/2K (~2-4ms) and 4K (~9-15ms) return in the same call
-            // (`in_flight == 0`), avoiding 1-frame pipeline lag and concurrent CSC+VCE contention.
-            if drained_older_pkt.is_none() {
-                // Allow up to 45 ms on the very first cold IDR (`frames_emitted == 0`) so Polaris
-                // RX 480 VCE 3.4 / sleeping PCIe dGPUs waking from 300 MHz DPM ULV emit IDR #1 on
-                // Frame #1 (`poll_until_output` returns immediately as soon as VCE/VCN finishes).
+            // 3. Event-driven harvest (`QueryTimeout = 1` wakes in <0.05 ms as soon as VCE finishes):
+            //    Polaris RX 480 VCE 3.4 encodes 4K (`3840x2160`) HEVC frames in ~18.3-21.7 ms, so a
+            //    28 ms 4K ceiling harvests 4K frames synchronously in the same call with 0 lag!
+            if self.ready_queue.is_empty() {
                 let harvest_budget = Duration::from_millis(if self.frames_emitted == 0 {
                     45
                 } else if self.width >= 3200 {
-                    18
+                    28
+                } else if self.width >= 2560 {
+                    12
                 } else {
                     6
                 });
-                drained_older_pkt = self.poll_until_output(harvest_budget)?;
+                let _ = self.poll_hw_into_queue(harvest_budget, false)?;
             }
 
             if self.frames_submitted % 60 == 1 {
                 tracing::info!(
-                    "AMF {} single-device: submit={:.2}ms full_retries={} in_flight={} (submitted={}, emitted={})",
+                    "AMF {} single-device: submit={:.2}ms full_retries={} pending_est={} (submitted={}, emitted={})",
                     self.codec.label(),
                     submit_us as f64 / 1000.0,
                     input_full_retries,
-                    self.in_flight(),
+                    self.pending_hw_estimate,
                     self.frames_submitted,
                     self.frames_emitted,
                 );
             }
-            Ok(drained_older_pkt)
+            Ok(self.ready_queue.pop_front())
         }
     }
 
@@ -958,7 +948,11 @@ impl AmfEncoder {
     }
 
     pub fn poll_pending(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
-        self.poll_until_output(Duration::from_millis(4))
+        if let Some(pkt) = self.ready_queue.pop_front() {
+            return Ok(Some(pkt));
+        }
+        let _ = self.poll_hw_into_queue(Duration::from_millis(4), false)?;
+        Ok(self.ready_queue.pop_front())
     }
 }
 

@@ -637,10 +637,13 @@ impl GpuVideoState {
                 wgpu::PresentMode::Fifo,
             ]
         } else {
+            // Prefer `Mailbox` first, then `Immediate` BEFORE `Fifo`: on Windows DX12 Flip-Model
+            // swapchains where `Mailbox` is absent, falling back to `Fifo` blocked the Win32 UI
+            // input thread for up to 16.6 ms inside `get_current_texture()`, stalling mouse/keyboard!
             &[
                 wgpu::PresentMode::Mailbox,
-                wgpu::PresentMode::Fifo,
                 wgpu::PresentMode::Immediate,
+                wgpu::PresentMode::Fifo,
             ]
         };
         let present_mode = order
@@ -941,12 +944,12 @@ impl GpuVideoState {
         self.render_current();
     }
 
-    fn set_pan(&mut self, pan_x: f64, pan_y: f64) {
+    fn set_pan_deferred(&mut self, pan_x: f64, pan_y: f64) {
         if (pan_x - self.pan_x).abs() > 0.5 || (pan_y - self.pan_y).abs() > 0.5 {
             self.pan_x = pan_x;
             self.pan_y = pan_y;
             self.refresh_uniforms();
-            self.render_current();
+            self.window.request_redraw();
         }
     }
 
@@ -1978,8 +1981,12 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ViewportEvent) {
         match event {
             ViewportEvent::FrameAvailable => {
-                while let Some(planes) = self.latest_frame.as_ref().and_then(|q| q.take_latest()) {
-                    self.present_decoded_frame(event_loop, planes);
+                // Defer 12.4 MB 4K texture upload + DXGI `Present` to `WindowEvent::RedrawRequested`
+                // (`WM_PAINT`), which has strictly lower Win32 message priority than `WM_INPUT`,
+                // `WM_KEYDOWN`, `WM_LBUTTONDOWN`, and `WM_MOUSEMOVE` — guaranteeing keyboard & mouse
+                // input always preempts 4K frame rendering with 0 ms UI queue lag!
+                if let Some(gpu) = &self.gpu {
+                    gpu.window.request_redraw();
                 }
             }
             ViewportEvent::PresentFrame(planes) => {
@@ -2040,7 +2047,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         gpu.overlay_state.hud_line1 = short_hud;
                         if gpu.overlay_state.show_stats {
                             gpu.overlay_state.dirty = true;
-                            gpu.render_current();
+                            gpu.window.request_redraw();
                         }
                     }
                 }
@@ -2075,7 +2082,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         || (hud_changed && gpu.overlay_state.show_stats);
                     if need_redraw {
                         gpu.overlay_state.dirty = true;
-                        gpu.render_current();
+                        gpu.window.request_redraw();
                     }
                 }
             }
@@ -2223,7 +2230,19 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                if let Some(gpu) = &mut self.gpu {
+                // Drain to the single freshest decoded 4K frame (recycling any older intermediate
+                // frame without wasting PCIe upload bandwidth) and present once per WM_PAINT.
+                let mut newest = None;
+                if let Some(q) = &self.latest_frame {
+                    while let Some(planes) = q.take_latest() {
+                        if let Some(stale) = newest.replace(planes) {
+                            q.recycle(stale);
+                        }
+                    }
+                }
+                if let Some(planes) = newest {
+                    self.present_decoded_frame(event_loop, planes);
+                } else if let Some(gpu) = &mut self.gpu {
                     gpu.render_current();
                 }
             }
@@ -2232,20 +2251,6 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.last_cursor_pos = Some(position);
-                if !self.relative_mouse {
-                    if let Some(gpu) = &mut self.gpu {
-                        let in_top = position.y <= 56.0 * gpu.window.scale_factor().clamp(1.0, 2.25);
-                        let was_top = gpu.overlay_state.hover_top_zone;
-                        gpu.overlay_state.hover_top_zone = in_top;
-                        if in_top {
-                            gpu.overlay_state.last_hover_at = Instant::now();
-                        }
-                        if in_top != was_top {
-                            gpu.overlay_state.dirty = true;
-                            gpu.render_current();
-                        }
-                    }
-                }
                 if self.relative_mouse {
                     if let Some(gpu) = &self.gpu {
                         let size = gpu.window.inner_size();
@@ -2283,43 +2288,50 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         } else {
                             0.0
                         };
-                        gpu.set_pan(pan_x, pan_y);
+                        gpu.set_pan_deferred(pan_x, pan_y);
                     }
                 }
-                let Some(((nx, ny), inside)) =
+                // Transmit mouse coordinates immediately at 0.00 ms BEFORE any GPU render or UI work.
+                if let Some(((nx, ny), inside)) =
                     self.gpu.as_ref().map(|g| g.map_window_pos_to_norm(position))
-                else {
-                    return;
-                };
-                let was_inside = self.cursor_in_video;
-                // Inside the picture: normal move. On the way out (or while dragging over the bars):
-                // pin the remote pointer to the picture edge instead of leaving it short of it.
-                if (inside || was_inside || self.forwarded_buttons != 0)
-                    && (nx, ny) != self.last_norm_pos
                 {
-                    self.last_norm_pos = (nx, ny);
-                    // Hot path: hand the position straight to the network layer from this (UI)
-                    // thread as a latest-wins datagram, skipping the channel -> async task ->
-                    // 1ms-timer hop. Falls back to the channel until the network side is ready.
-                    if let Some(fast) = self
-                        .fast_move
-                        .read()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .as_ref()
+                    let was_inside = self.cursor_in_video;
+                    if (inside || was_inside || self.forwarded_buttons != 0)
+                        && (nx, ny) != self.last_norm_pos
                     {
-                        fast(nx, ny);
-                    } else {
-                        let _ = self
-                            .input_tx
-                            .send(InputEvent::MouseMove { norm_x: nx, norm_y: ny });
+                        self.last_norm_pos = (nx, ny);
+                        if let Some(fast) = self
+                            .fast_move
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                        {
+                            fast(nx, ny);
+                        } else {
+                            let _ = self
+                                .input_tx
+                                .send(InputEvent::MouseMove { norm_x: nx, norm_y: ny });
+                        }
+                    }
+                    if inside != was_inside {
+                        self.cursor_in_video = inside;
+                        if inside {
+                            self.apply_scaled_cursor(event_loop);
+                        } else {
+                            self.show_local_default_cursor();
+                        }
                     }
                 }
-                if inside != was_inside {
-                    self.cursor_in_video = inside;
-                    if inside {
-                        self.apply_scaled_cursor(event_loop);
-                    } else {
-                        self.show_local_default_cursor();
+                if let Some(gpu) = &mut self.gpu {
+                    let in_top = position.y <= 56.0 * gpu.window.scale_factor().clamp(1.0, 2.25);
+                    let was_top = gpu.overlay_state.hover_top_zone;
+                    gpu.overlay_state.hover_top_zone = in_top;
+                    if in_top {
+                        gpu.overlay_state.last_hover_at = Instant::now();
+                    }
+                    if in_top != was_top {
+                        gpu.overlay_state.dirty = true;
+                        gpu.window.request_redraw();
                     }
                 }
             }

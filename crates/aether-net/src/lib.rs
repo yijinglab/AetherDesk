@@ -1707,9 +1707,10 @@ impl AetherNode {
                     self.peer_store.remember(rec);
                 }
 
-                // Open dedicated highest-priority unidirectional stream for low-latency peripheral input
+                // Open dedicated highest-priority unidirectional stream (`i32::MAX` > control `100`
+                // > bulk file/clipboard/video `0`) so QUIC always schedules keyboard/mouse first.
                 let input_tx = conn.open_uni().await?;
-                let _ = input_tx.set_priority(100);
+                let _ = input_tx.set_priority(i32::MAX);
 
                 Ok(ViewerSession {
                     conn,
@@ -2376,7 +2377,7 @@ impl DualPathInputSender {
                     match tokio::time::timeout(STREAM_REOPEN_TIMEOUT, conn_stream.open_uni()).await
                     {
                         Ok(Ok(s)) => {
-                            let _ = s.set_priority(100);
+                            let _ = s.set_priority(i32::MAX);
                             current = Some(s);
                         }
                         _ => continue,
@@ -2401,7 +2402,7 @@ impl DualPathInputSender {
                     if let Ok(Ok(mut replacement)) =
                         tokio::time::timeout(STREAM_REOPEN_TIMEOUT, conn_stream.open_uni()).await
                     {
-                        let _ = replacement.set_priority(100);
+                        let _ = replacement.set_priority(i32::MAX);
                         if matches!(
                             tokio::time::timeout(
                                 STREAM_WRITE_TIMEOUT,

@@ -911,7 +911,7 @@ pub async fn serve_authenticated_peer(
         // modal window-drag `MoveSize` / lower-priority `WM_PAINT` repaint loop.
         let mut pending_drag_move: Option<InputEvent> = None;
         let mut last_drag_move_at = Instant::now() - Duration::from_millis(20);
-        const DRAG_MOVE_COALESCE_INTERVAL: Duration = Duration::from_millis(7);
+        const DRAG_MOVE_COALESCE_INTERVAL: Duration = Duration::from_millis(4);
         const STUCK_INPUT_RELEASE_TIMEOUT: Duration = Duration::from_millis(1800);
 
         let release_all_held = |injector: &mut InputInjector,
@@ -1777,7 +1777,7 @@ pub async fn serve_authenticated_peer(
     let udp_fp_enc = udp_fastpath.clone();
     let rt_enc = tokio::runtime::Handle::current();
     let notice_enc = on_notice.clone();
-    let last_input_enc = last_user_input_ms;
+    let _ = last_user_input_ms;
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<anyhow::Result<()>>();
 
     let enc_handle = std::thread::spawn(move || {
@@ -2099,20 +2099,10 @@ pub async fn serve_authenticated_peer(
                 backlog_since = None;
                 backlog_active = false;
 
-                let last_in_ms = last_input_enc.load(Ordering::Relaxed);
-                let now_in_ms = session_input_epoch.elapsed().as_millis() as u64;
-                let input_recently_active =
-                    last_in_ms > 0 && now_in_ms.saturating_sub(last_in_ms) <= 1_200;
-                let slot_wait = if input_recently_active {
-                    Duration::from_millis(2)
-                } else {
-                    Duration::from_millis(4)
-                };
-                let warm_keepalive_interval = if active_enc_w >= 3200 {
-                    Duration::from_millis(33)
-                } else {
-                    Duration::from_millis(20)
-                };
+                // Pure event-driven desktop capture wait (OpenUU / CrossDesk / RustDesk pattern):
+                // mouse & keyboard events ride dedicated out-of-band input/cursor channels and must
+                // NEVER synthesize fake 4K video re-encodes when desktop pixels haven't changed.
+                let slot_wait = Duration::from_millis(2);
 
                 let epoch_switched = state_snap.capture_epoch != last_encoded_epoch;
                 if epoch_switched {
@@ -2237,37 +2227,8 @@ pub async fn serve_authenticated_peer(
                         );
                         continue;
                     }
-                } else if !epoch_switched
-                    && !state_snap.yuv444
-                    && input_recently_active
-                    && total_encoded_frames > 0
-                    && !backlog_active
-                    && !draining
-                    && last_frame_sent.elapsed() >= warm_keepalive_interval
-                {
-                    // Active-interaction GPU warm-clock P-frame (Sunshine `minimum_fps_target` /
-                    // RustDesk `repeat_encode` equivalent): keeps AMD Polaris VCE / Intel Quick Sync
-                    // out of deep DPM ULV sleep (~300 MHz -> ~110 ms wake penalty on sporadic typing)
-                    // and flushes any 1-frame pipeline delay in ~300 bytes (<80 kbps), without
-                    // advancing `next_due` so any real DXGI frame encodes immediately with 0 ms wait.
-                    // Automatically returns to 0 FPS / 0 kbps 1.2 s after keyboard/mouse input stops.
-                    if let Ok(Some(warm_pkt)) = encoder.reencode_last_frame() {
-                        frame_is_synthetic = true;
-                        pre_encoded = Some(warm_pkt);
-                        None
-                    } else {
-                        maybe_send_telemetry(
-                            &mut last_telemetry_at,
-                            &mut encoded_count,
-                            encode_latency_ewma_us,
-                            local_drop_count,
-                            backlog_events,
-                            host_pipeline_ewma_us,
-                            &reported_backend,
-                        );
-                        continue;
-                    }
                 } else {
+                    let _ = (total_encoded_frames, &last_frame_sent);
                     maybe_send_telemetry(
                         &mut last_telemetry_at,
                         &mut encoded_count,
@@ -2539,8 +2500,14 @@ pub async fn serve_authenticated_peer(
                             }
                             return true;
                         }
+                        // Always keep 128 KiB of QUIC datagram buffer headroom reserved exclusively
+                        // for out-of-band `CursorPosDatagram` and urgent input/control packets so a
+                        // 300 KB 4K video burst can never evict or block cursor/peripheral packets.
+                        const CURSOR_INPUT_DGRAM_RESERVE_BYTES: usize = 128 * 1024;
                         for dgram in dgrams {
-                            if conn_enc.datagram_send_buffer_space() < dgram.len() {
+                            if conn_enc.datagram_send_buffer_space()
+                                < dgram.len().saturating_add(CURSOR_INPUT_DGRAM_RESERVE_BYTES)
+                            {
                                 return false;
                             }
                             if let Err(err) = conn_enc.send_datagram(dgram.clone()) {
@@ -2550,21 +2517,23 @@ pub async fn serve_authenticated_peer(
                         }
                         true
                     };
-                    // Smoothly pace non-LAN IDR keyframes in 2-shard (~2.4 KB) micro-chunks at the
-                    // real link bitrate (up to 800 ms window instead of the old 25 ms hard cap!).
-                    // Previously, compressing a ~350 KB 4K IDR into `<= 25 ms` blasted 110-145 Mbps
-                    // into `aether-relay`'s 120 ms `MAX_QUEUE_SOJOURN` queue on 5-15 Mbps cloud EIPs,
-                    // causing `Loss 80.0%` + `dec 0/0` (`0 FPS` even across reconnects!).
+                    // Pace non-LAN IDR keyframes smoothly at real link bitrate, AND micro-pace large
+                    // 4K bursts (>32 datagrams) even on LAN in 16-shard micro-batches across <=5 ms
+                    // so 250+ UDP packets never slam the NIC/router ring in 50 us and jitter mouse input.
+                    const CURSOR_INPUT_DGRAM_RESERVE_BYTES: usize = 128 * 1024;
                     let pace_params =
                         if encoded.is_keyframe && !low_rtt_direct && datagrams.len() > 12 {
                             Some((2usize, Duration::from_millis(800)))
                         } else if active_udp_fp.is_some() && datagrams.len() > 16 {
                             Some((8usize, Duration::from_millis(8)))
+                        } else if low_rtt_direct && datagrams.len() > 32 {
+                            Some((16usize, Duration::from_millis(5)))
                         } else {
                             None
                         };
                     let quic_buf_blocked = active_udp_fp.is_none()
-                        && conn_enc.datagram_send_buffer_space() < total_dgram_bytes;
+                        && conn_enc.datagram_send_buffer_space()
+                            < total_dgram_bytes.saturating_add(CURSOR_INPUT_DGRAM_RESERVE_BYTES);
                     if quic_buf_blocked {
                         frame_dropped = true;
                     } else if let Some((chunk_size, max_pace)) = pace_params {

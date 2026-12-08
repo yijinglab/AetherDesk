@@ -2129,7 +2129,9 @@ async fn run_viewer_streams(
         }
     });
 
-    // 2. Unreliable RS-FEC video + Opus audio datagram receiver
+    // 2. Decoupled datagram demux + dedicated 4K RS-FEC reassembler OS thread:
+    //    `dgram_task` dispatches `CursorPos` & `AudioPacket` in <5 us without ever running multi-ms
+    //    4K Reed-Solomon GF(2^8) matrix recovery on Tokio's input/network reactor threads!
     let decode_q_dgram = decode_queue.clone();
     let rx_bytes_dgram = rx_video_bytes.clone();
     let rx_kf_dgram = rx_keyframes.clone();
@@ -2137,101 +2139,122 @@ async fn run_viewer_streams(
     let qdelay_dgram = queue_delay_shared.clone();
     let proxy_dgram_close = proxy.clone();
     let audio_dgram = audio_handle.clone();
-    let (udp_fp_tx, mut udp_fp_rx) =
-        tokio::sync::mpsc::channel::<aether_net::IncomingDatagram>(2048);
-    let dgram_task = tokio::spawn(async move {
-        // Optional raw capture of what arrives (after FEC reassembly, before decoding); see
-        // `aether_codec::dump`.
-        let mut viewer_dump = aether_codec::dump::BitstreamDump::from_env("viewer");
-        let mut reassembler = FrameReassembler::new(24);
-        let mut last_cursor_seq = 0u32;
-        let mut decay_interval = tokio::time::interval(Duration::from_millis(120));
-        decay_interval.tick().await;
-        let mut gap_flush_deadline: Option<tokio::time::Instant> = None;
+    let (shard_tx, shard_rx) = std::sync::mpsc::sync_channel::<(Bytes, u32)>(4096);
+    let reasm_stop = Arc::new(AtomicBool::new(false));
+    let reasm_stop_worker = reasm_stop.clone();
+    let epoch_reasm = epoch;
+    let reasm_handle = std::thread::Builder::new()
+        .name("aether-fec-reasm".into())
+        .spawn(move || {
+            let mut viewer_dump = aether_codec::dump::BitstreamDump::from_env("viewer");
+            let mut reassembler = FrameReassembler::new(24);
+            let mut last_decay = Instant::now();
+            let mut gap_flush_deadline: Option<Instant> = None;
 
-        let mut push_reassembled = |assembled: aether_media::ReassembledFrame, now_us: u32, reassembler: &mut FrameReassembler| {
-            if assembled.is_keyframe {
-                rx_kf_dgram.fetch_add(1, Ordering::Relaxed);
-            }
-            if !assembled.is_synthetic {
-                let sample_arrival_us = assembled.first_arrival_us.unwrap_or(now_us);
-                reassembler.update_arrival_clock(sample_arrival_us, assembled.capture_ts_us);
-            }
-            if let Some(dump) = viewer_dump.as_mut() {
-                dump.write_packet(&assembled.bitstream);
-            }
-            decode_q_dgram.push(assembled.frame_seq, assembled.bitstream);
-        };
-
-        loop {
-            let gap_sleep = async {
-                if let Some(deadline) = gap_flush_deadline {
-                    tokio::time::sleep_until(deadline).await;
-                } else {
-                    std::future::pending::<()>().await;
+            let mut push_reassembled = |assembled: aether_media::ReassembledFrame,
+                                        now_us: u32,
+                                        reassembler: &mut FrameReassembler| {
+                if assembled.is_keyframe {
+                    rx_kf_dgram.fetch_add(1, Ordering::Relaxed);
                 }
+                if !assembled.is_synthetic {
+                    let sample_arrival_us = assembled.first_arrival_us.unwrap_or(now_us);
+                    reassembler.update_arrival_clock(sample_arrival_us, assembled.capture_ts_us);
+                }
+                if let Some(dump) = viewer_dump.as_mut() {
+                    dump.write_packet(&assembled.bitstream);
+                }
+                decode_q_dgram.push(assembled.frame_seq, assembled.bitstream);
             };
 
-            let maybe_dgram = tokio::select! {
-                dgram_res = ViewerSession::next_datagram(&conn_dgram) => {
-                    match dgram_res {
-                        Ok(dgram) => Some(dgram),
-                        Err(_) => break,
+            loop {
+                if reasm_stop_worker.load(Ordering::Relaxed) {
+                    break;
+                }
+                let wait = match gap_flush_deadline {
+                    Some(dl) => dl.saturating_duration_since(Instant::now()).min(Duration::from_millis(15)),
+                    None => Duration::from_millis(30),
+                };
+                match shard_rx.recv_timeout(wait) {
+                    Ok((raw, now_us)) => {
+                        if let Ok(Some(assembled)) = reassembler.push_datagram_at(raw, now_us) {
+                            push_reassembled(assembled, now_us, &mut reassembler);
+                            for ready in reassembler.drain_ready_frames(false) {
+                                push_reassembled(ready, now_us, &mut reassembler);
+                            }
+                            gap_flush_deadline = None;
+                        } else if gap_flush_deadline.is_none() {
+                            gap_flush_deadline = Some(Instant::now() + Duration::from_millis(15));
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                if let Some(dl) = gap_flush_deadline {
+                    if Instant::now() >= dl {
+                        gap_flush_deadline = None;
+                        let now_us = epoch_reasm.elapsed().as_micros() as u32;
+                        for ready in reassembler.drain_ready_frames(true) {
+                            push_reassembled(ready, now_us, &mut reassembler);
+                        }
                     }
                 }
-                Some(fp_dgram) = udp_fp_rx.recv() => Some(fp_dgram),
-                _ = gap_sleep, if gap_flush_deadline.is_some() => {
-                    gap_flush_deadline = None;
-                    let now_us = epoch.elapsed().as_micros() as u32;
-                    for ready in reassembler.drain_ready_frames(true) {
-                        push_reassembled(ready, now_us, &mut reassembler);
-                    }
-                    None
-                }
-                _ = decay_interval.tick() => {
+                if last_decay.elapsed() >= Duration::from_millis(120) {
+                    last_decay = Instant::now();
                     let stats = reassembler.snapshot_and_decay_stats();
                     loss_dgram.store(u32::from(stats.loss_rate_permille), Ordering::Relaxed);
                     qdelay_dgram.store(stats.estimated_queuing_delay_us, Ordering::Relaxed);
-                    None
+                }
+            }
+        })
+        .expect("spawn aether-fec-reasm thread");
+
+    let (udp_fp_tx, mut udp_fp_rx) =
+        tokio::sync::mpsc::channel::<aether_net::IncomingDatagram>(2048);
+    let dgram_task = tokio::spawn(async move {
+        let mut last_cursor_seq = 0u32;
+        loop {
+            let dgram = tokio::select! {
+                dgram_res = ViewerSession::next_datagram(&conn_dgram) => {
+                    match dgram_res {
+                        Ok(d) => d,
+                        Err(_) => break,
+                    }
+                }
+                maybe_fp = udp_fp_rx.recv() => {
+                    match maybe_fp {
+                        Some(d) => d,
+                        None => break,
+                    }
                 }
             };
-            if let Some(dgram) = maybe_dgram {
-                match dgram {
-                        IncomingDatagram::VideoShard(raw) => {
-                            let now_us = epoch.elapsed().as_micros() as u32;
-                            rx_bytes_dgram.fetch_add(raw.len() as u64, Ordering::Relaxed);
-                            if let Ok(Some(assembled)) = reassembler.push_datagram_at(raw, now_us) {
-                                push_reassembled(assembled, now_us, &mut reassembler);
-                                for ready in reassembler.drain_ready_frames(false) {
-                                    push_reassembled(ready, now_us, &mut reassembler);
-                                }
-                                gap_flush_deadline = None;
-                            } else if gap_flush_deadline.is_none() {
-                                gap_flush_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(15));
-                            }
-                        }
-                        IncomingDatagram::CursorPos(pos) => {
-                            if last_cursor_seq != 0
-                                && pos.seq != 0
-                                && (pos.seq == last_cursor_seq
-                                    || pos.seq.wrapping_sub(last_cursor_seq) > (u32::MAX / 2))
-                            {
-                                continue;
-                            }
-                            last_cursor_seq = pos.seq;
-                            let _ = proxy_dgram_close.send_event(ViewportEvent::UpdateCursorPos {
-                                norm_x: pos.x.clamp(0, 65_535) as u16,
-                                norm_y: pos.y.clamp(0, 65_535) as u16,
-                                visible: pos.visible,
-                            });
-                        }
-                        IncomingDatagram::AudioPacket(pkt) => {
-                            if let Some(ref audio) = audio_dgram {
-                                audio.push_packet(pkt);
-                            }
-                        }
-                        _ => {}
+            match dgram {
+                IncomingDatagram::VideoShard(raw) => {
+                    let now_us = epoch.elapsed().as_micros() as u32;
+                    rx_bytes_dgram.fetch_add(raw.len() as u64, Ordering::Relaxed);
+                    let _ = shard_tx.try_send((raw, now_us));
                 }
+                IncomingDatagram::CursorPos(pos) => {
+                    if last_cursor_seq != 0
+                        && pos.seq != 0
+                        && (pos.seq == last_cursor_seq
+                            || pos.seq.wrapping_sub(last_cursor_seq) > (u32::MAX / 2))
+                    {
+                        continue;
+                    }
+                    last_cursor_seq = pos.seq;
+                    let _ = proxy_dgram_close.send_event(ViewportEvent::UpdateCursorPos {
+                        norm_x: pos.x.clamp(0, 65_535) as u16,
+                        norm_y: pos.y.clamp(0, 65_535) as u16,
+                        visible: pos.visible,
+                    });
+                }
+                IncomingDatagram::AudioPacket(pkt) => {
+                    if let Some(ref audio) = audio_dgram {
+                        audio.push_packet(pkt);
+                    }
+                }
+                _ => {}
             }
         }
         let _ = proxy_dgram_close.send_event(ViewportEvent::CloseSession);
@@ -2808,11 +2831,13 @@ async fn run_viewer_streams(
     input_send_task.abort();
     feedback_task.abort();
     reliable_video_task.abort();
+    reasm_stop.store(true, Ordering::Relaxed);
     dgram_task.abort();
     let _ = dgram_task.await;
     decode_queue.close();
     let audio_join = audio_handle.and_then(|arc_h| Arc::try_unwrap(arc_h).ok());
     let _ = tokio::task::spawn_blocking(move || {
+        let _ = reasm_handle.join();
         let _ = decode_handle.join();
         if let Some(h) = audio_join {
             h.stop_and_join();

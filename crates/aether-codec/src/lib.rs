@@ -744,6 +744,8 @@ pub struct ScreenEncoder {
     hw_health: HostHwHealthTracker,
     #[cfg(target_os = "windows")]
     consecutive_empty_hw_submits: u32,
+    #[cfg(target_os = "windows")]
+    last_hw_output_at: Option<std::time::Instant>,
     /// VBV multiplier for forced IDR frames on the hardware encoder.
     idr_boost: u32,
     /// QP ceiling lifted because the link is congested; applied to Direct NVENC (see
@@ -827,6 +829,8 @@ impl ScreenEncoder {
             hw_health: HostHwHealthTracker::default(),
             #[cfg(target_os = "windows")]
             consecutive_empty_hw_submits: 0,
+            #[cfg(target_os = "windows")]
+            last_hw_output_at: None,
             idr_boost: 6,
             qp_cap_released: false,
             sharpness_boost: false,
@@ -1011,6 +1015,7 @@ impl ScreenEncoder {
             self.hw = None;
             self.last_d3d11_surface = None;
             self.consecutive_empty_hw_submits = 0;
+            self.last_hw_output_at = None;
             if hevc {
                 self.hevc_failed = false;
             }
@@ -1136,15 +1141,25 @@ impl ScreenEncoder {
         &self.backend
     }
 
+    /// Records that the active hardware encoder emitted a valid bitstream packet (whether via
+    /// synchronous submit, async `poll_pending_encoded`, or `reencode_last_frame`), resetting all
+    /// empty-submit counters so pipelined 4K frames harvested asynchronously never false-stall.
+    #[cfg(target_os = "windows")]
+    #[inline]
+    fn note_hw_output_emitted(&mut self) {
+        self.hw_health.on_hw_packet_emitted();
+        self.consecutive_empty_hw_submits = 0;
+        self.last_hw_output_at = Some(std::time::Instant::now());
+    }
+
     fn significant_bitrate_shift(&self) -> bool {
         if self.h264_bitrate_kbps == self.target_bitrate_kbps {
             return false;
         }
-        if self.force_next_idr {
-            return true;
-        }
-        // Apply large *decreases* at once: they are congestion responses, and waiting 15 frames
-        // on a backlogged link (where frames are being skipped) keeps the queue full for seconds.
+        // Apply large *decreases* (>=15%) immediately on congestion; otherwise require >=10% delta
+        // after >=15 frames. Do NOT return `true` merely because `self.force_next_idr` is set —
+        // `OpenH264` forces keyframes in-place via `force_intra_frame()`, and destroying/recreating
+        // `ISVCEncoder` on every PLI spammed `aether_err.log` and stalled CPU encoding by ~15 ms.
         if self.target_bitrate_kbps.saturating_mul(100) < self.h264_bitrate_kbps.saturating_mul(85)
         {
             return true;
@@ -1359,6 +1374,8 @@ impl ScreenEncoder {
                     );
                     self.active_codec = used_codec;
                     self.hw = Some(HwEncoder::Nvenc(enc));
+                    self.consecutive_empty_hw_submits = 0;
+                    self.last_hw_output_at = Some(std::time::Instant::now());
                     self.hw_device_key = dev_key;
                     self.hw_device_gen = input.device_generation;
                     self.hw_bt709 = true;
@@ -1421,6 +1438,8 @@ impl ScreenEncoder {
                     );
                     self.active_codec = used_codec;
                     self.hw = Some(HwEncoder::Amf(enc));
+                    self.consecutive_empty_hw_submits = 0;
+                    self.last_hw_output_at = Some(std::time::Instant::now());
                     self.hw_device_key = dev_key;
                     self.hw_device_gen = input.device_generation;
                     self.hw_bt709 = true;
@@ -1483,6 +1502,8 @@ impl ScreenEncoder {
                     );
                     self.active_codec = used_codec;
                     self.hw = Some(HwEncoder::Vpl(enc));
+                    self.consecutive_empty_hw_submits = 0;
+                    self.last_hw_output_at = Some(std::time::Instant::now());
                     self.hw_device_key = dev_key;
                     self.hw_device_gen = input.device_generation;
                     self.hw_bt709 = true;
@@ -1591,6 +1612,8 @@ impl ScreenEncoder {
                 enc.set_qp_cap_released(self.qp_cap_released);
                 self.hw = Some(HwEncoder::Mf(enc));
                 self.hw_device_key = dev_key;
+                    self.consecutive_empty_hw_submits = 0;
+                    self.last_hw_output_at = Some(std::time::Instant::now());
                 self.hw_device_gen = input.device_generation;
                 self.hw_bt709 = true;
                 self.h264 = None;
@@ -1815,7 +1838,7 @@ impl ScreenEncoder {
                 };
                 match bgra_res {
                     Ok(Some((bitstream, is_keyframe))) => {
-                        self.hw_health.on_hw_packet_emitted();
+                        self.note_hw_output_emitted();
                         self.idr_submitted_since_drop |= force_idr;
                         self.last_d3d11_surface = Some(input.texture.clone());
                         if let Some(pkt) =
@@ -1872,8 +1895,7 @@ impl ScreenEncoder {
                     }
                     match enc_res {
                         Ok(Some((bitstream, is_keyframe))) => {
-                            self.hw_health.on_hw_packet_emitted();
-                            self.consecutive_empty_hw_submits = 0;
+                            self.note_hw_output_emitted();
                             self.idr_submitted_since_drop |= force_idr;
                             self.last_d3d11_surface = Some(nv12_tex.clone());
                             let (out_w, out_h) = self.h264_dims;
@@ -1886,25 +1908,32 @@ impl ScreenEncoder {
                         }
                         Ok(None) => {
                             if let Ok(Some(polled)) = self.poll_pending_encoded() {
-                                self.hw_health.on_hw_packet_emitted();
-                                self.consecutive_empty_hw_submits = 0;
+                                self.note_hw_output_emitted();
                                 self.last_d3d11_surface = Some(nv12_tex.clone());
                                 return Ok(Some(polled));
                             }
                             self.consecutive_empty_hw_submits =
                                 self.consecutive_empty_hw_submits.saturating_add(1);
-                            if self.consecutive_empty_hw_submits >= 30 {
+                            let silent_dur = self
+                                .last_hw_output_at
+                                .map_or(std::time::Duration::ZERO, |t| t.elapsed());
+                            // Require BOTH >=90 unharvested submits AND >=2.5 s of true wall-clock
+                            // hardware output silence (matching RustDesk / Sunshine QoS watchdogs)
+                            // so async 4K frames harvested by `poll_pending_encoded()` never kill HEVC!
+                            if self.consecutive_empty_hw_submits >= 90
+                                && silent_dur >= std::time::Duration::from_millis(2_500)
+                            {
                                 tracing::warn!(
-                                    "hardware {} encoder stalled for 30 consecutive submits (0 output); stepping down",
-                                    self.active_codec.label()
+                                    "hardware {} encoder produced 0 packets across {} submits ({:.2}s); stepping down",
+                                    self.active_codec.label(),
+                                    self.consecutive_empty_hw_submits,
+                                    silent_dur.as_secs_f64()
                                 );
                                 self.consecutive_empty_hw_submits = 0;
                                 self.hw = None;
                                 self.last_d3d11_surface = None;
                                 self.force_next_idr = true;
                                 if self.active_codec == VideoCodec::Hevc {
-                                    // Step down cleanly in VRAM from HEVC -> H.264 on the next
-                                    // frame instead of falling through into CPU OpenH264!
                                     self.hevc_failed = true;
                                     self.active_codec = VideoCodec::H264;
                                     return Ok(None);
@@ -1914,7 +1943,11 @@ impl ScreenEncoder {
                                     std::time::Instant::now() + std::time::Duration::from_secs(3),
                                 );
                             } else {
-                                self.force_next_idr |= force_idr;
+                                if self.has_pending_hw_output() {
+                                    self.idr_submitted_since_drop |= force_idr;
+                                } else {
+                                    self.force_next_idr |= force_idr;
+                                }
                                 self.last_d3d11_surface = Some(nv12_tex.clone());
                                 return Ok(None);
                             }
@@ -2159,6 +2192,7 @@ impl ScreenEncoder {
             };
             match enc_res {
                 Ok(Some((bitstream, is_keyframe))) => {
+                    self.note_hw_output_emitted();
                     self.idr_submitted_since_drop |= force_idr;
                     let (w, h, bt709) = (self.h264_dims.0, self.h264_dims.1, self.hw_bt709);
                     if let Some(pkt) =
@@ -2169,7 +2203,11 @@ impl ScreenEncoder {
                     return self.poll_pending_encoded();
                 }
                 Ok(None) => {
-                    self.force_next_idr |= force_idr;
+                    if self.has_pending_hw_output() {
+                        self.idr_submitted_since_drop |= force_idr;
+                    } else {
+                        self.force_next_idr |= force_idr;
+                    }
                     return Ok(None);
                 }
                 Err(err) => {
@@ -2242,7 +2280,9 @@ impl ScreenEncoder {
                 };
                 match polled {
                     Ok(Some((bitstream, is_keyframe))) => {
-                        self.hw_health.on_hw_packet_emitted();
+                        // Crucial fix: reset `consecutive_empty_hw_submits = 0` whenever async
+                        // 4K frames finish on the loop-top poll in `presenter.rs`!
+                        self.note_hw_output_emitted();
                         if let Some(pkt) =
                             self.filter_hw_output(bitstream, is_keyframe, w, h, bt709)
                         {
@@ -3465,5 +3505,28 @@ mod tests {
             .expect("OpenH264 decode must succeed")
             .expect("decoded 1080p planes");
         assert_eq!((planes.width, planes.height), (1920, 1080));
+    }
+
+    #[test]
+    fn test_openh264_keyframe_request_does_not_trigger_encoder_recreation_storm() {
+        let (w, h) = (1280u32, 720u32);
+        let bgra = vec![120u8; (w * h * 4) as usize];
+        let mut enc = ScreenEncoder::new(w, h, false);
+        enc.set_force_openh264(true);
+        enc.update_abr(10_000, false);
+
+        let f1 = enc.encode_bgra(w, h, &bgra).unwrap().unwrap();
+        assert!(f1.is_keyframe);
+        let ptr_before = enc.h264.as_ref().unwrap() as *const Encoder as usize;
+
+        // Simulate a PLI keyframe request paired with a minor (<10%) ABR nudge: OpenH264 must emit
+        // an intra keyframe in-place WITHOUT tearing down and recreating the encoder instance!
+        enc.update_abr(10_400, false);
+        enc.request_keyframe();
+        assert!(!enc.significant_bitrate_shift());
+        let f2 = enc.encode_bgra(w, h, &bgra).unwrap().unwrap();
+        assert!(f2.is_keyframe);
+        let ptr_after = enc.h264.as_ref().unwrap() as *const Encoder as usize;
+        assert_eq!(ptr_before, ptr_after);
     }
 }
