@@ -410,6 +410,7 @@ pub enum ViewportAction {
     PullRemoteFile(String),
     UploadLocalFile(PathBuf),
     WindowFocused,
+    RequestCursorShapeRefresh,
 }
 
 #[derive(Debug, Clone)]
@@ -1393,13 +1394,64 @@ fn compute_present_uniforms(
     (uniforms, rect)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct CachedRemoteCursor {
     rgba: Vec<u8>,
     width: u16,
     height: u16,
     hotspot_x: u16,
     hotspot_y: u16,
+}
+
+/// Bounded LRU cursor-shape cache synchronized with the Host's `CURSOR_SHAPE_CACHE_CAPACITY` (128)
+/// `VecDeque`. Never wipes the whole table (`.clear()` previously deleted `IDC_ARROW`/`IDC_IBEAM`
+/// after 32 animated Windows 11 busy-spinner frames, causing subsequent `CursorShapeSelect`
+/// messages to miss permanently and freeze the cursor on the blue waiting circle!).
+struct LruCursorShapeCache {
+    capacity: usize,
+    order: std::collections::VecDeque<[u8; 32]>,
+    entries: HashMap<[u8; 32], CachedRemoteCursor>,
+}
+
+impl LruCursorShapeCache {
+    fn with_capacity(capacity: usize) -> Self {
+        let cap = capacity.max(8);
+        Self {
+            capacity: cap,
+            order: std::collections::VecDeque::with_capacity(cap),
+            entries: HashMap::with_capacity(cap),
+        }
+    }
+
+    /// Inserts or updates `hash`, promoting it to MRU and returning any evicted oldest hash.
+    fn insert(&mut self, hash: [u8; 32], entry: CachedRemoteCursor) -> Option<[u8; 32]> {
+        if let Some(pos) = self.order.iter().position(|h| *h == hash) {
+            self.order.remove(pos);
+            self.order.push_back(hash);
+            self.entries.insert(hash, entry);
+            return None;
+        }
+        let mut evicted = None;
+        if self.order.len() >= self.capacity {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+                evicted = Some(old);
+            }
+        }
+        self.order.push_back(hash);
+        self.entries.insert(hash, entry);
+        evicted
+    }
+
+    /// Looks up `hash` and promotes it to MRU (matching the Host's `known_shapes` promotion!).
+    fn select(&mut self, hash: &[u8; 32]) -> Option<CachedRemoteCursor> {
+        let entry = self.entries.get(hash).cloned()?;
+        if let Some(pos) = self.order.iter().position(|h| h == hash) {
+            self.order.remove(pos);
+            self.order.push_back(*hash);
+        }
+        Some(entry)
+    }
 }
 
 fn scaled_cursor_dims(src: &CachedRemoteCursor, rendered_vid_h: f32, host_h: u32) -> (u16, u16) {
@@ -1491,9 +1543,11 @@ struct ViewportApp {
     last_norm_pos: (u16, u16),
     last_cursor_pos: Option<PhysicalPosition<f64>>,
     cached_cursor: Option<([u8; 32], CachedRemoteCursor)>,
-    cursor_shape_cache: HashMap<[u8; 32], CachedRemoteCursor>,
+    cursor_shape_cache: LruCursorShapeCache,
     hw_cursor_cache: HashMap<([u8; 32], u16, u16), CustomCursor>,
+    hw_cursor_order: std::collections::VecDeque<([u8; 32], u16, u16)>,
     last_applied_cursor_key: Option<([u8; 32], u16, u16)>,
+    last_cursor_refresh_req_at: Option<Instant>,
     /// Whether the local pointer is over the remote picture (not the letterbox bars or outside).
     cursor_in_video: bool,
     /// Whether the local pointer is hovering over the Viewer's own foreground UI (toolbar/popover/files),
@@ -1701,9 +1755,12 @@ impl ViewportApp {
         let (rgba, w, h, hx, hy) = scale_cursor_proportional(cur, rendered_h, host_h);
         if let Ok(src) = CustomCursor::from_rgba(rgba, w, h, hx, hy) {
             let hw_cursor = event_loop.create_custom_cursor(src);
-            if self.hw_cursor_cache.len() >= 32 {
-                self.hw_cursor_cache.clear();
+            if self.hw_cursor_order.len() >= aether_proto::CURSOR_SHAPE_CACHE_CAPACITY * 2 {
+                if let Some(old_key) = self.hw_cursor_order.pop_front() {
+                    self.hw_cursor_cache.remove(&old_key);
+                }
             }
+            self.hw_cursor_order.push_back(key);
             self.hw_cursor_cache.insert(key, hw_cursor.clone());
             gpu.window.set_cursor(hw_cursor);
             self.last_applied_cursor_key = Some(key);
@@ -2049,17 +2106,30 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     hotspot_x,
                     hotspot_y,
                 };
-                if self.cursor_shape_cache.len() >= 32 {
-                    self.cursor_shape_cache.clear();
+                if let Some(evicted_hash) =
+                    self.cursor_shape_cache.insert(shape_hash, entry.clone())
+                {
+                    self.hw_cursor_cache.retain(|k, _| k.0 != evicted_hash);
+                    self.hw_cursor_order.retain(|k| k.0 != evicted_hash);
                 }
-                self.cursor_shape_cache.insert(shape_hash, entry.clone());
                 self.cached_cursor = Some((shape_hash, entry));
                 self.apply_scaled_cursor(event_loop);
             }
             ViewportEvent::SelectCursorShape { shape_hash } => {
-                if let Some(entry) = self.cursor_shape_cache.get(&shape_hash).cloned() {
+                if let Some(entry) = self.cursor_shape_cache.select(&shape_hash) {
                     self.cached_cursor = Some((shape_hash, entry));
                     self.apply_scaled_cursor(event_loop);
+                } else {
+                    let now = Instant::now();
+                    let allow_req = self
+                        .last_cursor_refresh_req_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(150));
+                    if allow_req {
+                        self.last_cursor_refresh_req_at = Some(now);
+                        if let Some(tx) = &self.action_tx {
+                            let _ = tx.send(ViewportAction::RequestCursorShapeRefresh);
+                        }
+                    }
                 }
             }
             ViewportEvent::UpdateCursorPos {
@@ -2761,9 +2831,13 @@ pub fn run_viewport_blocking(
         last_norm_pos: (32768, 32768),
         last_cursor_pos: None,
         cached_cursor: None,
-        cursor_shape_cache: HashMap::new(),
+        cursor_shape_cache: LruCursorShapeCache::with_capacity(
+            aether_proto::CURSOR_SHAPE_CACHE_CAPACITY,
+        ),
         hw_cursor_cache: HashMap::new(),
+        hw_cursor_order: std::collections::VecDeque::new(),
         last_applied_cursor_key: None,
+        last_cursor_refresh_req_at: None,
         cursor_in_video: false,
         cursor_over_ui: false,
         remote_cursor_visible: true,
@@ -2792,6 +2866,47 @@ mod tests {
             integer_scale,
             sharpen: 0.0,
         }
+    }
+
+    #[test]
+    fn test_lru_cursor_shape_cache_survives_animated_spinner_without_losing_arrow_or_ibeam() {
+        use crate::{CachedRemoteCursor, LruCursorShapeCache};
+        let mut cache = LruCursorShapeCache::with_capacity(aether_proto::CURSOR_SHAPE_CACHE_CAPACITY);
+        let dummy = |tag: u8| CachedRemoteCursor {
+            rgba: vec![tag, 0, 0, 255],
+            width: 1,
+            height: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+        };
+        let arrow = [1u8; 32];
+        let ibeam = [2u8; 32];
+        let hand = [3u8; 32];
+        assert!(cache.insert(arrow, dummy(1)).is_none());
+        assert!(cache.insert(ibeam, dummy(2)).is_none());
+        assert!(cache.insert(hand, dummy(3)).is_none());
+
+        // Simulate 72 distinct animated busy-spinner frames (`aero_busy.ani` + `aero_working.ani`),
+        // which previously triggered `cursor_shape_cache.clear()` at 32 and permanently froze the cursor!
+        for frame in 10u8..82u8 {
+            let mut h = [0u8; 32];
+            h[0] = frame;
+            cache.insert(h, dummy(frame));
+        }
+
+        // Returning to Arrow, I-Beam, or Hand via `SelectCursorShape` MUST hit 100% cleanly!
+        assert_eq!(cache.select(&ibeam).unwrap().rgba[0], 2);
+        assert_eq!(cache.select(&arrow).unwrap().rgba[0], 1);
+        assert_eq!(cache.select(&hand).unwrap().rgba[0], 3);
+
+        // Even if 126 more unique shapes arrive AFTER selecting Arrow/I-Beam/Hand, only unreferenced
+        // old spinner frames are evicted 1-by-1 while MRU-promoted Hand stays cached!
+        for extra in 82u8..208u8 {
+            let mut h = [0u8; 32];
+            h[0] = extra;
+            cache.insert(h, dummy(extra));
+        }
+        assert_eq!(cache.select(&hand).unwrap().rgba[0], 3);
     }
 
     #[test]

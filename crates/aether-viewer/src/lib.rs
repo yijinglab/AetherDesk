@@ -1449,6 +1449,10 @@ async fn drive_viewport_controls(
                     }
                     continue;
                 }
+                if matches!(action, ViewportAction::RequestCursorShapeRefresh) {
+                    let _ = out.send(ControlMessage::RequestCursorShape);
+                    continue;
+                }
                 if !handle_viewport_action(
                     action,
                     &out,

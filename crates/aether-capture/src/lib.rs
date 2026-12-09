@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use std::time::Instant;
 
+pub mod cursor_icon;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod cursor_vis;
 
@@ -248,5 +249,15 @@ impl DesktopCapturer {
             let _ = device_name;
         }
         Ok(())
+    }
+
+    /// Forces the capturer to re-query and emit the live OS cursor shape on the next poll tick
+    /// (used for closed-loop recovery if the Viewer ever misses a `CursorShapeSelect` hash or after
+    /// monitor / virtual-display transitions).
+    pub fn request_cursor_shape_refresh(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.request_cursor_shape_refresh();
+        }
     }
 }

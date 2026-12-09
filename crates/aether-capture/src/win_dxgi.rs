@@ -1,6 +1,9 @@
 use crate::{
-    cursor_vis::CursorVisibilityTracker, CaptureTick, CapturedDesktopFrame, CursorShapeData,
-    CursorUpdate,
+    cursor_icon::{
+        compute_cursor_shape_hash, decode_win32_icon_planes_to_rgba, draw_inverting_pixels,
+    },
+    cursor_vis::CursorVisibilityTracker,
+    CaptureTick, CapturedDesktopFrame, CursorShapeData, CursorUpdate,
 };
 use anyhow::Context;
 use bytes::{Bytes, BytesMut};
@@ -228,6 +231,10 @@ pub struct DxgiCapturer {
     last_cursor_pos: (i32, i32),
     last_cursor_visible: bool,
     cursor_vis: CursorVisibilityTracker,
+    last_win32_hcursor: isize,
+    pending_hcursor_change: Option<(isize, Instant)>,
+    force_hcursor_refresh: bool,
+    last_win32_shape_poll_at: Instant,
     consecutive_reacquires: u32,
     reacquire_generation: u64,
     quiet_same_device_reacquires: u64,
@@ -301,6 +308,10 @@ impl DxgiCapturer {
             last_cursor_pos: (0, 0),
             last_cursor_visible: true,
             cursor_vis: CursorVisibilityTracker::new(init_global_pos, now),
+            last_win32_hcursor: 0,
+            pending_hcursor_change: None,
+            force_hcursor_refresh: true,
+            last_win32_shape_poll_at: now.checked_sub(Duration::from_millis(16)).unwrap_or(now),
             consecutive_reacquires: 0,
             reacquire_generation: 0,
             quiet_same_device_reacquires: 0,
@@ -562,6 +573,9 @@ impl DxgiCapturer {
         self.needs_static_refresh = !self.has_captured_initial || geometry_changed;
         self.dupl_opened_at = Instant::now();
         self.reacquire_generation = self.reacquire_generation.saturating_add(1);
+        if geometry_changed {
+            self.force_hcursor_refresh = true;
+        }
 
         if !self.has_captured_initial || geometry_changed || self.consecutive_reacquires >= 2 {
             tracing::info!(
@@ -717,6 +731,7 @@ impl DxgiCapturer {
                 self.desktop_rect = desktop_rect;
                 let (_, init_pos) = query_global_win32_cursor_info();
                 self.cursor_vis.reset_for_output_change(init_pos, Instant::now());
+                self.force_hcursor_refresh = true;
                 self.reacquire_generation = self.reacquire_generation.saturating_add(1);
                 Ok(())
             }
@@ -772,18 +787,44 @@ impl DxgiCapturer {
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     self.consecutive_reacquires = 0;
                     let now = Instant::now();
-                    let cursor = self
+                    let mut fb_shape = None;
+                    let mut latest_gpos = None;
+                    if self.force_hcursor_refresh
+                        || now.saturating_duration_since(self.last_win32_shape_poll_at)
+                            >= Duration::from_millis(16)
+                    {
+                        self.last_win32_shape_poll_at = now;
+                        let (g_show, g_pos, g_hcur) = query_global_win32_cursor_full();
+                        latest_gpos = Some(g_pos);
+                        if g_show {
+                            fb_shape = self.resolve_fallback_win32_shape(now, g_hcur, false);
+                        }
+                    }
+                    let vis_tick = self
                         .cursor_vis
-                        .on_wait_timeout(now, self.desktop_rect, query_global_win32_cursor_info)
-                        .map(|(vis, gpos)| {
+                        .on_wait_timeout(now, self.desktop_rect, query_global_win32_cursor_info);
+                    let cursor = match (vis_tick, fb_shape) {
+                        (Some((vis, gpos)), shape) => {
                             self.last_cursor_visible = vis;
-                            CursorUpdate {
+                            Some(CursorUpdate {
                                 x: gpos.0.saturating_sub(self.desktop_rect.0),
                                 y: gpos.1.saturating_sub(self.desktop_rect.1),
                                 visible: vis,
-                                shape: None,
-                            }
-                        });
+                                shape,
+                            })
+                        }
+                        (None, Some(shape)) => {
+                            let gpos =
+                                latest_gpos.unwrap_or_else(|| query_global_win32_cursor_info().1);
+                            Some(CursorUpdate {
+                                x: gpos.0.saturating_sub(self.desktop_rect.0),
+                                y: gpos.1.saturating_sub(self.desktop_rect.1),
+                                visible: self.last_cursor_visible,
+                                shape: Some(shape),
+                            })
+                        }
+                        (None, None) => None,
+                    };
                     return Ok(CaptureTick {
                         frame: None,
                         cursor,
@@ -850,7 +891,7 @@ impl DxgiCapturer {
             //    frequently delivers PointerShapeBufferSize > 0 with LastMouseUpdateTime == 0
             //    when the pointer did not move; gating shape reads on LastMouseUpdateTime != 0
             //    drops the one-shot shape notification and freezes the viewer on the old icon.
-            let shape = if frame_info.PointerShapeBufferSize > 0 {
+            let mut shape = if frame_info.PointerShapeBufferSize > 0 {
                 self.read_pointer_shape(frame_info.PointerShapeBufferSize as usize)
             } else {
                 None
@@ -863,7 +904,13 @@ impl DxgiCapturer {
                     frame_info.PointerPosition.Position.y,
                 );
             }
-            let (global_showing, global_pos) = query_global_win32_cursor_info();
+            let (global_showing, global_pos, global_hcursor) = query_global_win32_cursor_full();
+            self.last_win32_shape_poll_at = captured_at;
+            if shape.is_some() {
+                let _ = self.resolve_fallback_win32_shape(captured_at, global_hcursor, true);
+            } else if global_showing {
+                shape = self.resolve_fallback_win32_shape(captured_at, global_hcursor, false);
+            }
             let (vis, should_emit_cursor) = self.cursor_vis.on_acquired_frame(
                 captured_at,
                 self.desktop_rect,
@@ -1110,6 +1157,66 @@ impl DxgiCapturer {
         })
     }
 
+    pub fn request_cursor_shape_refresh(&mut self) {
+        self.force_hcursor_refresh = true;
+    }
+
+    /// Ground-truth Win32 `HCURSOR` fallback when Windows reverts an async busy cursor
+    /// (`IDC_WAIT` / `IDC_APPSTARTING` -> `IDC_ARROW` / `IDC_IBEAM`) on a static desktop or across
+    /// a coalesced VBlank without emitting DXGI `PointerShapeBufferSize > 0`.
+    fn resolve_fallback_win32_shape(
+        &mut self,
+        now: Instant,
+        h_cursor: isize,
+        dxgi_delivered_shape: bool,
+    ) -> Option<CursorShapeData> {
+        if dxgi_delivered_shape {
+            if h_cursor != 0 {
+                self.last_win32_hcursor = h_cursor;
+            }
+            self.pending_hcursor_change = None;
+            self.force_hcursor_refresh = false;
+            return None;
+        }
+        if h_cursor == 0 {
+            self.pending_hcursor_change = None;
+            return None;
+        }
+        if self.force_hcursor_refresh {
+            self.force_hcursor_refresh = false;
+            self.pending_hcursor_change = None;
+            self.last_win32_hcursor = h_cursor;
+            if let Some(shape) = extract_win32_hcursor_shape(h_cursor) {
+                self.last_hotspot = (i32::from(shape.hotspot_x), i32::from(shape.hotspot_y));
+                return Some(shape);
+            }
+            return None;
+        }
+        if h_cursor == self.last_win32_hcursor {
+            self.pending_hcursor_change = None;
+            return None;
+        }
+        match self.pending_hcursor_change {
+            Some((cand, since)) if cand == h_cursor => {
+                // Give DXGI ~1 VBlank (20 ms) first; if DXGI dropped the cursor transition, pull
+                // the live Win32 `HCURSOR` bitmap directly so the remote cursor never freezes!
+                if now.saturating_duration_since(since) >= Duration::from_millis(20) {
+                    self.pending_hcursor_change = None;
+                    self.last_win32_hcursor = h_cursor;
+                    if let Some(shape) = extract_win32_hcursor_shape(h_cursor) {
+                        self.last_hotspot =
+                            (i32::from(shape.hotspot_x), i32::from(shape.hotspot_y));
+                        return Some(shape);
+                    }
+                }
+            }
+            _ => {
+                self.pending_hcursor_change = Some((h_cursor, now));
+            }
+        }
+        None
+    }
+
     unsafe fn read_pointer_shape(&mut self, required_bytes: usize) -> Option<CursorShapeData> {
         let dupl = self.dupl.as_ref()?;
         self.pointer_buf.resize(required_bytes, 0);
@@ -1125,7 +1232,22 @@ impl DxgiCapturer {
             )
             .is_err()
         {
-            return None;
+            if actual_size as usize > self.pointer_buf.len() && actual_size <= 1024 * 1024 {
+                self.pointer_buf.resize(actual_size as usize, 0);
+                if dupl
+                    .GetFramePointerShape(
+                        actual_size,
+                        self.pointer_buf.as_mut_ptr() as *mut std::ffi::c_void,
+                        &mut actual_size,
+                        &mut shape_info,
+                    )
+                    .is_err()
+                {
+                    return None;
+                }
+            } else {
+                return None;
+            }
         }
         self.last_hotspot = (shape_info.HotSpot.x as i32, shape_info.HotSpot.y as i32);
 
@@ -1226,7 +1348,13 @@ impl DxgiCapturer {
             _ => return None,
         };
 
-        let shape_hash: [u8; 32] = blake3::hash(&rgba).into();
+        let shape_hash = compute_cursor_shape_hash(
+            w as u16,
+            real_h as u16,
+            shape_info.HotSpot.x as u16,
+            shape_info.HotSpot.y as u16,
+            &rgba,
+        );
         Some(CursorShapeData {
             shape_hash,
             hotspot_x: shape_info.HotSpot.x as u16,
@@ -1365,7 +1493,7 @@ fn ensure_capture_thread_per_monitor_dpi_v2() {
     }
 }
 
-fn query_global_win32_cursor_info() -> (bool, (i32, i32)) {
+fn query_global_win32_cursor_full() -> (bool, (i32, i32), isize) {
     #[repr(C)]
     struct RawPoint {
         x: i32,
@@ -1394,32 +1522,128 @@ fn query_global_win32_cursor_info() -> (bool, (i32, i32)) {
             (
                 (ci.flags & CURSOR_SHOWING) != 0,
                 (ci.pt_screen_pos.x, ci.pt_screen_pos.y),
+                ci.h_cursor,
             )
         } else {
-            (true, (0, 0))
+            (true, (0, 0), 0)
         }
     }
 }
 
-/// A local hardware cursor cannot invert the screen, so screen-inverting cursor pixels (the text
-/// I-beam, for example) are drawn black with a 1 px white outline, which stays visible on both
-/// light and dark backgrounds.
-fn draw_inverting_pixels(rgba: &mut [u8], invert: &[bool], w: usize, h: usize) {
-    for y in 0..h {
-        for x in 0..w {
-            if !invert[y * w + x] {
-                continue;
-            }
-            let d = (y * w + x) * 4;
-            rgba[d..d + 4].copy_from_slice(&[0, 0, 0, 255]);
-            for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
-                for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
-                    let n = ny * w + nx;
-                    if !invert[n] && rgba[n * 4 + 3] == 0 {
-                        rgba[n * 4..n * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
-                    }
-                }
+fn query_global_win32_cursor_info() -> (bool, (i32, i32)) {
+    let (showing, pos, _) = query_global_win32_cursor_full();
+    (showing, pos)
+}
+
+struct GdiBitmapGuard(windows::Win32::Graphics::Gdi::HBITMAP);
+
+impl Drop for GdiBitmapGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::DeleteObject(
+                    windows::Win32::Graphics::Gdi::HGDIOBJ(self.0.0),
+                );
             }
         }
+    }
+}
+
+unsafe fn read_hbitmap_top_down_bgra(
+    hbm: windows::Win32::Graphics::Gdi::HBITMAP,
+) -> Option<(usize, usize, Vec<u8>)> {
+    use std::ffi::c_void;
+    use windows::Win32::Graphics::Gdi::{
+        GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, HGDIOBJ,
+    };
+
+    if hbm.0.is_null() {
+        return None;
+    }
+    let mut bm = BITMAP::default();
+    if GetObjectW(
+        HGDIOBJ(hbm.0),
+        std::mem::size_of::<BITMAP>() as i32,
+        Some((&mut bm as *mut BITMAP).cast::<c_void>()),
+    ) == 0
+    {
+        return None;
+    }
+    let w = bm.bmWidth;
+    let h = bm.bmHeight.abs();
+    if w <= 0 || h <= 0 || w > 256 || h > 512 {
+        return None;
+    }
+    let (wu, hu) = (w as usize, h as usize);
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: -h, // top-down
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        biSizeImage: (wu * hu * 4) as u32,
+        ..Default::default()
+    };
+    let mut buf = vec![0u8; wu * hu * 4];
+    let hdc = GetDC(None);
+    let lines = GetDIBits(
+        hdc,
+        hbm,
+        0,
+        hu as u32,
+        Some(buf.as_mut_ptr().cast::<c_void>()),
+        &mut bmi,
+        DIB_RGB_COLORS,
+    );
+    let _ = ReleaseDC(None, hdc);
+    if lines == 0 {
+        return None;
+    }
+    Some((wu, hu, buf))
+}
+
+/// Extracts `CursorShapeData` directly from a live Win32 `HCURSOR` handle via `GetIconInfo` + `GetDIBits`.
+fn extract_win32_hcursor_shape(h_cursor: isize) -> Option<CursorShapeData> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, HICON, ICONINFO};
+
+    if h_cursor == 0 {
+        return None;
+    }
+    unsafe {
+        let mut ii = ICONINFO::default();
+        GetIconInfo(HICON(h_cursor as *mut std::ffi::c_void), &mut ii).ok()?;
+        let _mask_guard = GdiBitmapGuard(ii.hbmMask);
+        let _color_guard = GdiBitmapGuard(ii.hbmColor);
+
+        let (mw, mh, mask_bgra) = if !ii.hbmMask.0.is_null() {
+            read_hbitmap_top_down_bgra(ii.hbmMask).unwrap_or((0, 0, Vec::new()))
+        } else {
+            (0, 0, Vec::new())
+        };
+        let color_tuple = if !ii.hbmColor.0.is_null() {
+            read_hbitmap_top_down_bgra(ii.hbmColor)
+        } else {
+            None
+        };
+        let color_ref = color_tuple
+            .as_ref()
+            .map(|(cw, ch, cbuf)| (*cw, *ch, cbuf.as_slice()));
+
+        let (real_w, real_h, rgba) =
+            decode_win32_icon_planes_to_rgba(mw, mh, &mask_bgra, color_ref)?;
+        let hx = (ii.xHotspot as usize).min(real_w.saturating_sub(1)) as u16;
+        let hy = (ii.yHotspot as usize).min(real_h.saturating_sub(1)) as u16;
+        let shape_hash = compute_cursor_shape_hash(real_w as u16, real_h as u16, hx, hy, &rgba);
+        Some(CursorShapeData {
+            shape_hash,
+            hotspot_x: hx,
+            hotspot_y: hy,
+            width: real_w as u16,
+            height: real_h as u16,
+            rgba_pixels: rgba,
+        })
     }
 }

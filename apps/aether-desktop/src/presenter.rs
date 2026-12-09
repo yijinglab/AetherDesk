@@ -10,7 +10,7 @@ use aether_net::{HostSession, IncomingDatagram, ViewerSession};
 use aether_proto::{
     normalize_cursor_coord, ControlMessage, CursorPosDatagram, InputEvent, InputOrderer,
     SequencedInputFrame, CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC,
-    CAP_CODEC_NEGOTIATION, CAP_FILE_TRANSFER, CAP_INPUT_CONTROL,
+    CAP_CODEC_NEGOTIATION, CAP_FILE_TRANSFER, CAP_INPUT_CONTROL, CURSOR_SHAPE_CACHE_CAPACITY,
 };
 use parking_lot::{Condvar, Mutex};
 use std::{
@@ -253,6 +253,9 @@ pub async fn serve_authenticated_peer(
     }));
 
     let active_monitor = Arc::new(AtomicU32::new(0));
+    let force_cursor_refresh = Arc::new(AtomicBool::new(false));
+    let force_cursor_ctrl = force_cursor_refresh.clone();
+    let force_cursor_cap = force_cursor_refresh;
     let active_monitor_rect = Arc::new(Mutex::new(None::<(i32, i32, i32, i32)>));
     let conn = session.conn.clone();
     let granted_caps = session.granted_caps;
@@ -861,6 +864,9 @@ pub async fn serve_authenticated_peer(
                         .await;
                     });
                 }
+                ControlMessage::RequestCursorShape => {
+                    force_cursor_ctrl.store(true, Ordering::Relaxed);
+                }
                 ControlMessage::Disconnect { .. } => break,
                 _ => {}
             }
@@ -1449,7 +1455,7 @@ pub async fn serve_authenticated_peer(
         let mut last_cursor_pos: Option<(i32, i32, bool)> = None;
         let mut last_cursor_dgram_at = Instant::now() - Duration::from_secs(1);
         let mut last_shape_hash = [0u8; 32];
-        let mut known_shapes: VecDeque<[u8; 32]> = VecDeque::with_capacity(32);
+        let mut known_shapes: VecDeque<[u8; 32]> = VecDeque::with_capacity(CURSOR_SHAPE_CACHE_CAPACITY);
 
         let mut consecutive_poll_errors: u32 = 0;
 
@@ -1511,6 +1517,8 @@ pub async fn serve_authenticated_peer(
                                         g.force_keyframe = true;
                                     }
                                     last_cursor_pos = None;
+                                    last_shape_hash = [0u8; 32];
+                                    capturer.request_cursor_shape_refresh();
                                     let (w, h) = capturer.dimensions();
                                     let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
                                         text: format!("Virtual screen ON ({w}x{h} @ {auto_dpi}% DPI)"),
@@ -1562,6 +1570,8 @@ pub async fn serve_authenticated_peer(
                                         g.force_keyframe = true;
                                     }
                                     last_cursor_pos = None;
+                                    last_shape_hash = [0u8; 32];
+                                    capturer.request_cursor_shape_refresh();
                                     let (w, h) = capturer.dimensions();
                                     let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
                                         text: format!("Virtual screen OFF -> Monitor 1 ({w}x{h})"),
@@ -1627,6 +1637,8 @@ pub async fn serve_authenticated_peer(
                                         g.force_keyframe = true;
                                     }
                                     last_cursor_pos = None;
+                                    last_shape_hash = [0u8; 32];
+                                    capturer.request_cursor_shape_refresh();
                                     publish_topology(&capturer, &session_display);
                                     let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
                                         text: format!("Virtual display resized to {applied_mode}"),
@@ -1733,6 +1745,12 @@ pub async fn serve_authenticated_peer(
             // (starving GPU CSC + hardware encode for 110-366 ms -> <10 FPS), whereas fast 60 Hz
             // video returned immediately! Polling with `0` and sleeping in user space keeps device
             // lock duty cycle below 0.3%.
+            if force_cursor_cap.swap(false, Ordering::Relaxed) {
+                known_shapes.clear();
+                last_shape_hash = [0u8; 32];
+                capturer.request_cursor_shape_refresh();
+            }
+
             let mut tick = match capturer.poll_next(0) {
                 Ok(tick) => {
                     consecutive_poll_errors = 0;
@@ -1833,7 +1851,7 @@ pub async fn serve_authenticated_peer(
                                 shape_hash: shape.shape_hash,
                             });
                         } else {
-                            if known_shapes.len() >= 32 {
+                            if known_shapes.len() >= CURSOR_SHAPE_CACHE_CAPACITY {
                                 known_shapes.pop_front();
                             }
                             known_shapes.push_back(shape.shape_hash);

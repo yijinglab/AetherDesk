@@ -487,6 +487,10 @@ pub enum ControlMessage {
         tier: u8,
         reason: String,
     },
+    /// Viewer requests the Host to flush its cached cursor-shape hash set and immediately re-send
+    /// the full `ControlMessage::CursorShape` RGBA bitmap (closed-loop self-healing on any cache miss).
+    /// Appended last to preserve bincode variant discriminants.
+    RequestCursorShape,
 }
 
 impl ControlMessage {
@@ -875,6 +879,10 @@ impl InputOrderer {
 pub const FILE_CHUNK_BYTES: usize = 64 * 1024;
 /// Largest single file the Host accepts over a file-transfer BiStream (8 GiB).
 pub const MAX_FILE_TRANSFER_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Shared LRU cursor-shape cache capacity on both Host and Viewer (comfortably holds all 36 frames
+/// of Windows 11 animated busy rings `aero_busy.ani` + `aero_working.ani` plus standard & custom cursors
+/// without ever evicting `IDC_ARROW` / `IDC_IBEAM` / `IDC_HAND`).
+pub const CURSOR_SHAPE_CACHE_CAPACITY: usize = 128;
 /// Largest clipboard text synchronized in one `ControlMessage::ClipboardText` (1 MiB of UTF-8).
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
 /// Largest compressed PNG clipboard image synchronized automatically (32 MiB).
@@ -1473,6 +1481,13 @@ mod tests {
             CursorPosDatagram::from_bytes(&hidden.to_bytes()).unwrap(),
             hidden
         );
+    }
+
+    #[test]
+    fn test_request_cursor_shape_appended_wire_roundtrip() {
+        let raw = ControlMessage::RequestCursorShape.encode_framed().unwrap();
+        let decoded = ControlMessage::decode_payload(&raw[4..]).unwrap();
+        assert!(matches!(decoded, ControlMessage::RequestCursorShape));
     }
 
     #[test]
