@@ -42,6 +42,124 @@ pub const fn align_coded_decode_dims(is_hevc: bool, width: u32, height: u32) -> 
     ((w.saturating_add(align - 1)) & mask, (h.saturating_add(align - 1)) & mask)
 }
 
+/// Aligns `D3D11_USAGE_STAGING` `DXGI_FORMAT_NV12` dimensions up to 64-pixel boundaries
+/// (`1792x1008 -> 1792x1024`, `1536x880 -> 1536x896`, `1920x1088 -> 1920x1088`, `3840x2160 -> 3840x2176`).
+///
+/// Why 64-row vertical staging alignment is critical on AMD Ryzen APU / Radeon iGPU UMA drivers:
+/// When a stream height is a multiple of 16 but not 32/64 (such as `1792x1008` during `Auto` window
+/// resize, where `1008 = 63 * 16`, `1008 % 32 = 16`, `1008 % 64 = 48`), `ID3D11Texture2D::GetDesc`
+/// reports `Height = 1008`, while AMD `amdxc64.dll` (`AddrLib` linear NV12 surface layout) pads the
+/// linear Luma vertical slice pitch (`VPitch`) to 32/64 rows (`1024`), leaving rows `1008..1024`
+/// zero-filled (`0x00` -> `U = 0, V = 0`, rendering as a 32-pixel neon-green band across the top of
+/// the screen!). Allocating the staging NV12 surface directly at a 64-row multiple makes
+/// `st_desc.Height == align16 == align32 == align64`, eliminating any hidden Y-to-UV gap.
+#[inline]
+pub const fn align_staging_nv12_dims(width: u32, height: u32) -> (u32, u32) {
+    let w = if width < 64 { 64 } else { (width.saturating_add(63)) & !63 };
+    let h = if height < 64 { 64 } else { (height.saturating_add(63)) & !63 };
+    (w, h)
+}
+
+/// Infers the true vertical Luma row pitch (`VPitch`, i.e. row index where the interleaved `UV`
+/// plane starts) of a mapped 2D `D3D11_USAGE_STAGING` `DXGI_FORMAT_NV12` subresource from
+/// `D3D11_MAPPED_SUBRESOURCE.DepthPitch` when the WDDM driver padded vertically beyond `st_h`.
+#[inline]
+pub fn infer_nv12_surface_rows(st_h: u32, pitch: usize, depth_pitch: u32) -> usize {
+    let base_rows = (st_h as usize).max(2);
+    if pitch == 0 || depth_pitch == 0 {
+        return base_rows;
+    }
+    let dp = depth_pitch as usize;
+    let implied_rows = dp.saturating_mul(2) / (3 * pitch);
+    if implied_rows > base_rows
+        && (implied_rows & 1) == 0
+        && implied_rows.saturating_mul(3).saturating_mul(pitch) == dp.saturating_mul(2)
+        && implied_rows <= base_rows + 128
+    {
+        implied_rows
+    } else {
+        base_rows
+    }
+}
+
+/// Counts leading zero-padded rows (`U <= 1, V <= 1` across the entire row) at the start of an
+/// NV12 `UV` plane region (`0` when row 0 already holds valid chroma or when the whole plane is
+/// zero-poisoned with no valid chroma row after the gap).
+///
+/// Under BT.601 / BT.709 / BT.2020 (both Studio `16..240` and Full-Range `0..255`), `(U <= 1, V <= 1)`
+/// lies strictly outside the RGB `[0, 255]^3` color cube and only occurs in unwritten `0x00`
+/// vertical padding rows between the Luma (`Y`) and Chroma (`UV`) planes.
+pub fn count_leading_zero_uv_rows(
+    uv_region: &[u8],
+    pitch: usize,
+    width: usize,
+    max_scan_rows: usize,
+) -> usize {
+    let w = width & !1;
+    if w < 4 || pitch < w || max_scan_rows == 0 {
+        return 0;
+    }
+
+    let row_is_all_zero_uv = |row_slice: &[u8]| -> bool {
+        const SAMPLES: usize = 16;
+        let pairs = w / 2;
+        for s in 0..SAMPLES {
+            let pair_idx = ((s * (pairs - 1)) / (SAMPLES - 1)).min(pairs - 1);
+            let off = pair_idx * 2;
+            if row_slice[off] > 1 || row_slice[off + 1] > 1 {
+                return false;
+            }
+        }
+        true
+    };
+
+    let limit = max_scan_rows.min(64);
+    let mut zero_rows = 0usize;
+    for r in 0..=limit {
+        let start = r.saturating_mul(pitch);
+        let Some(row_slice) = uv_region.get(start..start + w) else {
+            return 0;
+        };
+        if row_is_all_zero_uv(row_slice) {
+            if r == limit {
+                // Entire scanned prefix is zero with no valid chroma transition -> leave for
+                // `is_nv12_zero_poisoned` rather than treating a dead surface as a padding gap.
+                return 0;
+            }
+            zero_rows += 1;
+        } else {
+            return zero_rows;
+        }
+    }
+    0
+}
+
+/// Repairs a packed `width * chroma_rows` NV12 `UV` plane in place when `leading_zero_rows` of
+/// uninitialized Luma vertical padding (`0x00`) were copied ahead of the real `UV` rows, shifting
+/// real chroma back to row 0 and clamping the tail rows to the last valid chroma scanline.
+pub fn repair_shifted_uv_plane_in_place(
+    uv_plane: &mut [u8],
+    width: usize,
+    chroma_rows: usize,
+    leading_zero_rows: usize,
+) {
+    let w = width & !1;
+    if w == 0
+        || chroma_rows == 0
+        || leading_zero_rows == 0
+        || leading_zero_rows >= chroma_rows
+        || uv_plane.len() < w * chroma_rows
+    {
+        return;
+    }
+    let valid_rows = chroma_rows - leading_zero_rows;
+    uv_plane.copy_within(leading_zero_rows * w..chroma_rows * w, 0);
+    let last_valid_start = (valid_rows - 1) * w;
+    for r in valid_rows..chroma_rows {
+        uv_plane.copy_within(last_valid_start..last_valid_start + w, r * w);
+    }
+}
+
 pub fn plan_nv12_copy(
     announced: (u32, u32),
     decoded: (u32, u32),
@@ -260,6 +378,39 @@ mod tests {
         assert_eq!(align_coded_decode_dims(false, 1536, 880), (1536, 880));
         assert_eq!(align_coded_decode_dims(false, 1920, 1080), (1920, 1088));
         assert_eq!(align_coded_decode_dims(false, 3840, 2160), (3840, 2160));
+    }
+
+    #[test]
+    fn test_amd_igpu_1792x1008_staging_alignment_and_zero_uv_gap_detection() {
+        // Exact reproducer from AMD iGPU Viewer resizing 1536x880 -> 1792x1008 (`1008 = 63 * 16`,
+        // `1008 % 32 = 16`, `1008 % 64 = 48`): 64-aligned staging promotes 1008 -> 1024!
+        assert_eq!(align_staging_nv12_dims(1792, 1008), (1792, 1024));
+        assert_eq!(align_staging_nv12_dims(1536, 880), (1536, 896));
+        assert_eq!(align_staging_nv12_dims(1920, 1088), (1920, 1088));
+        assert_eq!(align_staging_nv12_dims(3840, 2160), (3840, 2176));
+
+        // If `CreateTexture2D` fell back to `st_h = 1008` while WDDM `DepthPitch` mapped 1024 rows:
+        let pitch = 1792usize;
+        let depth_pitch = (1024 * 3 / 2 * pitch) as u32;
+        assert_eq!(infer_nv12_surface_rows(1008, pitch, depth_pitch), 1024);
+        assert_eq!(infer_nv12_surface_rows(1024, pitch, depth_pitch), 1024);
+
+        // Simulate 16 zero-padded rows (`0x00`) preceding 504 valid neutral-gray (`0x80`) UV rows:
+        let w = 1792usize;
+        let ch = 504usize;
+        let gap = 16usize;
+        let mut buf = vec![0u8; (gap + ch) * pitch];
+        buf[gap * pitch..].fill(128);
+        assert_eq!(count_leading_zero_uv_rows(&buf, pitch, w, 64), 16);
+        assert_eq!(count_leading_zero_uv_rows(&buf[gap * pitch..], pitch, w, 64), 0);
+
+        // Verify in-place UV shift repair eliminates the top 16 zero rows cleanly:
+        let mut packed_uv = vec![0u8; ch * w];
+        packed_uv[gap * w..(gap + 1) * w].fill(96);
+        packed_uv[(gap + 1) * w..].fill(140);
+        repair_shifted_uv_plane_in_place(&mut packed_uv, w, ch, gap);
+        assert!(packed_uv[..w].iter().all(|&b| b == 96));
+        assert!(packed_uv[(ch - 1) * w..ch * w].iter().all(|&b| b == 140));
     }
 
     #[test]

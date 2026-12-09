@@ -12,7 +12,11 @@
 
 use crate::{
     mf_h264::ensure_media_foundation,
-    nv12_layout::{is_nv12_zero_poisoned, plan_nv12_copy, plan_nv12_copy_bounded},
+    nv12_layout::{
+        align_staging_nv12_dims, count_leading_zero_uv_rows, infer_nv12_surface_rows,
+        is_nv12_zero_poisoned, plan_nv12_copy, plan_nv12_copy_bounded,
+        repair_shifted_uv_plane_in_place,
+    },
     ChromaMode, DecodedYuvPlanes, VideoCodec,
 };
 use std::{
@@ -115,7 +119,7 @@ pub struct MfH264Decoder {
     d3d_context: Option<ID3D11DeviceContext>,
     multithread: Option<ID3D11Multithread>,
     _manager: Option<IMFDXGIDeviceManager>,
-    staging_nv12: Option<(ID3D11Texture2D, u32, u32)>,
+    staging_nv12: Option<(ID3D11Texture2D, u32, u32, u32, u32)>,
     is_hw_dxva: bool,
     name: String,
     provides_samples: bool,
@@ -733,34 +737,45 @@ impl MfH264Decoder {
 
         let need_staging = !matches!(
             self.staging_nv12,
-            Some((_, sw, sh)) if sw == desc.Width && sh == desc.Height
+            Some((_, src_w, src_h, _, _)) if src_w == desc.Width && src_h == desc.Height
         );
         let _lock = MfD3d11LockGuard::acquire(self.multithread.as_ref());
         if need_staging {
             self.staging_nv12 = None;
-            let st_desc = D3D11_TEXTURE2D_DESC {
-                Width: desc.Width,
-                Height: desc.Height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
-            let mut tex: Option<ID3D11Texture2D> = None;
-            if let Err(e) = device.CreateTexture2D(&st_desc, None, Some(&mut tex)) {
-                tracing::debug!("DXVA NV12 staging CreateTexture2D failed ({e}); falling back to Lock2D");
-                return None;
+            let (aligned_st_w, aligned_st_h) = align_staging_nv12_dims(desc.Width, desc.Height);
+            let mut created: Option<(ID3D11Texture2D, u32, u32)> = None;
+            for (cand_w, cand_h) in [(aligned_st_w, aligned_st_h), (desc.Width, desc.Height)] {
+                let st_desc = D3D11_TEXTURE2D_DESC {
+                    Width: cand_w,
+                    Height: cand_h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut tex: Option<ID3D11Texture2D> = None;
+                if device.CreateTexture2D(&st_desc, None, Some(&mut tex)).is_ok() {
+                    if let Some(t) = tex {
+                        created = Some((t, cand_w, cand_h));
+                        break;
+                    }
+                }
             }
-            self.staging_nv12 = tex.map(|t| (t, desc.Width, desc.Height));
+            let Some((t, alloc_w, alloc_h)) = created else {
+                tracing::debug!("DXVA NV12 staging CreateTexture2D failed; falling back to Lock2D");
+                return None;
+            };
+            self.staging_nv12 = Some((t, desc.Width, desc.Height, alloc_w, alloc_h));
         }
-        let (staging_tex, st_w, st_h) = self.staging_nv12.as_ref()?;
+        let (staging_tex, src_w, src_h, _st_w, st_h) = self.staging_nv12.as_ref()?;
+        let (src_w, src_h, st_h) = (*src_w, *src_h, *st_h);
         let dst_res: ID3D11Resource = match staging_tex.cast() {
             Ok(r) => r,
             Err(_) => return None,
@@ -782,11 +797,12 @@ impl MfH264Decoder {
         }
 
         let effective_coded = (
-            if self.coded.0 > 0 { self.coded.0.min(*st_w) } else { *st_w },
-            if self.coded.1 > 0 { self.coded.1.min(*st_h) } else { *st_h },
+            if self.coded.0 > 0 { self.coded.0.min(src_w) } else { src_w },
+            if self.coded.1 > 0 { self.coded.1.min(src_h) } else { src_h },
         );
         let pitch = mapped.RowPitch as usize;
-        let plan = match plan_nv12_copy((width, height), effective_coded, pitch, *st_h as usize) {
+        let surface_rows = infer_nv12_surface_rows(st_h, pitch, mapped.DepthPitch);
+        let plan = match plan_nv12_copy((width, height), effective_coded, pitch, surface_rows) {
             Ok(p) => p,
             Err(err) => {
                 ctx.Unmap(&dst_res, 0);
@@ -794,9 +810,22 @@ impl MfH264Decoder {
             }
         };
 
-        let (w, h, uv_base, total_needed) = (plan.width, plan.height, plan.uv_base, plan.total);
+        let (w, h, mut uv_base, total_needed) =
+            (plan.width, plan.height, plan.uv_base, plan.total);
         let ch = h / 2;
-        let src = std::slice::from_raw_parts(mapped.pData as *const u8, total_needed);
+        let mapped_cap = (mapped.DepthPitch as usize).max(total_needed);
+        let src = std::slice::from_raw_parts(mapped.pData as *const u8, mapped_cap);
+        let zero_uv_rows =
+            count_leading_zero_uv_rows(&src[uv_base..], pitch, w, 64.min(ch.saturating_sub(1)));
+        let mut need_in_place_uv_shift = 0usize;
+        if zero_uv_rows > 0 {
+            let shifted_end = uv_base + (zero_uv_rows + ch).saturating_sub(1) * pitch + w;
+            if shifted_end <= mapped_cap {
+                uv_base += zero_uv_rows * pitch;
+            } else {
+                need_in_place_uv_shift = zero_uv_rows;
+            }
+        }
         let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
             width: 0,
             height: 0,
@@ -826,6 +855,9 @@ impl MfH264Decoder {
             }
         }
         ctx.Unmap(&dst_res, 0);
+        if need_in_place_uv_shift > 0 {
+            repair_shifted_uv_plane_in_place(&mut out.u_plane, w, ch, need_in_place_uv_shift);
+        }
 
         if is_nv12_zero_poisoned(&out.y_plane, &out.u_plane, w, h) {
             return Some(Err(format!(

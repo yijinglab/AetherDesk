@@ -293,7 +293,11 @@ pub struct AMFSurfaceVtbl {
     pub GetProperty: unsafe extern "system" fn(*mut AMFSurface, *const u16, *mut AMFVariantStruct) -> AMF_RESULT, // 4
     pub _pad_5_12: [*const c_void; 8],                                            // 5..=12
     pub GetMemoryType: unsafe extern "system" fn(*mut AMFSurface) -> AMF_MEMORY_TYPE, // 13
-    pub Duplicate: *const c_void,                                                 // 14
+    pub Duplicate: unsafe extern "system" fn(
+        *mut AMFSurface,
+        AMF_MEMORY_TYPE,
+        *mut *mut AMFData,
+    ) -> AMF_RESULT,                                                              // 14
     pub Convert: unsafe extern "system" fn(*mut AMFSurface, AMF_MEMORY_TYPE) -> AMF_RESULT, // 15
     pub _pad_16_22: [*const c_void; 7],                                           // 16..=22
     pub GetFormat: unsafe extern "system" fn(*mut AMFSurface) -> AMF_SURFACE_FORMAT, // 23

@@ -9,7 +9,11 @@ use crate::amf_ffi::{
     AMF_OK, AMF_REPEAT, AMF_RESOLUTION_CHANGED, AMF_RESOLUTION_UPDATED, AMF_SURFACE_NV12,
     AMF_VARIANT_INT64, AMF_VARIANT_SIZE,
 };
-use crate::nv12_layout::{align_coded_decode_dims, is_nv12_zero_poisoned, plan_nv12_copy};
+use crate::nv12_layout::{
+    align_coded_decode_dims, align_staging_nv12_dims, count_leading_zero_uv_rows,
+    infer_nv12_surface_rows, is_nv12_zero_poisoned, plan_nv12_copy,
+    repair_shifted_uv_plane_in_place,
+};
 use crate::rate_plan::single_frame_vbv_bits;
 use crate::{copy_strided_plane_into, ChromaMode, DecodedYuvPlanes, VideoCodec};
 use std::collections::VecDeque;
@@ -1047,7 +1051,8 @@ pub struct AmfDecoder {
     d3d_device: ID3D11Device,
     d3d_context: ID3D11DeviceContext,
     multithread: Option<ID3D11Multithread>,
-    staging_nv12: Option<(ID3D11Texture2D, u32, u32)>,
+    /// Cached linear NV12 staging texture: `(texture, src_w, src_h, alloc_st_w, alloc_st_h)`.
+    staging_nv12: Option<(ID3D11Texture2D, u32, u32, u32, u32)>,
     codec: VideoCodec,
     initialized_dims: (u32, u32),
     stream_dims: (u32, u32),
@@ -1393,21 +1398,12 @@ impl AmfDecoder {
                 self.stream_dims = (width, height);
                 Ok(())
             } else {
-                if !self.decoder.is_null() {
-                    let _ = ((*(*self.decoder).pVtbl).Drain)(self.decoder);
-                    for _ in 0..16 {
-                        let mut out_data: *mut AMFData = std::ptr::null_mut();
-                        let drc =
-                            ((*(*self.decoder).pVtbl).QueryOutput)(self.decoder, &mut out_data);
-                        if !out_data.is_null() {
-                            let _ = ((*(*out_data).pVtbl).Release)(out_data);
-                        }
-                        if drc == AMF_EOF || (drc != AMF_OK && drc != AMF_REPEAT) {
-                            break;
-                        }
-                    }
-                }
-                self.reinit_in_place_or_recreate(width, height)?;
+                // Stream resolution changed (e.g. `1920x1080 -> 1536x880 -> 1792x1008 -> 1920x1080`):
+                // with `AdaptiveResolutionChange = false`, always recreate `AMFComponent` on our
+                // existing warm `AMFContext` + `ID3D11Device` (~1.5 ms) in BOTH shrink and enlarge
+                // directions so VCN allocates clean DPB textures matching the exact new stream geometry
+                // without mixing leftover `1920x1088` surfaces and `1008` `VPitch` offsets.
+                self.recreate_and_init(width, height)?;
                 self.stream_dims = (width, height);
                 Ok(())
             }
@@ -1415,14 +1411,15 @@ impl AmfDecoder {
     }
 
     /// Reads an `AMF_MEMORY_DX11` decoded `AMFSurface` via GPU `CopySubresourceRegion` into a
-    /// dedicated linear `D3D11_USAGE_STAGING` NV12 texture (avoiding `AMFSurface::Convert(HOST)`).
+    /// 64-row-aligned linear `D3D11_USAGE_STAGING` NV12 texture (avoiding `AMFSurface::Convert(HOST)`
+    /// in-place DPB mutation and eliminating AMD APU `AddrLib` 16-vs-32/64-row `VPitch` green bands).
     unsafe fn try_read_dx11_surface_staged(
         &mut self,
         surf: *mut AMFSurface,
         req_w: u32,
         req_h: u32,
         bt709: bool,
-        recycle: Option<DecodedYuvPlanes>,
+        recycle: &mut Option<DecodedYuvPlanes>,
     ) -> Option<Result<DecodedYuvPlanes, String>> {
         if ((*(*surf).pVtbl).GetMemoryType)(surf) != AMF_MEMORY_DX11 {
             return None;
@@ -1465,36 +1462,45 @@ impl AmfDecoder {
         let _lock = AmfD3d11Lock::acquire(self.multithread.as_ref());
         let need_staging = !matches!(
             self.staging_nv12,
-            Some((_, sw, sh)) if sw == desc.Width && sh == desc.Height
+            Some((_, src_w, src_h, _, _)) if src_w == desc.Width && src_h == desc.Height
         );
         if need_staging {
             self.staging_nv12 = None;
-            let st_desc = D3D11_TEXTURE2D_DESC {
-                Width: desc.Width,
-                Height: desc.Height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
-            let mut tex: Option<ID3D11Texture2D> = None;
-            if self
-                .d3d_device
-                .CreateTexture2D(&st_desc, None, Some(&mut tex))
-                .is_err()
-            {
-                return None;
+            let (aligned_st_w, aligned_st_h) = align_staging_nv12_dims(desc.Width, desc.Height);
+            let mut created: Option<(ID3D11Texture2D, u32, u32)> = None;
+            for (cand_w, cand_h) in [(aligned_st_w, aligned_st_h), (desc.Width, desc.Height)] {
+                let st_desc = D3D11_TEXTURE2D_DESC {
+                    Width: cand_w,
+                    Height: cand_h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut tex: Option<ID3D11Texture2D> = None;
+                if self
+                    .d3d_device
+                    .CreateTexture2D(&st_desc, None, Some(&mut tex))
+                    .is_ok()
+                {
+                    if let Some(t) = tex {
+                        created = Some((t, cand_w, cand_h));
+                        break;
+                    }
+                }
             }
-            self.staging_nv12 = tex.map(|t| (t, desc.Width, desc.Height));
+            let (t, alloc_w, alloc_h) = created?;
+            self.staging_nv12 = Some((t, desc.Width, desc.Height, alloc_w, alloc_h));
         }
-        let (staging_tex, st_w, st_h) = self.staging_nv12.as_ref()?;
+        let (staging_tex, src_w, src_h, _st_w, st_h) = self.staging_nv12.as_ref()?;
+        let (src_w, src_h, st_h) = (*src_w, *src_h, *st_h);
         let dst_res: ID3D11Resource = staging_tex.cast().ok()?;
         let src_res: ID3D11Resource = src_tex.cast().ok()?;
         self.d3d_context
@@ -1514,11 +1520,12 @@ impl AmfDecoder {
         }
 
         let pitch = mapped.RowPitch as usize;
+        let surface_rows = infer_nv12_surface_rows(st_h, pitch, mapped.DepthPitch);
         let announced = (
-            if req_w >= 2 { req_w } else { *st_w },
-            if req_h >= 2 { req_h } else { *st_h },
+            if req_w >= 2 { req_w } else { src_w },
+            if req_h >= 2 { req_h } else { src_h },
         );
-        let plan = match plan_nv12_copy(announced, (*st_w, *st_h), pitch, *st_h as usize) {
+        let plan = match plan_nv12_copy(announced, (src_w, src_h), pitch, surface_rows) {
             Ok(p) => p,
             Err(err) => {
                 self.d3d_context.Unmap(&dst_res, 0);
@@ -1527,8 +1534,24 @@ impl AmfDecoder {
         };
         let (w, h, uv_base, total_needed) = (plan.width, plan.height, plan.uv_base, plan.total);
         let ch = h / 2;
-        let src = std::slice::from_raw_parts(mapped.pData as *const u8, total_needed);
-        let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
+        let mapped_cap = (mapped.DepthPitch as usize).max(total_needed);
+        let src = std::slice::from_raw_parts(mapped.pData as *const u8, mapped_cap);
+
+        // Verify that `uv_base` does not start inside unwritten `0x00` Luma vertical padding rows:
+        let zero_uv_rows =
+            count_leading_zero_uv_rows(&src[uv_base..], pitch, w, 64.min(ch.saturating_sub(1)));
+        let mut effective_uv_base = uv_base;
+        let mut need_in_place_uv_shift = 0usize;
+        if zero_uv_rows > 0 {
+            let shifted_end = uv_base + (zero_uv_rows + ch).saturating_sub(1) * pitch + w;
+            if shifted_end <= mapped_cap {
+                effective_uv_base = uv_base + zero_uv_rows * pitch;
+            } else {
+                need_in_place_uv_shift = zero_uv_rows;
+            }
+        }
+
+        let mut out = recycle.take().unwrap_or_else(|| DecodedYuvPlanes {
             width: w as u32,
             height: h as u32,
             chroma: ChromaMode::Nv12,
@@ -1538,8 +1561,20 @@ impl AmfDecoder {
             v_plane: Vec::new(),
         });
         copy_strided_plane_into(&src[..], pitch, w, h, &mut out.y_plane);
-        copy_strided_plane_into(&src[uv_base..], pitch, w, ch, &mut out.u_plane);
+        copy_strided_plane_into(&src[effective_uv_base..], pitch, w, ch, &mut out.u_plane);
         self.d3d_context.Unmap(&dst_res, 0);
+
+        if need_in_place_uv_shift > 0 {
+            // Try non-destructive `AMFSurface::Duplicate(AMF_MEMORY_HOST)` (FFmpeg `hwcontext_amf.c`
+            // `66770cfc38`) first without cloning `out`; if unavailable, repair `out.u_plane` in place.
+            drop(_lock);
+            if let Ok(Some(dup_planes)) =
+                self.try_read_dx11_via_duplicate_host(surf, req_w, req_h, bt709, None)
+            {
+                return Some(Ok(dup_planes));
+            }
+            repair_shifted_uv_plane_in_place(&mut out.u_plane, w, ch, need_in_place_uv_shift);
+        }
 
         if is_nv12_zero_poisoned(&out.y_plane, &out.u_plane, w, h) {
             return Some(Err(format!(
@@ -1556,6 +1591,35 @@ impl AmfDecoder {
         out.bt709 = bt709;
         out.v_plane.clear();
         Some(Ok(out))
+    }
+
+    /// Non-destructive DX11 -> Host surface download via `AMFSurface::Duplicate(AMF_MEMORY_HOST)`
+    /// (FFmpeg 8.1+ `libavutil/hwcontext_amf.c` commit `66770cfc38`): keeps VCN's live DX11 DPB
+    /// reference texture untouched while reading `GetPlaneAt(0)` (`Y`) and `GetPlaneAt(1)` (`UV`)
+    /// through separate driver-computed plane pointers.
+    unsafe fn try_read_dx11_via_duplicate_host(
+        &mut self,
+        surf: *mut AMFSurface,
+        req_w: u32,
+        req_h: u32,
+        bt709: bool,
+        reuse: Option<DecodedYuvPlanes>,
+    ) -> Result<Option<DecodedYuvPlanes>, String> {
+        let mut host_data: *mut AMFData = std::ptr::null_mut();
+        let dup_rc = {
+            let _lock = AmfD3d11Lock::acquire(self.multithread.as_ref());
+            ((*(*surf).pVtbl).Duplicate)(surf, AMF_MEMORY_HOST, &mut host_data)
+        };
+        if dup_rc != AMF_OK || host_data.is_null() {
+            if !host_data.is_null() {
+                let _ = ((*(*host_data).pVtbl).Release)(host_data);
+            }
+            return Err(format!("AMF Duplicate(AMF_MEMORY_HOST) failed: {dup_rc}"));
+        }
+        let Some(host_surf) = query_amf_surface_and_release(host_data) else {
+            return Err("AMF duplicated host AMFData missing IID_AMFSurface".into());
+        };
+        self.read_host_surface_planes_and_release(host_surf, req_w, req_h, bt709, reuse)
     }
 
     unsafe fn drain_one_surface(
@@ -1578,9 +1642,9 @@ impl AmfDecoder {
             ));
         }
 
-        // Primary path: explicit DX11 subresource staging readback on our multithread-protected AMD device.
+        // Primary path: 64-aligned DX11 subresource staging readback on our multithread-protected AMD device.
         if let Some(staged_res) =
-            self.try_read_dx11_surface_staged(surf, req_w, req_h, bt709, reuse.take())
+            self.try_read_dx11_surface_staged(surf, req_w, req_h, bt709, &mut reuse)
         {
             let _ = ((*(*surf).pVtbl).Release)(surf);
             let planes = staged_res?;
@@ -1588,11 +1652,17 @@ impl AmfDecoder {
             return Ok(Some(planes));
         }
 
-        // Never invoke in-place `Convert(AMF_MEMORY_HOST)` on a live DX11 DPB surface when
-        // `SurfaceCopy = false` (mutating DPB memory type in place can corrupt reference frames).
+        // Secondary DX11 path: non-destructive `Duplicate(AMF_MEMORY_HOST)` (never `Convert` in place
+        // when `SurfaceCopy = false`, which would detach VCN's live DX11 DPB reference texture).
         if ((*(*surf).pVtbl).GetMemoryType)(surf) == AMF_MEMORY_DX11 {
+            let dup_res =
+                self.try_read_dx11_via_duplicate_host(surf, req_w, req_h, bt709, reuse.take());
             let _ = ((*(*surf).pVtbl).Release)(surf);
-            return Err("AMF DX11 surface staging readback failed".into());
+            let planes = dup_res?;
+            if planes.is_some() {
+                self.frames_decoded = self.frames_decoded.saturating_add(1);
+            }
+            return Ok(planes);
         }
 
         let conv_rc = ((*(*surf).pVtbl).Convert)(surf, AMF_MEMORY_HOST);
@@ -1600,6 +1670,21 @@ impl AmfDecoder {
             let _ = ((*(*surf).pVtbl).Release)(surf);
             return Err(format!("AMF surface Convert(HOST) failed: {conv_rc}"));
         }
+        let planes = self.read_host_surface_planes_and_release(surf, req_w, req_h, bt709, reuse)?;
+        if planes.is_some() {
+            self.frames_decoded = self.frames_decoded.saturating_add(1);
+        }
+        Ok(planes)
+    }
+
+    unsafe fn read_host_surface_planes_and_release(
+        &self,
+        surf: *mut AMFSurface,
+        req_w: u32,
+        req_h: u32,
+        bt709: bool,
+        reuse: Option<DecodedYuvPlanes>,
+    ) -> Result<Option<DecodedYuvPlanes>, String> {
         let y_plane_obj = ((*(*surf).pVtbl).GetPlaneAt)(surf, 0);
         let uv_plane_obj = ((*(*surf).pVtbl).GetPlaneAt)(surf, 1);
         if y_plane_obj.is_null() || uv_plane_obj.is_null() {
@@ -1691,6 +1776,12 @@ impl AmfDecoder {
         copy_strided_plane_into(uv_slice, uv_pitch, w, uv_h, &mut out.u_plane);
         let _ = ((*(*surf).pVtbl).Release)(surf);
 
+        let zero_uv =
+            count_leading_zero_uv_rows(&out.u_plane, w, w, 64.min(uv_h.saturating_sub(1)));
+        if zero_uv > 0 {
+            repair_shifted_uv_plane_in_place(&mut out.u_plane, w, uv_h, zero_uv);
+        }
+
         if is_nv12_zero_poisoned(&out.y_plane, &out.u_plane, w, h) {
             return Err(format!(
                 "AMF {} host surface {}x{} returned poisoned all-zero YUV (driver green-screen guard)",
@@ -1705,7 +1796,6 @@ impl AmfDecoder {
         out.chroma = ChromaMode::Nv12;
         out.bt709 = bt709;
         out.v_plane.clear();
-        self.frames_decoded = self.frames_decoded.saturating_add(1);
         Ok(Some(out))
     }
 
@@ -1752,6 +1842,16 @@ impl AmfDecoder {
         let req_w = width.max(2);
         let req_h = height.max(2);
         let extracted = extract_annexb_extradata(annexb, self.codec);
+        let is_idr = is_annexb_keyframe(annexb, self.codec);
+        if self.initialized_dims != (0, 0)
+            && self.stream_dims != (req_w, req_h)
+            && extracted.is_empty()
+            && !is_idr
+        {
+            // Ignore out-of-order UDP P-frames from the previous resolution rather than
+            // re-initializing AMF with stale `cached_extradata` before the new IDR arrives.
+            return Ok(None);
+        }
         if !extracted.is_empty() {
             self.cached_extradata = extracted;
         }
