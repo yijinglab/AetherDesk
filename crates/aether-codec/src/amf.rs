@@ -6,9 +6,10 @@ use crate::amf_ffi::{
     query_amf_buffer_and_release, query_amf_surface_and_release, wide_z, AMFBuffer, AMFComponent,
     AMFContext, AMFData, AMFSurface, AMFVariantStruct, AmfRuntime, AMF_DECODER_NO_FREE_SURFACES,
     AMF_DX11_0, AMF_EOF, AMF_INPUT_FULL, AMF_MEMORY_DX11, AMF_MEMORY_HOST, AMF_NEED_MORE_INPUT,
-    AMF_OK, AMF_REPEAT, AMF_RESOLUTION_CHANGED, AMF_SURFACE_NV12, AMF_VARIANT_INT64,
+    AMF_OK, AMF_REPEAT, AMF_RESOLUTION_CHANGED, AMF_RESOLUTION_UPDATED, AMF_SURFACE_NV12,
+    AMF_VARIANT_INT64, AMF_VARIANT_SIZE,
 };
-use crate::nv12_layout::{is_nv12_zero_poisoned, plan_nv12_copy};
+use crate::nv12_layout::{align_coded_decode_dims, is_nv12_zero_poisoned, plan_nv12_copy};
 use crate::rate_plan::single_frame_vbv_bits;
 use crate::{copy_strided_plane_into, ChromaMode, DecodedYuvPlanes, VideoCodec};
 use std::collections::VecDeque;
@@ -1199,8 +1200,42 @@ impl AmfDecoder {
         Ok(())
     }
 
+    #[inline]
+    fn align_coded_dims(codec: VideoCodec, width: u32, height: u32) -> (u32, u32) {
+        align_coded_decode_dims(matches!(codec, VideoCodec::Hevc), width, height)
+    }
+
+    unsafe fn query_reported_coded_dims(&self, width: u32, height: u32) -> (u32, u32) {
+        let (mut cw, mut ch) = Self::align_coded_dims(self.codec, width, height);
+        if !self.decoder.is_null() {
+            for prop in ["Resolution", "FrameSize"] {
+                let key = wide_z(prop);
+                let mut var = AMFVariantStruct::zeroed();
+                if ((*(*self.decoder).pVtbl).GetProperty)(self.decoder, key.as_ptr(), &mut var)
+                    == AMF_OK
+                    && var.r#type == AMF_VARIANT_SIZE
+                {
+                    let pw = var.value.size_val.width;
+                    let ph = var.value.size_val.height;
+                    if pw >= 2 && ph >= 2 {
+                        let (aw, ah) = Self::align_coded_dims(self.codec, pw as u32, ph as u32);
+                        cw = cw.max(aw);
+                        ch = ch.max(ah);
+                    }
+                }
+            }
+        }
+        (cw, ch)
+    }
+
     fn ensure_init(&mut self, width: u32, height: u32) -> Result<(), String> {
-        if self.initialized_dims == (width, height) && !self.decoder.is_null() {
+        let (coded_w, coded_h) = Self::align_coded_dims(self.codec, width, height);
+        if self.initialized_dims.0 >= coded_w
+            && self.initialized_dims.1 >= coded_h
+            && self.initialized_dims.0 <= coded_w + 64
+            && self.initialized_dims.1 <= coded_h + 64
+            && !self.decoder.is_null()
+        {
             return Ok(());
         }
         unsafe {
@@ -1208,19 +1243,19 @@ impl AmfDecoder {
                 let rc = ((*(*self.decoder).pVtbl).Init)(
                     self.decoder,
                     AMF_SURFACE_NV12,
-                    width as i32,
-                    height as i32,
+                    coded_w as i32,
+                    coded_h as i32,
                 );
                 if rc != AMF_OK {
                     return Err(format!(
-                        "AMF {} decoder Init({width}x{height}) failed: {rc}",
+                        "AMF {} decoder Init({coded_w}x{coded_h} for {width}x{height}) failed: {rc}",
                         self.codec.label()
                     ));
                 }
-                self.initialized_dims = (width, height);
+                self.initialized_dims = (coded_w, coded_h);
                 Ok(())
             } else {
-                self.recreate_and_init(width, height)
+                self.recreate_and_init(coded_w, coded_h)
             }
         }
     }
@@ -1564,8 +1599,9 @@ impl AmfDecoder {
 
             // PCIe L1 / ZeroCore power-gated AMD discrete GPUs take ~35-90 ms on cold IDR #1 to
             // wake VCN firmware and allocate VRAM DPB pools; steady-state frames finish in ~1-3 ms.
-            let wait_budget = Duration::from_millis(if self.frames_decoded == 0 { 120 } else { 25 });
+            let wait_budget = Duration::from_millis(if self.frames_decoded == 0 { 120 } else { 30 });
             let submit_deadline = Instant::now() + wait_budget;
+            let mut reinit_count = 0u8;
             loop {
                 let in_ptr = if pending_null_repeat {
                     std::ptr::null_mut()
@@ -1597,9 +1633,13 @@ impl AmfDecoder {
                         }
                         continue;
                     }
-                    if qrc == AMF_RESOLUTION_CHANGED {
+                    if (qrc == AMF_RESOLUTION_CHANGED || qrc == AMF_RESOLUTION_UPDATED)
+                        && reinit_count < 2
+                    {
+                        reinit_count += 1;
+                        let (cw, ch) = self.query_reported_coded_dims(width, height);
                         let _ = ((*(*buf).pVtbl).Release)(buf);
-                        self.recreate_and_init(width.max(2), height.max(2))?;
+                        self.recreate_and_init(cw, ch)?;
                         buf = self.alloc_padded_input_buffer(annexb)?;
                         pending_null_repeat = false;
                         continue;
@@ -1607,9 +1647,14 @@ impl AmfDecoder {
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
-                if rc == AMF_RESOLUTION_CHANGED {
+                if (rc == AMF_RESOLUTION_CHANGED || rc == AMF_RESOLUTION_UPDATED)
+                    && reinit_count < 2
+                    && Instant::now() < submit_deadline
+                {
+                    reinit_count += 1;
+                    let (cw, ch) = self.query_reported_coded_dims(width, height);
                     let _ = ((*(*buf).pVtbl).Release)(buf);
-                    self.recreate_and_init(width.max(2), height.max(2))?;
+                    self.recreate_and_init(cw, ch)?;
                     buf = self.alloc_padded_input_buffer(annexb)?;
                     pending_null_repeat = false;
                     continue;
@@ -1632,8 +1677,13 @@ impl AmfDecoder {
                     }
                     continue;
                 }
-                if rc == AMF_RESOLUTION_CHANGED {
-                    self.recreate_and_init(width.max(2), height.max(2))?;
+                if (rc == AMF_RESOLUTION_CHANGED || rc == AMF_RESOLUTION_UPDATED)
+                    && reinit_count < 2
+                    && Instant::now() < deadline
+                {
+                    reinit_count += 1;
+                    let (cw, ch) = self.query_reported_coded_dims(width, height);
+                    self.recreate_and_init(cw, ch)?;
                     let retry_buf = self.alloc_padded_input_buffer(annexb)?;
                     let _ = ((*(*self.decoder).pVtbl).SubmitInput)(
                         self.decoder,

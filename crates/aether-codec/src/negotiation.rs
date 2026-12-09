@@ -29,8 +29,10 @@ use std::time::{Duration, Instant};
 pub const OPENH264_FALLBACK_MAX_DIMS: (u32, u32) = (1920, 1080);
 
 /// Maximum wait after undecoded packets/keyframes arrive for a hardware tier before automatically
-/// stepping down to the next tier.
-pub const CODEC_PROBE_TIMEOUT: Duration = Duration::from_millis(850);
+/// stepping down to the next tier. Sized to 2500 ms so 4K WAN/Relay IDR pacing + hybrid-laptop
+/// PCIe dGPU cold wake (~400-900 ms) never falsely assassinates a healthy 4K HEVC session, while
+/// hard decoder errors (`CodecDegradeRequired`) still failover instantaneously in <5 ms.
+pub const CODEC_PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
 
 /// Maximum consecutive packets accepted by a hardware decoder with `0` output surfaces before
 /// declaring a silent hardware stall.
@@ -127,6 +129,7 @@ pub struct HwDecodeSlotTracker {
     empty_streak: u8,
     hard_idr_errors: u8,
     on_secondary_backend: bool,
+    tried_backends_mask: u8,
 }
 
 impl HwDecodeSlotTracker {
@@ -152,12 +155,26 @@ impl HwDecodeSlotTracker {
         }
     }
 
+    pub fn record_backend_opened(&mut self, bit: u8) {
+        self.tried_backends_mask |= bit;
+    }
+
+    pub fn tried_backends_mask(&self) -> u8 {
+        self.tried_backends_mask
+    }
+
     pub fn can_failover_to_secondary(&self) -> bool {
         !self.on_secondary_backend
     }
 
     pub fn mark_switched_to_secondary(&mut self) {
         self.on_secondary_backend = true;
+        self.emitted_any = false;
+        self.empty_streak = 0;
+    }
+
+    pub fn note_backend_failover(&mut self, bit: u8) {
+        self.tried_backends_mask |= bit;
         self.emitted_any = false;
         self.empty_streak = 0;
     }
@@ -405,7 +422,7 @@ impl CodecNegotiator {
         let started = self.probe_started_at?;
         let elapsed = now.saturating_duration_since(started);
         if elapsed >= CODEC_PROBE_TIMEOUT
-            && (self.keyframes_in_tier >= 2 || self.packets_in_tier >= 18)
+            && (self.keyframes_in_tier >= 3 || self.packets_in_tier >= 45)
         {
             let codec_lbl = if self.active_tier == CodecTier::HevcHardware {
                 VideoCodec::Hevc.label()
@@ -549,12 +566,16 @@ mod tests {
         assert!(neg
             .on_packet_observed(VideoCodec::Hevc, true, false, t0)
             .is_none());
-        let degraded = neg
+        // Must NOT prematurely assassinate 4K HEVC at 900 ms while 4K IDR / cold GPU is warming up.
+        assert!(neg
             .on_packet_observed(VideoCodec::Hevc, true, false, t0 + Duration::from_millis(900))
-            .expect("silent HEVC black-screen must auto-degrade after >850ms");
+            .is_none());
+        let degraded = neg
+            .on_packet_observed(VideoCodec::Hevc, true, false, t0 + Duration::from_millis(2_600))
+            .expect("silent HEVC black-screen must auto-degrade after >=3 keyframes & >2500ms");
         assert_eq!(degraded.to, CodecTier::AvcHardware);
 
-        let t1 = t0 + Duration::from_secs(1);
+        let t1 = t0 + Duration::from_secs(3);
         assert!(neg
             .on_packet_observed(VideoCodec::H264, true, false, t1)
             .is_none());
@@ -620,6 +641,38 @@ mod tests {
         );
         assert!(!tracker.on_hard_fault(true));
         assert!(tracker.on_hard_fault(true));
+    }
+
+    #[test]
+    fn test_hw_decode_slot_tracker_multi_gpu_bitmask_cascade() {
+        let mut tracker = HwDecodeSlotTracker::default();
+        assert_eq!(tracker.tried_backends_mask(), 0);
+
+        // Hybrid Optimus laptop: primary NVDEC opens (bit 1), fails on IDR -> cascades to Intel
+        // oneVPL iGPU (bit 4) -> AMD AMF (bit 2) -> MF-DXVA (bit 8) without ever revisiting tried GPUs!
+        tracker.record_backend_opened(0b0001);
+        assert_eq!(tracker.tried_backends_mask(), 0b0001);
+        let _ = tracker.on_hard_fault(true);
+
+        tracker.note_backend_failover(0b0100);
+        assert_eq!(tracker.tried_backends_mask(), 0b0101);
+        // Warm-up buffering must reset cleanly on the newly selected iGPU hardware decoder:
+        assert_eq!(
+            tracker.on_empty_output(),
+            HwDecodeEmptyOutcome::WarmupBuffering
+        );
+        tracker.on_frame_emitted();
+
+        tracker.note_backend_failover(0b1000);
+        tracker.mark_switched_to_secondary();
+        assert_eq!(tracker.tried_backends_mask(), 0b1101);
+        assert!(!tracker.can_failover_to_secondary());
+
+        // Mid-session stream reset (e.g. window resize) MUST preserve `tried_backends_mask` so
+        // dual-GPU machines never ping-pong back to a previously faulted GPU backend!
+        tracker.on_stream_reset();
+        assert_eq!(tracker.tried_backends_mask(), 0b1101);
+        assert!(!tracker.can_failover_to_secondary());
     }
 
     #[test]

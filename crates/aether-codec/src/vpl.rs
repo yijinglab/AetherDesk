@@ -1430,6 +1430,9 @@ impl VplDecoder {
         out.v_plane.clear();
         copy_strided_plane_into(y_slice, pitch, w, h, &mut out.y_plane);
         copy_strided_plane_into(uv_slice, pitch, w, uv_h, &mut out.u_plane);
+        if crate::nv12_layout::is_nv12_zero_poisoned(&out.y_plane, &out.u_plane, w, h) {
+            return None;
+        }
         Some(out)
     }
 

@@ -2101,11 +2101,11 @@ async fn run_viewer_streams(
                     let is_direct = aether_net::active_path_stats(&conn_decode)
                         .is_some_and(|p| p.is_direct);
                     let timeout = if last_decoded_seq == 0 {
-                        Duration::from_millis(2_000)
+                        Duration::from_millis(2_500)
                     } else if is_direct {
-                        Duration::from_millis(12)
+                        Duration::from_millis(24)
                     } else {
-                        Duration::from_millis(40)
+                        Duration::from_millis(65)
                     };
                     if queued_at.elapsed() >= timeout {
                         awaiting_recovery_keyframe = true;

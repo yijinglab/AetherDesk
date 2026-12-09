@@ -93,7 +93,7 @@ const BACKOFF_COOLDOWN: Duration = Duration::from_millis(350);
 /// Minimum interval between consecutive ABR bitrate ramp-ups.
 const RAMP_COOLDOWN: Duration = Duration::from_millis(850);
 /// Minimum interval between automatic FPS tier increases (avoids encoder reopen thrashing).
-const FPS_RAMP_COOLDOWN: Duration = Duration::from_millis(2_500);
+const FPS_RAMP_COOLDOWN: Duration = Duration::from_millis(1_500);
 /// Minimum interval between consecutive automatic FPS tier reductions.
 const FPS_BACKOFF_COOLDOWN: Duration = Duration::from_millis(1_200);
 /// How long the path's minimum RTT is remembered. A drifting baseline (the previous design) slowly
@@ -646,9 +646,9 @@ impl AbrController {
 
         // 3. Auto or manual frame rate control (Auto always caps at 60 FPS across all tiers)
         let max_fps = if self.auto_fps {
-            let mut path_fps_cap = if is_low_rtt_direct {
-                self.max_fps.min(60)
-            } else if baseline_rtt_us > 0 && baseline_rtt_us < 100_000 {
+            // Treat `baseline_rtt_us == 0` (initial feedback before first Pong completes) as 60 FPS
+            // capable so startup never slams `current_fps` down to 30 FPS on packet #1!
+            let mut path_fps_cap = if is_low_rtt_direct || baseline_rtt_us == 0 || baseline_rtt_us < 100_000 {
                 self.max_fps.min(60)
             } else {
                 self.max_fps.min(30)
@@ -677,8 +677,13 @@ impl AbrController {
             }
             let path_fps_cap = path_fps_cap.max(self.min_fps);
 
-            let fps_congested =
-                rtt_inflation_us > 20_000 || loss_rate_permille > 25 || queuing_delay_us > 18_000;
+            // RustDesk #16082 multi-confirmation QoS rule: never drop FPS on a single 4K IDR or OS
+            // scheduling spike (`congested_streak == 1`); require confirmed multi-sample congestion
+            // (`backlog || congested_streak >= 3`) on EWMA-smoothed queue delay.
+            let fps_congested = (backlog || self.congested_streak >= 3)
+                && (rtt_inflation_us > 25_000
+                    || loss_rate_permille > 30
+                    || eff_qdelay_us > 25_000);
             if fps_congested {
                 let can_down = self
                     .last_fps_down_at
@@ -1389,5 +1394,48 @@ mod tests {
             "constrained LAN stayed locked at {} kbps instead of prioritizing smoothness",
             d.target_bitrate_kbps
         );
+    }
+
+    #[test]
+    fn test_startup_zero_baseline_rtt_and_single_4k_idr_spike_preserve_60fps() {
+        let mut abr = AbrController::new(15_000, 60);
+        abr.set_auto_negotiation(true, true, 15, 60, 2_000, 45_000);
+        abr.set_network_tier(NetworkTier::Tier4XdpRelay);
+        let mut t = Instant::now();
+
+        // 1. Packet #1 arrives before first Pong (`baseline_rtt_us == 0` inside AbrController):
+        //    must keep 60 FPS instead of slamming down to 30 FPS!
+        let d0 = abr.on_path_sample_at(t, 0, 1_500, 0, false);
+        assert_eq!(d0.max_fps, 60, "baseline_rtt_us == 0 falsely clamped startup to {} FPS", d0.max_fps);
+
+        // 2. Establish 23ms RTT (matching user's 47.107.85.52:3340 Tier-4 XDP relay), then fire a
+        //    SINGLE 4K IDR burst queue-delay spike (`32ms` qdelay, `congested_streak == 1`):
+        //    RustDesk #16082 multi-confirmation rule must keep 60 FPS steady!
+        t += Duration::from_millis(500);
+        let d1 = abr.on_path_sample_at(t, 0, 1_500, 23_000, false);
+        assert_eq!(d1.max_fps, 60);
+
+        t += Duration::from_millis(500);
+        let d_spike = abr.on_path_sample_at(t, 0, 32_000, 38_000, false);
+        assert_eq!(
+            d_spike.max_fps, 60,
+            "single 4K IDR transient spike collapsed FPS to {}",
+            d_spike.max_fps
+        );
+
+        // 3. Sustained confirmed congestion (>= 3 consecutive congested samples) DOES step down FPS,
+        //    and clean link recovery steps back up to 60 FPS after the 1500ms ramp cooldown.
+        let mut d_sustained = d_spike;
+        for _ in 0..4 {
+            t += Duration::from_millis(450);
+            d_sustained = abr.on_path_sample_at(t, 35, 42_000, 68_000, false);
+        }
+        assert!(d_sustained.max_fps <= 30, "sustained congestion should step down FPS, got {}", d_sustained.max_fps);
+
+        for _ in 0..12 {
+            t += Duration::from_millis(300);
+            d_sustained = abr.on_path_sample_at(t, 0, 1_200, 23_000, false);
+        }
+        assert_eq!(d_sustained.max_fps, 60, "clean XDP path must recover back to 60 FPS");
     }
 }

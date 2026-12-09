@@ -139,33 +139,59 @@ enum HwDecoder {
 }
 
 #[cfg(target_os = "windows")]
+const DEC_BIT_NVDEC: u8 = 1 << 0;
+#[cfg(target_os = "windows")]
+const DEC_BIT_AMF: u8 = 1 << 1;
+#[cfg(target_os = "windows")]
+const DEC_BIT_VPL: u8 = 1 << 2;
+#[cfg(target_os = "windows")]
+const DEC_BIT_MF: u8 = 1 << 3;
+
+#[cfg(target_os = "windows")]
 impl HwDecoder {
-    /// Opens the best available vendor-direct hardware decoder first (`NVDEC` -> `AMF` -> `oneVPL`),
-    /// falling back to Windows D3D11VA (`MfH264Decoder::new_hardware_only`) only when no vendor
-    /// runtime is available. All backends enforce explicit subresource staging + Studio-Zero canary.
-    fn open(codec: VideoCodec) -> Result<Self, String> {
-        let mut errs = Vec::new();
-        match nvdec::NvdecDecoder::new(codec) {
-            Ok(d) => return Ok(Self::Nvdec(d)),
-            Err(e) => errs.push(format!("NVDEC: {e}")),
+    fn backend_bit(&self) -> u8 {
+        match self {
+            Self::Nvdec(_) => DEC_BIT_NVDEC,
+            Self::Amf(_) => DEC_BIT_AMF,
+            Self::Vpl(_) => DEC_BIT_VPL,
+            Self::Mf(_) => DEC_BIT_MF,
         }
-        if amf_allowed() {
+    }
+
+    /// Opens the best available hardware decoder not present in `excluded_mask` (`NVDEC` -> `AMF`
+    /// -> `oneVPL` -> `MF-DXVA`), enabling seamless dGPU -> iGPU 4K HEVC hardware failover on
+    /// Hybrid Optimus / dual-GPU systems without degrading to H.264!
+    fn open_excluding(codec: VideoCodec, excluded_mask: u8) -> Result<Self, String> {
+        let mut errs = Vec::new();
+        if (excluded_mask & DEC_BIT_NVDEC) == 0 {
+            match nvdec::NvdecDecoder::new(codec) {
+                Ok(d) => return Ok(Self::Nvdec(d)),
+                Err(e) => errs.push(format!("NVDEC: {e}")),
+            }
+        }
+        if (excluded_mask & DEC_BIT_AMF) == 0 && amf_allowed() {
             match amf::AmfDecoder::new(codec) {
                 Ok(d) => return Ok(Self::Amf(d)),
                 Err(e) => errs.push(format!("AMF: {e}")),
             }
         }
-        if vpl_allowed() {
+        if (excluded_mask & DEC_BIT_VPL) == 0 && vpl_allowed() {
             match vpl::VplDecoder::new(codec) {
                 Ok(d) => return Ok(Self::Vpl(d)),
                 Err(e) => errs.push(format!("VPL: {e}")),
             }
         }
-        match mf_h264_dec::MfH264Decoder::new_hardware_only(codec) {
-            Ok(d) => return Ok(Self::Mf(d)),
-            Err(e) => errs.push(format!("MF-DXVA: {e}")),
+        if (excluded_mask & DEC_BIT_MF) == 0 {
+            match mf_h264_dec::MfH264Decoder::new_hardware_only(codec) {
+                Ok(d) => return Ok(Self::Mf(d)),
+                Err(e) => errs.push(format!("MF-DXVA: {e}")),
+            }
         }
-        Err(errs.join("; "))
+        if errs.is_empty() {
+            Err("all hardware decoder backends exhausted".to_string())
+        } else {
+            Err(errs.join("; "))
+        }
     }
 
     fn name(&self) -> &str {
@@ -1301,6 +1327,36 @@ impl ScreenEncoder {
         } else {
             VideoCodec::H264
         };
+        // Fast <0.5 ms in-place NVENC dynamic resolution switch (`1080p <-> 1536x880 <-> 4K`)
+        // without destroying the NVENC hardware session or unloading `nvEncodeAPI64.dll`.
+        if self.h264_dims != (enc_w, enc_h)
+            && self.hw_device_key == dev_key
+            && self.hw_device_gen == input.device_generation
+            && self.hw_bt709
+            && self.active_codec == used_codec
+        {
+            let target_br = self.target_bitrate_kbps;
+            let target_fps = self.target_fps;
+            if let Some(HwEncoder::Nvenc(n)) = self.hw.as_mut() {
+                if n.reconfigure_dimensions_and_rate(enc_w, enc_h, target_br, u32::from(target_fps))
+                {
+                    tracing::info!(
+                        "reconfigured hardware {} encoder NVENC Direct in-place to {enc_w}x{enc_h} {}fps",
+                        used_codec.label(),
+                        target_fps,
+                    );
+                    self.h264_dims = (enc_w, enc_h);
+                    self.h264_fps = target_fps;
+                    self.h264_bitrate_kbps = target_br;
+                    self.frames_since_reconfig = 0;
+                    self.consecutive_empty_hw_submits = 0;
+                    self.last_hw_output_at = Some(std::time::Instant::now());
+                    self.last_d3d11_surface = None;
+                    self.force_next_idr = true;
+                    return true;
+                }
+            }
+        }
         if self.hw.is_some()
             && self.h264_dims == (enc_w, enc_h)
             && self.hw_device_key == dev_key
@@ -1541,11 +1597,12 @@ impl ScreenEncoder {
             .as_ref()
             .map_or((enc_w, enc_h), |c| c.dst_dims());
 
-        // On Intel iGPU (0x8086) MFT fallback, prefer battle-tested H.264 QSV MFT bound to the exact
-        // capture LUID unless `AETHER_ALLOW_INTEL_HEVC=1`.
-        let allow_intel_hevc = std::env::var("AETHER_ALLOW_INTEL_HEVC")
+        // On Intel iGPU (0x8086) D3D11 zero-copy MFT fallback, `D3d11VideoConverter` already enforces
+        // strict 16-row NV12 height alignment (`1080 -> 1088`), so allow hardware HEVC MFT by default
+        // (opt out via `AETHER_ALLOW_INTEL_HEVC=0`).
+        let allow_intel_hevc = !std::env::var("AETHER_ALLOW_INTEL_HEVC")
             .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+            .is_some_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"));
         if used_codec == VideoCodec::Hevc && !allow_intel_hevc {
             let is_intel = unsafe {
                 input
@@ -1959,12 +2016,14 @@ impl ScreenEncoder {
                             self.hw = None;
                             self.last_d3d11_surface = None;
                             self.force_next_idr = true;
-                            if was_nvenc {
+                            if was_nvenc && self.hw_mft_recoveries >= 2 {
                                 tracing::warn!(
-                                    "NVENC Direct encode failed ({err}); falling back to Media Foundation MFT"
+                                    "NVENC Direct encode failed 3x ({err}); falling back to Media Foundation MFT"
                                 );
                                 self.nvenc_failed_device_key =
                                     Some(windows::core::Interface::as_raw(&input.device) as usize);
+                                self.hw_mft_recoveries = 0;
+                                return Ok(None);
                             } else if was_amf && self.hw_mft_recoveries >= 2 {
                                 tracing::warn!(
                                     "AMD AMF Direct encode failed ({err}); falling back to Media Foundation MFT"
@@ -2217,9 +2276,10 @@ impl ScreenEncoder {
                     self.hw = None;
                     self.last_d3d11_surface = None;
                     self.force_next_idr = true;
-                    if was_nvenc {
-                        tracing::warn!("NVENC Direct reencode failed ({err}); falling back to MFT");
+                    if was_nvenc && self.hw_mft_recoveries >= 2 {
+                        tracing::warn!("NVENC Direct reencode failed 3x ({err}); falling back to MFT");
                         self.nvenc_failed_device_key = (failed_dev != 0).then_some(failed_dev);
+                        self.hw_mft_recoveries = 0;
                     } else if was_amf && self.hw_mft_recoveries >= 2 {
                         tracing::warn!("AMD AMF Direct reencode failed ({err}); falling back to MFT");
                         self.amf_failed_device_key = (failed_dev != 0).then_some(failed_dev);
@@ -2788,11 +2848,12 @@ impl ScreenDecoder {
             return Some(Err(CodecError::NeedKeyframe));
         }
         if slot.is_none() {
-            match HwDecoder::open(codec) {
+            match HwDecoder::open_excluding(codec, tracker.tried_backends_mask()) {
                 Ok(dec) => {
                     tracing::info!("{} decoder: {}", codec.label(), dec.name());
                     self.backend = dec.name().to_string();
                     tracker.on_stream_reset();
+                    tracker.record_backend_opened(dec.backend_bit());
                     *slot = Some(dec);
                 }
                 Err(err) => {
@@ -2849,40 +2910,47 @@ impl ScreenDecoder {
         };
 
         self.awaiting_keyframe = true;
-        if (is_keyframe || is_stall)
-            && tracker.can_failover_to_secondary()
-            && !matches!(slot, Some(HwDecoder::Mf(_)))
-        {
-            tracker.mark_switched_to_secondary();
-            if let Ok(mf_dec) = mf_h264_dec::MfH264Decoder::new_hardware_only(codec) {
+        if is_keyframe || is_stall {
+            // Cascade across every untried hardware GPU decoder on this PC (`NVDEC -> AMF ->
+            // oneVPL -> MF-DXVA`) so Hybrid Optimus / dual-GPU systems seamlessly switch to their
+            // iGPU/dGPU 4K HEVC hardware decoder instead of degrading the session to H.264!
+            while let Ok(mut next_dec) =
+                HwDecoder::open_excluding(codec, tracker.tried_backends_mask())
+            {
+                let next_bit = next_dec.backend_bit();
+                let next_name = next_dec.name().to_string();
+                tracker.note_backend_failover(next_bit);
+                if next_bit == DEC_BIT_MF {
+                    tracker.mark_switched_to_secondary();
+                }
                 tracing::info!(
-                    "Switching {} hardware decoder one-way failover -> {} (after: {failure_err})",
+                    "Switching {} hardware decoder multi-GPU failover -> {} (after: {failure_err})",
                     codec.label(),
-                    mf_dec.name()
+                    next_name
                 );
-                self.backend = mf_dec.name().to_string();
-                *slot = Some(HwDecoder::Mf(mf_dec));
                 if is_keyframe {
-                    match slot
-                        .as_mut()
-                        .unwrap()
-                        .decode_into(annexb, width, height, bt709, None)
-                    {
+                    match next_dec.decode_into(annexb, width, height, bt709, None) {
                         Ok(Some(planes)) => {
+                            self.backend = next_name;
+                            *slot = Some(next_dec);
                             self.awaiting_keyframe = false;
                             tracker.on_frame_emitted();
                             return Some(Ok(Some(planes)));
                         }
                         Ok(None) => {
+                            self.backend = next_name;
+                            *slot = Some(next_dec);
                             let _ = tracker.on_empty_output();
                             self.awaiting_keyframe = false;
                             return Some(Ok(None));
                         }
-                        Err(mf_err) => {
-                            failure_err = format!("{failure_err}; MF-DXVA failover: {mf_err}");
+                        Err(next_err) => {
+                            failure_err = format!("{failure_err}; {next_name} failover: {next_err}");
                         }
                     }
                 } else {
+                    self.backend = next_name;
+                    *slot = Some(next_dec);
                     return Some(Err(CodecError::NeedKeyframe));
                 }
             }

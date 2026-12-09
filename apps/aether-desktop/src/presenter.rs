@@ -2540,14 +2540,20 @@ pub async fn serve_authenticated_peer(
                         let bitrate_bps =
                             u64::from(state_snap.decision.target_bitrate_kbps) * 1_000;
                         let eff_rate_bps = if encoded.is_keyframe {
-                            if is_relay_tier {
+                            if state_snap.active_tier == NetworkTier::Tier5PublicRelay {
                                 if state_snap.highest_acked_seq == 0 {
-                                    // Safe 6 Mbps bootstrap pace for the opening keyframe on Relay
-                                    // before link capacity is measured, preventing 80% head-drops on
-                                    // 5-10 Mbps cloud Relay servers.
+                                    // Safe 6 Mbps bootstrap pace ONLY on constrained Tier-5 public
+                                    // relays; Tier-4 self-hosted XDP (`3478/udp`, 45 Mbps) paces at
+                                    // up to 18 Mbps so 4K opening IDRs finish 3x faster (~150 ms).
                                     bitrate_bps.min(6_000_000).max(1_800_000)
                                 } else {
                                     bitrate_bps.max(1_800_000)
+                                }
+                            } else if is_relay_tier {
+                                if state_snap.highest_acked_seq == 0 {
+                                    bitrate_bps.min(18_000_000).max(4_000_000)
+                                } else {
+                                    bitrate_bps.max(3_000_000)
                                 }
                             } else {
                                 (bitrate_bps.saturating_mul(5) / 4).max(3_000_000)

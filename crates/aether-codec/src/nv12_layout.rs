@@ -29,6 +29,19 @@ pub struct Nv12Copy {
 /// * `pitch`: row stride in bytes.
 /// * `surface_rows`: luma rows of the surface (padding included); raised to the picture height
 ///   when smaller.
+/// Aligns cropped display dimensions up to the hardware SPS coded CTU/macroblock grid:
+/// * HEVC (`is_hevc = true`): 32x32 CTU alignment (`880 -> 896`, `1080 -> 1088`, `2160 -> 2176`),
+///   matching NVIDIA NVENC (`maxCUSize = 32x32`) and Intel oneVPL SPS coded dimensions.
+/// * H.264 (`is_hevc = false`): 16x16 macroblock alignment (`1080 -> 1088`).
+#[inline]
+pub const fn align_coded_decode_dims(is_hevc: bool, width: u32, height: u32) -> (u32, u32) {
+    let align = if is_hevc { 32u32 } else { 16u32 };
+    let mask = !(align - 1);
+    let w = if width < 2 { 2 } else { width };
+    let h = if height < 2 { 2 } else { height };
+    ((w.saturating_add(align - 1)) & mask, (h.saturating_add(align - 1)) & mask)
+}
+
 pub fn plan_nv12_copy(
     announced: (u32, u32),
     decoded: (u32, u32),
@@ -231,6 +244,22 @@ mod tests {
             green_uv.push(26);
         }
         assert!(!is_nv12_zero_poisoned(&green_y, &green_uv, w, h));
+    }
+
+    #[test]
+    fn test_align_coded_decode_dims_prevents_nvenc_to_amf_resolution_changed_loop() {
+        // Reproduces exact dimensions from NVIDIA NVENC Direct HEVC -> AMD AMF UVD/VCN logs:
+        // - Windowed 1536x880 -> HEVC 32-CTU padded SPS 1536x896
+        // - 1080p 1920x1080   -> HEVC 32-CTU padded SPS 1920x1088
+        // - 4K UHD 3840x2160  -> HEVC 32-CTU padded SPS 3840x2176
+        assert_eq!(align_coded_decode_dims(true, 1536, 880), (1536, 896));
+        assert_eq!(align_coded_decode_dims(true, 1920, 1080), (1920, 1088));
+        assert_eq!(align_coded_decode_dims(true, 3840, 2160), (3840, 2176));
+        assert_eq!(align_coded_decode_dims(true, 2560, 1440), (2560, 1440));
+        // H.264 uses 16x16 macroblock alignment:
+        assert_eq!(align_coded_decode_dims(false, 1536, 880), (1536, 880));
+        assert_eq!(align_coded_decode_dims(false, 1920, 1080), (1920, 1088));
+        assert_eq!(align_coded_decode_dims(false, 3840, 2160), (3840, 2160));
     }
 
     #[test]

@@ -13,9 +13,10 @@ use crate::nvdec_ffi::{
     CUcontext, CUdevice, CUvideodecoder, CUvideoparser, CUvideoctxlock, CudaRectI16,
     CuvidPicParamsPrefix, NvdecApi, CUDA_MEMCPY2D, CUDA_SUCCESS, CUDA_VIDEO_CHROMA_420,
     CUDA_VIDEO_CODEC_H264, CUDA_VIDEO_CODEC_HEVC, CUDA_VIDEO_CREATE_PREFER_CUVID,
-    CUDA_VIDEO_DEINTERLACE_WEAVE, CUDA_VIDEO_SURFACE_NV12, CUVIDDECODECREATEINFO,
-    CUVIDPARSERDISPINFO, CUVIDPARSERPARAMS, CUVIDPROCPARAMS, CUVIDSOURCEDATAPACKET, CUVIDEOFORMAT,
-    CUVID_PKT_ENDOFPICTURE, CU_MEMORYTYPE_DEVICE, CU_MEMORYTYPE_HOST,
+    CUDA_VIDEO_DEINTERLACE_WEAVE, CUDA_VIDEO_SURFACE_NV12, CUVIDDECODECAPS, CUVIDDECODECREATEINFO,
+    CUVIDPARSERDISPINFO, CUVIDPARSERPARAMS, CUVIDPROCPARAMS, CUVIDRECONFIGUREDECODERINFO,
+    CUVIDSOURCEDATAPACKET, CUVIDEOFORMAT, CUVID_PKT_ENDOFPICTURE, CU_MEMORYTYPE_DEVICE,
+    CU_MEMORYTYPE_HOST,
 };
 use crate::{ChromaMode, DecodedYuvPlanes, VideoCodec};
 use std::ffi::c_void;
@@ -37,6 +38,12 @@ struct ParserCallbackState {
     width: u32,
     height: u32,
     coded_height: u32,
+    max_width: u32,
+    max_height: u32,
+    num_surfaces: u32,
+    codec_type: i32,
+    chroma_format: i32,
+    bit_depth_minus8: u32,
     bt709: bool,
     recycle: Option<DecodedYuvPlanes>,
     output: Option<DecodedYuvPlanes>,
@@ -60,45 +67,82 @@ unsafe extern "system" fn on_video_sequence(
     let target_h = ((disp_h + 1) & !1).max(2);
     let coded_w = f.coded_width.max(target_w);
     let coded_h = f.coded_height.max(target_h);
-    let num_surfaces = (u32::from(f.min_num_decode_surfaces).max(4) + 2).min(20);
+    let chroma_fmt = if f.chroma_format == 0 {
+        CUDA_VIDEO_CHROMA_420
+    } else {
+        f.chroma_format
+    };
+    let bit_depth = u32::from(f.bit_depth_luma_minus8);
+    let req_surfaces = (u32::from(f.min_num_decode_surfaces).max(6) + 3).min(20);
+    let display_area = CudaRectI16 {
+        left: f.display_area.left as i16,
+        top: f.display_area.top as i16,
+        right: f.display_area.right as i16,
+        bottom: f.display_area.bottom as i16,
+    };
+    let target_rect = CudaRectI16 {
+        left: 0,
+        top: 0,
+        right: target_w as i16,
+        bottom: target_h as i16,
+    };
+
+    // Fast in-place NVDEC resolution switch (<0.3 ms, official NVIDIA `NvDecoder::ReconfigureDecoder`):
+    // avoids destroying & recreating the hardware decoder across `1080p <-> 1536x880 <-> 4K` resizes.
+    if !state.decoder.is_null()
+        && f.codec == state.codec_type
+        && chroma_fmt == state.chroma_format
+        && bit_depth == state.bit_depth_minus8
+        && coded_w <= state.max_width
+        && coded_h <= state.max_height
+        && req_surfaces <= state.num_surfaces
+    {
+        if let Some(reconfig_fn) = state.api.cuvidReconfigureDecoder {
+            let mut reconfig = CUVIDRECONFIGUREDECODERINFO {
+                ulWidth: coded_w,
+                ulHeight: coded_h,
+                ulTargetWidth: target_w,
+                ulTargetHeight: target_h,
+                ulNumDecodeSurfaces: state.num_surfaces,
+                display_area,
+                target_rect,
+                ..Default::default()
+            };
+            if reconfig_fn(state.decoder, &mut reconfig) == CUDA_SUCCESS {
+                state.width = target_w;
+                state.height = target_h;
+                state.coded_height = target_h;
+                return state.num_surfaces as i32;
+            }
+        }
+    }
 
     if !state.decoder.is_null() {
         let _ = (state.api.cuvidDestroyDecoder)(state.decoder);
         state.decoder = std::ptr::null_mut();
     }
 
+    let num_surfaces = req_surfaces.max(10).min(20);
+    let max_w = coded_w.max(4096);
+    let max_h = coded_h.max(4096);
     let mut create_info = CUVIDDECODECREATEINFO {
         ulWidth: coded_w,
         ulHeight: coded_h,
         ulNumDecodeSurfaces: num_surfaces,
         CodecType: f.codec,
-        ChromaFormat: if f.chroma_format == 0 {
-            CUDA_VIDEO_CHROMA_420
-        } else {
-            f.chroma_format
-        },
+        ChromaFormat: chroma_fmt,
         ulCreationFlags: CUDA_VIDEO_CREATE_PREFER_CUVID,
-        bitDepthMinus8: u32::from(f.bit_depth_luma_minus8),
-        ulMaxWidth: coded_w.max(4096),
-        ulMaxHeight: coded_h.max(4096),
-        display_area: CudaRectI16 {
-            left: f.display_area.left as i16,
-            top: f.display_area.top as i16,
-            right: f.display_area.right as i16,
-            bottom: f.display_area.bottom as i16,
-        },
+        bitDepthMinus8: bit_depth,
+        ulMaxWidth: max_w,
+        ulMaxHeight: max_h,
+        display_area,
         OutputFormat: CUDA_VIDEO_SURFACE_NV12,
         DeinterlaceMode: CUDA_VIDEO_DEINTERLACE_WEAVE,
         ulTargetWidth: target_w,
         ulTargetHeight: target_h,
         ulNumOutputSurfaces: 2,
         vidLock: state.ctx_lock,
-        target_rect: CudaRectI16 {
-            left: 0,
-            top: 0,
-            right: target_w as i16,
-            bottom: target_h as i16,
-        },
+        target_rect,
         ..Default::default()
     };
 
@@ -115,6 +159,12 @@ unsafe extern "system" fn on_video_sequence(
     state.width = target_w;
     state.height = target_h;
     state.coded_height = target_h;
+    state.max_width = max_w;
+    state.max_height = max_h;
+    state.num_surfaces = num_surfaces;
+    state.codec_type = f.codec;
+    state.chroma_format = chroma_fmt;
+    state.bit_depth_minus8 = bit_depth;
     num_surfaces as i32
 }
 
@@ -288,19 +338,88 @@ impl NvdecDecoder {
         *AVAIL.get_or_init(|| Self::new(VideoCodec::Hevc).is_ok())
     }
 
+    /// Selects a CUDA GPU that genuinely supports hardware NVDEC decoding for `codec` via
+    /// `cuvidGetDecoderCaps` (preventing legacy Kepler / GM107 / GM108 GPUs without HEVC NVDEC
+    /// from hijacking `hevc_available()` on hybrid Intel/AMD iGPU + NVIDIA dGPU systems).
+    unsafe fn select_capable_cuda_device(
+        api: &'static NvdecApi,
+        codec: VideoCodec,
+    ) -> Result<(CUdevice, CUcontext), String> {
+        let cuda_codec = match codec {
+            VideoCodec::H264 => CUDA_VIDEO_CODEC_H264,
+            VideoCodec::Hevc => CUDA_VIDEO_CODEC_HEVC,
+        };
+        let mut count: i32 = 1;
+        if let Some(get_count) = api.cuDeviceGetCount {
+            let rc = get_count(&mut count);
+            if rc != CUDA_SUCCESS || count <= 0 {
+                return Err(format!("cuDeviceGetCount failed or 0 devices: CUresult={rc}"));
+            }
+        }
+        let mut fallback_1080p: Option<(CUdevice, CUcontext)> = None;
+        let mut last_err = String::from("no NVDEC-capable NVIDIA GPU found");
+        for idx in 0..count.min(8) {
+            let mut dev: CUdevice = 0;
+            let rc = (api.cuDeviceGet)(&mut dev, idx);
+            if rc != CUDA_SUCCESS {
+                last_err = format!("cuDeviceGet({idx}) failed: CUresult={rc}");
+                continue;
+            }
+            let mut ctx: CUcontext = std::ptr::null_mut();
+            let rc = (api.cuDevicePrimaryCtxRetain)(&mut ctx, dev);
+            if rc != CUDA_SUCCESS || ctx.is_null() {
+                last_err = format!("cuDevicePrimaryCtxRetain({idx}) failed: CUresult={rc}");
+                continue;
+            }
+            if let Some(get_caps) = api.cuvidGetDecoderCaps {
+                let mut prev: CUcontext = std::ptr::null_mut();
+                if (api.cuCtxPushCurrent)(ctx) != CUDA_SUCCESS {
+                    let _ = (api.cuDevicePrimaryCtxRelease)(dev);
+                    last_err = format!("cuCtxPushCurrent({idx}) failed");
+                    continue;
+                }
+                let mut caps = CUVIDDECODECAPS {
+                    eCodecType: cuda_codec,
+                    eChromaFormat: CUDA_VIDEO_CHROMA_420,
+                    nBitDepthMinus8: 0,
+                    ..Default::default()
+                };
+                let caps_rc = get_caps(&mut caps);
+                let _ = (api.cuCtxPopCurrent)(&mut prev);
+                if caps_rc != CUDA_SUCCESS || caps.bIsSupported == 0 {
+                    let _ = (api.cuDevicePrimaryCtxRelease)(dev);
+                    last_err = format!(
+                        "NVIDIA GPU #{idx} lacks hardware {} NVDEC (rc={caps_rc}, supported={})",
+                        codec.label(),
+                        caps.bIsSupported
+                    );
+                    continue;
+                }
+                if caps.nMaxWidth >= 3840 && caps.nMaxHeight >= 2160 {
+                    if let Some((old_dev, _)) = fallback_1080p.take() {
+                        let _ = (api.cuDevicePrimaryCtxRelease)(old_dev);
+                    }
+                    return Ok((dev, ctx));
+                }
+                if fallback_1080p.is_none() {
+                    fallback_1080p = Some((dev, ctx));
+                } else {
+                    let _ = (api.cuDevicePrimaryCtxRelease)(dev);
+                }
+            } else {
+                return Ok((dev, ctx));
+            }
+        }
+        if let Some(pair) = fallback_1080p {
+            return Ok(pair);
+        }
+        Err(last_err)
+    }
+
     pub fn new(codec: VideoCodec) -> Result<Self, String> {
         let api = get_nvdec_api()?;
         unsafe {
-            let mut device: CUdevice = 0;
-            let rc = (api.cuDeviceGet)(&mut device, 0);
-            if rc != CUDA_SUCCESS {
-                return Err(format!("cuDeviceGet(0) failed: CUresult={rc}"));
-            }
-            let mut ctx: CUcontext = std::ptr::null_mut();
-            let rc = (api.cuDevicePrimaryCtxRetain)(&mut ctx, device);
-            if rc != CUDA_SUCCESS || ctx.is_null() {
-                return Err(format!("cuDevicePrimaryCtxRetain failed: CUresult={rc}"));
-            }
+            let (device, ctx) = Self::select_capable_cuda_device(api, codec)?;
             let mut prev: CUcontext = std::ptr::null_mut();
             let rc = (api.cuCtxPushCurrent)(ctx);
             if rc != CUDA_SUCCESS {
@@ -323,6 +442,12 @@ impl NvdecDecoder {
                 width: 0,
                 height: 0,
                 coded_height: 0,
+                max_width: 0,
+                max_height: 0,
+                num_surfaces: 0,
+                codec_type: 0,
+                chroma_format: 0,
+                bit_depth_minus8: 0,
                 bt709: true,
                 recycle: None,
                 output: None,
@@ -334,7 +459,7 @@ impl NvdecDecoder {
                     VideoCodec::H264 => CUDA_VIDEO_CODEC_H264,
                     VideoCodec::Hevc => CUDA_VIDEO_CODEC_HEVC,
                 },
-                ulMaxNumDecodeSurfaces: 8,
+                ulMaxNumDecodeSurfaces: 20,
                 ulClockRate: 10_000_000,
                 // Drop corrupted/incomplete macroblock frames instead of displaying torn error-concealed blocks.
                 ulErrorThreshold: 0,

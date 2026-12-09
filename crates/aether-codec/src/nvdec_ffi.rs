@@ -108,6 +108,66 @@ const _: () = {
     assert!(std::mem::offset_of!(CuvidPicParamsPrefix, second_field) == 20);
 };
 
+/// Exact Windows x64 `CUVIDDECODECAPS` layout (`dynlink_cuviddec.h`, 88 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CUVIDDECODECAPS {
+    pub eCodecType: cudaVideoCodec,
+    pub eChromaFormat: cudaVideoChromaFormat,
+    pub nBitDepthMinus8: u32,
+    pub reserved1: [u32; 3],
+    pub bIsSupported: u8,
+    pub nNumNVDECs: u8,
+    pub nOutputFormatMask: u16,
+    pub nMaxWidth: u32,
+    pub nMaxHeight: u32,
+    pub nMaxMBCount: u32,
+    pub nMinWidth: u16,
+    pub nMinHeight: u16,
+    pub bIsHistogramSupported: u8,
+    pub nCounterBitDepth: u8,
+    pub nMaxHistogramBins: u16,
+    pub bIsDecodeStatsSupported: u8,
+    pub reserved4: [u8; 3],
+    pub reserved3: [u32; 9],
+}
+
+impl Default for CUVIDDECODECAPS {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// Exact Windows x64 `CUVIDRECONFIGUREDECODERINFO` layout (`dynlink_cuviddec.h`, 128 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CUVIDRECONFIGUREDECODERINFO {
+    pub ulWidth: u32,
+    pub ulHeight: u32,
+    pub ulTargetWidth: u32,
+    pub ulTargetHeight: u32,
+    pub ulNumDecodeSurfaces: u32,
+    pub reserved1: [u32; 12],
+    pub display_area: CudaRectI16,
+    pub target_rect: CudaRectI16,
+    pub reserved2: [u32; 11],
+}
+
+impl Default for CUVIDRECONFIGUREDECODERINFO {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<CUVIDDECODECAPS>() == 88);
+    assert!(std::mem::offset_of!(CUVIDDECODECAPS, bIsSupported) == 24);
+    assert!(std::mem::offset_of!(CUVIDDECODECAPS, nMaxWidth) == 28);
+    assert!(std::mem::size_of::<CUVIDRECONFIGUREDECODERINFO>() == 128);
+    assert!(std::mem::offset_of!(CUVIDRECONFIGUREDECODERINFO, display_area) == 68);
+    assert!(std::mem::offset_of!(CUVIDRECONFIGUREDECODERINFO, target_rect) == 76);
+};
+
 /// Exact Windows x64 `CUVIDDECODECREATEINFO` layout (`tcu_ulong` = `u32`).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -252,6 +312,7 @@ pub struct NvdecApi {
     _cuda_mod: HMODULE,
     _cuvid_mod: HMODULE,
     pub cuInit: unsafe extern "system" fn(u32) -> CUresult,
+    pub cuDeviceGetCount: Option<unsafe extern "system" fn(*mut i32) -> CUresult>,
     pub cuDeviceGet: unsafe extern "system" fn(*mut CUdevice, i32) -> CUresult,
     pub cuDevicePrimaryCtxRetain: unsafe extern "system" fn(*mut CUcontext, CUdevice) -> CUresult,
     pub cuDevicePrimaryCtxRelease: unsafe extern "system" fn(CUdevice) -> CUresult,
@@ -265,8 +326,12 @@ pub struct NvdecApi {
     pub cuvidDestroyVideoParser: unsafe extern "system" fn(CUvideoparser) -> CUresult,
     pub cuvidParseVideoData:
         unsafe extern "system" fn(CUvideoparser, *mut CUVIDSOURCEDATAPACKET) -> CUresult,
+    pub cuvidGetDecoderCaps: Option<unsafe extern "system" fn(*mut CUVIDDECODECAPS) -> CUresult>,
     pub cuvidCreateDecoder:
         unsafe extern "system" fn(*mut CUvideodecoder, *mut CUVIDDECODECREATEINFO) -> CUresult,
+    pub cuvidReconfigureDecoder: Option<
+        unsafe extern "system" fn(CUvideodecoder, *mut CUVIDRECONFIGUREDECODERINFO) -> CUresult,
+    >,
     pub cuvidDestroyDecoder: unsafe extern "system" fn(CUvideodecoder) -> CUresult,
     pub cuvidDecodePicture: unsafe extern "system" fn(CUvideodecoder, *mut c_void) -> CUresult,
     pub cuvidMapVideoFrame64: unsafe extern "system" fn(
@@ -305,6 +370,7 @@ impl NvdecApi {
                 _cuda_mod: cuda_mod,
                 _cuvid_mod: cuvid_mod,
                 cuInit: sym(cuda_mod, b"cuInit\0")?,
+                cuDeviceGetCount: sym(cuda_mod, b"cuDeviceGetCount\0").ok(),
                 cuDeviceGet: sym(cuda_mod, b"cuDeviceGet\0")?,
                 cuDevicePrimaryCtxRetain: sym(cuda_mod, b"cuDevicePrimaryCtxRetain\0")?,
                 cuDevicePrimaryCtxRelease: sym(cuda_mod, b"cuDevicePrimaryCtxRelease\0")?,
@@ -316,7 +382,9 @@ impl NvdecApi {
                 cuvidCreateVideoParser: sym(cuvid_mod, b"cuvidCreateVideoParser\0")?,
                 cuvidDestroyVideoParser: sym(cuvid_mod, b"cuvidDestroyVideoParser\0")?,
                 cuvidParseVideoData: sym(cuvid_mod, b"cuvidParseVideoData\0")?,
+                cuvidGetDecoderCaps: sym(cuvid_mod, b"cuvidGetDecoderCaps\0").ok(),
                 cuvidCreateDecoder: sym(cuvid_mod, b"cuvidCreateDecoder\0")?,
+                cuvidReconfigureDecoder: sym(cuvid_mod, b"cuvidReconfigureDecoder\0").ok(),
                 cuvidDestroyDecoder: sym(cuvid_mod, b"cuvidDestroyDecoder\0")?,
                 cuvidDecodePicture: sym(cuvid_mod, b"cuvidDecodePicture\0")?,
                 cuvidMapVideoFrame64: sym(cuvid_mod, b"cuvidMapVideoFrame64\0")?,

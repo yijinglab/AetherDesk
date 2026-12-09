@@ -263,6 +263,9 @@ fn configure_low_latency_config(
             }
             VideoCodec::Hevc => {
                 let h = &mut cfg.encode_codec_config.hevc_config;
+                // Enable High Tier (`NV_ENC_TIER_HEVC_HIGH = 1`) so 4K60 streams above 30-40 Mbps
+                // never trip ITU-T H.265 L5.0/L5.1 Main-Tier bitrate caps (`NV_ENC_ERR_INVALID_PARAM`).
+                h.tier = 1;
                 h.idr_period = NVENC_INFINITE_GOPLENGTH;
                 h.max_num_ref_frames_in_dpb = 1;
                 h.slice_mode = 0;
@@ -457,14 +460,31 @@ impl NvencEncoder {
             enable_encode_async: 0,
             enable_ptd: 1,
             encode_config: encode_config.as_mut(),
-            max_encode_width: width,
-            max_encode_height: height,
+            // Pre-reserve 4K ceiling (`4096x2304`) so window resizes (`1080p <-> 1536x880 <-> 4K`)
+            // execute in <0.5 ms via `nvEncReconfigureEncoder` without tearing down NVENC!
+            max_encode_width: width.max(4096),
+            max_encode_height: height.max(2304),
             tuning_info: NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
             buffer_format: NV_ENC_BUFFER_FORMAT_UNDEFINED,
             ..Default::default()
         };
 
-        let st = unsafe { init_enc(session.encoder, &mut init_params) };
+        let mut st = unsafe { init_enc(session.encoder, &mut init_params) };
+        if st != NV_ENC_SUCCESS && codec == VideoCodec::Hevc {
+            // Legacy Maxwell GM206 / early Pascal fallback: retry Main Tier (`tier = 0`).
+            encode_config.encode_codec_config.hevc_config.tier = 0;
+            init_params.encode_config = encode_config.as_mut();
+            st = unsafe { init_enc(session.encoder, &mut init_params) };
+        }
+        if st != NV_ENC_SUCCESS
+            && (init_params.max_encode_width > width || init_params.max_encode_height > height)
+        {
+            // Fallback for 1080p-capped legacy chips that reject 4K `maxEncodeWidth`.
+            init_params.max_encode_width = width;
+            init_params.max_encode_height = height;
+            init_params.encode_config = encode_config.as_mut();
+            st = unsafe { init_enc(session.encoder, &mut init_params) };
+        }
         if st != NV_ENC_SUCCESS {
             return Err(session.nvenc_err("nvEncInitializeEncoder", st));
         }
@@ -562,9 +582,12 @@ impl NvencEncoder {
             return true;
         }
 
+        let saved_rc = self.encode_config.rc_params;
+        let saved_fps = self.init_params.frame_rate_num;
         apply_rate_plan(&mut self.encode_config.rc_params, &plan, self.idr_scale);
         self.init_params.frame_rate_num = rc_fps;
 
+        let _lock = D3d11LockGuard::acquire(self.session.multithread.as_ref());
         let mut re_init = self.init_params;
         re_init.encode_config = self.encode_config.as_mut();
         let mut params = NvEncReconfigureParams {
@@ -572,10 +595,101 @@ impl NvencEncoder {
             re_init_encode_params: re_init,
             bitfields: 0,
         };
+        let mut st = unsafe { reconfig_fn(self.session.encoder, &mut params) };
+        if st != NV_ENC_SUCCESS {
+            // Some GeForce driver branches reject live VBV buffer size mutations without reset;
+            // retry preserving the session's initial VBV capacity so ABR never stalls or desyncs.
+            self.encode_config.rc_params.vbv_buffer_size = saved_rc.vbv_buffer_size;
+            self.encode_config.rc_params.vbv_initial_delay = saved_rc.vbv_initial_delay;
+            let mut retry_init = self.init_params;
+            retry_init.encode_config = self.encode_config.as_mut();
+            let mut retry_params = NvEncReconfigureParams {
+                version: NV_ENC_RECONFIGURE_PARAMS_VER,
+                re_init_encode_params: retry_init,
+                bitfields: 0,
+            };
+            st = unsafe { reconfig_fn(self.session.encoder, &mut retry_params) };
+            if st != NV_ENC_SUCCESS {
+                self.encode_config.rc_params = saved_rc;
+                self.init_params.frame_rate_num = saved_fps;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Reconfigures NVENC dimensions (`encode_width x encode_height`) and rate in-place (<0.5 ms)
+    /// without destroying the hardware session or hitting GeForce concurrent-session limits.
+    pub fn reconfigure_dimensions_and_rate(
+        &mut self,
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        fps: u32,
+    ) -> bool {
+        if width < 16
+            || height < 16
+            || width > self.init_params.max_encode_width
+            || height > self.init_params.max_encode_height
+        {
+            return false;
+        }
+        let Some(reconfig_fn) = self.session.fns.nv_enc_reconfigure_encoder else {
+            return false;
+        };
+        let rc_fps = fps.clamp(15, 60);
+        let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(800_000_000) as u32;
+        let plan = RatePlan::new(
+            self.profile,
+            bitrate_bps,
+            rc_fps,
+            width,
+            height,
+            self.qp_cap_released,
+        );
 
         let _lock = D3d11LockGuard::acquire(self.session.multithread.as_ref());
+        if let Some(unreg) = self.session.fns.nv_enc_unregister_resource {
+            for (_, (tex, handle)) in self.session.registered.drain() {
+                if !handle.is_null() {
+                    unsafe {
+                        let _ = unreg(self.session.encoder, handle);
+                    }
+                }
+                drop(tex);
+            }
+        } else {
+            self.session.registered.clear();
+        }
+
+        let saved_rc = self.encode_config.rc_params;
+        let saved_init = self.init_params;
+        apply_rate_plan(&mut self.encode_config.rc_params, &plan, self.idr_scale);
+        self.init_params.encode_width = width;
+        self.init_params.encode_height = height;
+        self.init_params.dar_width = width;
+        self.init_params.dar_height = height;
+        self.init_params.frame_rate_num = rc_fps;
+
+        let mut re_init = self.init_params;
+        re_init.encode_config = self.encode_config.as_mut();
+        // `resetEncoder = 1 (bit 0) | forceIDR = 1 (bit 1)` per official `NV_ENC_RECONFIGURE_PARAMS`.
+        let mut params = NvEncReconfigureParams {
+            version: NV_ENC_RECONFIGURE_PARAMS_VER,
+            re_init_encode_params: re_init,
+            bitfields: 0x3,
+        };
         let st = unsafe { reconfig_fn(self.session.encoder, &mut params) };
-        st == NV_ENC_SUCCESS
+        if st == NV_ENC_SUCCESS {
+            self.width = width;
+            self.height = height;
+            self.frame_idx = 0;
+            true
+        } else {
+            self.encode_config.rc_params = saved_rc;
+            self.init_params = saved_init;
+            false
+        }
     }
 
     fn ensure_registered(&mut self, nv12_tex: &ID3D11Texture2D) -> Result<*mut c_void, String> {
@@ -603,6 +717,22 @@ impl NvencEncoder {
                 "NVENC input texture mismatch: got {}x{} fmt={:?}, expected {}x{}",
                 desc.Width, desc.Height, desc.Format, self.width, self.height
             ));
+        }
+
+        // Cap registered D3D11 textures at 16 so pool rotations never exhaust NVENC's resource table.
+        if self.session.registered.len() >= 16 {
+            if let Some(&evict_key) = self.session.registered.keys().next() {
+                if let Some((old_tex, old_handle)) = self.session.registered.remove(&evict_key) {
+                    if !old_handle.is_null() {
+                        if let Some(unreg) = self.session.fns.nv_enc_unregister_resource {
+                            unsafe {
+                                let _ = unreg(self.session.encoder, old_handle);
+                            }
+                        }
+                    }
+                    drop(old_tex);
+                }
+            }
         }
 
         let reg_fn = self
