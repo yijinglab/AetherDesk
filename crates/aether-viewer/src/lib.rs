@@ -1293,6 +1293,7 @@ async fn drive_viewport_controls(
     scale_label: Arc<Mutex<String>>,
     hud_note: Arc<Mutex<Option<(String, Instant)>>>,
     hud_notify: Arc<Notify>,
+    clipboard_ctrl: Option<ClipboardBridge>,
 ) {
     let mut last_window: Option<(u32, u32)> = None;
     let mut pending_resize: Option<tokio::time::Instant> = None;
@@ -1442,6 +1443,12 @@ async fn drive_viewport_controls(
                 let Some(action) = maybe_action else {
                     break;
                 };
+                if matches!(action, ViewportAction::WindowFocused) {
+                    if let Some(ref cb) = clipboard_ctrl {
+                        cb.recheck_now();
+                    }
+                    continue;
+                }
                 if !handle_viewport_action(
                     action,
                     &out,
@@ -1527,9 +1534,10 @@ async fn run_viewer_streams(
     let (clip_local_tx, mut clip_local_rx) =
         tokio::sync::mpsc::unbounded_channel::<ClipboardItem>();
     let clipboard = if clip_sync_allowed {
-        match ClipboardBridge::spawn_rich(
+        match ClipboardBridge::spawn_rich_with_options(
             viewer_clip_cache.clone(),
             clip_files_allowed,
+            true,
             move |item| clip_local_tx.send(item).is_ok(),
         ) {
             Ok(bridge) => Some(bridge),
@@ -1551,9 +1559,7 @@ async fn run_viewer_streams(
         let mut active_transfer: Option<tokio::task::JoinHandle<()>> = None;
         while let Some(item) = clip_local_rx.recv().await {
             let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
-            if let Some(prev) = active_transfer.take() {
-                prev.abort();
-            }
+            let _ = active_transfer.take();
             match item {
                 ClipboardItem::Text(text) => {
                     if ctrl_out_clip
@@ -1602,7 +1608,12 @@ async fn run_viewer_streams(
                             }
                             Ok(false) => {}
                             Err(err) => {
-                                tracing::debug!("clipboard image send failed: {err:#}");
+                                tracing::warn!("clipboard image send failed: {err:#}");
+                                *note.lock() = Some((
+                                    format!("剪贴板图片同步失败: {err}"),
+                                    Instant::now(),
+                                ));
+                                hud.notify_one();
                             }
                         }
                     }));
@@ -1695,8 +1706,11 @@ async fn run_viewer_streams(
                         height,
                         png_bytes,
                     }) => {
-                        if let Some(ref bridge) = cb {
-                            bridge.apply_remote_image_png(png_bytes);
+                        if let Some(bridge) = cb {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                bridge.apply_remote_image_png(png_bytes);
+                            })
+                            .await;
                             *note.lock() = Some((
                                 format!("远端剪贴板图片已同步 ({width}x{height})，可直接 Ctrl+V"),
                                 Instant::now(),
@@ -1709,8 +1723,11 @@ async fn run_viewer_streams(
                         ..
                     }) => {
                         let count = top_level_paths.len();
-                        if let Some(ref bridge) = cb {
-                            bridge.apply_remote_files(top_level_paths);
+                        if let Some(bridge) = cb {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                bridge.apply_remote_files(top_level_paths);
+                            })
+                            .await;
                             *note.lock() = Some((
                                 format!("远端剪贴板已就绪 ({count} 项文件)，可直接 Ctrl+V 粘贴"),
                                 Instant::now(),
@@ -1719,8 +1736,9 @@ async fn run_viewer_streams(
                         }
                     }
                     Ok(_) => {}
+                    Err(err) if aether_net::is_superseded_clipboard_reset(&err) => {}
                     Err(err) => {
-                        tracing::debug!("incoming host clipboard BiStream failed: {err:#}");
+                        tracing::warn!("incoming host clipboard BiStream failed: {err:#}");
                     }
                 }
             });
@@ -2647,6 +2665,7 @@ async fn run_viewer_streams(
         scale_lbl_ctrl,
         note_ctrl,
         notify_ctrl,
+        clipboard.clone(),
     ));
     let mut upload_fut = Box::pin(async {
         while let Some(path) = file_rx.recv().await {

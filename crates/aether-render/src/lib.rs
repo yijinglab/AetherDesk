@@ -409,6 +409,7 @@ pub enum ViewportAction {
     ListRemoteDir(Option<String>),
     PullRemoteFile(String),
     UploadLocalFile(PathBuf),
+    WindowFocused,
 }
 
 #[derive(Debug, Clone)]
@@ -2237,6 +2238,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         win_ll_hook::start_for_window(&gpu.window, &self.input_tx);
                     }
                     win_ll_hook::set_focused(true);
+                }
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::WindowFocused);
                 }
                 self.sync_cursor_inside_video(event_loop);
             }

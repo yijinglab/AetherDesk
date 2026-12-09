@@ -1,6 +1,12 @@
 pub mod clipboard;
+pub mod dib_codec;
+#[cfg(target_os = "windows")]
+mod win_clipboard;
 
-pub use clipboard::{clipboard_staging_root, cleanup_stale_clipboard_batches, ClipboardBridge, ClipboardItem};
+pub use clipboard::{
+    cleanup_stale_clipboard_batches, clipboard_staging_root, is_windows_system_profile_path,
+    ClipboardBridge, ClipboardItem,
+};
 use aether_proto::{InputEvent, MouseButtonKind};
 
 /// Enables Per-Monitor V2 DPI awareness on Windows 10/11 so DXGI screen dimensions and

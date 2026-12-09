@@ -1,7 +1,7 @@
 use aether_capture::{CapturedDesktopFrame, DesktopCapturer};
 use aether_vdd::{SessionDisplay, VddController, VddResolution};
 use aether_codec::{clamp_max_dims_for_tier, CodecTier, ScreenEncoder, DEFAULT_MAX_OUTPUT};
-use aether_input::{clipboard_staging_root, ClipboardBridge, ClipboardItem, InputInjector};
+use aether_input::{clipboard_staging_root, is_windows_system_profile_path, ClipboardBridge, ClipboardItem, InputInjector};
 use aether_media::{
     packetize_frame_with_fec, AbrController, AbrDecision, DeliveryRate, NetworkTier,
     ShardRetransmitCache, WindowedMin,
@@ -198,8 +198,15 @@ impl LatestFrameSlot {
 
 /// Folder where files uploaded by a connected Viewer are saved: %USERPROFILE%\Downloads\AetherDesk.
 fn received_files_dir() -> PathBuf {
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        return PathBuf::from(profile).join("Downloads").join("AetherDesk");
+    if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        if !profile.as_os_str().is_empty() && !is_windows_system_profile_path(&profile) {
+            return profile.join("Downloads").join("AetherDesk");
+        }
+    }
+    if let Some(public_dir) = std::env::var_os("PUBLIC").map(PathBuf::from) {
+        if !public_dir.as_os_str().is_empty() {
+            return public_dir.join("Downloads").join("AetherDesk");
+        }
     }
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -406,9 +413,9 @@ pub async fn serve_authenticated_peer(
         let mut active_transfer: Option<tokio::task::JoinHandle<()>> = None;
         while let Some(item) = clip_out_rx.recv().await {
             let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
-            if let Some(prev) = active_transfer.take() {
-                prev.abort();
-            }
+            // Let any superseded transfer observe `active_gen != my_gen` and send `tx.reset(2)`
+            // cleanly rather than calling `prev.abort()` (which drops `SendStream` and sends a truncated `FIN`).
+            let _ = active_transfer.take();
             match item {
                 ClipboardItem::Text(text) => {
                     let msg = ControlMessage::ClipboardText { text };
@@ -438,7 +445,7 @@ pub async fn serve_authenticated_peer(
                         )
                         .await
                         {
-                            tracing::debug!("host->viewer clipboard image send failed: {err:#}");
+                            tracing::warn!("host->viewer clipboard image send failed: {err:#}");
                         }
                     }));
                 }
@@ -1270,8 +1277,11 @@ pub async fn serve_authenticated_peer(
                             "received remote clipboard image ({width}x{height}, {} bytes)",
                             png_bytes.len()
                         );
-                        if let Some(ref bridge) = cb {
-                            bridge.apply_remote_image_png(png_bytes);
+                        if let Some(bridge) = cb {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                bridge.apply_remote_image_png(png_bytes);
+                            })
+                            .await;
                         }
                     }
                     Ok(aether_net::IncomingTransferOutcome::ClipboardFiles {
@@ -1282,11 +1292,17 @@ pub async fn serve_authenticated_peer(
                             "received remote clipboard files ({} top-level item(s), {total_bytes} bytes)",
                             top_level_paths.len()
                         );
-                        if let Some(ref bridge) = cb {
-                            bridge.apply_remote_files(top_level_paths);
+                        if let Some(bridge) = cb {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                bridge.apply_remote_files(top_level_paths);
+                            })
+                            .await;
                         }
                     }
                     Ok(aether_net::IncomingTransferOutcome::ServedBrowseOrPull) => {}
+                    Err(err) if aether_net::is_superseded_clipboard_reset(&err) => {
+                        tracing::debug!("superseded clipboard stream reset cleanly");
+                    }
                     Err(err) => {
                         tracing::warn!("file/clipboard stream failed: {err:#}");
                         let _ = notice.send(format!("File/clipboard stream failed: {err}"));

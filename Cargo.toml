@@ -21,7 +21,7 @@ members = [
 exclude = ["crates/aether-ebpf"]
 
 [workspace.package]
-version = "0.2.93"
+version = "0.2.94"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/yijinglab/AetherDesk"
@@ -83,6 +83,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_Security",
@@ -90,6 +91,8 @@ windows = { version = "0.58", features = [
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_RemoteDesktop",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",

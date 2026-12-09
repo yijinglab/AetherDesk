@@ -527,9 +527,12 @@ fn build_quic_transport_config() -> QuicTransportConfig {
         .reordering_threshold(VarInt::from_u32(1));
 
     QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(VarInt::from_u32(64))
+        .stream_receive_window(VarInt::from_u32(4 * 1024 * 1024))
+        .receive_window(VarInt::from_u32(16 * 1024 * 1024))
         .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
         .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_BYTES)
-        .send_window(2 * 1024 * 1024)
+        .send_window(16 * 1024 * 1024)
         .initial_rtt(Duration::from_millis(2))
         .ack_frequency_config(Some(ack_freq))
         .keep_alive_interval(Duration::from_secs(3))
@@ -2697,6 +2700,13 @@ pub struct ReceivedFile {
 
 /// Result of handling an incoming dynamic low-priority QUIC BiStream (regular file transfer,
 /// remote directory browse/pull, or synchronized rich clipboard image/file batch).
+/// Returns `true` if a dynamic BiStream failed solely because the sender preempted an older
+/// clipboard transfer with `tx.reset(2)` upon a newer `Ctrl+C`.
+pub fn is_superseded_clipboard_reset(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("reset by peer") && (msg.contains("code 2") || msg.contains("error 2") || msg.ends_with(" 2"))
+}
+
 #[derive(Debug, Clone)]
 pub enum IncomingTransferOutcome {
     /// Explicit drag-and-drop / file-panel upload saved into `downloads_dir`.
