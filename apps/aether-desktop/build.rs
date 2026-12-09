@@ -6,6 +6,17 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/launcher.slint");
     println!("cargo:rerun-if-changed=assets/aetherdesk-256.png");
     println!("cargo:rerun-if-changed=assets/aetherdesk.ico");
+    println!("cargo:rerun-if-env-changed=GITHUB_REF_NAME");
+
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.92".to_string());
+    let app_ver = env::var("GITHUB_REF_NAME")
+        .ok()
+        .filter(|r| {
+            let bytes = r.as_bytes();
+            bytes.len() >= 2 && bytes[0] == b'v' && bytes[1].is_ascii_digit()
+        })
+        .unwrap_or_else(|| format!("v{pkg_ver}"));
+    println!("cargo:rustc-env=AETHER_APP_VERSION={app_ver}");
 
     slint_build::compile("ui/launcher.slint").expect("failed to compile Slint launcher UI");
 
