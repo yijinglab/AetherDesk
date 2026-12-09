@@ -15,7 +15,7 @@ use windows::{
                 ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource,
                 ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
                 ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-                ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+                ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_DECODER,
                 D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VIDEO_ENCODER,
                 D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEX2D_VPIV,
                 D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
@@ -316,13 +316,35 @@ impl D3d11VideoConverter {
         height: u32,
         vendor_id: u32,
     ) -> Result<(ID3D11Texture2D, ID3D11VideoProcessorOutputView), String> {
-        // Always prefer `RENDER_TARGET | SHADER_RESOURCE` (uncompressed standard NV12 layout);
-        // `VIDEO_ENCODER` surfaces on Intel Gen11+/Xe enable Media Compression (MMC) tiling that
-        // causes purple/green horizontal scanline corruption and 300ms+ MFT stalls.
-        let _ = vendor_id;
+        // On Intel (`0x8086`), pad the backing NV12 allocation to 32-pixel HEVC CTU boundaries
+        // (while `VideoProcessorSetStreamDestRect` & `dst_dims()` keep exact unpadded geometry)
+        // and prefer `RENDER_TARGET | SHADER_RESOURCE | DECODER` so `VplEncoder::encode_dxgi_surface`
+        // binds the CSC output texture directly in zero-copy VRAM (`can_direct_zero_copy = true`)
+        // without an 8-12 MB `CopySubresourceRegion` across UMA!
+        let (alloc_w, alloc_h) = if vendor_id == INTEL_PCI_VENDOR_ID {
+            (((width + 31) & !31).max(32), ((height + 31) & !31).max(32))
+        } else {
+            (width, height)
+        };
+        let rt_sr_dec = (D3D11_BIND_RENDER_TARGET.0
+            | D3D11_BIND_SHADER_RESOURCE.0
+            | D3D11_BIND_DECODER.0) as u32;
+        let rt_dec = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_DECODER.0) as u32;
         let rt_sr = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
         let rt_ve = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32;
-        let bind_candidates = [rt_sr, rt_ve, D3D11_BIND_RENDER_TARGET.0 as u32];
+        let intel_candidates = [
+            rt_sr_dec,
+            rt_dec,
+            rt_sr,
+            rt_ve,
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+        ];
+        let generic_candidates = [rt_sr, rt_ve, D3D11_BIND_RENDER_TARGET.0 as u32];
+        let bind_candidates: &[u32] = if vendor_id == INTEL_PCI_VENDOR_ID {
+            &intel_candidates
+        } else {
+            &generic_candidates
+        };
 
         let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -334,10 +356,10 @@ impl D3d11VideoConverter {
         // Always keep VideoProcessorOutputView targets local (MiscFlags = 0): many AMD WDDM
         // drivers reject CreateVideoProcessorOutputView on SHARED_KEYEDMUTEX surfaces. Cross-device
         // sharing (AMF) uses `shared_bridge` (SHADER_RESOURCE + SHARED_KEYEDMUTEX) after Blt.
-        for bind_flags in bind_candidates {
+        for &bind_flags in bind_candidates {
             let desc = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
+                Width: alloc_w,
+                Height: alloc_h,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_NV12,

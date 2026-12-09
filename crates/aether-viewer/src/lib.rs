@@ -2145,6 +2145,7 @@ async fn run_viewer_streams(
     let reasm_stop = Arc::new(AtomicBool::new(false));
     let reasm_stop_worker = reasm_stop.clone();
     let epoch_reasm = epoch;
+    let conn_nack = session.conn.clone();
     let reasm_handle = std::thread::Builder::new()
         .name("aether-fec-reasm".into())
         .spawn(move || {
@@ -2174,7 +2175,9 @@ async fn run_viewer_streams(
                     break;
                 }
                 let wait = match gap_flush_deadline {
-                    Some(dl) => dl.saturating_duration_since(Instant::now()).min(Duration::from_millis(15)),
+                    Some(dl) => dl
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(3)),
                     None => Duration::from_millis(30),
                 };
                 match shard_rx.recv_timeout(wait) {
@@ -2184,13 +2187,24 @@ async fn run_viewer_streams(
                             for ready in reassembler.drain_ready_frames(false) {
                                 push_reassembled(ready, now_us, &mut reassembler);
                             }
-                            gap_flush_deadline = None;
+                            if !reassembler.has_inflight_nack() {
+                                gap_flush_deadline = None;
+                            }
                         } else if gap_flush_deadline.is_none() {
-                            gap_flush_deadline = Some(Instant::now() + Duration::from_millis(15));
+                            gap_flush_deadline = Some(Instant::now() + Duration::from_millis(16));
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                if gap_flush_deadline.is_some() {
+                    let now_us = epoch_reasm.elapsed().as_micros() as u32;
+                    let is_lan_nack = aether_net::active_path_stats(&conn_nack)
+                        .is_some_and(|p| p.is_direct && p.rtt < Duration::from_millis(8));
+                    let nack_delay_us = if is_lan_nack { 2_500 } else { 6_000 };
+                    for nack in reassembler.poll_nack_requests(now_us, nack_delay_us) {
+                        let _ = conn_nack.send_datagram(nack.encode());
+                    }
                 }
                 if let Some(dl) = gap_flush_deadline {
                     if Instant::now() >= dl {

@@ -1124,10 +1124,14 @@ impl AmfDecoder {
         set_prop(decoder, "ReorderMode", AMFVariantStruct::from_i64(2));
         set_prop(decoder, "TimestampMode", AMFVariantStruct::from_i64(0));
         set_prop(decoder, "SurfaceCopy", AMFVariantStruct::from_bool(false));
+        // CRITICAL (`VideoDecoderUVD.h` & FFmpeg 8.1 `amfdec.c`): `AdaptiveResolutionChange` MUST
+        // stay `false`! Enabling `AdaptiveResolutionChange = true` locks output DX11 textures to
+        // `AMF_VIDEO_DECODER_ALLOC_SIZE`'s default `(1920, 1088)`, causing `1920x1088 smaller than
+        // stream 2624x1760 / 3840x2160` whenever the Viewer window expands above 1080p!
         let _ = try_set_prop(
             decoder,
             "AdaptiveResolutionChange",
-            AMFVariantStruct::from_bool(true),
+            AMFVariantStruct::from_bool(false),
         );
         let _ = try_set_prop(decoder, "QueryTimeout", AMFVariantStruct::from_i64(2));
         let _ = try_set_prop(decoder, "SurfacePoolSize", AMFVariantStruct::from_i64(32));
@@ -1313,11 +1317,14 @@ impl AmfDecoder {
         (width.max(2), height.max(2))
     }
 
-    /// Re-initializes the existing `AMFComponent` IN PLACE via `ReInit(width, height)` (FFmpeg 8.1
-    /// `amfdec.c:637`), preserving the decoder's parsed SPS state across `AMF_RESOLUTION_CHANGED`
-    /// and dynamic viewport resizes; falls back to full component recreation only if `ReInit` fails.
+    /// Re-initializes the existing `AMFComponent` IN PLACE via `ReInit(width, height)` when
+    /// dimensions fit within the current allocation, or cleanly recreates the `AMFComponent` on
+    /// upward resolution growth (`1080p -> 2.6K/4K`) so Polaris/RDNA drivers always allocate a
+    /// fresh full-resolution DX11 `ID3D11Texture2D` DPB pool (`>= width x height`).
     unsafe fn reinit_in_place_or_recreate(&mut self, width: u32, height: u32) -> Result<(), String> {
-        if !self.decoder.is_null() {
+        let growing_upward = self.initialized_dims != (0, 0)
+            && (width > self.initialized_dims.0 || height > self.initialized_dims.1);
+        if !growing_upward && !self.decoder.is_null() {
             Self::attach_extradata(self.context, self.decoder, &self.cached_extradata);
             let rc = ((*(*self.decoder).pVtbl).ReInit)(self.decoder, width as i32, height as i32);
             if rc == AMF_OK {
@@ -1840,12 +1847,31 @@ impl AmfDecoder {
                 let rc = ((*(*self.decoder).pVtbl).QueryOutput)(self.decoder, &mut out_data);
                 if rc == AMF_OK && !out_data.is_null() {
                     let reuse = latest.take().or_else(|| recycle_slot.take());
-                    if let Some(planes) =
-                        self.drain_one_surface(out_data, req_w, req_h, bt709, reuse)?
-                    {
-                        latest = Some(planes);
+                    match self.drain_one_surface(out_data, req_w, req_h, bt709, reuse) {
+                        Ok(Some(planes)) => {
+                            latest = Some(planes);
+                            continue;
+                        }
+                        Ok(None) => continue,
+                        Err(err) if err.contains("smaller than stream") && reinit_count < 3 => {
+                            // Self-heal stale pre-resize or driver-clamped DX11 surface without
+                            // ever faulting HEVC down to H.264: recreate at `(req_w, req_h)` and
+                            // immediately re-submit if this packet is an IDR keyframe!
+                            reinit_count += 1;
+                            if is_annexb_keyframe(annexb, self.codec) {
+                                self.recreate_and_init(req_w, req_h)?;
+                                self.stream_dims = (req_w, req_h);
+                                let retry_buf = self.alloc_padded_input_buffer(annexb)?;
+                                let _ = ((*(*self.decoder).pVtbl).SubmitInput)(
+                                    self.decoder,
+                                    retry_buf as *mut AMFData,
+                                );
+                                let _ = ((*(*retry_buf).pVtbl).Release)(retry_buf);
+                            }
+                            continue;
+                        }
+                        Err(err) => return Err(err),
                     }
-                    continue;
                 }
                 if (rc == AMF_RESOLUTION_CHANGED || rc == AMF_RESOLUTION_UPDATED)
                     && reinit_count < 3

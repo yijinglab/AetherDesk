@@ -1,12 +1,61 @@
 use crate::packetizer::MediaError;
 use crate::windowed::WindowedMin;
 use aether_proto::{
-    VideoShardHeader, FLAG_KEYFRAME, FLAG_PARITY, FLAG_SYNTHETIC, FLAG_YUV444, VIDEO_HEADER_LEN,
+    VideoNackDatagram, VideoShardHeader, FLAG_KEYFRAME, FLAG_PARITY, FLAG_SYNTHETIC, FLAG_YUV444,
+    MAX_VIDEO_NACK_SHARDS, VIDEO_HEADER_LEN,
 };
 use bytes::{Bytes, BytesMut};
 use reed_solomon_simd::ReedSolomonDecoder;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
+
+/// Bounded sender-side shard ring buffer (`O(1)` `Bytes` reference clones) serving selective NACK
+/// retransmissions at most once per shard so burst losses recover in ~1 RTT without IDR storms.
+pub struct ShardRetransmitCache {
+    max_frames: usize,
+    entries: VecDeque<(u32, Vec<Bytes>, Vec<bool>)>,
+}
+
+impl ShardRetransmitCache {
+    pub fn new(max_frames: usize) -> Self {
+        Self {
+            max_frames: max_frames.clamp(4, 64),
+            entries: VecDeque::with_capacity(max_frames.clamp(4, 64)),
+        }
+    }
+
+    pub fn insert(&mut self, frame_seq: u32, shards: &[Bytes]) {
+        if shards.is_empty() {
+            return;
+        }
+        while self.entries.len() >= self.max_frames {
+            self.entries.pop_front();
+        }
+        self.entries
+            .push_back((frame_seq, shards.to_vec(), vec![false; shards.len()]));
+    }
+
+    /// Collects requested missing shards for `frame_seq`, marking each served shard so duplicate
+    /// NACK datagrams can never trigger retransmission amplification.
+    pub fn take_retransmits(&mut self, nack: &VideoNackDatagram) -> Vec<Bytes> {
+        let Some((_, shards, sent_mask)) = self
+            .entries
+            .iter_mut()
+            .find(|(seq, _, _)| *seq == nack.frame_seq)
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(nack.missing_shards.len().min(MAX_VIDEO_NACK_SHARDS));
+        for &idx_u16 in nack.missing_shards.iter().take(MAX_VIDEO_NACK_SHARDS) {
+            let idx = usize::from(idx_u16);
+            if idx < shards.len() && !sent_mask[idx] {
+                sent_mask[idx] = true;
+                out.push(shards[idx].clone());
+            }
+        }
+        out
+    }
+}
 
 /// How long a one-way-delay floor is remembered. Long enough that a standing queue cannot be mistaken
 /// for the path's propagation delay, short enough to follow real route changes and clock drift
@@ -46,6 +95,7 @@ struct AssemblySlot {
     originals: Vec<Option<(Bytes, usize)>>,
     parities: Vec<Option<Bytes>>,
     received_total: usize,
+    nack_sent: bool,
     completed: bool,
     completed_frame: Option<ReassembledFrame>,
 }
@@ -169,6 +219,7 @@ impl FrameReassembler {
             originals: vec![None; data_k],
             parities: vec![None; parity_m],
             received_total: 0,
+            nack_sent: false,
             completed: false,
             completed_frame: None,
         });
@@ -270,6 +321,64 @@ impl FrameReassembler {
         }
         self.slots.retain(|&s, _| s > seq);
         frame
+    }
+
+    /// True when at least one incomplete frame slot has already dispatched a selective NACK and
+    /// is awaiting 1-RTT shard recovery before gap-flushing.
+    pub fn has_inflight_nack(&self) -> bool {
+        self.slots.values().any(|s| !s.completed && s.nack_sent)
+    }
+
+    /// Generates one-shot Reed-Solomon-aware selective NACK requests for incomplete frames whose
+    /// missing shard count exceeds remaining in-flight parity: requests only `shortfall + 1`
+    /// missing shard indices as soon as either a newer `frame_seq` arrives or `nack_delay_us` elapses.
+    pub fn poll_nack_requests(&mut self, now_us: u32, nack_delay_us: u32) -> Vec<VideoNackDatagram> {
+        let newest_seen = self.slots.keys().next_back().copied().unwrap_or(0);
+        let mut out = Vec::new();
+        for (&seq, slot) in self.slots.iter_mut() {
+            if slot.completed || slot.nack_sent || slot.received_total == 0 {
+                continue;
+            }
+            let shortfall = slot.data_shards.saturating_sub(slot.received_total);
+            if shortfall == 0 || shortfall > MAX_VIDEO_NACK_SHARDS {
+                continue;
+            }
+            let newer_frame_arrived = newest_seen > seq;
+            let age_triggered = slot
+                .first_arrival_us
+                .is_some_and(|t0| now_us.wrapping_sub(t0) >= nack_delay_us);
+            if !newer_frame_arrived && !age_triggered {
+                continue;
+            }
+            let want = (shortfall + 1).min(MAX_VIDEO_NACK_SHARDS);
+            let mut missing = Vec::with_capacity(want);
+            for (idx, orig) in slot.originals.iter().enumerate() {
+                if orig.is_none() {
+                    missing.push(idx as u16);
+                    if missing.len() >= want {
+                        break;
+                    }
+                }
+            }
+            if missing.len() < want {
+                for (p_idx, par) in slot.parities.iter().enumerate() {
+                    if par.is_none() {
+                        missing.push((slot.data_shards + p_idx) as u16);
+                        if missing.len() >= want {
+                            break;
+                        }
+                    }
+                }
+            }
+            slot.nack_sent = true;
+            if !missing.is_empty() {
+                out.push(VideoNackDatagram {
+                    frame_seq: seq,
+                    missing_shards: missing,
+                });
+            }
+        }
+        out
     }
 
     /// Drains any buffered out-of-order completed frames (called when a frame finishes in-order

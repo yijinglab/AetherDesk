@@ -12,8 +12,8 @@ use aether_proto::{
     CAP_CODEC_NEGOTIATION, CAP_DEFAULT_INTERACTIVE, CAP_TRUSTED_AUTH, FILE_CHUNK_BYTES,
     MAX_CLIPBOARD_FILE_BATCH_BYTES, MAX_CLIPBOARD_FILE_BATCH_ITEMS, MAX_CLIPBOARD_IMAGE_PIXELS,
     MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_FILE_TRANSFER_BYTES, PACKET_TYPE_AUDIO,
-    PACKET_TYPE_CURSOR_POS, PACKET_TYPE_URGENT_INPUT, PACKET_TYPE_VIDEO, PROTOCOL_VERSION,
-    SEQUENCED_INPUT_STREAM_MAGIC,
+    PACKET_TYPE_CURSOR_POS, PACKET_TYPE_URGENT_INPUT, PACKET_TYPE_VIDEO, PACKET_TYPE_VIDEO_NACK,
+    PROTOCOL_VERSION, SEQUENCED_INPUT_STREAM_MAGIC, VideoNackDatagram,
 };
 use aether_signal::SignalClient;
 use anyhow::Context;
@@ -62,6 +62,7 @@ pub enum IncomingDatagram {
     CursorPos(CursorPosDatagram),
     AudioPacket(AudioDatagram),
     UrgentInput(SequencedInputFrame),
+    VideoNack(VideoNackDatagram),
     Other(Bytes),
 }
 
@@ -4836,6 +4837,10 @@ pub fn parse_incoming_datagram(raw: Bytes) -> anyhow::Result<IncomingDatagram> {
         PACKET_TYPE_URGENT_INPUT => {
             let urgent = SequencedInputFrame::decode_urgent_datagram(&raw)?;
             Ok(IncomingDatagram::UrgentInput(urgent))
+        }
+        PACKET_TYPE_VIDEO_NACK => {
+            let nack = VideoNackDatagram::decode(&raw)?;
+            Ok(IncomingDatagram::VideoNack(nack))
         }
         _ => Ok(IncomingDatagram::Other(raw)),
     }

@@ -20,6 +20,8 @@ pub const PACKET_TYPE_VIDEO: u8 = 0x01;
 pub const PACKET_TYPE_CURSOR_POS: u8 = 0x02;
 pub const PACKET_TYPE_AUDIO: u8 = 0x03;
 pub const PACKET_TYPE_URGENT_INPUT: u8 = 0x04;
+pub const PACKET_TYPE_VIDEO_NACK: u8 = 0x05;
+pub const MAX_VIDEO_NACK_SHARDS: usize = 16;
 
 /// Video shard header bitflags.
 pub const FLAG_KEYFRAME: u8 = 0b0000_0001;
@@ -124,6 +126,60 @@ impl VideoShardHeader {
             shard_index: src.get_u16(),
             payload_len: src.get_u16(),
             capture_ts_us: src.get_u32(),
+        })
+    }
+}
+
+/// Zero-HoL-blocking selective video shard NACK datagram (`PACKET_TYPE_VIDEO_NACK = 0x05`).
+///
+/// Requests at most [`MAX_VIDEO_NACK_SHARDS`] missing shard indices for an in-flight video frame
+/// so Reed-Solomon + Selective NACK recovers 1-RTT burst packet losses without triggering a
+/// 300 KB 4K IDR keyframe storm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoNackDatagram {
+    pub frame_seq: u32,
+    pub missing_shards: Vec<u16>,
+}
+
+impl VideoNackDatagram {
+    pub fn encode(&self) -> Bytes {
+        let count = self.missing_shards.len().min(MAX_VIDEO_NACK_SHARDS);
+        let mut buf = BytesMut::with_capacity(6 + count * 2);
+        buf.put_u8(PACKET_TYPE_VIDEO_NACK);
+        buf.put_u8(count as u8);
+        buf.put_u32(self.frame_seq);
+        for &idx in self.missing_shards.iter().take(count) {
+            buf.put_u16(idx);
+        }
+        buf.freeze()
+    }
+
+    pub fn decode(mut src: &[u8]) -> Result<Self, ProtoError> {
+        if src.len() < 6 {
+            return Err(ProtoError::Truncated {
+                expected: 6,
+                actual: src.len(),
+            });
+        }
+        let tag = src.get_u8();
+        if tag != PACKET_TYPE_VIDEO_NACK {
+            return Err(ProtoError::UnexpectedPacketType(tag));
+        }
+        let count = (src.get_u8() as usize).min(MAX_VIDEO_NACK_SHARDS);
+        let frame_seq = src.get_u32();
+        if src.len() < count * 2 {
+            return Err(ProtoError::Truncated {
+                expected: 6 + count * 2,
+                actual: 6 + src.len(),
+            });
+        }
+        let mut missing_shards = Vec::with_capacity(count);
+        for _ in 0..count {
+            missing_shards.push(src.get_u16());
+        }
+        Ok(Self {
+            frame_seq,
+            missing_shards,
         })
     }
 }
@@ -1672,5 +1728,20 @@ mod tests {
             }
             other => panic!("unexpected frame: {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_video_nack_datagram_roundtrip_and_cap() {
+        let orig = VideoNackDatagram {
+            frame_seq: 42_007,
+            missing_shards: (0..22u16).collect(),
+        };
+        let raw = orig.encode();
+        assert_eq!(raw.len(), 6 + MAX_VIDEO_NACK_SHARDS * 2);
+        let decoded = VideoNackDatagram::decode(&raw).unwrap();
+        assert_eq!(decoded.frame_seq, 42_007);
+        assert_eq!(decoded.missing_shards.len(), MAX_VIDEO_NACK_SHARDS);
+        assert_eq!(decoded.missing_shards[0], 0);
+        assert_eq!(decoded.missing_shards[15], 15);
     }
 }

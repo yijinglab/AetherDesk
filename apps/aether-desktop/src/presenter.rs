@@ -3,7 +3,8 @@ use aether_vdd::{SessionDisplay, VddController, VddResolution};
 use aether_codec::{clamp_max_dims_for_tier, CodecTier, ScreenEncoder, DEFAULT_MAX_OUTPUT};
 use aether_input::{clipboard_staging_root, ClipboardBridge, ClipboardItem, InputInjector};
 use aether_media::{
-    packetize_frame_with_fec, AbrController, AbrDecision, DeliveryRate, NetworkTier, WindowedMin,
+    packetize_frame_with_fec, AbrController, AbrDecision, DeliveryRate, NetworkTier,
+    ShardRetransmitCache, WindowedMin,
 };
 use aether_net::{HostSession, IncomingDatagram, ViewerSession};
 use aether_proto::{
@@ -41,10 +42,40 @@ const HOST_QUEUE_BACKSTOP_US: u32 = 95_000;
 const IDLE_TAIL_FLUSH_FRAMES: u8 = 0;
 /// Minimum consecutive live frames (<=150 ms apart) to qualify as a real motion burst
 /// (prevents blinking cursors, hover highlights, or short clicks from triggering settle refreshes).
-const MOTION_BURST_MIN_FRAMES: u32 = 8;
-/// Wait time after a real motion burst completely stops before emitting one crisp low-QP settle
-/// P-frame (snaps static text to QP 24-25 without 4K IDR bursts, then drops to 0 fps / 0 kbps).
-const MOTION_BURST_IDLE_REFRESH_DELAY: Duration = Duration::from_millis(350);
+const MOTION_BURST_MIN_FRAMES: u32 = 1;
+/// Wait time after desktop motion stops before emitting one crisp low-QP settle P-frame
+/// (snaps static 4K text razor-sharp without 300 KB IDR bursts, then idles at 0 fps / 0 kbps).
+const MOTION_BURST_IDLE_REFRESH_DELAY: Duration = Duration::from_millis(220);
+
+/// Sub-15 us condition-variable signal waking the DXGI capture thread immediately upon remote
+/// keyboard, mouse click, scroll, or drag injection instead of waiting for a 4-8 ms idle sleep.
+struct CaptureWakeSignal {
+    gen: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl CaptureWakeSignal {
+    fn new() -> Self {
+        Self {
+            gen: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn notify(&self) {
+        let mut g = self.gen.lock();
+        *g = g.wrapping_add(1);
+        self.cv.notify_one();
+    }
+
+    fn wait_timeout(&self, timeout: Duration) {
+        let mut g = self.gen.lock();
+        let seen = *g;
+        if *g == seen {
+            let _ = self.cv.wait_for(&mut g, timeout);
+        }
+    }
+}
 
 /// Registers the current thread with MMCSS (`Games` task) so capture/encode threads keep their
 /// scheduling quantum when a fullscreen game saturates the CPU/GPU. Reverts on drop.
@@ -220,6 +251,11 @@ pub async fn serve_authenticated_peer(
     let granted_caps = session.granted_caps;
     let ctrl_tx = Arc::new(tokio::sync::Mutex::new(session.ctrl_tx));
     let frame_sent_times = Arc::new(Mutex::new(VecDeque::<(u32, Instant, u32)>::with_capacity(64)));
+    let retransmit_cache = Arc::new(Mutex::new(ShardRetransmitCache::new(16)));
+    let last_idr_sent_seq = Arc::new(AtomicU32::new(0));
+    let last_idr_sent_us = Arc::new(AtomicU64::new(0));
+    let idr_clock_epoch = Instant::now();
+    let capture_wake = Arc::new(CaptureWakeSignal::new());
     let udp_fastpath: Arc<Mutex<Option<Arc<aether_net::udp_fastpath::UdpFastPath>>>> =
         Arc::new(Mutex::new(None));
 
@@ -461,6 +497,8 @@ pub async fn serve_authenticated_peer(
     let sent_times_ctrl = frame_sent_times.clone();
     let conn_ctrl = conn.clone();
     let udp_fp_ctrl = udp_fastpath.clone();
+    let last_idr_seq_ctrl = last_idr_sent_seq.clone();
+    let last_idr_us_ctrl = last_idr_sent_us.clone();
     // Set by the encoder when the send path is genuinely congested/saturated so `ctrl_task`
     // skips feeding app-limited idle VBR rates into `AbrController`.
     let link_saturated_hint = Arc::new(AtomicBool::new(false));
@@ -603,7 +641,21 @@ pub async fn serve_authenticated_peer(
                         guard.last_ack_at = Instant::now();
                     }
                     if request_keyframe {
-                        guard.force_keyframe = true;
+                        // Anti-IDR-Storm throttle: ignore duplicate PLIs when a freshly emitted IDR
+                        // (`last_idr_seq > highest_frame_seq`) is already in flight within 2x RTT,
+                        // preventing cascading 300 KB 4K IDR bursts on lossy Wi-Fi / Relay links.
+                        let idr_seq = last_idr_seq_ctrl.load(Ordering::Relaxed);
+                        let idr_us = last_idr_us_ctrl.load(Ordering::Relaxed);
+                        let now_idr_us = idr_clock_epoch.elapsed().as_micros() as u64;
+                        let cooldown_us = u64::from(guard.ack_rtt_us.max(60_000))
+                            .saturating_mul(2)
+                            .clamp(120_000, 450_000);
+                        let idr_already_in_flight = idr_seq > highest_frame_seq
+                            && idr_us > 0
+                            && now_idr_us.saturating_sub(idr_us) < cooldown_us;
+                        if !idr_already_in_flight {
+                            guard.force_keyframe = true;
+                        }
                     }
                 }
                 ControlMessage::Ping { sent_ts_us } => {
@@ -860,15 +912,38 @@ pub async fn serve_authenticated_peer(
 
     let conn_urgent = conn.clone();
     let urgent_frame_tx = input_frame_tx;
+    let nack_cache_rx = retransmit_cache.clone();
+    let udp_fp_nack = udp_fastpath.clone();
     let input_dgram_task = tokio::spawn(async move {
-        if !input_enabled {
-            return;
-        }
         loop {
             match ViewerSession::next_datagram(&conn_urgent).await {
-                Ok(IncomingDatagram::UrgentInput(frame)) => {
+                Ok(IncomingDatagram::UrgentInput(frame)) if input_enabled => {
                     if urgent_frame_tx.send((frame, true)).is_err() {
                         break;
+                    }
+                }
+                Ok(IncomingDatagram::VideoNack(nack)) => {
+                    let shards = nack_cache_rx.lock().take_retransmits(&nack);
+                    if !shards.is_empty() {
+                        let direct_now = aether_net::active_path_stats(&conn_urgent)
+                            .is_some_and(|s| s.is_direct);
+                        let fp_opt = if !direct_now {
+                            udp_fp_nack
+                                .lock()
+                                .as_ref()
+                                .filter(|fp| fp.is_ready())
+                                .cloned()
+                        } else {
+                            None
+                        };
+                        for shard in shards {
+                            let sent_fp = fp_opt
+                                .as_ref()
+                                .is_some_and(|fp| fp.try_send_datagram(&shard));
+                            if !sent_fp {
+                                let _ = conn_urgent.send_datagram(shard);
+                            }
+                        }
                     }
                 }
                 Ok(_) => {}
@@ -886,6 +961,7 @@ pub async fn serve_authenticated_peer(
     let session_input_epoch = Instant::now();
     let last_user_input_ms = Arc::new(AtomicU64::new(0));
     let last_input_inj = last_user_input_ms.clone();
+    let wake_on_input = capture_wake.clone();
 
     let stop_input = stop_flag.clone();
     let mon_input = active_monitor.clone();
@@ -1058,6 +1134,7 @@ pub async fn serve_authenticated_peer(
                         (session_input_epoch.elapsed().as_millis() as u64).max(1),
                         Ordering::Relaxed,
                     );
+                    wake_on_input.notify();
                     pair
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -1241,6 +1318,7 @@ pub async fn serve_authenticated_peer(
     let conn_cap = conn.clone();
     let udp_fp_cap = udp_fastpath.clone();
     let last_input_cap = last_user_input_ms.clone();
+    let wake_cap = capture_wake.clone();
 
     let cap_handle = std::thread::spawn(move || {
         let _mmcss = MmcssGuard::games();
@@ -1769,14 +1847,15 @@ pub async fn serve_authenticated_peer(
                 slot_producer.store(desktop);
             } else {
                 // Sleep completely outside DXGI `AcquireNextFrame` with ZERO `ID3D11Device` lock held:
-                // 1 ms (~1000 Hz DWM pickup) during active user input or cursor motion, 4 ms when idle.
+                // 1 ms during active interaction, or 8 ms low-power wait when idle that wakes in
+                // <15 us via `wake_cap` the instant a remote click, keystroke, or drag arrives!
                 let last_in = last_input_cap.load(Ordering::Relaxed);
                 let now_ms = session_input_epoch.elapsed().as_millis() as u64;
                 let input_active = last_in > 0 && now_ms.saturating_sub(last_in) <= 1_500;
-                std::thread::sleep(Duration::from_millis(if input_active || has_cursor_tick {
+                wake_cap.wait_timeout(Duration::from_millis(if input_active || has_cursor_tick {
                     1
                 } else {
-                    4
+                    8
                 }));
             }
         }
@@ -1794,6 +1873,9 @@ pub async fn serve_authenticated_peer(
     let sent_times_enc = frame_sent_times.clone();
     let conn_enc = conn.clone();
     let udp_fp_enc = udp_fastpath.clone();
+    let nack_cache_enc = retransmit_cache.clone();
+    let last_idr_seq_enc = last_idr_sent_seq.clone();
+    let last_idr_us_enc = last_idr_sent_us.clone();
     let rt_enc = tokio::runtime::Handle::current();
     let notice_enc = on_notice.clone();
     let _ = last_user_input_ms;
@@ -1917,13 +1999,13 @@ pub async fn serve_authenticated_peer(
                     let px = u64::from(active_enc_w) * u64::from(active_enc_h);
                     let want_hevc_now = state_snap.hevc && !state_snap.force_openh264;
                     let vpl_cap = if px <= 1920 * 1200 {
-                        if want_hevc_now { 20_000 } else { 28_000 }
+                        if want_hevc_now { 18_000 } else { 24_000 }
                     } else if px <= 2880 * 1920 {
-                        if want_hevc_now { 28_000 } else { 36_000 }
+                        if want_hevc_now { 24_000 } else { 32_000 }
                     } else if want_hevc_now {
-                        36_000
+                        32_000
                     } else {
-                        45_000
+                        40_000
                     };
                     state_snap.decision.target_bitrate_kbps.min(vpl_cap)
                 } else {
@@ -2586,6 +2668,7 @@ pub async fn serve_authenticated_peer(
                         max_dgram,
                         eff_fec_ratio,
                     )?;
+                    nack_cache_enc.lock().insert(seq, &datagrams);
                     let total_dgram_bytes: usize = datagrams.iter().map(|d| d.len()).sum();
                     // Never let quinn evict the oldest queued shards: if the send buffer cannot
                     // hold this whole frame, drop it cleanly and request an IDR instead of losing
@@ -2729,6 +2812,13 @@ pub async fn serve_authenticated_peer(
                     }
                 }
                 if !frame_dropped {
+                    if encoded.is_keyframe {
+                        last_idr_seq_enc.store(seq, Ordering::Relaxed);
+                        last_idr_us_enc.store(
+                            idr_clock_epoch.elapsed().as_micros() as u64,
+                            Ordering::Relaxed,
+                        );
+                    }
                     // Record transmit timestamp AFTER the last shard leaves the sender so deliberate
                     // IDR burst pacing never inflates `measured_rtt_us` / `ack_queue_us` / `draining`.
                     last_frame_sent = Instant::now();

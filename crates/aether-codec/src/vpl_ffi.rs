@@ -96,9 +96,10 @@ pub const MFX_CODINGOPTION_UNKNOWN: u16 = 0x0000;
 pub const MFX_CODINGOPTION_ON: u16 = 0x0010;
 pub const MFX_CODINGOPTION_OFF: u16 = 0x0020;
 
-// GopOptFlag & mfxExtCodingOption3::PRefType (`mfxstructures.h`)
+// GopOptFlag, Trellis & mfxExtCodingOption3 constants (`mfxstructures.h`)
 pub const MFX_GOP_CLOSED: u16 = 0x0001;
 pub const MFX_GOP_STRICT: u16 = 0x0002;
+pub const MFX_TRELLIS_OFF: u16 = 0x0001;
 pub const MFX_P_REF_DEFAULT: u16 = 0;
 pub const MFX_P_REF_SIMPLE: u16 = 1;
 pub const MFX_P_REF_PYRAMID: u16 = 2;
@@ -488,6 +489,18 @@ impl Default for mfxExtCodingOption3 {
 }
 
 impl mfxExtCodingOption3 {
+    #[inline]
+    pub fn set_enable_mbqp(&mut self, val: u16) {
+        // offsetof(mfxExtCodingOption3, EnableMBQP) == 20 -> (20 - 8) / 2 = 6
+        self.words[6] = val;
+    }
+
+    #[inline]
+    pub fn set_repartition_check_enable(&mut self, val: u16) {
+        // offsetof(mfxExtCodingOption3, RepartitionCheckEnable) == 26 -> (26 - 8) / 2 = 9
+        self.words[9] = val;
+    }
+
     #[inline]
     pub fn set_p_ref_type(&mut self, val: u16) {
         // offsetof(mfxExtCodingOption3, PRefType) == 58 -> (58 - 8) / 2 = 25.

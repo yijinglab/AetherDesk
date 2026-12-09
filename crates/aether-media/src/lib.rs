@@ -7,7 +7,9 @@ pub mod windowed;
 pub use abr::{AbrController, AbrDecision, DynamicResolutionScaler, NetworkTier};
 pub use budget::{send_queue_budget_bytes, MIN_SEND_QUEUE_BYTES, SUSTAINED_BACKLOG};
 pub use packetizer::{packetize_frame_with_fec, MediaError};
-pub use reassembler::{FrameReassembler, ReassembledFrame, ReceiverStatsSnapshot};
+pub use reassembler::{
+    FrameReassembler, ReassembledFrame, ReceiverStatsSnapshot, ShardRetransmitCache,
+};
 pub use windowed::{DeliveryRate, WindowedMin};
 
 #[cfg(test)]
@@ -124,5 +126,51 @@ mod tests {
         let frame = recovered.expect("frame should reassemble");
         assert!(frame.is_synthetic, "synthetic flag must survive FEC recovery");
         assert_eq!(frame.bitstream.as_ref(), bitstream.as_slice());
+    }
+
+    #[test]
+    fn test_rs_aware_selective_nack_recovers_burst_loss_beyond_fec_without_idr() {
+        // 48 KB 4K P-frame (~41 data shards + 3 parity shards @ 5% LAN FEC).
+        let payload: Vec<u8> = (0..48_321usize)
+            .map(|i| ((i * 53 + 19) & 0xFF) as u8)
+            .collect();
+        let dgrams =
+            packetize_frame_with_fec(&payload, 1, 100, 50_000, false, false, false, 1200, 0.05)
+                .unwrap();
+        let mut cache = ShardRetransmitCache::new(16);
+        cache.insert(100, &dgrams);
+
+        let mut reassembler = FrameReassembler::new(16);
+        // Drop 7 consecutive shards (3..=9) — well beyond the 3 parity shards!
+        for (idx, d) in dgrams.iter().enumerate() {
+            if (3..=9).contains(&idx) {
+                continue;
+            }
+            assert!(reassembler.push_datagram_at(d.clone(), 51_000).unwrap().is_none());
+        }
+
+        // Poll NACK after 3ms: shortfall is 4 shards, so RS-aware NACK asks for only 5 shards (4 + 1)!
+        let nacks = reassembler.poll_nack_requests(54_000, 2_500);
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(nacks[0].frame_seq, 100);
+        assert_eq!(nacks[0].missing_shards.len(), 5);
+        // Duplicate poll emits nothing (one-shot guard).
+        assert!(reassembler.poll_nack_requests(55_000, 2_500).is_empty());
+
+        let retransmitted = cache.take_retransmits(&nacks[0]);
+        assert_eq!(retransmitted.len(), 5);
+        // Sender at-most-once guard blocks duplicate NACK amplification.
+        assert!(cache.take_retransmits(&nacks[0]).is_empty());
+
+        let mut recovered = None;
+        for pkt in retransmitted {
+            if let Some(f) = reassembler.push_datagram_at(pkt, 55_500).unwrap() {
+                recovered = Some(f);
+                break;
+            }
+        }
+        let frame = recovered.expect("RS + Selective NACK must recover 4K P-frame in 1 RTT");
+        assert_eq!(frame.frame_seq, 100);
+        assert_eq!(frame.bitstream.as_ref(), payload.as_slice());
     }
 }
