@@ -220,6 +220,11 @@ impl SessionDisplay {
         initial_mode: VddResolution,
     ) -> Result<VddDisplayInfo, VddError> {
         if self.has_owned_vdd() {
+            if xml::ensure_hardware_cursor_in_file(&self.controller.settings_path).unwrap_or(false)
+            {
+                let _ = pnp::restart_vdd_device();
+                std::thread::sleep(Duration::from_millis(220));
+            }
             let applied = self.set_mode(initial_mode)?;
             let dev = self
                 .owned_vdd_device
@@ -435,6 +440,9 @@ impl VddController {
             let adopted_mtt = owner == DisplayOwner::Mtt && host::owner_marker_present();
             session.owned = adopted_mtt;
             if adopted_mtt {
+                if xml::ensure_hardware_cursor_in_file(&self.settings_path).unwrap_or(false) {
+                    let _ = pnp::restart_vdd_device();
+                }
                 session.owned_vdd_device = Some(device_name.clone());
             } else {
                 session.primary_borrowed_device = Some(device_name.clone());
@@ -461,6 +469,7 @@ impl VddController {
         let created = (|| -> Result<VddDisplayInfo, VddError> {
             let _ = self.ensure_physical_gpu_bound(false);
             xml::ensure_resolution_pool_in_file(&self.settings_path, initial_mode)?;
+            let _ = xml::ensure_hardware_cursor_in_file(&self.settings_path);
             // Marker first: if we crash mid-creation, the next host start still cleans up.
             host::write_owner_marker()?;
             self.set_display_count(1)?;

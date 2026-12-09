@@ -1431,6 +1431,7 @@ pub async fn serve_authenticated_peer(
         publish_topology(&capturer, &session_display);
         let mut cursor_pos_seq: u32 = 0;
         let mut last_cursor_pos: Option<(i32, i32, bool)> = None;
+        let mut last_cursor_dgram_at = Instant::now() - Duration::from_secs(1);
         let mut last_shape_hash = [0u8; 32];
         let mut known_shapes: VecDeque<[u8; 32]> = VecDeque::with_capacity(32);
 
@@ -1603,6 +1604,7 @@ pub async fn serve_authenticated_peer(
                                     let rect = capturer.desktop_rect();
                                     last_published_rect = rect;
                                     *rect_cap.lock() = Some(rect);
+                                    aether_input::warp_cursor_to_rect_center(rect);
                                     {
                                         let mut g = cfg_cap.lock();
                                         g.capture_epoch = g.capture_epoch.wrapping_add(1);
@@ -1782,8 +1784,11 @@ pub async fn serve_authenticated_peer(
                 let (mon_w, mon_h) = capturer.dimensions();
                 let nx = i32::from(normalize_cursor_coord(cur.x, mon_w));
                 let ny = i32::from(normalize_cursor_coord(cur.y, mon_h));
-                if last_cursor_pos != Some((nx, ny, cur.visible)) {
+                let force_hidden_refresh =
+                    !cur.visible && last_cursor_dgram_at.elapsed() >= Duration::from_millis(240);
+                if last_cursor_pos != Some((nx, ny, cur.visible)) || force_hidden_refresh {
                     last_cursor_pos = Some((nx, ny, cur.visible));
+                    last_cursor_dgram_at = Instant::now();
                     cursor_pos_seq = cursor_pos_seq.wrapping_add(1).max(1);
                     let dgram = CursorPosDatagram {
                         seq: cursor_pos_seq,

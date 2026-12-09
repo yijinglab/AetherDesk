@@ -1,6 +1,9 @@
 use bytes::Bytes;
 use std::time::Instant;
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod cursor_vis;
+
 #[cfg(target_os = "windows")]
 mod win_dxgi;
 

@@ -9,9 +9,11 @@ pub fn enable_per_monitor_dpi_awareness() {
     #[cfg(target_os = "windows")]
     unsafe {
         use windows::Win32::UI::HiDpi::{
-            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         };
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 }
 
@@ -293,12 +295,22 @@ mod win_imp {
     /// when supplied) into Win32 Virtual Desktop normalized coordinates (`0..=65535` across
     /// `SM_*VIRTUALSCREEN`) so High-DPI and multi-monitor setups always land on the exact pixel
     /// shown in the viewer!
+    fn ensure_thread_per_monitor_dpi_v2() {
+        unsafe {
+            use windows::Win32::UI::HiDpi::{
+                SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            };
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+    }
+
     fn map_monitor_norm_to_virtual_desk(
         monitor_index: u32,
         monitor_rect: Option<(i32, i32, i32, i32)>,
         norm_x: u16,
         norm_y: u16,
     ) -> (i32, i32) {
+        ensure_thread_per_monitor_dpi_v2();
         let explicit_rect = monitor_rect.and_then(|(left, top, right, bottom)| {
             if right > left && bottom > top {
                 Some(RECT {
@@ -651,15 +663,35 @@ mod win_imp {
     }
 
     pub fn warp_cursor_center(rect: (i32, i32, i32, i32)) {
+        #[repr(C)]
+        struct RawPt {
+            x: i32,
+            y: i32,
+        }
         #[link(name = "user32")]
         extern "system" {
+            fn GetCursorPos(lp_point: *mut RawPt) -> i32;
             fn SetCursorPos(x: i32, y: i32) -> i32;
         }
+        ensure_thread_per_monitor_dpi_v2();
         let (l, t, r, b) = rect;
         if r > l && b > t {
             let _ = sync_thread_to_input_desktop();
+            let cx = l + (r - l) / 2;
+            let cy = t + (b - t) / 2;
+            let nudge_x = if cx + 1 < r { cx + 1 } else { (cx - 1).max(l) };
             unsafe {
-                let _ = SetCursorPos(l + (r - l) / 2, t + (b - t) / 2);
+                let mut cur = RawPt { x: i32::MIN, y: i32::MIN };
+                let _ = GetCursorPos(&mut cur);
+                // Guarantee a distinct post-warp Win32 screen position so `DxgiCapturer` immediately
+                // observes either a WDDM hardware cursor timestamp (`LastMouseUpdateTime != 0`) or a
+                // DWM software-composited cursor dirty rect on Frame 1 after monitor switch/resize.
+                if cur.x == cx && cur.y == cy {
+                    let _ = SetCursorPos(nudge_x, cy);
+                } else {
+                    let _ = SetCursorPos(nudge_x, cy);
+                    let _ = SetCursorPos(cx, cy);
+                }
             }
         }
     }

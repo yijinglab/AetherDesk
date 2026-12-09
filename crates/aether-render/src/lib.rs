@@ -1495,6 +1495,9 @@ struct ViewportApp {
     last_applied_cursor_key: Option<([u8; 32], u16, u16)>,
     /// Whether the local pointer is over the remote picture (not the letterbox bars or outside).
     cursor_in_video: bool,
+    /// Whether the local pointer is hovering over the Viewer's own foreground UI (toolbar/popover/files),
+    /// where the local default arrow must always remain visible above the overlay surface.
+    cursor_over_ui: bool,
     remote_cursor_visible: bool,
     local_cursor_hidden: bool,
     window_focused: bool,
@@ -1638,9 +1641,31 @@ impl ViewportApp {
         self.local_cursor_hidden = false;
     }
 
+    fn refresh_cursor_over_ui(&mut self, event_loop: &ActiveEventLoop) {
+        let over_ui = match (&self.gpu, self.last_cursor_pos) {
+            (Some(gpu), Some(pos)) if !self.relative_mouse => {
+                gpu.overlay_state.point_over_ui(pos.x, pos.y)
+            }
+            _ => false,
+        };
+        if over_ui != self.cursor_over_ui {
+            self.cursor_over_ui = over_ui;
+            if over_ui || !self.cursor_in_video {
+                self.show_local_default_cursor();
+            } else {
+                self.apply_scaled_cursor(event_loop);
+            }
+        }
+    }
+
     fn apply_scaled_cursor(&mut self, event_loop: &ActiveEventLoop) {
-        // Over the bars the normal local arrow is shown, so it is obvious the pointer left the remote screen.
+        // Over the bars or Viewer foreground UI (toolbar/menus/file drawer), show the crisp local
+        // default arrow so it never disappears behind the opaque overlay on software-cursor screens.
         if !self.cursor_in_video || self.relative_mouse {
+            return;
+        }
+        if self.cursor_over_ui {
+            self.show_local_default_cursor();
             return;
         }
         let Some(gpu) = &self.gpu else {
@@ -2261,6 +2286,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 } else if let Some(gpu) = &mut self.gpu {
                     gpu.render_current();
                 }
+                self.refresh_cursor_over_ui(event_loop);
             }
             WindowEvent::ModifiersChanged(new_mods) => {
                 self.modifiers = new_mods.state();
@@ -2350,11 +2376,13 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         gpu.window.request_redraw();
                     }
                 }
+                self.refresh_cursor_over_ui(event_loop);
             }
             WindowEvent::CursorEntered { .. } => {
                 self.sync_cursor_inside_video(event_loop);
             }
             WindowEvent::CursorLeft { .. } => {
+                self.cursor_over_ui = false;
                 if self.cursor_in_video {
                     self.cursor_in_video = false;
                     self.show_local_default_cursor();
@@ -2733,6 +2761,7 @@ pub fn run_viewport_blocking(
         hw_cursor_cache: HashMap::new(),
         last_applied_cursor_key: None,
         cursor_in_video: false,
+        cursor_over_ui: false,
         remote_cursor_visible: true,
         local_cursor_hidden: false,
         window_focused: true,

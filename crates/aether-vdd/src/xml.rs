@@ -251,6 +251,7 @@ pub fn default_vdd_settings_xml(count: u32, gpu_name: &str, initial: VddResoluti
         <CursorMaxX>128</CursorMaxX>
         <CursorMaxY>128</CursorMaxY>
         <AlphaCursorSupport>true</AlphaCursorSupport>
+        <XorCursorSupportLevel>2</XorCursorSupportLevel>
     </cursor>
 </vdd_settings>
 "#
@@ -317,6 +318,153 @@ pub fn set_gpu_friendly_name(xml: &str, friendly_name: &str) -> Result<String, V
     out.push_str(friendly_name);
     out.push_str(&xml[val_end..]);
     Ok(out)
+}
+
+/// Upgrades an existing `vdd_settings.xml` (both legacy `<options>` and modern v25+ `<cursor>`
+/// schemas) so AetherDesk-owned `MttVDD` 4K virtual displays always advertise an `IddCx` hardware
+/// cursor plane (`<HardwareCursor>true</HardwareCursor>`, `<AlphaCursorSupport>true</AlphaCursorSupport>`,
+/// `<CursorMaxX/Y> >= 128` for 4K 200%-300% High-DPI sprites, `<XorCursorSupportLevel> >= 2`).
+pub fn ensure_hardware_cursor(xml: &str) -> Result<(String, bool), VddError> {
+    let mut out = xml.to_string();
+    let mut changed = false;
+
+    // 1. Legacy MttVDD v23/v24 `<options><HardwareCursor>false</HardwareCursor></options>`.
+    if let Some((next, c)) = upsert_tag_in_section(&out, "options", "HardwareCursor", "true", true) {
+        out = next;
+        changed |= c;
+    }
+
+    // 2. Modern MttVDD v24.12+/v25+ `<cursor>...</cursor>` block.
+    if out.contains("<cursor>") && out.contains("</cursor>") {
+        for (tag, val) in [
+            ("HardwareCursor", "true"),
+            ("AlphaCursorSupport", "true"),
+        ] {
+            if let Some((next, c)) = upsert_tag_in_section(&out, "cursor", tag, val, false) {
+                out = next;
+                changed |= c;
+            }
+        }
+        for (tag, min_val) in [
+            ("CursorMaxX", 128u32),
+            ("CursorMaxY", 128u32),
+            ("XorCursorSupportLevel", 2u32),
+        ] {
+            if let Some((next, c)) = ensure_min_u32_tag_in_section(&out, "cursor", tag, min_val) {
+                out = next;
+                changed |= c;
+            }
+        }
+    } else {
+        let close_pos = out
+            .find("</vdd_settings>")
+            .ok_or_else(|| VddError::XmlFormat("missing </vdd_settings> closing tag".into()))?;
+        let block = concat!(
+            "    <cursor>
+",
+            "        <HardwareCursor>true</HardwareCursor>
+",
+            "        <CursorMaxX>128</CursorMaxX>
+",
+            "        <CursorMaxY>128</CursorMaxY>
+",
+            "        <AlphaCursorSupport>true</AlphaCursorSupport>
+",
+            "        <XorCursorSupportLevel>2</XorCursorSupportLevel>
+",
+            "    </cursor>
+",
+        );
+        let mut next = String::with_capacity(out.len() + block.len());
+        next.push_str(&out[..close_pos]);
+        next.push_str(block);
+        next.push_str(&out[close_pos..]);
+        out = next;
+        changed = true;
+    }
+
+    Ok((out, changed))
+}
+
+/// File variant of [`ensure_hardware_cursor`]; creates a default settings file if missing.
+pub fn ensure_hardware_cursor_in_file(path: &Path) -> Result<bool, VddError> {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let xml = default_vdd_settings_xml(1, "default", VddResolution::clamped(1920, 1080, 60));
+        std::fs::write(path, xml)?;
+        return Ok(true);
+    }
+    let existing = std::fs::read_to_string(path)?;
+    let (updated, changed) = ensure_hardware_cursor(&existing)?;
+    if changed {
+        std::fs::write(path, updated)?;
+    }
+    Ok(changed)
+}
+
+fn upsert_tag_in_section(
+    xml: &str,
+    section: &str,
+    tag: &str,
+    desired: &str,
+    only_if_tag_present: bool,
+) -> Option<(String, bool)> {
+    let sec_open = format!("<{section}>");
+    let sec_close = format!("</{section}>");
+    let sec_start = xml.find(&sec_open)?;
+    let sec_end = xml[sec_start..].find(&sec_close)? + sec_start;
+    let block = &xml[sec_start..sec_end];
+
+    let tag_open = format!("<{tag}>");
+    let tag_close = format!("</{tag}>");
+    if let Some(open_rel) = block.find(&tag_open) {
+        let val_rel = open_rel + tag_open.len();
+        let close_rel = block[val_rel..].find(&tag_close)? + val_rel;
+        let cur = block[val_rel..close_rel].trim();
+        if cur.eq_ignore_ascii_case(desired) {
+            return Some((xml.to_string(), false));
+        }
+        let abs_start = sec_start + val_rel;
+        let abs_end = sec_start + close_rel;
+        let mut out = String::with_capacity(xml.len() + desired.len());
+        out.push_str(&xml[..abs_start]);
+        out.push_str(desired);
+        out.push_str(&xml[abs_end..]);
+        Some((out, true))
+    } else if only_if_tag_present {
+        Some((xml.to_string(), false))
+    } else {
+        let entry = format!("    <{tag}>{desired}</{tag}>
+    ");
+        let mut out = String::with_capacity(xml.len() + entry.len());
+        out.push_str(&xml[..sec_end]);
+        out.push_str(&entry);
+        out.push_str(&xml[sec_end..]);
+        Some((out, true))
+    }
+}
+
+fn ensure_min_u32_tag_in_section(
+    xml: &str,
+    section: &str,
+    tag: &str,
+    min_val: u32,
+) -> Option<(String, bool)> {
+    let sec_open = format!("<{section}>");
+    let sec_close = format!("</{section}>");
+    let sec_start = xml.find(&sec_open)?;
+    let sec_end = xml[sec_start..].find(&sec_close)? + sec_start;
+    let block = &xml[sec_start..sec_end];
+
+    if let Some(cur) = extract_tag_u32(block, tag) {
+        if cur >= min_val {
+            return Some((xml.to_string(), false));
+        }
+    }
+    let val_str = min_val.to_string();
+    upsert_tag_in_section(xml, section, tag, &val_str, false)
 }
 
 /// Disables `<D3D12SwapChain>true</D3D12SwapChain>` if present (improves stability on older GPUs).
@@ -467,5 +615,43 @@ mod tests {
         assert!(merged.contains("<g_refresh_rate>120</g_refresh_rate>"));
         let (_, again) = ensure_resolution_pool(&merged, custom).unwrap();
         assert!(!again);
+    }
+
+    #[test]
+    fn upgrades_legacy_and_disabled_hardware_cursor_for_4k_high_dpi() {
+        let legacy_xml = r#"<?xml version='1.0' encoding='utf-8'?>
+<vdd_settings>
+    <monitors><count>1</count></monitors>
+    <options>
+        <HardwareCursor>false</HardwareCursor>
+    </options>
+</vdd_settings>"#;
+        let (up1, ch1) = ensure_hardware_cursor(legacy_xml).unwrap();
+        assert!(ch1);
+        assert!(!up1.contains("<HardwareCursor>false</HardwareCursor>"));
+        assert!(up1.contains("<CursorMaxX>128</CursorMaxX>"));
+        assert!(up1.contains("<XorCursorSupportLevel>2</XorCursorSupportLevel>"));
+        let (_, ch1_again) = ensure_hardware_cursor(&up1).unwrap();
+        assert!(!ch1_again);
+
+        let undersized_v25 = r#"<?xml version='1.0' encoding='utf-8'?>
+<vdd_settings>
+    <monitors><count>1</count></monitors>
+    <cursor>
+        <HardwareCursor>false</HardwareCursor>
+        <CursorMaxX>64</CursorMaxX>
+        <CursorMaxY>64</CursorMaxY>
+        <AlphaCursorSupport>false</AlphaCursorSupport>
+    </cursor>
+</vdd_settings>"#;
+        let (up2, ch2) = ensure_hardware_cursor(undersized_v25).unwrap();
+        assert!(ch2);
+        assert!(up2.contains("<HardwareCursor>true</HardwareCursor>"));
+        assert!(up2.contains("<CursorMaxX>128</CursorMaxX>"));
+        assert!(up2.contains("<CursorMaxY>128</CursorMaxY>"));
+        assert!(up2.contains("<AlphaCursorSupport>true</AlphaCursorSupport>"));
+        assert!(up2.contains("<XorCursorSupportLevel>2</XorCursorSupportLevel>"));
+        let (_, ch2_again) = ensure_hardware_cursor(&up2).unwrap();
+        assert!(!ch2_again);
     }
 }

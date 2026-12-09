@@ -1,4 +1,7 @@
-use crate::{CaptureTick, CapturedDesktopFrame, CursorShapeData, CursorUpdate};
+use crate::{
+    cursor_vis::CursorVisibilityTracker, CaptureTick, CapturedDesktopFrame, CursorShapeData,
+    CursorUpdate,
+};
 use anyhow::Context;
 use bytes::{Bytes, BytesMut};
 use std::{
@@ -224,6 +227,7 @@ pub struct DxgiCapturer {
     last_hotspot: (i32, i32),
     last_cursor_pos: (i32, i32),
     last_cursor_visible: bool,
+    cursor_vis: CursorVisibilityTracker,
     consecutive_reacquires: u32,
     reacquire_generation: u64,
     quiet_same_device_reacquires: u64,
@@ -267,9 +271,12 @@ impl DxgiCapturer {
     }
 
     fn new_bound(target_monitor_index: u32, bound_name: Option<String>) -> anyhow::Result<Self> {
+        ensure_capture_thread_per_monitor_dpi_v2();
         let (device, context, output, dupl, adapter_luid, width, height, desktop_rect) =
             Self::init_pipeline(target_monitor_index)?;
         let device_generation = NEXT_DEVICE_GEN.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        let (_, init_global_pos) = query_global_win32_cursor_info();
         Ok(Self {
             monitor_index: target_monitor_index,
             device,
@@ -284,15 +291,16 @@ impl DxgiCapturer {
             staging_cache: Arc::new(Mutex::new(None)),
             has_captured_initial: false,
             needs_static_refresh: true,
-            dupl_opened_at: Instant::now(),
+            dupl_opened_at: now,
             width,
             height,
             desktop_rect,
-            epoch: Instant::now(),
+            epoch: now,
             pointer_buf: Vec::with_capacity(16 * 1024),
             last_hotspot: (0, 0),
             last_cursor_pos: (0, 0),
             last_cursor_visible: true,
+            cursor_vis: CursorVisibilityTracker::new(init_global_pos, now),
             consecutive_reacquires: 0,
             reacquire_generation: 0,
             quiet_same_device_reacquires: 0,
@@ -540,6 +548,10 @@ impl DxgiCapturer {
         self.width = w;
         self.height = h;
         self.desktop_rect = desktop_rect;
+        if geometry_changed {
+            let (_, init_pos) = query_global_win32_cursor_info();
+            self.cursor_vis.reset_for_output_change(init_pos, Instant::now());
+        }
         self.output = output1;
         self.dupl = Some(dupl);
         // Only force a blocking 16 ms static VBlank refresh if we have never captured an initial
@@ -703,6 +715,8 @@ impl DxgiCapturer {
                 self.width = width;
                 self.height = height;
                 self.desktop_rect = desktop_rect;
+                let (_, init_pos) = query_global_win32_cursor_info();
+                self.cursor_vis.reset_for_output_change(init_pos, Instant::now());
                 self.reacquire_generation = self.reacquire_generation.saturating_add(1);
                 Ok(())
             }
@@ -757,9 +771,22 @@ impl DxgiCapturer {
                 }
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     self.consecutive_reacquires = 0;
+                    let now = Instant::now();
+                    let cursor = self
+                        .cursor_vis
+                        .on_wait_timeout(now, self.desktop_rect, query_global_win32_cursor_info)
+                        .map(|(vis, gpos)| {
+                            self.last_cursor_visible = vis;
+                            CursorUpdate {
+                                x: gpos.0.saturating_sub(self.desktop_rect.0),
+                                y: gpos.1.saturating_sub(self.desktop_rect.1),
+                                visible: vis,
+                                shape: None,
+                            }
+                        });
                     return Ok(CaptureTick {
                         frame: None,
-                        cursor: None,
+                        cursor,
                     });
                 }
                 Err(e)
@@ -829,23 +856,40 @@ impl DxgiCapturer {
                 None
             };
 
-            if frame_info.LastMouseUpdateTime != 0 {
+            let mouse_updated = frame_info.LastMouseUpdateTime != 0;
+            if mouse_updated {
                 self.last_cursor_pos = (
                     frame_info.PointerPosition.Position.x,
                     frame_info.PointerPosition.Position.y,
                 );
-                // On multi-monitor setups (when the physical cursor sits on another monitor) and on
-                // third-party IddCx virtual displays (e.g. UU Remote `GameViewerIddDriver` software
-                // cursor mode), DXGI reports `PointerPosition.Visible = FALSE` even though the Windows
-                // OS cursor is active, which previously hid the Viewer's local cursor completely!
-                self.last_cursor_visible = frame_info.PointerPosition.Visible.as_bool()
-                    || is_global_win32_cursor_showing();
             }
+            let (global_showing, global_pos) = query_global_win32_cursor_info();
+            let (vis, should_emit_cursor) = self.cursor_vis.on_acquired_frame(
+                captured_at,
+                self.desktop_rect,
+                mouse_updated,
+                frame_info.PointerPosition.Visible.as_bool(),
+                shape.is_some(),
+                global_showing,
+                global_pos,
+            );
+            self.last_cursor_visible = vis;
 
-            let cursor = if frame_info.LastMouseUpdateTime != 0 || shape.is_some() {
+            let cursor = if should_emit_cursor {
+                let (cx, cy) = if mouse_updated {
+                    (
+                        self.last_cursor_pos.0.saturating_add(self.last_hotspot.0),
+                        self.last_cursor_pos.1.saturating_add(self.last_hotspot.1),
+                    )
+                } else {
+                    (
+                        global_pos.0.saturating_sub(self.desktop_rect.0),
+                        global_pos.1.saturating_sub(self.desktop_rect.1),
+                    )
+                };
                 Some(CursorUpdate {
-                    x: self.last_cursor_pos.0.saturating_add(self.last_hotspot.0),
-                    y: self.last_cursor_pos.1.saturating_add(self.last_hotspot.1),
+                    x: cx,
+                    y: cy,
                     visible: self.last_cursor_visible,
                     shape,
                 })
@@ -1312,7 +1356,16 @@ unsafe fn read_texture_to_cpu(
     Ok(tight_buf.freeze())
 }
 
-fn is_global_win32_cursor_showing() -> bool {
+fn ensure_capture_thread_per_monitor_dpi_v2() {
+    unsafe {
+        use windows::Win32::UI::HiDpi::{
+            SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+fn query_global_win32_cursor_info() -> (bool, (i32, i32)) {
     #[repr(C)]
     struct RawPoint {
         x: i32,
@@ -1338,9 +1391,12 @@ fn is_global_win32_cursor_showing() -> bool {
             pt_screen_pos: RawPoint { x: 0, y: 0 },
         };
         if GetCursorInfo(&mut ci) != 0 {
-            (ci.flags & CURSOR_SHOWING) != 0
+            (
+                (ci.flags & CURSOR_SHOWING) != 0,
+                (ci.pt_screen_pos.x, ci.pt_screen_pos.y),
+            )
         } else {
-            true
+            (true, (0, 0))
         }
     }
 }
