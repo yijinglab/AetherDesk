@@ -457,10 +457,10 @@ impl D3d11VideoConverter {
             let _ = ManuallyDrop::take(&mut streams[0].pInputSurface);
             blt_res.map_err(|e| format!("VideoProcessorBlt: {e}"))?;
 
-            // All hardware encoders (Direct NVENC, Direct AMD AMF, and MFT) run on this exact
-            // capture `ID3D11Device`, so WDDM executes `CopyResource -> VideoProcessorBlt -> Encode`
-            // in strict GPU hardware FIFO order with zero cross-device copies or CPU fence stalls.
-            self.context.Flush();
+            // All hardware encoders (Direct NVENC, Direct AMD AMF, Direct oneVPL, and MFT) run on
+            // this exact `ID3D11DeviceContext`, so WDDM executes `CopyResource -> VideoProcessorBlt
+            // -> Encode` in a single coalesced GPU command submission without an extra mid-frame
+            // kernel `Flush()` stall on Intel UMA iGPUs.
             out_tex
         };
         self.last_output = Some(out_tex.clone());

@@ -29,10 +29,9 @@ use std::time::{Duration, Instant};
 pub const OPENH264_FALLBACK_MAX_DIMS: (u32, u32) = (1920, 1080);
 
 /// Maximum wait after undecoded packets/keyframes arrive for a hardware tier before automatically
-/// stepping down to the next tier. Sized to 2500 ms so 4K WAN/Relay IDR pacing + hybrid-laptop
-/// PCIe dGPU cold wake (~400-900 ms) never falsely assassinates a healthy 4K HEVC session, while
-/// hard decoder errors (`CodecDegradeRequired`) still failover instantaneously in <5 ms.
-pub const CODEC_PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
+/// stepping down to the next tier. Sized to 1100 ms (paired with `>=3` keyframes or `>=36` packets)
+/// so cold GPU wake + initial window resize complete cleanly without stalling the user for 2.5 s.
+pub const CODEC_PROBE_TIMEOUT: Duration = Duration::from_millis(1_100);
 
 /// Maximum consecutive packets accepted by a hardware decoder with `0` output surfaces before
 /// declaring a silent hardware stall.
@@ -127,6 +126,7 @@ pub enum HwDecodeEmptyOutcome {
 pub struct HwDecodeSlotTracker {
     emitted_any: bool,
     empty_streak: u8,
+    empty_keyframes: u8,
     hard_idr_errors: u8,
     on_secondary_backend: bool,
     tried_backends_mask: u8,
@@ -134,25 +134,41 @@ pub struct HwDecodeSlotTracker {
 
 impl HwDecodeSlotTracker {
     pub fn on_stream_reset(&mut self) {
-        self.emitted_any = false;
-        self.empty_streak = 0;
+        // Only reset `empty_streak` if this backend previously proved healthy (`emitted_any`);
+        // preserving `empty_keyframes` across pre-first-frame window resizes prevents a broken
+        // primary decoder from resetting its stall counter on resize and bypassing GPU failover!
+        if self.emitted_any {
+            self.emitted_any = false;
+            self.empty_streak = 0;
+            self.empty_keyframes = 0;
+        }
     }
 
     pub fn on_frame_emitted(&mut self) {
         self.emitted_any = true;
         self.empty_streak = 0;
+        self.empty_keyframes = 0;
         self.hard_idr_errors = 0;
     }
 
-    pub fn on_empty_output(&mut self) -> HwDecodeEmptyOutcome {
+    pub fn on_empty_output_packet(&mut self, is_keyframe: bool) -> HwDecodeEmptyOutcome {
         self.empty_streak = self.empty_streak.saturating_add(1);
-        if self.empty_streak >= HW_DECODE_MAX_EMPTY_STREAK {
+        if is_keyframe && !self.emitted_any {
+            self.empty_keyframes = self.empty_keyframes.saturating_add(1);
+        }
+        if self.empty_streak >= HW_DECODE_MAX_EMPTY_STREAK
+            || (!self.emitted_any && self.empty_keyframes >= 3)
+        {
             HwDecodeEmptyOutcome::SilentStallFault
         } else if !self.emitted_any {
             HwDecodeEmptyOutcome::WarmupBuffering
         } else {
             HwDecodeEmptyOutcome::SteadyPacketDropped
         }
+    }
+
+    pub fn on_empty_output(&mut self) -> HwDecodeEmptyOutcome {
+        self.on_empty_output_packet(false)
     }
 
     pub fn record_backend_opened(&mut self, bit: u8) {
@@ -171,12 +187,14 @@ impl HwDecodeSlotTracker {
         self.on_secondary_backend = true;
         self.emitted_any = false;
         self.empty_streak = 0;
+        self.empty_keyframes = 0;
     }
 
     pub fn note_backend_failover(&mut self, bit: u8) {
         self.tried_backends_mask |= bit;
         self.emitted_any = false;
         self.empty_streak = 0;
+        self.empty_keyframes = 0;
     }
 
     /// Records a genuine hardware decode fault (driver error, Studio-Zero green-screen canary, or
@@ -422,7 +440,7 @@ impl CodecNegotiator {
         let started = self.probe_started_at?;
         let elapsed = now.saturating_duration_since(started);
         if elapsed >= CODEC_PROBE_TIMEOUT
-            && (self.keyframes_in_tier >= 3 || self.packets_in_tier >= 45)
+            && (self.keyframes_in_tier >= 3 || self.packets_in_tier >= 36)
         {
             let codec_lbl = if self.active_tier == CodecTier::HevcHardware {
                 VideoCodec::Hevc.label()
@@ -566,14 +584,32 @@ mod tests {
         assert!(neg
             .on_packet_observed(VideoCodec::Hevc, true, false, t0)
             .is_none());
-        // Must NOT prematurely assassinate 4K HEVC at 900 ms while 4K IDR / cold GPU is warming up.
+        // Must NOT prematurely assassinate 4K HEVC at 900 ms while initial resize is settling.
         assert!(neg
             .on_packet_observed(VideoCodec::Hevc, true, false, t0 + Duration::from_millis(900))
             .is_none());
         let degraded = neg
-            .on_packet_observed(VideoCodec::Hevc, true, false, t0 + Duration::from_millis(2_600))
-            .expect("silent HEVC black-screen must auto-degrade after >=3 keyframes & >2500ms");
+            .on_packet_observed(VideoCodec::Hevc, true, false, t0 + Duration::from_millis(1_150))
+            .expect("silent HEVC black-screen must auto-degrade after >=3 keyframes & >1100ms");
         assert_eq!(degraded.to, CodecTier::AvcHardware);
+
+        // Pre-first-frame window resize (`on_stream_reset` before `emitted_any`) must preserve
+        // `empty_keyframes` so a broken primary HEVC decoder triggers GPU failover on keyframe #3!
+        let mut tracker = HwDecodeSlotTracker::default();
+        assert_eq!(
+            tracker.on_empty_output_packet(true),
+            HwDecodeEmptyOutcome::WarmupBuffering
+        );
+        tracker.on_stream_reset();
+        assert_eq!(
+            tracker.on_empty_output_packet(true),
+            HwDecodeEmptyOutcome::WarmupBuffering
+        );
+        tracker.on_stream_reset();
+        assert_eq!(
+            tracker.on_empty_output_packet(true),
+            HwDecodeEmptyOutcome::SilentStallFault
+        );
 
         let t1 = t0 + Duration::from_secs(3);
         assert!(neg

@@ -109,6 +109,8 @@ pub const MFX_BITSTREAM_EOS: u16 = 0x0002;
 pub const MFX_EXTBUFF_CODING_OPTION: u32 = 0x504F_4443; // "CDOP"
 pub const MFX_EXTBUFF_CODING_OPTION2: u32 = 0x324F_4443; // "CDO2"
 pub const MFX_EXTBUFF_CODING_OPTION3: u32 = 0x334F_4443; // "CDO3"
+pub const MFX_EXTBUFF_CODING_OPTION_SPSPPS: u32 = 0x5053_4F43; // "COSP"
+pub const MFX_EXTBUFF_CODING_OPTION_VPS: u32 = 0x5056_4F43; // "COVP"
 
 // Memory type bitflags (`mfxFrameAllocRequest::Type`)
 pub const MFX_MEMTYPE_INTERNAL_FRAME: u16 = 0x0001;
@@ -561,12 +563,54 @@ impl Default for mfxFrameAllocator {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct mfxExtCodingOptionSPSPPS {
+    pub Header: mfxExtBuffer,
+    pub SPSBuffer: *mut u8,
+    pub PPSBuffer: *mut u8,
+    pub SPSBufSize: u16,
+    pub PPSBufSize: u16,
+    pub SPSId: u16,
+    pub PPSId: u16,
+}
+
+impl Default for mfxExtCodingOptionSPSPPS {
+    fn default() -> Self {
+        let mut s: Self = unsafe { std::mem::zeroed() };
+        s.Header.BufferId = MFX_EXTBUFF_CODING_OPTION_SPSPPS;
+        s.Header.BufferSz = std::mem::size_of::<Self>() as u32;
+        s
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct mfxExtCodingOptionVPS {
+    pub Header: mfxExtBuffer,
+    pub VPSBuffer: *mut u8,
+    pub VPSBufSize: u16,
+    pub VPSId: u16,
+    pub reserved: [u16; 6],
+}
+
+impl Default for mfxExtCodingOptionVPS {
+    fn default() -> Self {
+        let mut s: Self = unsafe { std::mem::zeroed() };
+        s.Header.BufferId = MFX_EXTBUFF_CODING_OPTION_VPS;
+        s.Header.BufferSz = std::mem::size_of::<Self>() as u32;
+        s
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct mfxHDLPair {
     pub first: mfxHDL,
     pub second: mfxHDL,
 }
 
 // Compile-time x64 C ABI struct size guards (verified against official Intel libvpl headers)
+const _: () = assert!(std::mem::size_of::<mfxExtCodingOptionSPSPPS>() == 32);
+const _: () = assert!(std::mem::size_of::<mfxExtCodingOptionVPS>() == 32);
 const _: () = assert!(std::mem::size_of::<mfxVersion>() == 4);
 const _: () = assert!(std::mem::size_of::<mfxExtBuffer>() == 8);
 const _: () = assert!(std::mem::size_of::<mfxInitParam>() == 80);
@@ -843,15 +887,18 @@ impl VplLibrary {
                 };
                 let mut last_sts = MFX_ERR_NOT_FOUND;
                 for vendor_impl_id in candidates {
-                    let mut par = mfxInitializationParam::default();
-                    par.AccelerationMode = MFX_ACCEL_MODE_VIA_D3D11;
-                    par.VendorImplID = vendor_impl_id;
-                    let mut session: mfxSession = std::ptr::null_mut();
-                    let sts = init_fn(par, &mut session);
-                    if sts == MFX_ERR_NONE && !session.is_null() {
-                        return Ok(session);
+                    for dev_copy in [MFX_GPUCOPY_ON, 0u16] {
+                        let mut par = mfxInitializationParam::default();
+                        par.AccelerationMode = MFX_ACCEL_MODE_VIA_D3D11;
+                        par.DeviceCopy = dev_copy;
+                        par.VendorImplID = vendor_impl_id;
+                        let mut session: mfxSession = std::ptr::null_mut();
+                        let sts = init_fn(par, &mut session);
+                        if sts == MFX_ERR_NONE && !session.is_null() {
+                            return Ok(session);
+                        }
+                        last_sts = sts;
                     }
-                    last_sts = sts;
                 }
                 Err(format!(
                     "{} MFXInitialize(D3D11) failed: sts={last_sts}",
@@ -873,16 +920,18 @@ impl VplLibrary {
                 if let Some(init_ex) = self.MFXInitEx {
                     let mut last_sts = MFX_ERR_UNSUPPORTED;
                     for imp in impl_candidates {
-                        let mut par = mfxInitParam::default();
-                        par.Implementation = imp;
-                        par.Version = mfxVersion { Major: 1, Minor: 19 };
-                        par.GPUCopy = MFX_GPUCOPY_ON;
-                        let mut session: mfxSession = std::ptr::null_mut();
-                        let sts = init_ex(par, &mut session);
-                        if sts >= MFX_ERR_NONE && !session.is_null() {
-                            return Ok(session);
+                        for gpu_copy in [MFX_GPUCOPY_ON, 0u16] {
+                            let mut par = mfxInitParam::default();
+                            par.Implementation = imp;
+                            par.Version = mfxVersion { Major: 1, Minor: 19 };
+                            par.GPUCopy = gpu_copy;
+                            let mut session: mfxSession = std::ptr::null_mut();
+                            let sts = init_ex(par, &mut session);
+                            if sts >= MFX_ERR_NONE && !session.is_null() {
+                                return Ok(session);
+                            }
+                            last_sts = sts;
                         }
-                        last_sts = sts;
                     }
                     return Err(format!(
                         "{} MFXInitEx(D3D11) failed: sts={last_sts}",

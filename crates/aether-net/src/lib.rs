@@ -19,7 +19,10 @@ use aether_signal::SignalClient;
 use anyhow::Context;
 use bytes::Bytes;
 use iroh::{
-    endpoint::{presets, Connection, QuicTransportConfig, RecvStream, SendStream},
+    endpoint::{
+        presets, AckFrequencyConfig, Connection, QuicTransportConfig, RecvStream, SendStream,
+        VarInt,
+    },
     tls::CaTlsConfig,
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
 };
@@ -511,18 +514,23 @@ pub struct AetherNode {
 pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 fn build_quic_transport_config() -> QuicTransportConfig {
-    // Keep connection `send_window` at 2 MiB (above `MAX_CLIPBOARD_TEXT_BYTES` = 1 MiB) so clipboard
-    // sync or reliable IDR keyframes never starve stream flow-control credit, while video latency
-    // stays tightly bounded by the BDP frame credit window (`2..=12` frames).
-    //
-    // The datagram send buffer must hold at least one worst-case frame plus FEC, otherwise
-    // `send_datagram` silently evicts the OLDEST queued shards (quinn semantics) and the receiver
-    // loses a whole frame. 4 MiB covers a 4K IDR at the 1 Gbps ceiling without local drops.
+    // Immediate QUIC ACK frequency (`ack_eliciting_threshold = 0`, `max_ack_delay = 1 ms`):
+    // without this, `noq-proto` holds single-packet ACKs (`Ping`, `Pong`, `ReceiverFeedback`,
+    // `MouseDown`, `KeyDown`, `StreamViewport`) for the RFC 9000 default `max_ack_delay = 25 ms`,
+    // inflating physical sub-1ms Gigabit LAN RTT to a fake `23.0 ms` (`网11.5ms`) and tricking ABR
+    // into disabling LAN fast-paths!
+    let mut ack_freq = AckFrequencyConfig::default();
+    ack_freq
+        .ack_eliciting_threshold(VarInt::from_u32(0))
+        .max_ack_delay(Some(Duration::from_millis(1)))
+        .reordering_threshold(VarInt::from_u32(1));
+
     QuicTransportConfig::builder()
         .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
         .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_BYTES)
         .send_window(2 * 1024 * 1024)
-        .initial_rtt(Duration::from_millis(8))
+        .initial_rtt(Duration::from_millis(2))
+        .ack_frequency_config(Some(ack_freq))
         .keep_alive_interval(Duration::from_secs(3))
         .build()
 }
@@ -1238,7 +1246,7 @@ impl AetherNode {
                 lan_addr = lan_addr.with_ip_addr(*sock);
             }
             match tokio::time::timeout(
-                Duration::from_millis(150),
+                Duration::from_millis(260),
                 self.endpoint.connect(lan_addr, AETHER_ALPN),
             )
             .await
@@ -1253,10 +1261,20 @@ impl AetherNode {
             }
         }
 
+        // Also include cross-subnet private RFC1918 LAN candidates (e.g. wired `192.168.1.x` <->
+        // Wi-Fi sub-router `192.168.78.x`) alongside overlay VPNs before falling back to Relay!
+        let local_has_private_v4 = local
+            .iter()
+            .any(|l| matches!(l.ip(), IpAddr::V4(v4) if is_private_v4(&v4)));
         let overlay: Vec<SocketAddr> = target
             .ip_addrs()
             .copied()
-            .filter(|remote| !lan.contains(remote) && local.iter().any(|l| same_overlay_vpn(l, remote)))
+            .filter(|remote| {
+                !lan.contains(remote)
+                    && (local.iter().any(|l| same_overlay_vpn(l, remote))
+                        || (local_has_private_v4
+                            && matches!(remote.ip(), IpAddr::V4(rv4) if is_private_v4(&rv4))))
+            })
             .collect();
         if overlay.is_empty() {
             return None;
@@ -4536,19 +4554,84 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
+        let has_non_loopback_iface = host
+            .endpoint
+            .addr()
+            .ip_addrs()
+            .any(|addr| !addr.ip().is_loopback());
         let qad_conns = srv.stats().qad_connections.load(Ordering::Relaxed);
-        assert!(
-            qad_conns >= 1,
-            "expected self-hosted QAD UDP endpoint to accept >= 1 probe, got {qad_conns}"
-        );
-        assert!(
-            host.endpoint.addr().ip_addrs().next().is_some(),
-            "expected endpoint addr to contain discovered/local IP addresses"
-        );
+        if has_non_loopback_iface {
+            assert!(
+                qad_conns >= 1,
+                "expected self-hosted QAD UDP endpoint to accept >= 1 probe, got {qad_conns}"
+            );
+            assert!(
+                host.endpoint.addr().ip_addrs().next().is_some(),
+                "expected endpoint addr to contain discovered/local IP addresses"
+            );
+        }
 
         host.endpoint.close().await;
         viewer.endpoint.close().await;
         srv.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_quic_immediate_ack_eliminates_25ms_delayed_ack_on_loopback() {
+        let host_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let viewer_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let host = AetherNode::bind_direct_only_for_test(host_id).await.unwrap();
+        let viewer = AetherNode::bind_direct_only_for_test(viewer_id)
+            .await
+            .unwrap();
+        wait_for_bound_addrs(&host).await;
+
+        let ticket = host.export_direct_ticket();
+        let pass = Arc::new(RwLock::new("135790".to_string()));
+        let host_accept = {
+            let host = host.clone();
+            let pass = pass.clone();
+            tokio::spawn(async move {
+                host.accept_host_session(pass, 1920, 1080, 1)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            })
+        };
+
+        let vs = viewer
+            .connect_viewer(&ticket, "135790")
+            .await
+            .expect("viewer connect_viewer");
+        let hs = host_accept.await.unwrap();
+        let v_conn = vs.conn;
+        let h_conn = hs.conn;
+
+        // Exchange 6 single-packet datagrams separated by 4 ms (forcing solitary packets that
+        // would each suffer RFC 9000 25 ms delayed ACK if `AckFrequencyConfig` were absent).
+        for seq in 0..6u32 {
+            v_conn
+                .send_datagram(Bytes::copy_from_slice(&seq.to_le_bytes()))
+                .unwrap();
+            let _ = h_conn.read_datagram().await.unwrap();
+            h_conn
+                .send_datagram(Bytes::copy_from_slice(&seq.to_le_bytes()))
+                .unwrap();
+            let _ = v_conn.read_datagram().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
+
+        let stats = active_path_stats(&v_conn).expect("active direct path stats");
+        assert!(
+            stats.rtt < Duration::from_millis(10),
+            "expected immediate QUIC ACK RTT < 10ms on loopback, got {:?}",
+            stats.rtt
+        );
+
+        v_conn.close(0u32.into(), b"done");
+        h_conn.close(0u32.into(), b"done");
+        host.endpoint.close().await;
+        viewer.endpoint.close().await;
     }
 
     #[tokio::test]

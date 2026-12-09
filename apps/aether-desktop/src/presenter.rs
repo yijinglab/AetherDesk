@@ -152,6 +152,10 @@ impl LatestFrameSlot {
         *self.latest.lock() = None;
     }
 
+    fn is_occupied(&self) -> bool {
+        self.latest.lock().is_some()
+    }
+
     fn take_wait(&self, timeout: Duration) -> Option<CapturedDesktopFrame> {
         let mut guard = self.latest.lock();
         if guard.is_none() {
@@ -1325,6 +1329,7 @@ pub async fn serve_authenticated_peer(
         let mut last_reacquire_gen = capturer.reacquire_generation();
         let mut last_reacquire_dims = capturer.dimensions();
         let mut reacquire_settle_until: Option<Instant> = None;
+        let mut last_pixel_store_at = Instant::now() - Duration::from_secs(1);
         let mut last_published_rect = capturer.desktop_rect();
         *rect_cap.lock() = Some(last_published_rect);
 
@@ -1611,6 +1616,19 @@ pub async fn serve_authenticated_peer(
                 }
             }
 
+            // Coalesce intermediate 120Hz/240Hz DWM window-drag frames in DXGI hardware while the
+            // encoder is still consuming the previous frame (<8 ms old): prevents `CopyResource` +
+            // overflow `CreateTexture2D` calls from contending with `VideoProcessorBlt` / `oneVPL`
+            // on the shared `ID3D11Device` & Intel UMA memory bus (`csc=15.8ms hw_submit=71.1ms`),
+            // while NEVER dropping final resting frames because capture resumes immediately as soon
+            // as `slot_producer` is consumed!
+            if slot_producer.is_occupied()
+                && last_pixel_store_at.elapsed() < Duration::from_millis(8)
+            {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+
             // Non-blocking `AcquireNextFrame(0)` (`timeout_ms = 0`, Sunshine `display_base.cpp:320`):
             // DXGI holds an unfair critical-section lock on the `ID3D11Device` for the entire
             // duration of `AcquireNextFrame(timeout > 0)`. Because `DxgiCapturer`, `D3d11VideoConverter`,
@@ -1747,6 +1765,7 @@ pub async fn serve_authenticated_peer(
                 if !settling {
                     reacquire_settle_until = None;
                 }
+                last_pixel_store_at = Instant::now();
                 slot_producer.store(desktop);
             } else {
                 // Sleep completely outside DXGI `AcquireNextFrame` with ZERO `ID3D11Device` lock held:
@@ -1795,6 +1814,8 @@ pub async fn serve_authenticated_peer(
             let mut last_desktop_frame: Option<CapturedDesktopFrame> = None;
             let mut applied_hevc = false;
             let mut applied_force_openh264 = false;
+            let mut applied_max_output: (u32, u32) = (0, 0);
+            let mut pending_static_idr_companion = false;
             let mut last_reported_codec_tier: Option<CodecTier> = None;
             let mut motion_burst_frames: u32 = 0;
             let mut had_motion_burst = false;
@@ -1875,14 +1896,14 @@ pub async fn serve_authenticated_peer(
                 let state_snap = *shared_cfg.lock();
                 hud_target_kbps.store(state_snap.decision.target_bitrate_kbps, Ordering::Relaxed);
                 hud_queue_ms.store(state_snap.ack_queue_us / 1000, Ordering::Relaxed);
-                if encode_latency_ewma_us > 18_500 {
+                if encode_latency_ewma_us > 24_000 {
                     hw_slow_4k_latched = true;
-                } else if encode_latency_ewma_us > 0 && encode_latency_ewma_us < 14_000 {
+                } else if encode_latency_ewma_us > 0 && encode_latency_ewma_us < 16_500 {
                     hw_slow_4k_latched = false;
                 }
-                if encode_latency_ewma_us > 20_000 {
+                if encode_latency_ewma_us > 26_000 {
                     hw_slow_2k_latched = true;
-                } else if encode_latency_ewma_us > 0 && encode_latency_ewma_us < 13_000 {
+                } else if encode_latency_ewma_us > 0 && encode_latency_ewma_us < 17_000 {
                     hw_slow_2k_latched = false;
                 }
                 let active_enc_w = {
@@ -1897,15 +1918,17 @@ pub async fn serve_authenticated_peer(
                     state_snap.active_tier,
                     NetworkTier::Tier4XdpRelay | NetworkTier::Tier5PublicRelay
                 );
-                // Unlock full GPU Video Encode utilization (up to 60 FPS at 4K across Polaris,
-                // NVENC, and Intel oneVPL instead of clamping 4K to 30 FPS / ~33% VCE load!):
-                // only step down to 30 FPS when real measured GPU encode EWMA exceeds 18.5 ms.
+                // Smooth hardware-load FPS adaptation: step gracefully to 45 FPS when steady-state
+                // P-frame GPU encode EWMA exceeds 24-26 ms (and 30 FPS only above 33 ms), keeping
+                // window dragging fluid on Intel UHD Graphics at 2880x1920 instead of slamming to 30 FPS!
                 let effective_fps = if !state_snap.auto_fps {
                     state_snap.decision.max_fps
-                } else if active_enc_w >= 3200 && hw_slow_4k_latched {
+                } else if encode_latency_ewma_us > 33_000 {
                     state_snap.decision.max_fps.min(30)
-                } else if active_enc_w < 3200 && hw_slow_2k_latched {
-                    state_snap.decision.max_fps.min(30)
+                } else if (active_enc_w >= 3200 && hw_slow_4k_latched)
+                    || (active_enc_w < 3200 && hw_slow_2k_latched)
+                {
+                    state_snap.decision.max_fps.min(45)
                 } else {
                     state_snap.decision.max_fps
                 };
@@ -2024,8 +2047,15 @@ pub async fn serve_authenticated_peer(
 
                 let path_stats = aether_net::active_path_stats(&conn_enc);
                 let direct_path = path_stats.as_ref().is_some_and(|s| s.is_direct);
+                let is_lan_path = path_stats
+                    .as_ref()
+                    .is_some_and(|s| s.is_direct && s.mode_label == "LAN");
                 let path_rtt = path_stats.as_ref().map(|s| s.rtt).unwrap_or_default();
-                let low_rtt_direct = direct_path && path_rtt < Duration::from_millis(8);
+                // Keep RFC1918 `LAN` connections (<25 ms, e.g. across Wi-Fi PSM wakeup) on the
+                // full LAN fast-path (384 KiB burst headroom, zero 2-packet WAN keyframe drip-pacing)!
+                let low_rtt_direct = direct_path
+                    && (path_rtt < Duration::from_millis(8)
+                        || (is_lan_path && path_rtt < Duration::from_millis(25)));
                 let udp_fp_ready_now = !direct_path
                     && udp_fp_enc
                         .lock()
@@ -2110,8 +2140,14 @@ pub async fn serve_authenticated_peer(
                     last_desktop_frame = None;
                 }
                 let want_hevc = state_snap.hevc && !state_snap.force_openh264;
-                let codec_switch_pending =
-                    want_hevc != applied_hevc || state_snap.force_openh264 != applied_force_openh264;
+                let output_size_changed = applied_max_output != (0, 0)
+                    && state_snap.max_output != applied_max_output;
+                let codec_switch_pending = want_hevc != applied_hevc
+                    || state_snap.force_openh264 != applied_force_openh264
+                    || output_size_changed;
+                if output_size_changed {
+                    shared_cfg.lock().force_keyframe = true;
+                }
                 if codec_switch_pending {
                     held_async_encoded = None;
                 }
@@ -2195,6 +2231,23 @@ pub async fn serve_authenticated_peer(
                                 continue;
                             }
                         }
+                    }
+                } else if !epoch_switched
+                    && !state_snap.yuv444
+                    && pending_static_idr_companion
+                    && !backlog_active
+                    && !draining
+                {
+                    // Emit ONE tiny (~300 B) zero-delta P-frame 16 ms after an opening/resize IDR
+                    // on a static desktop so 1-frame-buffered DXVA/QSV decoders flush frame #1 onto
+                    // screen immediately without waiting for remote desktop motion!
+                    pending_static_idr_companion = false;
+                    if let Ok(Some(companion)) = encoder.reencode_last_frame() {
+                        frame_is_synthetic = true;
+                        pre_encoded = Some(companion);
+                        None
+                    } else {
+                        continue;
                     }
                 } else if !epoch_switched
                     && !state_snap.yuv444
@@ -2297,6 +2350,7 @@ pub async fn serve_authenticated_peer(
                     // `OfficeSharp`) without ever downscaling or thrashing encoder resolution.
                     let _ = state_snap.fluid_motion;
                     encoder.set_max_output(max_output.0, max_output.1);
+                    applied_max_output = max_output;
 
                     #[cfg(target_os = "windows")]
                     let enc_start = Instant::now();
@@ -2347,7 +2401,16 @@ pub async fn serve_authenticated_peer(
                     } else {
                         next_due + min_interval
                     };
-                    if live_encode_calls > 3 {
+                    let is_live_idr = encoded.as_ref().is_some_and(|f| f.is_keyframe);
+                    if is_live_idr {
+                        pending_static_idr_companion = true;
+                    } else if encoded.is_some() {
+                        pending_static_idr_companion = false;
+                    }
+                    // Measure steady-state P-frame GPU encode throughput (excluding one-time
+                    // encoder session open + heavy opening IDR frames) so a 21ms opening IDR never
+                    // falsely latches Intel UHD Graphics down to 30 FPS on frame #4!
+                    if live_encode_calls > 6 && !is_live_idr && encoded.is_some() {
                         encode_latency_ewma_us = if encode_latency_ewma_us == 0 {
                             enc_elapsed_us
                         } else {

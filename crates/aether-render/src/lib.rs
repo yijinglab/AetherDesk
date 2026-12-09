@@ -628,21 +628,32 @@ impl GpuVideoState {
                 .as_str(),
             "1" | "on" | "true" | "yes"
         );
+        let _ = tearing_requested;
+        let mailbox_requested = matches!(
+            std::env::var("AETHER_PRESENT_MAILBOX")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "on" | "true" | "yes"
+        );
         let order: &[wgpu::PresentMode] = if vsync_requested {
             &[wgpu::PresentMode::Fifo, wgpu::PresentMode::Mailbox]
-        } else if tearing_requested {
+        } else if mailbox_requested {
             &[
-                wgpu::PresentMode::Immediate,
                 wgpu::PresentMode::Mailbox,
+                wgpu::PresentMode::Immediate,
                 wgpu::PresentMode::Fifo,
             ]
         } else {
-            // Prefer `Mailbox` first, then `Immediate` BEFORE `Fifo`: on Windows DX12 Flip-Model
-            // swapchains where `Mailbox` is absent, falling back to `Fifo` blocked the Win32 UI
-            // input thread for up to 16.6 ms inside `get_current_texture()`, stalling mouse/keyboard!
+            // In `wgpu-hal` DX12, `PresentMode::Mailbox` calls `Present(0, 0)` WITHOUT
+            // `DXGI_PRESENT_ALLOW_TEARING`; paired with `desired_maximum_frame_latency = 1`, DWM
+            // holds the waitable swapchain semaphore until the next VBlank (~8-16 ms), inflating
+            // `present_us` (`解 13.3ms`) and stalling Win32 window dragging! `PresentMode::Immediate`
+            // (`Present(0, DXGI_PRESENT_ALLOW_TEARING)`) releases the waitable object in <0.3 ms.
             &[
-                wgpu::PresentMode::Mailbox,
                 wgpu::PresentMode::Immediate,
+                wgpu::PresentMode::Mailbox,
                 wgpu::PresentMode::Fifo,
             ]
         };
@@ -653,14 +664,19 @@ impl GpuVideoState {
             .unwrap_or(wgpu::PresentMode::Fifo);
         tracing::info!("viewport present mode: {present_mode:?} (vsync_requested={vsync_requested})");
 
+        let max_frame_latency = if present_mode == wgpu::PresentMode::Immediate {
+            1
+        } else {
+            // Avoid 8-16 ms `WaitForSingleObject` UI-thread stalls when `ALLOW_TEARING` is absent.
+            2
+        };
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             width: win_size.width.max(1),
             height: win_size.height.max(1),
             present_mode,
-            // Critical on Windows DX12: configures Waitable SwapChain with MaxFrameLatency = 1!
-            desired_maximum_frame_latency: 1,
+            desired_maximum_frame_latency: max_frame_latency,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
         };

@@ -2098,14 +2098,16 @@ async fn run_viewer_streams(
                     );
                 }
                 if let Some((&oldest_seq, (_, queued_at))) = pending.iter().next() {
-                    let is_direct = aether_net::active_path_stats(&conn_decode)
-                        .is_some_and(|p| p.is_direct);
+                    let (is_direct, is_lan) = aether_net::active_path_stats(&conn_decode)
+                        .map_or((false, false), |p| (p.is_direct, p.mode_label == "LAN"));
                     let timeout = if last_decoded_seq == 0 {
-                        Duration::from_millis(2_500)
+                        Duration::from_millis(1_100)
+                    } else if is_lan {
+                        Duration::from_millis(10)
                     } else if is_direct {
-                        Duration::from_millis(24)
+                        Duration::from_millis(22)
                     } else {
-                        Duration::from_millis(65)
+                        Duration::from_millis(55)
                     };
                     if queued_at.elapsed() >= timeout {
                         awaiting_recovery_keyframe = true;
@@ -2328,10 +2330,20 @@ async fn run_viewer_streams(
         let emit_hud = |fps: u32, rx_mbps_cached: &mut f64| {
             let loss_pct = (loss_fb.load(Ordering::Relaxed) as f32) / 10.0;
             let path = aether_net::active_path_stats(&conn_hud);
-            let rtt_us = path
-                .as_ref()
-                .map(|p| p.rtt.as_micros().min(u128::from(u32::MAX)) as u32)
-                .unwrap_or_else(|| rtt_fb.load(Ordering::Relaxed));
+            let ping_rtt_us = rtt_fb.load(Ordering::Relaxed);
+            let rtt_us = match path.as_ref() {
+                Some(p) => {
+                    let quic_us = p.rtt.as_micros().min(u128::from(u32::MAX)) as u32;
+                    if p.is_direct && ping_rtt_us > 0 && quic_us > 0 {
+                        quic_us.min(ping_rtt_us)
+                    } else if quic_us > 0 {
+                        quic_us
+                    } else {
+                        ping_rtt_us
+                    }
+                }
+                None => ping_rtt_us,
+            };
             let rtt_ms = f64::from(rtt_us) / 1000.0;
             let mode_short = match &path {
                 Some(p) => p.mode_label,

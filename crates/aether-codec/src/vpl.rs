@@ -348,32 +348,127 @@ fn fill_rate_control_kbps(
     info.InitialDelayInKB = (vbv / 2).max(8);
 }
 
-fn is_annexb_keyframe(data: &[u8], codec: VideoCodec) -> bool {
+fn scan_annexb_nals(data: &[u8]) -> Vec<(usize, usize, usize)> {
+    // Returns `(start_code_pos, hdr_pos, end_pos)` for each Annex-B NAL unit in `data`.
+    let mut starts: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
-    while i + 4 <= data.len() {
-        let code_len = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            3
-        } else if i + 4 < data.len()
-            && data[i] == 0
-            && data[i + 1] == 0
-            && data[i + 2] == 0
-            && data[i + 3] == 1
-        {
-            4
-        } else {
-            i += 1;
-            continue;
-        };
-        if let Some(&hdr) = data.get(i + code_len) {
-            let is_idr = match codec {
-                VideoCodec::H264 => (hdr & 0x1F) == 5,
-                VideoCodec::Hevc => matches!((hdr >> 1) & 0x3F, 19 | 20 | 21),
-            };
-            if is_idr {
-                return true;
+    while i + 3 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                starts.push((i, i + 3));
+                i += 3;
+                continue;
+            } else if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                starts.push((i, i + 4));
+                i += 4;
+                continue;
             }
         }
-        i += code_len + 1;
+        i += 1;
+    }
+    let mut out = Vec::with_capacity(starts.len());
+    for (idx, &(sc_pos, hdr_pos)) in starts.iter().enumerate() {
+        let end_pos = starts.get(idx + 1).map_or(data.len(), |&(next_sc, _)| next_sc);
+        if hdr_pos < end_pos {
+            out.push((sc_pos, hdr_pos, end_pos));
+        }
+    }
+    out
+}
+
+fn wrap_annexb_if_needed(raw: &[u8]) -> Vec<u8> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    if (raw.len() >= 4 && raw[0..4] == [0, 0, 0, 1])
+        || (raw.len() >= 3 && raw[0..3] == [0, 0, 1])
+    {
+        raw.to_vec()
+    } else {
+        let mut v = Vec::with_capacity(4 + raw.len());
+        v.extend_from_slice(&[0, 0, 0, 1]);
+        v.extend_from_slice(raw);
+        v
+    }
+}
+
+fn extract_parameter_sets_from_annexb(data: &[u8], codec: VideoCodec) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (sc_pos, hdr_pos, end_pos) in scan_annexb_nals(data) {
+        let hdr = data[hdr_pos];
+        let keep = match codec {
+            VideoCodec::Hevc => matches!((hdr >> 1) & 0x3F, 32 | 33 | 34),
+            VideoCodec::H264 => matches!(hdr & 0x1F, 7 | 8),
+        };
+        if keep {
+            out.extend_from_slice(&data[sc_pos..end_pos]);
+        }
+    }
+    out
+}
+
+fn ensure_keyframe_parameter_sets(
+    bitstream: &mut Vec<u8>,
+    cached_headers: &[u8],
+    codec: VideoCodec,
+) {
+    if cached_headers.is_empty() || bitstream.is_empty() {
+        return;
+    }
+    let nals = scan_annexb_nals(bitstream);
+    let mut has_vps = codec == VideoCodec::H264;
+    let mut has_sps = false;
+    let mut has_pps = false;
+    let mut first_vcl_sc_pos: Option<usize> = None;
+
+    for &(sc_pos, hdr_pos, _) in &nals {
+        let hdr = bitstream[hdr_pos];
+        match codec {
+            VideoCodec::Hevc => {
+                let nal_type = (hdr >> 1) & 0x3F;
+                match nal_type {
+                    32 => has_vps = true,
+                    33 => has_sps = true,
+                    34 => has_pps = true,
+                    0..=31 if first_vcl_sc_pos.is_none() => first_vcl_sc_pos = Some(sc_pos),
+                    _ => {}
+                }
+            }
+            VideoCodec::H264 => {
+                let nal_type = hdr & 0x1F;
+                match nal_type {
+                    7 => has_sps = true,
+                    8 => has_pps = true,
+                    1..=5 if first_vcl_sc_pos.is_none() => first_vcl_sc_pos = Some(sc_pos),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if has_vps && has_sps && has_pps {
+        return;
+    }
+    // Insert right before the first VCL slice (preserving any leading AUD NAL 35/9 at byte 0 per
+    // ITU-T H.265 §7.4.2.4.4 / H.264 §7.4.1.2.3 so NVDEC/AMF/VPL parsers never split the AU).
+    let insert_at = first_vcl_sc_pos.unwrap_or(0);
+    let mut merged = Vec::with_capacity(bitstream.len() + cached_headers.len());
+    merged.extend_from_slice(&bitstream[..insert_at]);
+    merged.extend_from_slice(cached_headers);
+    merged.extend_from_slice(&bitstream[insert_at..]);
+    *bitstream = merged;
+}
+
+fn is_annexb_keyframe(data: &[u8], codec: VideoCodec) -> bool {
+    for (_, hdr_pos, _) in scan_annexb_nals(data) {
+        let hdr = data[hdr_pos];
+        let is_idr = match codec {
+            VideoCodec::H264 => (hdr & 0x1F) == 5,
+            // Cover all 6 ITU-T H.265 Table 7-1 IRAP NAL types (BLA 16..=18, IDR 19..=20, CRA 21).
+            VideoCodec::Hevc => matches!((hdr >> 1) & 0x3F, 16..=21),
+        };
+        if is_idr {
+            return true;
+        }
     }
     false
 }
@@ -402,6 +497,7 @@ pub struct VplEncoder {
     target_usage: u16,
     ext_tier: u8,
     base_params: mfxVideoParam,
+    cached_headers: Vec<u8>,
     bitstream_buf: Vec<u8>,
     frame_order: u64,
     pending_force_idr: bool,
@@ -488,14 +584,18 @@ impl VplEncoder {
                 VideoCodec::H264 => align16(height),
             };
 
-            // Probe hardware support across (LowPower VDENC vs default) x (TU7 speed vs TU4 balanced)
-            // x (full co1+co2+co3 low-delay extensions vs minimal co1 vs base).
+            // Probe hardware support prioritizing `MFX_TARGETUSAGE_BEST_SPEED (TU7)` across every
+            // extension tier first so Intel UHD Graphics never falls into slow multi-pass `TU4`
+            // (25-71 ms/frame at 2880x1920) and HEVC always retains `RepeatPPS=ON` + `GPB=OFF`!
             let combos: &[(u16, u16, u8)] = &[
                 (MFX_CODINGOPTION_ON, MFX_TARGETUSAGE_BEST_SPEED, 3),
-                (MFX_CODINGOPTION_ON, MFX_TARGETUSAGE_BALANCED, 3),
+                (MFX_CODINGOPTION_ON, MFX_TARGETUSAGE_BEST_SPEED, 2),
                 (MFX_CODINGOPTION_ON, MFX_TARGETUSAGE_BEST_SPEED, 1),
                 (MFX_CODINGOPTION_UNKNOWN, MFX_TARGETUSAGE_BEST_SPEED, 3),
-                (MFX_CODINGOPTION_UNKNOWN, MFX_TARGETUSAGE_BALANCED, 1),
+                (MFX_CODINGOPTION_UNKNOWN, MFX_TARGETUSAGE_BEST_SPEED, 2),
+                (MFX_CODINGOPTION_ON, MFX_TARGETUSAGE_BALANCED, 3),
+                (MFX_CODINGOPTION_ON, MFX_TARGETUSAGE_BEST_SPEED, 0),
+                (MFX_CODINGOPTION_UNKNOWN, MFX_TARGETUSAGE_BEST_SPEED, 0),
                 (MFX_CODINGOPTION_ON, MFX_TARGETUSAGE_BALANCED, 0),
                 (MFX_CODINGOPTION_UNKNOWN, MFX_TARGETUSAGE_BALANCED, 0),
             ];
@@ -506,9 +606,10 @@ impl VplEncoder {
             let is_high_res = (width as u64) * (height as u64) > 1920 * 1200;
             for &(lp, tu, ext_tier) in combos {
                 let mut co1 = Self::build_co1();
-                let mut co2 = Self::build_co2(false, false);
+                let mut co2 = Self::build_co2(false, false, is_high_res);
                 let mut co3 = Self::build_co3(is_high_res);
-                let mut ext_ptrs = Self::collect_ext_ptrs(ext_tier, &mut co1, &mut co2, &mut co3);
+                let mut ext_ptrs =
+                    Self::collect_ext_ptrs(codec, ext_tier, &mut co1, &mut co2, &mut co3);
 
                 let mut par = Self::build_video_param(
                     codec,
@@ -579,6 +680,7 @@ impl VplEncoder {
                 codec.label()
             );
 
+            let cached_headers = Self::query_stream_headers(&lib, session, codec);
             let bs_cap = ((width as usize) * (height as usize) * 3 / 2).clamp(2 * 1024 * 1024, 16 * 1024 * 1024);
 
             Ok(Self {
@@ -603,6 +705,7 @@ impl VplEncoder {
                 target_usage,
                 ext_tier,
                 base_params,
+                cached_headers,
                 bitstream_buf: vec![0u8; bs_cap],
                 frame_order: 0,
                 pending_force_idr: true,
@@ -677,10 +780,10 @@ impl VplEncoder {
         unsafe {
             let is_high_res = (self.width as u64) * (self.height as u64) > 1920 * 1200;
             let mut co1 = Self::build_co1();
-            let mut co2 = Self::build_co2(self.qp_cap_released, self.sharpness_boost);
+            let mut co2 = Self::build_co2(self.qp_cap_released, self.sharpness_boost, is_high_res);
             let mut co3 = Self::build_co3(is_high_res);
             let mut ext_ptrs =
-                Self::collect_ext_ptrs(self.ext_tier, &mut co1, &mut co2, &mut co3);
+                Self::collect_ext_ptrs(self.codec, self.ext_tier, &mut co1, &mut co2, &mut co3);
 
             let mut par = Self::build_video_param(
                 self.codec,
@@ -702,6 +805,10 @@ impl VplEncoder {
                 par.ExtParam = std::ptr::null_mut();
                 par.NumExtParam = 0;
                 self.base_params = par;
+                let refreshed = Self::query_stream_headers(&self.lib, self.session, self.codec);
+                if !refreshed.is_empty() {
+                    self.cached_headers = refreshed;
+                }
                 self.applied_kbps = clamped_kbps;
                 self.applied_fps = enc_fps;
                 self.last_rate_update = Instant::now();
@@ -724,16 +831,87 @@ impl VplEncoder {
         co1
     }
 
-    fn build_co2(qp_cap_released: bool, sharpness_boost: bool) -> mfxExtCodingOption2 {
+    unsafe fn query_stream_headers(
+        lib: &VplLibrary,
+        session: mfxSession,
+        codec: VideoCodec,
+    ) -> Vec<u8> {
+        let mut vps_raw = [0u8; 512];
+        let mut sps_raw = [0u8; 512];
+        let mut pps_raw = [0u8; 512];
+
+        let mut sps_pps = mfxExtCodingOptionSPSPPS::default();
+        sps_pps.SPSBuffer = sps_raw.as_mut_ptr();
+        sps_pps.SPSBufSize = sps_raw.len() as u16;
+        sps_pps.PPSBuffer = pps_raw.as_mut_ptr();
+        sps_pps.PPSBufSize = pps_raw.len() as u16;
+
+        let mut vps = mfxExtCodingOptionVPS::default();
+        vps.VPSBuffer = vps_raw.as_mut_ptr();
+        vps.VPSBufSize = vps_raw.len() as u16;
+
+        let mut ext_ptrs: Vec<*mut mfxExtBuffer> = Vec::with_capacity(2);
+        if codec == VideoCodec::Hevc {
+            ext_ptrs.push((&mut vps as *mut mfxExtCodingOptionVPS) as *mut mfxExtBuffer);
+        }
+        ext_ptrs.push((&mut sps_pps as *mut mfxExtCodingOptionSPSPPS) as *mut mfxExtBuffer);
+
+        let mut par = mfxVideoParam::default();
+        par.ExtParam = ext_ptrs.as_mut_ptr();
+        par.NumExtParam = ext_ptrs.len() as u16;
+
+        let mut out = Vec::new();
+        if (lib.MFXVideoENCODE_GetVideoParam)(session, &mut par) >= MFX_ERR_NONE {
+            if codec == VideoCodec::Hevc {
+                let vlen = (vps.VPSBufSize as usize).min(vps_raw.len());
+                if vlen > 0 {
+                    out.extend_from_slice(&wrap_annexb_if_needed(&vps_raw[..vlen]));
+                }
+            }
+            let slen = (sps_pps.SPSBufSize as usize).min(sps_raw.len());
+            if slen > 0 {
+                out.extend_from_slice(&wrap_annexb_if_needed(&sps_raw[..slen]));
+            }
+            let plen = (sps_pps.PPSBufSize as usize).min(pps_raw.len());
+            if plen > 0 {
+                out.extend_from_slice(&wrap_annexb_if_needed(&pps_raw[..plen]));
+            }
+        } else if codec == VideoCodec::Hevc {
+            // Some MediaSDK 1.x drivers fill SPS+PPS only when queried without `COVP`.
+            let mut only_sps = [(&mut sps_pps as *mut mfxExtCodingOptionSPSPPS) as *mut mfxExtBuffer];
+            par.ExtParam = only_sps.as_mut_ptr();
+            par.NumExtParam = 1;
+            if (lib.MFXVideoENCODE_GetVideoParam)(session, &mut par) >= MFX_ERR_NONE {
+                let slen = (sps_pps.SPSBufSize as usize).min(sps_raw.len());
+                if slen > 0 {
+                    out.extend_from_slice(&wrap_annexb_if_needed(&sps_raw[..slen]));
+                }
+                let plen = (sps_pps.PPSBufSize as usize).min(pps_raw.len());
+                if plen > 0 {
+                    out.extend_from_slice(&wrap_annexb_if_needed(&pps_raw[..plen]));
+                }
+            }
+        }
+        out
+    }
+
+    fn build_co2(qp_cap_released: bool, sharpness_boost: bool, is_high_res: bool) -> mfxExtCodingOption2 {
         let mut co2 = mfxExtCodingOption2::default();
         co2.LookAheadDepth = 0;
         co2.RepeatPPS = MFX_CODINGOPTION_ON;
+        co2.BitrateLimit = MFX_CODINGOPTION_OFF;
+        co2.BRefType = MFX_CODINGOPTION_OFF;
         co2.AdaptiveI = MFX_CODINGOPTION_OFF;
         co2.AdaptiveB = MFX_CODINGOPTION_OFF;
+        // Relax high-res (>1920x1200, e.g. 2880x1920 / 4K) MaxQP slightly (33/36 vs 30/32) so
+        // single-pipe Intel UHD VDENC never enters multi-pass PAK panic re-encoding (40-71 ms)
+        // during full-screen window drags!
         let (max_qp_i, max_qp_p) = if sharpness_boost && !qp_cap_released {
             (24u8, 25u8)
         } else if qp_cap_released {
-            (35u8, 37u8)
+            (36u8, 38u8)
+        } else if is_high_res {
+            (33u8, 36u8)
         } else {
             (30u8, 32u8)
         };
@@ -757,18 +935,33 @@ impl VplEncoder {
     }
 
     fn collect_ext_ptrs(
+        codec: VideoCodec,
         ext_tier: u8,
         co1: &mut mfxExtCodingOption,
         co2: &mut mfxExtCodingOption2,
         co3: &mut mfxExtCodingOption3,
     ) -> Vec<*mut mfxExtBuffer> {
-        match ext_tier {
-            3 => vec![
+        // Per FFmpeg `libavcodec/qsvenc.c`, `co1` (`MaxDecFrameBuffering`, `PicTimingSEI`,
+        // `NalHrdConformance`) is AVC-only — attaching `co1` to `MFX_CODEC_HEVC` causes Intel UHD
+        // HEVC VDENC to reject `MFXVideoENCODE_Init`, dropping `co2` (`RepeatPPS=ON`) and `co3`
+        // (`GPB=OFF`)! Keep HEVC strictly on `co2 + co3`.
+        match (codec, ext_tier) {
+            (VideoCodec::Hevc, 3) => vec![
+                (co2 as *mut mfxExtCodingOption2) as *mut mfxExtBuffer,
+                (co3 as *mut mfxExtCodingOption3) as *mut mfxExtBuffer,
+            ],
+            (VideoCodec::Hevc, 2) => vec![(co2 as *mut mfxExtCodingOption2) as *mut mfxExtBuffer],
+            (VideoCodec::Hevc, 1) => vec![(co3 as *mut mfxExtCodingOption3) as *mut mfxExtBuffer],
+            (VideoCodec::H264, 3) => vec![
                 (co1 as *mut mfxExtCodingOption) as *mut mfxExtBuffer,
                 (co2 as *mut mfxExtCodingOption2) as *mut mfxExtBuffer,
                 (co3 as *mut mfxExtCodingOption3) as *mut mfxExtBuffer,
             ],
-            1 => vec![(co1 as *mut mfxExtCodingOption) as *mut mfxExtBuffer],
+            (VideoCodec::H264, 2) => vec![
+                (co1 as *mut mfxExtCodingOption) as *mut mfxExtBuffer,
+                (co2 as *mut mfxExtCodingOption2) as *mut mfxExtBuffer,
+            ],
+            (VideoCodec::H264, 1) => vec![(co1 as *mut mfxExtCodingOption) as *mut mfxExtBuffer],
             _ => Vec::new(),
         }
     }
@@ -815,7 +1008,9 @@ impl VplEncoder {
                 VideoCodec::H264 => MFX_PROFILE_AVC_HIGH,
             };
             info.TargetUsageOrDecodedOrder = target_usage;
-            info.GopPicSize = 0xFFFF;
+            // Use finite 3600-frame GOP (avoiding `0xFFFF` `MFX_GOP_Unspecified` quirk on Intel
+            // MediaSDK 1.x HEVC drivers where `IdrInterval` becomes undefined).
+            info.GopPicSize = 3600;
             info.GopRefDist = 1; // B-frames strictly disabled (B=0)
             // Per Intel mfxstructures.h: AVC IdrInterval=0 makes every I-frame an IDR;
             // HEVC IdrInterval=1 makes every I-frame an IDR (0 on HEVC only makes frame 0 IDR!).
@@ -864,27 +1059,17 @@ impl VplEncoder {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        // Pre-fill NV12 ring surfaces with studio-range neutral black (`Y=16`, `UV=128`) so
-        // 32-pixel CTU padding rows/columns outside `width x height` never hold `0x00` (neon green).
-        let w_usize = usize::from(self.surf_w);
-        let h_usize = usize::from(self.surf_h);
-        let luma_len = w_usize * h_usize;
-        let uv_len = w_usize * (h_usize / 2);
-        let mut init_nv12 = vec![128u8; luma_len + uv_len];
-        init_nv12[..luma_len].fill(16u8);
-        let init_data = D3D11_SUBRESOURCE_DATA {
-            pSysMem: init_nv12.as_ptr() as *const _,
-            SysMemPitch: u32::from(self.surf_w),
-            SysMemSlicePitch: 0,
-        };
+        // Allocate pure GPU-resident NV12 ring surfaces directly in VRAM without allocating or
+        // uploading a 12.4 MB CPU `Vec<u8>` across UMA during window resize (`CropW x CropH`
+        // strictly bounds the displayed rectangle on every decoder).
+        let _ = std::mem::size_of::<D3D11_SUBRESOURCE_DATA>();
         unsafe {
+            let _lock = D3d11MtGuard::acquire(self.multithread.as_ref());
             for _ in 0..INPUT_RING_LEN {
                 let mut tex: Option<ID3D11Texture2D> = None;
-                let res = self
-                    .device
-                    .CreateTexture2D(&desc, Some(&init_data), Some(&mut tex))
-                    .or_else(|_| self.device.CreateTexture2D(&desc, None, Some(&mut tex)));
-                res.map_err(|e| format!("CreateTexture2D(VPL VRAM ring) failed: {e}"))?;
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut tex))
+                    .map_err(|e| format!("CreateTexture2D(VPL VRAM ring) failed: {e}"))?;
                 let t = tex.ok_or("VPL VRAM ring texture is None")?;
                 let mid = self.alloc_state.register_texture(t.clone());
                 self.input_ring.push((t, mid));
@@ -985,9 +1170,17 @@ impl VplEncoder {
             if len == 0 || offset.saturating_add(len) > self.bitstream_buf.len() {
                 return Ok(None);
             }
-            let out = self.bitstream_buf[offset..offset + len].to_vec();
+            let mut out = self.bitstream_buf[offset..offset + len].to_vec();
             let is_kf = (bs.FrameType & (MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_I)) != 0
                 || is_annexb_keyframe(&out, self.codec);
+            if is_kf {
+                let inband_hdrs = extract_parameter_sets_from_annexb(&out, self.codec);
+                if self.cached_headers.is_empty() && !inband_hdrs.is_empty() {
+                    self.cached_headers = inband_hdrs;
+                } else {
+                    ensure_keyframe_parameter_sets(&mut out, &self.cached_headers, self.codec);
+                }
+            }
             return Ok(Some((out, is_kf)));
         }
     }
@@ -1320,8 +1513,13 @@ impl VplDecoder {
         self.surface_storage.clear();
         self.surface_pool.clear();
         for _ in 0..num_surfaces {
-            let mut buf = vec![0u8; total_bytes];
-            let base_ptr = buf.as_mut_ptr();
+            // Intel `DeviceCopy = MFX_GPUCOPY_ON` / `GPUCopy = MFX_GPUCOPY_ON` requires 64-byte
+            // aligned continuous planar system-memory surfaces; unaligned buffers fall back to
+            // uncached CPU WC aperture reads (~10-13 ms/frame at 2880x1920).
+            let mut buf = vec![0u8; total_bytes + 64];
+            let raw_addr = buf.as_mut_ptr() as usize;
+            let align_pad = (64 - (raw_addr & 63)) & 63;
+            let base_ptr = buf.as_mut_ptr().add(align_pad);
             let mut surf = mfxFrameSurface1::default();
             surf.Info = surf_info;
             surf.Data.Y = base_ptr;
@@ -1671,5 +1869,39 @@ impl VplDecoder {
 
             Ok(latest)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hevc_keyframe_headers_inserted_after_aud_before_idr_slice() {
+        let cached = vec![
+            0, 0, 0, 1, 0x40, 0x01, 0xAA, // VPS (NAL 32)
+            0, 0, 0, 1, 0x42, 0x01, 0xBB, // SPS (NAL 33)
+            0, 0, 0, 1, 0x44, 0x01, 0xCC, // PPS (NAL 34)
+        ];
+        // AUD (NAL 35 = 0x46) followed directly by IDR_W_RADL (NAL 19 = 0x26) without headers
+        let mut frame = vec![
+            0, 0, 0, 1, 0x46, 0x01, 0x50, // AUD_NUT
+            0, 0, 0, 1, 0x26, 0x01, 0x99, 0x88, // IDR_W_RADL
+        ];
+        assert!(is_annexb_keyframe(&frame, VideoCodec::Hevc));
+        ensure_keyframe_parameter_sets(&mut frame, &cached, VideoCodec::Hevc);
+
+        let expected = vec![
+            0, 0, 0, 1, 0x46, 0x01, 0x50, // AUD stays first
+            0, 0, 0, 1, 0x40, 0x01, 0xAA, // VPS
+            0, 0, 0, 1, 0x42, 0x01, 0xBB, // SPS
+            0, 0, 0, 1, 0x44, 0x01, 0xCC, // PPS
+            0, 0, 0, 1, 0x26, 0x01, 0x99, 0x88, // IDR_W_RADL
+        ];
+        assert_eq!(frame, expected);
+
+        // Calling a second time when VPS/SPS/PPS are already present must be an exact no-op.
+        ensure_keyframe_parameter_sets(&mut frame, &cached, VideoCodec::Hevc);
+        assert_eq!(frame, expected);
     }
 }

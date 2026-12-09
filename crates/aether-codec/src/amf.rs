@@ -1121,6 +1121,7 @@ impl AmfDecoder {
         set_prop(decoder, "ReorderMode", AMFVariantStruct::from_i64(2));
         set_prop(decoder, "TimestampMode", AMFVariantStruct::from_i64(0));
         set_prop(decoder, "SurfaceCopy", AMFVariantStruct::from_bool(true));
+        let _ = try_set_prop(decoder, "QueryTimeout", AMFVariantStruct::from_i64(2));
         let _ = try_set_prop(decoder, "DPBSize", AMFVariantStruct::from_i64(2));
         let _ = try_set_prop(decoder, "SurfacePoolSize", AMFVariantStruct::from_i64(20));
         Ok(decoder)
@@ -1664,7 +1665,8 @@ impl AmfDecoder {
             }
             let _ = ((*(*buf).pVtbl).Release)(buf);
 
-            let deadline = Instant::now() + wait_budget;
+            let poll_started = Instant::now();
+            let deadline = poll_started + wait_budget;
             loop {
                 let mut out_data: *mut AMFData = std::ptr::null_mut();
                 let rc = ((*(*self.decoder).pVtbl).QueryOutput)(self.decoder, &mut out_data);
@@ -1692,8 +1694,20 @@ impl AmfDecoder {
                     let _ = ((*(*retry_buf).pVtbl).Release)(retry_buf);
                     continue;
                 }
-                if rc == AMF_REPEAT && latest.is_none() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(1));
+                // AMD UVD/VCN `QueryOutput` returns `AMF_OK (0)` with `out_data == null` (in
+                // addition to `AMF_REPEAT`) while the GPU is still asynchronously decoding the
+                // submitted frame! Returning immediately after 2 us left static-desktop IDR #1
+                // unharvested inside AMF until probe timeout degraded HEVC -> H.264.
+                if (rc == AMF_REPEAT || (rc == AMF_OK && out_data.is_null()))
+                    && latest.is_none()
+                    && Instant::now() < deadline
+                {
+                    if poll_started.elapsed() < Duration::from_micros(350) {
+                        std::hint::spin_loop();
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     continue;
                 }
                 return Ok(latest);

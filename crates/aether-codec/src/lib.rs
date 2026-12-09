@@ -2885,7 +2885,7 @@ impl ScreenDecoder {
                 tracker.on_frame_emitted();
                 return Some(Ok(Some(planes)));
             }
-            Ok(None) => match tracker.on_empty_output() {
+            Ok(None) => match tracker.on_empty_output_packet(is_keyframe) {
                 HwDecodeEmptyOutcome::WarmupBuffering => {
                     // Normal DPB/lookahead warm-up (e.g. synchronous DXVA MFT holding frame #1
                     // until packet #2 arrives): keep `awaiting_keyframe = false` and never tear

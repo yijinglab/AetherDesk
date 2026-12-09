@@ -446,7 +446,11 @@ impl AbrController {
             }
         }
 
-        let is_clean_lan = is_direct && baseline_rtt_us > 0 && baseline_rtt_us < 8_000;
+        let is_clean_lan = is_direct
+            && baseline_rtt_us > 0
+            && (baseline_rtt_us < 8_000
+                || (matches!(self.active_tier, Some(NetworkTier::Tier1Lan))
+                    && baseline_rtt_us < 15_000));
         let is_low_rtt_direct = is_direct && baseline_rtt_us > 0 && baseline_rtt_us < 15_000;
 
         // Effective ceiling respects user max; in Auto bitrate mode it adapts to link class so
