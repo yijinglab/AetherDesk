@@ -13,6 +13,7 @@ use crate::nv12_layout::{align_coded_decode_dims, is_nv12_zero_poisoned, plan_nv
 use crate::rate_plan::single_frame_vbv_bits;
 use crate::{copy_strided_plane_into, ChromaMode, DecodedYuvPlanes, VideoCodec};
 use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
@@ -1049,6 +1050,8 @@ pub struct AmfDecoder {
     staging_nv12: Option<(ID3D11Texture2D, u32, u32)>,
     codec: VideoCodec,
     initialized_dims: (u32, u32),
+    stream_dims: (u32, u32),
+    cached_extradata: Vec<u8>,
     pts_counter: i64,
     frames_decoded: u64,
     label: String,
@@ -1105,25 +1108,29 @@ impl AmfDecoder {
             ));
         }
 
-        // Official AMD `AMF_Video_Decode_API.md` & FFmpeg `amfdec.c`:
+        // Official AMD `AMF_Video_Decode_API.md` Table 2 & FFmpeg 8.1 `libavcodec/amfdec.c`:
         // - `LowLatencyDecode`: int64(1) on AMF >= 1.4.33, fallback bool(true) on legacy drivers.
         // - `ReorderMode = 2` (`AMF_VIDEO_DECODER_MODE_LOW_LATENCY`, 0-frame DPB reorder delay).
-        // - `TimestampMode = 0` (`AMF_TS_PRESENTATION`, required reliable mode for Annex-B streams).
-        // - `SurfaceCopy = true`: detaches output textures from VCN's live DPB reference pool so
-        //   host readback never corrupts DPB references into green screens or exhausts pool slots.
+        // - `TimestampMode = 0` (`AMF_TS_PRESENTATION`, reliable Annex-B PTS passthrough).
+        // - `SurfaceCopy = false` (`amfdec.c` default): avoids a redundant GPU->GPU full-frame VRAM
+        //   copy (~6-8 ms at 2880x1920/4K on Polaris/RDNA); `try_read_dx11_surface_staged` reads the
+        //   DX11 subresource directly into `staging_nv12` via `CopySubresourceRegion` without
+        //   mutating or converting the DPB texture and releases `AMFSurface` immediately.
+        // - Do NOT force `DPBSize = 2`: let AMF auto-size DPB from `ExtraData`/SPS (`SurfacePoolSize = 32`)
+        //   so cross-vendor Intel oneVPL / NVENC HEVC SPS reference counts never starve the pool.
         if !try_set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_i64(1)) {
             set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_bool(true));
         }
-        // `FullAccessUnit = true` (`AMF_VIDEO_DECODER_FULL_ACCESS_UNIT` in `VideoDecoderUVD.h`):
-        // informs UVD/VCN that each `SubmitInput` buffer is a complete single-frame access unit so
-        // discrete/integrated VCN firmware decodes immediately without waiting for frame N+1's start code.
-        let _ = try_set_prop(decoder, "FullAccessUnit", AMFVariantStruct::from_bool(true));
         set_prop(decoder, "ReorderMode", AMFVariantStruct::from_i64(2));
         set_prop(decoder, "TimestampMode", AMFVariantStruct::from_i64(0));
-        set_prop(decoder, "SurfaceCopy", AMFVariantStruct::from_bool(true));
+        set_prop(decoder, "SurfaceCopy", AMFVariantStruct::from_bool(false));
+        let _ = try_set_prop(
+            decoder,
+            "AdaptiveResolutionChange",
+            AMFVariantStruct::from_bool(true),
+        );
         let _ = try_set_prop(decoder, "QueryTimeout", AMFVariantStruct::from_i64(2));
-        let _ = try_set_prop(decoder, "DPBSize", AMFVariantStruct::from_i64(2));
-        let _ = try_set_prop(decoder, "SurfacePoolSize", AMFVariantStruct::from_i64(20));
+        let _ = try_set_prop(decoder, "SurfacePoolSize", AMFVariantStruct::from_i64(32));
         Ok(decoder)
     }
 
@@ -1160,6 +1167,8 @@ impl AmfDecoder {
                 staging_nv12: None,
                 codec,
                 initialized_dims: (0, 0),
+                stream_dims: (0, 0),
+                cached_extradata: Vec::new(),
                 pts_counter: 0,
                 frames_decoded: 0,
                 label: format!("AMD AMF Direct ({} HW)", codec.label()),
@@ -1169,6 +1178,80 @@ impl AmfDecoder {
 
     pub fn name(&self) -> &str {
         &self.label
+    }
+
+    /// Attaches Annex-B parameter sets (`VPS+SPS+PPS` for HEVC, `SPS+PPS` for H.264) via
+    /// `AMF_VIDEO_DECODER_EXTRADATA` (`L"ExtraData"`) prior to `Init`/`ReInit` (FFmpeg `amfdec.c:190`
+    /// & AMD `BitStreamParserH265.cpp`) so UVD/VCN knows exact conformance crop & DPB requirements
+    /// before packet #1 is submitted.
+    unsafe fn attach_extradata(
+        context: *mut AMFContext,
+        decoder: *mut AMFComponent,
+        extradata: &[u8],
+    ) {
+        if extradata.is_empty() || context.is_null() || decoder.is_null() {
+            return;
+        }
+        const PADDING: usize = 64;
+        let mut ebuf: *mut AMFBuffer = std::ptr::null_mut();
+        let rc = ((*(*context).pVtbl).AllocBuffer)(
+            context,
+            AMF_MEMORY_HOST,
+            extradata.len() + PADDING,
+            &mut ebuf,
+        );
+        if rc != AMF_OK || ebuf.is_null() {
+            return;
+        }
+        if ((*(*ebuf).pVtbl).SetSize)(ebuf, extradata.len()) == AMF_OK {
+            let dst = ((*(*ebuf).pVtbl).GetNative)(ebuf) as *mut u8;
+            if !dst.is_null() {
+                std::ptr::copy_nonoverlapping(extradata.as_ptr(), dst, extradata.len());
+                std::ptr::write_bytes(dst.add(extradata.len()), 0, PADDING);
+                let _ = try_set_prop(
+                    decoder,
+                    "ExtraData",
+                    AMFVariantStruct::from_interface(ebuf as *mut c_void),
+                );
+            }
+        }
+        let _ = ((*(*ebuf).pVtbl).Release)(ebuf);
+    }
+
+    unsafe fn init_component_with_dims(
+        context: *mut AMFContext,
+        dec: *mut AMFComponent,
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        extradata: &[u8],
+    ) -> Result<(u32, u32), String> {
+        Self::attach_extradata(context, dec, extradata);
+        // Pass exact unpadded stream dimensions first (matching FFmpeg `amfdec.c:199` and AMD
+        // `BitStreamParserH265.cpp`: e.g. `1600x1080` rather than CTU-padded `1600x1088`), so AMF's
+        // internal `CurrentSize` matches the SPS conformance window without firing a spurious
+        // `AMF_RESOLUTION_CHANGED (26)` on every non-multiple-of-32 height! Fall back to 32/16
+        // alignment only if a legacy driver rejects unaligned `Init`.
+        let rc = ((*(*dec).pVtbl).Init)(dec, AMF_SURFACE_NV12, width as i32, height as i32);
+        if rc == AMF_OK {
+            return Ok((width, height));
+        }
+        let (aligned_w, aligned_h) = Self::align_coded_dims(codec, width, height);
+        if (aligned_w, aligned_h) != (width, height) {
+            let rc2 = ((*(*dec).pVtbl).Init)(
+                dec,
+                AMF_SURFACE_NV12,
+                aligned_w as i32,
+                aligned_h as i32,
+            );
+            if rc2 == AMF_OK {
+                return Ok((aligned_w, aligned_h));
+            }
+        }
+        Err(format!(
+            "AMF {} decoder Init({width}x{height}) failed: {rc}",
+            codec.label()
+        ))
     }
 
     unsafe fn recreate_and_init(&mut self, width: u32, height: u32) -> Result<(), String> {
@@ -1182,22 +1265,23 @@ impl AmfDecoder {
         self.staging_nv12 = None;
         self.frames_decoded = 0;
         let dec = Self::create_configured_component(self.context, self.codec)?;
-        let rc = ((*(*dec).pVtbl).Init)(
+        let actual_dims = match Self::init_component_with_dims(
+            self.context,
             dec,
-            AMF_SURFACE_NV12,
-            width as i32,
-            height as i32,
-        );
-        if rc != AMF_OK {
-            let _ = ((*(*dec).pVtbl).Terminate)(dec);
-            let _ = ((*(*dec).pVtbl).Release)(dec);
-            return Err(format!(
-                "AMF {} decoder recreate Init({width}x{height}) failed: {rc}",
-                self.codec.label()
-            ));
-        }
+            self.codec,
+            width,
+            height,
+            &self.cached_extradata,
+        ) {
+            Ok(dims) => dims,
+            Err(err) => {
+                let _ = ((*(*dec).pVtbl).Terminate)(dec);
+                let _ = ((*(*dec).pVtbl).Release)(dec);
+                return Err(err);
+            }
+        };
         self.decoder = dec;
-        self.initialized_dims = (width, height);
+        self.initialized_dims = actual_dims;
         Ok(())
     }
 
@@ -1206,10 +1290,12 @@ impl AmfDecoder {
         align_coded_decode_dims(matches!(codec, VideoCodec::Hevc), width, height)
     }
 
-    unsafe fn query_reported_coded_dims(&self, width: u32, height: u32) -> (u32, u32) {
-        let (mut cw, mut ch) = Self::align_coded_dims(self.codec, width, height);
+    /// Queries AMF's read-only `"CurrentSize"` (`AMF_VIDEO_DECODER_CURRENT_SIZE` in `AMF_Video_Decode_API.md`
+    /// Table 3 & FFmpeg `amfdec.c:630`) verbatim WITHOUT `align32` rounding so `ReInit(cw, ch)` sets
+    /// the exact SPS conformance size (e.g. `1600x1080`) instead of looping on `1600x1088`.
+    unsafe fn query_reported_current_dims(&self, width: u32, height: u32) -> (u32, u32) {
         if !self.decoder.is_null() {
-            for prop in ["Resolution", "FrameSize"] {
+            for prop in ["CurrentSize", "AllocSize"] {
                 let key = wide_z(prop);
                 let mut var = AMFVariantStruct::zeroed();
                 if ((*(*self.decoder).pVtbl).GetProperty)(self.decoder, key.as_ptr(), &mut var)
@@ -1219,44 +1305,104 @@ impl AmfDecoder {
                     let pw = var.value.size_val.width;
                     let ph = var.value.size_val.height;
                     if pw >= 2 && ph >= 2 {
-                        let (aw, ah) = Self::align_coded_dims(self.codec, pw as u32, ph as u32);
-                        cw = cw.max(aw);
-                        ch = ch.max(ah);
+                        return (pw as u32, ph as u32);
                     }
                 }
             }
         }
-        (cw, ch)
+        (width.max(2), height.max(2))
+    }
+
+    /// Re-initializes the existing `AMFComponent` IN PLACE via `ReInit(width, height)` (FFmpeg 8.1
+    /// `amfdec.c:637`), preserving the decoder's parsed SPS state across `AMF_RESOLUTION_CHANGED`
+    /// and dynamic viewport resizes; falls back to full component recreation only if `ReInit` fails.
+    unsafe fn reinit_in_place_or_recreate(&mut self, width: u32, height: u32) -> Result<(), String> {
+        if !self.decoder.is_null() {
+            Self::attach_extradata(self.context, self.decoder, &self.cached_extradata);
+            let rc = ((*(*self.decoder).pVtbl).ReInit)(self.decoder, width as i32, height as i32);
+            if rc == AMF_OK {
+                self.initialized_dims = (width, height);
+                self.staging_nv12 = None;
+                return Ok(());
+            }
+        }
+        self.recreate_and_init(width, height)
+    }
+
+    unsafe fn handle_resolution_change(
+        &mut self,
+        req_w: u32,
+        req_h: u32,
+        bt709: bool,
+        latest: &mut Option<DecodedYuvPlanes>,
+        recycle_slot: &mut Option<DecodedYuvPlanes>,
+    ) -> Result<(), String> {
+        if !self.decoder.is_null() {
+            let _ = ((*(*self.decoder).pVtbl).Drain)(self.decoder);
+            for _ in 0..16 {
+                let mut out_data: *mut AMFData = std::ptr::null_mut();
+                let drc = ((*(*self.decoder).pVtbl).QueryOutput)(self.decoder, &mut out_data);
+                if drc == AMF_OK && !out_data.is_null() {
+                    let reuse = latest.take().or_else(|| recycle_slot.take());
+                    if let Ok(Some(planes)) =
+                        self.drain_one_surface(out_data, req_w, req_h, bt709, reuse)
+                    {
+                        *latest = Some(planes);
+                    }
+                    continue;
+                }
+                if !out_data.is_null() {
+                    let _ = ((*(*out_data).pVtbl).Release)(out_data);
+                }
+                if drc == AMF_EOF || drc != AMF_REPEAT {
+                    break;
+                }
+            }
+        }
+        let (cw, ch) = self.query_reported_current_dims(req_w, req_h);
+        self.reinit_in_place_or_recreate(cw, ch)?;
+        self.stream_dims = (req_w, req_h);
+        Ok(())
     }
 
     fn ensure_init(&mut self, width: u32, height: u32) -> Result<(), String> {
-        let (coded_w, coded_h) = Self::align_coded_dims(self.codec, width, height);
-        if self.initialized_dims.0 >= coded_w
-            && self.initialized_dims.1 >= coded_h
-            && self.initialized_dims.0 <= coded_w + 64
-            && self.initialized_dims.1 <= coded_h + 64
+        if self.initialized_dims != (0, 0)
+            && self.stream_dims == (width, height)
             && !self.decoder.is_null()
         {
             return Ok(());
         }
         unsafe {
             if self.initialized_dims == (0, 0) && !self.decoder.is_null() {
-                let rc = ((*(*self.decoder).pVtbl).Init)(
+                let actual_dims = Self::init_component_with_dims(
+                    self.context,
                     self.decoder,
-                    AMF_SURFACE_NV12,
-                    coded_w as i32,
-                    coded_h as i32,
-                );
-                if rc != AMF_OK {
-                    return Err(format!(
-                        "AMF {} decoder Init({coded_w}x{coded_h} for {width}x{height}) failed: {rc}",
-                        self.codec.label()
-                    ));
-                }
-                self.initialized_dims = (coded_w, coded_h);
+                    self.codec,
+                    width,
+                    height,
+                    &self.cached_extradata,
+                )?;
+                self.initialized_dims = actual_dims;
+                self.stream_dims = (width, height);
                 Ok(())
             } else {
-                self.recreate_and_init(coded_w, coded_h)
+                if !self.decoder.is_null() {
+                    let _ = ((*(*self.decoder).pVtbl).Drain)(self.decoder);
+                    for _ in 0..16 {
+                        let mut out_data: *mut AMFData = std::ptr::null_mut();
+                        let drc =
+                            ((*(*self.decoder).pVtbl).QueryOutput)(self.decoder, &mut out_data);
+                        if !out_data.is_null() {
+                            let _ = ((*(*out_data).pVtbl).Release)(out_data);
+                        }
+                        if drc == AMF_EOF || (drc != AMF_OK && drc != AMF_REPEAT) {
+                            break;
+                        }
+                    }
+                }
+                self.reinit_in_place_or_recreate(width, height)?;
+                self.stream_dims = (width, height);
+                Ok(())
             }
         }
     }
@@ -1435,7 +1581,13 @@ impl AmfDecoder {
             return Ok(Some(planes));
         }
 
-        // Fallback path: host memory conversion (safe because `SurfaceCopy = true` detached DPB).
+        // Never invoke in-place `Convert(AMF_MEMORY_HOST)` on a live DX11 DPB surface when
+        // `SurfaceCopy = false` (mutating DPB memory type in place can corrupt reference frames).
+        if ((*(*surf).pVtbl).GetMemoryType)(surf) == AMF_MEMORY_DX11 {
+            let _ = ((*(*surf).pVtbl).Release)(surf);
+            return Err("AMF DX11 surface staging readback failed".into());
+        }
+
         let conv_rc = ((*(*surf).pVtbl).Convert)(surf, AMF_MEMORY_HOST);
         if conv_rc != AMF_OK {
             let _ = ((*(*surf).pVtbl).Release)(surf);
@@ -1590,7 +1742,13 @@ impl AmfDecoder {
         if annexb.is_empty() {
             return Ok(None);
         }
-        self.ensure_init(width.max(2), height.max(2))?;
+        let req_w = width.max(2);
+        let req_h = height.max(2);
+        let extracted = extract_annexb_extradata(annexb, self.codec);
+        if !extracted.is_empty() {
+            self.cached_extradata = extracted;
+        }
+        self.ensure_init(req_w, req_h)?;
 
         unsafe {
             let mut buf = self.alloc_padded_input_buffer(annexb)?;
@@ -1628,19 +1786,24 @@ impl AmfDecoder {
                     if qrc == AMF_OK && !out_data.is_null() {
                         let reuse = latest.take().or_else(|| recycle_slot.take());
                         if let Some(planes) =
-                            self.drain_one_surface(out_data, width, height, bt709, reuse)?
+                            self.drain_one_surface(out_data, req_w, req_h, bt709, reuse)?
                         {
                             latest = Some(planes);
                         }
                         continue;
                     }
                     if (qrc == AMF_RESOLUTION_CHANGED || qrc == AMF_RESOLUTION_UPDATED)
-                        && reinit_count < 2
+                        && reinit_count < 3
                     {
                         reinit_count += 1;
-                        let (cw, ch) = self.query_reported_coded_dims(width, height);
                         let _ = ((*(*buf).pVtbl).Release)(buf);
-                        self.recreate_and_init(cw, ch)?;
+                        self.handle_resolution_change(
+                            req_w,
+                            req_h,
+                            bt709,
+                            &mut latest,
+                            &mut recycle_slot,
+                        )?;
                         buf = self.alloc_padded_input_buffer(annexb)?;
                         pending_null_repeat = false;
                         continue;
@@ -1649,13 +1812,18 @@ impl AmfDecoder {
                     continue;
                 }
                 if (rc == AMF_RESOLUTION_CHANGED || rc == AMF_RESOLUTION_UPDATED)
-                    && reinit_count < 2
+                    && reinit_count < 3
                     && Instant::now() < submit_deadline
                 {
                     reinit_count += 1;
-                    let (cw, ch) = self.query_reported_coded_dims(width, height);
                     let _ = ((*(*buf).pVtbl).Release)(buf);
-                    self.recreate_and_init(cw, ch)?;
+                    self.handle_resolution_change(
+                        req_w,
+                        req_h,
+                        bt709,
+                        &mut latest,
+                        &mut recycle_slot,
+                    )?;
                     buf = self.alloc_padded_input_buffer(annexb)?;
                     pending_null_repeat = false;
                     continue;
@@ -1673,25 +1841,39 @@ impl AmfDecoder {
                 if rc == AMF_OK && !out_data.is_null() {
                     let reuse = latest.take().or_else(|| recycle_slot.take());
                     if let Some(planes) =
-                        self.drain_one_surface(out_data, width, height, bt709, reuse)?
+                        self.drain_one_surface(out_data, req_w, req_h, bt709, reuse)?
                     {
                         latest = Some(planes);
                     }
                     continue;
                 }
                 if (rc == AMF_RESOLUTION_CHANGED || rc == AMF_RESOLUTION_UPDATED)
-                    && reinit_count < 2
+                    && reinit_count < 3
                     && Instant::now() < deadline
                 {
                     reinit_count += 1;
-                    let (cw, ch) = self.query_reported_coded_dims(width, height);
-                    self.recreate_and_init(cw, ch)?;
+                    self.handle_resolution_change(
+                        req_w,
+                        req_h,
+                        bt709,
+                        &mut latest,
+                        &mut recycle_slot,
+                    )?;
                     let retry_buf = self.alloc_padded_input_buffer(annexb)?;
-                    let _ = ((*(*self.decoder).pVtbl).SubmitInput)(
+                    let sub_rc = ((*(*self.decoder).pVtbl).SubmitInput)(
                         self.decoder,
                         retry_buf as *mut AMFData,
                     );
                     let _ = ((*(*retry_buf).pVtbl).Release)(retry_buf);
+                    if sub_rc != AMF_OK
+                        && sub_rc != AMF_NEED_MORE_INPUT
+                        && sub_rc != AMF_REPEAT
+                    {
+                        return Err(format!(
+                            "AMF {} decoder SubmitInput after ReInit failed: {sub_rc}",
+                            self.codec.label()
+                        ));
+                    }
                     continue;
                 }
                 // AMD UVD/VCN `QueryOutput` returns `AMF_OK (0)` with `out_data == null` (in
@@ -1709,6 +1891,16 @@ impl AmfDecoder {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                     continue;
+                }
+                if rc != AMF_OK
+                    && rc != AMF_REPEAT
+                    && rc != AMF_NEED_MORE_INPUT
+                    && rc != AMF_EOF
+                {
+                    return Err(format!(
+                        "AMF {} decoder QueryOutput failed: {rc}",
+                        self.codec.label()
+                    ));
                 }
                 return Ok(latest);
             }
@@ -1735,7 +1927,7 @@ fn is_annexb_keyframe(data: &[u8], codec: VideoCodec) -> bool {
         if let Some(&hdr) = data.get(i + code_len) {
             let is_idr = match codec {
                 VideoCodec::H264 => (hdr & 0x1F) == 5,
-                VideoCodec::Hevc => matches!((hdr >> 1) & 0x3F, 19 | 20 | 21),
+                VideoCodec::Hevc => matches!((hdr >> 1) & 0x3F, 16..=21),
             };
             if is_idr {
                 return true;
@@ -1744,4 +1936,90 @@ fn is_annexb_keyframe(data: &[u8], codec: VideoCodec) -> bool {
         i += code_len + 1;
     }
     false
+}
+
+/// Extracts Annex-B parameter-set NAL units (`VPS(32)+SPS(33)+PPS(34)` for HEVC, `SPS(7)+PPS(8)`
+/// for H.264) preserving their start codes for `AMF_VIDEO_DECODER_EXTRADATA` (`BitStreamParserH265.cpp`).
+pub(crate) fn extract_annexb_extradata(data: &[u8], codec: VideoCodec) -> Vec<u8> {
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i + 3 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                starts.push((i, i + 3));
+                i += 3;
+                continue;
+            } else if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                starts.push((i, i + 4));
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let mut out = Vec::new();
+    for (idx, &(sc_pos, hdr_pos)) in starts.iter().enumerate() {
+        let end_pos = starts
+            .get(idx + 1)
+            .map_or(data.len(), |&(next_sc, _)| next_sc);
+        if hdr_pos >= end_pos {
+            continue;
+        }
+        let hdr = data[hdr_pos];
+        let keep = match codec {
+            VideoCodec::Hevc => matches!((hdr >> 1) & 0x3F, 32 | 33 | 34),
+            VideoCodec::H264 => matches!(hdr & 0x1F, 7 | 8),
+        };
+        if keep {
+            out.extend_from_slice(&data[sc_pos..end_pos]);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_annexb_extradata_hevc_and_h264() {
+        // HEVC AU: AUD(35 -> 0x46) + VPS(32 -> 0x40) + SPS(33 -> 0x42) + PPS(34 -> 0x44) + IDR(19 -> 0x26)
+        let hevc_au = [
+            0, 0, 0, 1, 0x46, 0x01, 0x50, // AUD
+            0, 0, 0, 1, 0x40, 0x01, 0xAA, 0xBB, // VPS
+            0, 0, 0, 1, 0x42, 0x01, 0xCC, 0xDD, // SPS
+            0, 0, 1, 0x44, 0x01, 0xEE, // PPS (3-byte start code)
+            0, 0, 0, 1, 0x26, 0x01, 0x99, 0x88, // IDR_W_RADL
+        ];
+        let hevc_extra = extract_annexb_extradata(&hevc_au, VideoCodec::Hevc);
+        assert_eq!(
+            hevc_extra,
+            vec![
+                0, 0, 0, 1, 0x40, 0x01, 0xAA, 0xBB,
+                0, 0, 0, 1, 0x42, 0x01, 0xCC, 0xDD,
+                0, 0, 1, 0x44, 0x01, 0xEE,
+            ]
+        );
+        assert!(is_annexb_keyframe(&hevc_au, VideoCodec::Hevc));
+
+        // H.264 AU: AUD(9) + SPS(7 -> 0x67) + PPS(8 -> 0x68) + IDR(5 -> 0x65)
+        let h264_au = [
+            0, 0, 0, 1, 0x09, 0x10,
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x33,
+            0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80,
+            0, 0, 0, 1, 0x65, 0x88, 0x84,
+        ];
+        let h264_extra = extract_annexb_extradata(&h264_au, VideoCodec::H264);
+        assert_eq!(
+            h264_extra,
+            vec![
+                0, 0, 0, 1, 0x67, 0x64, 0x00, 0x33,
+                0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80,
+            ]
+        );
+
+        // Inter P-frame without parameter sets -> empty extradata
+        let p_au = [0, 0, 0, 1, 0x02, 0x01, 0x77, 0x66];
+        assert!(extract_annexb_extradata(&p_au, VideoCodec::Hevc).is_empty());
+    }
 }

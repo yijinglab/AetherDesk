@@ -130,6 +130,7 @@ pub struct HwDecodeSlotTracker {
     hard_idr_errors: u8,
     on_secondary_backend: bool,
     tried_backends_mask: u8,
+    active_backend_bit: u8,
 }
 
 impl HwDecodeSlotTracker {
@@ -173,6 +174,7 @@ impl HwDecodeSlotTracker {
 
     pub fn record_backend_opened(&mut self, bit: u8) {
         self.tried_backends_mask |= bit;
+        self.active_backend_bit = bit;
     }
 
     pub fn tried_backends_mask(&self) -> u8 {
@@ -192,6 +194,23 @@ impl HwDecodeSlotTracker {
 
     pub fn note_backend_failover(&mut self, bit: u8) {
         self.tried_backends_mask |= bit;
+        self.active_backend_bit = bit;
+        self.emitted_any = false;
+        self.empty_streak = 0;
+        self.empty_keyframes = 0;
+    }
+
+    /// Prepares a clean destroy-and-reopen cycle on single-GPU systems (e.g. AMD RX 480 / Ryzen APU
+    /// without paid Microsoft Store HEVC MFT, or single Intel/NVIDIA GPU) where no untried
+    /// secondary HEVC hardware backend exists: clears `active_backend_bit` from `tried_backends_mask`
+    /// and resets warm-up counters while preserving `hard_idr_errors`, so the recovery IDR creates
+    /// a fresh hardware decoder session instead of feeding a wedged instance.
+    pub fn prepare_clean_primary_reopen(&mut self) {
+        if self.active_backend_bit != 0 {
+            self.tried_backends_mask &= !self.active_backend_bit;
+        } else {
+            self.tried_backends_mask = 0;
+        }
         self.emitted_any = false;
         self.empty_streak = 0;
         self.empty_keyframes = 0;
@@ -203,7 +222,8 @@ impl HwDecodeSlotTracker {
         self.empty_streak = 0;
         if counts_toward_tier_retire {
             self.hard_idr_errors = self.hard_idr_errors.saturating_add(1);
-            self.hard_idr_errors >= 2
+            let retire_threshold = if self.on_secondary_backend { 2 } else { 3 };
+            self.hard_idr_errors >= retire_threshold
         } else {
             false
         }
@@ -759,5 +779,31 @@ mod tests {
         host.on_device_rebuilt(true, false);
         assert!(!host.is_permanently_unavailable());
         assert_eq!(host.permanent_tier_floor(false, true, true, false), None);
+    }
+
+    #[test]
+    fn test_single_gpu_primary_clean_reopen_self_heals_transient_stall() {
+        let mut tracker = HwDecodeSlotTracker::default();
+        tracker.record_backend_opened(0b0010); // e.g. DEC_BIT_AMF on single-GPU AMD PC
+        assert_eq!(tracker.tried_backends_mask(), 0b0010);
+
+        // Fault #1: does NOT retire HEVC; `prepare_clean_primary_reopen` unmasks bit 0b0010 so
+        // `ScreenDecoder` drops the wedged instance and reopens a fresh hardware decoder on recovery IDR!
+        assert!(!tracker.on_hard_fault(true));
+        tracker.prepare_clean_primary_reopen();
+        assert_eq!(tracker.tried_backends_mask(), 0);
+
+        // Reopened fresh AMF decoder emits recovery IDR -> `hard_idr_errors` resets to 0!
+        tracker.record_backend_opened(0b0010);
+        tracker.on_frame_emitted();
+
+        // Later isolated glitches still require 3 consecutive unrecovered hard faults to retire HEVC.
+        assert!(!tracker.on_hard_fault(true));
+        tracker.prepare_clean_primary_reopen();
+        tracker.record_backend_opened(0b0010);
+        assert!(!tracker.on_hard_fault(true));
+        tracker.prepare_clean_primary_reopen();
+        tracker.record_backend_opened(0b0010);
+        assert!(tracker.on_hard_fault(true));
     }
 }

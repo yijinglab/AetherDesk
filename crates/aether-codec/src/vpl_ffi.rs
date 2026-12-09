@@ -96,6 +96,13 @@ pub const MFX_CODINGOPTION_UNKNOWN: u16 = 0x0000;
 pub const MFX_CODINGOPTION_ON: u16 = 0x0010;
 pub const MFX_CODINGOPTION_OFF: u16 = 0x0020;
 
+// GopOptFlag & mfxExtCodingOption3::PRefType (`mfxstructures.h`)
+pub const MFX_GOP_CLOSED: u16 = 0x0001;
+pub const MFX_GOP_STRICT: u16 = 0x0002;
+pub const MFX_P_REF_DEFAULT: u16 = 0;
+pub const MFX_P_REF_SIMPLE: u16 = 1;
+pub const MFX_P_REF_PYRAMID: u16 = 2;
+
 // FrameType & Bitstream flags
 pub const MFX_FRAMETYPE_I: u16 = 0x0001;
 pub const MFX_FRAMETYPE_P: u16 = 0x0002;
@@ -481,6 +488,15 @@ impl Default for mfxExtCodingOption3 {
 }
 
 impl mfxExtCodingOption3 {
+    #[inline]
+    pub fn set_p_ref_type(&mut self, val: u16) {
+        // offsetof(mfxExtCodingOption3, PRefType) == 58 -> (58 - 8) / 2 = 25.
+        // Setting `MFX_P_REF_SIMPLE (1)` disables Intel HEVC VDENC's default P-Pyramid so the
+        // emitted HEVC SPS sets `sps_max_num_reorder_pics = 0` & minimal DPB buffering for
+        // cross-vendor zero-latency AMD AMF / NVIDIA NVDEC / DXVA hardware decoders.
+        self.words[25] = val;
+    }
+
     #[inline]
     pub fn set_gpb(&mut self, val: u16) {
         // offsetof(mfxExtCodingOption3, GPB) == 66 -> (66 - 8) / 2 = 29

@@ -1071,6 +1071,19 @@ impl ScreenEncoder {
         }
     }
 
+    /// True when the active hardware encoder is Intel oneVPL / MediaSDK (`VplEncoder`), allowing
+    /// `presenter` Auto-Bitrate to apply single-pipe Intel iGPU PAK CABAC sweet-spot ceilings.
+    pub fn is_intel_vpl(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            matches!(self.hw, Some(HwEncoder::Vpl(_)))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
     /// Reports the [`CodecTier`] used on the most recent encoded frame (`None` while in YUV444
     /// lossless mode or before frame #1).
     pub fn active_codec_tier(&self) -> Option<CodecTier> {
@@ -1365,7 +1378,8 @@ impl ScreenEncoder {
             && self.active_codec == used_codec
         {
             let fps_changed = self.h264_fps.min(60) != self.target_fps.min(60);
-            if fps_changed || self.significant_bitrate_shift() {
+            let is_vpl = matches!(self.hw, Some(HwEncoder::Vpl(_)));
+            if self.significant_bitrate_shift() || (fps_changed && !is_vpl) {
                 let target_br = self.target_bitrate_kbps;
                 let target_fps = self.target_fps;
                 if let Some(hw) = self.hw.as_mut() {
@@ -2978,7 +2992,18 @@ impl ScreenDecoder {
             }
         }
 
-        tracing::warn!("Hardware {} decode fault ({failure_err}); requesting recovery IDR", codec.label());
+        if is_keyframe || is_stall {
+            // No untried secondary GPU decoder remained on this machine (e.g. single-GPU AMD AMF,
+            // Intel oneVPL, or NVIDIA NVDEC PC without paid MS Store HEVC MFT): destroy the wedged
+            // hardware decoder instance now so the incoming recovery IDR opens a clean D3D11 +
+            // hardware decoder context from scratch (`瞬态自愈保硬编`)!
+            *slot = None;
+            tracker.prepare_clean_primary_reopen();
+        }
+        tracing::warn!(
+            "Hardware {} decode fault ({failure_err}); resetting decoder slot and requesting recovery IDR",
+            codec.label()
+        );
         Some(Err(CodecError::NeedKeyframe))
     }
 }

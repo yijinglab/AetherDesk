@@ -1841,8 +1841,8 @@ pub async fn serve_authenticated_peer(
             let mut host_dump = aether_codec::dump::BitstreamDump::from_env("host");
             let mut host_pipeline_ewma_us: u32 = 0;
             let mut udp_fp_was_active = false;
-            let mut hw_slow_4k_latched = false;
-            let mut hw_slow_2k_latched = false;
+            let mut hw_fps_cap: u8 = 60;
+            let mut last_hw_fps_step_at = Instant::now();
             let mut held_async_encoded: Option<aether_codec::EncodedVideoFrame> = None;
             let mut last_encoded_epoch: u32 = 1;
 
@@ -1894,43 +1894,95 @@ pub async fn serve_authenticated_peer(
 
             while !stop_enc.load(Ordering::Relaxed) && conn_enc.close_reason().is_none() {
                 let state_snap = *shared_cfg.lock();
-                hud_target_kbps.store(state_snap.decision.target_bitrate_kbps, Ordering::Relaxed);
-                hud_queue_ms.store(state_snap.ack_queue_us / 1000, Ordering::Relaxed);
-                if encode_latency_ewma_us > 24_000 {
-                    hw_slow_4k_latched = true;
-                } else if encode_latency_ewma_us > 0 && encode_latency_ewma_us < 16_500 {
-                    hw_slow_4k_latched = false;
-                }
-                if encode_latency_ewma_us > 26_000 {
-                    hw_slow_2k_latched = true;
-                } else if encode_latency_ewma_us > 0 && encode_latency_ewma_us < 17_000 {
-                    hw_slow_2k_latched = false;
-                }
-                let active_enc_w = {
-                    let (ew, _) = encoder.encoded_dims();
-                    if ew > 0 {
-                        ew
+                let (active_enc_w, active_enc_h) = {
+                    let (ew, eh) = encoder.encoded_dims();
+                    if ew > 0 && eh > 0 {
+                        (ew, eh)
                     } else {
-                        init_w.min(state_snap.max_output.0)
+                        (
+                            init_w.min(state_snap.max_output.0),
+                            init_h.min(state_snap.max_output.1),
+                        )
                     }
                 };
+                // Single-pipe Intel UHD / Iris Xe PAK CABAC throughput scales inversely with output
+                // bitstream bitrate (`100 Mbps` at 2880x1920 stalled PAK at 33-53 ms/frame, whereas
+                // `<= 28-36 Mbps` finishes in ~9-14 ms with visually lossless screen text!). Apply a
+                // resolution-aware Auto-Bitrate sweet-spot ceiling only when `auto_bitrate` is active
+                // on Intel oneVPL, leaving manual bitrates and discrete NVIDIA/AMD GPUs uncapped.
+                let effective_target_kbps = if state_snap.auto_bitrate
+                    && !state_snap.yuv444
+                    && encoder.is_intel_vpl()
+                {
+                    let px = u64::from(active_enc_w) * u64::from(active_enc_h);
+                    let want_hevc_now = state_snap.hevc && !state_snap.force_openh264;
+                    let vpl_cap = if px <= 1920 * 1200 {
+                        if want_hevc_now { 20_000 } else { 28_000 }
+                    } else if px <= 2880 * 1920 {
+                        if want_hevc_now { 28_000 } else { 36_000 }
+                    } else if want_hevc_now {
+                        36_000
+                    } else {
+                        45_000
+                    };
+                    state_snap.decision.target_bitrate_kbps.min(vpl_cap)
+                } else {
+                    state_snap.decision.target_bitrate_kbps
+                };
+                hud_target_kbps.store(effective_target_kbps, Ordering::Relaxed);
+                hud_queue_ms.store(state_snap.ack_queue_us / 1000, Ordering::Relaxed);
+
+                // Schmitt-trigger 3-step hardware FPS governor (`60 <-> 45 <-> 30`) with wide
+                // hysteresis deadbands (`16.5..25.5 ms`, `24.5..35.0 ms`) and 1.5 s recovery dwell
+                // so `effective_fps` never oscillates (`30 <-> 45 fps` every 50 ms).
+                let step_elapsed = last_hw_fps_step_at.elapsed();
+                let slow_45_enter_us = if active_enc_w >= 3200 { 24_500 } else { 26_500 };
+                match hw_fps_cap {
+                    60 => {
+                        if encode_latency_ewma_us > 35_000
+                            && step_elapsed >= Duration::from_millis(400)
+                        {
+                            hw_fps_cap = 30;
+                            last_hw_fps_step_at = Instant::now();
+                        } else if encode_latency_ewma_us > slow_45_enter_us
+                            && step_elapsed >= Duration::from_millis(400)
+                        {
+                            hw_fps_cap = 45;
+                            last_hw_fps_step_at = Instant::now();
+                        }
+                    }
+                    45 => {
+                        if encode_latency_ewma_us > 35_000
+                            && step_elapsed >= Duration::from_millis(400)
+                        {
+                            hw_fps_cap = 30;
+                            last_hw_fps_step_at = Instant::now();
+                        } else if encode_latency_ewma_us > 0
+                            && encode_latency_ewma_us < 16_500
+                            && step_elapsed >= Duration::from_millis(1_500)
+                        {
+                            hw_fps_cap = 60;
+                            last_hw_fps_step_at = Instant::now();
+                        }
+                    }
+                    _ => {
+                        if encode_latency_ewma_us > 0
+                            && encode_latency_ewma_us < 24_500
+                            && step_elapsed >= Duration::from_millis(1_500)
+                        {
+                            hw_fps_cap = 45;
+                            last_hw_fps_step_at = Instant::now();
+                        }
+                    }
+                }
                 let is_relay_tier = matches!(
                     state_snap.active_tier,
                     NetworkTier::Tier4XdpRelay | NetworkTier::Tier5PublicRelay
                 );
-                // Smooth hardware-load FPS adaptation: step gracefully to 45 FPS when steady-state
-                // P-frame GPU encode EWMA exceeds 24-26 ms (and 30 FPS only above 33 ms), keeping
-                // window dragging fluid on Intel UHD Graphics at 2880x1920 instead of slamming to 30 FPS!
                 let effective_fps = if !state_snap.auto_fps {
                     state_snap.decision.max_fps
-                } else if encode_latency_ewma_us > 33_000 {
-                    state_snap.decision.max_fps.min(30)
-                } else if (active_enc_w >= 3200 && hw_slow_4k_latched)
-                    || (active_enc_w < 3200 && hw_slow_2k_latched)
-                {
-                    state_snap.decision.max_fps.min(45)
                 } else {
-                    state_snap.decision.max_fps
+                    state_snap.decision.max_fps.min(hw_fps_cap)
                 };
                 let min_interval = Duration::from_micros(
                     1_000_000 / u64::from(effective_fps.max(15)),
@@ -2082,7 +2134,7 @@ pub async fn serve_authenticated_peer(
                         .saturating_sub(conn_enc.datagram_send_buffer_space())
                 };
                 let base_budget = aether_media::send_queue_budget_bytes(
-                    state_snap.decision.target_bitrate_kbps,
+                    effective_target_kbps,
                     effective_fps,
                 );
                 let res_burst_floor = if active_enc_w >= 3200 {
@@ -2343,8 +2395,16 @@ pub async fn serve_authenticated_peer(
                     let qp_cap_released = state_snap.decision.release_qp_cap
                         || qp_cap_released_until.is_some_and(|until| Instant::now() < until);
                     encoder.set_qp_cap_released(qp_cap_released);
+                    let capped_bitrate_kbps = if state_snap.auto_bitrate
+                        && !yuv444
+                        && encoder.is_intel_vpl()
+                    {
+                        bitrate_kbps.min(effective_target_kbps)
+                    } else {
+                        bitrate_kbps
+                    };
                     encoder.set_fps(effective_fps);
-                    encoder.update_abr(bitrate_kbps, yuv444);
+                    encoder.update_abr(capped_bitrate_kbps, yuv444);
                     // Strictly lock native / user-selected `max_output` resolution across BOTH
                     // `OfficeSharp` and `FluidMotion`: weak networks adapt bitrate (and FPS in
                     // `OfficeSharp`) without ever downscaling or thrashing encoder resolution.

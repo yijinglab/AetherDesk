@@ -44,6 +44,7 @@ pub const AMF_VARIANT_BOOL: AMF_VARIANT_TYPE = 1;
 pub const AMF_VARIANT_INT64: AMF_VARIANT_TYPE = 2;
 pub const AMF_VARIANT_SIZE: AMF_VARIANT_TYPE = 5;
 pub const AMF_VARIANT_RATE: AMF_VARIANT_TYPE = 7;
+pub const AMF_VARIANT_INTERFACE: AMF_VARIANT_TYPE = 12;
 
 /// Official `amf::AMFGuid` (`Interface.h`), binary-compatible with Win32 `GUID`.
 #[repr(C)]
@@ -94,6 +95,7 @@ pub union AMFVariantValue {
     pub int64_val: i64,
     pub size_val: AMFSize,
     pub rate_val: AMFRate,
+    pub ptr_val: *mut c_void,
     pub _pad: [u8; 16],
 }
 
@@ -145,6 +147,15 @@ impl AMFVariantStruct {
             value: AMFVariantValue { _pad: [0; 16] },
         };
         s.value.rate_val = AMFRate { num, den };
+        s
+    }
+
+    pub fn from_interface(ptr: *mut c_void) -> Self {
+        let mut s = Self {
+            r#type: AMF_VARIANT_INTERFACE,
+            value: AMFVariantValue { _pad: [0; 16] },
+        };
+        s.value.ptr_val = ptr;
         s
     }
 }

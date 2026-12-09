@@ -333,19 +333,36 @@ unsafe extern "C" fn ffi_d3d11_free(
     MFX_ERR_NONE
 }
 
-fn fill_rate_control_kbps(
+/// Fixed-multiplier BRC configuration (`BRCParamMultiplier = 4`, covering `4 kbps .. 262 Mbps`
+/// without ever shifting `BRCParamMultiplier` during live `MFXVideoENCODE_Reset`).
+///
+/// Per Intel oneVPL `MFXVideoENCODE_Reset` specification, `MFX_ERR_INCOMPATIBLE_VIDEO_PARAM (-14)`
+/// is returned whenever `Reset` requires allocating a larger CPB bitstream buffer than `Init`
+/// (`BufferSizeInKB * BRCParamMultiplier` > initial CPB) or changes `BRCParamMultiplier`.
+/// Pre-sizing `BufferSizeInKB` to at least `8_192 KB` (`2048 * 4`) at `Init` and clamping live
+/// `Reset` to `<= max_vbv_kb` eliminates `sts=-14` rejections across `1.5 .. 185 Mbps` ABR ramps.
+fn fill_rate_control_kbps_fixed_mult(
     info: &mut mfxInfoMFX,
     target_kbps: u32,
     peak_kbps: u32,
     vbv_kb: u32,
+    fixed_mult: u16,
+    max_vbv_kb: Option<u32>,
 ) {
-    let (mult, target, peak, vbv) =
-        crate::rate_plan::vpl_scaled_brc_kbps(target_kbps, peak_kbps, vbv_kb);
-    info.BRCParamMultiplier = mult;
-    info.TargetKbps = target;
-    info.MaxKbps = peak;
-    info.BufferSizeInKB = vbv;
-    info.InitialDelayInKB = (vbv / 2).max(8);
+    let mult_u32 = u32::from(fixed_mult.max(1));
+    let effective_vbv_kb = match max_vbv_kb {
+        Some(cap) => vbv_kb.min(cap.max(256)),
+        None => vbv_kb.max(8_192),
+    };
+    let div_ceil = |v: u32| -> u16 { v.div_ceil(mult_u32).clamp(1, u32::from(u16::MAX)) as u16 };
+    let target_scaled = div_ceil(target_kbps.max(mult_u32));
+    let peak_scaled = div_ceil(peak_kbps.max(target_kbps)).max(target_scaled);
+    let vbv_scaled = div_ceil(effective_vbv_kb.max(mult_u32 * 16));
+    info.BRCParamMultiplier = fixed_mult.max(1);
+    info.TargetKbps = target_scaled;
+    info.MaxKbps = peak_scaled;
+    info.BufferSizeInKB = vbv_scaled;
+    info.InitialDelayInKB = (vbv_scaled / 2).clamp(8, 1024);
 }
 
 fn scan_annexb_nals(data: &[u8]) -> Vec<(usize, usize, usize)> {
@@ -493,8 +510,6 @@ pub struct VplEncoder {
     surf_h: u16,
     required_bind: u32,
     codec: VideoCodec,
-    low_power: u16,
-    target_usage: u16,
     ext_tier: u8,
     base_params: mfxVideoParam,
     cached_headers: Vec<u8>,
@@ -504,6 +519,9 @@ pub struct VplEncoder {
     qp_cap_released: bool,
     sharpness_boost: bool,
     idr_boost: u32,
+    init_brc_mult: u16,
+    init_max_vbv_kb: u32,
+    live_reset_unsupported: bool,
     applied_kbps: u32,
     applied_fps: u32,
     last_rate_update: Instant,
@@ -646,6 +664,30 @@ impl VplEncoder {
 
                 let init_sts = (lib.MFXVideoENCODE_Init)(session, &mut par);
                 if init_sts >= MFX_ERR_NONE {
+                    // Capture canonical driver-normalized post-`Init` parameters (`CodecLevel`,
+                    // `NumThread`, `BufferSizeInKB`, `BRCParamMultiplier`, `FrameInfo`, `AllocId`)
+                    // via `MFXVideoENCODE_GetVideoParam` (FFmpeg `qsvenc.c:1128`) so subsequent
+                    // `MFXVideoENCODE_Reset` mutates the exact state accepted by Intel hardware.
+                    let mut queried = par;
+                    let mut q_co1 = co1;
+                    let mut q_co2 = co2;
+                    let mut q_co3 = co3;
+                    let mut q_exts = Self::collect_ext_ptrs(
+                        codec,
+                        ext_tier,
+                        &mut q_co1,
+                        &mut q_co2,
+                        &mut q_co3,
+                    );
+                    queried.ExtParam = if q_exts.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        q_exts.as_mut_ptr()
+                    };
+                    queried.NumExtParam = q_exts.len() as u16;
+                    if (lib.MFXVideoENCODE_GetVideoParam)(session, &mut queried) >= MFX_ERR_NONE {
+                        par = queried;
+                    }
                     par.ExtParam = std::ptr::null_mut();
                     par.NumExtParam = 0;
                     chosen = Some((par, lp, tu, ext_tier, req_w, req_h, req_bind));
@@ -654,7 +696,7 @@ impl VplEncoder {
                 last_init_sts = init_sts;
             }
 
-            let Some((base_params, low_power, target_usage, ext_tier, surf_w, surf_h, required_bind)) =
+            let Some((base_params, low_power, _target_usage, ext_tier, surf_w, surf_h, required_bind)) =
                 chosen
             else {
                 let _ = (lib.MFXClose)(session);
@@ -680,7 +722,11 @@ impl VplEncoder {
                 codec.label()
             );
 
-            let cached_headers = Self::query_stream_headers(&lib, session, codec);
+            let init_brc_mult = base_params.u.mfx.BRCParamMultiplier.max(1);
+            let init_max_vbv_kb = u32::from(base_params.u.mfx.BufferSizeInKB.max(64))
+                .saturating_mul(u32::from(init_brc_mult));
+            let cached_headers =
+                Self::query_stream_headers(&lib, session, codec, &base_params);
             let bs_cap = ((width as usize) * (height as usize) * 3 / 2).clamp(2 * 1024 * 1024, 16 * 1024 * 1024);
 
             Ok(Self {
@@ -701,8 +747,6 @@ impl VplEncoder {
                 surf_h,
                 required_bind,
                 codec,
-                low_power,
-                target_usage,
                 ext_tier,
                 base_params,
                 cached_headers,
@@ -712,6 +756,9 @@ impl VplEncoder {
                 qp_cap_released: false,
                 sharpness_boost: false,
                 idr_boost: 6,
+                init_brc_mult,
+                init_max_vbv_kb,
+                live_reset_unsupported: false,
                 applied_kbps: clamped_kbps,
                 applied_fps: enc_fps,
                 last_rate_update: Instant::now(),
@@ -751,17 +798,22 @@ impl VplEncoder {
     pub fn reconfigure_rate(&mut self, bitrate_kbps: u32, fps: u32) -> Result<(), String> {
         let clamped_kbps = bitrate_kbps.clamp(1_000, 185_000);
         let enc_fps = fps.clamp(15, 120);
+        self.applied_fps = enc_fps;
+        if self.live_reset_unsupported {
+            return Ok(());
+        }
         let delta = self.applied_kbps.abs_diff(clamped_kbps);
         let is_reduction = clamped_kbps < self.applied_kbps;
         let min_interval = if is_reduction {
-            Duration::from_millis(350)
+            Duration::from_millis(450)
         } else {
-            Duration::from_millis(900)
+            Duration::from_millis(1_100)
         };
-        let fps_changed = self.applied_fps != enc_fps;
-        if !fps_changed
-            && (delta * 100 < self.applied_kbps.max(1) * 15
-                || self.last_rate_update.elapsed() < min_interval)
+        // Never invoke `MFXVideoENCODE_Reset` solely on sender pacing FPS steps (`30 <-> 45 <-> 60`):
+        // Intel LowPower VDENC rejects `FrameInfo.FrameRateExtN` mutations during live `Reset` with
+        // `MFX_ERR_INCOMPATIBLE_VIDEO_PARAM (-14)`, and always enforce `min_interval` cooldown.
+        if delta * 100 < self.applied_kbps.max(1) * 18
+            || self.last_rate_update.elapsed() < min_interval
         {
             return Ok(());
         }
@@ -774,7 +826,8 @@ impl VplEncoder {
         enc_fps: u32,
         force: bool,
     ) -> Result<(), String> {
-        if !force && self.applied_kbps == clamped_kbps && self.applied_fps == enc_fps {
+        self.applied_fps = enc_fps;
+        if self.live_reset_unsupported || (!force && self.applied_kbps == clamped_kbps) {
             return Ok(());
         }
         unsafe {
@@ -785,38 +838,56 @@ impl VplEncoder {
             let mut ext_ptrs =
                 Self::collect_ext_ptrs(self.codec, self.ext_tier, &mut co1, &mut co2, &mut co3);
 
-            let mut par = Self::build_video_param(
-                self.codec,
-                self.width,
-                self.height,
-                self.surf_w,
-                self.surf_h,
+            // Mutate a copy of the canonical post-`Init` `GetVideoParam` struct (`self.base_params`),
+            // keeping `FrameInfo.FrameRateExtN`, `BRCParamMultiplier`, `CodecLevel`, `AllocId`, and
+            // maximum CPB `BufferSizeInKB` strictly within the `Init` envelope (`sts=-14` proof).
+            let mut par = self.base_params;
+            par.ExtParam = if ext_ptrs.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                ext_ptrs.as_mut_ptr()
+            };
+            par.NumExtParam = ext_ptrs.len() as u16;
+            let init_fps = par.u.mfx.FrameInfo.FrameRateExtN.max(15);
+            let peak_kbps = ((clamped_kbps.saturating_mul(13)) / 10)
+                .max(clamped_kbps)
+                .min(200_000);
+            let frame_kb = (clamped_kbps / init_fps / 8).max(16);
+            let vbv_kb =
+                (frame_kb.saturating_mul(self.idr_boost.clamp(2, 8) + 4)).clamp(256, 16_000);
+            fill_rate_control_kbps_fixed_mult(
+                &mut par.u.mfx,
                 clamped_kbps,
-                enc_fps,
-                self.low_power,
-                self.target_usage,
-                self.idr_boost,
-                &mut ext_ptrs,
+                peak_kbps,
+                vbv_kb,
+                self.init_brc_mult,
+                Some(self.init_max_vbv_kb),
             );
-            par.AllocId = self.base_params.AllocId;
 
             let sts = (self.lib.MFXVideoENCODE_Reset)(self.session, &mut par);
             if sts >= MFX_ERR_NONE {
                 par.ExtParam = std::ptr::null_mut();
                 par.NumExtParam = 0;
                 self.base_params = par;
-                let refreshed = Self::query_stream_headers(&self.lib, self.session, self.codec);
+                let refreshed =
+                    Self::query_stream_headers(&self.lib, self.session, self.codec, &self.base_params);
                 if !refreshed.is_empty() {
                     self.cached_headers = refreshed;
                 }
                 self.applied_kbps = clamped_kbps;
-                self.applied_fps = enc_fps;
                 self.last_rate_update = Instant::now();
             } else {
-                tracing::debug!(
-                    "Intel VPL live Reset({clamped_kbps} kbps @ {enc_fps} fps) skipped (sts={sts})"
-                );
                 self.last_rate_update = Instant::now();
+                if sts == MFX_ERR_INCOMPATIBLE_VIDEO_PARAM || sts == MFX_ERR_UNSUPPORTED {
+                    self.live_reset_unsupported = true;
+                    tracing::info!(
+                        "Intel VPL driver does not support live VDENC Reset (sts={sts}); locking session BRC without per-frame Reset retries"
+                    );
+                } else {
+                    tracing::debug!(
+                        "Intel VPL live Reset({clamped_kbps} kbps) skipped (sts={sts})"
+                    );
+                }
             }
         }
         Ok(())
@@ -835,6 +906,7 @@ impl VplEncoder {
         lib: &VplLibrary,
         session: mfxSession,
         codec: VideoCodec,
+        base_params: &mfxVideoParam,
     ) -> Vec<u8> {
         let mut vps_raw = [0u8; 512];
         let mut sps_raw = [0u8; 512];
@@ -856,40 +928,27 @@ impl VplEncoder {
         }
         ext_ptrs.push((&mut sps_pps as *mut mfxExtCodingOptionSPSPPS) as *mut mfxExtBuffer);
 
-        let mut par = mfxVideoParam::default();
+        let mut par = *base_params;
         par.ExtParam = ext_ptrs.as_mut_ptr();
         par.NumExtParam = ext_ptrs.len() as u16;
 
         let mut out = Vec::new();
         if (lib.MFXVideoENCODE_GetVideoParam)(session, &mut par) >= MFX_ERR_NONE {
-            if codec == VideoCodec::Hevc {
-                let vlen = (vps.VPSBufSize as usize).min(vps_raw.len());
-                if vlen > 0 {
-                    out.extend_from_slice(&wrap_annexb_if_needed(&vps_raw[..vlen]));
-                }
-            }
+            let vlen = (vps.VPSBufSize as usize).min(vps_raw.len());
             let slen = (sps_pps.SPSBufSize as usize).min(sps_raw.len());
-            if slen > 0 {
-                out.extend_from_slice(&wrap_annexb_if_needed(&sps_raw[..slen]));
-            }
             let plen = (sps_pps.PPSBufSize as usize).min(pps_raw.len());
-            if plen > 0 {
-                out.extend_from_slice(&wrap_annexb_if_needed(&pps_raw[..plen]));
-            }
-        } else if codec == VideoCodec::Hevc {
-            // Some MediaSDK 1.x drivers fill SPS+PPS only when queried without `COVP`.
-            let mut only_sps = [(&mut sps_pps as *mut mfxExtCodingOptionSPSPPS) as *mut mfxExtBuffer];
-            par.ExtParam = only_sps.as_mut_ptr();
-            par.NumExtParam = 1;
-            if (lib.MFXVideoENCODE_GetVideoParam)(session, &mut par) >= MFX_ERR_NONE {
-                let slen = (sps_pps.SPSBufSize as usize).min(sps_raw.len());
-                if slen > 0 {
+            // For HEVC, only cache out-of-band headers when VPS+SPS+PPS are all present; if a
+            // legacy driver omits VPS in `GetVideoParam`, IDR #1's in-band bitstream populates
+            // `cached_headers` cleanly without ever injecting SPS+PPS missing VPS.
+            if codec == VideoCodec::Hevc {
+                if vlen > 0 && slen > 0 && plen > 0 {
+                    out.extend_from_slice(&wrap_annexb_if_needed(&vps_raw[..vlen]));
                     out.extend_from_slice(&wrap_annexb_if_needed(&sps_raw[..slen]));
-                }
-                let plen = (sps_pps.PPSBufSize as usize).min(pps_raw.len());
-                if plen > 0 {
                     out.extend_from_slice(&wrap_annexb_if_needed(&pps_raw[..plen]));
                 }
+            } else if slen > 0 && plen > 0 {
+                out.extend_from_slice(&wrap_annexb_if_needed(&sps_raw[..slen]));
+                out.extend_from_slice(&wrap_annexb_if_needed(&pps_raw[..plen]));
             }
         }
         out
@@ -924,10 +983,12 @@ impl VplEncoder {
 
     fn build_co3(is_high_res: bool) -> mfxExtCodingOption3 {
         let mut co3 = mfxExtCodingOption3::default();
+        // Force `PRefType = MFX_P_REF_SIMPLE (1)` + `GPB = OFF` (FFmpeg `qsvenc.c:898` & Intel
+        // zero-latency HEVC guide) so Intel HEVC VDENC never enables P-Pyramid (`sps_max_num_reorder_pics = 0`,
+        // 1 reference frame), guaranteeing immediate 1-in-1-out hardware decoding across AMD AMF,
+        // NVIDIA NVDEC, Intel oneVPL, and DXVA!
+        co3.set_p_ref_type(MFX_P_REF_SIMPLE);
         co3.set_gpb(MFX_CODINGOPTION_OFF);
-        // On single-pipe Intel UHD Graphics / Alder Lake-N (N100), HuC `LowDelayBRC` triggers
-        // multi-pass PAK re-encoding at >1080p (inflating 2880x1920 encode from ~12ms to ~26-31ms).
-        // Keep strict `GPB = OFF` (0-reorder P-frames) while running single-pass VBR above 1080p.
         if !is_high_res {
             co3.set_low_delay_brc(MFX_CODINGOPTION_ON);
         }
@@ -1012,6 +1073,7 @@ impl VplEncoder {
             // MediaSDK 1.x HEVC drivers where `IdrInterval` becomes undefined).
             info.GopPicSize = 3600;
             info.GopRefDist = 1; // B-frames strictly disabled (B=0)
+            info.GopOptFlag = MFX_GOP_CLOSED | MFX_GOP_STRICT;
             // Per Intel mfxstructures.h: AVC IdrInterval=0 makes every I-frame an IDR;
             // HEVC IdrInterval=1 makes every I-frame an IDR (0 on HEVC only makes frame 0 IDR!).
             info.IdrInterval = match codec {
@@ -1020,7 +1082,7 @@ impl VplEncoder {
             };
             info.RateControlMethod = MFX_RATECONTROL_VBR;
             info.NumRefFrame = 1;
-            fill_rate_control_kbps(info, target_kbps, peak_kbps, vbv_kb);
+            fill_rate_control_kbps_fixed_mult(info, target_kbps, peak_kbps, vbv_kb, 4, None);
 
             info.FrameInfo.FourCC = MFX_FOURCC_NV12;
             info.FrameInfo.ChromaFormat = MFX_CHROMAFORMAT_YUV420;
