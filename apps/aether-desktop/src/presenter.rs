@@ -2928,11 +2928,18 @@ pub async fn serve_authenticated_peer(
 fn clamp_to_4k_aspect(width: u32, height: u32) -> (u32, u32) {
     const MAX_W: u32 = 3840;
     const MAX_H: u32 = 2160;
+    let align_ctu_h = |val: u32| -> u32 {
+        if matches!(val, 720 | 1080 | 1200 | 1440 | 1600 | 2160) {
+            val
+        } else {
+            (val & !31).max(64)
+        }
+    };
     let w = width.max(2);
     let h = height.max(2);
     if w <= MAX_W && h <= MAX_H {
         let aw = (w & !31).max(64);
-        let ah = if h == 1080 { 1080 } else { (h & !15).max(64) };
+        let ah = align_ctu_h(h);
         return (aw, ah);
     }
     let scale_w = MAX_W as f64 / w as f64;
@@ -2941,6 +2948,24 @@ fn clamp_to_4k_aspect(width: u32, height: u32) -> (u32, u32) {
     let raw_cw = (w as f64 * scale).round() as u32;
     let raw_ch = (h as f64 * scale).round() as u32;
     let cw = (raw_cw & !31).clamp(64, MAX_W);
-    let ch = if raw_ch == 1080 { 1080 } else { (raw_ch & !15).clamp(64, MAX_H) };
+    let ch = align_ctu_h(raw_ch).clamp(64, MAX_H);
     (cw, ch)
+}
+
+#[cfg(test)]
+mod clamp_aspect_tests {
+    use super::clamp_to_4k_aspect;
+
+    #[test]
+    fn test_clamp_to_4k_aspect_aligns_auto_resize_to_32px_ctu_and_keeps_standard_heights() {
+        assert_eq!(clamp_to_4k_aspect(1920, 1080), (1920, 1080));
+        assert_eq!(clamp_to_4k_aspect(1280, 720), (1280, 720));
+        assert_eq!(clamp_to_4k_aspect(2560, 1440), (2560, 1440));
+        assert_eq!(clamp_to_4k_aspect(3840, 2160), (3840, 2160));
+        // Arbitrary `Auto` window resize drags align height to 32-pixel HEVC CTU multiples
+        // (eliminating `1568x880` / `1792x1008` `h % 32 == 16` partial-CTU heights):
+        assert_eq!(clamp_to_4k_aspect(1574, 886), (1568, 864));
+        assert_eq!(clamp_to_4k_aspect(1792, 1008), (1792, 992));
+        assert_eq!(clamp_to_4k_aspect(1805, 1015), (1792, 992));
+    }
 }

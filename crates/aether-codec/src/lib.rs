@@ -584,15 +584,17 @@ pub fn fit_within(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) 
         .min(f64::from(max_h) / f64::from(src_h))
         .min(1.0);
     // The small epsilon keeps exact ratios (e.g. 7680 -> 4096) from rounding down by one pixel.
-    // When downscaling, align width to 32-pixel and height to 16-pixel multiples (preserving
-    // exact 1080p height) so Intel QSV HEVC / AMF / NVENC CTU & NV12 pitch boundaries never
-    // misalign (e.g. 2880x1920 scaled into a window aligns 2648 -> 2624 instead of 8px-tail
-    // chroma shift), while keeping native passthrough resolutions intact (even-aligned).
+    // When downscaling (`Auto` window resize or fixed downscale presets), align BOTH width and
+    // height to 32-pixel HEVC CTU boundaries (preserving exact 1080p height) so NVENC / AMD VCN /
+    // Intel oneVPL never emit partial-CTU bottom Luma padding rows (e.g. `1920x1080` resized into
+    // `1920x1009` aligns to `1792x992` `56x31` CTUs rather than `1792x1008` where 16 bottom Luma
+    // padding rows overrun a 16-aligned VCN NV12 surface into `UV` rows `0..15`), while keeping
+    // native 1:1 passthrough resolutions intact (even-aligned).
     let (w, h) = if scale < 1.0 {
         let raw_w = (f64::from(src_w) * scale + 1e-6).floor() as u32;
         let raw_h = (f64::from(src_h) * scale + 1e-6).floor() as u32;
         let aligned_w = (raw_w & !31).max(64);
-        let aligned_h = if raw_h == 1080 { 1080 } else { (raw_h & !15).max(64) };
+        let aligned_h = if matches!(raw_h, 720 | 1080 | 1200 | 1440 | 1600 | 2160) { raw_h } else { (raw_h & !31).max(64) };
         (aligned_w, aligned_h)
     } else {
         ((src_w & !1).max(2), (src_h & !1).max(2))
@@ -3354,13 +3356,14 @@ mod tests {
         assert_eq!(fit_within(1366, 768, 1920, 1080), (1366, 768));
         assert_eq!(fit_within(2560, 1600, 1920, 1080), (1728, 1080));
         assert_eq!(fit_within(1365, 767, 3840, 2160), (1364, 766));
-        assert_eq!(fit_within(1920, 1080, 1574, 884), (1568, 880));
+        assert_eq!(fit_within(1920, 1080, 1574, 884), (1568, 864));
+        assert_eq!(fit_within(1920, 1080, 1920, 1009), (1792, 992));
         assert_eq!(fit_within(7680, 4320, 9999, 9999), (4096, 2304));
-        // 3:2 2880x1920 in Auto window must align width to 32px (never 2648x1776)
-        let (w32, h16) = fit_within(2880, 1920, 2648, 1776);
+        // 3:2 2880x1920 in Auto window must align both width and height to 32px HEVC CTUs
+        let (w32, h32) = fit_within(2880, 1920, 2648, 1776);
         assert_eq!(w32 % 32, 0, "width {w32} must be 32-aligned");
-        assert_eq!(h16 % 16, 0, "height {h16} must be 16-aligned");
-        assert_eq!((w32, h16), (2624, 1760));
+        assert_eq!(h32 % 32, 0, "height {h32} must be 32-aligned");
+        assert_eq!((w32, h32), (2624, 1760));
     }
 
     #[test]
@@ -3390,7 +3393,7 @@ mod tests {
         let native = StreamResolution::Native.plan((3840, 2160), Some((1280, 720)), 60);
         assert_eq!(native.output, (3840, 2160));
         let auto = StreamResolution::Auto.plan((3840, 2160), Some((1632, 918)), 60);
-        assert_eq!(auto.output, (1632, 912));
+        assert_eq!(auto.output, (1632, 896));
         let before_window = StreamResolution::Auto.plan((3840, 2160), None, 60);
         assert_eq!(before_window.output, (1920, 1080));
         let small_host = StreamResolution::Fixed2160p.plan((1366, 768), None, 60);

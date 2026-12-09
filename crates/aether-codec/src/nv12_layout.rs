@@ -42,27 +42,43 @@ pub const fn align_coded_decode_dims(is_hevc: bool, width: u32, height: u32) -> 
     ((w.saturating_add(align - 1)) & mask, (h.saturating_add(align - 1)) & mask)
 }
 
-/// Aligns `D3D11_USAGE_STAGING` `DXGI_FORMAT_NV12` dimensions up to 64-pixel boundaries
-/// (`1792x1008 -> 1792x1024`, `1536x880 -> 1536x896`, `1920x1088 -> 1920x1088`, `3840x2160 -> 3840x2176`).
+/// Computes the 64-pixel-aligned DX11 NV12 decoder surface pool dimensions `(pool_w, pool_h)` for
+/// AMD AMF VCN hardware decoding (`AMF_VIDEO_DECODER_ADAPTIVE_RESOLUTION_CHANGE = true`).
 ///
-/// Why 64-row vertical staging alignment is critical on AMD Ryzen APU / Radeon iGPU UMA drivers:
-/// When a stream height is a multiple of 16 but not 32/64 (such as `1792x1008` during `Auto` window
-/// resize, where `1008 = 63 * 16`, `1008 % 32 = 16`, `1008 % 64 = 48`), `ID3D11Texture2D::GetDesc`
-/// reports `Height = 1008`, while AMD `amdxc64.dll` (`AddrLib` linear NV12 surface layout) pads the
-/// linear Luma vertical slice pitch (`VPitch`) to 32/64 rows (`1024`), leaving rows `1008..1024`
-/// zero-filled (`0x00` -> `U = 0, V = 0`, rendering as a 32-pixel neon-green band across the top of
-/// the screen!). Allocating the staging NV12 surface directly at a 64-row multiple makes
-/// `st_desc.Height == align16 == align32 == align64`, eliminating any hidden Y-to-UV gap.
+/// Why the VCN decoder `ID3D11Texture2D` pool itself (not a post-decode staging copy!) must be
+/// at least `(1920, 1088)` and 64-row aligned:
+/// 1. When `AdaptiveResolutionChange = false` and `Init` is given a 16-aligned but non-32-aligned
+///    height (such as `1792x1008`, `1008 = 63 * 16`, `1008 % 32 = 16`), AMD VCN allocates its
+///    `D3D11_BIND_DECODER` `NV12` surface with `Height = 1008` (`UV` starts at row `1008`), while
+///    the incoming HEVC bitstream encodes `32` `32x32` CTU rows (`1024` Luma rows `0..1023`). VCN's
+///    32nd Luma CTU write (`rows 1008..1023`, containing edge-replicated bottom-taskbar Luma `Y`)
+///    physically overwrites `UV` rows `0..15` inside the DX11 decoder texture in VRAM, rendering
+///    the top 32 pixels of the viewport neon green (`RGB(88, 255, 63)`).
+/// 2. Conversely, D3D11 requires planar `DXGI_FORMAT_NV12` `CopySubresourceRegion` (`pSrcBox = NULL`)
+///    to have identical source and destination dimensions (`staging == src_tex`).
+/// 3. Keeping VCN's decoder DPB pool at `(1920, 1088)` (`1920 = 30 * 64`, `1088 = 17 * 64`) for all
+///    `<= 1080p` streams (and 64-aligned `((w + 63) & !63, (h + 63) & !63)` above `1920x1088`, e.g.
+///    `3840x2176` for 4K) ensures `src_tex.Height >= align32(h)` with zero Plane-0/Plane-1 overlap,
+///    zero component teardowns during window dragging, and exact `1:1` staging subresource copies.
 #[inline]
-pub const fn align_staging_nv12_dims(width: u32, height: u32) -> (u32, u32) {
-    let w = if width < 64 { 64 } else { (width.saturating_add(63)) & !63 };
-    let h = if height < 64 { 64 } else { (height.saturating_add(63)) & !63 };
+pub const fn align_amf_decode_pool_dims(width: u32, height: u32) -> (u32, u32) {
+    let w = if width <= 1920 {
+        1920
+    } else {
+        (width.saturating_add(63)) & !63
+    };
+    let h = if height <= 1088 {
+        1088
+    } else {
+        (height.saturating_add(63)) & !63
+    };
     (w, h)
 }
 
 /// Infers the true vertical Luma row pitch (`VPitch`, i.e. row index where the interleaved `UV`
-/// plane starts) of a mapped 2D `D3D11_USAGE_STAGING` `DXGI_FORMAT_NV12` subresource from
-/// `D3D11_MAPPED_SUBRESOURCE.DepthPitch` when the WDDM driver padded vertically beyond `st_h`.
+/// plane starts) of a mapped 1:1 `D3D11_USAGE_STAGING` `DXGI_FORMAT_NV12` subresource ONLY when
+/// `D3D11_MAPPED_SUBRESOURCE.DepthPitch` explicitly proves WDDM mapped `implied_rows * 3 / 2 * pitch`
+/// bytes (never extending beyond `st_h` when `DepthPitch == 0`).
 #[inline]
 pub fn infer_nv12_surface_rows(st_h: u32, pitch: usize, depth_pitch: u32) -> usize {
     let base_rows = (st_h as usize).max(2);
@@ -85,10 +101,6 @@ pub fn infer_nv12_surface_rows(st_h: u32, pitch: usize, depth_pitch: u32) -> usi
 /// Counts leading zero-padded rows (`U <= 1, V <= 1` across the entire row) at the start of an
 /// NV12 `UV` plane region (`0` when row 0 already holds valid chroma or when the whole plane is
 /// zero-poisoned with no valid chroma row after the gap).
-///
-/// Under BT.601 / BT.709 / BT.2020 (both Studio `16..240` and Full-Range `0..255`), `(U <= 1, V <= 1)`
-/// lies strictly outside the RGB `[0, 255]^3` color cube and only occurs in unwritten `0x00`
-/// vertical padding rows between the Luma (`Y`) and Chroma (`UV`) planes.
 pub fn count_leading_zero_uv_rows(
     uv_region: &[u8],
     pitch: usize,
@@ -122,8 +134,6 @@ pub fn count_leading_zero_uv_rows(
         };
         if row_is_all_zero_uv(row_slice) {
             if r == limit {
-                // Entire scanned prefix is zero with no valid chroma transition -> leave for
-                // `is_nv12_zero_poisoned` rather than treating a dead surface as a padding gap.
                 return 0;
             }
             zero_rows += 1;
@@ -134,9 +144,9 @@ pub fn count_leading_zero_uv_rows(
     0
 }
 
-/// Repairs a packed `width * chroma_rows` NV12 `UV` plane in place when `leading_zero_rows` of
-/// uninitialized Luma vertical padding (`0x00`) were copied ahead of the real `UV` rows, shifting
-/// real chroma back to row 0 and clamping the tail rows to the last valid chroma scanline.
+/// Pure-CPU in-place shift repair for packed `width * chroma_rows` NV12 `UV` planes when a WDDM
+/// driver inserted `leading_zero_rows` of `0x00` vertical Luma padding before the real `UV` plane
+/// without reporting the enlarged slice in `DepthPitch` (zero D3D11 / AMF calls, zero OOB reads).
 pub fn repair_shifted_uv_plane_in_place(
     uv_plane: &mut [u8],
     width: usize,
@@ -381,34 +391,53 @@ mod tests {
     }
 
     #[test]
-    fn test_amd_igpu_1792x1008_staging_alignment_and_zero_uv_gap_detection() {
-        // Exact reproducer from AMD iGPU Viewer resizing 1536x880 -> 1792x1008 (`1008 = 63 * 16`,
-        // `1008 % 32 = 16`, `1008 % 64 = 48`): 64-aligned staging promotes 1008 -> 1024!
-        assert_eq!(align_staging_nv12_dims(1792, 1008), (1792, 1024));
-        assert_eq!(align_staging_nv12_dims(1536, 880), (1536, 896));
-        assert_eq!(align_staging_nv12_dims(1920, 1088), (1920, 1088));
-        assert_eq!(align_staging_nv12_dims(3840, 2160), (3840, 2176));
+    fn test_amd_amf_decode_pool_dims_prevent_ctu_luma_overrun_into_uv_plane() {
+        for (w, h, exp) in [
+            (1280, 720, (1920, 1088)),
+            (1536, 880, (1920, 1088)),
+            (1568, 864, (1920, 1088)),
+            (1792, 992, (1920, 1088)),
+            (1792, 1008, (1920, 1088)),
+            (1920, 1080, (1920, 1088)),
+            (1920, 1200, (1920, 1216)),
+            (2560, 1440, (2560, 1472)),
+            (2624, 1760, (2624, 1792)),
+            (2880, 1920, (2880, 1920)),
+            (3840, 2160, (3840, 2176)),
+        ] {
+            let (pw, ph) = align_amf_decode_pool_dims(w, h);
+            assert_eq!((pw, ph), exp, "unexpected pool for {w}x{h}");
+            let (ctu_w, ctu_h) = align_coded_decode_dims(true, w, h);
+            assert!(pw >= ctu_w && ph >= ctu_h, "pool {pw}x{ph} smaller than HEVC CTU {ctu_w}x{ctu_h}");
+            assert_eq!(pw % 64, 0);
+            assert_eq!(ph % 64, 0);
+        }
 
-        // If `CreateTexture2D` fell back to `st_h = 1008` while WDDM `DepthPitch` mapped 1024 rows:
+        // Verify exact staging copy from `(1920, 1088)` adaptive pool crops `(1792, 1008)` & `(1792, 992)`
+        // cleanly within `1920 * 1088 * 3 / 2` mapped bytes with zero OOB reads:
+        let mapped_bytes = 1920 * 1088 * 3 / 2;
+        for &(rw, rh) in &[(1792u32, 1008u32), (1792, 992), (1568, 864), (1920, 1080)] {
+            let plan =
+                plan_nv12_copy_bounded((rw, rh), (1920, 1088), 1920, 1088, Some(mapped_bytes))
+                    .unwrap();
+            assert_eq!((plan.width, plan.height), (rw as usize, rh as usize));
+            assert_eq!(plan.uv_base, 1920 * 1088);
+            assert!(copy_end(&plan) <= mapped_bytes);
+        }
+
+        // Also verify pure-CPU zero-UV gap detection & in-place repair when `DepthPitch == 0`:
         let pitch = 1792usize;
-        let depth_pitch = (1024 * 3 / 2 * pitch) as u32;
-        assert_eq!(infer_nv12_surface_rows(1008, pitch, depth_pitch), 1024);
-        assert_eq!(infer_nv12_surface_rows(1024, pitch, depth_pitch), 1024);
+        assert_eq!(infer_nv12_surface_rows(1008, pitch, 0), 1008);
+        let dp_1024 = (1024 * 3 / 2 * pitch) as u32;
+        assert_eq!(infer_nv12_surface_rows(1008, pitch, dp_1024), 1024);
 
-        // Simulate 16 zero-padded rows (`0x00`) preceding 504 valid neutral-gray (`0x80`) UV rows:
-        let w = 1792usize;
-        let ch = 504usize;
-        let gap = 16usize;
-        let mut buf = vec![0u8; (gap + ch) * pitch];
-        buf[gap * pitch..].fill(128);
-        assert_eq!(count_leading_zero_uv_rows(&buf, pitch, w, 64), 16);
-        assert_eq!(count_leading_zero_uv_rows(&buf[gap * pitch..], pitch, w, 64), 0);
-
-        // Verify in-place UV shift repair eliminates the top 16 zero rows cleanly:
+        let (w, ch, gap) = (1792usize, 504usize, 16usize);
         let mut packed_uv = vec![0u8; ch * w];
         packed_uv[gap * w..(gap + 1) * w].fill(96);
         packed_uv[(gap + 1) * w..].fill(140);
+        assert_eq!(count_leading_zero_uv_rows(&packed_uv, w, w, 64), 16);
         repair_shifted_uv_plane_in_place(&mut packed_uv, w, ch, gap);
+        assert_eq!(count_leading_zero_uv_rows(&packed_uv, w, w, 64), 0);
         assert!(packed_uv[..w].iter().all(|&b| b == 96));
         assert!(packed_uv[(ch - 1) * w..ch * w].iter().all(|&b| b == 140));
     }

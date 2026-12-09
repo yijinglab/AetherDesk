@@ -197,7 +197,10 @@ pub struct AMFContextVtbl {
     pub Terminate: unsafe extern "system" fn(*mut AMFContext) -> AMF_RESULT,      // 13
     pub _pad_14_17: [*const c_void; 4],                                           // 14..=17
     pub InitDX11: unsafe extern "system" fn(*mut AMFContext, *mut c_void, AMF_DX_VERSION) -> AMF_RESULT, // 18
-    pub _pad_19_42: [*const c_void; 24],                                          // 19..=42
+    pub GetDX11Device: unsafe extern "system" fn(*mut AMFContext, AMF_DX_VERSION) -> *mut c_void, // 19
+    pub LockDX11: unsafe extern "system" fn(*mut AMFContext) -> AMF_RESULT,       // 20
+    pub UnlockDX11: unsafe extern "system" fn(*mut AMFContext) -> AMF_RESULT,     // 21
+    pub _pad_22_42: [*const c_void; 21],                                          // 22..=42
     pub AllocBuffer: unsafe extern "system" fn(*mut AMFContext, AMF_MEMORY_TYPE, usize, *mut *mut AMFBuffer) -> AMF_RESULT, // 43
     pub _pad_44_48: [*const c_void; 5],                                           // 44..=48
     pub CreateSurfaceFromDX11Native: unsafe extern "system" fn(
@@ -293,11 +296,7 @@ pub struct AMFSurfaceVtbl {
     pub GetProperty: unsafe extern "system" fn(*mut AMFSurface, *const u16, *mut AMFVariantStruct) -> AMF_RESULT, // 4
     pub _pad_5_12: [*const c_void; 8],                                            // 5..=12
     pub GetMemoryType: unsafe extern "system" fn(*mut AMFSurface) -> AMF_MEMORY_TYPE, // 13
-    pub Duplicate: unsafe extern "system" fn(
-        *mut AMFSurface,
-        AMF_MEMORY_TYPE,
-        *mut *mut AMFData,
-    ) -> AMF_RESULT,                                                              // 14
+    pub Duplicate: *const c_void,                                                 // 14
     pub Convert: unsafe extern "system" fn(*mut AMFSurface, AMF_MEMORY_TYPE) -> AMF_RESULT, // 15
     pub _pad_16_22: [*const c_void; 7],                                           // 16..=22
     pub GetFormat: unsafe extern "system" fn(*mut AMFSurface) -> AMF_SURFACE_FORMAT, // 23
@@ -388,5 +387,24 @@ impl AmfRuntime {
             _module: module,
             factory,
         })
+    }
+}
+
+#[cfg(test)]
+mod vtbl_layout_tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn test_amf_context_vtbl_slot_offsets() {
+        let ptr_sz = size_of::<*const c_void>();
+        assert_eq!(size_of::<AMFContextVtbl>(), 55 * ptr_sz);
+        assert_eq!(offset_of!(AMFContextVtbl, Terminate), 13 * ptr_sz);
+        assert_eq!(offset_of!(AMFContextVtbl, InitDX11), 18 * ptr_sz);
+        assert_eq!(offset_of!(AMFContextVtbl, GetDX11Device), 19 * ptr_sz);
+        assert_eq!(offset_of!(AMFContextVtbl, LockDX11), 20 * ptr_sz);
+        assert_eq!(offset_of!(AMFContextVtbl, UnlockDX11), 21 * ptr_sz);
+        assert_eq!(offset_of!(AMFContextVtbl, AllocBuffer), 43 * ptr_sz);
+        assert_eq!(offset_of!(AMFContextVtbl, CreateSurfaceFromDX11Native), 49 * ptr_sz);
     }
 }

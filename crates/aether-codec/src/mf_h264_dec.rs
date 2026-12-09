@@ -13,9 +13,8 @@
 use crate::{
     mf_h264::ensure_media_foundation,
     nv12_layout::{
-        align_staging_nv12_dims, count_leading_zero_uv_rows, infer_nv12_surface_rows,
-        is_nv12_zero_poisoned, plan_nv12_copy, plan_nv12_copy_bounded,
-        repair_shifted_uv_plane_in_place,
+        count_leading_zero_uv_rows, infer_nv12_surface_rows, is_nv12_zero_poisoned,
+        plan_nv12_copy, plan_nv12_copy_bounded, repair_shifted_uv_plane_in_place,
     },
     ChromaMode, DecodedYuvPlanes, VideoCodec,
 };
@@ -27,12 +26,12 @@ use std::{
 use windows::{
     core::{Interface, PWSTR, VARIANT},
     Win32::{
-        Foundation::BOOL,
+        Foundation::{BOOL, HANDLE},
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0},
             Direct3D11::{
                 D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
-                ID3D11Resource, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
+                ID3D11Resource, ID3D11Texture2D, D3D11_BOX, D3D11_CPU_ACCESS_READ,
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
                 D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
@@ -70,24 +69,54 @@ fn hr_err(context: &str, err: windows::core::Error) -> String {
     format!("{context}: {err}")
 }
 
-struct MfD3d11LockGuard<'a>(Option<&'a ID3D11Multithread>);
+/// Acquires both `IMFDXGIDeviceManager::LockDevice` (outer lock used by async DXVA hardware MFT
+/// worker threads on AMD/NVIDIA/Intel) and `ID3D11Multithread::Enter` (inner immediate-context lock),
+/// preventing concurrent `ID3D11DeviceContext` state corruption during dynamic stream resolution changes.
+struct MfD3d11LockGuard<'a> {
+    mgr_unlock: Option<(&'a IMFDXGIDeviceManager, HANDLE)>,
+    mt: Option<&'a ID3D11Multithread>,
+}
 
 impl<'a> MfD3d11LockGuard<'a> {
-    fn acquire(mt: Option<&'a ID3D11Multithread>) -> Self {
+    fn acquire(
+        mgr: Option<&'a IMFDXGIDeviceManager>,
+        dev_handle: Option<HANDLE>,
+        mt: Option<&'a ID3D11Multithread>,
+    ) -> Self {
+        let mut mgr_unlock = None;
+        if let (Some(manager), Some(h)) = (mgr, dev_handle) {
+            unsafe {
+                let mut raw_dev: *mut core::ffi::c_void = std::ptr::null_mut();
+                if manager
+                    .LockDevice(h, &ID3D11Device::IID, &mut raw_dev, BOOL(1))
+                    .is_ok()
+                {
+                    if !raw_dev.is_null() {
+                        drop(ID3D11Device::from_raw(raw_dev));
+                    }
+                    mgr_unlock = Some((manager, h));
+                }
+            }
+        }
         if let Some(m) = mt {
             unsafe {
                 m.Enter();
             }
         }
-        Self(mt)
+        Self { mgr_unlock, mt }
     }
 }
 
 impl Drop for MfD3d11LockGuard<'_> {
     fn drop(&mut self) {
-        if let Some(m) = self.0 {
+        if let Some(m) = self.mt {
             unsafe {
                 m.Leave();
+            }
+        }
+        if let Some((manager, h)) = self.mgr_unlock {
+            unsafe {
+                let _ = manager.UnlockDevice(h, BOOL(0));
             }
         }
     }
@@ -118,8 +147,9 @@ pub struct MfH264Decoder {
     device: Option<ID3D11Device>,
     d3d_context: Option<ID3D11DeviceContext>,
     multithread: Option<ID3D11Multithread>,
-    _manager: Option<IMFDXGIDeviceManager>,
-    staging_nv12: Option<(ID3D11Texture2D, u32, u32, u32, u32)>,
+    manager: Option<IMFDXGIDeviceManager>,
+    manager_dev_handle: Option<HANDLE>,
+    staging_nv12: Option<(ID3D11Texture2D, u32, u32)>,
     is_hw_dxva: bool,
     name: String,
     provides_samples: bool,
@@ -282,8 +312,9 @@ impl MfH264Decoder {
             let mut d3d_context = None;
             let mut multithread = None;
             let mut manager = None;
+            let mut manager_dev_handle = None;
             if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0 {
-                if let Ok((dev, ctx, mt, mgr)) = Self::create_dxva_manager() {
+                if let Ok((dev, ctx, mt, mgr, dev_h)) = Self::create_dxva_manager() {
                     if transform
                         .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)
                         .is_ok()
@@ -292,6 +323,9 @@ impl MfH264Decoder {
                         d3d_context = Some(ctx);
                         multithread = mt;
                         manager = Some(mgr);
+                        manager_dev_handle = dev_h;
+                    } else if let Some(h) = dev_h {
+                        let _ = mgr.CloseDeviceHandle(h);
                     }
                 }
             }
@@ -348,7 +382,8 @@ impl MfH264Decoder {
                 device,
                 d3d_context,
                 multithread,
-                _manager: manager,
+                manager,
+                manager_dev_handle,
                 staging_nv12: None,
                 is_hw_dxva,
                 name,
@@ -382,6 +417,7 @@ impl MfH264Decoder {
             ID3D11DeviceContext,
             Option<ID3D11Multithread>,
             IMFDXGIDeviceManager,
+            Option<HANDLE>,
         ),
         String,
     > {
@@ -416,7 +452,8 @@ impl MfH264Decoder {
         manager
             .ResetDevice(&device, token)
             .map_err(|e| hr_err("ResetDevice", e))?;
-        Ok((device, context, multithread, manager))
+        let dev_handle = manager.OpenDeviceHandle().ok();
+        Ok((device, context, multithread, manager, dev_handle))
     }
 
     pub fn name(&self) -> &str {
@@ -737,45 +774,43 @@ impl MfH264Decoder {
 
         let need_staging = !matches!(
             self.staging_nv12,
-            Some((_, src_w, src_h, _, _)) if src_w == desc.Width && src_h == desc.Height
+            Some((_, sw, sh)) if sw == desc.Width && sh == desc.Height
         );
-        let _lock = MfD3d11LockGuard::acquire(self.multithread.as_ref());
+        let _lock = MfD3d11LockGuard::acquire(
+            self.manager.as_ref(),
+            self.manager_dev_handle,
+            self.multithread.as_ref(),
+        );
         if need_staging {
-            self.staging_nv12 = None;
-            let (aligned_st_w, aligned_st_h) = align_staging_nv12_dims(desc.Width, desc.Height);
-            let mut created: Option<(ID3D11Texture2D, u32, u32)> = None;
-            for (cand_w, cand_h) in [(aligned_st_w, aligned_st_h), (desc.Width, desc.Height)] {
-                let st_desc = D3D11_TEXTURE2D_DESC {
-                    Width: cand_w,
-                    Height: cand_h,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_NV12,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_STAGING,
-                    BindFlags: 0,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    MiscFlags: 0,
-                };
-                let mut tex: Option<ID3D11Texture2D> = None;
-                if device.CreateTexture2D(&st_desc, None, Some(&mut tex)).is_ok() {
-                    if let Some(t) = tex {
-                        created = Some((t, cand_w, cand_h));
-                        break;
-                    }
-                }
+            if self.staging_nv12.take().is_some() {
+                ctx.Flush();
             }
-            let Some((t, alloc_w, alloc_h)) = created else {
-                tracing::debug!("DXVA NV12 staging CreateTexture2D failed; falling back to Lock2D");
-                return None;
+            // Staging texture MUST match `(desc.Width, desc.Height)` 1:1 on Win11 24H2 `d3d11.dll`
+            // so planar `DXGI_FORMAT_NV12` copies never misalign sub-planes or fault inside `d3d11.dll`.
+            let st_desc = D3D11_TEXTURE2D_DESC {
+                Width: desc.Width,
+                Height: desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
             };
-            self.staging_nv12 = Some((t, desc.Width, desc.Height, alloc_w, alloc_h));
+            let mut tex: Option<ID3D11Texture2D> = None;
+            if let Err(e) = device.CreateTexture2D(&st_desc, None, Some(&mut tex)) {
+                tracing::debug!("DXVA NV12 staging CreateTexture2D failed ({e}); falling back to Lock2D");
+                return None;
+            }
+            self.staging_nv12 = tex.map(|t| (t, desc.Width, desc.Height));
         }
-        let (staging_tex, src_w, src_h, _st_w, st_h) = self.staging_nv12.as_ref()?;
-        let (src_w, src_h, st_h) = (*src_w, *src_h, *st_h);
+        let (staging_tex, st_w, st_h) = self.staging_nv12.as_ref()?;
+        let (st_w, st_h) = (*st_w, *st_h);
         let dst_res: ID3D11Resource = match staging_tex.cast() {
             Ok(r) => r,
             Err(_) => return None,
@@ -784,7 +819,28 @@ impl MfH264Decoder {
             Ok(r) => r,
             Err(_) => return None,
         };
-        ctx.CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, subresource, None);
+        if desc.ArraySize <= 1 && desc.MipLevels <= 1 && subresource == 0 {
+            ctx.CopyResource(&dst_res, &src_res);
+        } else {
+            let src_box = D3D11_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: st_w,
+                bottom: st_h,
+                back: 1,
+            };
+            ctx.CopySubresourceRegion(
+                &dst_res,
+                0,
+                0,
+                0,
+                0,
+                &src_res,
+                subresource,
+                Some(&src_box),
+            );
+        }
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         if let Err(e) = ctx.Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) {
@@ -797,8 +853,8 @@ impl MfH264Decoder {
         }
 
         let effective_coded = (
-            if self.coded.0 > 0 { self.coded.0.min(src_w) } else { src_w },
-            if self.coded.1 > 0 { self.coded.1.min(src_h) } else { src_h },
+            if self.coded.0 > 0 { self.coded.0.min(st_w) } else { st_w },
+            if self.coded.1 > 0 { self.coded.1.min(st_h) } else { st_h },
         );
         let pitch = mapped.RowPitch as usize;
         let surface_rows = infer_nv12_surface_rows(st_h, pitch, mapped.DepthPitch);
@@ -813,14 +869,18 @@ impl MfH264Decoder {
         let (w, h, mut uv_base, total_needed) =
             (plan.width, plan.height, plan.uv_base, plan.total);
         let ch = h / 2;
-        let mapped_cap = (mapped.DepthPitch as usize).max(total_needed);
+        let mapped_cap = if (mapped.DepthPitch as usize) >= total_needed {
+            mapped.DepthPitch as usize
+        } else {
+            total_needed
+        };
         let src = std::slice::from_raw_parts(mapped.pData as *const u8, mapped_cap);
         let zero_uv_rows =
             count_leading_zero_uv_rows(&src[uv_base..], pitch, w, 64.min(ch.saturating_sub(1)));
         let mut need_in_place_uv_shift = 0usize;
         if zero_uv_rows > 0 {
             let shifted_end = uv_base + (zero_uv_rows + ch).saturating_sub(1) * pitch + w;
-            if shifted_end <= mapped_cap {
+            if (mapped.DepthPitch as usize) >= shifted_end {
                 uv_base += zero_uv_rows * pitch;
             } else {
                 need_in_place_uv_shift = zero_uv_rows;
@@ -1062,6 +1122,20 @@ impl Drop for MfH264Decoder {
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
             if let Some(ref act) = self.activate {
                 let _ = act.ShutdownObject();
+            }
+            {
+                let _lock = MfD3d11LockGuard::acquire(
+                    self.manager.as_ref(),
+                    self.manager_dev_handle,
+                    self.multithread.as_ref(),
+                );
+                self.staging_nv12 = None;
+                if let Some(ref ctx) = self.d3d_context {
+                    ctx.Flush();
+                }
+            }
+            if let (Some(ref mgr), Some(h)) = (&self.manager, self.manager_dev_handle.take()) {
+                let _ = mgr.CloseDeviceHandle(h);
             }
         }
     }

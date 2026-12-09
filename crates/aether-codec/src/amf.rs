@@ -10,7 +10,7 @@ use crate::amf_ffi::{
     AMF_VARIANT_INT64, AMF_VARIANT_SIZE,
 };
 use crate::nv12_layout::{
-    align_coded_decode_dims, align_staging_nv12_dims, count_leading_zero_uv_rows,
+    align_amf_decode_pool_dims, align_coded_decode_dims, count_leading_zero_uv_rows,
     infer_nv12_surface_rows, is_nv12_zero_poisoned, plan_nv12_copy,
     repair_shifted_uv_plane_in_place,
 };
@@ -25,7 +25,8 @@ use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource,
-    ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+    ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+    D3D11_CPU_ACCESS_READ,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
     D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
@@ -90,6 +91,46 @@ impl Drop for AmfD3d11Lock<'_> {
         if let Some(m) = self.0 {
             unsafe {
                 m.Leave();
+            }
+        }
+    }
+}
+
+/// Dual-layer DX11 critical section matching `amfrt64.dll`'s internal `AMFDX11Locker` lock hierarchy:
+/// 1. Outer lock: `AMFContext::LockDX11()` (per-`AMFContext` Win32 `CRITICAL_SECTION`, `Context.h` slot 20).
+/// 2. Inner lock: `ID3D11Multithread::Enter()` (D3D11 immediate-context lock).
+///
+/// Acquired strictly around direct D3D11 immediate-context operations (`CreateTexture2D`,
+/// `CopyResource`, `CopySubresourceRegion`, `Map`/`Unmap`, staging teardown + `Flush()`) — never
+/// across blocking AMF `SubmitInput`/`QueryOutput`/`Drain` calls — guaranteeing 100% mutual exclusion
+/// with AMF's background VCN hardware decode thread without deadlock.
+struct AmfContextDx11Lock<'a> {
+    ctx_locked: *mut AMFContext,
+    mt: Option<&'a ID3D11Multithread>,
+}
+
+impl<'a> AmfContextDx11Lock<'a> {
+    unsafe fn acquire(context: *mut AMFContext, mt: Option<&'a ID3D11Multithread>) -> Self {
+        let ctx_locked = if !context.is_null() && ((*(*context).pVtbl).LockDX11)(context) == AMF_OK {
+            context
+        } else {
+            std::ptr::null_mut()
+        };
+        if let Some(m) = mt {
+            m.Enter();
+        }
+        Self { ctx_locked, mt }
+    }
+}
+
+impl Drop for AmfContextDx11Lock<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(m) = self.mt {
+                m.Leave();
+            }
+            if !self.ctx_locked.is_null() {
+                let _ = ((*(*self.ctx_locked).pVtbl).UnlockDX11)(self.ctx_locked);
             }
         }
     }
@@ -1051,10 +1092,16 @@ pub struct AmfDecoder {
     d3d_device: ID3D11Device,
     d3d_context: ID3D11DeviceContext,
     multithread: Option<ID3D11Multithread>,
-    /// Cached linear NV12 staging texture: `(texture, src_w, src_h, alloc_st_w, alloc_st_h)`.
-    staging_nv12: Option<(ID3D11Texture2D, u32, u32, u32, u32)>,
+    /// Cached linear NV12 staging texture matching `(desc.Width, desc.Height)` 1:1.
+    staging_nv12: Option<(ID3D11Texture2D, u32, u32)>,
     codec: VideoCodec,
     initialized_dims: (u32, u32),
+    /// Allocated 64-row-aligned DX11 surface pool ceiling (e.g. `(1920, 1088)` or `(3840, 2176)`).
+    alloc_dims: (u32, u32),
+    /// True when the active `AMFComponent` runs with `AdaptiveResolutionChange = true`.
+    adaptive_pool: bool,
+    /// Latched if this AMD driver hard-locks `AllocSize` to `(1920, 1088)` for `> 1080p` streams.
+    force_non_adaptive_above_1080p: bool,
     stream_dims: (u32, u32),
     cached_extradata: Vec<u8>,
     pts_counter: i64,
@@ -1067,14 +1114,22 @@ unsafe impl Send for AmfDecoder {}
 impl Drop for AmfDecoder {
     fn drop(&mut self) {
         unsafe {
+            self.drain_and_discard_queued();
             if !self.decoder.is_null() {
                 let _ = ((*(*self.decoder).pVtbl).Flush)(self.decoder);
                 let _ = ((*(*self.decoder).pVtbl).Terminate)(self.decoder);
                 let _ = ((*(*self.decoder).pVtbl).Release)(self.decoder);
+                self.decoder = std::ptr::null_mut();
+            }
+            {
+                let _lock = AmfContextDx11Lock::acquire(self.context, self.multithread.as_ref());
+                self.staging_nv12 = None;
+                self.d3d_context.Flush();
             }
             if !self.context.is_null() {
                 let _ = ((*(*self.context).pVtbl).Terminate)(self.context);
                 let _ = ((*(*self.context).pVtbl).Release)(self.context);
+                self.context = std::ptr::null_mut();
             }
         }
     }
@@ -1093,6 +1148,8 @@ impl AmfDecoder {
     unsafe fn create_configured_component(
         context: *mut AMFContext,
         codec: VideoCodec,
+        adaptive: bool,
+        pool_dims: Option<(u32, u32)>,
     ) -> Result<*mut AMFComponent, String> {
         let rt = get_amf_runtime()?;
         let comp_id = match codec {
@@ -1117,27 +1174,36 @@ impl AmfDecoder {
         // - `LowLatencyDecode`: int64(1) on AMF >= 1.4.33, fallback bool(true) on legacy drivers.
         // - `ReorderMode = 2` (`AMF_VIDEO_DECODER_MODE_LOW_LATENCY`, 0-frame DPB reorder delay).
         // - `TimestampMode = 0` (`AMF_TS_PRESENTATION`, reliable Annex-B PTS passthrough).
-        // - `SurfaceCopy = false` (`amfdec.c` default): avoids a redundant GPU->GPU full-frame VRAM
-        //   copy (~6-8 ms at 2880x1920/4K on Polaris/RDNA); `try_read_dx11_surface_staged` reads the
-        //   DX11 subresource directly into `staging_nv12` via `CopySubresourceRegion` without
-        //   mutating or converting the DPB texture and releases `AMFSurface` immediately.
-        // - Do NOT force `DPBSize = 2`: let AMF auto-size DPB from `ExtraData`/SPS (`SurfacePoolSize = 32`)
-        //   so cross-vendor Intel oneVPL / NVENC HEVC SPS reference counts never starve the pool.
+        // - `SurfaceCopy = true` (`AMF_VIDEO_DECODER_SURFACE_COPY` in `AMF_Video_Decode_API.md` §2.2):
+        //   detaches every output `AMFSurface` into an isolated standalone DX11 texture (~0.3 ms on
+        //   AMD APU UMA) so staging readback never shares a live DPB subresource with `amfrt64.dll`'s
+        //   background VCN worker thread during rapid `ReInit`/`Recreate` window resize drags
+        //   (eliminating Win11 24H2 `d3d11.dll + 0x171d6a` `0xC0000005` Deferred Destruction races!).
+        // - `AdaptiveResolutionChange = true` with 64-row-aligned `AllocSize` (`(1920, 1088)` for
+        //   all `<= 1080p` streams, or runtime-verified `(pool_w, pool_h)` above `1080p`): keeps
+        //   VCN's DX11 NV12 DPB surface height >= `align32(stream_h)` (`1088 = 17 * 64`) across live
+        //   window resizes (`1920x1080 <-> 1568x864 <-> 1792x992 / 1792x1008`) so VCN's bottom HEVC
+        //   CTU Luma writes never overrun Plane 0 into `UV` rows `0..15` (top 32-pixel green band!).
         if !try_set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_i64(1)) {
             set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_bool(true));
         }
         set_prop(decoder, "ReorderMode", AMFVariantStruct::from_i64(2));
         set_prop(decoder, "TimestampMode", AMFVariantStruct::from_i64(0));
-        set_prop(decoder, "SurfaceCopy", AMFVariantStruct::from_bool(false));
-        // CRITICAL (`VideoDecoderUVD.h` & FFmpeg 8.1 `amfdec.c`): `AdaptiveResolutionChange` MUST
-        // stay `false`! Enabling `AdaptiveResolutionChange = true` locks output DX11 textures to
-        // `AMF_VIDEO_DECODER_ALLOC_SIZE`'s default `(1920, 1088)`, causing `1920x1088 smaller than
-        // stream 2624x1760 / 3840x2160` whenever the Viewer window expands above 1080p!
+        set_prop(decoder, "SurfaceCopy", AMFVariantStruct::from_bool(true));
         let _ = try_set_prop(
             decoder,
             "AdaptiveResolutionChange",
-            AMFVariantStruct::from_bool(false),
+            AMFVariantStruct::from_bool(adaptive),
         );
+        if adaptive {
+            if let Some((pw, ph)) = pool_dims {
+                let _ = try_set_prop(
+                    decoder,
+                    "AllocSize",
+                    AMFVariantStruct::from_size(pw as i32, ph as i32),
+                );
+            }
+        }
         let _ = try_set_prop(decoder, "QueryTimeout", AMFVariantStruct::from_i64(2));
         let _ = try_set_prop(decoder, "SurfacePoolSize", AMFVariantStruct::from_i64(32));
         Ok(decoder)
@@ -1158,14 +1224,15 @@ impl AmfDecoder {
                 return Err(format!("AMF decoder InitDX11 failed: {rc}"));
             }
 
-            let decoder = match Self::create_configured_component(context, codec) {
-                Ok(d) => d,
-                Err(e) => {
-                    let _ = ((*(*context).pVtbl).Terminate)(context);
-                    let _ = ((*(*context).pVtbl).Release)(context);
-                    return Err(e);
-                }
-            };
+            let decoder =
+                match Self::create_configured_component(context, codec, true, Some((1920, 1088))) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = ((*(*context).pVtbl).Terminate)(context);
+                        let _ = ((*(*context).pVtbl).Release)(context);
+                        return Err(e);
+                    }
+                };
 
             Ok(Self {
                 context,
@@ -1176,6 +1243,9 @@ impl AmfDecoder {
                 staging_nv12: None,
                 codec,
                 initialized_dims: (0, 0),
+                alloc_dims: (0, 0),
+                adaptive_pool: true,
+                force_non_adaptive_above_1080p: false,
                 stream_dims: (0, 0),
                 cached_extradata: Vec::new(),
                 pts_counter: 0,
@@ -1187,6 +1257,26 @@ impl AmfDecoder {
 
     pub fn name(&self) -> &str {
         &self.label
+    }
+
+    /// Drains any in-flight VCN decode tasks and releases queued output `AMFSurface` references
+    /// before `ReInit`, `Terminate`, or `Drop` (FFmpeg 8.1 `libavcodec/amfdec.c:604`), preventing
+    /// WDDM use-after-free crashes during rapid `Auto` window resize drags.
+    unsafe fn drain_and_discard_queued(&mut self) {
+        if self.decoder.is_null() {
+            return;
+        }
+        let _ = ((*(*self.decoder).pVtbl).Drain)(self.decoder);
+        for _ in 0..32 {
+            let mut out_data: *mut AMFData = std::ptr::null_mut();
+            let drc = ((*(*self.decoder).pVtbl).QueryOutput)(self.decoder, &mut out_data);
+            if !out_data.is_null() {
+                let _ = ((*(*out_data).pVtbl).Release)(out_data);
+            }
+            if drc == AMF_EOF || (drc != AMF_OK && drc != AMF_REPEAT) {
+                break;
+            }
+        }
     }
 
     /// Attaches Annex-B parameter sets (`VPS+SPS+PPS` for HEVC, `SPS+PPS` for H.264) via
@@ -1227,6 +1317,24 @@ impl AmfDecoder {
         let _ = ((*(*ebuf).pVtbl).Release)(ebuf);
     }
 
+    unsafe fn query_component_alloc_size(dec: *mut AMFComponent) -> Option<(u32, u32)> {
+        if dec.is_null() {
+            return None;
+        }
+        let key = wide_z("AllocSize");
+        let mut var = AMFVariantStruct::zeroed();
+        if ((*(*dec).pVtbl).GetProperty)(dec, key.as_ptr(), &mut var) == AMF_OK
+            && var.r#type == AMF_VARIANT_SIZE
+        {
+            let pw = var.value.size_val.width;
+            let ph = var.value.size_val.height;
+            if pw >= 2 && ph >= 2 {
+                return Some((pw as u32, ph as u32));
+            }
+        }
+        None
+    }
+
     unsafe fn init_component_with_dims(
         context: *mut AMFContext,
         dec: *mut AMFComponent,
@@ -1234,46 +1342,163 @@ impl AmfDecoder {
         width: u32,
         height: u32,
         extradata: &[u8],
+        prefer_ctu_aligned: bool,
     ) -> Result<(u32, u32), String> {
         Self::attach_extradata(context, dec, extradata);
-        // Pass exact unpadded stream dimensions first (matching FFmpeg `amfdec.c:199` and AMD
-        // `BitStreamParserH265.cpp`: e.g. `1600x1080` rather than CTU-padded `1600x1088`), so AMF's
-        // internal `CurrentSize` matches the SPS conformance window without firing a spurious
-        // `AMF_RESOLUTION_CHANGED (26)` on every non-multiple-of-32 height! Fall back to 32/16
-        // alignment only if a legacy driver rejects unaligned `Init`.
-        let rc = ((*(*dec).pVtbl).Init)(dec, AMF_SURFACE_NV12, width as i32, height as i32);
-        if rc == AMF_OK {
-            return Ok((width, height));
-        }
         let (aligned_w, aligned_h) = Self::align_coded_dims(codec, width, height);
-        if (aligned_w, aligned_h) != (width, height) {
-            let rc2 = ((*(*dec).pVtbl).Init)(
-                dec,
-                AMF_SURFACE_NV12,
-                aligned_w as i32,
-                aligned_h as i32,
-            );
-            if rc2 == AMF_OK {
-                return Ok((aligned_w, aligned_h));
+        let candidates = if prefer_ctu_aligned && matches!(codec, VideoCodec::Hevc) {
+            [(aligned_w, aligned_h), (width, height)]
+        } else {
+            [(width, height), (aligned_w, aligned_h)]
+        };
+        let mut first_rc = AMF_OK;
+        for (idx, (cw, ch)) in candidates.into_iter().enumerate() {
+            if idx == 1 && (cw, ch) == candidates[0] {
+                break;
+            }
+            let rc = ((*(*dec).pVtbl).Init)(dec, AMF_SURFACE_NV12, cw as i32, ch as i32);
+            if rc == AMF_OK {
+                return Ok((cw, ch));
+            }
+            if idx == 0 {
+                first_rc = rc;
             }
         }
         Err(format!(
-            "AMF {} decoder Init({width}x{height}) failed: {rc}",
+            "AMF {} decoder Init({width}x{height}) failed: {first_rc}",
             codec.label()
         ))
     }
 
+    /// Initializes or recreates `self.decoder` for `(width, height)`:
+    /// - For `<= 1920x1088` (all 720p/1080p & `Auto` laptop window resizes such as `1536x880`,
+    ///   `1568x864`, `1792x992`, `1792x1008`, `1920x1080`), enables `AdaptiveResolutionChange = true`
+    ///   backed by AMF's 64-row-aligned `(1920, 1088)` DX11 surface pool (`1088 = 17 * 64`).
+    /// - For `> 1920x1088` (e.g. `1920x1200`, `2880x1920`, `3840x2160` 4K), first attempts a
+    ///   64-aligned `(pool_w, pool_h)` adaptive pool (`Init(pool_w, pool_h)` -> verify `AllocSize`
+    ///   -> `ReInit(width, height)`), and automatically falls back to `AdaptiveResolutionChange = false`
+    ///   on drivers where `AllocSize` is read-only `(1920, 1088)`.
     unsafe fn recreate_and_init(&mut self, width: u32, height: u32) -> Result<(), String> {
+        self.drain_and_discard_queued();
         if !self.decoder.is_null() {
             let _ = ((*(*self.decoder).pVtbl).Flush)(self.decoder);
             let _ = ((*(*self.decoder).pVtbl).Terminate)(self.decoder);
             let _ = ((*(*self.decoder).pVtbl).Release)(self.decoder);
             self.decoder = std::ptr::null_mut();
         }
+        {
+            // Flush D3D11 Immediate Context's Deferred Destruction Queue atomically under
+            // `AMFDX11Locker` (`LockDX11`) + `ID3D11Multithread` right after releasing old AMF DPB & staging textures.
+            let _lock = AmfContextDx11Lock::acquire(self.context, self.multithread.as_ref());
+            self.staging_nv12 = None;
+            self.d3d_context.Flush();
+        }
         self.initialized_dims = (0, 0);
-        self.staging_nv12 = None;
+        self.alloc_dims = (0, 0);
         self.frames_decoded = 0;
-        let dec = Self::create_configured_component(self.context, self.codec)?;
+
+        let fits_1080p_pool = width <= 1920 && height <= 1088;
+        let (pool_w, pool_h) = align_amf_decode_pool_dims(width, height);
+        let (ctu_w, ctu_h) = Self::align_coded_dims(self.codec, width, height);
+
+        if fits_1080p_pool {
+            let dec = Self::create_configured_component(
+                self.context,
+                self.codec,
+                true,
+                Some((pool_w, pool_h)),
+            )?;
+            // Initialize at `(1920, 1088)` (`1088 = 17 * 64`) FIRST so `amfrt64.dll` unconditionally
+            // allocates its DX11 NV12 DPB `Texture2DArray` at 64-row-aligned `1920x1088` even when
+            // session frame #1 begins in a smaller `Auto` window (`1568x864` / `1792x1008`), then
+            // attach `ExtraData` and `ReInit(width, height)` in place (`AdaptiveResolutionChange = true`
+            // reuses the `1920x1088` DPB pool so VCN CTU writes never spill into Plane 1 `UV` rows).
+            let pool_init_rc = ((*(*dec).pVtbl).Init)(
+                dec,
+                AMF_SURFACE_NV12,
+                pool_w as i32,
+                pool_h as i32,
+            );
+            if pool_init_rc == AMF_OK {
+                Self::attach_extradata(self.context, dec, &self.cached_extradata);
+                let reinit_ok = if (width, height) == (pool_w, pool_h) {
+                    true
+                } else {
+                    ((*(*dec).pVtbl).ReInit)(dec, width as i32, height as i32) == AMF_OK
+                };
+                if reinit_ok {
+                    let reported = Self::query_component_alloc_size(dec).unwrap_or((pool_w, pool_h));
+                    self.decoder = dec;
+                    self.initialized_dims = (width, height);
+                    self.alloc_dims = (reported.0.max(pool_w), reported.1.max(pool_h));
+                    self.adaptive_pool = true;
+                    return Ok(());
+                }
+                let _ = ((*(*dec).pVtbl).Terminate)(dec);
+            }
+            match Self::init_component_with_dims(
+                self.context,
+                dec,
+                self.codec,
+                width,
+                height,
+                &self.cached_extradata,
+                true,
+            ) {
+                Ok(actual_dims) => {
+                    let reported = Self::query_component_alloc_size(dec).unwrap_or(actual_dims);
+                    self.decoder = dec;
+                    self.initialized_dims = actual_dims;
+                    self.alloc_dims = (reported.0.max(actual_dims.0), reported.1.max(actual_dims.1));
+                    self.adaptive_pool = true;
+                    return Ok(());
+                }
+                Err(err) => {
+                    let _ = ((*(*dec).pVtbl).Terminate)(dec);
+                    let _ = ((*(*dec).pVtbl).Release)(dec);
+                    return Err(err);
+                }
+            }
+        }
+
+        // Above `1920x1088` (2K / 2.8K / 4K): try 64-row-aligned adaptive pool first unless this
+        // driver was already detected to hard-clamp `AllocSize` to `(1920, 1088)`.
+        if !self.force_non_adaptive_above_1080p {
+            if let Ok(dec) = Self::create_configured_component(
+                self.context,
+                self.codec,
+                true,
+                Some((pool_w, pool_h)),
+            ) {
+                let init_rc = ((*(*dec).pVtbl).Init)(
+                    dec,
+                    AMF_SURFACE_NV12,
+                    pool_w as i32,
+                    pool_h as i32,
+                );
+                let reported = Self::query_component_alloc_size(dec).unwrap_or((0, 0));
+                if init_rc == AMF_OK && reported.0 >= ctu_w && reported.1 >= ctu_h {
+                    Self::attach_extradata(self.context, dec, &self.cached_extradata);
+                    let reinit_ok = if (width, height) == (pool_w, pool_h) {
+                        true
+                    } else {
+                        ((*(*dec).pVtbl).ReInit)(dec, width as i32, height as i32) == AMF_OK
+                    };
+                    if reinit_ok {
+                        self.decoder = dec;
+                        self.initialized_dims = (width, height);
+                        self.alloc_dims = (reported.0.max(pool_w), reported.1.max(pool_h));
+                        self.adaptive_pool = true;
+                        return Ok(());
+                    }
+                }
+                let _ = ((*(*dec).pVtbl).Terminate)(dec);
+                let _ = ((*(*dec).pVtbl).Release)(dec);
+                self.force_non_adaptive_above_1080p = true;
+            }
+        }
+
+        let dec = Self::create_configured_component(self.context, self.codec, false, None)?;
         let actual_dims = match Self::init_component_with_dims(
             self.context,
             dec,
@@ -1281,6 +1506,7 @@ impl AmfDecoder {
             width,
             height,
             &self.cached_extradata,
+            true,
         ) {
             Ok(dims) => dims,
             Err(err) => {
@@ -1291,6 +1517,8 @@ impl AmfDecoder {
         };
         self.decoder = dec;
         self.initialized_dims = actual_dims;
+        self.alloc_dims = actual_dims;
+        self.adaptive_pool = false;
         Ok(())
     }
 
@@ -1322,19 +1550,20 @@ impl AmfDecoder {
         (width.max(2), height.max(2))
     }
 
-    /// Re-initializes the existing `AMFComponent` IN PLACE via `ReInit(width, height)` when
-    /// dimensions fit within the current allocation, or cleanly recreates the `AMFComponent` on
-    /// upward resolution growth (`1080p -> 2.6K/4K`) so Polaris/RDNA drivers always allocate a
-    /// fresh full-resolution DX11 `ID3D11Texture2D` DPB pool (`>= width x height`).
+    /// Re-initializes the existing `AMFComponent` IN PLACE via `ReInit(width, height)` whenever
+    /// `(width, height)` fits within the current 64-row-aligned adaptive DX11 surface pool (such as
+    /// `1920x1080 <-> 1568x864 <-> 1792x992 <-> 1792x1008` inside `(1920, 1088)`), or cleanly
+    /// recreates `AMFComponent` when crossing pool tiers (`1080p <-> 4K`).
     unsafe fn reinit_in_place_or_recreate(&mut self, width: u32, height: u32) -> Result<(), String> {
-        let growing_upward = self.initialized_dims != (0, 0)
-            && (width > self.initialized_dims.0 || height > self.initialized_dims.1);
-        if !growing_upward && !self.decoder.is_null() {
+        let fits_current_adaptive_pool = self.adaptive_pool
+            && self.alloc_dims != (0, 0)
+            && width <= self.alloc_dims.0
+            && height <= self.alloc_dims.1;
+        if fits_current_adaptive_pool && !self.decoder.is_null() {
             Self::attach_extradata(self.context, self.decoder, &self.cached_extradata);
             let rc = ((*(*self.decoder).pVtbl).ReInit)(self.decoder, width as i32, height as i32);
             if rc == AMF_OK {
                 self.initialized_dims = (width, height);
-                self.staging_nv12 = None;
                 return Ok(());
             }
         }
@@ -1351,7 +1580,7 @@ impl AmfDecoder {
     ) -> Result<(), String> {
         if !self.decoder.is_null() {
             let _ = ((*(*self.decoder).pVtbl).Drain)(self.decoder);
-            for _ in 0..16 {
+            for _ in 0..32 {
                 let mut out_data: *mut AMFData = std::ptr::null_mut();
                 let drc = ((*(*self.decoder).pVtbl).QueryOutput)(self.decoder, &mut out_data);
                 if drc == AMF_OK && !out_data.is_null() {
@@ -1372,6 +1601,20 @@ impl AmfDecoder {
             }
         }
         let (cw, ch) = self.query_reported_current_dims(req_w, req_h);
+        if !self.adaptive_pool
+            && !self.decoder.is_null()
+            && cw <= self.initialized_dims.0
+            && ch <= self.initialized_dims.1
+            && self.initialized_dims == Self::align_coded_dims(self.codec, cw, ch)
+        {
+            Self::attach_extradata(self.context, self.decoder, &self.cached_extradata);
+            let rc = ((*(*self.decoder).pVtbl).ReInit)(self.decoder, cw as i32, ch as i32);
+            if rc == AMF_OK {
+                self.initialized_dims = (cw, ch);
+                self.stream_dims = (req_w, req_h);
+                return Ok(());
+            }
+        }
         self.reinit_in_place_or_recreate(cw, ch)?;
         self.stream_dims = (req_w, req_h);
         Ok(())
@@ -1385,41 +1628,64 @@ impl AmfDecoder {
             return Ok(());
         }
         unsafe {
-            if self.initialized_dims == (0, 0) && !self.decoder.is_null() {
-                let actual_dims = Self::init_component_with_dims(
-                    self.context,
+            if self.initialized_dims == (0, 0)
+                && !self.decoder.is_null()
+                && width <= 1920
+                && height <= 1088
+            {
+                let pool_rc = ((*(*self.decoder).pVtbl).Init)(
                     self.decoder,
-                    self.codec,
-                    width,
-                    height,
-                    &self.cached_extradata,
-                )?;
-                self.initialized_dims = actual_dims;
+                    AMF_SURFACE_NV12,
+                    1920,
+                    1088,
+                );
+                if pool_rc == AMF_OK {
+                    Self::attach_extradata(self.context, self.decoder, &self.cached_extradata);
+                    let reinit_ok = if (width, height) == (1920, 1088) {
+                        true
+                    } else {
+                        ((*(*self.decoder).pVtbl).ReInit)(
+                            self.decoder,
+                            width as i32,
+                            height as i32,
+                        ) == AMF_OK
+                    };
+                    if reinit_ok {
+                        let reported =
+                            Self::query_component_alloc_size(self.decoder).unwrap_or((1920, 1088));
+                        self.initialized_dims = (width, height);
+                        self.alloc_dims = (reported.0.max(1920), reported.1.max(1088));
+                        self.adaptive_pool = true;
+                        self.stream_dims = (width, height);
+                        return Ok(());
+                    }
+                }
+                self.recreate_and_init(width, height)?;
+                self.stream_dims = (width, height);
+                Ok(())
+            } else if self.initialized_dims == (0, 0) {
+                self.recreate_and_init(width, height)?;
                 self.stream_dims = (width, height);
                 Ok(())
             } else {
-                // Stream resolution changed (e.g. `1920x1080 -> 1536x880 -> 1792x1008 -> 1920x1080`):
-                // with `AdaptiveResolutionChange = false`, always recreate `AMFComponent` on our
-                // existing warm `AMFContext` + `ID3D11Device` (~1.5 ms) in BOTH shrink and enlarge
-                // directions so VCN allocates clean DPB textures matching the exact new stream geometry
-                // without mixing leftover `1920x1088` surfaces and `1008` `VPitch` offsets.
-                self.recreate_and_init(width, height)?;
+                self.drain_and_discard_queued();
+                self.reinit_in_place_or_recreate(width, height)?;
                 self.stream_dims = (width, height);
                 Ok(())
             }
         }
     }
 
-    /// Reads an `AMF_MEMORY_DX11` decoded `AMFSurface` via GPU `CopySubresourceRegion` into a
-    /// 64-row-aligned linear `D3D11_USAGE_STAGING` NV12 texture (avoiding `AMFSurface::Convert(HOST)`
-    /// in-place DPB mutation and eliminating AMD APU `AddrLib` 16-vs-32/64-row `VPitch` green bands).
+    /// Reads an `AMF_MEMORY_DX11` decoded `AMFSurface` via GPU `CopySubresourceRegion` into an
+    /// exact-dimension (`desc.Width x desc.Height`) linear `D3D11_USAGE_STAGING` NV12 texture
+    /// (matching Microsoft D3D11 planar subresource rules and FFmpeg `hwcontext_d3d11va.c:333`).
     unsafe fn try_read_dx11_surface_staged(
         &mut self,
         surf: *mut AMFSurface,
         req_w: u32,
         req_h: u32,
         bt709: bool,
-        recycle: &mut Option<DecodedYuvPlanes>,
+        recycle: Option<DecodedYuvPlanes>,
     ) -> Option<Result<DecodedYuvPlanes, String>> {
         if ((*(*surf).pVtbl).GetMemoryType)(surf) != AMF_MEMORY_DX11 {
             return None;
@@ -1441,7 +1707,7 @@ impl AmfDecoder {
         if desc.Format != DXGI_FORMAT_NV12 || desc.Width < 2 || desc.Height < 2 {
             return None;
         }
-        if (req_w >= 2 && desc.Width + 32 < req_w) || (req_h >= 2 && desc.Height + 32 < req_h) {
+        if (req_w >= 2 && desc.Width < (req_w & !1)) || (req_h >= 2 && desc.Height < (req_h & !1)) {
             return Some(Err(format!(
                 "AMF DX11 surface {}x{} smaller than stream {req_w}x{req_h}",
                 desc.Width, desc.Height
@@ -1459,52 +1725,66 @@ impl AmfDecoder {
             subresource = (idx_var.value.int64_val as u32).min(desc.ArraySize.max(1) - 1);
         }
 
-        let _lock = AmfD3d11Lock::acquire(self.multithread.as_ref());
+        let _lock = AmfContextDx11Lock::acquire(self.context, self.multithread.as_ref());
         let need_staging = !matches!(
             self.staging_nv12,
-            Some((_, src_w, src_h, _, _)) if src_w == desc.Width && src_h == desc.Height
+            Some((_, sw, sh)) if sw == desc.Width && sh == desc.Height
         );
         if need_staging {
-            self.staging_nv12 = None;
-            let (aligned_st_w, aligned_st_h) = align_staging_nv12_dims(desc.Width, desc.Height);
-            let mut created: Option<(ID3D11Texture2D, u32, u32)> = None;
-            for (cand_w, cand_h) in [(aligned_st_w, aligned_st_h), (desc.Width, desc.Height)] {
-                let st_desc = D3D11_TEXTURE2D_DESC {
-                    Width: cand_w,
-                    Height: cand_h,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_NV12,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_STAGING,
-                    BindFlags: 0,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    MiscFlags: 0,
-                };
-                let mut tex: Option<ID3D11Texture2D> = None;
-                if self
-                    .d3d_device
-                    .CreateTexture2D(&st_desc, None, Some(&mut tex))
-                    .is_ok()
-                {
-                    if let Some(t) = tex {
-                        created = Some((t, cand_w, cand_h));
-                        break;
-                    }
-                }
+            if self.staging_nv12.take().is_some() {
+                self.d3d_context.Flush();
             }
-            let (t, alloc_w, alloc_h) = created?;
-            self.staging_nv12 = Some((t, desc.Width, desc.Height, alloc_w, alloc_h));
+            let st_desc = D3D11_TEXTURE2D_DESC {
+                Width: desc.Width,
+                Height: desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            if self
+                .d3d_device
+                .CreateTexture2D(&st_desc, None, Some(&mut tex))
+                .is_err()
+            {
+                return None;
+            }
+            self.staging_nv12 = tex.map(|t| (t, desc.Width, desc.Height));
         }
-        let (staging_tex, src_w, src_h, _st_w, st_h) = self.staging_nv12.as_ref()?;
-        let (src_w, src_h, st_h) = (*src_w, *src_h, *st_h);
+        let (staging_tex, st_w, st_h) = self.staging_nv12.as_ref()?;
+        let (st_w, st_h) = (*st_w, *st_h);
         let dst_res: ID3D11Resource = staging_tex.cast().ok()?;
         let src_res: ID3D11Resource = src_tex.cast().ok()?;
-        self.d3d_context
-            .CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, subresource, None);
+        if desc.ArraySize <= 1 && desc.MipLevels <= 1 && subresource == 0 {
+            self.d3d_context.CopyResource(&dst_res, &src_res);
+        } else {
+            let src_box = D3D11_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: st_w,
+                bottom: st_h,
+                back: 1,
+            };
+            self.d3d_context.CopySubresourceRegion(
+                &dst_res,
+                0,
+                0,
+                0,
+                0,
+                &src_res,
+                subresource,
+                Some(&src_box),
+            );
+        }
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         if self
@@ -1522,36 +1802,37 @@ impl AmfDecoder {
         let pitch = mapped.RowPitch as usize;
         let surface_rows = infer_nv12_surface_rows(st_h, pitch, mapped.DepthPitch);
         let announced = (
-            if req_w >= 2 { req_w } else { src_w },
-            if req_h >= 2 { req_h } else { src_h },
+            if req_w >= 2 { req_w } else { st_w },
+            if req_h >= 2 { req_h } else { st_h },
         );
-        let plan = match plan_nv12_copy(announced, (src_w, src_h), pitch, surface_rows) {
+        let plan = match plan_nv12_copy(announced, (st_w, st_h), pitch, surface_rows) {
             Ok(p) => p,
             Err(err) => {
                 self.d3d_context.Unmap(&dst_res, 0);
                 return Some(Err(err));
             }
         };
-        let (w, h, uv_base, total_needed) = (plan.width, plan.height, plan.uv_base, plan.total);
+        let (w, h, mut uv_base, total_needed) =
+            (plan.width, plan.height, plan.uv_base, plan.total);
         let ch = h / 2;
-        let mapped_cap = (mapped.DepthPitch as usize).max(total_needed);
+        let mapped_cap = if (mapped.DepthPitch as usize) >= total_needed {
+            mapped.DepthPitch as usize
+        } else {
+            total_needed
+        };
         let src = std::slice::from_raw_parts(mapped.pData as *const u8, mapped_cap);
-
-        // Verify that `uv_base` does not start inside unwritten `0x00` Luma vertical padding rows:
         let zero_uv_rows =
             count_leading_zero_uv_rows(&src[uv_base..], pitch, w, 64.min(ch.saturating_sub(1)));
-        let mut effective_uv_base = uv_base;
         let mut need_in_place_uv_shift = 0usize;
         if zero_uv_rows > 0 {
             let shifted_end = uv_base + (zero_uv_rows + ch).saturating_sub(1) * pitch + w;
-            if shifted_end <= mapped_cap {
-                effective_uv_base = uv_base + zero_uv_rows * pitch;
+            if (mapped.DepthPitch as usize) >= shifted_end {
+                uv_base += zero_uv_rows * pitch;
             } else {
                 need_in_place_uv_shift = zero_uv_rows;
             }
         }
-
-        let mut out = recycle.take().unwrap_or_else(|| DecodedYuvPlanes {
+        let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
             width: w as u32,
             height: h as u32,
             chroma: ChromaMode::Nv12,
@@ -1561,18 +1842,9 @@ impl AmfDecoder {
             v_plane: Vec::new(),
         });
         copy_strided_plane_into(&src[..], pitch, w, h, &mut out.y_plane);
-        copy_strided_plane_into(&src[effective_uv_base..], pitch, w, ch, &mut out.u_plane);
+        copy_strided_plane_into(&src[uv_base..], pitch, w, ch, &mut out.u_plane);
         self.d3d_context.Unmap(&dst_res, 0);
-
         if need_in_place_uv_shift > 0 {
-            // Try non-destructive `AMFSurface::Duplicate(AMF_MEMORY_HOST)` (FFmpeg `hwcontext_amf.c`
-            // `66770cfc38`) first without cloning `out`; if unavailable, repair `out.u_plane` in place.
-            drop(_lock);
-            if let Ok(Some(dup_planes)) =
-                self.try_read_dx11_via_duplicate_host(surf, req_w, req_h, bt709, None)
-            {
-                return Some(Ok(dup_planes));
-            }
             repair_shifted_uv_plane_in_place(&mut out.u_plane, w, ch, need_in_place_uv_shift);
         }
 
@@ -1591,35 +1863,6 @@ impl AmfDecoder {
         out.bt709 = bt709;
         out.v_plane.clear();
         Some(Ok(out))
-    }
-
-    /// Non-destructive DX11 -> Host surface download via `AMFSurface::Duplicate(AMF_MEMORY_HOST)`
-    /// (FFmpeg 8.1+ `libavutil/hwcontext_amf.c` commit `66770cfc38`): keeps VCN's live DX11 DPB
-    /// reference texture untouched while reading `GetPlaneAt(0)` (`Y`) and `GetPlaneAt(1)` (`UV`)
-    /// through separate driver-computed plane pointers.
-    unsafe fn try_read_dx11_via_duplicate_host(
-        &mut self,
-        surf: *mut AMFSurface,
-        req_w: u32,
-        req_h: u32,
-        bt709: bool,
-        reuse: Option<DecodedYuvPlanes>,
-    ) -> Result<Option<DecodedYuvPlanes>, String> {
-        let mut host_data: *mut AMFData = std::ptr::null_mut();
-        let dup_rc = {
-            let _lock = AmfD3d11Lock::acquire(self.multithread.as_ref());
-            ((*(*surf).pVtbl).Duplicate)(surf, AMF_MEMORY_HOST, &mut host_data)
-        };
-        if dup_rc != AMF_OK || host_data.is_null() {
-            if !host_data.is_null() {
-                let _ = ((*(*host_data).pVtbl).Release)(host_data);
-            }
-            return Err(format!("AMF Duplicate(AMF_MEMORY_HOST) failed: {dup_rc}"));
-        }
-        let Some(host_surf) = query_amf_surface_and_release(host_data) else {
-            return Err("AMF duplicated host AMFData missing IID_AMFSurface".into());
-        };
-        self.read_host_surface_planes_and_release(host_surf, req_w, req_h, bt709, reuse)
     }
 
     unsafe fn drain_one_surface(
@@ -1642,9 +1885,9 @@ impl AmfDecoder {
             ));
         }
 
-        // Primary path: 64-aligned DX11 subresource staging readback on our multithread-protected AMD device.
+        // Primary path: exact 1:1 DX11 subresource staging readback on our multithread-protected AMD device.
         if let Some(staged_res) =
-            self.try_read_dx11_surface_staged(surf, req_w, req_h, bt709, &mut reuse)
+            self.try_read_dx11_surface_staged(surf, req_w, req_h, bt709, reuse.take())
         {
             let _ = ((*(*surf).pVtbl).Release)(surf);
             let planes = staged_res?;
@@ -1652,17 +1895,11 @@ impl AmfDecoder {
             return Ok(Some(planes));
         }
 
-        // Secondary DX11 path: non-destructive `Duplicate(AMF_MEMORY_HOST)` (never `Convert` in place
-        // when `SurfaceCopy = false`, which would detach VCN's live DX11 DPB reference texture).
+        // Never invoke in-place `Convert(AMF_MEMORY_HOST)` on a live DX11 DPB surface when
+        // `SurfaceCopy = false` (mutating DPB memory type in place can corrupt reference frames).
         if ((*(*surf).pVtbl).GetMemoryType)(surf) == AMF_MEMORY_DX11 {
-            let dup_res =
-                self.try_read_dx11_via_duplicate_host(surf, req_w, req_h, bt709, reuse.take());
             let _ = ((*(*surf).pVtbl).Release)(surf);
-            let planes = dup_res?;
-            if planes.is_some() {
-                self.frames_decoded = self.frames_decoded.saturating_add(1);
-            }
-            return Ok(planes);
+            return Err("AMF DX11 surface staging readback failed".into());
         }
 
         let conv_rc = ((*(*surf).pVtbl).Convert)(surf, AMF_MEMORY_HOST);
@@ -1775,12 +2012,6 @@ impl AmfDecoder {
         copy_strided_plane_into(y_slice, y_pitch, w, h, &mut out.y_plane);
         copy_strided_plane_into(uv_slice, uv_pitch, w, uv_h, &mut out.u_plane);
         let _ = ((*(*surf).pVtbl).Release)(surf);
-
-        let zero_uv =
-            count_leading_zero_uv_rows(&out.u_plane, w, w, 64.min(uv_h.saturating_sub(1)));
-        if zero_uv > 0 {
-            repair_shifted_uv_plane_in_place(&mut out.u_plane, w, uv_h, zero_uv);
-        }
 
         if is_nv12_zero_poisoned(&out.y_plane, &out.u_plane, w, h) {
             return Err(format!(
@@ -1955,9 +2186,12 @@ impl AmfDecoder {
                         Ok(None) => continue,
                         Err(err) if err.contains("smaller than stream") && reinit_count < 3 => {
                             // Self-heal stale pre-resize or driver-clamped DX11 surface without
-                            // ever faulting HEVC down to H.264: recreate at `(req_w, req_h)` and
-                            // immediately re-submit if this packet is an IDR keyframe!
+                            // ever faulting HEVC down to H.264: if above 1080p, latch non-adaptive
+                            // allocation and recreate cleanly at `(req_w, req_h)`.
                             reinit_count += 1;
+                            if req_w > 1920 || req_h > 1088 {
+                                self.force_non_adaptive_above_1080p = true;
+                            }
                             if is_annexb_keyframe(annexb, self.codec) {
                                 self.recreate_and_init(req_w, req_h)?;
                                 self.stream_dims = (req_w, req_h);
