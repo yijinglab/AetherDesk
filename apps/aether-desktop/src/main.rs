@@ -137,7 +137,7 @@ fn save_signal_url_locally(url: &str) {
     let _ = std::fs::write(path, url.trim());
 }
 
-fn load_saved_relay_url() -> Option<String> {
+pub(crate) fn load_saved_relay_url() -> Option<String> {
     std::fs::read_to_string(relay_settings_file_path())
         .ok()
         .map(|s| s.trim().to_string())
@@ -444,15 +444,19 @@ fn run_headless_service_host() -> anyhow::Result<()> {
                     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
                     let active_done = active_session.clone();
                     let seq_done = session_seq.clone();
+                    let node_done = node.clone();
                     tokio::spawn(async move {
                         let _ = presenter::serve_authenticated_peer(host_session, stop_flag, tx).await;
                         finished.store(true, Ordering::Release);
                         done_notify.notify_waiters();
                         if seq_done.load(Ordering::Acquire) == my_id {
-                            let mut g = active_done.lock();
-                            if g.as_ref().is_some_and(|s| s.id == my_id) {
-                                *g = None;
+                            {
+                                let mut g = active_done.lock();
+                                if g.as_ref().is_some_and(|s| s.id == my_id) {
+                                    *g = None;
+                                }
                             }
+                            node_done.refresh_transport_after_session().await;
                         }
                     });
                 }
@@ -1171,6 +1175,7 @@ fn main() -> anyhow::Result<()> {
                         let sess_holder_done = sess_holder.clone();
                         let sess_seq_done = sess_seq_boot.clone();
                         let auto_rotate_done = auto_rot_boot.clone();
+                        let node_done = node.clone();
                         tokio::spawn(async move {
                             let _ = presenter::serve_authenticated_peer(
                                 host_session,
@@ -1188,6 +1193,7 @@ fn main() -> anyhow::Result<()> {
                                         *guard = None;
                                     }
                                 }
+                                node_done.refresh_transport_after_session().await;
                                 let next_pass = if auto_rotate_done.load(Ordering::Relaxed) {
                                     let next = generate_6digit_passcode();
                                     *pass_rotate.write() = next.clone();

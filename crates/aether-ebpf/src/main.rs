@@ -184,15 +184,16 @@ pub fn aether_xdp_relay(ctx: XdpContext) -> u32 {
         }
     }
 
-    // 6. Throttled clock sampling: only invoke `bpf_ktime_get_ns()` once every 64 packets!
-    if (seq & 63) == 1 {
+    // 6. Throttled clock sampling: invoke `bpf_ktime_get_ns()` once every 8 packets (`~3.2s`
+    //    even during 0-FPS idle keepalive punches) and slide the 60s TTL whenever <45s remains!
+    if (seq & 7) == 1 {
         let now_ns = unsafe { bpf_ktime_get_ns() };
         let exp_ns = unsafe { (*entry_ptr).expires_at_ns };
         if exp_ns > 0 && exp_ns <= now_ns {
             unsafe { (*stats_ptr).dropped_expired += 1 };
             return xdp_action::XDP_DROP;
         }
-        if exp_ns > 0 && exp_ns.saturating_sub(now_ns) < 35_000_000_000 {
+        if exp_ns > 0 && exp_ns.saturating_sub(now_ns) < 45_000_000_000 {
             unsafe { (*entry_ptr).expires_at_ns = now_ns + XDP_SESSION_TTL_NS };
         }
     }

@@ -157,6 +157,9 @@ struct SharedEncoderState {
     /// `false` = OfficeSharp (default: lock native/requested resolution, lower bitrate + FPS on weak links);
     /// `true` = FluidMotion (lock native/requested resolution and FPS, lower only bitrate on weak links).
     fluid_motion: bool,
+    /// Set by the encoder thread when desktop motion resumes after `>= 10 s` of 0-FPS idle on an
+    /// `L5-Relay` TCP WebSocket tunnel so `ctrl_task` soft-starts ABR alongside TCP slow-start.
+    relay_idle_resumed: bool,
 }
 
 /// Capacity-1 overwrite slot decoupling DXGI screen capture from network congestion.
@@ -250,6 +253,7 @@ pub async fn serve_authenticated_peer(
         auto_fps: true,
         auto_bitrate: true,
         fluid_motion: false,
+        relay_idle_resumed: false,
     }));
 
     let active_monitor = Arc::new(AtomicU32::new(0));
@@ -258,6 +262,10 @@ pub async fn serve_authenticated_peer(
     let force_cursor_cap = force_cursor_refresh;
     let active_monitor_rect = Arc::new(Mutex::new(None::<(i32, i32, i32, i32)>));
     let conn = session.conn.clone();
+    let configured_relay_url = session
+        .configured_relay_url
+        .clone()
+        .or_else(crate::load_saved_relay_url);
     let granted_caps = session.granted_caps;
     let ctrl_tx = Arc::new(tokio::sync::Mutex::new(session.ctrl_tx));
     let frame_sent_times = Arc::new(Mutex::new(VecDeque::<(u32, Instant, u32)>::with_capacity(64)));
@@ -268,120 +276,252 @@ pub async fn serve_authenticated_peer(
     let capture_wake = Arc::new(CaptureWakeSignal::new());
     let udp_fastpath: Arc<Mutex<Option<Arc<aether_net::udp_fastpath::UdpFastPath>>>> =
         Arc::new(Mutex::new(None));
+    let allocated_udp_session: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
+    let (input_frame_tx, input_frame_rx) =
+        std::sync::mpsc::channel::<(SequencedInputFrame, bool)>();
+    let input_enabled = (granted_caps & CAP_INPUT_CONTROL) != 0;
 
-    // Optional ultra-fast raw UDP relay fast-path negotiator (active only on Relay paths;
-    // transparently falls back to QUIC datagrams if UDP 3478 is blocked or path upgrades to Direct).
+    // Self-healing raw UDP relay fast-path supervisor (`aether-relay:3478/udp`, eBPF/XDP):
+    // - Sends 400 ms bidirectional keepalive punches (`64 * 0.4s = 25.6s < 35s` in-kernel XDP TTL
+    //   window) + 20s HTTP control-plane renewals so long idle periods never expire `L4-XDP`.
+    // - Ignores degraded high-RTT (`>= 95 ms`) direct paths cached by `iroh`'s 60s `RemoteStateActor`
+    //   so `BiasedRttPathSelector` can never hijack a 22–50 ms XDP session onto a 500 ms+ path.
+    // - Automatically re-binds a fresh UDP port and re-offers `UdpFastPathOffer` if NAT mapping or
+    //   relay session state ever expires, and sends `DELETE /udp/session` cleanly on teardown.
     let udp_fp_negotiator = {
         let conn_fp = conn.clone();
         let ctrl_tx_fp = ctrl_tx.clone();
         let fp_slot = udp_fastpath.clone();
+        let alloc_slot = allocated_udp_session.clone();
+        let fp_input_tx = input_frame_tx.clone();
+        let fp_nack_cache = retransmit_cache.clone();
         let stop_fp = Arc::new(AtomicBool::new(false));
         let stop_fp_task = stop_fp.clone();
         let handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            if stop_fp_task.load(Ordering::Relaxed) || conn_fp.close_reason().is_some() {
-                return;
-            }
-            let Some(active_relay) = aether_net::active_relay_url(&conn_fp) else {
-                return;
-            };
-            let mut candidates: Vec<String> = std::env::var("AETHER_RELAY_URLS")
-                .ok()
-                .map(|v| {
-                    v.split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !candidates.iter().any(|u| u == &active_relay) {
-                candidates.insert(0, active_relay.clone());
-            }
-            let chosen_relay = aether_net::udp_fastpath::select_fastest_relay_node(&candidates)
-                .await
-                .unwrap_or(active_relay);
+            tokio::time::sleep(Duration::from_millis(120)).await;
             let ctrl_token = crate::load_saved_relay_control_token();
-            let alloc = match aether_net::udp_fastpath::allocate_udp_relay_session(
-                &chosen_relay,
-                ctrl_token.as_deref(),
-            )
-            .await
-            {
-                Ok(a) => a,
-                Err(err) => {
-                    tracing::debug!("UDP fast-path unavailable on {chosen_relay}: {err:#}");
-                    return;
-                }
-            };
-            let e2ee_key = aether_net::udp_fastpath::generate_e2ee_key();
+            let mut unconfirmed_attempt: u32 = 0;
 
-            let fp = match aether_net::udp_fastpath::UdpFastPath::bind(
-                alloc.relay_udp_addr,
-                alloc.session_a_to_b,
-                alloc.session_b_to_a,
-                alloc.relay_secret,
-                e2ee_key,
-            )
-            .await
-            {
-                Ok(fp) => fp,
-                Err(err) => {
-                    tracing::debug!("UDP fast-path bind failed: {err:#}");
-                    return;
+            while !stop_fp_task.load(Ordering::Relaxed) && conn_fp.close_reason().is_none() {
+                if aether_net::is_fast_direct_path(aether_net::active_path_stats(&conn_fp).as_ref())
+                {
+                    *fp_slot.lock() = None;
+                    let prev_alloc = alloc_slot.lock().take();
+                    if let Some((base, sid)) = prev_alloc {
+                        let _ = aether_net::udp_fastpath::delete_udp_relay_session(
+                            &base,
+                            sid,
+                            ctrl_token.as_deref(),
+                        )
+                        .await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
                 }
-            };
 
-            let offer = ControlMessage::UdpFastPathOffer {
-                relay_udp_addr: alloc.relay_udp_addr.to_string(),
-                session_id_send: alloc.session_b_to_a,
-                session_id_recv: alloc.session_a_to_b,
-                relay_secret: alloc.relay_secret,
-                e2ee_key,
-            };
-            {
-                let mut g = ctrl_tx_fp.lock().await;
-                if aether_net::write_control_msg(&mut g, &offer).await.is_err() {
-                    return;
+                let discovered_relay = aether_net::any_relay_url(&conn_fp)
+                    .or_else(|| configured_relay_url.clone());
+                let mut candidates: Vec<String> = std::env::var("AETHER_RELAY_URLS")
+                    .ok()
+                    .map(|v| {
+                        v.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(ref url) = discovered_relay {
+                    if !candidates.iter().any(|u| u == url) {
+                        candidates.insert(0, url.clone());
+                    }
                 }
-            }
-            tracing::info!(
-                "UDP fast-path offered to viewer via {} (ttl={}s)",
-                alloc.relay_udp_addr,
-                alloc.ttl_secs
-            );
-            *fp_slot.lock() = Some(fp.clone());
+                let Some(primary_relay) = candidates.first().cloned() else {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                };
+                let chosen_relay =
+                    aether_net::udp_fastpath::select_fastest_relay_node(&candidates)
+                        .await
+                        .unwrap_or(primary_relay);
 
-            let fp_rx = fp.clone();
-            let stop_rx = stop_fp_task.clone();
-            let rx_task = tokio::spawn(async move {
-                while !stop_rx.load(Ordering::Relaxed) {
-                    if fp_rx.recv_datagram().await.is_err() {
+                let alloc = match aether_net::udp_fastpath::allocate_udp_relay_session(
+                    &chosen_relay,
+                    ctrl_token.as_deref(),
+                )
+                .await
+                {
+                    Ok(a) => a,
+                    Err(err) => {
+                        tracing::debug!("UDP fast-path unavailable on {chosen_relay}: {err:#}");
+                        unconfirmed_attempt = unconfirmed_attempt.saturating_add(1);
+                        let backoff_s = match unconfirmed_attempt {
+                            1 => 5,
+                            2 => 15,
+                            _ => 45,
+                        };
+                        tokio::time::sleep(Duration::from_secs(backoff_s)).await;
+                        continue;
+                    }
+                };
+                *alloc_slot.lock() = Some((alloc.relay_http_base.clone(), alloc.session_a_to_b));
+
+                let e2ee_key = aether_net::udp_fastpath::generate_e2ee_key();
+                let fp = match aether_net::udp_fastpath::UdpFastPath::bind(
+                    alloc.relay_udp_addr,
+                    alloc.session_a_to_b,
+                    alloc.session_b_to_a,
+                    alloc.relay_secret,
+                    e2ee_key,
+                )
+                .await
+                {
+                    Ok(fp) => fp,
+                    Err(err) => {
+                        tracing::debug!("UDP fast-path bind failed: {err:#}");
+                        let prev_alloc = alloc_slot.lock().take();
+                        if let Some((base, sid)) = prev_alloc {
+                            let _ = aether_net::udp_fastpath::delete_udp_relay_session(
+                                &base,
+                                sid,
+                                ctrl_token.as_deref(),
+                            )
+                            .await;
+                        }
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
+                };
+
+                let offer = ControlMessage::UdpFastPathOffer {
+                    relay_udp_addr: alloc.relay_udp_addr.to_string(),
+                    session_id_send: alloc.session_b_to_a,
+                    session_id_recv: alloc.session_a_to_b,
+                    relay_secret: alloc.relay_secret,
+                    e2ee_key,
+                };
+                {
+                    let mut g = ctrl_tx_fp.lock().await;
+                    if aether_net::write_control_msg(&mut g, &offer).await.is_err() {
                         break;
                     }
                 }
-            });
+                tracing::info!(
+                    "UDP fast-path offered to viewer via {} (ttl={}s)",
+                    alloc.relay_udp_addr,
+                    alloc.ttl_secs
+                );
+                *fp_slot.lock() = Some(fp.clone());
 
-            let mut punch_tick = tokio::time::interval(Duration::from_secs(1));
-            let mut renew_counter = 0u32;
-            while !stop_fp_task.load(Ordering::Relaxed) && conn_fp.close_reason().is_none() {
+                let fp_rx = fp.clone();
+                let stop_rx = stop_fp_task.clone();
+                let rx_input_tx = fp_input_tx.clone();
+                let rx_nack_cache = fp_nack_cache.clone();
+                let rx_conn = conn_fp.clone();
+                let rx_task = tokio::spawn(async move {
+                    while !stop_rx.load(Ordering::Relaxed) {
+                        let Ok(raw) = fp_rx.recv_datagram().await else {
+                            break;
+                        };
+                        match aether_net::parse_incoming_datagram(raw) {
+                            Ok(IncomingDatagram::UrgentInput(frame)) if input_enabled => {
+                                if rx_input_tx.send((frame, true)).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(IncomingDatagram::VideoNack(nack)) => {
+                                let shards = rx_nack_cache.lock().take_retransmits(&nack);
+                                for shard in shards {
+                                    if !(fp_rx.is_ready() && fp_rx.try_send_datagram(&shard)) {
+                                        let _ = rx_conn.send_datagram(shard);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+
+                let bound_at = Instant::now();
+                let mut last_renew_at = Instant::now();
+                let unconfirmed_timeout = match unconfirmed_attempt {
+                    0 => Duration::from_secs(6),
+                    1 => Duration::from_secs(15),
+                    2 => Duration::from_secs(30),
+                    _ => Duration::from_secs(60),
+                };
+                let mut punch_tick =
+                    tokio::time::interval(aether_net::udp_fastpath::UDP_FASTPATH_PUNCH_INTERVAL);
+                punch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 punch_tick.tick().await;
-                if aether_net::active_path_stats(&conn_fp).is_some_and(|s| s.is_direct) {
-                    tracing::info!("P2P direct path promoted; releasing Tier-4 XDP UDP fast-path");
-                    *fp_slot.lock() = None;
-                    break;
+
+                let mut need_rebind = false;
+                while !stop_fp_task.load(Ordering::Relaxed) && conn_fp.close_reason().is_none() {
+                    punch_tick.tick().await;
+                    if aether_net::is_fast_direct_path(
+                        aether_net::active_path_stats(&conn_fp).as_ref(),
+                    ) {
+                        tracing::info!(
+                            "low-RTT P2P direct path promoted; parking Tier-4 XDP UDP fast-path"
+                        );
+                        break;
+                    }
+                    let _ = fp.send_punch();
+                    if fp.has_ever_connected() {
+                        unconfirmed_attempt = 0;
+                        if !fp.is_ready() {
+                            tracing::warn!(
+                                "UDP fast-path peer silent for {}ms; self-healing onto fresh UDP session",
+                                fp.peer_silence_ms()
+                            );
+                            need_rebind = true;
+                            break;
+                        }
+                    } else if bound_at.elapsed() >= unconfirmed_timeout {
+                        unconfirmed_attempt = unconfirmed_attempt.saturating_add(1);
+                        tracing::debug!(
+                            "UDP fast-path unconfirmed after {:?} (attempt #{}); refreshing session",
+                            unconfirmed_timeout,
+                            unconfirmed_attempt
+                        );
+                        need_rebind = true;
+                        break;
+                    }
+
+                    if last_renew_at.elapsed()
+                        >= aether_net::udp_fastpath::UDP_FASTPATH_RENEW_INTERVAL
+                    {
+                        last_renew_at = Instant::now();
+                        let renewed = aether_net::udp_fastpath::renew_udp_relay_session(
+                            &alloc.relay_http_base,
+                            alloc.session_a_to_b,
+                            ctrl_token.as_deref(),
+                        )
+                        .await;
+                        if !renewed {
+                            tracing::warn!(
+                                "UDP fast-path HTTP renewal rejected by relay; re-allocating fresh session"
+                            );
+                            need_rebind = true;
+                            break;
+                        }
+                    }
                 }
-                let _ = fp.send_punch();
-                renew_counter = renew_counter.wrapping_add(1);
-                if renew_counter % 30 == 0 {
-                    let _ = aether_net::udp_fastpath::renew_udp_relay_session(
-                        &alloc.relay_http_base,
-                        alloc.session_a_to_b,
+
+                rx_task.abort();
+                *fp_slot.lock() = None;
+                let prev_alloc = alloc_slot.lock().take();
+                if let Some((base, sid)) = prev_alloc {
+                    let _ = aether_net::udp_fastpath::delete_udp_relay_session(
+                        &base,
+                        sid,
                         ctrl_token.as_deref(),
                     )
                     .await;
                 }
+                if need_rebind {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
             }
-            rx_task.abort();
         });
         (stop_fp, handle)
     };
@@ -552,20 +692,36 @@ pub async fn serve_authenticated_peer(
                     // Prefer unblocked QUIC path RTT & Direct/Relay flag so fixed propagation or relay
                     // latency drives path-aware auto-negotiation rather than false congestion backoff.
                     let path_stats = aether_net::active_path_stats(&conn_ctrl);
-                    let transport_rtt_us = path_stats
+                    let fast_direct = aether_net::is_fast_direct_path(path_stats.as_ref());
+                    let xdp_active = !fast_direct
+                        && udp_fp_ctrl
+                            .lock()
+                            .as_ref()
+                            .is_some_and(|fp| fp.is_ready());
+                    let quic_rtt_us = path_stats
                         .as_ref()
                         .map(|s| s.rtt.as_micros() as u32)
-                        .filter(|&r| r > 0)
-                        .unwrap_or(measured_rtt_us);
-                    let is_direct = path_stats.as_ref().map(|s| s.is_direct).unwrap_or(true);
-                    let mode_label = path_stats
-                        .as_ref()
-                        .map(|s| s.mode_label)
-                        .unwrap_or("Relay");
-                    let xdp_active = udp_fp_ctrl
-                        .lock()
-                        .as_ref()
-                        .is_some_and(|fp| fp.is_ready());
+                        .unwrap_or(0);
+                    let transport_rtt_us = if xdp_active && measured_rtt_us > 0 {
+                        if quic_rtt_us > 0 {
+                            quic_rtt_us.min(measured_rtt_us)
+                        } else {
+                            measured_rtt_us
+                        }
+                    } else if quic_rtt_us > 0 {
+                        quic_rtt_us
+                    } else {
+                        measured_rtt_us
+                    };
+                    let is_direct = fast_direct && !xdp_active;
+                    let mode_label = if xdp_active {
+                        "Relay"
+                    } else {
+                        path_stats
+                            .as_ref()
+                            .map(|s| s.mode_label)
+                            .unwrap_or("Relay")
+                    };
                     let active_tier = NetworkTier::classify(is_direct, mode_label, xdp_active);
                     if prev_tier == NetworkTier::Tier5PublicRelay
                         && active_tier != NetworkTier::Tier5PublicRelay
@@ -576,10 +732,26 @@ pub async fn serve_authenticated_peer(
                             active_tier.label()
                         );
                         abr.on_tier_upgrade(active_tier);
+                    } else if prev_tier != NetworkTier::Tier5PublicRelay
+                        && active_tier == NetworkTier::Tier5PublicRelay
+                    {
+                        tracing::warn!(
+                            "network path downgraded {} -> {}; clamping ABR to safe TCP relay budget",
+                            prev_tier.label(),
+                            active_tier.label()
+                        );
+                        abr.on_tier_downgrade(active_tier);
                     } else {
                         abr.set_network_tier(active_tier);
                     }
                     prev_tier = active_tier;
+                    let relay_idle_resumed = {
+                        let mut g = cfg_ctrl.lock();
+                        std::mem::take(&mut g.relay_idle_resumed)
+                    };
+                    if relay_idle_resumed && active_tier == NetworkTier::Tier5PublicRelay {
+                        abr.on_relay_idle_resume();
+                    }
                     let had_backlog = backlog_ctrl.swap(false, Ordering::Relaxed);
                     if had_backlog {
                         abr.note_sender_backlog();
@@ -878,9 +1050,6 @@ pub async fn serve_authenticated_peer(
     //    button/key edges, also as urgent datagrams. Both readers feed a dedicated OS thread running
     //    `InputInjector` so `SendInput` never runs on Tokio worker threads, while `input_stream_task`
     //    loops across `accept_uni` to heal cleanly if the Viewer ever reopens its input stream.
-    let (input_frame_tx, input_frame_rx) =
-        std::sync::mpsc::channel::<(SequencedInputFrame, bool)>();
-    let input_enabled = (granted_caps & CAP_INPUT_CONTROL) != 0;
     if !input_enabled {
         tracing::warn!("input control capability not granted for this session");
     }
@@ -938,9 +1107,10 @@ pub async fn serve_authenticated_peer(
                 Ok(IncomingDatagram::VideoNack(nack)) => {
                     let shards = nack_cache_rx.lock().take_retransmits(&nack);
                     if !shards.is_empty() {
-                        let direct_now = aether_net::active_path_stats(&conn_urgent)
-                            .is_some_and(|s| s.is_direct);
-                        let fp_opt = if !direct_now {
+                        let fast_direct_now = aether_net::is_fast_direct_path(
+                            aether_net::active_path_stats(&conn_urgent).as_ref(),
+                        );
+                        let fp_opt = if !fast_direct_now {
                             udp_fp_nack
                                 .lock()
                                 .as_ref()
@@ -2219,17 +2389,17 @@ pub async fn serve_authenticated_peer(
                 }
 
                 let path_stats = aether_net::active_path_stats(&conn_enc);
-                let direct_path = path_stats.as_ref().is_some_and(|s| s.is_direct);
+                let fast_direct_path = aether_net::is_fast_direct_path(path_stats.as_ref());
                 let is_lan_path = path_stats
                     .as_ref()
                     .is_some_and(|s| s.is_direct && s.mode_label == "LAN");
                 let path_rtt = path_stats.as_ref().map(|s| s.rtt).unwrap_or_default();
                 // Keep RFC1918 `LAN` connections (<25 ms, e.g. across Wi-Fi PSM wakeup) on the
                 // full LAN fast-path (384 KiB burst headroom, zero 2-packet WAN keyframe drip-pacing)!
-                let low_rtt_direct = direct_path
+                let low_rtt_direct = fast_direct_path
                     && (path_rtt < Duration::from_millis(8)
                         || (is_lan_path && path_rtt < Duration::from_millis(25)));
-                let udp_fp_ready_now = !direct_path
+                let udp_fp_ready_now = !fast_direct_path
                     && udp_fp_enc
                         .lock()
                         .as_ref()
@@ -2487,8 +2657,18 @@ pub async fn serve_authenticated_peer(
                 } else {
                     let mut desktop = frame_to_encode.expect("frame_to_encode present");
                     frame_captured_at = Some(desktop.captured_at);
+                    let post_idle_tcp_relay = !udp_fp_ready_now
+                        && !fast_direct_path
+                        && total_encoded_frames > 0
+                        && last_frame_sent.elapsed() >= Duration::from_secs(10);
                     let (force_kf, yuv444, hevc, force_openh264, bitrate_kbps, fec_ratio, max_output) = {
                         let mut g = shared_cfg.lock();
+                        if post_idle_tcp_relay && g.auto_bitrate {
+                            g.relay_idle_resumed = true;
+                            if g.decision.target_bitrate_kbps > 6_000 {
+                                g.decision.target_bitrate_kbps = 6_000;
+                            }
+                        }
                         let fk = g.force_keyframe;
                         g.force_keyframe = false;
                         (
@@ -2687,7 +2867,7 @@ pub async fn serve_authenticated_peer(
                     // keyframe; loss-prone (non-LAN) paths get a little more.
                     let eff_fec_ratio = if encoded.is_keyframe {
                         fec_ratio.max(if low_rtt_direct { 0.25 } else { 0.30 })
-                    } else if direct_path && path_rtt < Duration::from_millis(5) {
+                    } else if fast_direct_path && path_rtt < Duration::from_millis(5) {
                         fec_ratio.min(0.05)
                     } else {
                         fec_ratio
@@ -2712,7 +2892,7 @@ pub async fn serve_authenticated_peer(
                     // Never let quinn evict the oldest queued shards: if the send buffer cannot
                     // hold this whole frame, drop it cleanly and request an IDR instead of losing
                     // an arbitrary middle shard.
-                    let active_udp_fp = if !direct_path {
+                    let active_udp_fp = if !fast_direct_path {
                         udp_fp_enc
                             .lock()
                             .as_ref()
@@ -2936,6 +3116,19 @@ pub async fn serve_authenticated_peer(
     stop_flag.store(true, Ordering::Relaxed);
     udp_fp_negotiator.0.store(true, Ordering::Relaxed);
     udp_fp_negotiator.1.abort();
+    *udp_fastpath.lock() = None;
+    let remaining_udp_alloc = allocated_udp_session.lock().take();
+    if let Some((base_url, sid)) = remaining_udp_alloc {
+        let ctrl_tok = crate::load_saved_relay_control_token();
+        tokio::spawn(async move {
+            let _ = aether_net::udp_fastpath::delete_udp_relay_session(
+                &base_url,
+                sid,
+                ctrl_tok.as_deref(),
+            )
+            .await;
+        });
+    }
     ctrl_task.abort();
     clip_fwd_task.abort();
     input_stream_task.abort();

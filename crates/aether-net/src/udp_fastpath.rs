@@ -34,6 +34,13 @@ use tokio::{
 use url::Url;
 
 pub const UDP_RELAY_HEADER_LEN: usize = 24;
+/// Bidirectional NAT & XDP fast-path keepalive punch cadence (`400 ms` = `2.5 pkt/s`).
+/// At `2.5 pkt/s`, 64 packets complete in `25.6 s` (`< 35 s` kernel sliding renewal window),
+/// guaranteeing in-kernel eBPF/XDP `SESSION_MAP` auto-renewal across arbitrary 0-FPS desktop
+/// idle periods even against unupdated `(seq & 63) == 1` relay servers.
+pub const UDP_FASTPATH_PUNCH_INTERVAL: Duration = Duration::from_millis(400);
+/// Control-plane HTTP `POST /udp/session?id=...` renewal cadence (`20 s`, 3x per 60 s TTL).
+pub const UDP_FASTPATH_RENEW_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Generates a fresh 256-bit CSPRNG end-to-end encryption key (never shared with the relay server).
 pub fn generate_e2ee_key() -> [u8; 32] {
@@ -342,6 +349,26 @@ pub async fn renew_udp_relay_session(
     )
 }
 
+/// Explicitly releases a paired UDP relay session on session teardown or re-allocation
+/// so `UdpRelayTable` and eBPF `SESSION_MAP` free slots immediately without waiting 60s.
+pub async fn delete_udp_relay_session(
+    relay_http_url: &str,
+    session_id: u64,
+    bearer_token: Option<&str>,
+) -> bool {
+    matches!(
+        http_request_simple(
+            relay_http_url,
+            "DELETE",
+            &format!("/udp/session?id={session_id}"),
+            bearer_token,
+            Duration::from_millis(1200),
+        )
+        .await,
+        Ok((200, _))
+    )
+}
+
 // ---------------------------------------------------------------------------
 // High-speed bidirectional E2EE UDP Fast-Path Handle
 // ---------------------------------------------------------------------------
@@ -356,6 +383,7 @@ pub struct UdpFastPath {
     e2ee_cipher: Aes256Gcm,
     next_seq: AtomicU64,
     ready: Arc<AtomicBool>,
+    ever_ready: AtomicBool,
     epoch: Instant,
     last_peer_rx_ms: AtomicU64,
 }
@@ -412,6 +440,7 @@ impl UdpFastPath {
             e2ee_cipher,
             next_seq: AtomicU64::new(1),
             ready: Arc::new(AtomicBool::new(false)),
+            ever_ready: AtomicBool::new(false),
             epoch: Instant::now(),
             last_peer_rx_ms: AtomicU64::new(0),
         });
@@ -436,6 +465,22 @@ impl UdpFastPath {
         // Require a valid authenticated peer packet/punch within the last 4 s;
         // otherwise automatically fall back to QUIC so the stream can never stall at 0 fps.
         now_ms.saturating_sub(last_ms) < 4_000
+    }
+
+    /// Returns `true` if bidirectional UDP reachability was ever confirmed on this socket.
+    /// Used by the supervisor loop to distinguish mid-session NAT/XDP expiry (immediate
+    /// self-healing re-bind) from UDP-blocked networks (exponential backoff).
+    #[inline]
+    pub fn has_ever_connected(&self) -> bool {
+        self.ever_ready.load(Ordering::Acquire)
+    }
+
+    /// Milliseconds elapsed since the last authenticated packet/punch arrived from the peer.
+    #[inline]
+    pub fn peer_silence_ms(&self) -> u64 {
+        let now_ms = self.epoch.elapsed().as_millis() as u64;
+        let last_ms = self.last_peer_rx_ms.load(Ordering::Relaxed);
+        now_ms.saturating_sub(last_ms)
     }
 
     /// Sends a lightweight authenticated punch/keepalive packet to register/maintain NAT mapping.
@@ -498,6 +543,7 @@ impl UdpFastPath {
             self.last_peer_rx_ms.store(now_ms, Ordering::Relaxed);
             if !self.ready.load(Ordering::Relaxed) {
                 self.ready.store(true, Ordering::Release);
+                self.ever_ready.store(true, Ordering::Release);
             }
             if pt_len == 1 && buf[UDP_RELAY_HEADER_LEN] == INTERNAL_PUNCH_TAG {
                 continue;
@@ -535,5 +581,81 @@ mod tests {
         // Valid open recovers exact plaintext
         let opened = e2ee_open_in_place(&cipher, 999, 7, &mut buf[..sealed]).unwrap();
         assert_eq!(&buf[..opened], pt);
+    }
+
+    #[test]
+    fn keepalive_punch_budget_beats_legacy_64pkt_xdp_window() {
+        // 64 packets at 400 ms = 25.6 s, strictly under the 35 s remaining-TTL renewal window
+        // of even legacy `(seq & 63) == 1` XDP relays (60 s TTL - 35 s = 25 s..60 s window).
+        let cycle_64 = UDP_FASTPATH_PUNCH_INTERVAL * 64;
+        assert!(cycle_64 < Duration::from_secs(30));
+        assert!(UDP_FASTPATH_RENEW_INTERVAL <= Duration::from_secs(20));
+    }
+
+    #[tokio::test]
+    async fn fastpath_punch_establishes_readiness_and_tracks_ever_connected() {
+        // Simulate a local loopback UDP relay forwarding A(101) <-> B(202).
+        let relay_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_addr = relay_sock.local_addr().unwrap();
+        let relay_task = {
+            let sock = relay_sock.clone();
+            tokio::spawn(async move {
+                let mut peer_a: Option<SocketAddr> = None;
+                let mut peer_b: Option<SocketAddr> = None;
+                let mut buf = [0u8; 2048];
+                while let Ok((len, src)) = sock.recv_from(&mut buf).await {
+                    if len < UDP_RELAY_HEADER_LEN {
+                        continue;
+                    }
+                    let sid = u64::from_be_bytes(buf[0..8].try_into().unwrap());
+                    if sid == 101 {
+                        peer_a = Some(src);
+                        if let Some(dst) = peer_b {
+                            let _ = sock.send_to(&buf[..len], dst).await;
+                        }
+                    } else if sid == 202 {
+                        peer_b = Some(src);
+                        if let Some(dst) = peer_a {
+                            let _ = sock.send_to(&buf[..len], dst).await;
+                        }
+                    }
+                }
+            })
+        };
+
+        let secret = [0x5Au8; 16];
+        let key = generate_e2ee_key();
+        let fp_a = UdpFastPath::bind(relay_addr, 101, 202, secret, key).await.unwrap();
+        let fp_b = UdpFastPath::bind(relay_addr, 202, 101, secret, key).await.unwrap();
+        assert!(!fp_a.is_ready());
+        assert!(!fp_a.has_ever_connected());
+
+        let fp_a_rx = fp_a.clone();
+        let rx_a = tokio::spawn(async move { fp_a_rx.recv_datagram().await });
+        let fp_b_rx = fp_b.clone();
+        let rx_b = tokio::spawn(async move { fp_b_rx.recv_datagram().await });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(fp_a.send_punch());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(fp_b.send_punch());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(fp_a.send_punch());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert!(fp_a.is_ready());
+        assert!(fp_a.has_ever_connected());
+        assert!(fp_b.is_ready());
+        assert!(fp_b.has_ever_connected());
+        assert!(fp_a.try_send_datagram(b"urgent-click"));
+        let got = tokio::time::timeout(Duration::from_millis(200), rx_b)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got[..], b"urgent-click");
+
+        rx_a.abort();
+        relay_task.abort();
     }
 }

@@ -2166,8 +2166,10 @@ async fn run_viewer_streams(
     let (shard_tx, shard_rx) = std::sync::mpsc::sync_channel::<(Bytes, u32)>(4096);
     let reasm_stop = Arc::new(AtomicBool::new(false));
     let reasm_stop_worker = reasm_stop.clone();
+    let viewer_udp_fp = aether_net::new_shared_udp_fastpath();
     let epoch_reasm = epoch;
     let conn_nack = session.conn.clone();
+    let udp_fp_nack = viewer_udp_fp.clone();
     let reasm_handle = std::thread::Builder::new()
         .name("aether-fec-reasm".into())
         .spawn(move || {
@@ -2225,7 +2227,15 @@ async fn run_viewer_streams(
                         .is_some_and(|p| p.is_direct && p.rtt < Duration::from_millis(8));
                     let nack_delay_us = if is_lan_nack { 2_500 } else { 6_000 };
                     for nack in reassembler.poll_nack_requests(now_us, nack_delay_us) {
-                        let _ = conn_nack.send_datagram(nack.encode());
+                        let encoded_nack = nack.encode();
+                        let sent_fp = !is_lan_nack
+                            && udp_fp_nack
+                                .read()
+                                .as_ref()
+                                .is_some_and(|fp| fp.is_ready() && fp.try_send_datagram(&encoded_nack));
+                        if !sent_fp {
+                            let _ = conn_nack.send_datagram(encoded_nack);
+                        }
                     }
                 }
                 if let Some(dl) = gap_flush_deadline {
@@ -2345,6 +2355,7 @@ async fn run_viewer_streams(
     let rx_kf_fb = rx_keyframes.clone();
     let rx_last_hud_fb = rx_last_hud_us.clone();
     let latest_fb = setup.latest_frame.clone();
+    let udp_fp_hud = viewer_udp_fp.clone();
     let feedback_task = tokio::spawn(async move {
         let _ = aether_net::write_control_msg(
             &mut ctrl_tx,
@@ -2366,6 +2377,14 @@ async fn run_viewer_streams(
         let emit_hud = |fps: u32, rx_mbps_cached: &mut f64| {
             let loss_pct = (loss_fb.load(Ordering::Relaxed) as f32) / 10.0;
             let path = aether_net::active_path_stats(&conn_hud);
+            if aether_net::is_fast_direct_path(path.as_ref()) && udp_fp_hud.read().is_some() {
+                *udp_fp_hud.write() = None;
+            }
+            let xdp_fp_ready = !aether_net::is_fast_direct_path(path.as_ref())
+                && udp_fp_hud
+                    .read()
+                    .as_ref()
+                    .is_some_and(|fp| fp.is_ready());
             let ping_rtt_us = rtt_fb.load(Ordering::Relaxed);
             let rtt_us = match path.as_ref() {
                 Some(p) => {
@@ -2381,13 +2400,17 @@ async fn run_viewer_streams(
                 None => ping_rtt_us,
             };
             let rtt_ms = f64::from(rtt_us) / 1000.0;
-            let mode_short = match &path {
-                Some(p) => p.mode_label,
-                None => {
-                    if rtt_ms > 0.05 {
-                        "QUIC"
-                    } else {
-                        "连接中"
+            let mode_short = if xdp_fp_ready {
+                "Relay-XDP"
+            } else {
+                match &path {
+                    Some(p) => p.mode_label,
+                    None => {
+                        if rtt_ms > 0.05 {
+                            "QUIC"
+                        } else {
+                            "连接中"
+                        }
                     }
                 }
             };
@@ -2567,8 +2590,12 @@ async fn run_viewer_streams(
         }
     });
 
-    // 4. Dual-path input sender
-    let mut input_sender = DualPathInputSender::new(session.conn.clone(), session.input_tx);
+    // 4. Dual-path input sender (routes real-time mouse/key datagrams via 3478/udp XDP when ready)
+    let mut input_sender = DualPathInputSender::with_udp_fastpath(
+        session.conn.clone(),
+        session.input_tx,
+        viewer_udp_fp.clone(),
+    );
     let conn_input_health = session.conn.clone();
     // Absolute mouse moves bypass this task entirely: the UI thread sends them straight to QUIC
     // as latest-wins datagrams. This task keeps clicks/keys/wheel/relative motion (ordered,
@@ -2647,6 +2674,7 @@ async fn run_viewer_streams(
     // 5. Reliable control stream receiver + in-session file/viewport control multiplexing
     let mut ctrl_rx = session.ctrl_rx;
     let mut host_disconnect_reason: Option<String> = None;
+    let mut active_udp_fp_task: Option<tokio::task::JoinHandle<()>> = None;
     let neg_ctrl_rx = setup.negotiator.clone();
     let mut ctrl_fut = Box::pin(drive_viewport_controls(
         size_rx,
@@ -2802,10 +2830,15 @@ async fn run_viewer_streams(
                         e2ee_key,
                     } => {
                         if let Ok(addr) = relay_udp_addr.parse::<std::net::SocketAddr>() {
+                            if let Some(prev) = active_udp_fp_task.take() {
+                                prev.abort();
+                            }
+                            *viewer_udp_fp.write() = None;
                             let tx_fp = udp_fp_tx.clone();
                             let note_fp = transfer_note.clone();
                             let hud_fp = hud_notify.clone();
-                            tokio::spawn(async move {
+                            let shared_fp = viewer_udp_fp.clone();
+                            active_udp_fp_task = Some(tokio::spawn(async move {
                                 let Ok(fp) = aether_net::udp_fastpath::UdpFastPath::bind(
                                     addr,
                                     session_id_send,
@@ -2818,9 +2851,15 @@ async fn run_viewer_streams(
                                     return;
                                 };
                                 tracing::info!("Viewer bound UDP fast-path to {addr}");
+                                *shared_fp.write() = Some(fp.clone());
                                 let fp_punch = fp.clone();
                                 let punch_task = tokio::spawn(async move {
-                                    let mut tick = tokio::time::interval(Duration::from_secs(1));
+                                    let mut tick = tokio::time::interval(
+                                        aether_net::udp_fastpath::UDP_FASTPATH_PUNCH_INTERVAL,
+                                    );
+                                    tick.set_missed_tick_behavior(
+                                        tokio::time::MissedTickBehavior::Delay,
+                                    );
                                     loop {
                                         tick.tick().await;
                                         if !fp_punch.send_punch() {
@@ -2845,7 +2884,11 @@ async fn run_viewer_streams(
                                     }
                                 }
                                 punch_task.abort();
-                            });
+                                let mut g = shared_fp.write();
+                                if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &fp)) {
+                                    *g = None;
+                                }
+                            }));
                         }
                     }
                     ControlMessage::HostTelemetry {
@@ -2869,6 +2912,10 @@ async fn run_viewer_streams(
         }
     }
 
+    if let Some(prev) = active_udp_fp_task.take() {
+        prev.abort();
+    }
+    *viewer_udp_fp.write() = None;
     drop(ctrl_fut);
     drop(upload_fut);
     clip_send_task.abort();

@@ -340,6 +340,54 @@ impl AbrController {
         }
     }
 
+    /// Called when the transport drops from a high-capacity UDP path (`L4-XDP` / `L1..L3`) down to
+    /// `L5-Relay` (`QUIC-over-WebSocket-over-TCP`). Immediately clamps `current_bitrate_kbps` to a
+    /// safe TCP-tunnel budget (`<= 10 Mbps`) so the first post-fallback video frames cannot flood
+    /// the WebSocket send queue at `25–45 Mbps`.
+    pub fn on_tier_downgrade(&mut self, new_tier: NetworkTier) {
+        self.on_tier_downgrade_at(Instant::now(), new_tier);
+    }
+
+    pub fn on_tier_downgrade_at(&mut self, now: Instant, new_tier: NetworkTier) {
+        self.active_tier = Some(new_tier);
+        self.last_ramp_at = Some(now);
+        if self.auto_bitrate {
+            let safe_start = if new_tier == NetworkTier::Tier5PublicRelay {
+                10_000
+            } else {
+                new_tier.ceiling_kbps()
+            };
+            let cap = self
+                .max_bitrate_kbps
+                .min(new_tier.ceiling_kbps())
+                .min(safe_start)
+                .max(self.min_bitrate_kbps);
+            if self.current_bitrate_kbps > cap {
+                self.current_bitrate_kbps = cap;
+            }
+        }
+    }
+
+    /// Called when desktop motion resumes after `>= 10 s` of 0-FPS idle on a non-XDP TCP WebSocket
+    /// relay (`L5-Relay`). Because the OS TCP socket resets `cwnd` via `tcp_slow_start_after_idle`,
+    /// soft-starting ABR at `<= 6 Mbps` for one `RAMP_COOLDOWN` (`850 ms`) prevents post-idle
+    /// `500 ms+` TCP queue spikes while allowing clean ACKs to ramp back up to `15 Mbps` within ~2 s.
+    pub fn on_relay_idle_resume(&mut self) {
+        self.on_relay_idle_resume_at(Instant::now());
+    }
+
+    pub fn on_relay_idle_resume_at(&mut self, now: Instant) {
+        self.congested_streak = 0;
+        self.smoothed_qdelay_us = 0;
+        self.last_ramp_at = Some(now);
+        if self.auto_bitrate {
+            let soft_cap = 6_000u32.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
+            if self.current_bitrate_kbps > soft_cap {
+                self.current_bitrate_kbps = soft_cap;
+            }
+        }
+    }
+
     /// Records the recent actual video send/ack throughput (kbps). When a static desktop sends
     /// less than 25% of `current_bitrate_kbps`, ABR freezes upward probing so idle periods never
     /// inflate target bitrate blindly.
@@ -1441,5 +1489,33 @@ mod tests {
             d_sustained = abr.on_path_sample_at(t, 0, 1_200, 23_000, false);
         }
         assert_eq!(d_sustained.max_fps, 60, "clean XDP path must recover back to 60 FPS");
+    }
+
+    #[test]
+    fn tier_downgrade_and_relay_idle_resume_clamp_post_idle_burst() {
+        let mut abr = AbrController::new(15_000, 60);
+        abr.set_auto_negotiation(true, true, 15, 60, 2_000, 100_000);
+        abr.on_tier_upgrade(NetworkTier::Tier4XdpRelay);
+        let t0 = Instant::now();
+        for i in 1..=6u64 {
+            let now = t0 + Duration::from_secs(i);
+            abr.note_sent_rate_at(now, 30_000);
+            let d = abr.on_path_sample_at(now, 0, 2_000, 45_000, false);
+            assert!(d.target_bitrate_kbps >= 15_000);
+        }
+        // Fallback L4-XDP -> L5-Relay immediately clamps bitrate to <= 10 Mbps across the first RTT window
+        let t_down = t0 + Duration::from_secs(8);
+        abr.on_tier_downgrade_at(t_down, NetworkTier::Tier5PublicRelay);
+        let d_down = abr.on_path_sample_at(t_down + Duration::from_millis(200), 0, 2_000, 48_000, false);
+        assert!(d_down.target_bitrate_kbps <= 10_000);
+
+        // Resuming after >= 10 s of 0-FPS idle on L5 TCP relay soft-starts at <= 6 Mbps, then ramps smoothly
+        let t_idle = t0 + Duration::from_secs(20);
+        abr.on_relay_idle_resume_at(t_idle);
+        let d_idle = abr.on_path_sample_at(t_idle + Duration::from_millis(200), 0, 2_000, 48_000, false);
+        assert!(d_idle.target_bitrate_kbps <= 6_000);
+        abr.note_sent_rate_at(t_idle + Duration::from_secs(2), 6_000);
+        let d_recovered = abr.on_path_sample_at(t_idle + Duration::from_secs(2), 0, 2_000, 48_000, false);
+        assert!(d_recovered.target_bitrate_kbps > 6_000);
     }
 }

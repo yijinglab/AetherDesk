@@ -180,8 +180,10 @@ mod imp {
                 for id in [Some(session_id), peer_session_id].into_iter().flatten() {
                     if let Ok(mut entry) = sessions.get(&id, 0) {
                         // Guard against clobbering active kernel state (max_seq / replay_words /
-                        // learned NAT dst): if >30s TTL remains, XDP is already auto-renewing it.
-                        if entry.expires_at_ns.saturating_sub(now_ns) > 30_000_000_000 {
+                        // learned NAT dst): active XDP traffic refreshes `expires_at_ns` whenever
+                        // <45s remains (keeping TTL in 45..60s), whereas completely silent UDP
+                        // flows reach <=40s at the 20s HTTP renewal tick and get renewed cleanly.
+                        if entry.expires_at_ns.saturating_sub(now_ns) > 42_000_000_000 {
                             continue;
                         }
                         entry.expires_at_ns = new_exp_ns;

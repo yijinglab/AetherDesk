@@ -47,8 +47,8 @@ pub const FRAME_STATUS: u8 = 0x0D;
 pub const MAX_RELAY_PACKET_SIZE: usize = 64 * 1024;
 const SLAB_CAPACITY: usize = 256 * 1024;
 const CTRL_QUEUE_DEPTH: usize = 64;
-const MAX_WRITE_BATCH_FRAMES: usize = 64;
-const MAX_WRITE_BATCH_BYTES: usize = 256 * 1024;
+const MAX_WRITE_BATCH_FRAMES: usize = 16;
+const MAX_WRITE_BATCH_BYTES: usize = 32 * 1024;
 
 const DOMAIN_SEP_CHALLENGE: &str = "iroh-relay handshake v1 challenge signature";
 const PING_INTERVAL: Duration = Duration::from_secs(15);
@@ -60,7 +60,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// behind a slow link is worthless on arrival, and keeping it only delays the fresh ones (the
 /// bufferbloat that showed up as multi-second latency). Dropping early is also the loss signal
 /// that lets the sender's congestion control find the link rate.
-const MAX_QUEUE_SOJOURN: Duration = Duration::from_millis(120);
+const MAX_QUEUE_SOJOURN: Duration = Duration::from_millis(80);
 const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Tunable configuration for the zero-copy relay server.
@@ -86,8 +86,8 @@ impl Default for RelayServerConfig {
     fn default() -> Self {
         Self {
             http_bind: "0.0.0.0:3340".parse().expect("valid default bind"),
-            queue_depth: 512,
-            tcp_notsent_lowat: 32_768,
+            queue_depth: 192,
+            tcp_notsent_lowat: 16_384,
             socket_buf_kb: 0,
             qad_enabled: true,
             qad_bind: None,

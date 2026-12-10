@@ -20,8 +20,8 @@ use anyhow::Context;
 use bytes::Bytes;
 use iroh::{
     endpoint::{
-        presets, AckFrequencyConfig, Connection, QuicTransportConfig, RecvStream, SendStream,
-        VarInt,
+        presets, AckFrequencyConfig, Connection, Controller, ControllerFactory, ControllerMetrics,
+        QuicTransportConfig, RecvStream, RttEstimator, SendStream, VarInt,
     },
     tls::CaTlsConfig,
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
@@ -55,6 +55,32 @@ use tokio::{
     task::JoinSet,
 };
 use url::Url;
+
+/// Thread-safe slot holding an optional Zero-Trust raw UDP fast-path (`3478/udp`) handle
+/// shared across Viewer mouse/key senders, NACK senders, and HUD telemetry.
+pub type SharedUdpFastPath = Arc<RwLock<Option<Arc<udp_fastpath::UdpFastPath>>>>;
+
+/// Creates an initially empty [`SharedUdpFastPath`] handle.
+pub fn new_shared_udp_fastpath() -> SharedUdpFastPath {
+    Arc::new(RwLock::new(None))
+}
+
+#[inline]
+fn send_datagram_prefer_fastpath(
+    udp_fp: &SharedUdpFastPath,
+    conn: &Connection,
+    dgram: Bytes,
+) {
+    let sent_fp = {
+        let guard = udp_fp.read();
+        guard
+            .as_ref()
+            .is_some_and(|fp| fp.is_ready() && fp.try_send_datagram(&dgram))
+    };
+    if !sent_fp {
+        let _ = conn.send_datagram(dgram);
+    }
+}
 
 /// Parsed incoming unreliable datagram multiplexed over the QUIC connection.
 pub enum IncomingDatagram {
@@ -277,19 +303,53 @@ pub fn active_path_stats(conn: &Connection) -> Option<ActivePathStats> {
     })
 }
 
-/// Extracts the active relay HTTP(S) base URL when `conn` is currently using a relay path.
-pub fn active_relay_url(conn: &Connection) -> Option<String> {
-    let stats = active_path_stats(conn)?;
-    if stats.is_direct {
-        return None;
-    }
-    let raw = stats.peer_addr.as_str();
+fn extract_http_url_from_debug(raw: &str) -> Option<String> {
     let start = raw.find("http://").or_else(|| raw.find("https://"))?;
     let tail = &raw[start..];
     let end = tail
         .find(|c: char| c == ')' || c == '"' || c == '\'' || c.is_whitespace())
         .unwrap_or(tail.len());
     Some(tail[..end].to_string())
+}
+
+/// Returns `true` only when `stats` is a genuinely low-latency direct IP path (`LAN` / `VPN-Direct`,
+/// or public P2P with measured RTT `< 95 ms`). Prevents `iroh`'s `BiasedRttPathSelector` (which
+/// unconditionally prefers *any* direct IP path over Relay, even a `500 ms+` cross-ISP / CGNAT
+/// path cached for 60s in `RemoteStateActor`) from tearing down a `20–55 ms` Tier-4 XDP UDP relay!
+pub fn is_fast_direct_path(stats: Option<&ActivePathStats>) -> bool {
+    stats.is_some_and(|s| {
+        s.is_direct
+            && (matches!(s.mode_label, "LAN" | "VPN-Direct")
+                || (s.rtt > Duration::ZERO && s.rtt < Duration::from_millis(95)))
+    })
+}
+
+/// Extracts the active relay HTTP(S) base URL when `conn` is currently using a relay path.
+pub fn active_relay_url(conn: &Connection) -> Option<String> {
+    let stats = active_path_stats(conn)?;
+    if stats.is_direct {
+        return None;
+    }
+    extract_http_url_from_debug(stats.peer_addr.as_str())
+}
+
+/// Extracts any relay HTTP(S) base URL associated with `conn` (checking the selected path first,
+/// then any backup relay path in `conn.paths()`), so `UdpFastPath` negotiation still succeeds
+/// even if `iroh` temporarily selected a cached high-RTT direct candidate on quick reconnect.
+pub fn any_relay_url(conn: &Connection) -> Option<String> {
+    if let Some(active) = active_relay_url(conn) {
+        return Some(active);
+    }
+    let paths = conn.paths();
+    for p in paths.iter() {
+        if !p.is_ip() {
+            let raw = format!("{:?}", p.remote_addr());
+            if let Some(url) = extract_http_url_from_debug(&raw) {
+                return Some(url);
+            }
+        }
+    }
+    None
 }
 
 /// Candidate ordering: private LAN IPv4, overlay VPN (`100.64/10`) & ULA/Tailscale IPv6,
@@ -510,9 +570,369 @@ pub struct AetherNode {
     pinned_qad_certs: PinnedQadCerts,
 }
 
-/// QUIC datagram send buffer. Exported so the sender can measure how much video is queued
-/// locally (`DATAGRAM_SEND_BUFFER_BYTES - Connection::datagram_send_buffer_space()`).
-pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+/// QUIC datagram send buffer (`1 MiB`). Sized to absorb a single 4K IDR burst on Gigabit LAN
+/// while preventing multi-megabyte blind bufferbloat into WebSocket/TCP relay sockets.
+pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// Real-Time Congestion Controller: Cubic + RFC 7661 Idle Decay + Delay-Gradient Cap
+// ---------------------------------------------------------------------------
+//
+// Standard `noq-proto` Cubic freezes `cwnd` indefinitely when `app_limited` and only reduces
+// `cwnd` on packet loss. Inside a lossless `QUIC-over-WebSocket-over-TCP` relay tunnel:
+//   1. `cwnd` inflates to megabytes over a long session with zero QUIC packet loss.
+//   2. During 10s+ of 0-FPS desktop idle, the underlying OS TCP socket resets its `cwnd` to
+//      `10 MSS (~14 KB)` via `tcp_slow_start_after_idle`, while Cubic's `cwnd` stays at megabytes.
+//   3. When the user moves the mouse again, `noq` drains hundreds of KB out of
+//      `datagram_send_buffer` in <1 ms straight into `iroh`'s `RelaySender` + OS `SO_SNDBUF`,
+//      causing `500 ms–1500 ms+` standing TCP bufferbloat while reporting `queued_bytes == 0`!
+//
+// `AetherRealtimeCc` eliminates this without BBRv3's periodic 5-second `ProbeRtt` 50% rate drops:
+//   - RFC 7661 Congestion Window Validation: after `>= 4 s` without media bursts (`>= 380 B`
+//     packets or `>= 12 KiB` in-flight), decays `cwnd` to `36 KiB` on WAN/Relay (`min_rtt >= 6 ms`)
+//     or `256 KiB` on `< 6 ms` LAN, aligning QUIC burst size with TCP slow-start after idle.
+//   - Lossless TCP-Tunnel Delay-Gradient Guard: on WAN/Relay (`min_rtt >= 6 ms`), caps `cwnd` at
+//     `768 KiB` (`> 100 Mbps` @ `60 ms`), freezes upward growth when `srtt - min_rtt > 65 ms`, and
+//     trims `cwnd` by `0.80x` once per RTT when `srtt - min_rtt > 110 ms`.
+
+const CC_BETA_CUBIC: f64 = 0.7;
+const CC_CUBIC_C: f64 = 0.4;
+const CC_INITIAL_WINDOW_BYTES: u64 = 32 * 1024;
+const CC_IDLE_DECAY_TIMEOUT: Duration = Duration::from_secs(4);
+const CC_LAN_IDLE_FLOOR_BYTES: u64 = 256 * 1024;
+const CC_RELAY_IDLE_FLOOR_BYTES: u64 = 36 * 1024;
+const CC_WAN_MAX_WINDOW_BYTES: u64 = 768 * 1024;
+const CC_SUBSTANTIAL_PACKET_BYTES: u64 = 380;
+const CC_SUBSTANTIAL_INFLIGHT_BYTES: u64 = 12 * 1024;
+const CC_DELAY_FREEZE_INFLATION: Duration = Duration::from_millis(65);
+const CC_DELAY_BACKOFF_INFLATION: Duration = Duration::from_millis(110);
+
+#[derive(Debug, Clone, Default)]
+struct AetherRealtimeCcConfig;
+
+impl ControllerFactory for AetherRealtimeCcConfig {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(AetherRealtimeCc::new(now, current_mtu))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CubicWindowState {
+    k: f64,
+    w_max: f64,
+    cwnd_inc: u64,
+    window: u64,
+    ssthresh: u64,
+    recovery_start_time: Option<Instant>,
+}
+
+impl CubicWindowState {
+    fn cubic_k(&self, max_datagram_size: u64) -> f64 {
+        let mds = max_datagram_size.max(512) as f64;
+        let w_max = self.w_max / mds;
+        (w_max * (1.0 - CC_BETA_CUBIC) / CC_CUBIC_C).cbrt()
+    }
+
+    fn w_cubic(&self, t: Duration, max_datagram_size: u64) -> f64 {
+        let mds = max_datagram_size.max(512) as f64;
+        let w_max = self.w_max / mds;
+        (CC_CUBIC_C * (t.as_secs_f64() - self.k).powi(3) + w_max) * mds
+    }
+
+    fn w_est(&self, t: Duration, rtt: Duration, max_datagram_size: u64) -> f64 {
+        let mds = max_datagram_size.max(512) as f64;
+        let rtt_s = rtt.as_secs_f64().max(0.000_5);
+        let w_max = self.w_max / mds;
+        (w_max * CC_BETA_CUBIC
+            + 3.0 * (1.0 - CC_BETA_CUBIC) / (1.0 + CC_BETA_CUBIC) * t.as_secs_f64() / rtt_s)
+            * mds
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AetherRealtimeCc {
+    current_mtu: u64,
+    state: CubicWindowState,
+    pre_congestion_state: Option<CubicWindowState>,
+    last_active_send_at: Instant,
+    last_delay_backoff_at: Option<Instant>,
+    observed_min_rtt: Duration,
+    observed_srtt: Duration,
+}
+
+impl AetherRealtimeCc {
+    fn new(now: Instant, current_mtu: u16) -> Self {
+        let mtu = u64::from(current_mtu.max(1200));
+        let init_win = CC_INITIAL_WINDOW_BYTES.max(10 * mtu);
+        Self {
+            current_mtu: mtu,
+            state: CubicWindowState {
+                k: 0.0,
+                w_max: init_win as f64,
+                cwnd_inc: 0,
+                window: init_win,
+                ssthresh: u64::MAX,
+                recovery_start_time: None,
+            },
+            pre_congestion_state: None,
+            last_active_send_at: now,
+            last_delay_backoff_at: None,
+            observed_min_rtt: Duration::ZERO,
+            observed_srtt: Duration::ZERO,
+        }
+    }
+
+    #[inline]
+    fn minimum_window(&self) -> u64 {
+        4 * self.current_mtu
+    }
+
+    #[inline]
+    fn is_low_rtt_lan(&self) -> bool {
+        !self.observed_min_rtt.is_zero()
+            && self.observed_min_rtt < Duration::from_millis(6)
+            && self.observed_srtt < Duration::from_millis(12)
+    }
+
+    fn maybe_decay_after_idle(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_active_send_at) < CC_IDLE_DECAY_TIMEOUT {
+            return;
+        }
+        let idle_floor = if self.is_low_rtt_lan() {
+            CC_LAN_IDLE_FLOOR_BYTES
+        } else {
+            CC_RELAY_IDLE_FLOOR_BYTES
+        }
+        .max(self.minimum_window());
+        if self.state.window > idle_floor {
+            let prev = self.state.window;
+            self.state.window = idle_floor;
+            if !self.is_low_rtt_lan() {
+                self.state.ssthresh = (prev / 2).clamp(idle_floor * 2, 384 * 1024);
+            }
+            self.state.w_max = self.state.window as f64;
+            self.state.cwnd_inc = 0;
+            self.state.recovery_start_time = None;
+        }
+        // Advance marker so repeated idle Ping/Pong ACKs do not re-run decay every 500 ms.
+        self.last_active_send_at = now;
+    }
+
+    fn on_ack_with_rtt(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        srtt: Duration,
+        min_rtt: Duration,
+    ) {
+        if !srtt.is_zero() {
+            self.observed_srtt = srtt;
+        }
+        if !min_rtt.is_zero() {
+            self.observed_min_rtt = if self.observed_min_rtt.is_zero() {
+                min_rtt
+            } else {
+                self.observed_min_rtt.min(min_rtt)
+            };
+        }
+        self.maybe_decay_after_idle(now);
+
+        let is_wan_or_relay = self.observed_min_rtt >= Duration::from_millis(6)
+            || self.observed_srtt >= Duration::from_millis(12);
+        if is_wan_or_relay && !srtt.is_zero() && !min_rtt.is_zero() {
+            let queue_inflation = srtt.saturating_sub(min_rtt);
+            if queue_inflation > CC_DELAY_BACKOFF_INFLATION {
+                let cooldown = srtt.max(Duration::from_millis(40));
+                let can_backoff = self
+                    .last_delay_backoff_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= cooldown);
+                if can_backoff {
+                    let trimmed = ((self.state.window.saturating_mul(80)) / 100)
+                        .max(24 * 1024)
+                        .max(self.minimum_window());
+                    self.state.window = trimmed;
+                    self.state.ssthresh = trimmed;
+                    self.state.w_max = trimmed as f64;
+                    self.state.cwnd_inc = 0;
+                    self.state.recovery_start_time = Some(now);
+                    self.state.k = self.state.cubic_k(self.current_mtu);
+                    self.last_delay_backoff_at = Some(now);
+                }
+                return;
+            }
+            if queue_inflation > CC_DELAY_FREEZE_INFLATION {
+                return;
+            }
+        }
+
+        if app_limited
+            || self
+                .state
+                .recovery_start_time
+                .is_some_and(|recovery_start| sent <= recovery_start)
+        {
+            return;
+        }
+
+        if self.state.window < self.state.ssthresh {
+            self.state.window = self.state.window.saturating_add(bytes);
+        } else {
+            let ca_start_time = match self.state.recovery_start_time {
+                Some(t) => t,
+                None => {
+                    self.state.recovery_start_time = Some(now);
+                    self.state.w_max = self.state.window as f64;
+                    self.state.k = 0.0;
+                    now
+                }
+            };
+            let t = now.saturating_duration_since(ca_start_time);
+            let eff_rtt = srtt.max(Duration::from_millis(1));
+            let w_cubic = self.state.w_cubic(t + eff_rtt, self.current_mtu);
+            let w_est = self.state.w_est(t, eff_rtt, self.current_mtu);
+            let mut cubic_cwnd = self.state.window;
+            if w_cubic < w_est {
+                cubic_cwnd = cubic_cwnd.max(w_est as u64);
+            } else if (cubic_cwnd as f64) < w_cubic {
+                let cubic_inc =
+                    (w_cubic - cubic_cwnd as f64) / (cubic_cwnd.max(1) as f64) * (self.current_mtu as f64);
+                cubic_cwnd = cubic_cwnd.saturating_add(cubic_inc as u64);
+            }
+            self.state.cwnd_inc = self
+                .state
+                .cwnd_inc
+                .saturating_add(cubic_cwnd.saturating_sub(self.state.window));
+            if self.state.cwnd_inc >= self.current_mtu {
+                self.state.window = self.state.window.saturating_add(self.current_mtu);
+                self.state.cwnd_inc -= self.current_mtu;
+            }
+        }
+
+        if is_wan_or_relay && self.state.window > CC_WAN_MAX_WINDOW_BYTES {
+            self.state.window = CC_WAN_MAX_WINDOW_BYTES;
+        }
+    }
+}
+
+impl Controller for AetherRealtimeCc {
+    fn on_sent(&mut self, now: Instant, bytes: u64, _largest_pn: u64) {
+        self.maybe_decay_after_idle(now);
+        if bytes >= CC_SUBSTANTIAL_PACKET_BYTES {
+            self.last_active_send_at = now;
+        }
+    }
+
+    fn on_packet_sent(&mut self, now: Instant, bytes: u16, _pn: u64) {
+        if u64::from(bytes) >= CC_SUBSTANTIAL_PACKET_BYTES {
+            self.last_active_send_at = now;
+        }
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        _pn: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.on_ack_with_rtt(now, sent, bytes, app_limited, rtt.get(), rtt.min());
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        _app_limited: bool,
+        _largest_packet_num_acked: Option<u64>,
+    ) {
+        if in_flight >= CC_SUBSTANTIAL_INFLIGHT_BYTES {
+            self.last_active_send_at = now;
+        } else {
+            self.maybe_decay_after_idle(now);
+        }
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        is_ecn: bool,
+        _lost_bytes: u64,
+        _largest_lost_pn: u64,
+    ) {
+        if self
+            .state
+            .recovery_start_time
+            .is_some_and(|recovery_start| sent <= recovery_start)
+        {
+            return;
+        }
+        if !is_ecn {
+            self.pre_congestion_state = Some(self.state.clone());
+        }
+        self.state.recovery_start_time = Some(now);
+        let window = self.state.window as f64;
+        if window < self.state.w_max {
+            self.state.w_max = window * (1.0 + CC_BETA_CUBIC) / 2.0;
+        } else {
+            self.state.w_max = window;
+        }
+        self.state.ssthresh = ((window * CC_BETA_CUBIC) as u64).max(self.minimum_window());
+        self.state.window = self.state.ssthresh;
+        self.state.k = self.state.cubic_k(self.current_mtu);
+        self.state.cwnd_inc = (self.state.cwnd_inc as f64 * CC_BETA_CUBIC) as u64;
+
+        if is_persistent_congestion {
+            self.state.recovery_start_time = None;
+            self.state.w_max = self.state.window as f64;
+            self.state.ssthresh =
+                ((self.state.window as f64 * CC_BETA_CUBIC) as u64).max(self.minimum_window());
+            self.state.cwnd_inc = 0;
+            self.state.window = self.minimum_window();
+        }
+    }
+
+    fn on_spurious_congestion_event(&mut self) {
+        if let Some(prior) = self.pre_congestion_state.take() {
+            if self.state.window < prior.window {
+                self.state = prior;
+            }
+        }
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.current_mtu = u64::from(new_mtu.max(1200));
+        self.state.window = self.state.window.max(self.minimum_window());
+    }
+
+    fn window(&self) -> u64 {
+        self.state.window
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        let mut m = ControllerMetrics::default();
+        m.congestion_window = self.state.window;
+        m.ssthresh = (self.state.ssthresh < u64::MAX).then_some(self.state.ssthresh);
+        m
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        CC_INITIAL_WINDOW_BYTES.max(10 * self.current_mtu)
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
 
 fn build_quic_transport_config() -> QuicTransportConfig {
     // Immediate QUIC ACK frequency (`ack_eliciting_threshold = 0`, `max_ack_delay = 1 ms`):
@@ -532,7 +952,8 @@ fn build_quic_transport_config() -> QuicTransportConfig {
         .receive_window(VarInt::from_u32(16 * 1024 * 1024))
         .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
         .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_BYTES)
-        .send_window(16 * 1024 * 1024)
+        .send_window(4 * 1024 * 1024)
+        .congestion_controller_factory(Arc::new(AetherRealtimeCcConfig))
         .initial_rtt(Duration::from_millis(2))
         .ack_frequency_config(Some(ack_freq))
         .keep_alive_interval(Duration::from_secs(3))
@@ -869,6 +1290,22 @@ impl AetherNode {
         custom_relay_url: Option<String>,
     ) -> anyhow::Result<Self> {
         Self::bind_internal(identity, signal_server_url, custom_relay_url, true).await
+    }
+
+    /// Returns the primary configured custom (or auto-selected) relay base URL on this node.
+    pub fn configured_relay_url(&self) -> Option<String> {
+        self.custom_relays
+            .read()
+            .first()
+            .map(ToString::to_string)
+            .or_else(|| self.auto_relay.read().as_ref().map(ToString::to_string))
+    }
+
+    /// Triggers an immediate `iroh` post-session health check on the persistent Home-Relay
+    /// WebSocket/TCP transport and local UDP sockets so a stale/bloated relay TCP socket is
+    /// detected and reconnected immediately rather than forcing the user to wait ~60s before reconnecting.
+    pub async fn refresh_transport_after_session(&self) {
+        self.endpoint.network_change().await;
     }
 
     async fn bind_internal(
@@ -1920,6 +2357,7 @@ impl AetherNode {
                     ctrl_rx,
                     viewer_id,
                     granted_caps,
+                    configured_relay_url: self.configured_relay_url(),
                 }))
             }
             Err(err) => {
@@ -1989,6 +2427,7 @@ impl AetherNode {
                     ctrl_rx,
                     viewer_id,
                     granted_caps,
+                    configured_relay_url: self.configured_relay_url(),
                 })
             }
             Err(err) => {
@@ -2085,6 +2524,7 @@ impl AetherNode {
                 ctrl_rx,
                 viewer_id,
                 granted_caps,
+                configured_relay_url: self.configured_relay_url(),
             })
         } else {
             send_auth_rejection_and_flush(
@@ -2161,6 +2601,9 @@ pub struct HostSession {
     pub ctrl_rx: RecvStream,
     pub viewer_id: EndpointId,
     pub granted_caps: u32,
+    /// Configured Home-Relay URL on `AetherNode` (fallback when `active_relay_url` is momentarily
+    /// hidden behind a cached 60s `RemoteStateActor` IP path on fast reconnect).
+    pub configured_relay_url: Option<String>,
 }
 
 impl HostSession {
@@ -2251,6 +2694,7 @@ pub async fn read_file_frame(rx: &mut RecvStream) -> anyhow::Result<FileTransfer
 ///    send-window bytes and opens a fresh `UniStream` without ever blocking the caller.
 pub struct DualPathInputSender {
     conn: Connection,
+    udp_fastpath: SharedUdpFastPath,
     stream_tx: tokio::sync::mpsc::Sender<Bytes>,
     retry_tx: tokio::sync::mpsc::Sender<Bytes>,
     /// Shared with [`FastMoveSender`] so datagrams from the UI thread and from this task draw from
@@ -2296,6 +2740,7 @@ const FAST_MOVE_MIN_INTERVAL_US: u64 = 6_500;
 #[derive(Clone)]
 pub struct FastMoveSender {
     conn: Connection,
+    udp_fastpath: SharedUdpFastPath,
     next_seq: Arc<AtomicU32>,
     /// Newest position, or [`NO_POS`] before the first move.
     latest: Arc<AtomicU64>,
@@ -2332,7 +2777,7 @@ impl FastMoveSender {
             event: InputEvent::MouseMove { norm_x, norm_y },
         };
         if let Ok(dgram) = frame.encode_urgent_datagram() {
-            let _ = self.conn.send_datagram(dgram);
+            send_datagram_prefer_fastpath(&self.udp_fastpath, &self.conn, dgram);
         }
     }
 
@@ -2353,7 +2798,7 @@ impl FastMoveSender {
             event: InputEvent::MouseMove { norm_x, norm_y },
         };
         if let Ok(dgram) = frame.encode_urgent_datagram() {
-            let _ = self.conn.send_datagram(dgram);
+            send_datagram_prefer_fastpath(&self.udp_fastpath, &self.conn, dgram);
         }
     }
 
@@ -2380,6 +2825,14 @@ impl FastMoveSender {
 
 impl DualPathInputSender {
     pub fn new(conn: Connection, stream: SendStream) -> Self {
+        Self::with_udp_fastpath(conn, stream, new_shared_udp_fastpath())
+    }
+
+    pub fn with_udp_fastpath(
+        conn: Connection,
+        stream: SendStream,
+        udp_fastpath: SharedUdpFastPath,
+    ) -> Self {
         const STREAM_QUEUE_CAP: usize = 256;
         const STREAM_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
         const STREAM_REOPEN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -2443,6 +2896,7 @@ impl DualPathInputSender {
         });
 
         let conn_retry = conn.clone();
+        let fp_retry = udp_fastpath.clone();
         let retry_task = tokio::spawn(async move {
             let mut pending: VecDeque<(tokio::time::Instant, Bytes)> = VecDeque::with_capacity(16);
             loop {
@@ -2466,7 +2920,7 @@ impl DualPathInputSender {
                             while let Some(&(due, _)) = pending.front() {
                                 if due <= tokio::time::Instant::now() {
                                     if let Some((_, dgram)) = pending.pop_front() {
-                                        let _ = conn_retry.send_datagram(dgram);
+                                        send_datagram_prefer_fastpath(&fp_retry, &conn_retry, dgram);
                                     }
                                 } else {
                                     break;
@@ -2488,6 +2942,7 @@ impl DualPathInputSender {
 
         Self {
             conn,
+            udp_fastpath,
             stream_tx,
             retry_tx,
             next_seq: Arc::new(AtomicU32::new(1)),
@@ -2501,6 +2956,7 @@ impl DualPathInputSender {
     pub fn fast_move_sender(&self) -> FastMoveSender {
         FastMoveSender {
             conn: self.conn.clone(),
+            udp_fastpath: self.udp_fastpath.clone(),
             next_seq: self.next_seq.clone(),
             latest: Arc::new(AtomicU64::new(NO_POS)),
             last_move_us: Arc::new(AtomicU64::new(0)),
@@ -2526,9 +2982,10 @@ impl DualPathInputSender {
             self.last_edge_seq = frame.seq;
         }
 
-        // 1. Primary path: immediate zero-HoL QUIC datagram for ALL input events (+ 12ms retry on edges).
+        // 1. Primary path: immediate zero-HoL raw UDP fast-path (when ready) or QUIC datagram
+        //    for ALL input events (+ 12ms retry on edges).
         if let Ok(dgram) = frame.encode_urgent_datagram() {
-            let _ = self.conn.send_datagram(dgram.clone());
+            send_datagram_prefer_fastpath(&self.udp_fastpath, &self.conn, dgram.clone());
             if is_edge {
                 let _ = self.retry_tx.try_send(dgram);
             }
@@ -4853,5 +5310,116 @@ pub fn parse_incoming_datagram(raw: Bytes) -> anyhow::Result<IncomingDatagram> {
             Ok(IncomingDatagram::VideoNack(nack))
         }
         _ => Ok(IncomingDatagram::Other(raw)),
+    }
+}
+
+#[cfg(test)]
+mod realtime_cc_tests {
+    use super::*;
+
+    #[test]
+    fn realtime_cc_decays_relay_cwnd_after_idle_and_caps_delay_bloat() {
+        let t0 = Instant::now();
+        let mut cc = AetherRealtimeCc::new(t0, 1200);
+        let min_rtt = Duration::from_millis(45);
+        let clean_srtt = Duration::from_millis(48);
+
+        // 1. Active media streaming over a lossless WebSocket Relay grows cwnd up to the 768 KiB WAN cap
+        //    (never multi-megabyte unbounded inflation).
+        let mut now = t0;
+        for step in 1..=900u64 {
+            now = t0 + Duration::from_millis(step * 5);
+            cc.on_sent(now, 1200, step);
+            cc.on_ack_with_rtt(
+                now,
+                now - clean_srtt,
+                24_000,
+                false,
+                clean_srtt,
+                min_rtt,
+            );
+        }
+        assert_eq!(cc.window(), CC_WAN_MAX_WINDOW_BYTES);
+
+        // 2. TCP send-buffer bloat (+130 ms standing queue, 0% packet loss) triggers 0.80x delay-gradient backoff.
+        now += Duration::from_millis(60);
+        cc.on_sent(now, 1200, 901);
+        cc.on_ack_with_rtt(
+            now,
+            now - Duration::from_millis(180),
+            1200,
+            false,
+            Duration::from_millis(180),
+            min_rtt,
+        );
+        assert!(
+            cc.window() <= (CC_WAN_MAX_WINDOW_BYTES * 80) / 100,
+            "expected delay-gradient backoff below 80% of cap, got {}",
+            cc.window()
+        );
+
+        // 3. 5 seconds of desktop idle where ONLY 80-byte Ping/Pong/Feedback frames flow every 500 ms:
+        //    cwnd MUST decay to 36 KiB (CC_RELAY_IDLE_FLOOR_BYTES) so resuming motion cannot dump
+        //    hundreds of KB into a slow-start-reset TCP socket!
+        for tick in 1..=10u64 {
+            now += Duration::from_millis(500);
+            cc.on_sent(now, 84, 1000 + tick);
+            cc.on_ack_with_rtt(now, now - clean_srtt, 84, true, clean_srtt, min_rtt);
+            cc.on_end_acks(now, 0, true, Some(1000 + tick));
+        }
+        assert_eq!(cc.window(), CC_RELAY_IDLE_FLOOR_BYTES);
+    }
+
+    #[test]
+    fn realtime_cc_preserves_256kib_burst_floor_on_gigabit_lan() {
+        let t0 = Instant::now();
+        let mut cc = AetherRealtimeCc::new(t0, 1200);
+        let lan_min = Duration::from_micros(600);
+        let lan_srtt = Duration::from_micros(900);
+        let mut now = t0;
+        for step in 1..=100u64 {
+            now = t0 + Duration::from_millis(step * 2);
+            cc.on_sent(now, 1200, step);
+            cc.on_ack_with_rtt(now, now - lan_srtt, 16_000, false, lan_srtt, lan_min);
+        }
+        assert!(cc.window() > 1024 * 1024);
+
+        // After 5 s of idle Pings on <6 ms LAN, floor remains 256 KiB for instant 4K keyframes.
+        now += Duration::from_secs(5);
+        cc.on_sent(now, 80, 200);
+        cc.on_ack_with_rtt(now, now - lan_srtt, 80, true, lan_srtt, lan_min);
+        assert_eq!(cc.window(), CC_LAN_IDLE_FLOOR_BYTES);
+    }
+
+    #[test]
+    fn fast_direct_path_filter_rejects_degraded_high_rtt_p2p_hijack() {
+        let lan = ActivePathStats {
+            is_direct: true,
+            rtt: Duration::from_millis(2),
+            mode_label: "LAN",
+            peer_addr: "192.168.1.25:54954".into(),
+        };
+        let good_p2p = ActivePathStats {
+            is_direct: true,
+            rtt: Duration::from_millis(38),
+            mode_label: "P2P-v6",
+            peer_addr: "[240e::1]:54956".into(),
+        };
+        let bloated_p2p = ActivePathStats {
+            is_direct: true,
+            rtt: Duration::from_millis(520),
+            mode_label: "P2P-v6",
+            peer_addr: "[240e::2]:54956".into(),
+        };
+        let relay = ActivePathStats {
+            is_direct: false,
+            rtt: Duration::from_millis(45),
+            mode_label: "Relay",
+            peer_addr: "http://47.107.85.52:3340/".into(),
+        };
+        assert!(is_fast_direct_path(Some(&lan)));
+        assert!(is_fast_direct_path(Some(&good_p2p)));
+        assert!(!is_fast_direct_path(Some(&bloated_p2p)));
+        assert!(!is_fast_direct_path(Some(&relay)));
     }
 }
