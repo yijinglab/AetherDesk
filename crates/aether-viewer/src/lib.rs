@@ -2823,6 +2823,10 @@ async fn run_viewer_streams(
                         } else {
                             (active_width.max(2), active_height.max(2))
                         };
+                        let _ = proxy.send_event(ViewportEvent::UpdateRemoteDesktopSize {
+                            width: active_width.max(2),
+                            height: active_height.max(2),
+                        });
                         topology.notify.notify_one();
                         hud_notify.notify_one();
                     }

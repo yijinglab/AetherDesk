@@ -260,4 +260,14 @@ impl DesktopCapturer {
             self.inner.request_cursor_shape_refresh();
         }
     }
+
+    /// Notifies the cursor visibility tracker that the Host explicitly warped the OS cursor onto
+    /// the currently captured output (e.g., after switching to a 4K virtual display), arming DWM
+    /// software-cursor detection immediately even before the user moves their mouse.
+    pub fn notify_cursor_warped(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.notify_cursor_warped();
+        }
+    }
 }

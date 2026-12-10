@@ -63,6 +63,22 @@ impl CursorVisibilityTracker {
         *self = Self::new(init_global_pos, now);
     }
 
+    /// Returns `true` once DWM software-composited cursor baking has been confirmed on this output
+    /// (and no WDDM hardware cursor plane is currently active).
+    pub(crate) fn is_software_cursor_baked(&self) -> bool {
+        self.software_cursor_baked && !self.dxgi_hw_visible
+    }
+
+    /// Records an explicit Host-side `SetCursorPos` warp onto this output (after switching
+    /// monitors or opening/resizing a virtual display) so DWM software-cursor detection arms
+    /// immediately even before the user moves the mouse.
+    pub(crate) fn notify_warped_inside(&mut self, warped_pos: (i32, i32), now: Instant) {
+        self.last_global_pos = Some(warped_pos);
+        if !self.has_seen_hw_cursor && !self.dxgi_hw_visible {
+            self.unacked_inside_move_since = Some(now);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn effective_visible(&self) -> bool {
         self.effective_visible
@@ -82,6 +98,11 @@ impl CursorVisibilityTracker {
 
     /// Evaluates cursor visibility on a successful `IDXGIOutputDuplication::AcquireNextFrame` tick
     /// and returns `(effective_visible, should_emit_cursor_update)`.
+    ///
+    /// `dxgi_has_hw_shape` MUST ONLY be `true` when DXGI itself delivered a hardware pointer shape
+    /// (`frame_info.PointerShapeBufferSize > 0`), NEVER for Win32 `GetCursorInfo`/`GetIconInfo`
+    /// fallback shapes — otherwise a software-cursor virtual display would falsely latch
+    /// `dxgi_hw_visible = true` and render two superimposed cursors.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_acquired_frame(
         &mut self,
@@ -89,7 +110,7 @@ impl CursorVisibilityTracker {
         desktop_rect: (i32, i32, i32, i32),
         mouse_updated: bool,
         dxgi_pointer_visible: bool,
-        has_shape: bool,
+        dxgi_has_hw_shape: bool,
         global_showing: bool,
         global_pos: (i32, i32),
     ) -> (bool, bool) {
@@ -99,11 +120,11 @@ impl CursorVisibilityTracker {
             desktop_rect,
             mouse_updated,
             dxgi_pointer_visible,
-            has_shape,
+            dxgi_has_hw_shape,
             global_showing,
             global_pos,
         );
-        let emit = self.should_emit(vis, mouse_updated || has_shape, now);
+        let emit = self.should_emit(vis, mouse_updated || dxgi_has_hw_shape, now);
         (vis, emit)
     }
 
@@ -147,7 +168,7 @@ impl CursorVisibilityTracker {
         desktop_rect: (i32, i32, i32, i32),
         mouse_updated: bool,
         dxgi_pointer_visible: bool,
-        has_shape: bool,
+        dxgi_has_hw_shape: bool,
         global_showing: bool,
         global_pos: (i32, i32),
     ) -> bool {
@@ -170,7 +191,7 @@ impl CursorVisibilityTracker {
         // desktop-only frames (`mouse_updated == false`), `PointerPosition.Visible` is 0 even when
         // a hardware cursor is active!
         if (mouse_updated && dxgi_pointer_visible)
-            || (has_shape && (self.dxgi_hw_visible || !self.has_seen_hw_cursor))
+            || (dxgi_has_hw_shape && (self.dxgi_hw_visible || !self.has_seen_hw_cursor))
         {
             self.dxgi_hw_visible = true;
             self.has_seen_hw_cursor = true;
@@ -428,5 +449,45 @@ mod tests {
         );
         assert!(vis_hw);
         assert!(emit_hw);
+    }
+
+    #[test]
+    fn win32_fallback_never_poisons_4k_vdd_and_warp_hides_stationary_cursor() {
+        let t0 = Instant::now();
+        // Capturer opened on 4K virtual display right after switching from 1080P Monitor 1, and
+        // `warp_cursor_to_rect_center` warped Win32 cursor to `(3840, 1080)` BEFORE the user moved
+        // their mouse.
+        let mut tr = CursorVisibilityTracker::new((3840, 1080), t0);
+        tr.notify_warped_inside((3840, 1080), t0);
+
+        // Even if the Host falls back to Win32 `HCURSOR` on frame 0, `dxgi_has_hw_shape` is
+        // `false` because DXGI reported `PointerShapeBufferSize == 0`. The tracker MUST NOT latch
+        // `dxgi_hw_visible = true`.
+        let (vis0, _) = tr.on_acquired_frame(
+            t0 + Duration::from_millis(4),
+            SECOND_VDD_4K,
+            false,
+            false,
+            false,
+            true,
+            (3840, 1080),
+        );
+        assert!(vis0);
+        assert!(!tr.is_software_cursor_baked());
+
+        // Within 26 ms — even with zero further mouse movement — the tracker confirms DWM software
+        // baking on the 4K VDD and emits `visible = false` to suppress Cursor #2.
+        let (vis1, emit1) = tr.on_acquired_frame(
+            t0 + Duration::from_millis(26),
+            SECOND_VDD_4K,
+            false,
+            false,
+            false,
+            true,
+            (3840, 1080),
+        );
+        assert!(!vis1);
+        assert!(emit1);
+        assert!(tr.is_software_cursor_baked());
     }
 }

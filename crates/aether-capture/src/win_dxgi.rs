@@ -787,43 +787,56 @@ impl DxgiCapturer {
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     self.consecutive_reacquires = 0;
                     let now = Instant::now();
+                    let mut polled_full: Option<(bool, (i32, i32), isize)> = None;
+                    let vis_tick = self.cursor_vis.on_wait_timeout(now, self.desktop_rect, || {
+                        let full = query_global_win32_cursor_full();
+                        polled_full = Some(full);
+                        (full.0, full.1)
+                    });
+                    if let Some((vis, _)) = vis_tick {
+                        self.last_cursor_visible = vis;
+                    }
                     let mut fb_shape = None;
-                    let mut latest_gpos = None;
-                    if self.force_hcursor_refresh
-                        || now.saturating_duration_since(self.last_win32_shape_poll_at)
-                            >= Duration::from_millis(16)
+                    let mut latest_gpos = polled_full.map(|(_, pos, _)| pos);
+                    if self.cursor_vis.is_software_cursor_baked() {
+                        if let Some((_, _, g_hcur)) = polled_full {
+                            if g_hcur != 0 {
+                                self.last_win32_hcursor = g_hcur;
+                            }
+                        }
+                        self.pending_hcursor_change = None;
+                        self.force_hcursor_refresh = false;
+                    } else if self.last_cursor_visible
+                        && (self.force_hcursor_refresh
+                            || now.saturating_duration_since(self.last_win32_shape_poll_at)
+                                >= Duration::from_millis(16))
                     {
                         self.last_win32_shape_poll_at = now;
-                        let (g_show, g_pos, g_hcur) = query_global_win32_cursor_full();
+                        let (g_show, g_pos, g_hcur) =
+                            polled_full.unwrap_or_else(query_global_win32_cursor_full);
                         latest_gpos = Some(g_pos);
                         if g_show {
                             fb_shape = self.resolve_fallback_win32_shape(now, g_hcur, false);
                         }
                     }
-                    let vis_tick = self
-                        .cursor_vis
-                        .on_wait_timeout(now, self.desktop_rect, query_global_win32_cursor_info);
                     let cursor = match (vis_tick, fb_shape) {
-                        (Some((vis, gpos)), shape) => {
-                            self.last_cursor_visible = vis;
-                            Some(CursorUpdate {
-                                x: gpos.0.saturating_sub(self.desktop_rect.0),
-                                y: gpos.1.saturating_sub(self.desktop_rect.1),
-                                visible: vis,
-                                shape,
-                            })
-                        }
-                        (None, Some(shape)) => {
+                        (Some((vis, gpos)), shape) => Some(CursorUpdate {
+                            x: gpos.0.saturating_sub(self.desktop_rect.0),
+                            y: gpos.1.saturating_sub(self.desktop_rect.1),
+                            visible: vis,
+                            shape: if vis { shape } else { None },
+                        }),
+                        (None, Some(shape)) if self.last_cursor_visible => {
                             let gpos =
                                 latest_gpos.unwrap_or_else(|| query_global_win32_cursor_info().1);
                             Some(CursorUpdate {
                                 x: gpos.0.saturating_sub(self.desktop_rect.0),
                                 y: gpos.1.saturating_sub(self.desktop_rect.1),
-                                visible: self.last_cursor_visible,
+                                visible: true,
                                 shape: Some(shape),
                             })
                         }
-                        (None, None) => None,
+                        _ => None,
                     };
                     return Ok(CaptureTick {
                         frame: None,
@@ -896,6 +909,12 @@ impl DxgiCapturer {
             } else {
                 None
             };
+            // IMPORTANT: `dxgi_has_hw_shape` MUST reflect ONLY an actual WDDM/DXGI hardware
+            // pointer shape (`PointerShapeBufferSize > 0`), NEVER the Win32 `HCURSOR` fallback.
+            // Passing fallback `shape.is_some()` into `cursor_vis` latches `dxgi_hw_visible = true`
+            // on 4K virtual displays whose cursor is already software-baked by DWM, causing two
+            // superimposed cursors!
+            let dxgi_has_hw_shape = shape.is_some();
 
             let mouse_updated = frame_info.LastMouseUpdateTime != 0;
             if mouse_updated {
@@ -906,23 +925,30 @@ impl DxgiCapturer {
             }
             let (global_showing, global_pos, global_hcursor) = query_global_win32_cursor_full();
             self.last_win32_shape_poll_at = captured_at;
-            if shape.is_some() {
-                let _ = self.resolve_fallback_win32_shape(captured_at, global_hcursor, true);
-            } else if global_showing {
-                shape = self.resolve_fallback_win32_shape(captured_at, global_hcursor, false);
-            }
-            let (vis, should_emit_cursor) = self.cursor_vis.on_acquired_frame(
+            let (vis, should_emit_vis) = self.cursor_vis.on_acquired_frame(
                 captured_at,
                 self.desktop_rect,
                 mouse_updated,
                 frame_info.PointerPosition.Visible.as_bool(),
-                shape.is_some(),
+                dxgi_has_hw_shape,
                 global_showing,
                 global_pos,
             );
             self.last_cursor_visible = vis;
 
-            let cursor = if should_emit_cursor {
+            if dxgi_has_hw_shape {
+                let _ = self.resolve_fallback_win32_shape(captured_at, global_hcursor, true);
+            } else if self.cursor_vis.is_software_cursor_baked() {
+                if global_hcursor != 0 {
+                    self.last_win32_hcursor = global_hcursor;
+                }
+                self.pending_hcursor_change = None;
+                self.force_hcursor_refresh = false;
+            } else if global_showing && vis {
+                shape = self.resolve_fallback_win32_shape(captured_at, global_hcursor, false);
+            }
+
+            let cursor = if should_emit_vis || (vis && shape.is_some()) {
                 let (cx, cy) = if mouse_updated {
                     (
                         self.last_cursor_pos.0.saturating_add(self.last_hotspot.0),
@@ -938,7 +964,7 @@ impl DxgiCapturer {
                     x: cx,
                     y: cy,
                     visible: self.last_cursor_visible,
-                    shape,
+                    shape: if self.last_cursor_visible { shape } else { None },
                 })
             } else {
                 None
@@ -1159,6 +1185,13 @@ impl DxgiCapturer {
 
     pub fn request_cursor_shape_refresh(&mut self) {
         self.force_hcursor_refresh = true;
+    }
+
+    pub fn notify_cursor_warped(&mut self) {
+        let (_, pos) = query_global_win32_cursor_info();
+        if CursorVisibilityTracker::is_inside_output(pos, self.desktop_rect) {
+            self.cursor_vis.notify_warped_inside(pos, Instant::now());
+        }
     }
 
     /// Ground-truth Win32 `HCURSOR` fallback when Windows reverts an async busy cursor

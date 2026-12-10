@@ -1694,6 +1694,7 @@ pub async fn serve_authenticated_peer(
                                     last_published_rect = rect;
                                     *rect_cap.lock() = Some(rect);
                                     aether_input::warp_cursor_to_rect_center(rect);
+                                    capturer.notify_cursor_warped();
                                     {
                                         let mut g = cfg_cap.lock();
                                         g.capture_epoch = g.capture_epoch.wrapping_add(1);
@@ -1747,6 +1748,7 @@ pub async fn serve_authenticated_peer(
                                     last_published_rect = rect;
                                     *rect_cap.lock() = Some(rect);
                                     aether_input::warp_cursor_to_rect_center(rect);
+                                    capturer.notify_cursor_warped();
                                     {
                                         let mut g = cfg_cap.lock();
                                         g.capture_epoch = g.capture_epoch.wrapping_add(1);
@@ -1814,6 +1816,7 @@ pub async fn serve_authenticated_peer(
                                     last_published_rect = rect;
                                     *rect_cap.lock() = Some(rect);
                                     aether_input::warp_cursor_to_rect_center(rect);
+                                    capturer.notify_cursor_warped();
                                     {
                                         let mut g = cfg_cap.lock();
                                         g.capture_epoch = g.capture_epoch.wrapping_add(1);
@@ -1884,12 +1887,15 @@ pub async fn serve_authenticated_peer(
                         last_published_rect = rect;
                         *rect_cap.lock() = Some(rect);
                         aether_input::warp_cursor_to_rect_center(rect);
+                        capturer.notify_cursor_warped();
                         {
                             let mut g = cfg_cap.lock();
                             g.capture_epoch = g.capture_epoch.wrapping_add(1);
                             g.force_keyframe = true;
                         }
                         last_cursor_pos = None;
+                        last_shape_hash = [0u8; 32];
+                        capturer.request_cursor_shape_refresh();
                         publish_topology(&capturer, &session_display);
                         let (w, h) = capturer.dimensions();
                         let is_vdd = session_display

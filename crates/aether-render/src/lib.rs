@@ -477,6 +477,12 @@ pub enum ViewportEvent {
         norm_y: u16,
         visible: bool,
     },
+    /// Updates the active Host desktop pixel dimensions after switching monitors or toggling/resizing
+    /// a virtual display so hardware cursor scaling uses the active monitor height (`1080P <-> 4K`).
+    UpdateRemoteDesktopSize {
+        width: u32,
+        height: u32,
+    },
     UpdateTitleStats(String),
     /// Updates concise 2-line top-left click-through telemetry HUD + capsule latency pill + clean OS window title.
     UpdateHudTelemetry {
@@ -1641,7 +1647,10 @@ impl ViewportApp {
                 window.set_cursor_visible(true);
             }
         }
-        if !enabled {
+        if enabled {
+            self.local_cursor_hidden = true;
+        } else {
+            self.local_cursor_hidden = false;
             self.apply_scaled_cursor(event_loop);
         }
     }
@@ -1771,10 +1780,9 @@ impl ViewportApp {
             return;
         };
         if !self.remote_cursor_visible {
-            if !self.local_cursor_hidden {
-                gpu.window.set_cursor_visible(false);
-                self.local_cursor_hidden = true;
-            }
+            gpu.window.set_cursor_visible(false);
+            self.local_cursor_hidden = true;
+            self.last_applied_cursor_key = None;
             return;
         }
         if self.local_cursor_hidden {
@@ -1784,7 +1792,11 @@ impl ViewportApp {
         let Some((shape_hash, cur)) = &self.cached_cursor else {
             return;
         };
-        let host_h = self.initial_h.max(gpu.video_height);
+        let host_h = if self.initial_h >= 2 {
+            self.initial_h
+        } else {
+            gpu.video_height.max(1)
+        };
         let rendered_h = gpu.present_rect().h as f32;
         let (dw, dh) = scaled_cursor_dims(cur, rendered_h, host_h);
         let key = (*shape_hash, dw, dh);
@@ -2187,7 +2199,17 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 // Only show/hide is synced so a hidden remote cursor (e.g. games) hides locally too.
                 let vis_changed = visible != self.remote_cursor_visible;
                 self.remote_cursor_visible = visible;
-                if vis_changed {
+                if vis_changed || (!visible && !self.local_cursor_hidden) {
+                    self.apply_scaled_cursor(event_loop);
+                }
+            }
+            ViewportEvent::UpdateRemoteDesktopSize { width, height } => {
+                let w = width.max(2);
+                let h = height.max(2);
+                if self.initial_w != w || self.initial_h != h {
+                    self.initial_w = w;
+                    self.initial_h = h;
+                    self.last_applied_cursor_key = None;
                     self.apply_scaled_cursor(event_loop);
                 }
             }
