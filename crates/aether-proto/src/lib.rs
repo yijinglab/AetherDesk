@@ -69,6 +69,10 @@ pub const CAP_YUV444_NEGOTIATION: u32 = 1 << 12;
 /// Advertised by Viewer in `Hello.requested_caps` ONLY when the Viewer's local GPU hardware
 /// decoder natively supports real-time HEVC 4:4:4 hardware decoding (`NVDEC` `CUDA_VIDEO_CHROMA_444`).
 pub const CAP_VIEWER_HW_YUV444_DEC: u32 = 1 << 13;
+/// Indicates peer support for `ControlMessage::P2pUdpCandidates` synchronized multi-strategy
+/// direct P2P UDP hole punching on `UdpFastPath` (STUN NAT classify, UPnP/PCP/NAT-PMP,
+/// simultaneous IPv6/Cone open, delta-port prediction & PBA Birthday multi-socket pool).
+pub const CAP_P2P_UDP_PUNCH: u32 = 1 << 14;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
@@ -621,6 +625,22 @@ pub enum ControlMessage {
     ReportYuv444Support {
         supported: bool,
         reason: String,
+    },
+    /// Bidirectional ICE-style direct UDP candidate & NAT characterization exchange for
+    /// synchronized multi-strategy hole punching on `UdpFastPath` (LAN, Global IPv6, UPnP/PCP/NAT-PMP,
+    /// STUN EIM Cone, Delta-Port Symmetric Prediction, and PBA Birthday-Paradox Multi-Socket).
+    /// Sent only when `CAP_P2P_UDP_PUNCH` is granted; appended last for wire compatibility.
+    P2pUdpCandidates {
+        round: u16,
+        /// `0` = EndpointIndependent (Cone/Open), `1` = SequentialDelta Symmetric,
+        /// `2` = RandomSymmetric, `3` = Unknown.
+        nat_kind: u8,
+        /// Observed port stride between consecutive STUN servers (`0` for Cone, `-64..=64` for Delta).
+        port_delta: i16,
+        /// Candidate `SocketAddr` strings (`ip:port` / `[v6]:port`), capped to <= 48 items.
+        candidates: Vec<String>,
+        /// `false` = initial offer ("reply with your candidates and punch"); `true` = synchronized go-signal.
+        is_ack_sync: bool,
     },
 }
 
@@ -1644,6 +1664,40 @@ mod tests {
         let raw = ControlMessage::RequestCursorShape.encode_framed().unwrap();
         let decoded = ControlMessage::decode_payload(&raw[4..]).unwrap();
         assert!(matches!(decoded, ControlMessage::RequestCursorShape));
+    }
+
+    #[test]
+    fn test_p2p_udp_candidates_appended_wire_roundtrip() {
+        assert_eq!(CAP_P2P_UDP_PUNCH, 1 << 14);
+        let msg = ControlMessage::P2pUdpCandidates {
+            round: 2,
+            nat_kind: 1,
+            port_delta: 2,
+            candidates: vec![
+                "192.168.1.20:54321".into(),
+                "[2409:8a50::1]:54322".into(),
+                "36.157.231.112:3081".into(),
+            ],
+            is_ack_sync: true,
+        };
+        let raw = msg.encode_framed().expect("encode P2pUdpCandidates");
+        let decoded = ControlMessage::decode_payload(&raw[4..]).expect("decode P2pUdpCandidates");
+        match decoded {
+            ControlMessage::P2pUdpCandidates {
+                round,
+                nat_kind,
+                port_delta,
+                candidates,
+                is_ack_sync,
+            } => {
+                assert_eq!(round, 2);
+                assert_eq!(nat_kind, 1);
+                assert_eq!(port_delta, 2);
+                assert_eq!(candidates.len(), 3);
+                assert!(is_ack_sync);
+            }
+            other => panic!("unexpected control message: {other:?}"),
+        }
     }
 
     #[test]

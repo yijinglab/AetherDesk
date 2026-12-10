@@ -180,6 +180,77 @@ pub fn encode_signed_packet(
     Some(total)
 }
 
+/// Zero-allocation RFC 5389 STUN Binding Responder multiplexed on the UDP relay port (`3478/udp`).
+///
+/// Only answers bare 20-byte RFC 5389 Binding Requests (`[0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42]`),
+/// which are strictly shorter than `UDP_RELAY_HEADER_LEN` (24B) so Aya eBPF XDP returns `XDP_PASS`
+/// automatically and zero session lookup or amplification occurs. Overwrites `buf` in-place with
+/// a 32-byte (IPv4) or 44-byte (IPv6) `XOR-MAPPED-ADDRESS` Binding Success Response.
+#[inline]
+pub fn try_encode_stun_binding_response(
+    buf: &mut [u8],
+    len: usize,
+    src_addr: SocketAddr,
+) -> Option<usize> {
+    if len != 20
+        || buf.len() < 44
+        || buf[0] != 0x00
+        || buf[1] != 0x01
+        || buf[2] != 0x00
+        || buf[3] != 0x00
+        || buf[4] != 0x21
+        || buf[5] != 0x12
+        || buf[6] != 0xA4
+        || buf[7] != 0x42
+    {
+        return None;
+    }
+    let mut tx_id = [0u8; 12];
+    tx_id.copy_from_slice(&buf[8..20]);
+    buf[0] = 0x01;
+    buf[1] = 0x01;
+    buf[4] = 0x21;
+    buf[5] = 0x12;
+    buf[6] = 0xA4;
+    buf[7] = 0x42;
+    buf[8..20].copy_from_slice(&tx_id);
+
+    match src_addr {
+        SocketAddr::V4(v4) => {
+            buf[2..4].copy_from_slice(&12u16.to_be_bytes());
+            buf[20..22].copy_from_slice(&0x0020u16.to_be_bytes()); // XOR-MAPPED-ADDRESS
+            buf[22..24].copy_from_slice(&8u16.to_be_bytes());
+            buf[24] = 0x00;
+            buf[25] = 0x01; // IPv4
+            let xport = v4.port() ^ 0x2112;
+            buf[26..28].copy_from_slice(&xport.to_be_bytes());
+            let ip = v4.ip().octets();
+            buf[28] = ip[0] ^ 0x21;
+            buf[29] = ip[1] ^ 0x12;
+            buf[30] = ip[2] ^ 0xA4;
+            buf[31] = ip[3] ^ 0x42;
+            Some(32)
+        }
+        SocketAddr::V6(v6) => {
+            buf[2..4].copy_from_slice(&24u16.to_be_bytes());
+            buf[20..22].copy_from_slice(&0x0020u16.to_be_bytes()); // XOR-MAPPED-ADDRESS
+            buf[22..24].copy_from_slice(&20u16.to_be_bytes());
+            buf[24] = 0x00;
+            buf[25] = 0x02; // IPv6
+            let xport = v6.port() ^ 0x2112;
+            buf[26..28].copy_from_slice(&xport.to_be_bytes());
+            let ip = v6.ip().octets();
+            let mut mask = [0u8; 16];
+            mask[0..4].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+            mask[4..16].copy_from_slice(&tx_id);
+            for i in 0..16 {
+                buf[28 + i] = ip[i] ^ mask[i];
+            }
+            Some(44)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Lock-free primitives: Anti-Replay Window, Token Bucket, Peer Address
 // ---------------------------------------------------------------------------
@@ -492,6 +563,16 @@ impl UdpRelayTable {
         self.routes.get(&session_id).map(|e| e.peer_session_id)
     }
 
+    /// Returns the currently observed `(my_addr, peer_addr)` UDP endpoints for `session_id`.
+    pub fn observed_addrs(
+        &self,
+        session_id: u64,
+    ) -> Option<(Option<SocketAddr>, Option<SocketAddr>)> {
+        self.routes
+            .get(&session_id)
+            .map(|e| (e.my_addr.load(), e.peer_addr.load()))
+    }
+
     /// Renews a session pair's TTL by `ttl` from now. Returns `true` if found.
     pub fn renew_session(&self, session_id: u64, ttl: Option<Duration>) -> bool {
         let Some(entry) = self.routes.get(&session_id) else {
@@ -656,7 +737,9 @@ impl UdpRelayTable {
 
 #[cfg(target_os = "linux")]
 mod linux_io {
-    use super::{UdpRelayTable, BATCH_SIZE, MAX_UDP_PACKET_LEN};
+    use super::{
+        try_encode_stun_binding_response, UdpRelayTable, BATCH_SIZE, MAX_UDP_PACKET_LEN,
+    };
     use std::{
         io,
         mem::MaybeUninit,
@@ -919,6 +1002,24 @@ mod linux_io {
                 let Some(src_addr) = (unsafe { read_sockaddr(&rx_addrs[i]) }) else {
                     continue;
                 };
+                if let Some(stun_len) =
+                    try_encode_stun_binding_response(&mut bufs[i], len, src_addr)
+                {
+                    let dst_len = unsafe { write_sockaddr(src_addr, &mut tx_addrs[tx_count]) };
+                    tx_iovs[tx_count].iov_base = bufs[i].as_mut_ptr().cast();
+                    tx_iovs[tx_count].iov_len = stun_len;
+                    tx_msgs[tx_count].msg_hdr.msg_name =
+                        (&mut tx_addrs[tx_count] as *mut libc::sockaddr_storage).cast();
+                    tx_msgs[tx_count].msg_hdr.msg_namelen = dst_len;
+                    tx_msgs[tx_count].msg_hdr.msg_iov = &mut tx_iovs[tx_count];
+                    tx_msgs[tx_count].msg_hdr.msg_iovlen = 1;
+                    tx_msgs[tx_count].msg_hdr.msg_control = std::ptr::null_mut();
+                    tx_msgs[tx_count].msg_hdr.msg_controllen = 0;
+                    tx_msgs[tx_count].msg_hdr.msg_flags = 0;
+                    tx_msgs[tx_count].msg_len = 0;
+                    tx_count += 1;
+                    continue;
+                }
                 if let Some(dst_addr) = table.route_packet(&bufs[i][..len], src_addr) {
                     let dst_len = unsafe { write_sockaddr(dst_addr, &mut tx_addrs[tx_count]) };
                     tx_iovs[tx_count].iov_base = bufs[i].as_mut_ptr().cast();
@@ -1045,6 +1146,12 @@ impl UdpRelayServer {
                         let Ok((len, src_addr)) = sock.recv_from(&mut buf) else {
                             continue;
                         };
+                        if let Some(stun_len) =
+                            try_encode_stun_binding_response(&mut buf, len, src_addr)
+                        {
+                            let _ = sock.send_to(&buf[..stun_len], src_addr);
+                            continue;
+                        }
                         if let Some(dst_addr) = t.route_packet(&buf[..len], src_addr) {
                             let _ = sock.send_to(&buf[..len], dst_addr);
                         }
@@ -1249,6 +1356,59 @@ mod tests {
             );
             assert_eq!(actual, expected, "SipHash-2-4 mismatch at payload len={len}");
         }
+    }
+
+    #[test]
+    fn stun_binding_request_on_udp_relay_returns_rfc5389_xor_mapped_address() {
+        let server = UdpRelayServer::spawn(UdpRelayConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            workers: 1,
+            socket_buf_mb: 1,
+            session_rate_mbps: 100,
+            session_ttl: Duration::from_secs(30),
+            dscp_ef: false,
+        })
+        .unwrap();
+        let relay_addr = server.local_addr();
+
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client_addr = client.local_addr().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let tx_id = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let mut req = [0u8; 20];
+        req[0..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        req[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+        req[8..20].copy_from_slice(&tx_id);
+
+        client.send_to(&req, relay_addr).unwrap();
+        let mut resp = [0u8; 64];
+        let (n, _) = client.recv_from(&mut resp).unwrap();
+        assert_eq!(n, 32);
+        assert_eq!(&resp[0..2], &[0x01, 0x01]);
+        assert_eq!(&resp[8..20], &tx_id);
+        let mapped_port = u16::from_be_bytes([resp[26], resp[27]]) ^ 0x2112;
+        let mapped_ip = Ipv4Addr::new(
+            resp[28] ^ 0x21,
+            resp[29] ^ 0x12,
+            resp[30] ^ 0xA4,
+            resp[31] ^ 0x42,
+        );
+        assert_eq!(SocketAddr::new(IpAddr::V4(mapped_ip), mapped_port), client_addr);
+
+        // Also validate IPv6 XOR-MAPPED-ADDRESS encoder directly
+        let mut v6_buf = [0u8; 64];
+        v6_buf[..20].copy_from_slice(&req);
+        let v6_src: SocketAddr = "[2409:8a50:480:4f90::1]:54322".parse().unwrap();
+        let v6_len = try_encode_stun_binding_response(&mut v6_buf, 20, v6_src).unwrap();
+        assert_eq!(v6_len, 44);
+        assert_eq!(v6_buf[25], 0x02);
+        let v6_port = u16::from_be_bytes([v6_buf[26], v6_buf[27]]) ^ 0x2112;
+        assert_eq!(v6_port, 54322);
+
+        server.shutdown();
     }
 
 }

@@ -7,11 +7,15 @@ use aether_codec::{
 use aether_crypto::DeviceIdentity;
 use aether_input::{clipboard_staging_root, ClipboardBridge, ClipboardItem};
 use aether_media::FrameReassembler;
-use aether_net::{AetherNode, DualPathInputSender, IncomingDatagram, QuicConnection, ViewerSession};
+use aether_net::{
+    udp_fastpath::UdpFastPathRoute, AetherNode, DualPathInputSender, IncomingDatagram,
+    QuicConnection, ViewerSession,
+};
 use aether_proto::{
     summarize_target_label, ControlMessage, InputEvent, ReceiverFeedbackDatagram, CAP_AUDIO_STREAM,
     CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC,
-    CAP_DEFAULT_INTERACTIVE, CAP_FILE_TRANSFER, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION,
+    CAP_DEFAULT_INTERACTIVE, CAP_FILE_TRANSFER, CAP_P2P_UDP_PUNCH, CAP_VIEWER_HW_YUV444_DEC,
+    CAP_YUV444_NEGOTIATION,
 };
 use aether_render::{
     build_viewport_loop, estimate_initial_viewport_size, run_viewport_blocking, DisplayScaleMode,
@@ -497,7 +501,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     } else {
         CAP_DEFAULT_INTERACTIVE & !CAP_AUDIO_STREAM
     };
-    requested_caps |= CAP_YUV444_NEGOTIATION;
+    requested_caps |= CAP_YUV444_NEGOTIATION | CAP_P2P_UDP_PUNCH;
     if local_hw_yuv444 {
         requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
     }
@@ -1671,6 +1675,7 @@ async fn run_viewer_streams(
 ) -> SessionExitState {
     let epoch = Instant::now();
     let granted_caps = session.granted_caps;
+    let local_iface_ips = session.local_interface_ips();
     let monitor_count = session.monitor_count.max(1);
     let active_monitor = Arc::new(AtomicU8::new(setup.start_monitor));
     let resolution_state = Arc::new(Mutex::new(setup.resolution));
@@ -2668,16 +2673,21 @@ async fn run_viewer_streams(
         let emit_hud = |fps: u32, rx_mbps_cached: &mut f64| {
             let loss_pct = (loss_fb.load(Ordering::Relaxed) as f32) / 10.0;
             let path = aether_net::active_path_stats(&conn_hud);
-            if aether_net::is_fast_direct_path(path.as_ref()) && udp_fp_hud.read().is_some() {
+            let fp_route = udp_fp_hud
+                .read()
+                .as_ref()
+                .and_then(|fp| fp.active_route_snapshot());
+            let fp_is_direct = matches!(fp_route, Some(UdpFastPathRoute::DirectP2p { .. }));
+            if aether_net::is_fast_direct_path(path.as_ref())
+                && !fp_is_direct
+                && udp_fp_hud.read().is_some()
+            {
                 *udp_fp_hud.write() = None;
             }
             let xdp_fp_ready = !aether_net::is_fast_direct_path(path.as_ref())
-                && udp_fp_hud
-                    .read()
-                    .as_ref()
-                    .is_some_and(|fp| fp.is_ready());
+                && matches!(fp_route, Some(UdpFastPathRoute::Relay { .. }));
             let ping_rtt_us = rtt_fb.load(Ordering::Relaxed);
-            let rtt_us = match path.as_ref() {
+            let quic_rtt_us = match path.as_ref() {
                 Some(p) => {
                     let quic_us = p.rtt.as_micros().min(u128::from(u32::MAX)) as u32;
                     if p.is_direct && ping_rtt_us > 0 && quic_us > 0 {
@@ -2690,11 +2700,16 @@ async fn run_viewer_streams(
                 }
                 None => ping_rtt_us,
             };
+            let rtt_us = match &fp_route {
+                Some(UdpFastPathRoute::DirectP2p { rtt_us, .. }) if *rtt_us > 0 => *rtt_us,
+                Some(UdpFastPathRoute::Relay { rtt_us, .. }) if *rtt_us > 0 && !aether_net::is_fast_direct_path(path.as_ref()) => *rtt_us,
+                _ => quic_rtt_us,
+            };
             let rtt_ms = f64::from(rtt_us) / 1000.0;
-            let mode_short = if xdp_fp_ready {
-                "Relay-XDP"
-            } else {
-                match &path {
+            let mode_short = match &fp_route {
+                Some(UdpFastPathRoute::DirectP2p { mode_label, .. }) => *mode_label,
+                _ if xdp_fp_ready => "Relay-XDP",
+                _ => match &path {
                     Some(p) => p.mode_label,
                     None => {
                         if rtt_ms > 0.05 {
@@ -2703,7 +2718,7 @@ async fn run_viewer_streams(
                             "连接中"
                         }
                     }
-                }
+                },
             };
 
             let telemetry = telemetry_fb.lock().clone();
@@ -2791,10 +2806,15 @@ async fn run_viewer_streams(
             } else {
                 4
             };
-            let channel_text = if xdp_fp_ready {
-                "XDP 内核加速中转 (AES-256-GCM)".to_string()
-            } else {
-                match path.as_ref() {
+            let channel_text = match &fp_route {
+                Some(UdpFastPathRoute::DirectP2p { mode_label, .. }) => match *mode_label {
+                    "LAN" => "LAN 局域网直连 (UDP AES-256-GCM)".to_string(),
+                    "VPN-Direct" => "虚拟专网直连 (UDP AES-256-GCM)".to_string(),
+                    "P2P-v6" => "IPv6 打洞直连 (UDP AES-256-GCM)".to_string(),
+                    _ => "P2P 打洞直连 (UDP AES-256-GCM)".to_string(),
+                },
+                _ if xdp_fp_ready => "XDP 内核加速中转 (AES-256-GCM)".to_string(),
+                _ => match path.as_ref() {
                     Some(p) if p.mode_label == "LAN" => "LAN 局域网直连 (TLS 1.3)".to_string(),
                     Some(p) if p.mode_label == "VPN-Direct" => {
                         "虚拟专网直连 (TLS 1.3)".to_string()
@@ -2802,16 +2822,15 @@ async fn run_viewer_streams(
                     Some(p) if p.is_direct => format!("{} 原生直连 (TLS 1.3)", p.mode_label),
                     Some(_) => "QUIC 安全加密中转 (TLS 1.3)".to_string(),
                     None => "正在协商加密通道...".to_string(),
-                }
+                },
             };
-            let remote_addr_text = if xdp_fp_ready {
-                udp_fp_hud
-                    .read()
+            let remote_addr_text = match &fp_route {
+                Some(UdpFastPathRoute::DirectP2p { peer_addr, .. }) => peer_addr.to_string(),
+                Some(UdpFastPathRoute::Relay { relay_addr, .. }) if xdp_fp_ready => {
+                    relay_addr.to_string()
+                }
+                _ => path
                     .as_ref()
-                    .map(|fp| fp.relay_addr().to_string())
-                    .unwrap_or_else(|| "--".into())
-            } else {
-                path.as_ref()
                     .map(|p| p.peer_addr.clone())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| {
@@ -2820,7 +2839,7 @@ async fn run_viewer_streams(
                         } else {
                             "--".into()
                         }
-                    })
+                    }),
             };
             let capture_text = if is_vdd {
                 "DXGI 虚拟扩展屏采集 + 硬件光标".to_string()
@@ -2947,7 +2966,30 @@ async fn run_viewer_streams(
                     }
 
                     if !relay_forced_fb {
-                        if let Some(p) = aether_net::active_path_stats(&conn_hud) {
+                        let fp_direct = udp_fp_hud
+                            .read()
+                            .as_ref()
+                            .and_then(|fp| fp.active_route_snapshot())
+                            .and_then(|r| match r {
+                                UdpFastPathRoute::DirectP2p {
+                                    peer_addr,
+                                    rtt_us,
+                                    mode_label,
+                                } => Some((peer_addr, rtt_us, mode_label)),
+                                _ => None,
+                            });
+                        if let Some((peer_addr, fp_rtt_us, mode_label)) = fp_direct {
+                            if !p2p_announced {
+                                p2p_announced = true;
+                                *note_fb.lock() = Some((
+                                    format!(
+                                        "P2P UDP 直连已建立 ({mode_label} {peer_addr} · {:.1} ms)",
+                                        f64::from(fp_rtt_us) / 1000.0
+                                    ),
+                                    Instant::now(),
+                                ));
+                            }
+                        } else if let Some(p) = aether_net::active_path_stats(&conn_hud) {
                             if p.is_direct && !p2p_announced {
                                 p2p_announced = true;
                                 *note_fb.lock() = Some((
@@ -3268,66 +3310,121 @@ async fn run_viewer_streams(
                         relay_secret,
                         e2ee_key,
                     } => {
-                        if let Ok(addr) = relay_udp_addr.parse::<std::net::SocketAddr>() {
+                        let relay_choice: Option<Option<std::net::SocketAddr>> =
+                            if relay_udp_addr.trim().is_empty() {
+                                if (granted_caps & CAP_P2P_UDP_PUNCH) != 0 && !relay_forced_fb {
+                                    Some(None)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                relay_udp_addr.parse::<std::net::SocketAddr>().ok().map(Some)
+                            };
+                        if let Some(relay_addr_opt) = relay_choice {
                             if let Some(prev) = active_udp_fp_task.take() {
                                 prev.abort();
                             }
                             *viewer_udp_fp.write() = None;
-                            let tx_fp = udp_fp_tx.clone();
-                            let note_fp = transfer_note.clone();
-                            let hud_fp = hud_notify.clone();
-                            let shared_fp = viewer_udp_fp.clone();
-                            active_udp_fp_task = Some(tokio::spawn(async move {
-                                let Ok(fp) = aether_net::udp_fastpath::UdpFastPath::bind(
-                                    addr,
+                            if let Ok(fp) =
+                                aether_net::udp_fastpath::UdpFastPath::bind_optional_relay(
+                                    relay_addr_opt,
                                     session_id_send,
                                     session_id_recv,
                                     relay_secret,
                                     e2ee_key,
                                 )
                                 .await
-                                else {
-                                    return;
+                            {
+                                if let Some(addr) = relay_addr_opt {
+                                    tracing::info!("Viewer bound UDP fast-path to {addr}");
+                                } else {
+                                    tracing::info!(
+                                        "Viewer bound direct-only P2P UDP punch socket (v4={})",
+                                        fp.v4_local_port()
+                                    );
+                                }
+                                // Populate synchronously BEFORE reading the next BiStream #0
+                                // `P2pUdpCandidates` frame so candidate exchange never races bind!
+                                *viewer_udp_fp.write() = Some(fp.clone());
+                                let tx_fp = udp_fp_tx.clone();
+                                let note_fp = transfer_note.clone();
+                                let hud_fp = hud_notify.clone();
+                                let shared_fp = viewer_udp_fp.clone();
+                                active_udp_fp_task = Some(tokio::spawn(async move {
+                                    let fp_punch = fp.clone();
+                                    let punch_task = tokio::spawn(async move {
+                                        let mut tick = tokio::time::interval(
+                                            aether_net::udp_fastpath::UDP_FASTPATH_PUNCH_INTERVAL,
+                                        );
+                                        tick.set_missed_tick_behavior(
+                                            tokio::time::MissedTickBehavior::Delay,
+                                        );
+                                        loop {
+                                            tick.tick().await;
+                                            if !fp_punch.send_punch() {
+                                                break;
+                                            }
+                                        }
+                                    });
+                                    let mut announced = false;
+                                    while let Ok(raw) = fp.recv_datagram().await {
+                                        if !announced {
+                                            announced = true;
+                                            if let Some(addr) = relay_addr_opt {
+                                                if !fp.is_direct_active() {
+                                                    *note_fp.lock() = Some((
+                                                        format!("UDP Fast-Path active ({addr})"),
+                                                        Instant::now(),
+                                                    ));
+                                                    hud_fp.notify_one();
+                                                }
+                                            }
+                                        }
+                                        if let Ok(dgram) = aether_net::parse_incoming_datagram(raw) {
+                                            if tx_fp.try_send(dgram).is_err() && tx_fp.is_closed() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    punch_task.abort();
+                                    let mut g = shared_fp.write();
+                                    if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &fp)) {
+                                        *g = None;
+                                    }
+                                }));
+                            }
+                        }
+                    }
+                    ControlMessage::P2pUdpCandidates {
+                        round,
+                        nat_kind,
+                        port_delta,
+                        candidates,
+                        is_ack_sync,
+                    } => {
+                        if !relay_forced_fb {
+                            if let Some(fp) = viewer_udp_fp.read().clone() {
+                                let peer_msg = ControlMessage::P2pUdpCandidates {
+                                    round,
+                                    nat_kind,
+                                    port_delta,
+                                    candidates,
+                                    is_ack_sync,
                                 };
-                                tracing::info!("Viewer bound UDP fast-path to {addr}");
-                                *shared_fp.write() = Some(fp.clone());
-                                let fp_punch = fp.clone();
-                                let punch_task = tokio::spawn(async move {
-                                    let mut tick = tokio::time::interval(
-                                        aether_net::udp_fastpath::UDP_FASTPATH_PUNCH_INTERVAL,
-                                    );
-                                    tick.set_missed_tick_behavior(
-                                        tokio::time::MissedTickBehavior::Delay,
-                                    );
-                                    loop {
-                                        tick.tick().await;
-                                        if !fp_punch.send_punch() {
-                                            break;
-                                        }
-                                    }
-                                });
-                                let mut announced = false;
-                                while let Ok(raw) = fp.recv_datagram().await {
-                                    if !announced {
-                                        announced = true;
-                                        *note_fp.lock() = Some((
-                                            format!("UDP Fast-Path active ({addr})"),
-                                            Instant::now(),
-                                        ));
-                                        hud_fp.notify_one();
-                                    }
-                                    if let Ok(dgram) = aether_net::parse_incoming_datagram(raw) {
-                                        if tx_fp.try_send(dgram).is_err() && tx_fp.is_closed() {
-                                            break;
-                                        }
-                                    }
+                                if !is_ack_sync {
+                                    let ips = local_iface_ips.clone();
+                                    let tx_out = ctrl_out_tx.clone();
+                                    tokio::spawn(async move {
+                                        let reply =
+                                            fp.gather_p2p_candidates(&ips, round, true).await;
+                                        let _ = tx_out.send(reply);
+                                        tokio::time::sleep(Duration::from_millis(10)).await;
+                                        fp.spawn_synchronized_punch(peer_msg);
+                                    });
+                                } else {
+                                    fp.spawn_synchronized_punch(peer_msg);
                                 }
-                                punch_task.abort();
-                                let mut g = shared_fp.write();
-                                if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &fp)) {
-                                    *g = None;
-                                }
-                            }));
+                            }
                         }
                     }
                     ControlMessage::HostTelemetry {

@@ -1,28 +1,41 @@
-//! Client-side ultra-fast raw UDP passthrough data-plane channel (`aether-relay:3478/udp`)
-//! with end-to-end BLAKE3-AEAD encryption (Zero-Trust Relay) and multi-node RTT probing.
+//! Client-side ultra-fast multipath E2EE raw UDP data-plane (`Direct P2P UDP` + `aether-relay:3478/udp`
+//! XDP seamless hybrid) with AES-256-GCM encryption, disjoint 62-bit anti-replay spaces, in-band
+//! RFC 5389 STUN NAT classification, UPnP/PCP/NAT-PMP port mapping, delta-port prediction, and
+//! RFC 6888 Carrier PBA Birthday-Paradox multi-socket hole punching.
 //!
-//! Wire format sent to the relay server:
+//! Wire format:
 //! ```text
 //! +------------------+------------------+------------------+-----------------------------------+
-//! | Session ID (8B)  | Packet Seq (8B)  | SipHash-2-4 (8B) | E2EE Ciphertext + 16B BLAKE3 MAC  |
+//! | Session ID (8B)  | Packet Seq (8B)  | SipHash-2-4 (8B) | AES-256-GCM Ciphertext + 16B Tag  |
 //! +------------------+------------------+------------------+-----------------------------------+
 //! ```
-//! - The relay server verifies only the outer 24-byte header using `relay_secret` and blind-forwards
-//!   the packet in `< 50 us`.
-//! - The inner payload is end-to-end encrypted & authenticated with `e2ee_key` (exchanged over the
-//!   already-encrypted QUIC TLS 1.3 control stream) so the relay server can never read desktop
-//!   video, audio, or input packets.
+//! - `seq` bit 62 (`DIRECT_SEQ_BIT = 1 << 62`) partitions Direct P2P packets from Relay packets:
+//!   - Relay packets (`bit 62 == 0`): strictly monotonic `1, 2, 3...` so eBPF/XDP `SESSION_MAP`
+//!     `(seq & 7) == 1` TTL sliding and relay anti-replay windows never jump or skew.
+//!   - Direct P2P packets (`bit 62 == 1`): cryptographically bound inside AES-256-GCM nonce and
+//!     checked by an independent client-side 2048-packet anti-replay window -> zero nonce collision
+//!     and 0-ms hitless switching between Direct P2P and XDP Relay.
 
+use crate::nat_traversal::{
+    build_stun_binding_request, classify_nat_observations, generate_delta_predicted_ports,
+    generate_pba_birthday_ports, harvest_local_interface_ips, is_likely_stun_packet,
+    is_private_rfc1918_v4, is_public_routable_v4, resolve_stun_targets, try_map_gateway_udp_port,
+    try_parse_stun_binding_response, NatMappingKind,
+};
 use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
     Aes256Gcm, Nonce, Tag,
 };
+use aether_proto::ControlMessage;
 use anyhow::{bail, Context};
 use bytes::Bytes;
+use parking_lot::{Mutex, RwLock};
+use rand::{rngs::OsRng, RngCore};
 use std::{
-    net::SocketAddr,
+    collections::HashSet,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -30,10 +43,16 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
+    sync::{mpsc, Notify},
+    task::JoinHandle,
 };
 use url::Url;
 
 pub const UDP_RELAY_HEADER_LEN: usize = 24;
+/// High bit marking Direct P2P packets in the 64-bit sequence space (keeps AES-256-GCM nonces and
+/// relay/direct anti-replay windows 100% disjoint from monotonic relay sequence numbers).
+pub const DIRECT_SEQ_BIT: u64 = 1u64 << 62;
+
 /// Bidirectional NAT & XDP fast-path keepalive punch cadence (`400 ms` = `2.5 pkt/s`).
 /// At `2.5 pkt/s`, 64 packets complete in `25.6 s` (`< 35 s` kernel sliding renewal window),
 /// guaranteeing in-kernel eBPF/XDP `SESSION_MAP` auto-renewal across arbitrary 0-FPS desktop
@@ -42,18 +61,46 @@ pub const UDP_FASTPATH_PUNCH_INTERVAL: Duration = Duration::from_millis(400);
 /// Control-plane HTTP `POST /udp/session?id=...` renewal cadence (`20 s`, 3x per 60 s TTL).
 pub const UDP_FASTPATH_RENEW_INTERVAL: Duration = Duration::from_secs(20);
 
+const E2EE_TAG_LEN: usize = 16;
+const MAC_PAYLOAD_PREFIX_LEN: usize = 16;
+/// Legacy 1-byte relay punch/keepalive frame tag (compatible with v0.2.106 and earlier peers).
+const INTERNAL_PUNCH_TAG: u8 = 0xFE;
+/// Direct P2P hole-punch & live RTT probe request: `[0xFD, sent_ts_us (8B BE), nonce (8B)]`.
+const INTERNAL_P2P_PROBE_REQ: u8 = 0xFD;
+/// Direct P2P hole-punch & live RTT probe reply: `[0xFC, echo_ts_us (8B BE), nonce (8B)]`.
+const INTERNAL_P2P_PROBE_ACK: u8 = 0xFC;
+/// Relay RTT ping request: `[0xFB, sent_ts_us (8B BE)]`.
+const INTERNAL_RELAY_PING: u8 = 0xFB;
+/// Relay RTT ping reply: `[0xFA, echo_ts_us (8B BE)]`.
+const INTERNAL_RELAY_PONG: u8 = 0xFA;
+
+const DIRECT_ROUTE_SILENCE_MS: u64 = 1_600;
+const RELAY_ROUTE_SILENCE_MS: u64 = 4_000;
+const BIRTHDAY_AUX_SOCKET_COUNT: usize = 48;
+const BIRTHDAY_AUX_TTL: Duration = Duration::from_millis(2_400);
+
 /// Generates a fresh 256-bit CSPRNG end-to-end encryption key (never shared with the relay server).
 pub fn generate_e2ee_key() -> [u8; 32] {
-    use rand::{rngs::OsRng, RngCore};
     let mut key = [0u8; 32];
     OsRng.fill_bytes(&mut key);
     key
 }
 
-const E2EE_TAG_LEN: usize = 16;
-const MAC_PAYLOAD_PREFIX_LEN: usize = 16;
-/// Internal keepalive/punch frame tag (never delivered to upper media layers).
-const INTERNAL_PUNCH_TAG: u8 = 0xFE;
+/// Generates local `(session_a_to_b, session_b_to_a, relay_secret)` for direct-punch-only mode
+/// (when no self-hosted `:3478/udp` relay is available, e.g. on public `n0` HTTPS relays).
+pub fn generate_direct_session_credentials() -> (u64, u64, [u8; 16]) {
+    let mut secret = [0u8; 16];
+    OsRng.fill_bytes(&mut secret);
+    let mut a = OsRng.next_u64();
+    while a == 0 || (a >> 48) == 0x0101 {
+        a = OsRng.next_u64();
+    }
+    let mut b = OsRng.next_u64();
+    while b == 0 || b == a || (b >> 48) == 0x0101 {
+        b = OsRng.next_u64();
+    }
+    (a, b, secret)
+}
 
 /// Session allocation returned by `POST /udp/session` on the relay's HTTP control plane.
 #[derive(Debug, Clone)]
@@ -64,6 +111,22 @@ pub struct AllocatedUdpSession {
     pub session_b_to_a: u64,
     pub relay_secret: [u8; 16],
     pub ttl_secs: u64,
+}
+
+/// Active transport route currently carrying `UdpFastPath` traffic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UdpFastPathRoute {
+    /// Direct peer-to-peer UDP (`LAN`, `VPN-Direct`, `P2P-v6`, or `P2P`).
+    DirectP2p {
+        peer_addr: SocketAddr,
+        rtt_us: u32,
+        mode_label: &'static str,
+    },
+    /// Raw UDP XDP relay (`aether-relay:3478/udp`).
+    Relay {
+        relay_addr: SocketAddr,
+        rtt_us: u32,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -186,6 +249,163 @@ fn e2ee_open_in_place(
     let tag = Tag::from_slice(tag_slice);
     cipher.decrypt_in_place_detached(nonce, &aad, ct, tag).ok()?;
     Some(pt_len)
+}
+
+// ---------------------------------------------------------------------------
+// Client-side 2048-packet WireGuard-style sliding anti-replay filter
+// ---------------------------------------------------------------------------
+
+const CLIENT_REPLAY_WORDS: usize = 32;
+const CLIENT_REPLAY_WINDOW: u64 = (CLIENT_REPLAY_WORDS as u64) * 64;
+
+struct ClientAntiReplay {
+    max_seq: u64,
+    words: [u64; CLIENT_REPLAY_WORDS],
+}
+
+impl ClientAntiReplay {
+    fn new() -> Self {
+        Self {
+            max_seq: 0,
+            words: [0u64; CLIENT_REPLAY_WORDS],
+        }
+    }
+
+    #[inline]
+    fn check_and_record(&mut self, raw_seq: u64) -> bool {
+        let seq = raw_seq & !DIRECT_SEQ_BIT;
+        if seq == 0 {
+            return false;
+        }
+        if seq > self.max_seq {
+            let old_blk = self.max_seq >> 6;
+            let new_blk = seq >> 6;
+            let diff_blks = new_blk.saturating_sub(old_blk);
+            if diff_blks >= CLIENT_REPLAY_WORDS as u64 {
+                self.words = [0u64; CLIENT_REPLAY_WORDS];
+            } else if diff_blks > 0 {
+                for b in (old_blk + 1)..=new_blk {
+                    self.words[(b as usize) % CLIENT_REPLAY_WORDS] = 0;
+                }
+            }
+            self.max_seq = seq;
+            let word_idx = ((seq >> 6) as usize) % CLIENT_REPLAY_WORDS;
+            self.words[word_idx] |= 1u64 << (seq & 63);
+            return true;
+        }
+        if self.max_seq - seq >= CLIENT_REPLAY_WINDOW {
+            return false;
+        }
+        let word_idx = ((seq >> 6) as usize) % CLIENT_REPLAY_WORDS;
+        let bit = 1u64 << (seq & 63);
+        if (self.words[word_idx] & bit) != 0 {
+            return false;
+        }
+        self.words[word_idx] |= bit;
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-platform UDP socket tuning (8 MiB buffers, DSCP EF, SIO_UDP_CONNRESET)
+// ---------------------------------------------------------------------------
+
+fn configure_udp_socket(std_sock: &std::net::UdpSocket, is_ipv6: bool, buf_bytes: i32) {
+    let _ = std_sock.set_nonblocking(true);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        let raw = std_sock.as_raw_socket() as usize;
+        let dscp_ef: i32 = 0xB8;
+        let conn_reset: i32 = 0;
+        let mut bytes_returned: u32 = 0;
+        const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+        unsafe {
+            #[link(name = "ws2_32")]
+            extern "system" {
+                fn setsockopt(
+                    s: usize,
+                    level: i32,
+                    optname: i32,
+                    optval: *const u8,
+                    optlen: i32,
+                ) -> i32;
+                fn WSAIoctl(
+                    s: usize,
+                    io_control_code: u32,
+                    in_buf: *const u8,
+                    in_len: u32,
+                    out_buf: *mut u8,
+                    out_len: u32,
+                    bytes_returned: *mut u32,
+                    overlapped: *mut u8,
+                    completion_routine: *mut u8,
+                ) -> i32;
+            }
+            // SOL_SOCKET = 0xFFFF, SO_SNDBUF = 0x1001, SO_RCVBUF = 0x1002
+            let _ = setsockopt(raw, 0xFFFF, 0x1001, (&buf_bytes as *const i32).cast(), 4);
+            let _ = setsockopt(raw, 0xFFFF, 0x1002, (&buf_bytes as *const i32).cast(), 4);
+            if !is_ipv6 {
+                // IPPROTO_IP = 0, IP_TOS = 3
+                let _ = setsockopt(raw, 0, 3, (&dscp_ef as *const i32).cast(), 4);
+            }
+            let _ = WSAIoctl(
+                raw,
+                SIO_UDP_CONNRESET,
+                (&conn_reset as *const i32).cast(),
+                4,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let raw = std_sock.as_raw_fd();
+        let dscp_ef: i32 = 0xB8;
+        unsafe {
+            extern "C" {
+                fn setsockopt(
+                    sockfd: i32,
+                    level: i32,
+                    optname: i32,
+                    optval: *const u8,
+                    optlen: u32,
+                ) -> i32;
+            }
+            // SOL_SOCKET = 1, SO_SNDBUF = 7, SO_RCVBUF = 8, IPPROTO_IP = 0, IP_TOS = 1
+            let _ = setsockopt(raw, 1, 7, (&buf_bytes as *const i32).cast(), 4);
+            let _ = setsockopt(raw, 1, 8, (&buf_bytes as *const i32).cast(), 4);
+            if !is_ipv6 {
+                let _ = setsockopt(raw, 0, 1, (&dscp_ef as *const i32).cast(), 4);
+            }
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (is_ipv6, buf_bytes);
+    }
+}
+
+#[inline]
+fn normalize_sock_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => {
+            if let Some(v4) = v6.ip().to_ipv4_mapped() {
+                SocketAddr::new(IpAddr::V4(v4), v6.port())
+            } else {
+                addr
+            }
+        }
+        SocketAddr::V4(_) => addr,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -374,25 +594,68 @@ pub async fn delete_udp_relay_session(
 }
 
 // ---------------------------------------------------------------------------
-// High-speed bidirectional E2EE UDP Fast-Path Handle
+// High-speed Dual-Stack Multipath Direct-P2P + XDP-Relay Hybrid Handle
 // ---------------------------------------------------------------------------
 
-/// Bidirectional Zero-Trust E2EE raw UDP data-plane channel through `aether-relay:3478/udp`.
-pub struct UdpFastPath {
+struct DirectRoute {
+    peer_addr: SocketAddr,
     socket: Arc<UdpSocket>,
-    relay_addr: SocketAddr,
+    mode_label: &'static str,
+    rtt_us: AtomicU32,
+    last_rx_ms: AtomicU64,
+}
+
+type AuxInbound = (Vec<u8>, SocketAddr, Arc<UdpSocket>);
+
+/// Bidirectional Zero-Trust E2EE multipath UDP data-plane supporting seamless zero-drop promotion
+/// from `aether-relay:3478/udp` (XDP) or QUIC to Direct P2P UDP (`LAN` / `VPN` / `IPv6` / `P2P`).
+pub struct UdpFastPath {
+    v4_socket: Arc<UdpSocket>,
+    v6_socket: Option<Arc<UdpSocket>>,
+    v4_local_port: u16,
+    v6_local_port: Option<u16>,
+    relay_addr: Option<SocketAddr>,
     session_id_send: u64,
     session_id_recv: u64,
     relay_secret: [u8; 16],
     e2ee_cipher: Aes256Gcm,
-    next_seq: AtomicU64,
-    ready: Arc<AtomicBool>,
+    next_relay_seq: AtomicU64,
+    next_direct_seq: AtomicU64,
+    relay_rx_replay: Mutex<ClientAntiReplay>,
+    direct_rx_replay: Mutex<ClientAntiReplay>,
+    ready: AtomicBool,
     ever_ready: AtomicBool,
+    relay_ever_ready: AtomicBool,
     epoch: Instant,
-    last_peer_rx_ms: AtomicU64,
+    last_relay_rx_ms: AtomicU64,
+    relay_rtt_us: AtomicU32,
+    relay_ping_tick: AtomicU64,
+    active_direct: RwLock<Option<Arc<DirectRoute>>>,
+    repunch_needed: AtomicBool,
+    /// STUN observations demultiplexed directly off `v4_socket` / `v6_socket`.
+    stun_obs: Mutex<Vec<(IpAddr, SocketAddr)>>,
+    stun_notify: Notify,
+    local_nat_profile: RwLock<(NatMappingKind, i16)>,
+    local_has_loopback_cand: AtomicBool,
+    aux_tx: mpsc::Sender<AuxInbound>,
+    aux_rx: tokio::sync::Mutex<mpsc::Receiver<AuxInbound>>,
+    active_punch_task: Mutex<Option<JoinHandle<()>>>,
+    aux_tasks: Mutex<Vec<(Arc<UdpSocket>, JoinHandle<()>)>>,
+}
+
+impl Drop for UdpFastPath {
+    fn drop(&mut self) {
+        if let Some(h) = self.active_punch_task.lock().take() {
+            h.abort();
+        }
+        for (_, h) in self.aux_tasks.lock().drain(..) {
+            h.abort();
+        }
+    }
 }
 
 impl UdpFastPath {
+    /// Binds a multipath `UdpFastPath` paired with an allocated XDP UDP relay address.
     pub async fn bind(
         relay_addr: SocketAddr,
         session_id_send: u64,
@@ -400,146 +663,170 @@ impl UdpFastPath {
         relay_secret: [u8; 16],
         e2ee_key: [u8; 32],
     ) -> anyhow::Result<Arc<Self>> {
-        let bind_addr: SocketAddr = match relay_addr {
-            SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
-            SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
+        Self::bind_optional_relay(
+            Some(relay_addr),
+            session_id_send,
+            session_id_recv,
+            relay_secret,
+            e2ee_key,
+        )
+        .await
+    }
+
+    /// Binds an unconnected dual-stack (`0.0.0.0:0` + optional `[::]:0`) multipath `UdpFastPath`.
+    /// When `relay_addr` is `None`, operates in direct-P2P-punch-only mode (for public `n0` relays).
+    pub async fn bind_optional_relay(
+        relay_addr: Option<SocketAddr>,
+        session_id_send: u64,
+        session_id_recv: u64,
+        relay_secret: [u8; 16],
+        e2ee_key: [u8; 32],
+    ) -> anyhow::Result<Arc<Self>> {
+        let std_v4 = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        let v4_local_port = std_v4.local_addr()?.port();
+        configure_udp_socket(&std_v4, false, 8 * 1024 * 1024);
+        let v4_socket = Arc::new(UdpSocket::from_std(std_v4)?);
+
+        let (v6_socket, v6_local_port) = match std::net::UdpSocket::bind("[::]:0") {
+            Ok(std_v6) => {
+                let port = std_v6.local_addr().ok().map(|a| a.port());
+                configure_udp_socket(&std_v6, true, 8 * 1024 * 1024);
+                match UdpSocket::from_std(std_v6) {
+                    Ok(s) => (Some(Arc::new(s)), port),
+                    Err(_) => (None, None),
+                }
+            }
+            Err(_) => (None, None),
         };
-        let std_sock = std::net::UdpSocket::bind(bind_addr)?;
-        std_sock.set_nonblocking(true)?;
 
-        // Raise OS UDP send/recv socket buffers to 8 MiB (avoid 4K IDR bursts overflowing NIC
-        // queues), mark DSCP EF (0xB8) for WMM/QoS priority, and disable Windows SIO_UDP_CONNRESET
-        // so transient ICMP Port Unreachable during relay restarts never kills `recv_datagram()`.
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawSocket;
-            let raw = std_sock.as_raw_socket() as usize;
-            let buf_bytes: i32 = 8 * 1024 * 1024;
-            let dscp_ef: i32 = 0xB8;
-            let conn_reset: i32 = 0;
-            let mut bytes_returned: u32 = 0;
-            const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
-            unsafe {
-                // SOL_SOCKET = 0xFFFF, SO_SNDBUF = 0x1001, SO_RCVBUF = 0x1002
-                // IPPROTO_IP = 0, IP_TOS = 3 (Winsock2)
-                #[link(name = "ws2_32")]
-                extern "system" {
-                    fn setsockopt(
-                        s: usize,
-                        level: i32,
-                        optname: i32,
-                        optval: *const u8,
-                        optlen: i32,
-                    ) -> i32;
-                    fn WSAIoctl(
-                        s: usize,
-                        io_control_code: u32,
-                        in_buf: *const u8,
-                        in_len: u32,
-                        out_buf: *mut u8,
-                        out_len: u32,
-                        bytes_returned: *mut u32,
-                        overlapped: *mut u8,
-                        completion_routine: *mut u8,
-                    ) -> i32;
-                }
-                let _ = setsockopt(raw, 0xFFFF, 0x1001, (&buf_bytes as *const i32).cast(), 4);
-                let _ = setsockopt(raw, 0xFFFF, 0x1002, (&buf_bytes as *const i32).cast(), 4);
-                let _ = setsockopt(raw, 0, 3, (&dscp_ef as *const i32).cast(), 4);
-                let _ = WSAIoctl(
-                    raw,
-                    SIO_UDP_CONNRESET,
-                    (&conn_reset as *const i32).cast(),
-                    4,
-                    std::ptr::null_mut(),
-                    0,
-                    &mut bytes_returned,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                );
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            let raw = std_sock.as_raw_fd();
-            let buf_bytes: i32 = 8 * 1024 * 1024;
-            let dscp_ef: i32 = 0xB8;
-            unsafe {
-                extern "C" {
-                    fn setsockopt(
-                        sockfd: i32,
-                        level: i32,
-                        optname: i32,
-                        optval: *const u8,
-                        optlen: u32,
-                    ) -> i32;
-                }
-                // SOL_SOCKET = 1, SO_SNDBUF = 7, SO_RCVBUF = 8, IPPROTO_IP = 0, IP_TOS = 1
-                let _ = setsockopt(raw, 1, 7, (&buf_bytes as *const i32).cast(), 4);
-                let _ = setsockopt(raw, 1, 8, (&buf_bytes as *const i32).cast(), 4);
-                let _ = setsockopt(raw, 0, 1, (&dscp_ef as *const i32).cast(), 4);
-            }
-        }
-
-        let sock = UdpSocket::from_std(std_sock)?;
-        sock.connect(relay_addr).await?;
         let e2ee_cipher = Aes256Gcm::new_from_slice(&e2ee_key)
             .expect("32-byte key is valid for AES-256-GCM");
+        let (aux_tx, aux_rx) = mpsc::channel::<AuxInbound>(2048);
+
         let fp = Arc::new(Self {
-            socket: Arc::new(sock),
-            relay_addr,
+            v4_socket,
+            v6_socket,
+            v4_local_port,
+            v6_local_port,
+            relay_addr: relay_addr.map(normalize_sock_addr),
             session_id_send,
             session_id_recv,
             relay_secret,
             e2ee_cipher,
-            next_seq: AtomicU64::new(1),
-            ready: Arc::new(AtomicBool::new(false)),
+            next_relay_seq: AtomicU64::new(1),
+            next_direct_seq: AtomicU64::new(1),
+            relay_rx_replay: Mutex::new(ClientAntiReplay::new()),
+            direct_rx_replay: Mutex::new(ClientAntiReplay::new()),
+            ready: AtomicBool::new(false),
             ever_ready: AtomicBool::new(false),
+            relay_ever_ready: AtomicBool::new(false),
             epoch: Instant::now(),
-            last_peer_rx_ms: AtomicU64::new(0),
+            last_relay_rx_ms: AtomicU64::new(0),
+            relay_rtt_us: AtomicU32::new(0),
+            relay_ping_tick: AtomicU64::new(0),
+            active_direct: RwLock::new(None),
+            repunch_needed: AtomicBool::new(false),
+            stun_obs: Mutex::new(Vec::with_capacity(8)),
+            stun_notify: Notify::new(),
+            local_nat_profile: RwLock::new((NatMappingKind::Unknown, 0)),
+            local_has_loopback_cand: AtomicBool::new(false),
+            aux_tx,
+            aux_rx: tokio::sync::Mutex::new(aux_rx),
+            active_punch_task: Mutex::new(None),
+            aux_tasks: Mutex::new(Vec::new()),
         });
-        // Fire initial authenticated punch packet so the relay learns our NAT address immediately,
-        // followed by a short Weak-guarded startup micro-burst (+15/+45/+110 ms) so both peers
-        // activate bidirectional XDP forwarding within 1 RTT instead of waiting 400 ms.
-        let _ = fp.send_punch();
-        let weak_fp = Arc::downgrade(&fp);
-        tokio::spawn(async move {
-            for delay_ms in [15u64, 45, 110] {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                let Some(up) = weak_fp.upgrade() else {
-                    break;
-                };
-                if up.is_ready() || !up.send_punch() {
-                    break;
+
+        // Fire initial authenticated relay punch micro-burst (+0/+15/+45/+110 ms) when backed by
+        // an XDP UDP relay so bidirectional relay forwarding activates within 1 RTT.
+        if fp.relay_addr.is_some() {
+            let _ = fp.send_relay_punch();
+            let weak_fp = Arc::downgrade(&fp);
+            tokio::spawn(async move {
+                for delay_ms in [15u64, 45, 110] {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let Some(up) = weak_fp.upgrade() else {
+                        break;
+                    };
+                    if up.is_relay_ready() || !up.send_relay_punch() {
+                        break;
+                    }
                 }
-            }
-        });
+            });
+        }
         Ok(fp)
     }
 
-    pub fn relay_addr(&self) -> SocketAddr {
+    pub fn relay_addr(&self) -> Option<SocketAddr> {
         self.relay_addr
     }
 
-    /// Returns `true` once at least one authenticated E2EE packet has been received from the peer
-    /// over the raw UDP relay (confirming bidirectional reachability through firewalls/NAT).
+    pub fn v4_local_port(&self) -> u16 {
+        self.v4_local_port
+    }
+
+    pub fn v6_local_port(&self) -> Option<u16> {
+        self.v6_local_port
+    }
+
     #[inline]
-    pub fn is_ready(&self) -> bool {
-        if !self.ready.load(Ordering::Acquire) {
+    fn socket_for_addr(&self, addr: &SocketAddr) -> Option<&Arc<UdpSocket>> {
+        match addr {
+            SocketAddr::V4(_) => Some(&self.v4_socket),
+            SocketAddr::V6(_) => self.v6_socket.as_ref(),
+        }
+    }
+
+    /// Returns `true` when an authenticated direct P2P UDP route is active and recently heard from.
+    #[inline]
+    pub fn is_direct_active(&self) -> bool {
+        let now_ms = self.epoch.elapsed().as_millis() as u64;
+        self.active_direct
+            .read()
+            .as_ref()
+            .is_some_and(|r| now_ms.saturating_sub(r.last_rx_ms.load(Ordering::Relaxed)) < DIRECT_ROUTE_SILENCE_MS)
+    }
+
+    /// Returns `true` when the fallback XDP UDP relay has confirmed bidirectional reachability.
+    #[inline]
+    pub fn is_relay_ready(&self) -> bool {
+        if self.relay_addr.is_none() || !self.relay_ever_ready.load(Ordering::Acquire) {
             return false;
         }
         let now_ms = self.epoch.elapsed().as_millis() as u64;
-        let last_ms = self.last_peer_rx_ms.load(Ordering::Relaxed);
-        // Require a valid authenticated peer packet/punch within the last 4 s;
-        // otherwise automatically fall back to QUIC so the stream can never stall at 0 fps.
-        now_ms.saturating_sub(last_ms) < 4_000
+        let last_ms = self.last_relay_rx_ms.load(Ordering::Relaxed);
+        now_ms.saturating_sub(last_ms) < RELAY_ROUTE_SILENCE_MS
     }
 
-    /// Returns `true` if bidirectional UDP reachability was ever confirmed on this socket.
-    /// Used by the supervisor loop to distinguish mid-session NAT/XDP expiry (immediate
-    /// self-healing re-bind) from UDP-blocked networks (exponential backoff).
+    /// Returns `true` once EITHER Direct P2P UDP or the XDP UDP relay is bidirectionally ready.
+    #[inline]
+    pub fn is_ready(&self) -> bool {
+        self.is_direct_active() || self.is_relay_ready()
+    }
+
+    /// Returns a snapshot of the currently preferred live route (`DirectP2p` preferred over `Relay`).
+    pub fn active_route_snapshot(&self) -> Option<UdpFastPathRoute> {
+        let now_ms = self.epoch.elapsed().as_millis() as u64;
+        if let Some(route) = self.active_direct.read().as_ref() {
+            if now_ms.saturating_sub(route.last_rx_ms.load(Ordering::Relaxed)) < DIRECT_ROUTE_SILENCE_MS {
+                return Some(UdpFastPathRoute::DirectP2p {
+                    peer_addr: route.peer_addr,
+                    rtt_us: route.rtt_us.load(Ordering::Relaxed),
+                    mode_label: route.mode_label,
+                });
+            }
+        }
+        if let Some(relay_addr) = self.relay_addr {
+            if self.is_relay_ready() {
+                return Some(UdpFastPathRoute::Relay {
+                    relay_addr,
+                    rtt_us: self.relay_rtt_us.load(Ordering::Relaxed),
+                });
+            }
+        }
+        None
+    }
+
+    /// Returns `true` if bidirectional UDP reachability (direct or relay) was ever confirmed.
     #[inline]
     pub fn has_ever_connected(&self) -> bool {
         self.ever_ready.load(Ordering::Acquire)
@@ -549,23 +836,44 @@ impl UdpFastPath {
     #[inline]
     pub fn peer_silence_ms(&self) -> u64 {
         let now_ms = self.epoch.elapsed().as_millis() as u64;
-        let last_ms = self.last_peer_rx_ms.load(Ordering::Relaxed);
-        now_ms.saturating_sub(last_ms)
+        let mut best = u64::MAX;
+        if let Some(route) = self.active_direct.read().as_ref() {
+            let d = now_ms.saturating_sub(route.last_rx_ms.load(Ordering::Relaxed));
+            best = best.min(d);
+        }
+        if self.relay_ever_ready.load(Ordering::Acquire) {
+            let relay_ms = self.last_relay_rx_ms.load(Ordering::Relaxed);
+            best = best.min(now_ms.saturating_sub(relay_ms));
+        }
+        if best == u64::MAX {
+            now_ms
+        } else {
+            best
+        }
     }
 
-    /// Sends a lightweight authenticated punch/keepalive packet to register/maintain NAT mapping.
-    pub fn send_punch(&self) -> bool {
-        self.try_send_datagram(&[INTERNAL_PUNCH_TAG])
+    /// Consumes the "direct route expired / roam detected; please re-punch" trigger flag.
+    pub fn take_repunch_needed(&self) -> bool {
+        self.repunch_needed.swap(false, Ordering::AcqRel)
     }
 
-    /// Non-blocking E2EE encrypt + 24-byte SipHash sign + raw UDP send (zero heap allocation).
     #[inline]
-    pub fn try_send_datagram(&self, plaintext: &[u8]) -> bool {
+    fn seal_and_send_on(
+        &self,
+        sock: &UdpSocket,
+        dst: SocketAddr,
+        is_direct: bool,
+        plaintext: &[u8],
+    ) -> bool {
         let total = UDP_RELAY_HEADER_LEN + plaintext.len() + E2EE_TAG_LEN;
         if total > 1472 {
             return false;
         }
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = if is_direct {
+            DIRECT_SEQ_BIT | (self.next_direct_seq.fetch_add(1, Ordering::Relaxed) & !DIRECT_SEQ_BIT)
+        } else {
+            self.next_relay_seq.fetch_add(1, Ordering::Relaxed) & !DIRECT_SEQ_BIT
+        };
         let mut wire = [0u8; 1500];
         let sealed_len = e2ee_seal_into(
             &self.e2ee_cipher,
@@ -583,58 +891,898 @@ impl UdpFastPath {
         wire[0..8].copy_from_slice(&self.session_id_send.to_be_bytes());
         wire[8..16].copy_from_slice(&seq.to_be_bytes());
         wire[16..24].copy_from_slice(&mac.to_be_bytes());
-        self.socket
-            .try_send(&wire[..UDP_RELAY_HEADER_LEN + sealed_len])
+        sock.try_send_to(&wire[..UDP_RELAY_HEADER_LEN + sealed_len], dst)
             .is_ok()
     }
 
-    /// Receives and E2EE-decrypts the next peer datagram (transparently absorbs punch packets).
+    #[inline]
+    fn send_relay_punch(&self) -> bool {
+        let Some(relay) = self.relay_addr else {
+            return false;
+        };
+        let Some(sock) = self.socket_for_addr(&relay) else {
+            return false;
+        };
+        self.seal_and_send_on(sock, relay, false, &[INTERNAL_PUNCH_TAG])
+    }
+
+    #[inline]
+    fn send_relay_ping(&self) {
+        let Some(relay) = self.relay_addr else {
+            return;
+        };
+        let Some(sock) = self.socket_for_addr(&relay) else {
+            return;
+        };
+        let now_us = self.epoch.elapsed().as_micros() as u64;
+        let mut msg = [0u8; 9];
+        msg[0] = INTERNAL_RELAY_PING;
+        msg[1..9].copy_from_slice(&now_us.to_be_bytes());
+        let _ = self.seal_and_send_on(sock, relay, false, &msg);
+    }
+
+    #[inline]
+    fn send_direct_probe_req(&self, sock: &UdpSocket, dst: SocketAddr, nonce: u64) -> bool {
+        let now_us = self.epoch.elapsed().as_micros() as u64;
+        let mut msg = [0u8; 17];
+        msg[0] = INTERNAL_P2P_PROBE_REQ;
+        msg[1..9].copy_from_slice(&now_us.to_be_bytes());
+        msg[9..17].copy_from_slice(&nonce.to_be_bytes());
+        self.seal_and_send_on(sock, dst, true, &msg)
+    }
+
+    #[inline]
+    fn send_direct_probe_ack(&self, sock: &UdpSocket, dst: SocketAddr, echo_ts_us: u64, nonce: u64) {
+        let mut msg = [0u8; 17];
+        msg[0] = INTERNAL_P2P_PROBE_ACK;
+        msg[1..9].copy_from_slice(&echo_ts_us.to_be_bytes());
+        msg[9..17].copy_from_slice(&nonce.to_be_bytes());
+        let _ = self.seal_and_send_on(sock, dst, true, &msg);
+    }
+
+    /// Periodic 400ms keepalive & path-health heartbeat:
+    /// - Keeps active Direct P2P NAT pinhole warm and refreshes live direct RTT.
+    /// - Detects mid-session Direct P2P drop (`>= 1.6 s`) for 0-ms XDP Relay failback + re-punch.
+    /// - Keeps standby XDP Relay `SESSION_MAP` warm (41 B every 400 ms = 0.8 Kbps) for hitless failover.
+    pub fn send_punch(&self) -> bool {
+        let now_ms = self.epoch.elapsed().as_millis() as u64;
+        let mut direct_alive = false;
+        let stale_direct = {
+            let guard = self.active_direct.read();
+            if let Some(route) = guard.as_ref() {
+                if now_ms.saturating_sub(route.last_rx_ms.load(Ordering::Relaxed))
+                    >= DIRECT_ROUTE_SILENCE_MS
+                {
+                    true
+                } else {
+                    let nonce = OsRng.next_u64();
+                    let _ = self.send_direct_probe_req(&route.socket, route.peer_addr, nonce);
+                    direct_alive = true;
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if stale_direct {
+            if let Some(old) = self.active_direct.write().take() {
+                tracing::warn!(
+                    "Direct P2P UDP path {} ({}) silent >= {}ms; failing back to relay & triggering re-punch",
+                    old.peer_addr,
+                    old.mode_label,
+                    DIRECT_ROUTE_SILENCE_MS
+                );
+                self.repunch_needed.store(true, Ordering::Release);
+            }
+        }
+
+        let relay_sent = if self.relay_addr.is_some() {
+            let tick = self.relay_ping_tick.fetch_add(1, Ordering::Relaxed);
+            if tick % 8 == 1 && self.is_relay_ready() {
+                self.send_relay_ping();
+            }
+            self.send_relay_punch()
+        } else {
+            false
+        };
+
+        direct_alive || relay_sent || self.relay_addr.is_none()
+    }
+
+    /// Non-blocking E2EE encrypt + 24-byte SipHash sign + raw UDP send (zero heap allocation).
+    /// Prefers live Direct P2P UDP whenever active, seamlessly falling back to XDP UDP Relay.
+    #[inline]
+    pub fn try_send_datagram(&self, plaintext: &[u8]) -> bool {
+        let now_ms = self.epoch.elapsed().as_millis() as u64;
+        {
+            let guard = self.active_direct.read();
+            if let Some(route) = guard.as_ref() {
+                if now_ms.saturating_sub(route.last_rx_ms.load(Ordering::Relaxed))
+                    < DIRECT_ROUTE_SILENCE_MS
+                {
+                    if self.seal_and_send_on(&route.socket, route.peer_addr, true, plaintext) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(relay) = self.relay_addr {
+            if self.is_relay_ready() {
+                if let Some(sock) = self.socket_for_addr(&relay) {
+                    return self.seal_and_send_on(sock, relay, false, plaintext);
+                }
+            }
+        }
+        false
+    }
+
+    fn route_cost_us(mode_label: &'static str, rtt_us: u32) -> i64 {
+        let bonus: i64 = match mode_label {
+            "LAN" | "VPN-Direct" => -3_000,
+            "P2P-v6" => -1_000,
+            _ => 0,
+        };
+        i64::from(rtt_us) + bonus
+    }
+
+    fn maybe_promote_direct(
+        &self,
+        peer_addr: SocketAddr,
+        via_sock: &Arc<UdpSocket>,
+        rtt_us: u32,
+        now_ms: u64,
+    ) {
+        let mode_label = crate::direct_path_label(&peer_addr);
+        let relay_rtt = self.relay_rtt_us.load(Ordering::Relaxed);
+        let healthy = match mode_label {
+            "LAN" | "VPN-Direct" => rtt_us < 40_000,
+            _ if self.relay_addr.is_none() => rtt_us < 250_000,
+            _ => rtt_us < 95_000 && (relay_rtt == 0 || rtt_us <= relay_rtt.saturating_add(10_000)),
+        };
+        if !healthy {
+            return;
+        }
+
+        let mut guard = self.active_direct.write();
+        if let Some(cur) = guard.as_ref() {
+            if cur.peer_addr == peer_addr && Arc::ptr_eq(&cur.socket, via_sock) {
+                cur.rtt_us.store(rtt_us, Ordering::Relaxed);
+                cur.last_rx_ms.store(now_ms, Ordering::Relaxed);
+                return;
+            }
+            let cur_alive = now_ms.saturating_sub(cur.last_rx_ms.load(Ordering::Relaxed))
+                < DIRECT_ROUTE_SILENCE_MS;
+            if cur_alive {
+                let cur_cost = Self::route_cost_us(cur.mode_label, cur.rtt_us.load(Ordering::Relaxed));
+                let new_cost = Self::route_cost_us(mode_label, rtt_us);
+                if new_cost + 2_500 >= cur_cost {
+                    return;
+                }
+            }
+        }
+
+        let promoted = Arc::new(DirectRoute {
+            peer_addr,
+            socket: Arc::clone(via_sock),
+            mode_label,
+            rtt_us: AtomicU32::new(rtt_us),
+            last_rx_ms: AtomicU64::new(now_ms),
+        });
+        *guard = Some(promoted);
+        drop(guard);
+
+        self.ready.store(true, Ordering::Release);
+        self.ever_ready.store(true, Ordering::Release);
+        self.repunch_needed.store(false, Ordering::Relaxed);
+
+        // Immediately abort and close all losing Birthday auxiliary sockets, preserving ONLY
+        // `via_sock` if the winning route came from the auxiliary pool.
+        let mut aux_list = self.aux_tasks.lock();
+        let mut keep = Vec::new();
+        for (sock, handle) in aux_list.drain(..) {
+            if Arc::ptr_eq(&sock, via_sock) {
+                keep.push((sock, handle));
+            } else {
+                handle.abort();
+            }
+        }
+        *aux_list = keep;
+
+        tracing::info!(
+            "Direct P2P UDP hole punch promoted -> {} {} ({:.1} ms RTT)",
+            mode_label,
+            peer_addr,
+            f64::from(rtt_us) / 1000.0
+        );
+    }
+
+    fn process_incoming_packet(
+        &self,
+        buf: &mut [u8],
+        len: usize,
+        raw_src: SocketAddr,
+        via_sock: &Arc<UdpSocket>,
+    ) -> Option<Bytes> {
+        let src_addr = normalize_sock_addr(raw_src);
+
+        // 1. In-band RFC 5389 STUN Binding Response demultiplexing (zero port mismatch!)
+        if is_likely_stun_packet(&buf[..len]) {
+            if let Some(obs) = try_parse_stun_binding_response(&buf[..len], src_addr) {
+                let mut g = self.stun_obs.lock();
+                if g.len() < 32 {
+                    g.push((obs.server_addr.ip(), obs.mapped_addr));
+                }
+                drop(g);
+                self.stun_notify.notify_waiters();
+            }
+            return None;
+        }
+
+        if len < UDP_RELAY_HEADER_LEN + E2EE_TAG_LEN {
+            return None;
+        }
+        let sid = u64::from_be_bytes(buf[0..8].try_into().unwrap());
+        if sid != self.session_id_recv {
+            return None;
+        }
+        let seq = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+        let wire_mac = u64::from_be_bytes(buf[16..24].try_into().unwrap());
+        let expected_mac = compute_relay_mac(
+            &self.relay_secret,
+            sid,
+            seq,
+            &buf[UDP_RELAY_HEADER_LEN..len],
+        );
+        if wire_mac != expected_mac {
+            return None;
+        }
+
+        let is_direct_pkt = (seq & DIRECT_SEQ_BIT) != 0;
+        let replay_ok = if is_direct_pkt {
+            self.direct_rx_replay.lock().check_and_record(seq)
+        } else {
+            self.relay_rx_replay.lock().check_and_record(seq)
+        };
+        if !replay_ok {
+            return None;
+        }
+
+        let pt_len = e2ee_open_in_place(
+            &self.e2ee_cipher,
+            sid,
+            seq,
+            &mut buf[UDP_RELAY_HEADER_LEN..len],
+        )?;
+        let pt = &buf[UDP_RELAY_HEADER_LEN..UDP_RELAY_HEADER_LEN + pt_len];
+        let now_ms = self.epoch.elapsed().as_millis() as u64;
+
+        if !is_direct_pkt {
+            // Packet arrived via XDP Relay
+            self.last_relay_rx_ms.store(now_ms, Ordering::Relaxed);
+            self.relay_ever_ready.store(true, Ordering::Release);
+            if !self.ready.swap(true, Ordering::AcqRel) {
+                self.ever_ready.store(true, Ordering::Release);
+                let _ = self.send_relay_punch();
+            }
+            if pt_len == 1 && pt[0] == INTERNAL_PUNCH_TAG {
+                return None;
+            }
+            if pt_len == 9 && pt[0] == INTERNAL_RELAY_PING {
+                if let Some(relay) = self.relay_addr {
+                    if let Some(sock) = self.socket_for_addr(&relay) {
+                        let mut pong = [0u8; 9];
+                        pong[0] = INTERNAL_RELAY_PONG;
+                        pong[1..9].copy_from_slice(&pt[1..9]);
+                        let _ = self.seal_and_send_on(sock, relay, false, &pong);
+                    }
+                }
+                return None;
+            }
+            if pt_len == 9 && pt[0] == INTERNAL_RELAY_PONG {
+                let echo_ts = u64::from_be_bytes(pt[1..9].try_into().unwrap());
+                let now_us = self.epoch.elapsed().as_micros() as u64;
+                let rtt = now_us.saturating_sub(echo_ts).min(u64::from(u32::MAX)) as u32;
+                if rtt > 0 {
+                    self.relay_rtt_us.store(rtt, Ordering::Relaxed);
+                }
+                return None;
+            }
+            return Some(Bytes::copy_from_slice(pt));
+        }
+
+        // Direct P2P authenticated packet (`DIRECT_SEQ_BIT` set)
+        if self.relay_addr == Some(src_addr) {
+            return None;
+        }
+        {
+            let guard = self.active_direct.read();
+            if let Some(cur) = guard.as_ref() {
+                if cur.peer_addr == src_addr {
+                    cur.last_rx_ms.store(now_ms, Ordering::Relaxed);
+                }
+            }
+        }
+
+        if pt_len == 17 && pt[0] == INTERNAL_P2P_PROBE_REQ {
+            let sent_ts = u64::from_be_bytes(pt[1..9].try_into().unwrap());
+            let nonce = u64::from_be_bytes(pt[9..17].try_into().unwrap());
+            self.send_direct_probe_ack(via_sock, src_addr, sent_ts, nonce);
+            // Reciprocal 1-RTT probe: crucial for Address-Restricted Cone <-> Random Symmetric NAT
+            // where the peer's punch arrives from a newly allocated unknown port!
+            let already_same = self
+                .active_direct
+                .read()
+                .as_ref()
+                .is_some_and(|r| r.peer_addr == src_addr && Arc::ptr_eq(&r.socket, via_sock));
+            if !already_same {
+                let _ = self.send_direct_probe_req(via_sock, src_addr, nonce ^ 0x5A5A_A5A5);
+            }
+            return None;
+        }
+        if pt_len == 17 && pt[0] == INTERNAL_P2P_PROBE_ACK {
+            let echo_ts = u64::from_be_bytes(pt[1..9].try_into().unwrap());
+            let now_us = self.epoch.elapsed().as_micros() as u64;
+            let rtt_us = now_us
+                .saturating_sub(echo_ts)
+                .max(100)
+                .min(u64::from(u32::MAX)) as u32;
+            self.maybe_promote_direct(src_addr, via_sock, rtt_us, now_ms);
+            return None;
+        }
+        if pt_len == 1 && pt[0] == INTERNAL_PUNCH_TAG {
+            return None;
+        }
+
+        Some(Bytes::copy_from_slice(pt))
+    }
+
+    /// Receives and E2EE-decrypts the next peer datagram across IPv4, IPv6, and any promoted
+    /// Birthday auxiliary socket (transparently handling STUN responses and P2P/relay probes).
     pub async fn recv_datagram(&self) -> anyhow::Result<Bytes> {
-        let mut buf = [0u8; 2048];
+        let mut buf4 = [0u8; 2048];
+        let mut buf6 = [0u8; 2048];
+        let mut aux_rx = self.aux_rx.lock().await;
+
         loop {
-            let len = match self.socket.recv(&mut buf).await {
-                Ok(n) => n,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::WouldBlock
-                    ) =>
+            tokio::select! {
+                res4 = self.v4_socket.recv_from(&mut buf4) => {
+                    match res4 {
+                        Ok((len, src)) => {
+                            if let Some(pkt) = self.process_incoming_packet(&mut buf4, len, src, &self.v4_socket) {
+                                return Ok(pkt);
+                            }
+                        }
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::WouldBlock) => {
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                res6 = self.v6_socket.as_ref().unwrap().recv_from(&mut buf6), if self.v6_socket.is_some() => {
+                    match res6 {
+                        Ok((len, src)) => {
+                            if let Some(s6) = self.v6_socket.as_ref() {
+                                if let Some(pkt) = self.process_incoming_packet(&mut buf6, len, src, s6) {
+                                    return Ok(pkt);
+                                }
+                            }
+                        }
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::WouldBlock) => {
+                            continue;
+                        }
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                }
+                maybe_aux = aux_rx.recv() => {
+                    if let Some((mut raw, src, aux_sock)) = maybe_aux {
+                        let len = raw.len();
+                        if let Some(pkt) = self.process_incoming_packet(&mut raw, len, src, &aux_sock) {
+                            return Ok(pkt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Multi-Strategy ICE Candidate Gathering & Synchronized Hole Punching
+    // -----------------------------------------------------------------------
+
+    /// Harvests local LAN/VPN/IPv6 candidates, probes domestic + global STUN servers directly off
+    /// `v4_socket`/`v6_socket` (zero port mismatch!), classifies NAT behavior, attempts NAT-PMP /
+    /// PCP / UPnP IGD gateway mapping, and builds `ControlMessage::P2pUdpCandidates`.
+    pub async fn gather_p2p_candidates(
+        self: &Arc<Self>,
+        extra_local_ips: &[IpAddr],
+        round: u16,
+        is_ack_sync: bool,
+    ) -> ControlMessage {
+        self.stun_obs.lock().clear();
+
+        let local_ips = harvest_local_interface_ips(extra_local_ips);
+        let primary_private_v4 = local_ips.iter().find_map(|ip| match ip {
+            IpAddr::V4(v4) if is_private_rfc1918_v4(*v4) => Some(*v4),
+            _ => None,
+        });
+
+        // Kick off NAT-PMP / PCP / UPnP IGD port mapping in parallel with STUN resolution.
+        let v4_port = self.v4_local_port;
+        let gateway_map_fut = async move {
+            match primary_private_v4 {
+                Some(lan_v4) => {
+                    try_map_gateway_udp_port(lan_v4, v4_port, 3600, Duration::from_millis(320))
+                        .await
+                }
+                None => None,
+            }
+        };
+
+        let relay_v4 = self.relay_addr.filter(|a| a.is_ipv4());
+        let relay_v6 = self.relay_addr.filter(|a| a.is_ipv6());
+        let has_global_v6 = local_ips
+            .iter()
+            .any(|ip| matches!(ip, IpAddr::V6(v6) if crate::is_global_v6(&SocketAddr::new(IpAddr::V6(*v6), 1))));
+
+        // Resolve STUN targets + send Binding Requests directly from our live sockets.
+        let stun_fut = async {
+            let v4_targets = resolve_stun_targets(relay_v4, false, Duration::from_millis(120)).await;
+            for dst in &v4_targets {
+                let (_, req) = build_stun_binding_request();
+                let _ = self.v4_socket.send_to(&req, *dst).await;
+            }
+            if has_global_v6 {
+                if let Some(ref s6) = self.v6_socket {
+                    let v6_targets =
+                        resolve_stun_targets(relay_v6, true, Duration::from_millis(100)).await;
+                    for dst in &v6_targets {
+                        let (_, req) = build_stun_binding_request();
+                        let _ = s6.send_to(&req, *dst).await;
+                    }
+                }
+            }
+            // Wait up to 220ms for >= 2 distinct STUN servers to respond (enough to classify Cone vs Symmetric).
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(220);
+            let mut retransmit_done = false;
+            loop {
+                let distinct_v4 = {
+                    let g = self.stun_obs.lock();
+                    g.iter()
+                        .filter(|(_, m)| m.is_ipv4())
+                        .map(|(srv, _)| *srv)
+                        .collect::<HashSet<_>>()
+                        .len()
+                };
+                if distinct_v4 >= 3 || tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                if !retransmit_done
+                    && distinct_v4 < 2
+                    && tokio::time::Instant::now() + Duration::from_millis(120) >= deadline
+                {
+                    retransmit_done = true;
+                    for dst in v4_targets.iter().take(4) {
+                        let (_, req) = build_stun_binding_request();
+                        let _ = self.v4_socket.send_to(&req, *dst).await;
+                    }
+                }
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let wait = rem.min(Duration::from_millis(45));
+                let _ = tokio::time::timeout(wait, self.stun_notify.notified()).await;
+            }
+        };
+
+        let (mapped_wan, ()) = tokio::join!(gateway_map_fut, stun_fut);
+
+        let obs_snapshot = self.stun_obs.lock().clone();
+        let (mut nat_kind, mut port_delta, stun_addrs) =
+            classify_nat_observations(&local_ips, &obs_snapshot);
+
+        // Build deduplicated candidate list (max 48):
+        // 1. Local LAN / VPN IPv4 + Global/ULA IPv6 on exact bound ports
+        // 2. Gateway UPnP / NAT-PMP / PCP mapped public WAN address (upgrades NAT to EIM!)
+        // 3. STUN reflexive public addresses (latest observed port first!)
+        let mut cands: Vec<SocketAddr> = Vec::with_capacity(24);
+        let mut seen: HashSet<SocketAddr> = HashSet::new();
+        let mut push_cand = |addr: SocketAddr| {
+            if cands.len() < 48 && addr.port() > 0 && seen.insert(addr) {
+                cands.push(addr);
+            }
+        };
+
+        for ip in &local_ips {
+            match ip {
+                IpAddr::V4(v4) => push_cand(SocketAddr::new(IpAddr::V4(*v4), self.v4_local_port)),
+                IpAddr::V6(v6) => {
+                    if let Some(p6) = self.v6_local_port {
+                        push_cand(SocketAddr::new(IpAddr::V6(*v6), p6));
+                    }
+                }
+            }
+        }
+        if let Some(wan) = mapped_wan {
+            nat_kind = NatMappingKind::EndpointIndependent;
+            port_delta = 0;
+            push_cand(wan);
+        }
+        for addr in stun_addrs {
+            push_cand(addr);
+        }
+
+        // Loopback fallback for isolated local/CI tests with zero non-loopback interfaces or loopback relay.
+        let relay_is_loopback = self.relay_addr.is_some_and(|r| r.ip().is_loopback());
+        if cands.is_empty() || relay_is_loopback || extra_local_ips.iter().any(|ip| ip.is_loopback())
+        {
+            self.local_has_loopback_cand.store(true, Ordering::Relaxed);
+            push_cand(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                self.v4_local_port,
+            ));
+        }
+
+        *self.local_nat_profile.write() = (nat_kind, port_delta);
+        tracing::info!(
+            "P2P UDP gather round={round}: nat={} (delta={port_delta}), candidates={:?}",
+            nat_kind.label(),
+            cands
+        );
+
+        ControlMessage::P2pUdpCandidates {
+            round,
+            nat_kind: nat_kind.to_u8(),
+            port_delta,
+            candidates: cands.into_iter().map(|a| a.to_string()).collect(),
+            is_ack_sync,
+        }
+    }
+
+    /// Launches the 4-wave synchronized multi-strategy direct UDP hole-punching engine against
+    /// `peer_msg` (`ControlMessage::P2pUdpCandidates`), aborting any superseded round immediately.
+    pub fn spawn_synchronized_punch(self: &Arc<Self>, peer_msg: ControlMessage) {
+        let ControlMessage::P2pUdpCandidates {
+            round,
+            nat_kind: peer_nat_u8,
+            port_delta: peer_delta,
+            candidates: raw_cands,
+            is_ack_sync,
+        } = peer_msg
+        else {
+            return;
+        };
+
+        let allow_loopback = self.local_has_loopback_cand.load(Ordering::Relaxed)
+            || self.relay_addr.is_some_and(|r| r.ip().is_loopback());
+        let mut parsed: Vec<SocketAddr> = Vec::new();
+        let mut seen: HashSet<SocketAddr> = HashSet::new();
+        for s in raw_cands.into_iter().take(48) {
+            if let Ok(raw_addr) = s.parse::<SocketAddr>() {
+                let addr = normalize_sock_addr(raw_addr);
+                if addr.port() == 0
+                    || addr.ip().is_unspecified()
+                    || addr.ip().is_multicast()
+                    || Some(addr) == self.relay_addr
                 {
                     continue;
                 }
-                Err(e) => return Err(e.into()),
-            };
-            if len < UDP_RELAY_HEADER_LEN + E2EE_TAG_LEN {
-                continue;
+                if addr.ip().is_loopback() && !allow_loopback {
+                    continue;
+                }
+                if seen.insert(addr) {
+                    parsed.push(addr);
+                }
             }
-            let sid = u64::from_be_bytes(buf[0..8].try_into().unwrap());
-            if sid != self.session_id_recv {
-                continue;
-            }
-            let seq = u64::from_be_bytes(buf[8..16].try_into().unwrap());
-            let Some(pt_len) = e2ee_open_in_place(
-                &self.e2ee_cipher,
-                sid,
-                seq,
-                &mut buf[UDP_RELAY_HEADER_LEN..len],
-            ) else {
-                continue;
-            };
-            let now_ms = self.epoch.elapsed().as_millis() as u64;
-            self.last_peer_rx_ms.store(now_ms, Ordering::Relaxed);
-            if !self.ready.swap(true, Ordering::AcqRel) {
-                self.ever_ready.store(true, Ordering::Release);
-                // Echo one immediate confirmation punch so the remote peer transitions to
-                // `ready = true` within 1 RTT instead of waiting for our next 400 ms tick.
-                let _ = self.send_punch();
-            }
-            if pt_len == 1 && buf[UDP_RELAY_HEADER_LEN] == INTERNAL_PUNCH_TAG {
-                continue;
-            }
-            return Ok(Bytes::copy_from_slice(
-                &buf[UDP_RELAY_HEADER_LEN..UDP_RELAY_HEADER_LEN + pt_len],
-            ));
         }
+        if parsed.is_empty() {
+            return;
+        }
+
+        let peer_nat = NatMappingKind::from_u8(peer_nat_u8);
+        let (my_nat, _my_delta) = *self.local_nat_profile.read();
+        tracing::info!(
+            "Starting synchronized P2P UDP punch round={round} (my_nat={}, peer_nat={}, peer_delta={peer_delta}, peer_cands={})",
+            my_nat.label(),
+            peer_nat.label(),
+            parsed.len()
+        );
+
+        let weak_fp = Arc::downgrade(self);
+        let handle = tokio::spawn(async move {
+            let mut local_and_v6: Vec<SocketAddr> = Vec::new();
+            let mut public_v4: Vec<SocketAddr> = Vec::new();
+
+            for addr in parsed {
+                match addr {
+                    SocketAddr::V4(v4) if is_public_routable_v4(*v4.ip()) => public_v4.push(addr),
+                    _ => local_and_v6.push(addr),
+                }
+            }
+
+            // Wave 0 (t = 0 ms): Immediate LAN / VPN / Global IPv6 simultaneous open.
+            // Simultaneous bidirectional IPv6 probes pierce both home routers' IPv6 SPI firewalls in 1 RTT!
+            for &dst in &local_and_v6 {
+                let Some(up) = weak_fp.upgrade() else {
+                    return;
+                };
+                if let Some(sock) = up.socket_for_addr(&dst) {
+                    let _ = up.send_direct_probe_req(sock, dst, OsRng.next_u64());
+                }
+            }
+
+            // Synchronize WAN launch across half-RTT when we just sent `is_ack_sync = true`
+            // so both peers' outbound packets cross in flight mid-internet!
+            if !is_ack_sync {
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            }
+
+            // Wave 1: Exact UPnP/PCP/STUN public IPv4 + repeated LAN/IPv6 waves.
+            for (wave_idx, &delay_ms) in [0u64, 30, 75, 150, 300, 600].iter().enumerate() {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                let Some(up) = weak_fp.upgrade() else {
+                    return;
+                };
+                if up.is_direct_active() {
+                    return;
+                }
+                for &dst in &public_v4 {
+                    let _ = up.send_direct_probe_req(&up.v4_socket, dst, OsRng.next_u64());
+                }
+                if wave_idx < 4 {
+                    for &dst in &local_and_v6 {
+                        if let Some(sock) = up.socket_for_addr(&dst) {
+                            let _ = up.send_direct_probe_req(sock, dst, OsRng.next_u64());
+                        }
+                    }
+                }
+
+                // Wave 2 (after 30ms): Delta-Port Prediction Window for SequentialDelta / Unknown NAT
+                if wave_idx == 1 && !public_v4.is_empty() {
+                    let run_delta = matches!(
+                        peer_nat,
+                        NatMappingKind::SequentialDelta | NatMappingKind::Unknown
+                    );
+                    if run_delta {
+                        let base = public_v4[0];
+                        let ports = generate_delta_predicted_ports(base.port(), peer_delta);
+                        for chunk in ports.chunks(4) {
+                            let Some(up2) = weak_fp.upgrade() else {
+                                return;
+                            };
+                            if up2.is_direct_active() {
+                                return;
+                            }
+                            for &p in chunk {
+                                let target = SocketAddr::new(base.ip(), p);
+                                let _ = up2.send_direct_probe_req(
+                                    &up2.v4_socket,
+                                    target,
+                                    OsRng.next_u64(),
+                                );
+                            }
+                            tokio::time::sleep(Duration::from_millis(4)).await;
+                        }
+                    }
+                }
+
+                // Wave 3 (after 75ms): Carrier PBA 512-Port Block Sweep + 48-Socket Birthday Pool!
+                if wave_idx == 2 && !public_v4.is_empty() {
+                    let hard_pair = matches!(my_nat, NatMappingKind::RandomSymmetric)
+                        || matches!(peer_nat, NatMappingKind::RandomSymmetric)
+                        || (matches!(my_nat, NatMappingKind::SequentialDelta)
+                            && matches!(peer_nat, NatMappingKind::SequentialDelta));
+                    if hard_pair {
+                        let base = public_v4[0];
+                        let i_am_symmetric = matches!(
+                            my_nat,
+                            NatMappingKind::RandomSymmetric | NatMappingKind::SequentialDelta
+                        );
+                        let peer_is_symmetric = matches!(
+                            peer_nat,
+                            NatMappingKind::RandomSymmetric | NatMappingKind::SequentialDelta
+                        );
+
+                        // Symmetric side opens `K = 48` ephemeral sockets punching the peer's base
+                        // endpoint (creating 48 random pinholes inside our Carrier PBA block!).
+                        if i_am_symmetric {
+                            let Some(up3) = weak_fp.upgrade() else {
+                                return;
+                            };
+                            up3.spawn_birthday_aux_pool(base, peer_delta);
+                        }
+
+                        // Cone (or dual-symmetric) side sweeps 256 ports across the peer's aligned
+                        // RFC 6888 512-port PBA block from its single fixed `v4_socket` (~15 KiB).
+                        if peer_is_symmetric || !i_am_symmetric {
+                            let pba_ports = generate_pba_birthday_ports(base.port(), 256);
+                            for chunk in pba_ports.chunks(6) {
+                                let Some(up3) = weak_fp.upgrade() else {
+                                    return;
+                                };
+                                if up3.is_direct_active() {
+                                    return;
+                                }
+                                for &p in chunk {
+                                    let target = SocketAddr::new(base.ip(), p);
+                                    let _ = up3.send_direct_probe_req(
+                                        &up3.v4_socket,
+                                        target,
+                                        OsRng.next_u64(),
+                                    );
+                                }
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut prev = self.active_punch_task.lock();
+        if let Some(old) = prev.replace(handle) {
+            old.abort();
+        }
+    }
+
+    /// Binds up to `BIRTHDAY_AUX_SOCKET_COUNT` (48) lightweight ephemeral UDP sockets, fires
+    /// authenticated direct `0xFD` probes to `peer_target` to open 48 pinholes on a Random/PBA
+    /// Symmetric NAT, and promotes the first socket that receives a valid MAC-verified response.
+    fn spawn_birthday_aux_pool(self: &Arc<Self>, peer_target: SocketAddr, peer_delta: i16) {
+        let mut newly_spawned: Vec<(Arc<UdpSocket>, JoinHandle<()>)> =
+            Vec::with_capacity(BIRTHDAY_AUX_SOCKET_COUNT);
+        let target_ports: Vec<u16> = if peer_delta != 0 {
+            let mut ps = vec![peer_target.port()];
+            for k in 1..=3i32 {
+                let p = i32::from(peer_target.port()) + k * i32::from(peer_delta);
+                if (1024..=65535).contains(&p) {
+                    ps.push(p as u16);
+                }
+            }
+            ps
+        } else {
+            vec![peer_target.port()]
+        };
+
+        for idx in 0..BIRTHDAY_AUX_SOCKET_COUNT {
+            let Ok(std_s) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+                break;
+            };
+            configure_udp_socket(&std_s, false, 512 * 1024);
+            let Ok(tokio_s) = UdpSocket::from_std(std_s) else {
+                break;
+            };
+            let aux_sock = Arc::new(tokio_s);
+            let dst = SocketAddr::new(peer_target.ip(), target_ports[idx % target_ports.len()]);
+            let _ = self.send_direct_probe_req(&aux_sock, dst, OsRng.next_u64());
+
+            let weak_fp = Arc::downgrade(self);
+            let sock_rx = Arc::clone(&aux_sock);
+            let aux_tx = self.aux_tx.clone();
+            let sid_recv = self.session_id_recv;
+            let relay_secret = self.relay_secret;
+            let task = tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let expire_at = tokio::time::Instant::now() + BIRTHDAY_AUX_TTL;
+                let mut promoted = false;
+                loop {
+                    if !promoted {
+                        let Some(up) = weak_fp.upgrade() else {
+                            break;
+                        };
+                        if up
+                            .active_direct
+                            .read()
+                            .as_ref()
+                            .is_some_and(|r| Arc::ptr_eq(&r.socket, &sock_rx))
+                        {
+                            promoted = true;
+                        }
+                    }
+                    let recv_res = if promoted {
+                        sock_rx.recv_from(&mut buf).await
+                    } else {
+                        match tokio::time::timeout_at(expire_at, sock_rx.recv_from(&mut buf)).await
+                        {
+                            Ok(r) => r,
+                            Err(_) => {
+                                // Re-check promotion before exiting: recv_datagram() may have
+                                // promoted this aux socket asynchronously right after try_send.
+                                if weak_fp.upgrade().is_some_and(|up| {
+                                    up.active_direct
+                                        .read()
+                                        .as_ref()
+                                        .is_some_and(|r| Arc::ptr_eq(&r.socket, &sock_rx))
+                                }) {
+                                    promoted = true;
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                    };
+                    let (len, src) = match recv_res {
+                        Ok(pair) => pair,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let Some(up) = weak_fp.upgrade() else {
+                        break;
+                    };
+                    if len < UDP_RELAY_HEADER_LEN + E2EE_TAG_LEN {
+                        continue;
+                    }
+                    let sid = u64::from_be_bytes(buf[0..8].try_into().unwrap());
+                    if sid != sid_recv {
+                        continue;
+                    }
+                    let seq = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+                    if (seq & DIRECT_SEQ_BIT) == 0 {
+                        continue;
+                    }
+                    let wire_mac = u64::from_be_bytes(buf[16..24].try_into().unwrap());
+                    let expected = compute_relay_mac(
+                        &relay_secret,
+                        sid,
+                        seq,
+                        &buf[UDP_RELAY_HEADER_LEN..len],
+                    );
+                    if wire_mac != expected {
+                        continue;
+                    }
+                    if aux_tx
+                        .try_send((buf[..len].to_vec(), src, Arc::clone(&sock_rx)))
+                        .is_err()
+                        && aux_tx.is_closed()
+                    {
+                        break;
+                    }
+                    if !promoted {
+                        // Once our aux socket becomes the promoted direct socket, raise its
+                        // socket buffers to 8 MiB and stay alive for the session lifetime.
+                        if up
+                            .active_direct
+                            .read()
+                            .as_ref()
+                            .is_some_and(|r| Arc::ptr_eq(&r.socket, &sock_rx))
+                        {
+                            promoted = true;
+                        }
+                    }
+                }
+            });
+            newly_spawned.push((aux_sock, task));
+        }
+
+        let mut list = self.aux_tasks.lock();
+        // Keep any currently promoted aux socket alive; abort stale unpromoted aux sockets.
+        let active_sock = self
+            .active_direct
+            .read()
+            .as_ref()
+            .map(|r| Arc::clone(&r.socket));
+        let mut retained = Vec::new();
+        for (sock, h) in list.drain(..) {
+            if active_sock
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &sock))
+            {
+                retained.push((sock, h));
+            } else {
+                h.abort();
+            }
+        }
+        retained.extend(newly_spawned);
+        *list = retained;
     }
 }
 
@@ -655,11 +1803,17 @@ mod tests {
         // Tamper 1 bit -> rejected
         let mut tampered = buf;
         tampered[3] ^= 0x01;
-        assert_eq!(e2ee_open_in_place(&cipher, 999, 7, &mut tampered[..sealed]), None);
+        assert_eq!(
+            e2ee_open_in_place(&cipher, 999, 7, &mut tampered[..sealed]),
+            None
+        );
 
         // Wrong session_id AAD -> rejected
         let mut wrong_sid = buf;
-        assert_eq!(e2ee_open_in_place(&cipher, 1000, 7, &mut wrong_sid[..sealed]), None);
+        assert_eq!(
+            e2ee_open_in_place(&cipher, 1000, 7, &mut wrong_sid[..sealed]),
+            None
+        );
 
         // Valid open recovers exact plaintext
         let opened = e2ee_open_in_place(&cipher, 999, 7, &mut buf[..sealed]).unwrap();
@@ -708,8 +1862,12 @@ mod tests {
 
         let secret = [0x5Au8; 16];
         let key = generate_e2ee_key();
-        let fp_a = UdpFastPath::bind(relay_addr, 101, 202, secret, key).await.unwrap();
-        let fp_b = UdpFastPath::bind(relay_addr, 202, 101, secret, key).await.unwrap();
+        let fp_a = UdpFastPath::bind(relay_addr, 101, 202, secret, key)
+            .await
+            .unwrap();
+        let fp_b = UdpFastPath::bind(relay_addr, 202, 101, secret, key)
+            .await
+            .unwrap();
         assert!(!fp_a.is_ready());
         assert!(!fp_a.has_ever_connected());
 
@@ -740,5 +1898,168 @@ mod tests {
 
         rx_a.abort();
         relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_p2p_punch_upgrades_from_relay_and_survives_relay_shutdown() {
+        // 1. Start a local UDP relay forwarding 301 <-> 402
+        let relay_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay_addr = relay_sock.local_addr().unwrap();
+        let relay_task = {
+            let sock = relay_sock.clone();
+            tokio::spawn(async move {
+                let mut peer_a: Option<SocketAddr> = None;
+                let mut peer_b: Option<SocketAddr> = None;
+                let mut buf = [0u8; 2048];
+                while let Ok((len, src)) = sock.recv_from(&mut buf).await {
+                    if len < UDP_RELAY_HEADER_LEN {
+                        continue;
+                    }
+                    let sid = u64::from_be_bytes(buf[0..8].try_into().unwrap());
+                    if sid == 301 {
+                        peer_a = Some(src);
+                        if let Some(dst) = peer_b {
+                            let _ = sock.send_to(&buf[..len], dst).await;
+                        }
+                    } else if sid == 402 {
+                        peer_b = Some(src);
+                        if let Some(dst) = peer_a {
+                            let _ = sock.send_to(&buf[..len], dst).await;
+                        }
+                    }
+                }
+            })
+        };
+
+        let secret = [0x77u8; 16];
+        let key = generate_e2ee_key();
+        let fp_a = UdpFastPath::bind(relay_addr, 301, 402, secret, key)
+            .await
+            .unwrap();
+        let fp_b = UdpFastPath::bind(relay_addr, 402, 301, secret, key)
+            .await
+            .unwrap();
+
+        let (tx_b, mut rx_b_app) = mpsc::unbounded_channel::<Bytes>();
+        let fp_a_rx = fp_a.clone();
+        let reader_a = tokio::spawn(async move {
+            while let Ok(_d) = fp_a_rx.recv_datagram().await {}
+        });
+        let fp_b_rx = fp_b.clone();
+        let reader_b = tokio::spawn(async move {
+            while let Ok(d) = fp_b_rx.recv_datagram().await {
+                let _ = tx_b.send(d);
+            }
+        });
+
+        // 2. Establish relay first
+        for _ in 0..3 {
+            let _ = fp_a.send_punch();
+            let _ = fp_b.send_punch();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(matches!(
+            fp_a.active_route_snapshot(),
+            Some(UdpFastPathRoute::Relay { .. })
+        ));
+
+        // 3. Exchange P2pUdpCandidates directly (simulating BiStream #0 signaling)
+        let msg_a = ControlMessage::P2pUdpCandidates {
+            round: 1,
+            nat_kind: NatMappingKind::EndpointIndependent.to_u8(),
+            port_delta: 0,
+            candidates: vec![format!("127.0.0.1:{}", fp_a.v4_local_port())],
+            is_ack_sync: false,
+        };
+        let msg_b = ControlMessage::P2pUdpCandidates {
+            round: 1,
+            nat_kind: NatMappingKind::EndpointIndependent.to_u8(),
+            port_delta: 0,
+            candidates: vec![format!("127.0.0.1:{}", fp_b.v4_local_port())],
+            is_ack_sync: true,
+        };
+        fp_b.spawn_synchronized_punch(msg_a);
+        fp_a.spawn_synchronized_punch(msg_b);
+
+        for _ in 0..40 {
+            if fp_a.is_direct_active() && fp_b.is_direct_active() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(fp_a.is_direct_active(), "peer A should promote DirectP2p");
+        assert!(fp_b.is_direct_active(), "peer B should promote DirectP2p");
+        assert!(matches!(
+            fp_a.active_route_snapshot(),
+            Some(UdpFastPathRoute::DirectP2p { .. })
+        ));
+
+        // 4. Kill the relay completely -> E2EE media keeps flowing directly peer-to-peer!
+        relay_task.abort();
+        drop(relay_sock);
+        assert!(fp_a.try_send_datagram(b"direct-4k-hevc-frame"));
+        let got = tokio::time::timeout(Duration::from_millis(200), rx_b_app.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got[..], b"direct-4k-hevc-frame");
+
+        reader_a.abort();
+        reader_b.abort();
+    }
+
+    #[tokio::test]
+    async fn birthday_multisocket_punch_connects_eim_to_simulated_random_symmetric() {
+        let secret = [0x33u8; 16];
+        let key = generate_e2ee_key();
+        // Relayless direct-punch-only mode (`None`)
+        let fp_cone = UdpFastPath::bind_optional_relay(None, 501, 602, secret, key)
+            .await
+            .unwrap();
+        let fp_sym = UdpFastPath::bind_optional_relay(None, 602, 501, secret, key)
+            .await
+            .unwrap();
+        fp_cone.local_has_loopback_cand.store(true, Ordering::Relaxed);
+        fp_sym.local_has_loopback_cand.store(true, Ordering::Relaxed);
+
+        let (tx_cone, mut rx_cone_app) = mpsc::unbounded_channel::<Bytes>();
+        let cone_rx = fp_cone.clone();
+        let r_cone = tokio::spawn(async move {
+            while let Ok(d) = cone_rx.recv_datagram().await {
+                let _ = tx_cone.send(d);
+            }
+        });
+        let sym_rx = fp_sym.clone();
+        let r_sym = tokio::spawn(async move {
+            while let Ok(_d) = sym_rx.recv_datagram().await {}
+        });
+
+        // Symmetric peer opens its 48-socket Birthday pool punching Cone's fixed port directly.
+        let cone_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), fp_cone.v4_local_port());
+        fp_sym.spawn_birthday_aux_pool(cone_addr, 0);
+
+        for _ in 0..40 {
+            if fp_cone.is_direct_active() && fp_sym.is_direct_active() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(fp_cone.is_direct_active(), "Cone peer should learn Symmetric aux port");
+        assert!(fp_sym.is_direct_active(), "Symmetric peer should promote winning aux socket");
+        // Verify losing 47 aux sockets were cleaned up (at most 1 promoted aux socket remains)
+        assert!(
+            fp_sym.aux_tasks.lock().len() <= 1,
+            "expected losing Birthday aux sockets to be aborted immediately on promotion"
+        );
+
+        assert!(fp_sym.try_send_datagram(b"symmetric-birthday-win"));
+        let got = tokio::time::timeout(Duration::from_millis(200), rx_cone_app.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got[..], b"symmetric-birthday-win");
+
+        r_cone.abort();
+        r_sym.abort();
     }
 }

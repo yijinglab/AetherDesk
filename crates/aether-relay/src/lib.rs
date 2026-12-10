@@ -715,7 +715,17 @@ async fn handle_connection(
                         xdp.renew_session(id, peer_id, udp_relay::DEFAULT_SESSION_TTL.as_secs());
                     }
                 }
-                let body = format!(r#"{{"renewed":{renewed}}}"#);
+                let (my_addr_json, peer_addr_json) =
+                    match table.observed_addrs(id) {
+                        Some((my_a, peer_a)) => (
+                            my_a.map_or_else(|| "null".to_string(), |a| format!("\"{a}\"")),
+                            peer_a.map_or_else(|| "null".to_string(), |a| format!("\"{a}\"")),
+                        ),
+                        None => ("null".to_string(), "null".to_string()),
+                    };
+                let body = format!(
+                    r#"{{"renewed":{renewed},"my_addr":{my_addr_json},"peer_addr":{peer_addr_json}}}"#
+                );
                 let len_str = body.len().to_string();
                 ws::write_http_response(
                     &mut stream,

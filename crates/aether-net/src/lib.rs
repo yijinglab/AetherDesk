@@ -1,4 +1,5 @@
 pub mod lan_discovery;
+pub mod nat_traversal;
 pub mod udp_fastpath;
 
 use aether_crypto::{
@@ -9,8 +10,8 @@ use aether_proto::{
     normalize_short_code, sanitize_filename, sanitize_relative_clipboard_path, AudioDatagram,
     ClipboardFileEntry, ControlMessage, CursorPosDatagram, FileTransferFrame, InputEvent,
     RemoteDirEntry, SequencedInputFrame, SignedNodeLease, AETHER_ALPN, CAP_CLIPBOARD_MEDIA,
-    CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_TRUSTED_AUTH,
-    CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FILE_CHUNK_BYTES,
+    CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_P2P_UDP_PUNCH,
+    CAP_TRUSTED_AUTH, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FILE_CHUNK_BYTES,
     MAX_CLIPBOARD_FILE_BATCH_BYTES, MAX_CLIPBOARD_FILE_BATCH_ITEMS, MAX_CLIPBOARD_IMAGE_PIXELS,
     MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_FILE_TRANSFER_BYTES, PACKET_TYPE_AUDIO,
     PACKET_TYPE_CURSOR_POS, PACKET_TYPE_RECEIVER_FEEDBACK, PACKET_TYPE_URGENT_INPUT,
@@ -139,7 +140,7 @@ fn is_tailscale_v6(v6: &std::net::Ipv6Addr) -> bool {
 }
 
 /// HUD label for a direct path given the peer's socket address.
-fn direct_path_label(sock: &SocketAddr) -> &'static str {
+pub(crate) fn direct_path_label(sock: &SocketAddr) -> &'static str {
     match sock.ip() {
         IpAddr::V4(v4) if is_overlay_vpn_v4(&v4) => "VPN-Direct",
         IpAddr::V4(v4) if is_private_v4(&v4) || v4.is_loopback() => "LAN",
@@ -561,6 +562,18 @@ impl KnownPeerStore {
     }
 }
 
+/// Returns `true` when the user explicitly opted into relay-only privacy mode via `AETHER_FORCE_RELAY=1`.
+pub fn is_relay_forced_env() -> bool {
+    matches!(
+        std::env::var("AETHER_FORCE_RELAY")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "on" | "true" | "yes"
+    )
+}
+
 /// High-level P2P node managing iroh QUIC endpoint, short-code lease heartbeats, and direct tickets.
 #[derive(Clone)]
 pub struct AetherNode {
@@ -571,6 +584,8 @@ pub struct AetherNode {
     custom_relays: Arc<RwLock<Vec<RelayUrl>>>,
     auto_relay: Arc<RwLock<Option<RelayUrl>>>,
     pinned_qad_certs: PinnedQadCerts,
+    /// Optional external WAN `IP:Port` mapped for `iroh`'s UDP socket via NAT-PMP / PCP / UPnP IGD.
+    mapped_quic_wan: Arc<RwLock<Option<SocketAddr>>>,
 }
 
 /// QUIC datagram send buffer (`2 MiB`). Sized to absorb a single 4K IDR burst on Gigabit LAN
@@ -1412,6 +1427,7 @@ impl AetherNode {
             custom_relays: Arc::new(RwLock::new(initial_relays)),
             auto_relay: Arc::new(RwLock::new(initial_auto_relay)),
             pinned_qad_certs,
+            mapped_quic_wan: Arc::new(RwLock::new(None)),
         };
 
         if !is_viewer {
@@ -1447,6 +1463,7 @@ impl AetherNode {
             custom_relays: Arc::new(RwLock::new(Vec::new())),
             auto_relay: Arc::new(RwLock::new(None)),
             pinned_qad_certs: PinnedQadCerts::default(),
+            mapped_quic_wan: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -1538,12 +1555,24 @@ impl AetherNode {
         self.identity.short_code()
     }
 
+    /// Collects advertisable direct candidate addresses for this node, merging any NAT-PMP / PCP /
+    /// UPnP IGD mapped external WAN address for `iroh`'s QUIC UDP port.
+    fn collect_advertisable_addrs(&self) -> Vec<SocketAddr> {
+        let mut all: Vec<SocketAddr> = self.endpoint.addr().ip_addrs().copied().collect();
+        if let Some(mapped) = *self.mapped_quic_wan.read() {
+            if !all.contains(&mapped) {
+                all.push(mapped);
+            }
+        }
+        filter_advertisable_addrs(all)
+    }
+
     /// Exports an offline shareable `aether://` connection URI containing public key, relay, and LAN/WAN IPs.
     pub fn export_direct_ticket(&self) -> String {
         let addr = self.endpoint.addr();
         let id_hex = hex::encode(addr.id.as_bytes());
         let mut url = Url::parse(&format!("aether://{id_hex}")).expect("valid base URI");
-        let clean_addrs = filter_advertisable_addrs(addr.ip_addrs().copied());
+        let clean_addrs = self.collect_advertisable_addrs();
         {
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("code", self.identity.short_code());
@@ -1602,19 +1631,46 @@ impl AetherNode {
         let node = self.clone();
         tokio::spawn(async move {
             // Brief initial wait so iroh discovers its home relay and local sockets
-            tokio::time::sleep(Duration::from_millis(600)).await;
-            // Check every 3s and republish as soon as the relay URL or the direct candidate set
-            // changes (QUIC address discovery reports the public IPv4/IPv6 a few seconds after
-            // startup; Wi-Fi roaming and DHCP/SLAAC renewals change it later). Otherwise refresh
-            // the lease every 45s.
-            let mut tick = tokio::time::interval(Duration::from_secs(3));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Check every 2s and republish as soon as the relay URL, UPnP/PCP WAN mapping, or
+            // direct candidate set changes. Refresh the lease every 25s (< 30s domestic router
+            // `nf_conntrack_udp_timeout`) and renew gateway port mapping every 15 minutes.
+            let mut tick = tokio::time::interval(Duration::from_secs(2));
             let mut last_published: Option<(Option<RelayUrl>, Vec<SocketAddr>)> = None;
             let mut last_publish_at = Instant::now();
+            let mut last_gateway_map_at: Option<Instant> = None;
             let mut retry_not_before = Instant::now();
             loop {
                 tick.tick().await;
                 if node.endpoint.is_closed() {
                     break;
+                }
+                if !is_relay_forced_env()
+                    && last_gateway_map_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(15 * 60))
+                {
+                    let local_lan_v4 = node
+                        .endpoint
+                        .addr()
+                        .ip_addrs()
+                        .copied()
+                        .find_map(|s| match s {
+                            SocketAddr::V4(v4) if is_private_v4(v4.ip()) => Some((*v4.ip(), v4.port())),
+                            _ => None,
+                        });
+                    if let Some((lan_ip, quic_port)) = local_lan_v4 {
+                        last_gateway_map_at = Some(Instant::now());
+                        if let Some(mapped) = nat_traversal::try_map_gateway_udp_port(
+                            lan_ip,
+                            quic_port,
+                            1800,
+                            Duration::from_millis(500),
+                        )
+                        .await
+                        {
+                            *node.mapped_quic_wan.write() = Some(mapped);
+                        }
+                    }
                 }
                 if Instant::now() < retry_not_before {
                     continue;
@@ -1622,10 +1678,10 @@ impl AetherNode {
                 let addr = node.endpoint.addr();
                 let snapshot = (
                     addr.relay_urls().next().cloned(),
-                    filter_advertisable_addrs(addr.ip_addrs().copied()),
+                    node.collect_advertisable_addrs(),
                 );
                 let changed = last_published.as_ref() != Some(&snapshot);
-                if !changed && last_publish_at.elapsed() < Duration::from_secs(45) {
+                if !changed && last_publish_at.elapsed() < Duration::from_secs(25) {
                     continue;
                 }
                 match node.publish_lease_once().await {
@@ -1641,7 +1697,7 @@ impl AetherNode {
                         last_publish_at = Instant::now();
                     }
                     Err(err) => {
-                        // Back off so an unreachable signal server is not hit every 3s.
+                        // Back off so an unreachable signal server is not hit every 2s.
                         retry_not_before = Instant::now() + Duration::from_secs(15);
                         tracing::debug!("short-code signal lease heartbeat skipped: {err:#}");
                     }
@@ -1657,7 +1713,7 @@ impl AetherNode {
         };
         let addr = self.endpoint.addr();
         let relay_str = addr.relay_urls().next().map(|u| u.to_string());
-        let direct_addrs = filter_advertisable_addrs(addr.ip_addrs().copied());
+        let direct_addrs = self.collect_advertisable_addrs();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1932,14 +1988,7 @@ impl AetherNode {
 
         // Opt-in: route everything through the relay and never hole-punch (for networks where
         // tearing is unacceptable or a direct path leaks an address). Default is Happy Eyeballs.
-        let force_relay_only = matches!(
-            std::env::var("AETHER_FORCE_RELAY")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "1" | "on" | "true" | "yes"
-        );
+        let force_relay_only = is_relay_forced_env();
 
         // Make sure the host's home relay is in our relay map, otherwise we cannot use it as the
         // rendezvous for a host that only sits on a self-hosted relay.
@@ -2053,7 +2102,8 @@ impl AetherNode {
                     | CAP_CODEC_NEGOTIATION
                     | CAP_CLIPBOARD_MEDIA
                     | CAP_CURSOR_SHAPE_RESYNC
-                    | CAP_YUV444_NEGOTIATION,
+                    | CAP_YUV444_NEGOTIATION
+                    | CAP_P2P_UDP_PUNCH,
             },
         )
         .await?;
@@ -2362,7 +2412,7 @@ impl AetherNode {
 
         match host_pake.verify_viewer_response(&pake_msg_a, &client_confirm_mac) {
             Ok((server_confirm_mac, _audit_key)) => {
-                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC);
+                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -2385,6 +2435,7 @@ impl AetherNode {
                     viewer_id,
                     granted_caps,
                     configured_relay_url: self.configured_relay_url(),
+                    local_endpoint: self.endpoint.clone(),
                 }))
             }
             Err(err) => {
@@ -2433,7 +2484,7 @@ impl AetherNode {
             &signature,
         ) {
             Ok(()) => {
-                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC);
+                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -2455,6 +2506,7 @@ impl AetherNode {
                     viewer_id,
                     granted_caps,
                     configured_relay_url: self.configured_relay_url(),
+                    local_endpoint: self.endpoint.clone(),
                 })
             }
             Err(err) => {
@@ -2530,7 +2582,7 @@ impl AetherNode {
             _ => None,
         };
         if let Some(server_confirm_mac) = server_confirm_mac {
-            let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC);
+            let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH);
             write_control_msg(
                 &mut ctrl_tx,
                 &ControlMessage::AuthResult {
@@ -2602,6 +2654,16 @@ pub struct ViewerSession {
 }
 
 impl ViewerSession {
+    /// Returns all currently active local IPv4/IPv6 interface IPs observed on this endpoint
+    /// (wired LAN, Wi-Fi, Tailscale/WireGuard VPN, and global unicast IPv6).
+    pub fn local_interface_ips(&self) -> Vec<IpAddr> {
+        self._keepalive_endpoint
+            .addr()
+            .ip_addrs()
+            .map(SocketAddr::ip)
+            .collect()
+    }
+
     pub async fn send_control(&mut self, msg: &ControlMessage) -> anyhow::Result<()> {
         write_control_msg(&mut self.ctrl_tx, msg).await
     }
@@ -2631,9 +2693,19 @@ pub struct HostSession {
     /// Configured Home-Relay URL on `AetherNode` (fallback when `active_relay_url` is momentarily
     /// hidden behind a cached 60s `RemoteStateActor` IP path on fast reconnect).
     pub configured_relay_url: Option<String>,
+    local_endpoint: Endpoint,
 }
 
 impl HostSession {
+    /// Returns all currently active local IPv4/IPv6 interface IPs observed on this endpoint.
+    pub fn local_interface_ips(&self) -> Vec<IpAddr> {
+        self.local_endpoint
+            .addr()
+            .ip_addrs()
+            .map(SocketAddr::ip)
+            .collect()
+    }
+
     pub fn max_datagram_size(&self) -> usize {
         self.conn.max_datagram_size().unwrap_or(1200)
     }
