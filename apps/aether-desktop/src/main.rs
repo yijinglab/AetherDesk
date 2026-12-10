@@ -751,7 +751,7 @@ fn main() -> anyhow::Result<()> {
     let shared_node: Arc<RwLock<Option<AetherNode>>> = Arc::new(RwLock::new(None));
 
     let ui = MainWindow::new()?;
-    ui.set_app_version(env!("AETHER_APP_VERSION").into());
+    ui.set_app_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
     ui.set_is_elevated(is_process_elevated());
     ui.set_service_installed(service_tray::is_service_installed());
     ui.set_unattended_enabled(unattended_passcode.read().is_some());

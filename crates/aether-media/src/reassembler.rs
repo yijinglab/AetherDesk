@@ -278,11 +278,17 @@ impl FrameReassembler {
             Some(e) => hdr.frame_seq <= e.saturating_add(1),
             None => hdr.frame_seq == 1 && !has_older_incomplete,
         };
+        let oldest_has_nack = self
+            .slots
+            .values()
+            .next()
+            .is_some_and(|s| !s.completed && s.nack_sent);
+        let max_reorder_gap = if oldest_has_nack { 8 } else { 4 };
         let gap_too_wide = self
             .slots
             .keys()
             .next()
-            .is_some_and(|&oldest| hdr.frame_seq.saturating_sub(oldest) >= 3);
+            .is_some_and(|&oldest| hdr.frame_seq.saturating_sub(oldest) >= max_reorder_gap);
         let keyframe_still_viable = oldest_incomplete_keyframe
             .is_some_and(|kf_seq| hdr.frame_seq.saturating_sub(kf_seq) < 16);
 
@@ -687,5 +693,76 @@ mod tests {
             qdelay_us < 1_000,
             "4K shard serialization spread was misread as network queueing: {qdelay_us} us"
         );
+    }
+
+    #[test]
+    fn test_nack_inflight_holds_subsequent_pframes_until_retransmit_arrives() {
+        let mut r = FrameReassembler::new(24);
+        let f1 =
+            crate::packetize_frame_with_fec(b"kf1", 1, 1, 1_000, true, false, false, 1200, 0.0)
+                .unwrap();
+        assert_eq!(
+            r.push_datagram_at(f1[0].clone(), 1_000)
+                .unwrap()
+                .unwrap()
+                .frame_seq,
+            1
+        );
+
+        let big_p = vec![0x33u8; 2_500];
+        let f2 = crate::packetize_frame_with_fec(
+            &big_p, 1, 2, 17_000, false, false, false, 1200, 0.0,
+        )
+        .unwrap();
+        assert!(f2.len() >= 2);
+        assert!(r.push_datagram_at(f2[0].clone(), 18_000).unwrap().is_none());
+
+        let f3 =
+            crate::packetize_frame_with_fec(b"p3", 1, 3, 33_000, false, false, false, 1200, 0.0)
+                .unwrap();
+        assert!(r.push_datagram_at(f3[0].clone(), 34_000).unwrap().is_none());
+
+        let nacks = r.poll_nack_requests(34_000, 6_000);
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(nacks[0].frame_seq, 2);
+        assert!(r.has_inflight_nack());
+
+        // Over a 50ms/60fps WAN/Relay link, 3+ subsequent P-frames arrive before the 1-RTT NACK
+        // retransmit returns; they MUST be held instead of pruning Frame 2 and forcing a 4K IDR!
+        for seq in 4..=6u32 {
+            let p = crate::packetize_frame_with_fec(
+                b"px",
+                1,
+                seq,
+                1_000 + seq * 16_000,
+                false,
+                false,
+                false,
+                1200,
+                0.0,
+            )
+            .unwrap();
+            assert!(
+                r.push_datagram_at(p[0].clone(), 2_000 + seq * 16_000)
+                    .unwrap()
+                    .is_none(),
+                "P-frame seq={seq} prematurely pruned NACK-inflight Frame 2"
+            );
+        }
+
+        let mut emitted_f2 = None;
+        for d in f2.into_iter().skip(1) {
+            if let Some(done) = r.push_datagram_at(d, 90_000).unwrap() {
+                emitted_f2 = Some(done);
+                break;
+            }
+        }
+        assert_eq!(emitted_f2.expect("Frame 2 must complete on NACK").frame_seq, 2);
+        let drained: Vec<u32> = r
+            .drain_ready_frames(false)
+            .into_iter()
+            .map(|f| f.frame_seq)
+            .collect();
+        assert_eq!(drained, vec![3, 4, 5, 6]);
     }
 }

@@ -188,7 +188,11 @@ mod win_impl {
             nid.hIcon = LoadIconW(hinst, PCWSTR(1 as *const u16))
                 .or_else(|_| LoadIconW(None, IDI_APPLICATION))
                 .unwrap_or_default();
-            let tip = wide_null("AetherDesk - Remote Desktop Host");
+            let tip = wide_null(concat!(
+                "AetherDesk v",
+                env!("CARGO_PKG_VERSION"),
+                " - Remote Desktop Host"
+            ));
             let copy_len = tip.len().min(nid.szTip.len());
             nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);

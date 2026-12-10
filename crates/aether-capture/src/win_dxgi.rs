@@ -923,11 +923,14 @@ impl DxgiCapturer {
                     frame_info.PointerPosition.Position.y,
                 );
             }
+            let desktop_presented =
+                frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames > 0;
             let (global_showing, global_pos, global_hcursor) = query_global_win32_cursor_full();
             self.last_win32_shape_poll_at = captured_at;
             let (vis, should_emit_vis) = self.cursor_vis.on_acquired_frame(
                 captured_at,
                 self.desktop_rect,
+                desktop_presented,
                 mouse_updated,
                 frame_info.PointerPosition.Visible.as_bool(),
                 dxgi_has_hw_shape,

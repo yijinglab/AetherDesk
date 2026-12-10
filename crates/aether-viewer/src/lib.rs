@@ -349,8 +349,88 @@ fn resolve_monitor_target(
     }
 }
 
+/// RAII guard activating Windows 1 ms multimedia timer resolution (`timeBeginPeriod(1)`) while a
+/// remote viewer session is active so short sleeps never stall on Windows' 15.625 ms quantum.
+struct WinTimerPeriodGuard {
+    #[cfg(target_os = "windows")]
+    end_fn: Option<unsafe extern "system" fn(u32) -> u32>,
+    #[cfg(target_os = "windows")]
+    hmod: isize,
+}
+
+impl WinTimerPeriodGuard {
+    fn activate_1ms() -> Self {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn LoadLibraryA(lp_lib_file_name: *const u8) -> isize;
+                fn GetProcAddress(
+                    h_module: isize,
+                    lp_proc_name: *const u8,
+                ) -> *const core::ffi::c_void;
+                fn FreeLibrary(h_lib_module: isize) -> i32;
+            }
+            let hmod = LoadLibraryA(b"winmm.dll\0".as_ptr());
+            if hmod == 0 {
+                return Self {
+                    end_fn: None,
+                    hmod: 0,
+                };
+            }
+            let begin_ptr = GetProcAddress(hmod, b"timeBeginPeriod\0".as_ptr());
+            let end_ptr = GetProcAddress(hmod, b"timeEndPeriod\0".as_ptr());
+            if begin_ptr.is_null() || end_ptr.is_null() {
+                let _ = FreeLibrary(hmod);
+                return Self {
+                    end_fn: None,
+                    hmod: 0,
+                };
+            }
+            let begin_fn: unsafe extern "system" fn(u32) -> u32 = std::mem::transmute(begin_ptr);
+            let end_fn: unsafe extern "system" fn(u32) -> u32 = std::mem::transmute(end_ptr);
+            if begin_fn(1) == 0 {
+                Self {
+                    end_fn: Some(end_fn),
+                    hmod,
+                }
+            } else {
+                let _ = FreeLibrary(hmod);
+                Self {
+                    end_fn: None,
+                    hmod: 0,
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for WinTimerPeriodGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn FreeLibrary(h_lib_module: isize) -> i32;
+            }
+            if let Some(end_fn) = self.end_fn.take() {
+                let _ = end_fn(1);
+            }
+            if self.hmod != 0 {
+                let _ = FreeLibrary(self.hmod);
+                self.hmod = 0;
+            }
+        }
+    }
+}
+
 /// Connects to the target Host and blocks the current thread running the `winit` remote viewport.
 pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
+    let _timer_guard = WinTimerPeriodGuard::activate_1ms();
     let short_label = summarize_target_label(&config.target);
     let fps = match config.fps {
         30 | 60 | 90 | 120 => config.fps,
@@ -458,7 +538,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     let fast_move: FastMoveSlot = Arc::new(std::sync::RwLock::new(None));
     let init_w = first_session.desktop_width;
     let init_h = first_session.desktop_height;
-    let title = format!("AetherDesk - {short_label}");
+    let title = format!("AetherDesk v{} - {short_label}", env!("CARGO_PKG_VERSION"));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let shutdown_net = shutdown_flag.clone();
 
@@ -634,7 +714,7 @@ impl BoundedDecodeQueue {
     fn new() -> Self {
         Self(Arc::new((
             Mutex::new(DecodeQueueState {
-                items: VecDeque::with_capacity(8),
+                items: VecDeque::with_capacity(4),
                 closed: false,
                 overflowed: false,
             }),
@@ -647,15 +727,31 @@ impl BoundedDecodeQueue {
         if g.closed {
             return;
         }
-        if g.items.len() >= 8 {
+        if g.items.len() >= 4 {
             g.items.retain(|(_, p)| is_keyframe_packet(p));
-            while g.items.len() >= 8 {
+            while g.items.len() >= 4 {
                 g.items.pop_front();
             }
             g.overflowed = true;
         }
         g.items.push_back((seq, payload));
         self.0 .1.notify_one();
+    }
+
+    /// Drops stale queued P-frames when restoring a minimized viewport window so playback snaps
+    /// back to live latency immediately; returns `true` if stale P-frames were discarded.
+    fn flush_for_restore(&self) -> bool {
+        let mut g = self.0 .0.lock();
+        let had_overflow = std::mem::replace(&mut g.overflowed, false);
+        if g.items.len() <= 1 {
+            return had_overflow;
+        }
+        let before = g.items.len();
+        g.items.retain(|(_, p)| is_keyframe_packet(p));
+        while g.items.len() > 1 {
+            g.items.pop_front();
+        }
+        had_overflow || g.items.len() < before
     }
 
     fn take_overflow(&self) -> bool {
@@ -1296,6 +1392,9 @@ async fn drive_viewport_controls(
     hud_note: Arc<Mutex<Option<(String, Instant)>>>,
     hud_notify: Arc<Notify>,
     clipboard_ctrl: Option<ClipboardBridge>,
+    decode_queue: BoundedDecodeQueue,
+    need_pli_keyframe: Arc<AtomicBool>,
+    ack_notify: Arc<Notify>,
 ) {
     let mut last_window: Option<(u32, u32)> = None;
     let mut pending_resize: Option<tokio::time::Instant> = None;
@@ -1448,6 +1547,13 @@ async fn drive_viewport_controls(
                 if matches!(action, ViewportAction::WindowFocused) {
                     if let Some(ref cb) = clipboard_ctrl {
                         cb.recheck_now();
+                    }
+                    continue;
+                }
+                if let ViewportAction::WindowMinimized(is_min) = action {
+                    if !is_min && decode_queue.flush_for_restore() {
+                        need_pli_keyframe.store(true, Ordering::Relaxed);
+                        ack_notify.notify_one();
                     }
                     continue;
                 }
@@ -1826,6 +1932,7 @@ async fn run_viewer_streams(
     let neg_decode = setup.negotiator.clone();
     let note_decode = transfer_note.clone();
     let hud_wake_decode = hud_notify.clone();
+    let rtt_decode = latest_rtt_us.clone();
     let decode_handle = std::thread::spawn(move || {
         let mut decoder = ScreenDecoder::new();
         if prefs_decode.active_tier().forces_openh264() {
@@ -2124,16 +2231,23 @@ async fn run_viewer_streams(
                     );
                 }
                 if let Some((&oldest_seq, (_, queued_at))) = pending.iter().next() {
-                    let (is_direct, is_lan) = aether_net::active_path_stats(&conn_decode)
-                        .map_or((false, false), |p| (p.is_direct, p.mode_label == "LAN"));
+                    let path_stats = aether_net::active_path_stats(&conn_decode);
+                    let (is_direct, is_lan, path_rtt_ms) =
+                        path_stats.map_or((false, false, 0u32), |p| {
+                            (p.is_direct, p.mode_label == "LAN", p.rtt.as_millis() as u32)
+                        });
+                    let live_rtt_ms = (rtt_decode.load(Ordering::Relaxed) / 1_000)
+                        .max(path_rtt_ms)
+                        .clamp(2, 200);
                     let timeout = if last_decoded_seq == 0 {
                         Duration::from_millis(1_100)
-                    } else if is_lan {
-                        Duration::from_millis(10)
-                    } else if is_direct {
-                        Duration::from_millis(22)
+                    } else if is_lan && live_rtt_ms < 8 {
+                        Duration::from_millis(14)
+                    } else if is_direct && live_rtt_ms < 20 {
+                        Duration::from_millis(28)
                     } else {
-                        Duration::from_millis(55)
+                        Duration::from_millis(u64::from(live_rtt_ms) * 3 / 2 + 22)
+                            .clamp(Duration::from_millis(28), Duration::from_millis(130))
                     };
                     if queued_at.elapsed() >= timeout {
                         awaiting_recovery_keyframe = true;
@@ -2167,13 +2281,14 @@ async fn run_viewer_streams(
     let qdelay_dgram = queue_delay_shared.clone();
     let proxy_dgram_close = proxy.clone();
     let audio_dgram = audio_handle.clone();
-    let (shard_tx, shard_rx) = std::sync::mpsc::sync_channel::<(Bytes, u32)>(4096);
+    let (shard_tx, shard_rx) = std::sync::mpsc::sync_channel::<(Bytes, u32)>(1024);
     let reasm_stop = Arc::new(AtomicBool::new(false));
     let reasm_stop_worker = reasm_stop.clone();
     let viewer_udp_fp = aether_net::new_shared_udp_fastpath();
     let epoch_reasm = epoch;
     let conn_nack = session.conn.clone();
     let udp_fp_nack = viewer_udp_fp.clone();
+    let rtt_reasm = latest_rtt_us.clone();
     let reasm_handle = std::thread::Builder::new()
         .name("aether-fec-reasm".into())
         .spawn(move || {
@@ -2181,6 +2296,27 @@ async fn run_viewer_streams(
             let mut reassembler = FrameReassembler::new(24);
             let mut last_decay = Instant::now();
             let mut gap_flush_deadline: Option<Instant> = None;
+
+            let compute_nack_grace = || -> (bool, Duration) {
+                let path_stats = aether_net::active_path_stats(&conn_nack);
+                let is_lan_nack = path_stats
+                    .as_ref()
+                    .is_some_and(|p| p.is_direct && p.rtt < Duration::from_millis(8));
+                let path_rtt_ms = path_stats
+                    .as_ref()
+                    .map(|p| p.rtt.as_millis() as u32)
+                    .unwrap_or(0);
+                let live_rtt_ms = (rtt_reasm.load(Ordering::Relaxed) / 1_000)
+                    .max(path_rtt_ms)
+                    .clamp(2, 200);
+                let grace = if is_lan_nack {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_millis(u64::from(live_rtt_ms) * 3 / 2 + 14)
+                        .clamp(Duration::from_millis(24), Duration::from_millis(115))
+                };
+                (is_lan_nack, grace)
+            };
 
             let mut push_reassembled = |assembled: aether_media::ReassembledFrame,
                                         now_us: u32,
@@ -2219,7 +2355,8 @@ async fn run_viewer_streams(
                                 gap_flush_deadline = None;
                             }
                         } else if gap_flush_deadline.is_none() {
-                            gap_flush_deadline = Some(Instant::now() + Duration::from_millis(16));
+                            let (_, nack_grace) = compute_nack_grace();
+                            gap_flush_deadline = Some(Instant::now() + nack_grace);
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -2227,18 +2364,24 @@ async fn run_viewer_streams(
                 }
                 if gap_flush_deadline.is_some() {
                     let now_us = epoch_reasm.elapsed().as_micros() as u32;
-                    let is_lan_nack = aether_net::active_path_stats(&conn_nack)
-                        .is_some_and(|p| p.is_direct && p.rtt < Duration::from_millis(8));
+                    let (is_lan_nack, nack_grace) = compute_nack_grace();
                     let nack_delay_us = if is_lan_nack { 2_500 } else { 6_000 };
-                    for nack in reassembler.poll_nack_requests(now_us, nack_delay_us) {
-                        let encoded_nack = nack.encode();
-                        let sent_fp = !is_lan_nack
-                            && udp_fp_nack
-                                .read()
-                                .as_ref()
-                                .is_some_and(|fp| fp.is_ready() && fp.try_send_datagram(&encoded_nack));
-                        if !sent_fp {
-                            let _ = conn_nack.send_datagram(encoded_nack);
+                    let nacks = reassembler.poll_nack_requests(now_us, nack_delay_us);
+                    if !nacks.is_empty() {
+                        let min_dl = Instant::now() + nack_grace;
+                        if gap_flush_deadline.is_none_or(|cur| cur < min_dl) {
+                            gap_flush_deadline = Some(min_dl);
+                        }
+                        for nack in nacks {
+                            let encoded_nack = nack.encode();
+                            let sent_fp = !is_lan_nack
+                                && udp_fp_nack
+                                    .read()
+                                    .as_ref()
+                                    .is_some_and(|fp| fp.is_ready() && fp.try_send_datagram(&encoded_nack));
+                            if !sent_fp {
+                                let _ = conn_nack.send_datagram(encoded_nack);
+                            }
                         }
                     }
                 }
@@ -2702,6 +2845,9 @@ async fn run_viewer_streams(
         note_ctrl,
         notify_ctrl,
         clipboard.clone(),
+        decode_queue.clone(),
+        need_pli_keyframe.clone(),
+        ack_notify.clone(),
     ));
     let mut upload_fut = Box::pin(async {
         while let Some(path) = file_rx.recv().await {

@@ -221,11 +221,91 @@ fn received_files_dir() -> PathBuf {
 /// Channel used to surface short host-side notices (e.g. received files) in the launcher UI.
 pub type HostNotice = tokio::sync::mpsc::UnboundedSender<String>;
 
+/// RAII guard activating Windows 1 ms multimedia timer resolution (`timeBeginPeriod(1)`) while a
+/// Host streaming session is active so capture/pacing sleeps never stall on Windows' 15.625 ms quantum.
+struct WinTimerPeriodGuard {
+    #[cfg(target_os = "windows")]
+    end_fn: Option<unsafe extern "system" fn(u32) -> u32>,
+    #[cfg(target_os = "windows")]
+    hmod: isize,
+}
+
+impl WinTimerPeriodGuard {
+    fn activate_1ms() -> Self {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn LoadLibraryA(lp_lib_file_name: *const u8) -> isize;
+                fn GetProcAddress(
+                    h_module: isize,
+                    lp_proc_name: *const u8,
+                ) -> *const core::ffi::c_void;
+                fn FreeLibrary(h_lib_module: isize) -> i32;
+            }
+            let hmod = LoadLibraryA(b"winmm.dll\0".as_ptr());
+            if hmod == 0 {
+                return Self {
+                    end_fn: None,
+                    hmod: 0,
+                };
+            }
+            let begin_ptr = GetProcAddress(hmod, b"timeBeginPeriod\0".as_ptr());
+            let end_ptr = GetProcAddress(hmod, b"timeEndPeriod\0".as_ptr());
+            if begin_ptr.is_null() || end_ptr.is_null() {
+                let _ = FreeLibrary(hmod);
+                return Self {
+                    end_fn: None,
+                    hmod: 0,
+                };
+            }
+            let begin_fn: unsafe extern "system" fn(u32) -> u32 = std::mem::transmute(begin_ptr);
+            let end_fn: unsafe extern "system" fn(u32) -> u32 = std::mem::transmute(end_ptr);
+            if begin_fn(1) == 0 {
+                Self {
+                    end_fn: Some(end_fn),
+                    hmod,
+                }
+            } else {
+                let _ = FreeLibrary(hmod);
+                Self {
+                    end_fn: None,
+                    hmod: 0,
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for WinTimerPeriodGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn FreeLibrary(h_lib_module: isize) -> i32;
+            }
+            if let Some(end_fn) = self.end_fn.take() {
+                let _ = end_fn(1);
+            }
+            if self.hmod != 0 {
+                let _ = FreeLibrary(self.hmod);
+                self.hmod = 0;
+            }
+        }
+    }
+}
+
 pub async fn serve_authenticated_peer(
     session: HostSession,
     stop_flag: Arc<AtomicBool>,
     on_notice: HostNotice,
 ) -> anyhow::Result<()> {
+    let _timer_guard = WinTimerPeriodGuard::activate_1ms();
     let shared_cfg = Arc::new(Mutex::new(SharedEncoderState {
         decision: AbrDecision {
             target_bitrate_kbps: 15_000,
@@ -2148,8 +2228,6 @@ pub async fn serve_authenticated_peer(
             // While set and in the future, the encoder's QP ceiling is released so it can obey a
             // reduced bitrate on a congested link.
             let mut qp_cap_released_until: Option<Instant> = None;
-            // Brief 3-frame VBV burst guard after >=2s static idle on non-LAN links.
-            let mut post_idle_wakeup_frames: u8 = 0;
             let mut host_dump = aether_codec::dump::BitstreamDump::from_env("host");
             let mut host_pipeline_ewma_us: u32 = 0;
             let mut udp_fp_was_active = false;
@@ -2362,8 +2440,8 @@ pub async fn serve_authenticated_peer(
                     // queue smoothly within ~1 RTT while maintaining responsive interactive motion.
                     if ack_rtt_us >= 35_000 { 2 } else { 1 }
                 } else {
-                    ((f32::from(effective_fps.max(15)) * rtt_secs).ceil() as u32 + 2)
-                        .clamp(4, tier_cap)
+                    ((f32::from(effective_fps.max(15)) * rtt_secs).ceil() as u32 + 1)
+                        .clamp(3, tier_cap.min(6))
                 };
                 // ACKs of in-flight frames legitimately take as long as the queue is deep, so the
                 // stall timeout grows with it; otherwise a deep queue would be mistaken for a dead
@@ -2679,15 +2757,14 @@ pub async fn serve_authenticated_peer(
                     let mut desktop = frame_to_encode.expect("frame_to_encode present");
                     frame_captured_at = Some(desktop.captured_at);
                     let idle_gap = last_frame_sent.elapsed();
+                    let post_idle_resume =
+                        total_encoded_frames > 0 && idle_gap >= Duration::from_secs(3);
                     let post_idle_tcp_relay = !udp_fp_ready_now
                         && !fast_direct_path
                         && total_encoded_frames > 0
                         && idle_gap >= Duration::from_secs(4);
-                    if !low_rtt_direct
-                        && total_encoded_frames > 0
-                        && idle_gap >= Duration::from_secs(2)
-                    {
-                        post_idle_wakeup_frames = 3;
+                    if post_idle_resume {
+                        next_due = Instant::now();
                     }
                     let (force_kf, yuv444, hevc, force_openh264, bitrate_kbps, fec_ratio, max_output) = {
                         let mut g = shared_cfg.lock();
@@ -2695,6 +2772,10 @@ pub async fn serve_authenticated_peer(
                             g.relay_idle_resumed = true;
                             if g.decision.target_bitrate_kbps > 8_000 {
                                 g.decision.target_bitrate_kbps = 8_000;
+                            }
+                        } else if post_idle_resume && !fast_direct_path && g.auto_bitrate {
+                            if g.decision.target_bitrate_kbps > 16_000 {
+                                g.decision.target_bitrate_kbps = 16_000;
                             }
                         }
                         let fk = g.force_keyframe;
@@ -2720,16 +2801,8 @@ pub async fn serve_authenticated_peer(
                     applied_force_openh264 = force_openh264;
                     // 5-tier IDR burst cap: 6x on L1 LAN, 4x on L2 IPv6, 3x on L3 P2P, 2x on L4 XDP, 1x on L5 n0.
                     encoder.set_idr_boost(state_snap.active_tier.idr_boost());
-                    // Keep the sharpness floor (max QP) unless ABR, local backlog, or post-idle
-                    // VBV wakeup guard signals brief QP release to prevent 150 KB burst spikes.
-                    let post_idle_relax = if post_idle_wakeup_frames > 0 {
-                        post_idle_wakeup_frames -= 1;
-                        true
-                    } else {
-                        false
-                    };
-                    let qp_cap_released = post_idle_relax
-                        || state_snap.decision.release_qp_cap
+                    // Keep the sharpness floor (max QP) unless ABR or local backlog signals severe congestion.
+                    let qp_cap_released = state_snap.decision.release_qp_cap
                         || qp_cap_released_until.is_some_and(|until| Instant::now() < until);
                     encoder.set_qp_cap_released(qp_cap_released);
                     let capped_bitrate_kbps = if state_snap.auto_bitrate
@@ -2983,14 +3056,12 @@ pub async fn serve_authenticated_peer(
                     // so 250+ UDP packets never slam the NIC/router ring in 50 us and jitter mouse input.
                     const CURSOR_INPUT_DGRAM_RESERVE_BYTES: usize = 128 * 1024;
                     let pace_params =
-                        if encoded.is_keyframe && !low_rtt_direct && datagrams.len() > 12 {
-                            Some((2usize, Duration::from_millis(800)))
-                        } else if (active_udp_fp.is_some() || !low_rtt_direct)
-                            && datagrams.len() > 16
-                        {
-                            Some((8usize, Duration::from_millis(8)))
-                        } else if low_rtt_direct && datagrams.len() > 32 {
-                            Some((16usize, Duration::from_millis(5)))
+                        if encoded.is_keyframe && !low_rtt_direct && datagrams.len() > 16 {
+                            Some((8usize, Duration::from_millis(90)))
+                        } else if !low_rtt_direct && datagrams.len() > 36 {
+                            Some((12usize, Duration::from_millis(5)))
+                        } else if low_rtt_direct && datagrams.len() > 36 {
+                            Some((16usize, Duration::from_millis(3)))
                         } else {
                             None
                         };

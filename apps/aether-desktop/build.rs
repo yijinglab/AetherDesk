@@ -3,12 +3,16 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=../../Cargo.toml");
     println!("cargo:rerun-if-changed=ui/launcher.slint");
     println!("cargo:rerun-if-changed=assets/aetherdesk-256.png");
     println!("cargo:rerun-if-changed=assets/aetherdesk.ico");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     println!("cargo:rerun-if-env-changed=GITHUB_REF_NAME");
 
-    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.99".to_string());
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.100".to_string());
     let app_ver = env::var("GITHUB_REF_NAME")
         .ok()
         .filter(|r| {

@@ -335,6 +335,9 @@ struct FrameSlotState {
     /// When `latest` was handed over by the decoder thread.
     latest_pushed_at: Option<Instant>,
     recycle: Option<DecodedYuvPlanes>,
+    /// True while the viewport window is minimized (`0x0`), so frames recycle immediately instead
+    /// of sitting unconsumed and poisoning `wait_ewma_us` or stalling `FrameAvailable` wakeups.
+    minimized: bool,
     /// EWMA of decoder-handoff -> UI-thread pickup (event-loop wake-up latency).
     wait_ewma_us: u32,
     wait_samples: u32,
@@ -363,19 +366,53 @@ fn ewma_us(prev: u32, samples: &mut u32, elapsed: Duration) -> u32 {
 pub struct LatestFrameQueue(Arc<std::sync::Mutex<FrameSlotState>>);
 
 impl LatestFrameQueue {
-    /// Overwrites any pending unrendered frame and returns `true` only when transitioning from
-    /// empty -> occupied so the decoder wakes the UI thread at most once per present cycle.
+    /// Marks whether the viewport window is currently minimized. While minimized, decoded frames
+    /// recycle immediately without accumulating stale timestamps; on restore, `wait_ewma_us` resets.
+    pub fn set_minimized(&self, minimized: bool) {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if minimized {
+            guard.minimized = true;
+            if let Some(dropped) = guard.latest.take() {
+                if guard.recycle.is_none() {
+                    guard.recycle = Some(dropped);
+                }
+            }
+            guard.latest_pushed_at = None;
+        } else if guard.minimized {
+            guard.minimized = false;
+            guard.latest_pushed_at = None;
+            guard.wait_ewma_us = 0;
+            guard.wait_samples = 0;
+        }
+    }
+
+    /// Overwrites any pending unrendered frame and returns `true` when transitioning from
+    /// empty -> occupied OR when an unconsumed slot has gone stale (`>= 32 ms`, self-healing
+    /// against OS-coalesced/dropped `WM_PAINT` wakeups).
     pub fn push_latest(&self, frame: DecodedYuvPlanes) -> bool {
         let mut guard = self
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.minimized {
+            if guard.recycle.is_none() {
+                guard.recycle = Some(frame);
+            }
+            guard.latest_pushed_at = None;
+            return false;
+        }
         let was_empty = guard.latest.is_none();
+        let stale_unconsumed = guard
+            .latest_pushed_at
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(32));
         if let Some(superseded) = guard.latest.replace(frame) {
             guard.recycle = Some(superseded);
         }
         guard.latest_pushed_at = Some(Instant::now());
-        was_empty
+        was_empty || stale_unconsumed
     }
 
     pub fn take_latest(&self) -> Option<DecodedYuvPlanes> {
@@ -385,8 +422,11 @@ impl LatestFrameQueue {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let frame = guard.latest.take()?;
         if let Some(pushed_at) = guard.latest_pushed_at.take() {
-            let prev = guard.wait_ewma_us;
-            guard.wait_ewma_us = ewma_us(prev, &mut guard.wait_samples, pushed_at.elapsed());
+            let elapsed = pushed_at.elapsed();
+            if elapsed <= Duration::from_millis(200) {
+                let prev = guard.wait_ewma_us;
+                guard.wait_ewma_us = ewma_us(prev, &mut guard.wait_samples, elapsed);
+            }
         }
         Some(frame)
     }
@@ -454,6 +494,7 @@ pub enum ViewportAction {
     PullRemoteFile(String),
     UploadLocalFile(PathBuf),
     WindowFocused,
+    WindowMinimized(bool),
     RequestCursorShapeRefresh,
 }
 
@@ -1109,11 +1150,15 @@ impl GpuVideoState {
     }
 
     fn render_current(&mut self) {
+        if self.window.is_minimized().unwrap_or(false) {
+            return;
+        }
         let live_size = self.live_client_size();
-        if live_size.width > 0
-            && live_size.height > 0
-            && (live_size.width != self.surface_config.width
-                || live_size.height != self.surface_config.height)
+        if live_size.width == 0 || live_size.height == 0 {
+            return;
+        }
+        if live_size.width != self.surface_config.width
+            || live_size.height != self.surface_config.height
         {
             self.resize(live_size);
         }
@@ -1606,6 +1651,7 @@ struct ViewportApp {
     remote_cursor_visible: bool,
     local_cursor_hidden: bool,
     window_focused: bool,
+    window_minimized: bool,
     /// Bit per `MouseButtonKind` for presses that were forwarded to the Host.
     forwarded_buttons: u8,
     /// Keys `(scan_code, extended)` whose press was forwarded and not yet released.
@@ -1885,21 +1931,45 @@ impl ViewportApp {
                 }
             }
             C::SelectMonitor(idx) => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                self.refresh_cursor_over_ui(event_loop);
                 if let Some(tx) = &self.action_tx {
                     let _ = tx.send(ViewportAction::SelectMonitor(idx));
                 }
             }
             C::ToggleVdd => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                self.refresh_cursor_over_ui(event_loop);
                 if let Some(tx) = &self.action_tx {
                     let _ = tx.send(ViewportAction::ToggleVirtualDisplay);
                 }
             }
             C::SetVddRes(width, height) => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                self.refresh_cursor_over_ui(event_loop);
                 if let Some(tx) = &self.action_tx {
                     let _ = tx.send(ViewportAction::SetVddResolution { width, height });
                 }
             }
             C::SetVddDpi(dpi) => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                self.refresh_cursor_over_ui(event_loop);
                 if let Some(tx) = &self.action_tx {
                     let _ = tx.send(ViewportAction::SetVddDpi(dpi));
                 }
@@ -2074,13 +2144,14 @@ impl ViewportApp {
         else {
             return;
         };
-        if inside != self.cursor_in_video {
-            self.cursor_in_video = inside;
-            if inside {
+        self.cursor_in_video = inside;
+        if inside {
+            self.refresh_cursor_over_ui(event_loop);
+            if !self.cursor_over_ui {
                 self.apply_scaled_cursor(event_loop);
-            } else {
-                self.show_local_default_cursor();
             }
+        } else {
+            self.show_local_default_cursor();
         }
         if inside && (nx, ny) != self.last_norm_pos {
             self.last_norm_pos = (nx, ny);
@@ -2088,6 +2159,37 @@ impl ViewportApp {
                 .input_tx
                 .send(InputEvent::MouseMove { norm_x: nx, norm_y: ny });
         }
+    }
+
+    fn sync_minimized_state(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        force_min: Option<bool>,
+    ) -> bool {
+        let is_min = force_min.unwrap_or_else(|| {
+            self.gpu.as_ref().is_some_and(|g| {
+                g.window.is_minimized().unwrap_or(false) || {
+                    let sz = g.live_client_size();
+                    sz.width == 0 || sz.height == 0
+                }
+            })
+        });
+        if is_min != self.window_minimized {
+            self.window_minimized = is_min;
+            if let Some(q) = &self.latest_frame {
+                q.set_minimized(is_min);
+            }
+            if let Some(tx) = &self.action_tx {
+                let _ = tx.send(ViewportAction::WindowMinimized(is_min));
+            }
+            if !is_min {
+                self.sync_cursor_inside_video(event_loop);
+                if let Some(gpu) = &self.gpu {
+                    gpu.window.request_redraw();
+                }
+            }
+        }
+        is_min
     }
 }
 
@@ -2140,6 +2242,14 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 // (`WM_PAINT`), which has strictly lower Win32 message priority than `WM_INPUT`,
                 // `WM_KEYDOWN`, `WM_LBUTTONDOWN`, and `WM_MOUSEMOVE` — guaranteeing keyboard & mouse
                 // input always preempts 4K frame rendering with 0 ms UI queue lag!
+                if self.window_minimized {
+                    if let Some(q) = &self.latest_frame {
+                        while let Some(planes) = q.take_latest() {
+                            q.recycle(planes);
+                        }
+                    }
+                    return;
+                }
                 if let Some(gpu) = &self.gpu {
                     gpu.window.request_redraw();
                 }
@@ -2378,17 +2488,41 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 if let Some(tx) = &self.action_tx {
                     let _ = tx.send(ViewportAction::WindowFocused);
                 }
+                let _ = self.sync_minimized_state(event_loop, None);
                 self.sync_cursor_inside_video(event_loop);
             }
+            WindowEvent::Occluded(occluded) => {
+                let _ =
+                    self.sync_minimized_state(event_loop, if occluded { None } else { Some(false) });
+            }
             WindowEvent::Resized(new_size) => {
+                let is_zero = new_size.width == 0 || new_size.height == 0;
+                if self.sync_minimized_state(event_loop, if is_zero { Some(true) } else { None }) {
+                    return;
+                }
                 let effective_size = self
                     .gpu
                     .as_ref()
                     .map(|g| g.live_client_size())
                     .filter(|s| s.width > 0 && s.height > 0)
                     .unwrap_or(new_size);
+                if effective_size.width == 0 || effective_size.height == 0 {
+                    return;
+                }
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(effective_size);
+                }
+                let mut newest = None;
+                if let Some(q) = &self.latest_frame {
+                    while let Some(planes) = q.take_latest() {
+                        if let Some(stale) = newest.replace(planes) {
+                            q.recycle(stale);
+                        }
+                    }
+                }
+                if let Some(planes) = newest {
+                    self.present_decoded_frame(event_loop, planes);
+                } else if let Some(gpu) = &mut self.gpu {
                     gpu.render_current();
                 }
                 self.apply_scaled_cursor(event_loop);
@@ -2411,6 +2545,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                if self.sync_minimized_state(event_loop, None) {
+                    return;
+                }
                 // Drain to the single freshest decoded 4K frame (recycling any older intermediate
                 // frame without wasting PCIe upload bandwidth) and present once per WM_PAINT.
                 let mut newest = None;
@@ -2909,6 +3046,7 @@ pub fn run_viewport_blocking(
         remote_cursor_visible: true,
         local_cursor_hidden: false,
         window_focused: true,
+        window_minimized: false,
         forwarded_buttons: 0,
         held_keys: Vec::new(),
         modifiers: ModifiersState::empty(),
