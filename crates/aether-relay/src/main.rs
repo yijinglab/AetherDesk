@@ -87,6 +87,11 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -10);
+    }
+
     let args = Args::parse();
     let cfg = RelayServerConfig {
         http_bind: args.http_bind,

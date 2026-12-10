@@ -378,7 +378,7 @@ pub async fn serve_authenticated_peer(
         let stop_fp = Arc::new(AtomicBool::new(false));
         let stop_fp_task = stop_fp.clone();
         let handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
             let ctrl_token = crate::load_saved_relay_control_token();
             let mut unconfirmed_attempt: u32 = 0;
 

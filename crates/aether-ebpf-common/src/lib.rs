@@ -133,6 +133,40 @@ pub fn update_ipv4_csum_incremental(
     (!(sum as u16)).to_be()
 }
 
+/// Fast RFC 1624 incremental IPv4 checksum for relay forwarding where `old_daddr == new_saddr`
+/// (`server_ip_be`). Because IPv4 header checksum addition is commutative, `server_ip_be` is
+/// unchanged across the rewrite and cancels out completely; unchanged `ttl_proto` / `ver_tos`
+/// words are also skipped.
+#[inline(always)]
+pub fn update_ipv4_relay_csum(
+    old_check_be: u16,
+    old_saddr_be: u32,
+    new_daddr_be: u32,
+    old_ttl_proto: u16,
+    new_ttl_proto: u16,
+    old_ver_tos: u16,
+    new_ver_tos: u16,
+) -> u16 {
+    let old_saddr = u32::from_be(old_saddr_be);
+    let new_daddr = u32::from_be(new_daddr_be);
+
+    let mut sum = (!u16::from_be(old_check_be)) as u32;
+    sum += (!((old_saddr >> 16) as u16)) as u32;
+    sum += (!(old_saddr as u16)) as u32;
+    sum += (new_daddr >> 16) + (new_daddr & 0xFFFF);
+
+    if old_ttl_proto != new_ttl_proto {
+        sum += (!old_ttl_proto) as u32 + (new_ttl_proto as u32);
+    }
+    if old_ver_tos != new_ver_tos {
+        sum += (!old_ver_tos) as u32 + (new_ver_tos as u32);
+    }
+
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    sum = (sum & 0xFFFF) + (sum >> 16);
+    (!(sum as u16)).to_be()
+}
+
 // ---------------------------------------------------------------------------
 // Loop-free, eBPF Verifier-safe SipHash-2-4 (bit-for-bit identical to udp_relay)
 // ---------------------------------------------------------------------------
@@ -248,6 +282,44 @@ pub fn siphash24_header_and_prefix(
     v0 ^ v1 ^ v2 ^ v3
 }
 
+/// Zero-copy SipHash-2-4 fast path for packets with `>= 16` payload bytes (100% of encrypted
+/// AetherDesk datagrams), consuming the two leading payload words directly as little-endian
+/// `u64`s without staging a 16-byte stack copy in eBPF.
+#[inline(always)]
+pub fn siphash24_16b_fast(
+    k0: u64,
+    k1: u64,
+    session_id: u64,
+    seq: u64,
+    m2_le: u64,
+    m3_le: u64,
+) -> u64 {
+    let mut v0 = 0x736f_6d65_7073_6575u64 ^ k0;
+    let mut v1 = 0x646f_7261_6e64_6f6du64 ^ k1;
+    let mut v2 = 0x6c79_6765_6e65_7261u64 ^ k0;
+    let mut v3 = 0x7465_6462_7974_6573u64 ^ k1;
+
+    let m0 = u64::from_le_bytes(session_id.to_be_bytes());
+    sip_compress(&mut v0, &mut v1, &mut v2, &mut v3, m0);
+
+    let m1 = u64::from_le_bytes(seq.to_be_bytes());
+    sip_compress(&mut v0, &mut v1, &mut v2, &mut v3, m1);
+
+    sip_compress(&mut v0, &mut v1, &mut v2, &mut v3, m2_le);
+    sip_compress(&mut v0, &mut v1, &mut v2, &mut v3, m3_le);
+
+    let b = ((16usize + MAC_PAYLOAD_PREFIX_LEN) as u64) << 56;
+    sip_compress(&mut v0, &mut v1, &mut v2, &mut v3, b);
+
+    v2 ^= 0xff;
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+
+    v0 ^ v1 ^ v2 ^ v3
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,5 +370,58 @@ mod tests {
         hdr[16..20].copy_from_slice(&[198, 51, 100, 77]);
         let expected = full_ipv4_checksum(&hdr);
         assert_eq!(inc, expected);
+    }
+
+    #[test]
+    fn fast_relay_csum_matches_full_recompute_across_tos_ttl_and_zero_cases() {
+        let cases: &[(u8, u8, [u8; 4], [u8; 4], [u8; 4])] = &[
+            (0x00, 57, [203, 0, 113, 42], [47, 107, 85, 52], [198, 51, 100, 77]),
+            (0xB8, 64, [42, 48, 43, 55], [47, 107, 85, 52], [36, 157, 231, 112]),
+            (0xB8, 52, [10, 0, 0, 1], [172, 17, 21, 79], [10, 0, 0, 1]),
+            (0x00, 64, [255, 255, 255, 254], [47, 107, 85, 52], [0, 0, 0, 1]),
+        ];
+        for &(tos, ttl, src, srv, dst) in cases {
+            let mut hdr = [
+                0x45, tos, 0x05, 0xdc, 0x12, 0x34, 0x40, 0x00, ttl, 17, 0x00, 0x00,
+                src[0], src[1], src[2], src[3],
+                srv[0], srv[1], srv[2], srv[3],
+            ];
+            let old_check = full_ipv4_checksum(&hdr);
+            hdr[10..12].copy_from_slice(&old_check.to_ne_bytes());
+
+            let fast = update_ipv4_relay_csum(
+                old_check,
+                u32::from_ne_bytes(src),
+                u32::from_ne_bytes(dst),
+                u16::from_be_bytes([ttl, 17]),
+                u16::from_be_bytes([64, 17]),
+                u16::from_be_bytes([0x45, tos]),
+                u16::from_be_bytes([0x45, 0xB8]),
+            );
+
+            hdr[1] = 0xB8;
+            hdr[8] = 64;
+            hdr[12..16].copy_from_slice(&srv);
+            hdr[16..20].copy_from_slice(&dst);
+            let expected = full_ipv4_checksum(&hdr);
+            assert_eq!(fast, expected);
+        }
+    }
+
+    #[test]
+    fn siphash24_16b_fast_matches_generic_prefix() {
+        let k0 = 0x0706_0504_0302_0100u64;
+        let k1 = 0x0f0e_0d0c_0b0a_0908u64;
+        let sid = 0x1122_3344_5566_7788u64;
+        let seq = 0x99aa_bbcc_ddee_ff01u64;
+        let prefix: [u8; 16] = [
+            0xde, 0xad, 0xbe, 0xef, 0x10, 0x20, 0x30, 0x40,
+            0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
+        ];
+        let m2_le = u64::from_le_bytes(prefix[0..8].try_into().unwrap());
+        let m3_le = u64::from_le_bytes(prefix[8..16].try_into().unwrap());
+        let fast = siphash24_16b_fast(k0, k1, sid, seq, m2_le, m3_le);
+        let generic = siphash24_header_and_prefix(k0, k1, sid, seq, &prefix, 16);
+        assert_eq!(fast, generic);
     }
 }

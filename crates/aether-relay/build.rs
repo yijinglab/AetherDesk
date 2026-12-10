@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../../Cargo.toml");
     println!("cargo:rerun-if-env-changed=AETHER_EBPF_OBJ");
     println!("cargo:rerun-if-changed=../aether-ebpf/src/main.rs");
     println!("cargo:rerun-if-changed=../aether-ebpf/Cargo.toml");

@@ -736,15 +736,34 @@ mod linux_io {
                     (&tos as *const libc::c_int).cast(),
                     std::mem::size_of::<libc::c_int>() as libc::socklen_t,
                 );
+                if matches!(addr, SocketAddr::V6(_)) {
+                    const IPV6_TCLASS_OPT: libc::c_int = 67;
+                    let _ = libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_IPV6,
+                        IPV6_TCLASS_OPT,
+                        (&tos as *const libc::c_int).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                }
             }
-            // Enable 50 us Linux NAPI busy-poll when permitted to cut soft-IRQ wakeup jitter
-            // (silently ignored on kernels/containers without CAP_NET_ADMIN).
+            // Enable 50 us Linux NAPI busy-poll + 64-pkt budget when permitted to cut soft-IRQ
+            // wakeup jitter (silently ignored on kernels/containers without CAP_NET_ADMIN).
             let busy_poll_us: libc::c_int = 50;
             let _ = libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,
                 libc::SO_BUSY_POLL,
                 (&busy_poll_us as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            const SO_BUSY_POLL_BUDGET_OPT: libc::c_int = 70;
+            let busy_budget: libc::c_int = 64;
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                SO_BUSY_POLL_BUDGET_OPT,
+                (&busy_budget as *const libc::c_int).cast(),
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
 
@@ -833,6 +852,9 @@ mod linux_io {
         core_idx: usize,
     ) {
         pin_current_thread_to_core(core_idx);
+        unsafe {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, -10);
+        }
         let fd = sock.as_raw_fd();
 
         // Pre-allocated slab: zero heap allocations in the hot loop.
@@ -851,29 +873,31 @@ mod linux_io {
         let mut tx_iovs: [libc::iovec; BATCH_SIZE] = unsafe { std::mem::zeroed() };
         let mut tx_msgs: [libc::mmsghdr; BATCH_SIZE] = unsafe { std::mem::zeroed() };
 
+        // Initialize static RX descriptors once outside the hot loop so idle recvmmsg timeouts
+        // (when XDP handles 100% of IPv4 traffic in kernel) perform zero memory writes on CPU 0.
+        for i in 0..BATCH_SIZE {
+            rx_iovs[i].iov_base = bufs[i].as_mut_ptr().cast();
+            rx_iovs[i].iov_len = MAX_UDP_PACKET_LEN;
+            rx_msgs[i].msg_hdr.msg_name =
+                (&mut rx_addrs[i] as *mut libc::sockaddr_storage).cast();
+            rx_msgs[i].msg_hdr.msg_namelen =
+                std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            rx_msgs[i].msg_hdr.msg_iov = &mut rx_iovs[i];
+            rx_msgs[i].msg_hdr.msg_iovlen = 1;
+            rx_msgs[i].msg_hdr.msg_control = std::ptr::null_mut();
+            rx_msgs[i].msg_hdr.msg_controllen = 0;
+            rx_msgs[i].msg_hdr.msg_flags = 0;
+            rx_msgs[i].msg_len = 0;
+        }
+
         let mut timeout = MaybeUninit::<libc::timespec>::zeroed();
         let timeout_ptr = timeout.as_mut_ptr();
         unsafe {
             (*timeout_ptr).tv_sec = 0;
-            (*timeout_ptr).tv_nsec = 200_000_000; // 200 ms poll wake for graceful shutdown
+            (*timeout_ptr).tv_nsec = 250_000_000; // 250 ms poll wake for graceful shutdown
         }
 
         while !stop.load(Ordering::Relaxed) {
-            for i in 0..BATCH_SIZE {
-                rx_iovs[i].iov_base = bufs[i].as_mut_ptr().cast();
-                rx_iovs[i].iov_len = MAX_UDP_PACKET_LEN;
-                rx_msgs[i].msg_hdr.msg_name =
-                    (&mut rx_addrs[i] as *mut libc::sockaddr_storage).cast();
-                rx_msgs[i].msg_hdr.msg_namelen =
-                    std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-                rx_msgs[i].msg_hdr.msg_iov = &mut rx_iovs[i];
-                rx_msgs[i].msg_hdr.msg_iovlen = 1;
-                rx_msgs[i].msg_hdr.msg_control = std::ptr::null_mut();
-                rx_msgs[i].msg_hdr.msg_controllen = 0;
-                rx_msgs[i].msg_hdr.msg_flags = 0;
-                rx_msgs[i].msg_len = 0;
-            }
-
             let mut ts = unsafe { *timeout_ptr };
             let n = unsafe {
                 libc::recvmmsg(
@@ -888,8 +912,9 @@ mod linux_io {
                 continue;
             }
 
+            let count = (n as usize).min(BATCH_SIZE);
             let mut tx_count = 0usize;
-            for i in 0..(n as usize) {
+            for i in 0..count {
                 let len = (rx_msgs[i].msg_len as usize).min(MAX_UDP_PACKET_LEN);
                 let Some(src_addr) = (unsafe { read_sockaddr(&rx_addrs[i]) }) else {
                     continue;
@@ -927,6 +952,15 @@ mod linux_io {
                     }
                     sent += rc as usize;
                 }
+            }
+
+            // Reset only the kernel-mutated fields of the slots that received packets.
+            let reset_count = (count + 1).min(BATCH_SIZE);
+            for slot in &mut rx_msgs[..reset_count] {
+                slot.msg_hdr.msg_namelen =
+                    std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                slot.msg_hdr.msg_flags = 0;
+                slot.msg_len = 0;
             }
         }
     }

@@ -18,6 +18,7 @@ services:
       - NET_ADMIN
       - PERFMON
       - SYS_RESOURCE
+      - SYS_NICE
     volumes:
       - /sys/kernel/btf/vmlinux:/sys/kernel/btf/vmlinux:ro
     environment:

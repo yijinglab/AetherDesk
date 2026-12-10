@@ -14,6 +14,11 @@ mod linux_sock {
     const SO_SNDBUF: c_int = 7;
     const SO_RCVBUF: c_int = 8;
     const SO_KEEPALIVE: c_int = 9;
+    const SO_BUSY_POLL: c_int = 46;
+
+    const IPPROTO_IP: c_int = 0;
+    const IP_TOS: c_int = 1;
+    const DSCP_EF_TOS: c_int = 0xB8;
 
     const IPPROTO_TCP: c_int = 6;
     const TCP_KEEPIDLE: c_int = 4;
@@ -59,6 +64,8 @@ mod linux_sock {
         set_int_opt(fd, IPPROTO_TCP, TCP_KEEPINTVL, 5);
         set_int_opt(fd, IPPROTO_TCP, TCP_KEEPCNT, 3);
         set_int_opt(fd, IPPROTO_TCP, TCP_QUICKACK, 1);
+        set_int_opt(fd, IPPROTO_IP, IP_TOS, DSCP_EF_TOS);
+        set_int_opt(fd, SOL_SOCKET, SO_BUSY_POLL, 50);
 
         if tcp_notsent_lowat > 0 {
             let lowat = tcp_notsent_lowat.min(i32::MAX as u32) as c_int;

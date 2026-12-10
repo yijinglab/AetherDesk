@@ -843,7 +843,7 @@ async fn handle_connection(
                             )
                         };
                     let body = format!(
-                        "{{\"status\":\"ok\",\"mode\":\"zero-copy-passthrough\",\"active_clients\":{},\"packets_forwarded\":{},\"bytes_forwarded\":{},\"packets_dropped\":{},\"qad_connections\":{},\"qad_port\":{},\"qad_cert_blake3\":{},\"udp_relay_port\":{},\"udp_workers\":{},\"udp_active_sessions\":{},\"udp_packets_forwarded\":{},\"udp_bytes_forwarded\":{},\"udp_dropped_auth\":{},\"udp_dropped_replay\":{},\"udp_dropped_ratelimit\":{},\"xdp_mode\":{},\"xdp_iface\":{},\"xdp_packets_forwarded\":{},\"xdp_bytes_forwarded\":{}}}",
+                        "{{\"status\":\"ok\",\"mode\":\"zero-copy-passthrough\",\"active_clients\":{},\"packets_forwarded\":{},\"bytes_forwarded\":{},\"packets_dropped\":{},\"qad_connections\":{},\"qad_port\":{},\"qad_cert_blake3\":{},\"udp_relay_port\":{},\"udp_workers\":{},\"udp_active_sessions\":{},\"udp_packets_forwarded\":{},\"udp_bytes_forwarded\":{},\"udp_dropped_auth\":{},\"udp_dropped_replay\":{},\"udp_dropped_ratelimit\":{},\"xdp_mode\":{},\"xdp_iface\":{},\"xdp_packets_forwarded\":{},\"xdp_bytes_forwarded\":{},\"version\":\"{}\",\"xdp_dropped_no_peer\":{},\"xdp_dropped_expired\":{}}}",
                         shared.stats.active_clients.load(Ordering::Relaxed),
                         shared.stats.packets_forwarded.load(Ordering::Relaxed),
                         shared.stats.bytes_forwarded.load(Ordering::Relaxed),
@@ -863,6 +863,9 @@ async fn handle_connection(
                         xdp_iface_json,
                         xdp_totals.packets_forwarded,
                         xdp_totals.bytes_forwarded,
+                        env!("CARGO_PKG_VERSION"),
+                        xdp_totals.dropped_no_peer,
+                        xdp_totals.dropped_expired,
                     );
                     let len_str = body.len().to_string();
                     ws::write_http_response(

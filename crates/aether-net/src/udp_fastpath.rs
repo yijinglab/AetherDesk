@@ -315,10 +315,14 @@ pub async fn allocate_udp_relay_session(
 
     let parsed = Url::parse(relay_http_url)?;
     let host = parsed.host_str().context("relay URL missing host")?;
-    let relay_udp_addr: SocketAddr = tokio::net::lookup_host((host, udp_port))
-        .await?
-        .next()
-        .context("failed to resolve relay UDP host")?;
+    let relay_udp_addr: SocketAddr = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        SocketAddr::new(ip, udp_port)
+    } else {
+        tokio::net::lookup_host((host, udp_port))
+            .await?
+            .next()
+            .context("failed to resolve relay UDP host")?
+    };
 
     Ok(AllocatedUdpSession {
         relay_http_base: relay_http_url.to_string(),
@@ -403,15 +407,21 @@ impl UdpFastPath {
         let std_sock = std::net::UdpSocket::bind(bind_addr)?;
         std_sock.set_nonblocking(true)?;
 
-        // Raise OS UDP send/recv socket buffers from Windows default 64 KiB to 8 MiB so
-        // 250-300 KB 4K IDR bursts never overflow local NIC queues (`WouldBlock` / tail drop).
+        // Raise OS UDP send/recv socket buffers to 8 MiB (avoid 4K IDR bursts overflowing NIC
+        // queues), mark DSCP EF (0xB8) for WMM/QoS priority, and disable Windows SIO_UDP_CONNRESET
+        // so transient ICMP Port Unreachable during relay restarts never kills `recv_datagram()`.
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawSocket;
             let raw = std_sock.as_raw_socket() as usize;
             let buf_bytes: i32 = 8 * 1024 * 1024;
+            let dscp_ef: i32 = 0xB8;
+            let conn_reset: i32 = 0;
+            let mut bytes_returned: u32 = 0;
+            const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
             unsafe {
                 // SOL_SOCKET = 0xFFFF, SO_SNDBUF = 0x1001, SO_RCVBUF = 0x1002
+                // IPPROTO_IP = 0, IP_TOS = 3 (Winsock2)
                 #[link(name = "ws2_32")]
                 extern "system" {
                     fn setsockopt(
@@ -421,9 +431,55 @@ impl UdpFastPath {
                         optval: *const u8,
                         optlen: i32,
                     ) -> i32;
+                    fn WSAIoctl(
+                        s: usize,
+                        io_control_code: u32,
+                        in_buf: *const u8,
+                        in_len: u32,
+                        out_buf: *mut u8,
+                        out_len: u32,
+                        bytes_returned: *mut u32,
+                        overlapped: *mut u8,
+                        completion_routine: *mut u8,
+                    ) -> i32;
                 }
                 let _ = setsockopt(raw, 0xFFFF, 0x1001, (&buf_bytes as *const i32).cast(), 4);
                 let _ = setsockopt(raw, 0xFFFF, 0x1002, (&buf_bytes as *const i32).cast(), 4);
+                let _ = setsockopt(raw, 0, 3, (&dscp_ef as *const i32).cast(), 4);
+                let _ = WSAIoctl(
+                    raw,
+                    SIO_UDP_CONNRESET,
+                    (&conn_reset as *const i32).cast(),
+                    4,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut bytes_returned,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let raw = std_sock.as_raw_fd();
+            let buf_bytes: i32 = 8 * 1024 * 1024;
+            let dscp_ef: i32 = 0xB8;
+            unsafe {
+                extern "C" {
+                    fn setsockopt(
+                        sockfd: i32,
+                        level: i32,
+                        optname: i32,
+                        optval: *const u8,
+                        optlen: u32,
+                    ) -> i32;
+                }
+                // SOL_SOCKET = 1, SO_SNDBUF = 7, SO_RCVBUF = 8, IPPROTO_IP = 0, IP_TOS = 1
+                let _ = setsockopt(raw, 1, 7, (&buf_bytes as *const i32).cast(), 4);
+                let _ = setsockopt(raw, 1, 8, (&buf_bytes as *const i32).cast(), 4);
+                let _ = setsockopt(raw, 0, 1, (&dscp_ef as *const i32).cast(), 4);
             }
         }
 
@@ -444,8 +500,22 @@ impl UdpFastPath {
             epoch: Instant::now(),
             last_peer_rx_ms: AtomicU64::new(0),
         });
-        // Fire initial authenticated punch packet so the relay learns our NAT address immediately.
+        // Fire initial authenticated punch packet so the relay learns our NAT address immediately,
+        // followed by a short Weak-guarded startup micro-burst (+15/+45/+110 ms) so both peers
+        // activate bidirectional XDP forwarding within 1 RTT instead of waiting 400 ms.
         let _ = fp.send_punch();
+        let weak_fp = Arc::downgrade(&fp);
+        tokio::spawn(async move {
+            for delay_ms in [15u64, 45, 110] {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let Some(up) = weak_fp.upgrade() else {
+                    break;
+                };
+                if up.is_ready() || !up.send_punch() {
+                    break;
+                }
+            }
+        });
         Ok(fp)
     }
 
@@ -522,7 +592,18 @@ impl UdpFastPath {
     pub async fn recv_datagram(&self) -> anyhow::Result<Bytes> {
         let mut buf = [0u8; 2048];
         loop {
-            let len = self.socket.recv(&mut buf).await?;
+            let len = match self.socket.recv(&mut buf).await {
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             if len < UDP_RELAY_HEADER_LEN + E2EE_TAG_LEN {
                 continue;
             }
@@ -541,9 +622,11 @@ impl UdpFastPath {
             };
             let now_ms = self.epoch.elapsed().as_millis() as u64;
             self.last_peer_rx_ms.store(now_ms, Ordering::Relaxed);
-            if !self.ready.load(Ordering::Relaxed) {
-                self.ready.store(true, Ordering::Release);
+            if !self.ready.swap(true, Ordering::AcqRel) {
                 self.ever_ready.store(true, Ordering::Release);
+                // Echo one immediate confirmation punch so the remote peer transitions to
+                // `ready = true` within 1 RTT instead of waiting for our next 400 ms tick.
+                let _ = self.send_punch();
             }
             if pt_len == 1 && buf[UDP_RELAY_HEADER_LEN] == INTERNAL_PUNCH_TAG {
                 continue;
