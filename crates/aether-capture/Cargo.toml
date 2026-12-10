@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aether-proto = { path = "../aether-proto" }
 bytes.workspace = true
 blake3.workspace = true
 tracing.workspace = true

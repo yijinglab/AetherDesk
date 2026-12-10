@@ -1321,6 +1321,12 @@ impl AetherNode {
         self.endpoint.network_change().await;
     }
 
+    /// Cleanly closes the underlying `iroh` QUIC endpoint and stops background lease heartbeats
+    /// (used when the interactive GUI hands host ownership over to the SYSTEM `AetherDeskSvc`).
+    pub async fn shutdown(&self) {
+        self.endpoint.close().await;
+    }
+
     async fn bind_internal(
         identity: Arc<DeviceIdentity>,
         signal_server_url: Option<String>,
@@ -1607,6 +1613,9 @@ impl AetherNode {
             let mut retry_not_before = Instant::now();
             loop {
                 tick.tick().await;
+                if node.endpoint.is_closed() {
+                    break;
+                }
                 if Instant::now() < retry_not_before {
                     continue;
                 }

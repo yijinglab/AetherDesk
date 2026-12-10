@@ -53,10 +53,15 @@ mod win32_viewport {
     const BI_BITFIELDS: u32 = 3;
     const DIB_RGB_COLORS: u32 = 0;
     const LCS_SRGB: u32 = 0x7352_4742;
-    const IDC_ARROW_ID: usize = 32512;
     const VIEWPORT_SUBCLASS_ID: usize = 0xAE74_E101;
+    const HKEY_CURRENT_USER: isize = (0x8000_0001u32 as i32) as isize;
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const REG_DWORD: u32 = 4;
+    const SPI_GETMOUSETRAILS: u32 = 0x005E;
 
-    const CURSOR_MODE_DEFAULT: u8 = 0;
+    const CURSOR_MODE_NATIVE: u8 = 0;
     const CURSOR_MODE_HIDDEN: u8 = 1;
     const CURSOR_MODE_CUSTOM: u8 = 2;
 
@@ -198,7 +203,33 @@ mod win32_viewport {
         fn CreateIconIndirect(piconinfo: *const WinIconInfo) -> isize;
         fn DestroyIcon(h_icon: isize) -> i32;
         fn SetCursor(h_cursor: isize) -> isize;
-        fn LoadCursorW(h_instance: isize, lp_cursor_name: usize) -> isize;
+        fn SystemParametersInfoW(
+            ui_action: u32,
+            ui_param: u32,
+            pv_param: *mut c_void,
+            f_win_ini: u32,
+        ) -> i32;
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            h_key: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            h_key: isize,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(h_key: isize) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -271,14 +302,13 @@ mod win32_viewport {
                     let h = state.hcursor.load(Ordering::Acquire);
                     if h != 0 {
                         let _ = SetCursor(h);
-                    } else {
-                        let _ = SetCursor(LoadCursorW(0, IDC_ARROW_ID));
+                        return 1;
                     }
-                    return 1;
                 }
                 _ => {
-                    let _ = SetCursor(LoadCursorW(0, IDC_ARROW_ID));
-                    return 1;
+                    // `CURSOR_MODE_NATIVE`: fall through to `DefSubclassProc` so `winit`'s native
+                    // Win32 `WM_SETCURSOR` handler drives `CursorIcon` (`IDC_*`), preserving user
+                    // custom cursor themes, Win11 Accessibility pointers, and third-party hooks.
                 }
             }
         }
@@ -430,7 +460,181 @@ mod win32_viewport {
         }
     }
 
-    pub fn set_client_cursor_default(window: &Window) {
+    fn wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn reg_query_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
+        let sub_w = wide_null(subkey);
+        let val_w = wide_null(value_name);
+        let mut hkey: isize = 0;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0
+            || hkey == 0
+        {
+            return None;
+        }
+        let mut reg_type: u32 = 0;
+        let mut data: u32 = 0;
+        let mut data_len: u32 = std::mem::size_of::<u32>() as u32;
+        let status = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            (&mut data as *mut u32).cast::<u8>(),
+            &mut data_len,
+        );
+        let _ = RegCloseKey(hkey);
+        if status == 0 && reg_type == REG_DWORD && data_len >= 4 {
+            Some(data)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn reg_query_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
+        let sub_w = wide_null(subkey);
+        let val_w = wide_null(value_name);
+        let mut hkey: isize = 0;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0
+            || hkey == 0
+        {
+            return None;
+        }
+        let mut reg_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        let status = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut byte_len,
+        );
+        if status != 0
+            || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
+            || byte_len == 0
+            || byte_len > 4096
+        {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u8; byte_len as usize];
+        let status2 = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr(),
+            &mut byte_len,
+        );
+        let _ = RegCloseKey(hkey);
+        if status2 != 0 {
+            return None;
+        }
+        let u16s: Vec<u16> = buf[..byte_len as usize]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+        Some(String::from_utf16_lossy(&u16s[..end]).trim().to_string())
+    }
+
+    /// Detects whether the local Windows Viewer PC has a customized mouse pointer style active
+    /// (Windows 10/11 Accessibility colored/inverted/enlarged pointers, custom `.cur`/`.ani`
+    /// Control Panel cursor themes, pointer trails, or third-party cursor tools like CursorFX or
+    /// YoloMouse). When `true`, dynamic `CreateIconIndirect` handles can vanish on WDDM/hooked
+    /// compositors, so the Viewer stays strictly on native OS `CursorIcon` handles.
+    pub fn viewer_uses_custom_cursor_style() -> bool {
+        if let Ok(env_val) = std::env::var("AETHER_NATIVE_CURSOR") {
+            let v = env_val.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "1" | "true" | "yes") {
+                return true;
+            }
+            if matches!(v.as_str(), "0" | "false" | "no") {
+                return false;
+            }
+        }
+        unsafe {
+            // 1. Windows 10/11 Settings -> Accessibility -> Mouse pointer style / size
+            if reg_query_hkcu_dword("Software\\Microsoft\\Accessibility", "CursorType")
+                .is_some_and(|t| t > 0)
+            {
+                return true;
+            }
+            if reg_query_hkcu_dword("Software\\Microsoft\\Accessibility", "CursorSize")
+                .is_some_and(|sz| sz > 1)
+            {
+                return true;
+            }
+
+            // 2. Control Panel -> Mouse -> Pointers custom scheme / `.cur` / `.ani` / base size
+            if reg_query_hkcu_dword("Control Panel\\Cursors", "CursorBaseSize")
+                .is_some_and(|sz| sz > 32)
+            {
+                return true;
+            }
+            if reg_query_hkcu_dword("Control Panel\\Cursors", "Scheme Source")
+                .is_some_and(|src| src == 1)
+            {
+                return true;
+            }
+            if let Some(scheme) = reg_query_hkcu_string("Control Panel\\Cursors", "") {
+                if !scheme.is_empty() {
+                    let lower = scheme.to_ascii_lowercase();
+                    let is_builtin_default = lower == "windows default"
+                        || lower == "windows aero"
+                        || scheme == "Windows 默认"
+                        || scheme == "Windows 标准";
+                    if !is_builtin_default {
+                        return true;
+                    }
+                }
+            }
+            if let Some(arrow) = reg_query_hkcu_string("Control Panel\\Cursors", "Arrow") {
+                if !arrow.is_empty() {
+                    let fname = arrow
+                        .rsplit(['\\', '/'])
+                        .next()
+                        .unwrap_or(arrow.as_str())
+                        .to_ascii_lowercase();
+                    if fname != "aero_arrow.cur" {
+                        return true;
+                    }
+                }
+            }
+
+            // 3. Pointer trails (`SPI_GETMOUSETRAILS > 1`)
+            let mut trails: u32 = 0;
+            if SystemParametersInfoW(
+                SPI_GETMOUSETRAILS,
+                0,
+                (&mut trails as *mut u32).cast::<c_void>(),
+                0,
+            ) != 0
+                && trails > 1
+            {
+                return true;
+            }
+
+            // 4. Third-party cursor overlay tools (CursorFX / YoloMouse)
+            for cls in ["CursorFX", "YoloMouse", "StardockCursorFX"] {
+                let w = wide_null(cls);
+                if FindWindowW(w.as_ptr(), std::ptr::null()) != 0 {
+                    return true;
+                }
+            }
+            for dll in ["CursorFX.dll", "YoloMouse64.dll", "YoloMouse.dll"] {
+                let w = wide_null(dll);
+                if GetModuleHandleW(w.as_ptr()) != 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn set_client_cursor_native(window: &Window) {
         if let Some(hwnd) = window_hwnd(window) {
             if let Some(st) = window_cursor_map()
                 .lock()
@@ -439,12 +643,7 @@ mod win32_viewport {
                 .cloned()
             {
                 st.hcursor.store(0, Ordering::Release);
-                st.mode.store(CURSOR_MODE_DEFAULT, Ordering::Release);
-            }
-            if query_client_cursor_pos(window).is_some() {
-                unsafe {
-                    let _ = SetCursor(LoadCursorW(0, IDC_ARROW_ID));
-                }
+                st.mode.store(CURSOR_MODE_NATIVE, Ordering::Release);
             }
         }
     }
@@ -477,7 +676,7 @@ mod win32_viewport {
             unsafe {
                 let _ = ImmAssociateContext(hwnd, 0);
                 let state = Arc::new(Win32WindowCursorState {
-                    mode: AtomicU8::new(CURSOR_MODE_DEFAULT),
+                    mode: AtomicU8::new(CURSOR_MODE_NATIVE),
                     hcursor: AtomicIsize::new(0),
                 });
                 let raw_ref = Arc::into_raw(state.clone()) as usize;
@@ -2020,6 +2219,8 @@ struct ViewportApp {
     active_win32_cursor: Option<win32_viewport::Win32CustomCursor>,
     hw_cursor_order: std::collections::VecDeque<([u8; 32], u16, u16)>,
     last_applied_cursor_key: Option<([u8; 32], u16, u16)>,
+    last_applied_native_icon: Option<CursorIcon>,
+    prefer_native_system_cursor: bool,
     last_cursor_refresh_req_at: Option<Instant>,
     /// Whether the local pointer is over the remote picture (not the letterbox bars or outside).
     cursor_in_video: bool,
@@ -2039,6 +2240,26 @@ struct ViewportApp {
     relative_mouse: bool,
     /// Late-bound UI-thread fast path for absolute mouse moves (see [`FastMoveSlot`]).
     fast_move: FastMoveSlot,
+}
+
+fn system_cursor_kind_to_winit(kind: aether_proto::SystemCursorKind) -> CursorIcon {
+    use aether_proto::SystemCursorKind as K;
+    match kind {
+        K::Default => CursorIcon::Default,
+        K::Text => CursorIcon::Text,
+        K::Pointer => CursorIcon::Pointer,
+        K::Wait => CursorIcon::Wait,
+        K::Progress => CursorIcon::Progress,
+        K::Crosshair => CursorIcon::Crosshair,
+        K::NsResize => CursorIcon::NsResize,
+        K::EwResize => CursorIcon::EwResize,
+        K::NwseResize => CursorIcon::NwseResize,
+        K::NeswResize => CursorIcon::NeswResize,
+        K::Move => CursorIcon::Move,
+        K::NotAllowed => CursorIcon::NotAllowed,
+        K::Help => CursorIcon::Help,
+        K::UpArrow => CursorIcon::NResize,
+    }
 }
 
 fn button_bit(kind: MouseButtonKind) -> u8 {
@@ -2070,9 +2291,9 @@ impl ViewportApp {
                 ));
             } else {
                 let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
-                window.set_cursor_visible(true);
                 #[cfg(target_os = "windows")]
-                win32_viewport::set_client_cursor_default(window);
+                win32_viewport::set_client_cursor_native(window);
+                window.set_cursor_visible(true);
             }
         }
         #[cfg(target_os = "windows")]
@@ -2081,9 +2302,11 @@ impl ViewportApp {
         }
         if enabled {
             self.local_cursor_hidden = true;
+            self.last_applied_native_icon = None;
         } else {
             self.local_cursor_hidden = false;
             self.last_applied_cursor_key = None;
+            self.last_applied_native_icon = None;
             self.apply_scaled_cursor(event_loop);
         }
     }
@@ -2173,19 +2396,40 @@ impl ViewportApp {
         }
     }
 
-    fn show_local_default_cursor(&mut self) {
+    fn apply_native_cursor_icon(&mut self, icon: CursorIcon) {
         self.last_applied_cursor_key = None;
-        if let Some(gpu) = &self.gpu {
-            gpu.window.set_cursor_visible(true);
-            gpu.window.set_cursor(CursorIcon::Default);
+        let leaving_custom = {
             #[cfg(target_os = "windows")]
-            win32_viewport::set_client_cursor_default(&gpu.window);
+            {
+                self.active_win32_cursor.is_some()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                false
+            }
+        };
+        let need_apply =
+            self.local_cursor_hidden || leaving_custom || self.last_applied_native_icon != Some(icon);
+        if let Some(gpu) = &self.gpu {
+            #[cfg(target_os = "windows")]
+            win32_viewport::set_client_cursor_native(&gpu.window);
+            if self.local_cursor_hidden || need_apply {
+                gpu.window.set_cursor_visible(true);
+            }
+            if need_apply {
+                gpu.window.set_cursor(icon);
+            }
         }
         #[cfg(target_os = "windows")]
         {
             self.active_win32_cursor = None;
         }
         self.local_cursor_hidden = false;
+        self.last_applied_native_icon = Some(icon);
+    }
+
+    fn show_local_default_cursor(&mut self) {
+        self.apply_native_cursor_icon(CursorIcon::Default);
     }
 
     fn refresh_cursor_over_ui(&mut self, event_loop: &ActiveEventLoop) {
@@ -2228,14 +2472,35 @@ impl ViewportApp {
             }
             self.local_cursor_hidden = true;
             self.last_applied_cursor_key = None;
+            self.last_applied_native_icon = None;
             return;
         }
+        let Some(shape_hash) = self.cached_cursor.as_ref().map(|(h, _)| *h) else {
+            self.show_local_default_cursor();
+            return;
+        };
+        // Standard Windows system cursor roles (`IDC_ARROW`, `IDC_IBEAM`, `IDC_HAND`, `IDC_WAIT`,
+        // `IDC_SIZE*`, etc.) always use native OS `CursorIcon` handles so Windows renders the
+        // Viewer's custom cursor theme / Accessibility pointer / `.ani` animation at 0 ms latency
+        // and never turns invisible on custom-cursor Viewers (matches RDP/Citrix/Parsec/v0.2.90).
+        if let Some(sys_kind) = aether_proto::decode_system_cursor_kind(&shape_hash) {
+            self.apply_native_cursor_icon(system_cursor_kind_to_winit(sys_kind));
+            return;
+        }
+        // When the Viewer PC uses a custom mouse pointer style, never call `CreateIconIndirect`
+        // even for non-standard remote cursors or pre-v0.2.103 Hosts.
+        if self.prefer_native_system_cursor {
+            self.apply_native_cursor_icon(CursorIcon::Default);
+            return;
+        }
+        let Some(gpu) = &self.gpu else {
+            return;
+        };
         if self.local_cursor_hidden {
             gpu.window.set_cursor_visible(true);
             self.local_cursor_hidden = false;
         }
         let Some((shape_hash, cur)) = &self.cached_cursor else {
-            self.show_local_default_cursor();
             return;
         };
         let host_h = if self.initial_h >= 2 {
@@ -2249,6 +2514,7 @@ impl ViewportApp {
         if self.last_applied_cursor_key == Some(key) {
             return;
         }
+        self.last_applied_native_icon = None;
         #[cfg(target_os = "windows")]
         {
             let _ = event_loop;
@@ -2933,6 +3199,8 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 self.window_focused = true;
                 #[cfg(target_os = "windows")]
                 {
+                    self.prefer_native_system_cursor =
+                        win32_viewport::viewer_uses_custom_cursor_style();
                     if let Some(gpu) = &self.gpu {
                         win_ll_hook::start_for_window(&gpu.window, &self.input_tx);
                     }
@@ -3498,6 +3766,17 @@ pub fn run_viewport_blocking(
         active_win32_cursor: None,
         hw_cursor_order: std::collections::VecDeque::new(),
         last_applied_cursor_key: None,
+        last_applied_native_icon: None,
+        prefer_native_system_cursor: {
+            #[cfg(target_os = "windows")]
+            {
+                win32_viewport::viewer_uses_custom_cursor_style()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                false
+            }
+        },
         last_cursor_refresh_req_at: None,
         cursor_in_video: false,
         cursor_over_ui: false,

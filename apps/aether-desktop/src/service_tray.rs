@@ -4,24 +4,26 @@
 #[cfg(target_os = "windows")]
 mod win_impl {
     use std::ffi::c_void;
+    use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows::core::{w, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::Security::{
-        DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TokenPrimary, TokenSessionId,
-        TOKEN_ALL_ACCESS,
+        DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId,
+        TOKEN_ALL_ACCESS, TOKEN_INFORMATION_CLASS,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows::Win32::System::Services::{
         CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
-        OpenServiceW, RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
-        StartServiceW, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ACCEPT_SESSIONCHANGE,
-        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
-        SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN,
-        SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-        SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
-        SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+        OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SetServiceStatus,
+        StartServiceCtrlDispatcherW, StartServiceW, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
+        SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
+        SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONTROL_INTERROGATE,
+        SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+        SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOPPED,
+        SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
     use windows::Win32::System::Threading::{
         AttachThreadInput, CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId,
@@ -47,6 +49,97 @@ mod win_impl {
     const WM_WAKE_EXISTING: u32 = WM_APP + 43;
     const CMD_SHOW_WINDOW: usize = 1001;
     const CMD_QUIT_APP: usize = 1002;
+    const HKEY_LOCAL_MACHINE: isize = (0x8000_0002u32 as i32) as isize;
+    const KEY_WRITE: u32 = 0x0002_0006;
+    const REG_DWORD: u32 = 4;
+    const SDDL_REVISION_1: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
+    const TOKEN_UI_ACCESS_CLASS: TOKEN_INFORMATION_CLASS = TOKEN_INFORMATION_CLASS(26);
+
+    #[repr(C)]
+    struct LuidRaw {
+        low_part: u32,
+        high_part: i32,
+    }
+
+    #[repr(C)]
+    struct LuidAndAttributesRaw {
+        luid: LuidRaw,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenPrivilegesRaw {
+        privilege_count: u32,
+        privileges: [LuidAndAttributesRaw; 1],
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(
+            h_key: isize,
+            lp_sub_key: *const u16,
+            reserved: u32,
+            lp_class: *const u16,
+            dw_options: u32,
+            sam_desired: u32,
+            lp_security_attributes: *const c_void,
+            phk_result: *mut isize,
+            lpdw_disposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            h_key: isize,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegCloseKey(h_key: isize) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+        fn SetFileSecurityW(
+            lp_file_name: *const u16,
+            security_information: u32,
+            p_security_descriptor: *mut c_void,
+        ) -> i32;
+        fn LookupPrivilegeValueW(
+            lp_system_name: *const u16,
+            lp_name: *const u16,
+            lp_luid: *mut LuidRaw,
+        ) -> i32;
+        fn AdjustTokenPrivileges(
+            token_handle: *mut c_void,
+            disable_all_privileges: i32,
+            new_state: *const TokenPrivilegesRaw,
+            buffer_length: u32,
+            previous_state: *mut c_void,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ChangeServiceConfigW(
+            h_service: *mut c_void,
+            dw_service_type: u32,
+            dw_start_type: u32,
+            dw_error_control: u32,
+            lp_binary_path_name: *const u16,
+            lp_load_order_group: *const u16,
+            lpdw_tag_id: *mut u32,
+            lp_dependencies: *const u16,
+            lp_service_start_name: *const u16,
+            lp_password: *const u16,
+            lp_display_name: *const u16,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
 
     static SERVICE_STOPPED_FLAG: AtomicBool = AtomicBool::new(false);
     static mut STATUS_HANDLE: SERVICE_STATUS_HANDLE = SERVICE_STATUS_HANDLE(std::ptr::null_mut());
@@ -273,7 +366,100 @@ mod win_impl {
         }
     }
 
+    /// Ensures `C:\ProgramData\AetherDesk` exists and grants SYSTEM, Administrators, and
+    /// Authenticated Users read/write/modify inheritance so the interactive GUI and `AetherDeskSvc`
+    /// can share unified machine identity, settings, and atomic IPC files seamlessly.
+    pub fn ensure_shared_programdata_acl(dir: &Path) {
+        let _ = std::fs::create_dir_all(dir);
+        let dir_str = dir.to_string_lossy();
+        let dir_w = wide_null(&dir_str);
+        // SY = SYSTEM (Full), BA = Built-in Administrators (Full), AU = Authenticated Users (Modify)
+        let sddl_w = wide_null("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;AU)");
+        unsafe {
+            let mut sd: *mut c_void = std::ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            ) != 0
+                && !sd.is_null()
+            {
+                let _ = SetFileSecurityW(dir_w.as_ptr(), DACL_SECURITY_INFORMATION, sd);
+                let _ = LocalFree(sd);
+            }
+        }
+    }
+
+    /// Enables Windows `SoftwareSASGeneration = 3` policy so `sas.dll!SendSAS(FALSE)` works
+    /// reliably from `AetherDeskSvc` on the Windows 10/11 Lock Screen & Winlogon desktop.
+    pub fn ensure_software_sas_policy() {
+        let sub_w = wide_null("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System");
+        let val_w = wide_null("SoftwareSASGeneration");
+        let val: u32 = 3; // Allow both services and Ease of Access apps to generate SAS
+        unsafe {
+            let mut hkey: isize = 0;
+            if RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                sub_w.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            ) == 0
+                && hkey != 0
+            {
+                let _ = RegSetValueExW(
+                    hkey,
+                    val_w.as_ptr(),
+                    0,
+                    REG_DWORD,
+                    (&val as *const u32).cast::<u8>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    }
+
+    unsafe fn enable_token_privilege(token: HANDLE, priv_name: &str) {
+        let name_w = wide_null(priv_name);
+        let mut luid = LuidRaw {
+            low_part: 0,
+            high_part: 0,
+        };
+        if LookupPrivilegeValueW(std::ptr::null(), name_w.as_ptr(), &mut luid) != 0 {
+            let tp = TokenPrivilegesRaw {
+                privilege_count: 1,
+                privileges: [LuidAndAttributesRaw {
+                    luid,
+                    attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            let _ = AdjustTokenPrivileges(
+                token.0,
+                0,
+                &tp,
+                std::mem::size_of::<TokenPrivilegesRaw>() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    fn shared_programdata_dir() -> std::path::PathBuf {
+        std::env::var_os("ProgramData")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("C:\\ProgramData"))
+            .join("AetherDesk")
+    }
+
     pub fn install_and_start_service() -> anyhow::Result<()> {
+        ensure_shared_programdata_acl(&shared_programdata_dir());
+        ensure_software_sas_policy();
         unsafe {
             let exe = std::env::current_exe()?;
             let bin_path = format!("\"{}\" --service", exe.display());
@@ -283,7 +469,22 @@ mod win_impl {
 
             let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)?;
             let svc = match OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ALL_ACCESS) {
-                Ok(h) => h,
+                Ok(h) => {
+                    let _ = ChangeServiceConfigW(
+                        h.0,
+                        SERVICE_WIN32_OWN_PROCESS.0,
+                        SERVICE_AUTO_START.0,
+                        SERVICE_ERROR_NORMAL.0,
+                        bin_w.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        disp_w.as_ptr(),
+                    );
+                    h
+                }
                 Err(_) => CreateServiceW(
                     scm,
                     PCWSTR(name_w.as_ptr()),
@@ -312,6 +513,65 @@ mod win_impl {
         }
     }
 
+    /// Updates an already-installed `AetherDeskSvc` binary path to the current executable, restarts
+    /// it if running an outdated version/identity, and ensures it is actively running.
+    pub fn ensure_service_updated_and_running() -> anyhow::Result<()> {
+        ensure_shared_programdata_acl(&shared_programdata_dir());
+        ensure_software_sas_policy();
+        unsafe {
+            let exe = std::env::current_exe()?;
+            let bin_path = format!("\"{}\" --service", exe.display());
+            let bin_w = wide_null(&bin_path);
+            let name_w = wide_null(SERVICE_NAME_STR);
+            let disp_w = wide_null("AetherDesk Unattended Host Service");
+
+            let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)?;
+            let svc = match OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ALL_ACCESS) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = CloseServiceHandle(scm);
+                    return Err(e.into());
+                }
+            };
+            let _ = ChangeServiceConfigW(
+                svc.0,
+                SERVICE_WIN32_OWN_PROCESS.0,
+                SERVICE_AUTO_START.0,
+                SERVICE_ERROR_NORMAL.0,
+                bin_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                disp_w.as_ptr(),
+            );
+            let mut st = SERVICE_STATUS::default();
+            if QueryServiceStatus(svc, &mut st).is_ok() && st.dwCurrentState != SERVICE_STOPPED {
+                let mut stop_st = SERVICE_STATUS::default();
+                let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut stop_st);
+                for _ in 0..25 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let mut cur = SERVICE_STATUS::default();
+                    if QueryServiceStatus(svc, &mut cur).is_ok()
+                        && cur.dwCurrentState == SERVICE_STOPPED
+                    {
+                        break;
+                    }
+                }
+            }
+            let start_res = StartServiceW(svc, None);
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+            if let Err(e) = start_res {
+                if e.code().0 as u32 != 0x8007_0420 {
+                    return Err(e.into());
+                }
+            }
+            Ok(())
+        }
+    }
+
     pub fn uninstall_service() -> anyhow::Result<()> {
         unsafe {
             let name_w = wide_null(SERVICE_NAME_STR);
@@ -319,6 +579,15 @@ mod win_impl {
             if let Ok(svc) = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ALL_ACCESS) {
                 let mut status = SERVICE_STATUS::default();
                 let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
+                for _ in 0..20 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let mut cur = SERVICE_STATUS::default();
+                    if QueryServiceStatus(svc, &mut cur).is_ok()
+                        && cur.dwCurrentState == SERVICE_STOPPED
+                    {
+                        break;
+                    }
+                }
                 let _ = DeleteService(svc);
                 let _ = CloseServiceHandle(svc);
             }
@@ -341,6 +610,26 @@ mod win_impl {
                 .unwrap_or(false);
             let _ = CloseServiceHandle(scm);
             installed
+        }
+    }
+
+    pub fn is_service_running() -> bool {
+        unsafe {
+            let name_w = wide_null(SERVICE_NAME_STR);
+            let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+                return false;
+            };
+            let running = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_STATUS)
+                .map(|h| {
+                    let mut st = SERVICE_STATUS::default();
+                    let ok = QueryServiceStatus(h, &mut st).is_ok()
+                        && st.dwCurrentState == SERVICE_RUNNING;
+                    let _ = CloseServiceHandle(h);
+                    ok
+                })
+                .unwrap_or(false);
+            let _ = CloseServiceHandle(scm);
+            running
         }
     }
 
@@ -369,6 +658,8 @@ mod win_impl {
         };
         STATUS_HANDLE = handle;
         report_service_status(SERVICE_START_PENDING, 0, 3000);
+        ensure_shared_programdata_acl(&shared_programdata_dir());
+        ensure_software_sas_policy();
         report_service_status(SERVICE_RUNNING, 0, 0);
 
         let mut last_session_id = u32::MAX;
@@ -436,22 +727,30 @@ mod win_impl {
     }
 
     /// Clones the LocalSystem token into the active console session (including Winlogon / UAC
-    /// Secure Desktop) and launches `--headless-host` so DXGI capture & SendSAS work on Lock Screen!
+    /// Secure Desktop) and launches `--headless-host` so DXGI capture, input injection, LockWorkStation
+    /// user-token impersonation, and SendSAS work reliably on Lock Screen & UAC Secure Desktop!
     unsafe fn spawn_system_host_in_session(session_id: u32) -> Option<HANDLE> {
         let exe = std::env::current_exe().ok()?;
         let mut cur_token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut cur_token).ok()?;
+        enable_token_privilege(cur_token, "SeTcbPrivilege");
+        enable_token_privilege(cur_token, "SeAssignPrimaryTokenPrivilege");
+        enable_token_privilege(cur_token, "SeIncreaseQuotaPrivilege");
         let mut dup_token = HANDLE::default();
         let dup_res = DuplicateTokenEx(
             cur_token,
             TOKEN_ALL_ACCESS,
             None,
-            SecurityIdentification,
+            SecurityImpersonation,
             TokenPrimary,
             &mut dup_token,
         );
         let _ = CloseHandle(cur_token);
         dup_res.ok()?;
+
+        enable_token_privilege(dup_token, "SeTcbPrivilege");
+        enable_token_privilege(dup_token, "SeAssignPrimaryTokenPrivilege");
+        enable_token_privilege(dup_token, "SeIncreaseQuotaPrivilege");
 
         let sid = session_id;
         if SetTokenInformation(
@@ -465,50 +764,66 @@ mod win_impl {
             let _ = CloseHandle(dup_token);
             return None;
         }
-
-        let mut cmd_w = wide_null(&format!("\"{}\" --headless-host", exe.display()));
-        let mut desktop_w = wide_null("winsta0\\default");
-        let mut si = STARTUPINFOW::default();
-        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-        si.lpDesktop = PWSTR(desktop_w.as_mut_ptr());
-        let mut pi = PROCESS_INFORMATION::default();
-        let ok = CreateProcessAsUserW(
+        let ui_access: u32 = 1;
+        let _ = SetTokenInformation(
             dup_token,
-            PCWSTR::null(),
-            PWSTR(cmd_w.as_mut_ptr()),
-            None,
-            None,
-            false,
-            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
-            None,
-            PCWSTR::null(),
-            &si,
-            &mut pi,
+            TOKEN_UI_ACCESS_CLASS,
+            (&ui_access as *const u32) as *const c_void,
+            std::mem::size_of::<u32>() as u32,
         );
-        let _ = CloseHandle(dup_token);
-        if ok.is_ok() {
-            let _ = CloseHandle(pi.hThread);
-            Some(pi.hProcess)
-        } else {
-            None
+
+        let cmd_str = format!("\"{}\" --headless-host", exe.display());
+        for desktop_name in ["winsta0\\default", "winsta0\\winlogon"] {
+            let mut cmd_w = wide_null(&cmd_str);
+            let mut desktop_w = wide_null(desktop_name);
+            let mut si = STARTUPINFOW::default();
+            si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+            si.lpDesktop = PWSTR(desktop_w.as_mut_ptr());
+            let mut pi = PROCESS_INFORMATION::default();
+            let ok = CreateProcessAsUserW(
+                dup_token,
+                PCWSTR::null(),
+                PWSTR(cmd_w.as_mut_ptr()),
+                None,
+                None,
+                false,
+                CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+                None,
+                PCWSTR::null(),
+                &si,
+                &mut pi,
+            );
+            if ok.is_ok() {
+                let _ = CloseHandle(dup_token);
+                let _ = CloseHandle(pi.hThread);
+                return Some(pi.hProcess);
+            }
         }
+        let _ = CloseHandle(dup_token);
+        None
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod win_impl {
+    use std::path::Path;
     pub fn spawn_system_tray(_on_show: impl Fn() + Send + Sync + 'static, _on_quit: impl Fn() + Send + Sync + 'static) {}
     pub fn install_and_start_service() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
+    pub fn ensure_service_updated_and_running() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
     pub fn uninstall_service() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
     pub fn is_service_installed() -> bool { false }
+    pub fn is_service_running() -> bool { false }
+    pub fn ensure_shared_programdata_acl(_dir: &Path) {}
+    pub fn ensure_software_sas_policy() {}
     pub fn run_windows_service_dispatcher() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
     pub fn notify_existing_instance_to_show() -> bool { false }
     pub fn bring_main_window_to_front() {}
 }
 
 pub use win_impl::{
-    bring_main_window_to_front, install_and_start_service, is_service_installed,
-    notify_existing_instance_to_show, run_windows_service_dispatcher, spawn_system_tray,
-    uninstall_service,
+    bring_main_window_to_front, ensure_service_updated_and_running, ensure_shared_programdata_acl,
+    ensure_software_sas_policy, install_and_start_service, is_service_installed,
+    is_service_running, notify_existing_instance_to_show, run_windows_service_dispatcher,
+    spawn_system_tray, uninstall_service,
 };
 

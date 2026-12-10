@@ -234,6 +234,75 @@ impl ReceiverFeedbackDatagram {
     }
 }
 
+/// Magic 8-byte prefix placed into `ControlMessage::CursorShape.shape_hash[0..8]` when the Host's
+/// live OS pointer matches one of the standard shared system cursor roles (`IDC_*`). Byte `8`
+/// carries [`SystemCursorKind`] as `u8`, while bytes `9..32` retain 184 bits of the BLAKE3 bitmap
+/// digest so distinct remote bitmaps never collide in `LruCursorShapeCache` and wire compatibility
+/// with `PROTOCOL_VERSION = 2` is 100% preserved.
+pub const SYSTEM_CURSOR_HASH_MAGIC: [u8; 8] = *b"AESYSCUR";
+
+/// Standard OS semantic cursor roles transmitted wire-compatibly inside `shape_hash: [u8; 32]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SystemCursorKind {
+    Default = 1,
+    Text = 2,
+    Pointer = 3,
+    Wait = 4,
+    Progress = 5,
+    Crosshair = 6,
+    NsResize = 7,
+    EwResize = 8,
+    NwseResize = 9,
+    NeswResize = 10,
+    Move = 11,
+    NotAllowed = 12,
+    Help = 13,
+    UpArrow = 14,
+}
+
+impl SystemCursorKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Default),
+            2 => Some(Self::Text),
+            3 => Some(Self::Pointer),
+            4 => Some(Self::Wait),
+            5 => Some(Self::Progress),
+            6 => Some(Self::Crosshair),
+            7 => Some(Self::NsResize),
+            8 => Some(Self::EwResize),
+            9 => Some(Self::NwseResize),
+            10 => Some(Self::NeswResize),
+            11 => Some(Self::Move),
+            12 => Some(Self::NotAllowed),
+            13 => Some(Self::Help),
+            14 => Some(Self::UpArrow),
+            _ => None,
+        }
+    }
+}
+
+/// Embeds an optional [`SystemCursorKind`] tag into a 32-byte cursor `shape_hash`.
+pub fn tag_cursor_shape_hash(mut raw_blake3: [u8; 32], kind: Option<SystemCursorKind>) -> [u8; 32] {
+    if let Some(k) = kind {
+        raw_blake3[0..8].copy_from_slice(&SYSTEM_CURSOR_HASH_MAGIC);
+        raw_blake3[8] = k as u8;
+    } else if raw_blake3[0..8] == SYSTEM_CURSOR_HASH_MAGIC {
+        raw_blake3[0] ^= 0xFF;
+    }
+    raw_blake3
+}
+
+/// Extracts the semantic [`SystemCursorKind`] from a cursor `shape_hash`, if present.
+pub fn decode_system_cursor_kind(shape_hash: &[u8; 32]) -> Option<SystemCursorKind> {
+    if shape_hash[0..8] == SYSTEM_CURSOR_HASH_MAGIC {
+        SystemCursorKind::from_u8(shape_hash[8])
+    } else {
+        None
+    }
+}
+
 /// High-frequency 14-byte hardware cursor coordinate update sent over QUIC datagram.
 /// `x` and `y` carry normalized `0..=65535` hotspot coordinates relative to the active monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1833,5 +1902,42 @@ mod tests {
         assert_eq!(decoded.missing_shards.len(), MAX_VIDEO_NACK_SHARDS);
         assert_eq!(decoded.missing_shards[0], 0);
         assert_eq!(decoded.missing_shards[15], 15);
+    }
+
+    #[test]
+    fn test_system_cursor_kind_hash_tag_roundtrip() {
+        let base = [0x5Au8; 32];
+        assert_eq!(decode_system_cursor_kind(&tag_cursor_shape_hash(base, None)), None);
+
+        // Ensure a raw digest that accidentally starts with magic bytes is disambiguated when None.
+        let mut fake_magic = [0x11u8; 32];
+        fake_magic[0..8].copy_from_slice(&SYSTEM_CURSOR_HASH_MAGIC);
+        fake_magic[8] = SystemCursorKind::Default as u8;
+        assert_eq!(
+            decode_system_cursor_kind(&tag_cursor_shape_hash(fake_magic, None)),
+            None
+        );
+
+        let all = [
+            SystemCursorKind::Default,
+            SystemCursorKind::Text,
+            SystemCursorKind::Pointer,
+            SystemCursorKind::Wait,
+            SystemCursorKind::Progress,
+            SystemCursorKind::Crosshair,
+            SystemCursorKind::NsResize,
+            SystemCursorKind::EwResize,
+            SystemCursorKind::NwseResize,
+            SystemCursorKind::NeswResize,
+            SystemCursorKind::Move,
+            SystemCursorKind::NotAllowed,
+            SystemCursorKind::Help,
+            SystemCursorKind::UpArrow,
+        ];
+        for kind in all {
+            let tagged = tag_cursor_shape_hash(base, Some(kind));
+            assert_eq!(decode_system_cursor_kind(&tagged), Some(kind));
+            assert_eq!(&tagged[9..32], &base[9..32]);
+        }
     }
 }

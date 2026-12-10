@@ -165,6 +165,24 @@ pub fn enumerate_monitor_count() -> u8 {
     enumerate_physical_monitor_count().max(1)
 }
 
+/// Queries primary DXGI output pixel dimensions (`DesktopCoordinates`), used as a reliable fallback
+/// when `GetSystemMetrics` returns `0` during a Lock Screen / `WinSta0\Winlogon` desktop switch.
+pub fn primary_output_dimensions() -> Option<(u32, u32)> {
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        let adapter = factory.EnumAdapters1(0).ok()?;
+        let output = adapter.EnumOutputs(0).ok()?;
+        let desc = output.GetDesc().ok()?;
+        let w = desc.DesktopCoordinates.right - desc.DesktopCoordinates.left;
+        let h = desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top;
+        if w >= 320 && h >= 200 {
+            Some((w as u32, h as u32))
+        } else {
+            None
+        }
+    }
+}
+
 /// Finds the flat DXGI monitor index whose `DXGI_OUTPUT_DESC.DeviceName` matches `device_name`
 /// (e.g. `\\.\DISPLAY2`).
 pub fn find_monitor_index_by_device_name(device_name: &str) -> Option<u32> {
@@ -238,6 +256,8 @@ pub struct DxgiCapturer {
     last_win32_shape_poll_at: Instant,
     consecutive_reacquires: u32,
     reacquire_generation: u64,
+    desktop_switch_generation: u64,
+    attached_desktop_name: String,
     quiet_same_device_reacquires: u64,
     last_reacquire_summary_at: Instant,
     /// GDI name (`\\.\DISPLAYn`) this capture is pinned to. Flat DXGI indices float whenever any
@@ -278,6 +298,10 @@ impl DxgiCapturer {
         self.monitor_index
     }
 
+    pub fn desktop_switch_generation(&self) -> u64 {
+        self.desktop_switch_generation
+    }
+
     /// Switches capture to `target_monitor_index`, reusing the existing `ID3D11Device` whenever
     /// the target display lives on the same physical GPU adapter (`adapter_luid`). Avoids bumping
     /// `device_generation` so NVENC/AMF/oneVPL encoders stay hot across Screen 1 <-> Screen 2
@@ -301,7 +325,12 @@ impl DxgiCapturer {
         new_bound_name: Option<String>,
     ) -> anyhow::Result<()> {
         ensure_capture_thread_per_monitor_dpi_v2();
-        Self::rebind_thread_to_input_desktop();
+        let live_desk = Self::rebind_thread_to_input_desktop();
+        if let Some(d) = live_desk {
+            if !d.is_empty() {
+                self.attached_desktop_name = d;
+            }
+        }
         unsafe {
             if self.device.GetDeviceRemovedReason().is_ok() {
                 if let Ok((adapter1, output1)) = Self::find_monitor_output(target_monitor_index) {
@@ -323,7 +352,7 @@ impl DxgiCapturer {
                             self.bound_missing_since = None;
                             self.has_captured_initial = false;
                             self.consecutive_reacquires = 0;
-                            self.install_reacquired_dupl(output1, dupl);
+                            self.install_reacquired_dupl(output1, dupl, false);
                             let (_, init_pos) = query_global_win32_cursor_info();
                             self.cursor_vis
                                 .reset_for_output_change(init_pos, Instant::now());
@@ -345,6 +374,7 @@ impl DxgiCapturer {
 
     fn new_bound(target_monitor_index: u32, bound_name: Option<String>) -> anyhow::Result<Self> {
         ensure_capture_thread_per_monitor_dpi_v2();
+        let attached_desktop_name = Self::rebind_thread_to_input_desktop().unwrap_or_default();
         let (device, context, output, dupl, adapter_luid, width, height, desktop_rect) =
             Self::init_pipeline(target_monitor_index)?;
         let device_generation = NEXT_DEVICE_GEN.fetch_add(1, Ordering::Relaxed);
@@ -380,6 +410,8 @@ impl DxgiCapturer {
             last_win32_shape_poll_at: now.checked_sub(Duration::from_millis(16)).unwrap_or(now),
             consecutive_reacquires: 0,
             reacquire_generation: 0,
+            desktop_switch_generation: 0,
+            attached_desktop_name,
             quiet_same_device_reacquires: 0,
             last_reacquire_summary_at: Instant::now(),
             bound_name,
@@ -508,6 +540,10 @@ impl DxgiCapturer {
         (i32, i32, i32, i32),
     )> {
         unsafe {
+            // Bind this thread to the live Windows input desktop (`Default` or `Winlogon` when
+            // connecting while the PC is already locked or showing a UAC prompt) BEFORE calling
+            // `DuplicateOutput`, which otherwise fails immediately with `E_ACCESSDENIED`.
+            let _ = Self::rebind_thread_to_input_desktop();
             let (adapter1, output1) = Self::find_monitor_output(target_monitor_index)?;
             let adapter_luid = adapter1
                 .GetDesc1()
@@ -579,22 +615,55 @@ impl DxgiCapturer {
 
     /// Re-attaches the DXGI capture thread to the active Windows input desktop (handles
     /// UAC, Winlogon, and virtual display mode switches where `AcquireNextFrame` otherwise
-    /// loops on `DXGI_ERROR_ACCESS_LOST`).
-    fn rebind_thread_to_input_desktop() {
+    /// loops on `DXGI_ERROR_ACCESS_LOST`) and returns the active desktop name (`"Default"` /
+    /// `"Winlogon"`).
+    fn rebind_thread_to_input_desktop() -> Option<String> {
         #[link(name = "user32")]
         extern "system" {
             fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
             fn SetThreadDesktop(h_desktop: isize) -> i32;
             fn CloseDesktop(h_desktop: isize) -> i32;
+            fn GetUserObjectInformationW(
+                h_obj: isize,
+                n_index: i32,
+                pv_info: *mut std::ffi::c_void,
+                n_length: u32,
+                lpn_length_needed: *mut u32,
+            ) -> i32;
         }
-        const DESKTOP_READOBJECTS: u32 = 0x0001;
-        const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
+        const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
+        const DESKTOP_SWITCH_AND_IO: u32 = 0x01FF;
+        const DESKTOP_READ_SWITCH: u32 = 0x0101;
+        const UOI_NAME: i32 = 2;
         unsafe {
-            let hdesk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS | DESKTOP_SWITCHDESKTOP);
-            if hdesk != 0 {
-                let _ = SetThreadDesktop(hdesk);
-                let _ = CloseDesktop(hdesk);
+            let mut hdesk = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
+            if hdesk == 0 {
+                hdesk = OpenInputDesktop(0, 0, DESKTOP_SWITCH_AND_IO);
             }
+            if hdesk == 0 {
+                hdesk = OpenInputDesktop(0, 0, DESKTOP_READ_SWITCH);
+            }
+            if hdesk == 0 {
+                return None;
+            }
+            let mut buf = [0u16; 128];
+            let mut needed: u32 = 0;
+            let name = if GetUserObjectInformationW(
+                hdesk,
+                UOI_NAME,
+                buf.as_mut_ptr().cast::<std::ffi::c_void>(),
+                (buf.len() * 2) as u32,
+                &mut needed,
+            ) != 0
+            {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                String::from_utf16_lossy(&buf[..len])
+            } else {
+                String::new()
+            };
+            let _ = SetThreadDesktop(hdesk);
+            let _ = CloseDesktop(hdesk);
+            Some(name)
         }
     }
 
@@ -613,6 +682,7 @@ impl DxgiCapturer {
         &mut self,
         output1: IDXGIOutput1,
         dupl: IDXGIOutputDuplication,
+        desktop_switched: bool,
     ) {
         let (w, h, desktop_rect) = Self::query_output_geometry(&output1, &dupl);
         let geometry_changed =
@@ -625,25 +695,31 @@ impl DxgiCapturer {
         self.width = w;
         self.height = h;
         self.desktop_rect = desktop_rect;
-        if geometry_changed {
+        if geometry_changed || desktop_switched {
             let (_, init_pos) = query_global_win32_cursor_info();
             self.cursor_vis.reset_for_output_change(init_pos, Instant::now());
         }
         self.output = output1;
         self.dupl = Some(dupl);
-        // Only force a blocking 16 ms static VBlank refresh if we have never captured an initial
-        // frame yet OR display geometry changed. Third-party IddCx drivers (e.g. NetEase UU
-        // `GameViewerIddDriver`) invalidate DXGI duplication every 5.00 s at identical resolution;
-        // forcing `needs_static_refresh = true` previously stalled the shared `ID3D11Device` lock
-        // for 16 ms inside `AcquireNextFrame(16)` every 5 seconds!
-        self.needs_static_refresh = !self.has_captured_initial || geometry_changed;
+        // Force a 16 ms static VBlank refresh on initial capture, geometry changes, OR Windows
+        // desktop transitions (`Default <-> Winlogon` for UAC / Lock Screen, which keep identical
+        // resolution!), while skipping it on periodic 5s same-desktop virtual-display refreshes.
+        self.needs_static_refresh = !self.has_captured_initial || geometry_changed || desktop_switched;
         self.dupl_opened_at = Instant::now();
         self.reacquire_generation = self.reacquire_generation.saturating_add(1);
-        if geometry_changed {
+        if desktop_switched {
+            self.desktop_switch_generation = self.desktop_switch_generation.saturating_add(1);
+        }
+        if geometry_changed || desktop_switched {
             self.force_hcursor_refresh = true;
         }
 
-        if !self.has_captured_initial || geometry_changed || self.consecutive_reacquires >= 2 {
+        if desktop_switched {
+            tracing::info!(
+                "DXGI capture switched to Windows desktop '{}' on existing D3D11Device ({w}x{h})",
+                self.attached_desktop_name
+            );
+        } else if !self.has_captured_initial || geometry_changed || self.consecutive_reacquires >= 2 {
             tracing::info!(
                 "DXGI output duplication re-acquired on existing D3D11Device ({w}x{h})"
             );
@@ -677,10 +753,23 @@ impl DxgiCapturer {
                 return self.rebuild_device_pipeline();
             }
 
-            // Fast cached-output path (<1 ms, OBS / Sunshine pattern): skip two full WDDM
-            // `CreateDXGIFactory1` adapter/output bus scans (~20 ms) and `OpenInputDesktop`
-            // syscalls when our cached `IDXGIOutput1` is still attached with the same GDI name.
-            if self.consecutive_reacquires <= 1 {
+            // Always bind to the live Windows input desktop FIRST (costs <10 us, only called on
+            // `ACCESS_LOST`) so `Default <-> Winlogon` UAC / Lock Screen switches succeed on the
+            // very first `cached_out.DuplicateOutput` attempt without encoder teardown!
+            let live_desk = Self::rebind_thread_to_input_desktop();
+            let desktop_switched = live_desk
+                .as_ref()
+                .is_some_and(|d| !d.is_empty() && *d != self.attached_desktop_name);
+            if let Some(d) = live_desk {
+                if !d.is_empty() {
+                    self.attached_desktop_name = d;
+                }
+            }
+
+            // Fast cached-output path (<1 ms, OBS / Sunshine pattern): skip full WDDM
+            // `CreateDXGIFactory1` adapter/output bus scans (~20 ms) when our cached `IDXGIOutput1`
+            // is still attached with the same GDI name.
+            if self.consecutive_reacquires <= 2 {
                 if let Ok(desc) = self.output.GetDesc() {
                     let name_matches = self
                         .bound_name
@@ -694,7 +783,7 @@ impl DxgiCapturer {
                         };
                         match fast_dupl {
                             Ok(dupl) => {
-                                self.install_reacquired_dupl(cached_out, dupl);
+                                self.install_reacquired_dupl(cached_out, dupl, desktop_switched);
                                 return Ok(());
                             }
                             Err(e)
@@ -704,14 +793,12 @@ impl DxgiCapturer {
                                 return self.rebuild_device_pipeline();
                             }
                             Err(_) => {
-                                // Fall through to input-desktop rebind + full DXGI enumeration.
+                                // Fall through to full DXGI output enumeration.
                             }
                         }
                     }
                 }
             }
-
-            Self::rebind_thread_to_input_desktop();
 
             let Some(target_idx) = self.resolve_target_index() else {
                 std::thread::sleep(Duration::from_millis(25));
@@ -744,7 +831,7 @@ impl DxgiCapturer {
             };
             match new_dupl {
                 Ok(dupl) => {
-                    self.install_reacquired_dupl(output1, dupl);
+                    self.install_reacquired_dupl(output1, dupl, desktop_switched);
                     Ok(())
                 }
                 Err(e)
@@ -777,7 +864,13 @@ impl DxgiCapturer {
         self.staging_cache = Arc::new(Mutex::new(None));
         self.has_captured_initial = false;
 
-        Self::rebind_thread_to_input_desktop();
+        let live_desk = Self::rebind_thread_to_input_desktop();
+        if let Some(d) = live_desk {
+            if !d.is_empty() && d != self.attached_desktop_name {
+                self.attached_desktop_name = d;
+                self.desktop_switch_generation = self.desktop_switch_generation.saturating_add(1);
+            }
+        }
         let Some(target_idx) = self.resolve_target_index() else {
             std::thread::sleep(Duration::from_millis(40));
             return Ok(());
@@ -812,10 +905,10 @@ impl DxgiCapturer {
     pub fn poll_next(&mut self, timeout_ms: u32) -> anyhow::Result<CaptureTick> {
         if self.dupl.is_none() {
             self.consecutive_reacquires = self.consecutive_reacquires.saturating_add(1);
-            if self.consecutive_reacquires <= 2 {
+            if self.consecutive_reacquires <= 8 {
                 self.reacquire_duplication_same_device()?;
             } else {
-                let backoff_ms = (self.consecutive_reacquires.min(10) as u64) * 80;
+                let backoff_ms = ((self.consecutive_reacquires - 7).min(10) as u64) * 80;
                 std::thread::sleep(Duration::from_millis(backoff_ms));
                 self.rebuild_device_pipeline()?;
             }
@@ -930,13 +1023,13 @@ impl DxgiCapturer {
                     drop(dupl);
                     if attempt == 1 {
                         self.reacquire_duplication_same_device()?;
-                    } else if attempt == 2 {
-                        std::thread::sleep(Duration::from_millis(20));
+                    } else if attempt <= 8 {
+                        std::thread::sleep(Duration::from_millis(25));
                         self.reacquire_duplication_same_device()?;
                     } else {
                         // Escalate to a full D3D11Device + IDXGIFactory1 rebuild so IddCx virtual
-                        // display mode switches never get stuck in a 1.5ms same-device reacquire loop.
-                        let backoff_ms = (attempt.min(10) as u64) * 80;
+                        // display mode switches never get stuck in a same-device reacquire loop.
+                        let backoff_ms = ((attempt - 7).min(10) as u64) * 80;
                         std::thread::sleep(Duration::from_millis(backoff_ms));
                         self.rebuild_device_pipeline()?;
                     }
@@ -1484,12 +1577,16 @@ impl DxgiCapturer {
         if !has_visible_rgba_pixels(&rgba) {
             return None;
         }
-        let shape_hash = compute_cursor_shape_hash(
-            w as u16,
-            real_h as u16,
-            shape_info.HotSpot.x as u16,
-            shape_info.HotSpot.y as u16,
-            &rgba,
+        let (_, _, g_hcur) = query_global_win32_cursor_full();
+        let shape_hash = aether_proto::tag_cursor_shape_hash(
+            compute_cursor_shape_hash(
+                w as u16,
+                real_h as u16,
+                shape_info.HotSpot.x as u16,
+                shape_info.HotSpot.y as u16,
+                &rgba,
+            ),
+            classify_win32_system_cursor(g_hcur),
         );
         Some(CursorShapeData {
             shape_hash,
@@ -1627,6 +1724,42 @@ fn ensure_capture_thread_per_monitor_dpi_v2() {
         };
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+}
+
+fn classify_win32_system_cursor(h_cursor: isize) -> Option<aether_proto::SystemCursorKind> {
+    use aether_proto::SystemCursorKind as K;
+    #[link(name = "user32")]
+    extern "system" {
+        fn LoadCursorW(h_instance: isize, lp_cursor_name: usize) -> isize;
+    }
+    if h_cursor == 0 {
+        return None;
+    }
+    const MAP: [(usize, K); 14] = [
+        (32512, K::Default),    // IDC_ARROW
+        (32513, K::Text),       // IDC_IBEAM
+        (32649, K::Pointer),    // IDC_HAND
+        (32514, K::Wait),       // IDC_WAIT
+        (32650, K::Progress),   // IDC_APPSTARTING
+        (32515, K::Crosshair),  // IDC_CROSS
+        (32645, K::NsResize),   // IDC_SIZENS
+        (32644, K::EwResize),   // IDC_SIZEWE
+        (32642, K::NwseResize), // IDC_SIZENWSE
+        (32643, K::NeswResize), // IDC_SIZENESW
+        (32646, K::Move),       // IDC_SIZEALL
+        (32648, K::NotAllowed), // IDC_NO
+        (32651, K::Help),       // IDC_HELP
+        (32516, K::UpArrow),    // IDC_UPARROW
+    ];
+    unsafe {
+        for (idc, kind) in MAP {
+            let sys_h = LoadCursorW(0, idc);
+            if sys_h != 0 && sys_h == h_cursor {
+                return Some(kind);
+            }
+        }
+    }
+    None
 }
 
 fn query_global_win32_cursor_full() -> (bool, (i32, i32), isize) {
@@ -1914,7 +2047,10 @@ fn extract_hcursor_via_draw_icon_ex(
         let rgba = recover_rgba_from_black_white_dibs(w, h, &bgra_black, &bgra_white)?;
         let hx = hotspot.0.min((w.saturating_sub(1)) as u16);
         let hy = hotspot.1.min((h.saturating_sub(1)) as u16);
-        let shape_hash = compute_cursor_shape_hash(w as u16, h as u16, hx, hy, &rgba);
+        let shape_hash = aether_proto::tag_cursor_shape_hash(
+            compute_cursor_shape_hash(w as u16, h as u16, hx, hy, &rgba),
+            classify_win32_system_cursor(h_cursor),
+        );
         Some(CursorShapeData {
             shape_hash,
             hotspot_x: hx,
@@ -1962,8 +2098,10 @@ fn extract_win32_hcursor_shape(h_cursor: isize) -> Option<CursorShapeData> {
             if has_visible_rgba_pixels(&rgba) {
                 let hx = (ii.xHotspot as usize).min(real_w.saturating_sub(1)) as u16;
                 let hy = (ii.yHotspot as usize).min(real_h.saturating_sub(1)) as u16;
-                let shape_hash =
-                    compute_cursor_shape_hash(real_w as u16, real_h as u16, hx, hy, &rgba);
+                let shape_hash = aether_proto::tag_cursor_shape_hash(
+                    compute_cursor_shape_hash(real_w as u16, real_h as u16, hx, hy, &rgba),
+                    classify_win32_system_cursor(h_cursor),
+                );
                 return Some(CursorShapeData {
                     shape_hash,
                     hotspot_x: hx,

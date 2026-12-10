@@ -36,12 +36,27 @@ impl DeviceIdentity {
     pub fn generate_ephemeral() -> Self {
         let mut secret = Zeroizing::new([0u8; 32]);
         OsRng.fill(&mut *secret);
-        let signing_key = SigningKey::from_bytes(&secret);
+        Self::from_secret_bytes(&secret)
+    }
+
+    pub fn from_secret_bytes(secret: &[u8; 32]) -> Self {
+        let signing_key = SigningKey::from_bytes(secret);
         let short_code = derive_short_code_from_pubkey(signing_key.verifying_key().as_bytes(), 0);
         Self {
             signing_key,
             short_code,
         }
+    }
+
+    pub fn save_with_scope(&self, key_file: &Path, machine_scope: bool) -> Result<(), CryptoError> {
+        if let Some(parent) = key_file.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let sealed = seal_secret_bytes_scoped(self.signing_key.as_bytes(), machine_scope)?;
+        std::fs::write(key_file, sealed)?;
+        Ok(())
     }
 
     pub fn load_or_create(key_file: &Path) -> Result<Self, CryptoError> {
@@ -668,6 +683,12 @@ mod tests {
         assert_eq!(pass_store.load().as_deref(), Some("MySecretPIN99"));
         pass_store.clear().unwrap();
         assert_eq!(pass_store.load(), None);
+
+        let migrated_path = base.join("machine_identity.dpapi");
+        host_id.save_with_scope(&migrated_path, true).unwrap();
+        let reloaded = DeviceIdentity::load_or_create_with_scope(&migrated_path, true).unwrap();
+        assert_eq!(reloaded.public_bytes(), host_id.public_bytes());
+        assert_eq!(reloaded.short_code(), host_id.short_code());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -62,6 +62,20 @@ pub fn is_process_elevated() -> bool {
         }
     }
 
+    /// Locks the active Windows console workstation reliably from both interactive user processes
+    /// and the `NT AUTHORITY\SYSTEM` `AetherDeskSvc` service (where kernel `SendInput(Win+L)` is
+    /// blocked by `win32kfull.sys`). Returns `true` if lock was dispatched.
+    pub fn lock_workstation() -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            win_imp::lock_workstation_win32()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
     /// Relaunches the current executable with the Windows UAC elevation prompt (`runas`) so `SendInput`
 /// can interact with Administrator windows (Task Manager, elevated terminals, installers).
 pub fn relaunch_as_admin() -> anyhow::Result<bool> {
@@ -148,6 +162,36 @@ impl InputInjector {
     }
 
     pub fn inject(&mut self, event: &InputEvent) -> anyhow::Result<()> {
+        // Windows kernel (`win32kfull.sys`) blocks synthetic `SendInput(Win+L)` from locking the
+        // workstation. Intercept `Win + L` (`0x26` pressed while `VK_LWIN`/`VK_RWIN` is held),
+        // cleanly release held modifiers on `WinSta0\Default` first so `Win` never sticks after
+        // unlock, and invoke `lock_workstation()` (impersonating the active console user if SYSTEM).
+        if let InputEvent::KeyScanCode {
+            scan_code,
+            extended: false,
+            pressed: true,
+        } = *event
+        {
+            if (scan_code & 0xFF) == 0x26 {
+                let win_held = self
+                    .held_keys
+                    .iter()
+                    .any(|&(sc, _)| matches!(sc & 0xFF, 0x5B | 0x5C));
+                let other_mod_held = self
+                    .held_keys
+                    .iter()
+                    .any(|&(sc, _)| matches!(sc & 0xFF, 0x1D | 0x38 | 0x2A | 0x36));
+                if win_held && !other_mod_held {
+                    tracing::info!(
+                        "intercepted remote Win+L; releasing held keys and invoking LockWorkStation"
+                    );
+                    self.release_all();
+                    if lock_workstation() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         match *event {
             InputEvent::MouseMove { norm_x, norm_y } => self.last_pos = (norm_x, norm_y),
             InputEvent::MouseButton {
@@ -271,9 +315,20 @@ mod win_imp {
         monitors: Vec<RECT>,
     }
 
-    fn current_display_layout() -> CachedDisplayLayout {
+    fn display_layout_cache() -> &'static Mutex<Option<(Instant, CachedDisplayLayout)>> {
         static CACHE: OnceLock<Mutex<Option<(Instant, CachedDisplayLayout)>>> = OnceLock::new();
-        let mutex = CACHE.get_or_init(|| Mutex::new(None));
+        CACHE.get_or_init(|| Mutex::new(None))
+    }
+
+    fn invalidate_display_layout_cache() {
+        let mut guard = display_layout_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = None;
+    }
+
+    fn current_display_layout() -> CachedDisplayLayout {
+        let mutex = display_layout_cache();
         {
             let guard = mutex.lock().unwrap_or_else(|p| p.into_inner());
             if let Some((ref captured_at, ref layout)) = *guard {
@@ -376,6 +431,13 @@ mod win_imp {
         monitor_rect: Option<(i32, i32, i32, i32)>,
         event: &InputEvent,
     ) -> anyhow::Result<()> {
+        let is_edge = !matches!(
+            event,
+            InputEvent::MouseMove { .. } | InputEvent::MouseMoveRelative { .. }
+        );
+        // Proactively track `Default <-> Winlogon` desktop transitions BEFORE `GetSystemMetrics`
+        // and `SendInput` so Lock Screen passwords and UAC Secure Desktop prompts respond immediately.
+        let _ = ensure_thread_on_input_desktop(is_edge, false);
         match *event {
             InputEvent::MouseMove { norm_x, norm_y } => {
                 let (dx, dy) =
@@ -393,7 +455,7 @@ mod win_imp {
                         },
                     },
                 };
-                send_inputs(std::slice::from_ref(&move_in))
+                send_inputs(std::slice::from_ref(&move_in), false)
             }
             InputEvent::MouseMoveRelative { dx, dy } => {
                 let move_in = INPUT {
@@ -409,7 +471,7 @@ mod win_imp {
                         },
                     },
                 };
-                send_inputs(std::slice::from_ref(&move_in))
+                send_inputs(std::slice::from_ref(&move_in), false)
             }
             InputEvent::MouseButton {
                 button,
@@ -464,7 +526,7 @@ mod win_imp {
                         },
                     },
                 ];
-                send_inputs(&seq)
+                send_inputs(&seq, true)
             }
             InputEvent::MouseWheel { delta_x, delta_y } => {
                 if delta_y != 0 {
@@ -480,7 +542,7 @@ mod win_imp {
                                 dwExtraInfo: 0,
                             },
                         },
-                    }])?;
+                    }], true)?;
                 }
                 if delta_x != 0 {
                     send_inputs(&[INPUT {
@@ -495,7 +557,7 @@ mod win_imp {
                                 dwExtraInfo: 0,
                             },
                         },
-                    }])?;
+                    }], true)?;
                 }
                 Ok(())
             }
@@ -539,7 +601,7 @@ mod win_imp {
                             dwExtraInfo: 0,
                         },
                     },
-                }])
+                }], true)
             }
         }
     }
@@ -612,15 +674,95 @@ mod win_imp {
         fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
         fn SetThreadDesktop(h_desktop: isize) -> i32;
         fn CloseDesktop(h_desktop: isize) -> i32;
+        fn GetUserObjectInformationW(
+            h_obj: isize,
+            n_index: i32,
+            pv_info: *mut std::ffi::c_void,
+            n_length: u32,
+            lpn_length_needed: *mut u32,
+        ) -> i32;
+        fn LockWorkStation() -> i32;
     }
 
-    static ATTACHED_HDESK: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSQueryUserToken(session_id: u32, ph_token: *mut *mut std::ffi::c_void) -> i32;
+    }
 
-    /// Re-binds the dedicated windowless injector thread to the currently active Windows input
-    /// desktop (e.g. after returning from UAC Secure Desktop or Lock Screen).
-    fn sync_thread_to_input_desktop() -> bool {
-        const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
-        const DESKTOP_SWITCH_AND_IO: u32 = 0x01FF;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ImpersonateLoggedOnUser(h_token: *mut std::ffi::c_void) -> i32;
+        fn RevertToSelf() -> i32;
+    }
+
+    const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
+    const DESKTOP_SWITCH_AND_IO: u32 = 0x01FF;
+    const UOI_NAME: i32 = 2;
+
+    struct DesktopBindTracker {
+        attached_hdesk: isize,
+        attached_name: String,
+        last_check: Instant,
+    }
+
+    fn desktop_bind_state() -> &'static Mutex<DesktopBindTracker> {
+        static STATE: OnceLock<Mutex<DesktopBindTracker>> = OnceLock::new();
+        STATE.get_or_init(|| {
+            Mutex::new(DesktopBindTracker {
+                attached_hdesk: 0,
+                attached_name: String::new(),
+                last_check: Instant::now() - Duration::from_secs(1),
+            })
+        })
+    }
+
+    unsafe fn query_desktop_name(hdesk: isize) -> String {
+        let mut buf = [0u16; 128];
+        let mut needed: u32 = 0;
+        if GetUserObjectInformationW(
+            hdesk,
+            UOI_NAME,
+            buf.as_mut_ptr().cast::<std::ffi::c_void>(),
+            (buf.len() * 2) as u32,
+            &mut needed,
+        ) != 0
+        {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..len])
+        } else {
+            String::new()
+        }
+    }
+
+    fn query_live_input_desktop_name() -> Option<String> {
+        unsafe {
+            let mut hdesk = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
+            if hdesk == 0 {
+                hdesk = OpenInputDesktop(0, 0, DESKTOP_SWITCH_AND_IO);
+            }
+            if hdesk == 0 {
+                return None;
+            }
+            let name = query_desktop_name(hdesk);
+            let _ = CloseDesktop(hdesk);
+            Some(name)
+        }
+    }
+
+    /// Proactively keeps the dedicated windowless injector thread bound to the currently active
+    /// Windows input desktop (`Default` <-> `Winlogon` for Lock Screen & UAC Secure Desktop).
+    fn ensure_thread_on_input_desktop(force_check: bool, force_rebind: bool) -> bool {
+        let mut st = desktop_bind_state()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !force_check
+            && !force_rebind
+            && st.attached_hdesk != 0
+            && st.last_check.elapsed() < Duration::from_millis(40)
+        {
+            return true;
+        }
+        st.last_check = Instant::now();
         unsafe {
             let mut hdesk = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
             if hdesk == 0 {
@@ -629,11 +771,28 @@ mod win_imp {
             if hdesk == 0 {
                 return false;
             }
+            let live_name = query_desktop_name(hdesk);
+            let need_switch = force_rebind
+                || st.attached_hdesk == 0
+                || (!live_name.is_empty() && live_name != st.attached_name);
+            if !need_switch {
+                let _ = CloseDesktop(hdesk);
+                return true;
+            }
             if SetThreadDesktop(hdesk) != 0 {
-                let prev =
-                    ATTACHED_HDESK.swap(hdesk, std::sync::atomic::Ordering::AcqRel);
+                let prev = st.attached_hdesk;
+                st.attached_hdesk = hdesk;
+                let changed = !live_name.is_empty() && live_name != st.attached_name;
+                if !live_name.is_empty() {
+                    st.attached_name = live_name.clone();
+                }
+                drop(st);
                 if prev != 0 && prev != hdesk {
                     let _ = CloseDesktop(prev);
+                }
+                if changed {
+                    invalidate_display_layout_cache();
+                    tracing::info!("InputInjector rebound to active Windows desktop '{live_name}'");
                 }
                 true
             } else {
@@ -643,11 +802,19 @@ mod win_imp {
         }
     }
 
-    fn send_inputs(inputs: &[INPUT]) -> anyhow::Result<()> {
+    fn send_inputs(inputs: &[INPUT], is_edge: bool) -> anyhow::Result<()> {
         unsafe {
             let mut sent = SendInput(inputs, size_of::<INPUT>() as i32);
-            if sent == 0 && sync_thread_to_input_desktop() {
+            if sent == 0 && ensure_thread_on_input_desktop(true, true) {
                 sent = SendInput(inputs, size_of::<INPUT>() as i32);
+            }
+            if sent == 0 && is_edge {
+                // Brief retry across `Default <-> Winlogon` desktop fade transitions so a UAC click
+                // or Lock Screen keystroke never drops mid-switch.
+                std::thread::sleep(Duration::from_millis(12));
+                if ensure_thread_on_input_desktop(true, true) {
+                    sent = SendInput(inputs, size_of::<INPUT>() as i32);
+                }
             }
             if sent == 0 {
                 if !super::is_process_elevated() {
@@ -682,7 +849,7 @@ mod win_imp {
         ensure_thread_per_monitor_dpi_v2();
         let (l, t, r, b) = rect;
         if r > l && b > t {
-            let _ = sync_thread_to_input_desktop();
+            let _ = ensure_thread_on_input_desktop(true, false);
             let cx = l + (r - l) / 2;
             let cy = t + (b - t) / 2;
             let nudge_x = if cx + 1 < r { cx + 1 } else { (cx - 1).max(l) };
@@ -699,6 +866,68 @@ mod win_imp {
                     let _ = SetCursorPos(cx, cy);
                 }
             }
+        }
+    }
+
+    pub fn lock_workstation_win32() -> bool {
+        let _ = ensure_thread_on_input_desktop(true, false);
+        unsafe {
+            let active_sid = windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId();
+            if active_sid != 0xFFFF_FFFF {
+                let mut raw_token: *mut std::ffi::c_void = std::ptr::null_mut();
+                if WTSQueryUserToken(active_sid, &mut raw_token) != 0 && !raw_token.is_null() {
+                    let mut imp_ok = false;
+                    if ImpersonateLoggedOnUser(raw_token) != 0 {
+                        imp_ok = LockWorkStation() != 0;
+                        let _ = RevertToSelf();
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                    let on_winlogon = query_live_input_desktop_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("Winlogon"));
+                    if !imp_ok || !on_winlogon {
+                        let mut cmd_w: Vec<u16> = "rundll32.exe user32.dll,LockWorkStation"
+                            .encode_utf16()
+                            .chain(std::iter::once(0))
+                            .collect();
+                        let mut desk_w: Vec<u16> = "winsta0\\default"
+                            .encode_utf16()
+                            .chain(std::iter::once(0))
+                            .collect();
+                        let mut si = windows::Win32::System::Threading::STARTUPINFOW::default();
+                        si.cb = size_of::<windows::Win32::System::Threading::STARTUPINFOW>() as u32;
+                        si.lpDesktop = windows::core::PWSTR(desk_w.as_mut_ptr());
+                        let mut pi =
+                            windows::Win32::System::Threading::PROCESS_INFORMATION::default();
+                        let spawn_res = windows::Win32::System::Threading::CreateProcessAsUserW(
+                            windows::Win32::Foundation::HANDLE(raw_token),
+                            windows::core::PCWSTR::null(),
+                            windows::core::PWSTR(cmd_w.as_mut_ptr()),
+                            None,
+                            None,
+                            false,
+                            windows::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT
+                                | windows::Win32::System::Threading::CREATE_NO_WINDOW,
+                            None,
+                            windows::core::PCWSTR::null(),
+                            &si,
+                            &mut pi,
+                        );
+                        if spawn_res.is_ok() {
+                            let _ = windows::Win32::System::Threading::WaitForSingleObject(
+                                pi.hProcess,
+                                150,
+                            );
+                            let _ = windows::Win32::Foundation::CloseHandle(pi.hThread);
+                            let _ = windows::Win32::Foundation::CloseHandle(pi.hProcess);
+                        }
+                    }
+                    let _ = windows::Win32::Foundation::CloseHandle(
+                        windows::Win32::Foundation::HANDLE(raw_token),
+                    );
+                    return true;
+                }
+            }
+            LockWorkStation() != 0
         }
     }
 

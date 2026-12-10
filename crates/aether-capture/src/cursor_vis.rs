@@ -31,6 +31,7 @@ pub(crate) struct CursorVisibilityTracker {
     software_cursor_baked: bool,
     effective_visible: bool,
     last_global_pos: Option<(i32, i32)>,
+    last_present_pos: Option<(i32, i32)>,
     unacked_inside_move_since: Option<Instant>,
     unacked_present_moves: u8,
     hw_hide_inside_since: Option<Instant>,
@@ -47,6 +48,7 @@ impl CursorVisibilityTracker {
             software_cursor_baked: false,
             effective_visible: true,
             last_global_pos: Some(init_global_pos),
+            last_present_pos: Some(init_global_pos),
             unacked_inside_move_since: None,
             unacked_present_moves: 0,
             hw_hide_inside_since: None,
@@ -76,6 +78,7 @@ impl CursorVisibilityTracker {
     /// immediately even before the user moves the mouse.
     pub(crate) fn notify_warped_inside(&mut self, warped_pos: (i32, i32), now: Instant) {
         self.last_global_pos = Some(warped_pos);
+        self.last_present_pos = Some(warped_pos);
         if !self.has_seen_hw_cursor && !self.dxgi_hw_visible {
             self.unacked_inside_move_since = Some(now);
         }
@@ -183,6 +186,9 @@ impl CursorVisibilityTracker {
             if mouse_updated {
                 self.dxgi_hw_visible = dxgi_pointer_visible;
             }
+            if desktop_presented || mouse_updated {
+                self.last_present_pos = Some(global_pos);
+            }
             self.unacked_inside_move_since = None;
             self.unacked_present_moves = 0;
             self.hw_hide_inside_since = None;
@@ -199,11 +205,13 @@ impl CursorVisibilityTracker {
             self.dxgi_hw_visible = true;
             self.has_seen_hw_cursor = true;
             self.software_cursor_baked = false;
+            self.last_present_pos = Some(global_pos);
             self.unacked_inside_move_since = None;
             self.unacked_present_moves = 0;
             self.hw_hide_inside_since = None;
         } else if mouse_updated && !dxgi_pointer_visible {
             self.dxgi_hw_visible = false;
+            self.last_present_pos = Some(global_pos);
             self.unacked_inside_move_since = None;
             self.unacked_present_moves = 0;
             if inside {
@@ -221,6 +229,9 @@ impl CursorVisibilityTracker {
         } else {
             // `mouse_updated == false` (`LastMouseUpdateTime == 0`)
             if inside && !self.dxgi_hw_visible {
+                if desktop_presented {
+                    self.last_present_pos = Some(global_pos);
+                }
                 if let Some(since) = self.hw_hide_inside_since {
                     if now.saturating_duration_since(since) >= HW_TO_SW_DEMOTE_CONFIRM {
                         self.software_cursor_baked = true;
@@ -239,28 +250,41 @@ impl CursorVisibilityTracker {
             } else if inside && self.dxgi_hw_visible {
                 // Self-healing guard: if a quirky IddCx virtual display emitted a stale Frame-0
                 // `Visible = TRUE` and then DWM software-bakes the moving cursor into the desktop
-                // texture (`desktop_presented == true` across >= 4 frames / >= 80 ms with ZERO
-                // `LastMouseUpdateTime != 0` updates while Win32 cursor moves inside), demote to
-                // software-cursor mode. Stationary cursors (`moved == false`) never trigger this.
-                if moved {
-                    self.unacked_inside_move_since.get_or_insert(now);
-                    if desktop_presented {
+                // texture (`desktop_presented == true` across >= 5 distinct moved-present frames /
+                // >= 80 ms with ZERO `LastMouseUpdateTime != 0` updates), demote to software-cursor
+                // mode. Non-present timeout polls and stationary desktop frames NEVER advance this
+                // counter, so physical hardware-cursor monitors never falsely hide the cursor.
+                if desktop_presented {
+                    let moved_since_present = self
+                        .last_present_pos
+                        .is_some_and(|prev| prev != global_pos);
+                    self.last_present_pos = Some(global_pos);
+                    if moved_since_present {
+                        self.unacked_inside_move_since.get_or_insert(now);
                         self.unacked_present_moves = self.unacked_present_moves.saturating_add(1);
+                    } else if self.unacked_present_moves < 5
+                        && self.unacked_inside_move_since.is_some_and(|since| {
+                            now.saturating_duration_since(since) >= Duration::from_millis(120)
+                        })
+                    {
+                        self.unacked_inside_move_since = None;
+                        self.unacked_present_moves = 0;
                     }
-                } else if desktop_presented && self.unacked_inside_move_since.is_some() {
-                    self.unacked_present_moves = self.unacked_present_moves.saturating_add(1);
-                }
-                if self.unacked_present_moves >= 4
-                    && self
-                        .unacked_inside_move_since
-                        .is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_millis(80))
-                {
-                    self.dxgi_hw_visible = false;
-                    self.software_cursor_baked = true;
-                    self.unacked_inside_move_since = None;
-                    self.unacked_present_moves = 0;
+                    if self.unacked_present_moves >= 5
+                        && self.unacked_inside_move_since.is_some_and(|since| {
+                            now.saturating_duration_since(since) >= Duration::from_millis(80)
+                        })
+                    {
+                        self.dxgi_hw_visible = false;
+                        self.software_cursor_baked = true;
+                        self.unacked_inside_move_since = None;
+                        self.unacked_present_moves = 0;
+                    }
                 }
             } else if !inside {
+                if desktop_presented {
+                    self.last_present_pos = Some(global_pos);
+                }
                 self.unacked_inside_move_since = None;
                 self.unacked_present_moves = 0;
                 self.hw_hide_inside_since = None;
@@ -600,5 +624,38 @@ mod tests {
         }
         assert!(!last_vis, "stale Frame-0 hw cursor failed to self-heal into software-baked mode");
         assert!(tr.is_software_cursor_baked());
+    }
+
+    #[test]
+    fn hardware_cursor_timeout_nudge_and_stationary_presents_never_hide_cursor() {
+        let t0 = Instant::now();
+        let mut tr = CursorVisibilityTracker::new((960, 540), t0);
+
+        let (vis0, _) =
+            tr.on_acquired_frame(t0, PRIMARY_1080P, true, true, true, true, true, (960, 540));
+        assert!(vis0);
+
+        // Between VBlanks, `on_wait_timeout` observes a 5px SendInput settle move.
+        let timeout_res =
+            tr.on_wait_timeout(t0 + Duration::from_millis(18), PRIMARY_1080P, || (true, (965, 542)));
+        assert_eq!(timeout_res, None);
+
+        // Followed by 30 stationary 60fps video/UI presents (`mouse_updated == false`):
+        // hardware cursor MUST stay visible on every single frame!
+        for step in 1..=30u64 {
+            let t = t0 + Duration::from_millis(18 + step * 16);
+            let (vis, _) = tr.on_acquired_frame(
+                t,
+                PRIMARY_1080P,
+                true,
+                false,
+                false,
+                false,
+                true,
+                (965, 542),
+            );
+            assert!(vis, "hardware cursor falsely hid after stationary present frame {step}");
+            assert!(!tr.is_software_cursor_baked());
+        }
     }
 }

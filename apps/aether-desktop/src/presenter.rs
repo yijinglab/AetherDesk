@@ -1737,6 +1737,7 @@ pub async fn serve_authenticated_peer(
         let mut last_applied_vdd_mode: Option<VddResolution> = None;
         let mut last_notified_cap_mode: Option<(u32, u32)> = None;
         let mut last_reacquire_gen = capturer.reacquire_generation();
+        let mut last_desktop_switch_gen = capturer.desktop_switch_generation();
         let mut last_reacquire_dims = capturer.dimensions();
         let mut reacquire_settle_until: Option<Instant> = None;
         let mut last_pixel_store_at = Instant::now() - Duration::from_secs(1);
@@ -2112,12 +2113,16 @@ pub async fn serve_authenticated_peer(
             let cur_reacquire_gen = capturer.reacquire_generation();
             if cur_reacquire_gen != last_reacquire_gen {
                 last_reacquire_gen = cur_reacquire_gen;
+                let cur_desk_gen = capturer.desktop_switch_generation();
+                let desk_switched = cur_desk_gen != last_desktop_switch_gen;
+                if desk_switched {
+                    last_desktop_switch_gen = cur_desk_gen;
+                }
                 let new_dims = capturer.dimensions();
-                // Only force a fresh IDR keyframe if output dimensions actually changed! Periodic
-                // same-resolution `DXGI_ERROR_ACCESS_LOST` (`0x887A0026` every 5s on third-party
-                // virtual displays) preserves the same `ID3D11Device` and encoder DPB reference,
-                // so continuing with compact P-frames avoids 5-second 4K IDR spikes over Relay.
-                if new_dims != last_reacquire_dims {
+                // Force a fresh IDR keyframe when output dimensions changed OR Windows switched
+                // desktops (`Default <-> Winlogon` UAC / Lock Screen at identical resolution),
+                // while skipping IDR spikes on periodic 5s same-desktop virtual-display refreshes.
+                if new_dims != last_reacquire_dims || desk_switched {
                     last_reacquire_dims = new_dims;
                     cfg_cap.lock().force_keyframe = true;
                     reacquire_settle_until = Some(Instant::now() + Duration::from_millis(80));

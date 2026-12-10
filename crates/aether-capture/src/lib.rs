@@ -156,6 +156,17 @@ impl DesktopCapturer {
         }
     }
 
+    pub fn desktop_switch_generation(&self) -> u64 {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.desktop_switch_generation()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0
+        }
+    }
+
     /// Returns the actual number of DXGI display outputs (`0` on a headless host with no monitor).
     pub fn physical_monitor_count() -> u8 {
         #[cfg(target_os = "windows")]
@@ -200,9 +211,12 @@ impl DesktopCapturer {
             use windows::Win32::UI::WindowsAndMessaging::{
                 GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
             };
-            let w = GetSystemMetrics(SM_CXSCREEN).max(2) as u32;
-            let h = GetSystemMetrics(SM_CYSCREEN).max(2) as u32;
-            (w, h)
+            let w = GetSystemMetrics(SM_CXSCREEN);
+            let h = GetSystemMetrics(SM_CYSCREEN);
+            if w >= 320 && h >= 200 {
+                return (w as u32, h as u32);
+            }
+            win_dxgi::primary_output_dimensions().unwrap_or((1920, 1080))
         }
         #[cfg(not(target_os = "windows"))]
         {
