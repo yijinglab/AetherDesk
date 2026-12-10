@@ -60,6 +60,8 @@ pub const CAP_CODEC_NEGOTIATION: u32 = 1 << 9;
 /// Indicates peer support for bidirectional rich clipboard synchronization (lossless PNG images
 /// and `CF_HDROP` multi-file/folder batches) over low-priority dynamic QUIC BiStreams.
 pub const CAP_CLIPBOARD_MEDIA: u32 = 1 << 10;
+/// Indicates Host support for `ControlMessage::RequestCursorShape` cache-miss resync.
+pub const CAP_CURSOR_SHAPE_RESYNC: u32 = 1 << 11;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
@@ -489,7 +491,7 @@ pub enum ControlMessage {
     },
     /// Viewer requests the Host to flush its cached cursor-shape hash set and immediately re-send
     /// the full `ControlMessage::CursorShape` RGBA bitmap (closed-loop self-healing on any cache miss).
-    /// Appended last to preserve bincode variant discriminants.
+    /// Sent only when `CAP_CURSOR_SHAPE_RESYNC` is granted; appended last for wire compatibility.
     RequestCursorShape,
 }
 

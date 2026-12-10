@@ -10,9 +10,8 @@ use crate::amf_ffi::{
     AMF_VARIANT_INT64, AMF_VARIANT_SIZE,
 };
 use crate::nv12_layout::{
-    align_amf_decode_pool_dims, align_coded_decode_dims, count_leading_zero_uv_rows,
-    infer_nv12_surface_rows, is_nv12_zero_poisoned, plan_nv12_copy,
-    repair_shifted_uv_plane_in_place,
+    align_coded_decode_dims, count_leading_zero_uv_rows, infer_nv12_surface_rows,
+    is_nv12_zero_poisoned, plan_nv12_copy, repair_shifted_uv_plane_in_place,
 };
 use crate::rate_plan::single_frame_vbv_bits;
 use crate::{copy_strided_plane_into, ChromaMode, DecodedYuvPlanes, VideoCodec};
@@ -1096,12 +1095,6 @@ pub struct AmfDecoder {
     staging_nv12: Option<(ID3D11Texture2D, u32, u32)>,
     codec: VideoCodec,
     initialized_dims: (u32, u32),
-    /// Allocated 64-row-aligned DX11 surface pool ceiling (e.g. `(1920, 1088)` or `(3840, 2176)`).
-    alloc_dims: (u32, u32),
-    /// True when the active `AMFComponent` runs with `AdaptiveResolutionChange = true`.
-    adaptive_pool: bool,
-    /// Latched if this AMD driver hard-locks `AllocSize` to `(1920, 1088)` for `> 1080p` streams.
-    force_non_adaptive_above_1080p: bool,
     stream_dims: (u32, u32),
     cached_extradata: Vec<u8>,
     pts_counter: i64,
@@ -1114,9 +1107,11 @@ unsafe impl Send for AmfDecoder {}
 impl Drop for AmfDecoder {
     fn drop(&mut self) {
         unsafe {
-            self.drain_and_discard_queued();
             if !self.decoder.is_null() {
-                let _ = ((*(*self.decoder).pVtbl).Flush)(self.decoder);
+                if self.initialized_dims != (0, 0) {
+                    self.drain_and_discard_queued();
+                    let _ = ((*(*self.decoder).pVtbl).Flush)(self.decoder);
+                }
                 let _ = ((*(*self.decoder).pVtbl).Terminate)(self.decoder);
                 let _ = ((*(*self.decoder).pVtbl).Release)(self.decoder);
                 self.decoder = std::ptr::null_mut();
@@ -1148,8 +1143,6 @@ impl AmfDecoder {
     unsafe fn create_configured_component(
         context: *mut AMFContext,
         codec: VideoCodec,
-        adaptive: bool,
-        pool_dims: Option<(u32, u32)>,
     ) -> Result<*mut AMFComponent, String> {
         let rt = get_amf_runtime()?;
         let comp_id = match codec {
@@ -1177,13 +1170,11 @@ impl AmfDecoder {
         // - `SurfaceCopy = true` (`AMF_VIDEO_DECODER_SURFACE_COPY` in `AMF_Video_Decode_API.md` §2.2):
         //   detaches every output `AMFSurface` into an isolated standalone DX11 texture (~0.3 ms on
         //   AMD APU UMA) so staging readback never shares a live DPB subresource with `amfrt64.dll`'s
-        //   background VCN worker thread during rapid `ReInit`/`Recreate` window resize drags
-        //   (eliminating Win11 24H2 `d3d11.dll + 0x171d6a` `0xC0000005` Deferred Destruction races!).
-        // - `AdaptiveResolutionChange = true` with 64-row-aligned `AllocSize` (`(1920, 1088)` for
-        //   all `<= 1080p` streams, or runtime-verified `(pool_w, pool_h)` above `1080p`): keeps
-        //   VCN's DX11 NV12 DPB surface height >= `align32(stream_h)` (`1088 = 17 * 64`) across live
-        //   window resizes (`1920x1080 <-> 1568x864 <-> 1792x992 / 1792x1008`) so VCN's bottom HEVC
-        //   CTU Luma writes never overrun Plane 0 into `UV` rows `0..15` (top 32-pixel green band!).
+        //   background VCN worker thread.
+        // - `AdaptiveResolutionChange = false`: avoids post-`Init` `ExtraData` mutation and
+        //   in-place `ReInit` races on legacy AMD drivers (`amfrtdrv64.dll` pre-1.4.33); resolution
+        //   changes drain to true `AMF_EOF`, flush D3D11 deferred destruction, and `Init` a fresh
+        //   CTU-aligned component with `ExtraData` attached strictly before `Init()`.
         if !try_set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_i64(1)) {
             set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_bool(true));
         }
@@ -1193,17 +1184,8 @@ impl AmfDecoder {
         let _ = try_set_prop(
             decoder,
             "AdaptiveResolutionChange",
-            AMFVariantStruct::from_bool(adaptive),
+            AMFVariantStruct::from_bool(false),
         );
-        if adaptive {
-            if let Some((pw, ph)) = pool_dims {
-                let _ = try_set_prop(
-                    decoder,
-                    "AllocSize",
-                    AMFVariantStruct::from_size(pw as i32, ph as i32),
-                );
-            }
-        }
         let _ = try_set_prop(decoder, "QueryTimeout", AMFVariantStruct::from_i64(2));
         let _ = try_set_prop(decoder, "SurfacePoolSize", AMFVariantStruct::from_i64(32));
         Ok(decoder)
@@ -1224,15 +1206,14 @@ impl AmfDecoder {
                 return Err(format!("AMF decoder InitDX11 failed: {rc}"));
             }
 
-            let decoder =
-                match Self::create_configured_component(context, codec, true, Some((1920, 1088))) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        let _ = ((*(*context).pVtbl).Terminate)(context);
-                        let _ = ((*(*context).pVtbl).Release)(context);
-                        return Err(e);
-                    }
-                };
+            let decoder = match Self::create_configured_component(context, codec) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = ((*(*context).pVtbl).Terminate)(context);
+                    let _ = ((*(*context).pVtbl).Release)(context);
+                    return Err(e);
+                }
+            };
 
             Ok(Self {
                 context,
@@ -1243,9 +1224,6 @@ impl AmfDecoder {
                 staging_nv12: None,
                 codec,
                 initialized_dims: (0, 0),
-                alloc_dims: (0, 0),
-                adaptive_pool: true,
-                force_non_adaptive_above_1080p: false,
                 stream_dims: (0, 0),
                 cached_extradata: Vec::new(),
                 pts_counter: 0,
@@ -1259,23 +1237,44 @@ impl AmfDecoder {
         &self.label
     }
 
-    /// Drains any in-flight VCN decode tasks and releases queued output `AMFSurface` references
-    /// before `ReInit`, `Terminate`, or `Drop` (FFmpeg 8.1 `libavcodec/amfdec.c:604`), preventing
-    /// WDDM use-after-free crashes during rapid `Auto` window resize drags.
+    /// Drains any in-flight VCN decode tasks until true `AMF_EOF` (or 150 ms safety deadline) and
+    /// releases queued output `AMFSurface` references before `Terminate` or `Drop`, preventing
+    /// `amfrtdrv64.dll` use-after-free (`0xC0000005`) on legacy drivers that ignore `QueryTimeout`
+    /// and return `(AMF_OK, null)` while VCN is asynchronously decoding.
     unsafe fn drain_and_discard_queued(&mut self) {
-        if self.decoder.is_null() {
+        if self.decoder.is_null() || self.initialized_dims == (0, 0) {
             return;
         }
-        let _ = ((*(*self.decoder).pVtbl).Drain)(self.decoder);
-        for _ in 0..32 {
+        let drain_rc = ((*(*self.decoder).pVtbl).Drain)(self.decoder);
+        if drain_rc != AMF_OK && drain_rc != AMF_INPUT_FULL && drain_rc != AMF_REPEAT {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let mut spin_since = Instant::now();
+        while Instant::now() < deadline {
             let mut out_data: *mut AMFData = std::ptr::null_mut();
             let drc = ((*(*self.decoder).pVtbl).QueryOutput)(self.decoder, &mut out_data);
             if !out_data.is_null() {
                 let _ = ((*(*out_data).pVtbl).Release)(out_data);
+                spin_since = Instant::now();
+                if drc == AMF_EOF {
+                    break;
+                }
+                continue;
             }
-            if drc == AMF_EOF || (drc != AMF_OK && drc != AMF_REPEAT) {
+            if drc == AMF_EOF {
                 break;
             }
+            if drc == AMF_REPEAT || drc == AMF_OK {
+                if spin_since.elapsed() < Duration::from_micros(250) {
+                    std::hint::spin_loop();
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                continue;
+            }
+            break;
         }
     }
 
@@ -1317,24 +1316,6 @@ impl AmfDecoder {
         let _ = ((*(*ebuf).pVtbl).Release)(ebuf);
     }
 
-    unsafe fn query_component_alloc_size(dec: *mut AMFComponent) -> Option<(u32, u32)> {
-        if dec.is_null() {
-            return None;
-        }
-        let key = wide_z("AllocSize");
-        let mut var = AMFVariantStruct::zeroed();
-        if ((*(*dec).pVtbl).GetProperty)(dec, key.as_ptr(), &mut var) == AMF_OK
-            && var.r#type == AMF_VARIANT_SIZE
-        {
-            let pw = var.value.size_val.width;
-            let ph = var.value.size_val.height;
-            if pw >= 2 && ph >= 2 {
-                return Some((pw as u32, ph as u32));
-            }
-        }
-        None
-    }
-
     unsafe fn init_component_with_dims(
         context: *mut AMFContext,
         dec: *mut AMFComponent,
@@ -1370,18 +1351,15 @@ impl AmfDecoder {
         ))
     }
 
-    /// Initializes or recreates `self.decoder` for `(width, height)`:
-    /// - For `<= 1920x1088` (all 720p/1080p & `Auto` laptop window resizes such as `1536x880`,
-    ///   `1568x864`, `1792x992`, `1792x1008`, `1920x1080`), enables `AdaptiveResolutionChange = true`
-    ///   backed by AMF's 64-row-aligned `(1920, 1088)` DX11 surface pool (`1088 = 17 * 64`).
-    /// - For `> 1920x1088` (e.g. `1920x1200`, `2880x1920`, `3840x2160` 4K), first attempts a
-    ///   64-aligned `(pool_w, pool_h)` adaptive pool (`Init(pool_w, pool_h)` -> verify `AllocSize`
-    ///   -> `ReInit(width, height)`), and automatically falls back to `AdaptiveResolutionChange = false`
-    ///   on drivers where `AllocSize` is read-only `(1920, 1088)`.
+    /// Cleanly drains to true `AMF_EOF`, tears down any existing component, flushes D3D11 deferred
+    /// destruction under `AmfContextDx11Lock`, and initializes a fresh CTU-aligned `AMFComponent`
+    /// with `ExtraData` attached strictly before `Init()`.
     unsafe fn recreate_and_init(&mut self, width: u32, height: u32) -> Result<(), String> {
-        self.drain_and_discard_queued();
         if !self.decoder.is_null() {
-            let _ = ((*(*self.decoder).pVtbl).Flush)(self.decoder);
+            if self.initialized_dims != (0, 0) {
+                self.drain_and_discard_queued();
+                let _ = ((*(*self.decoder).pVtbl).Flush)(self.decoder);
+            }
             let _ = ((*(*self.decoder).pVtbl).Terminate)(self.decoder);
             let _ = ((*(*self.decoder).pVtbl).Release)(self.decoder);
             self.decoder = std::ptr::null_mut();
@@ -1394,111 +1372,9 @@ impl AmfDecoder {
             self.d3d_context.Flush();
         }
         self.initialized_dims = (0, 0);
-        self.alloc_dims = (0, 0);
         self.frames_decoded = 0;
 
-        let fits_1080p_pool = width <= 1920 && height <= 1088;
-        let (pool_w, pool_h) = align_amf_decode_pool_dims(width, height);
-        let (ctu_w, ctu_h) = Self::align_coded_dims(self.codec, width, height);
-
-        if fits_1080p_pool {
-            let dec = Self::create_configured_component(
-                self.context,
-                self.codec,
-                true,
-                Some((pool_w, pool_h)),
-            )?;
-            // Initialize at `(1920, 1088)` (`1088 = 17 * 64`) FIRST so `amfrt64.dll` unconditionally
-            // allocates its DX11 NV12 DPB `Texture2DArray` at 64-row-aligned `1920x1088` even when
-            // session frame #1 begins in a smaller `Auto` window (`1568x864` / `1792x1008`), then
-            // attach `ExtraData` and `ReInit(width, height)` in place (`AdaptiveResolutionChange = true`
-            // reuses the `1920x1088` DPB pool so VCN CTU writes never spill into Plane 1 `UV` rows).
-            let pool_init_rc = ((*(*dec).pVtbl).Init)(
-                dec,
-                AMF_SURFACE_NV12,
-                pool_w as i32,
-                pool_h as i32,
-            );
-            if pool_init_rc == AMF_OK {
-                Self::attach_extradata(self.context, dec, &self.cached_extradata);
-                let reinit_ok = if (width, height) == (pool_w, pool_h) {
-                    true
-                } else {
-                    ((*(*dec).pVtbl).ReInit)(dec, width as i32, height as i32) == AMF_OK
-                };
-                if reinit_ok {
-                    let reported = Self::query_component_alloc_size(dec).unwrap_or((pool_w, pool_h));
-                    self.decoder = dec;
-                    self.initialized_dims = (width, height);
-                    self.alloc_dims = (reported.0.max(pool_w), reported.1.max(pool_h));
-                    self.adaptive_pool = true;
-                    return Ok(());
-                }
-                let _ = ((*(*dec).pVtbl).Terminate)(dec);
-            }
-            match Self::init_component_with_dims(
-                self.context,
-                dec,
-                self.codec,
-                width,
-                height,
-                &self.cached_extradata,
-                true,
-            ) {
-                Ok(actual_dims) => {
-                    let reported = Self::query_component_alloc_size(dec).unwrap_or(actual_dims);
-                    self.decoder = dec;
-                    self.initialized_dims = actual_dims;
-                    self.alloc_dims = (reported.0.max(actual_dims.0), reported.1.max(actual_dims.1));
-                    self.adaptive_pool = true;
-                    return Ok(());
-                }
-                Err(err) => {
-                    let _ = ((*(*dec).pVtbl).Terminate)(dec);
-                    let _ = ((*(*dec).pVtbl).Release)(dec);
-                    return Err(err);
-                }
-            }
-        }
-
-        // Above `1920x1088` (2K / 2.8K / 4K): try 64-row-aligned adaptive pool first unless this
-        // driver was already detected to hard-clamp `AllocSize` to `(1920, 1088)`.
-        if !self.force_non_adaptive_above_1080p {
-            if let Ok(dec) = Self::create_configured_component(
-                self.context,
-                self.codec,
-                true,
-                Some((pool_w, pool_h)),
-            ) {
-                let init_rc = ((*(*dec).pVtbl).Init)(
-                    dec,
-                    AMF_SURFACE_NV12,
-                    pool_w as i32,
-                    pool_h as i32,
-                );
-                let reported = Self::query_component_alloc_size(dec).unwrap_or((0, 0));
-                if init_rc == AMF_OK && reported.0 >= ctu_w && reported.1 >= ctu_h {
-                    Self::attach_extradata(self.context, dec, &self.cached_extradata);
-                    let reinit_ok = if (width, height) == (pool_w, pool_h) {
-                        true
-                    } else {
-                        ((*(*dec).pVtbl).ReInit)(dec, width as i32, height as i32) == AMF_OK
-                    };
-                    if reinit_ok {
-                        self.decoder = dec;
-                        self.initialized_dims = (width, height);
-                        self.alloc_dims = (reported.0.max(pool_w), reported.1.max(pool_h));
-                        self.adaptive_pool = true;
-                        return Ok(());
-                    }
-                }
-                let _ = ((*(*dec).pVtbl).Terminate)(dec);
-                let _ = ((*(*dec).pVtbl).Release)(dec);
-                self.force_non_adaptive_above_1080p = true;
-            }
-        }
-
-        let dec = Self::create_configured_component(self.context, self.codec, false, None)?;
+        let dec = Self::create_configured_component(self.context, self.codec)?;
         let actual_dims = match Self::init_component_with_dims(
             self.context,
             dec,
@@ -1517,8 +1393,6 @@ impl AmfDecoder {
         };
         self.decoder = dec;
         self.initialized_dims = actual_dims;
-        self.alloc_dims = actual_dims;
-        self.adaptive_pool = false;
         Ok(())
     }
 
@@ -1528,8 +1402,8 @@ impl AmfDecoder {
     }
 
     /// Queries AMF's read-only `"CurrentSize"` (`AMF_VIDEO_DECODER_CURRENT_SIZE` in `AMF_Video_Decode_API.md`
-    /// Table 3 & FFmpeg `amfdec.c:630`) verbatim WITHOUT `align32` rounding so `ReInit(cw, ch)` sets
-    /// the exact SPS conformance size (e.g. `1600x1080`) instead of looping on `1600x1088`.
+    /// Table 3 & FFmpeg `amfdec.c:630`) verbatim WITHOUT `align32` rounding before tearing down
+    /// the current component on resolution change.
     unsafe fn query_reported_current_dims(&self, width: u32, height: u32) -> (u32, u32) {
         if !self.decoder.is_null() {
             for prop in ["CurrentSize", "AllocSize"] {
@@ -1550,26 +1424,6 @@ impl AmfDecoder {
         (width.max(2), height.max(2))
     }
 
-    /// Re-initializes the existing `AMFComponent` IN PLACE via `ReInit(width, height)` whenever
-    /// `(width, height)` fits within the current 64-row-aligned adaptive DX11 surface pool (such as
-    /// `1920x1080 <-> 1568x864 <-> 1792x992 <-> 1792x1008` inside `(1920, 1088)`), or cleanly
-    /// recreates `AMFComponent` when crossing pool tiers (`1080p <-> 4K`).
-    unsafe fn reinit_in_place_or_recreate(&mut self, width: u32, height: u32) -> Result<(), String> {
-        let fits_current_adaptive_pool = self.adaptive_pool
-            && self.alloc_dims != (0, 0)
-            && width <= self.alloc_dims.0
-            && height <= self.alloc_dims.1;
-        if fits_current_adaptive_pool && !self.decoder.is_null() {
-            Self::attach_extradata(self.context, self.decoder, &self.cached_extradata);
-            let rc = ((*(*self.decoder).pVtbl).ReInit)(self.decoder, width as i32, height as i32);
-            if rc == AMF_OK {
-                self.initialized_dims = (width, height);
-                return Ok(());
-            }
-        }
-        self.recreate_and_init(width, height)
-    }
-
     unsafe fn handle_resolution_change(
         &mut self,
         req_w: u32,
@@ -1578,44 +1432,46 @@ impl AmfDecoder {
         latest: &mut Option<DecodedYuvPlanes>,
         recycle_slot: &mut Option<DecodedYuvPlanes>,
     ) -> Result<(), String> {
-        if !self.decoder.is_null() {
-            let _ = ((*(*self.decoder).pVtbl).Drain)(self.decoder);
-            for _ in 0..32 {
-                let mut out_data: *mut AMFData = std::ptr::null_mut();
-                let drc = ((*(*self.decoder).pVtbl).QueryOutput)(self.decoder, &mut out_data);
-                if drc == AMF_OK && !out_data.is_null() {
-                    let reuse = latest.take().or_else(|| recycle_slot.take());
-                    if let Ok(Some(planes)) =
-                        self.drain_one_surface(out_data, req_w, req_h, bt709, reuse)
-                    {
-                        *latest = Some(planes);
+        if !self.decoder.is_null() && self.initialized_dims != (0, 0) {
+            let drain_rc = ((*(*self.decoder).pVtbl).Drain)(self.decoder);
+            if drain_rc == AMF_OK || drain_rc == AMF_INPUT_FULL || drain_rc == AMF_REPEAT {
+                let deadline = Instant::now() + Duration::from_millis(150);
+                let mut spin_since = Instant::now();
+                while Instant::now() < deadline {
+                    let mut out_data: *mut AMFData = std::ptr::null_mut();
+                    let drc = ((*(*self.decoder).pVtbl).QueryOutput)(self.decoder, &mut out_data);
+                    if drc == AMF_OK && !out_data.is_null() {
+                        let reuse = latest.take().or_else(|| recycle_slot.take());
+                        if let Ok(Some(planes)) =
+                            self.drain_one_surface(out_data, req_w, req_h, bt709, reuse)
+                        {
+                            *latest = Some(planes);
+                        }
+                        spin_since = Instant::now();
+                        continue;
                     }
-                    continue;
-                }
-                if !out_data.is_null() {
-                    let _ = ((*(*out_data).pVtbl).Release)(out_data);
-                }
-                if drc == AMF_EOF || drc != AMF_REPEAT {
+                    if !out_data.is_null() {
+                        let _ = ((*(*out_data).pVtbl).Release)(out_data);
+                        spin_since = Instant::now();
+                    }
+                    if drc == AMF_EOF {
+                        break;
+                    }
+                    if drc == AMF_REPEAT || drc == AMF_OK {
+                        if spin_since.elapsed() < Duration::from_micros(250) {
+                            std::hint::spin_loop();
+                            std::thread::yield_now();
+                        } else {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        continue;
+                    }
                     break;
                 }
             }
         }
         let (cw, ch) = self.query_reported_current_dims(req_w, req_h);
-        if !self.adaptive_pool
-            && !self.decoder.is_null()
-            && cw <= self.initialized_dims.0
-            && ch <= self.initialized_dims.1
-            && self.initialized_dims == Self::align_coded_dims(self.codec, cw, ch)
-        {
-            Self::attach_extradata(self.context, self.decoder, &self.cached_extradata);
-            let rc = ((*(*self.decoder).pVtbl).ReInit)(self.decoder, cw as i32, ch as i32);
-            if rc == AMF_OK {
-                self.initialized_dims = (cw, ch);
-                self.stream_dims = (req_w, req_h);
-                return Ok(());
-            }
-        }
-        self.reinit_in_place_or_recreate(cw, ch)?;
+        self.recreate_and_init(cw, ch)?;
         self.stream_dims = (req_w, req_h);
         Ok(())
     }
@@ -1628,51 +1484,31 @@ impl AmfDecoder {
             return Ok(());
         }
         unsafe {
-            if self.initialized_dims == (0, 0)
-                && !self.decoder.is_null()
-                && width <= 1920
-                && height <= 1088
-            {
-                let pool_rc = ((*(*self.decoder).pVtbl).Init)(
+            if self.initialized_dims == (0, 0) && !self.decoder.is_null() {
+                match Self::init_component_with_dims(
+                    self.context,
                     self.decoder,
-                    AMF_SURFACE_NV12,
-                    1920,
-                    1088,
-                );
-                if pool_rc == AMF_OK {
-                    Self::attach_extradata(self.context, self.decoder, &self.cached_extradata);
-                    let reinit_ok = if (width, height) == (1920, 1088) {
-                        true
-                    } else {
-                        ((*(*self.decoder).pVtbl).ReInit)(
-                            self.decoder,
-                            width as i32,
-                            height as i32,
-                        ) == AMF_OK
-                    };
-                    if reinit_ok {
-                        let reported =
-                            Self::query_component_alloc_size(self.decoder).unwrap_or((1920, 1088));
-                        self.initialized_dims = (width, height);
-                        self.alloc_dims = (reported.0.max(1920), reported.1.max(1088));
-                        self.adaptive_pool = true;
+                    self.codec,
+                    width,
+                    height,
+                    &self.cached_extradata,
+                    true,
+                ) {
+                    Ok(actual_dims) => {
+                        self.initialized_dims = actual_dims;
                         self.stream_dims = (width, height);
                         return Ok(());
                     }
+                    Err(_) => {
+                        let _ = ((*(*self.decoder).pVtbl).Terminate)(self.decoder);
+                        let _ = ((*(*self.decoder).pVtbl).Release)(self.decoder);
+                        self.decoder = std::ptr::null_mut();
+                    }
                 }
-                self.recreate_and_init(width, height)?;
-                self.stream_dims = (width, height);
-                Ok(())
-            } else if self.initialized_dims == (0, 0) {
-                self.recreate_and_init(width, height)?;
-                self.stream_dims = (width, height);
-                Ok(())
-            } else {
-                self.drain_and_discard_queued();
-                self.reinit_in_place_or_recreate(width, height)?;
-                self.stream_dims = (width, height);
-                Ok(())
             }
+            self.recreate_and_init(width, height)?;
+            self.stream_dims = (width, height);
+            Ok(())
         }
     }
 
@@ -2186,12 +2022,8 @@ impl AmfDecoder {
                         Ok(None) => continue,
                         Err(err) if err.contains("smaller than stream") && reinit_count < 3 => {
                             // Self-heal stale pre-resize or driver-clamped DX11 surface without
-                            // ever faulting HEVC down to H.264: if above 1080p, latch non-adaptive
-                            // allocation and recreate cleanly at `(req_w, req_h)`.
+                            // ever faulting HEVC down to H.264: recreate cleanly at `(req_w, req_h)`.
                             reinit_count += 1;
-                            if req_w > 1920 || req_h > 1088 {
-                                self.force_non_adaptive_above_1080p = true;
-                            }
                             if is_annexb_keyframe(annexb, self.codec) {
                                 self.recreate_and_init(req_w, req_h)?;
                                 self.stream_dims = (req_w, req_h);

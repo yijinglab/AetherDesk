@@ -10,7 +10,8 @@ use aether_media::FrameReassembler;
 use aether_net::{AetherNode, DualPathInputSender, IncomingDatagram, QuicConnection, ViewerSession};
 use aether_proto::{
     summarize_target_label, ControlMessage, InputEvent, CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA,
-    CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION, CAP_DEFAULT_INTERACTIVE, CAP_FILE_TRANSFER,
+    CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE,
+    CAP_FILE_TRANSFER,
 };
 use aether_render::{
     build_viewport_loop, run_viewport_blocking, DisplayScaleMode, FastMoveSlot, LatestFrameQueue,
@@ -1450,7 +1451,9 @@ async fn drive_viewport_controls(
                     continue;
                 }
                 if matches!(action, ViewportAction::RequestCursorShapeRefresh) {
-                    let _ = out.send(ControlMessage::RequestCursorShape);
+                    if (granted_caps & CAP_CURSOR_SHAPE_RESYNC) != 0 {
+                        let _ = out.send(ControlMessage::RequestCursorShape);
+                    }
                     continue;
                 }
                 if !handle_viewport_action(

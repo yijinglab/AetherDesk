@@ -9,7 +9,8 @@ use aether_proto::{
     normalize_short_code, sanitize_filename, sanitize_relative_clipboard_path, AudioDatagram,
     ClipboardFileEntry, ControlMessage, CursorPosDatagram, FileTransferFrame, InputEvent,
     RemoteDirEntry, SequencedInputFrame, SignedNodeLease, AETHER_ALPN, CAP_CLIPBOARD_MEDIA,
-    CAP_CODEC_NEGOTIATION, CAP_DEFAULT_INTERACTIVE, CAP_TRUSTED_AUTH, FILE_CHUNK_BYTES,
+    CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_TRUSTED_AUTH,
+    FILE_CHUNK_BYTES,
     MAX_CLIPBOARD_FILE_BATCH_BYTES, MAX_CLIPBOARD_FILE_BATCH_ITEMS, MAX_CLIPBOARD_IMAGE_PIXELS,
     MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_FILE_TRANSFER_BYTES, PACKET_TYPE_AUDIO,
     PACKET_TYPE_CURSOR_POS, PACKET_TYPE_URGENT_INPUT, PACKET_TYPE_VIDEO, PACKET_TYPE_VIDEO_NACK,
@@ -570,9 +571,9 @@ pub struct AetherNode {
     pinned_qad_certs: PinnedQadCerts,
 }
 
-/// QUIC datagram send buffer (`1 MiB`). Sized to absorb a single 4K IDR burst on Gigabit LAN
+/// QUIC datagram send buffer (`2 MiB`). Sized to absorb a single 4K IDR burst on Gigabit LAN
 /// while preventing multi-megabyte blind bufferbloat into WebSocket/TCP relay sockets.
-pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 1024 * 1024;
+pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Real-Time Congestion Controller: Cubic + RFC 7661 Idle Decay + Delay-Gradient Cap
@@ -597,7 +598,7 @@ pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 1024 * 1024;
 
 const CC_BETA_CUBIC: f64 = 0.7;
 const CC_CUBIC_C: f64 = 0.4;
-const CC_INITIAL_WINDOW_BYTES: u64 = 32 * 1024;
+const CC_INITIAL_WINDOW_BYTES: u64 = 64 * 1024;
 const CC_IDLE_DECAY_TIMEOUT: Duration = Duration::from_secs(4);
 const CC_LAN_IDLE_FLOOR_BYTES: u64 = 256 * 1024;
 const CC_RELAY_IDLE_FLOOR_BYTES: u64 = 36 * 1024;
@@ -606,6 +607,8 @@ const CC_SUBSTANTIAL_PACKET_BYTES: u64 = 380;
 const CC_SUBSTANTIAL_INFLIGHT_BYTES: u64 = 12 * 1024;
 const CC_DELAY_FREEZE_INFLATION: Duration = Duration::from_millis(65);
 const CC_DELAY_BACKOFF_INFLATION: Duration = Duration::from_millis(110);
+const CC_DELAY_GUARD_MIN_WINDOW_BYTES: u64 = 96 * 1024;
+const CC_DELAY_BACKOFF_FLOOR_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Default)]
 struct AetherRealtimeCcConfig;
@@ -708,7 +711,9 @@ impl AetherRealtimeCc {
             let prev = self.state.window;
             self.state.window = idle_floor;
             if !self.is_low_rtt_lan() {
-                self.state.ssthresh = (prev / 2).clamp(idle_floor * 2, 384 * 1024);
+                let ssthresh_lo = idle_floor.saturating_mul(2);
+                let ssthresh_hi = (384 * 1024).max(ssthresh_lo);
+                self.state.ssthresh = (prev / 2).clamp(ssthresh_lo, ssthresh_hi);
             }
             self.state.w_max = self.state.window as f64;
             self.state.cwnd_inc = 0;
@@ -741,7 +746,11 @@ impl AetherRealtimeCc {
 
         let is_wan_or_relay = self.observed_min_rtt >= Duration::from_millis(6)
             || self.observed_srtt >= Duration::from_millis(12);
-        if is_wan_or_relay && !srtt.is_zero() && !min_rtt.is_zero() {
+        if is_wan_or_relay
+            && self.state.window > CC_DELAY_GUARD_MIN_WINDOW_BYTES
+            && !srtt.is_zero()
+            && !min_rtt.is_zero()
+        {
             let queue_inflation = srtt.saturating_sub(min_rtt);
             if queue_inflation > CC_DELAY_BACKOFF_INFLATION {
                 let cooldown = srtt.max(Duration::from_millis(40));
@@ -750,10 +759,10 @@ impl AetherRealtimeCc {
                     .is_none_or(|t| now.saturating_duration_since(t) >= cooldown);
                 if can_backoff {
                     let trimmed = ((self.state.window.saturating_mul(80)) / 100)
-                        .max(24 * 1024)
+                        .max(CC_DELAY_BACKOFF_FLOOR_BYTES)
                         .max(self.minimum_window());
                     self.state.window = trimmed;
-                    self.state.ssthresh = trimmed;
+                    self.state.ssthresh = trimmed.max(128 * 1024);
                     self.state.w_max = trimmed as f64;
                     self.state.cwnd_inc = 0;
                     self.state.recovery_start_time = Some(now);
@@ -2026,7 +2035,7 @@ impl AetherNode {
                 protocol_version: PROTOCOL_VERSION,
                 viewer_endpoint_id: self.identity.public_bytes(),
                 short_code: normalized_code.clone(),
-                requested_caps: requested_caps | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA,
+                requested_caps: requested_caps | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC,
             },
         )
         .await?;
@@ -2335,7 +2344,7 @@ impl AetherNode {
 
         match host_pake.verify_viewer_response(&pake_msg_a, &client_confirm_mac) {
             Ok((server_confirm_mac, _audit_key)) => {
-                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA);
+                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -2406,7 +2415,7 @@ impl AetherNode {
             &signature,
         ) {
             Ok(()) => {
-                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA);
+                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -2503,7 +2512,7 @@ impl AetherNode {
             _ => None,
         };
         if let Some(server_confirm_mac) = server_confirm_mac {
-            let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA);
+            let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC);
             write_control_msg(
                 &mut ctrl_tx,
                 &ControlMessage::AuthResult {

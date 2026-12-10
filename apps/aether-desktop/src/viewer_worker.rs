@@ -125,7 +125,12 @@ pub fn spawn_remote_viewer_process(
                             .find(|l| !l.trim().is_empty() && !l.starts_with("note:"))
                             .map(str::to_string)
                     })
-                    .unwrap_or_else(|| "viewer exited with error".to_string());
+                    .unwrap_or_else(|| match out.status.code() {
+                        Some(code) => {
+                            format!("viewer exited with code {code} (0x{:08X})", code as u32)
+                        }
+                        None => "viewer exited with error".to_string(),
+                    });
                 let summary: String = summary_line.trim().chars().take(220).collect();
                 on_status(format!("Session error: {summary}"));
             }
