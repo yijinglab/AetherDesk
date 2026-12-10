@@ -11,7 +11,7 @@ use aether_net::{AetherNode, DualPathInputSender, IncomingDatagram, QuicConnecti
 use aether_proto::{
     summarize_target_label, ControlMessage, InputEvent, ReceiverFeedbackDatagram, CAP_AUDIO_STREAM,
     CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC,
-    CAP_DEFAULT_INTERACTIVE, CAP_FILE_TRANSFER,
+    CAP_DEFAULT_INTERACTIVE, CAP_FILE_TRANSFER, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION,
 };
 use aether_render::{
     build_viewport_loop, estimate_initial_viewport_size, run_viewport_blocking, DisplayScaleMode,
@@ -97,6 +97,8 @@ impl SharedDisplayTopology {
 struct RuntimeToolbarPrefs {
     fps: AtomicU8,
     yuv444: AtomicBool,
+    yuv444_supported: AtomicBool,
+    yuv444_unavailable_reason: Mutex<String>,
     fluid_motion: AtomicBool,
     vdd_dims: Mutex<(u32, u32)>,
     vdd_dpi: std::sync::atomic::AtomicU16,
@@ -116,12 +118,24 @@ impl RuntimeToolbarPrefs {
         Self {
             fps: AtomicU8::new(fps),
             yuv444: AtomicBool::new(yuv444),
+            yuv444_supported: AtomicBool::new(false),
+            yuv444_unavailable_reason: Mutex::new(String::new()),
             fluid_motion: AtomicBool::new(fluid_motion),
             vdd_dims: Mutex::new(init_vdd_dims),
             vdd_dpi: std::sync::atomic::AtomicU16::new(200),
             codec_tier: AtomicU8::new(init_tier.to_u8()),
             codec_degrade_badge: Mutex::new(init_badge),
         }
+    }
+
+    fn set_yuv444_support(&self, supported: bool, reason: String) {
+        self.yuv444_supported.store(supported, Ordering::Relaxed);
+        *self.yuv444_unavailable_reason.lock() = if supported { String::new() } else { reason };
+    }
+
+    fn can_use_hw_yuv444(&self) -> bool {
+        self.yuv444_supported.load(Ordering::Relaxed)
+            && self.active_tier() == CodecTier::HevcHardware
     }
 
     fn active_tier(&self) -> CodecTier {
@@ -443,6 +457,8 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     };
     let plan_fps = if fps == 0 { 60 } else { fps };
     let fluid_motion = config.fluid_motion;
+    let local_hw_yuv444 = ScreenDecoder::hevc_444_available();
+    let effective_yuv444 = config.yuv444 && local_hw_yuv444;
     let (init_negotiator, codec_note) = CodecNegotiator::from_capabilities(
         config.codec,
         ScreenDecoder::hevc_available(),
@@ -451,6 +467,16 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     if let Some(ref note) = codec_note {
         tracing::warn!("{note}");
     }
+    let startup_note = if config.yuv444 && !local_hw_yuv444 {
+        let why = ScreenDecoder::hw_yuv444_unavailable_reason();
+        tracing::warn!("Viewer lacks hardware HEVC 4:4:4 decode ({why}); staying on 4:2:0");
+        Some(
+            codec_note
+                .unwrap_or_else(|| format!("告警: 无法开启 4:4:4 原画（{why}），已保持硬件加速")),
+        )
+    } else {
+        codec_note
+    };
     let shared_negotiator = Arc::new(Mutex::new(init_negotiator));
 
     let (event_loop, proxy) = build_viewport_loop()?;
@@ -466,11 +492,15 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let requested_caps = if config.audio_enabled {
+    let mut requested_caps = if config.audio_enabled {
         CAP_DEFAULT_INTERACTIVE
     } else {
         CAP_DEFAULT_INTERACTIVE & !CAP_AUDIO_STREAM
     };
+    requested_caps |= CAP_YUV444_NEGOTIATION;
+    if local_hw_yuv444 {
+        requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
+    }
 
     // Initial connection (fail-fast if target/passcode is wrong on first connect).
     let (first_session, first_plan, first_monitor) = rt.block_on(async {
@@ -503,7 +533,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
             plan,
             fps,
             bitrate_mbps,
-            config.yuv444,
+            effective_yuv444,
             start_tier.uses_hevc(),
             fluid_motion,
         ) {
@@ -545,7 +575,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     let proxy_net = proxy.clone();
     let latest_net = latest_frame.clone();
     let fast_net = fast_move.clone();
-    let initial_note = codec_note;
+    let initial_note = startup_note;
     let neg_net = shared_negotiator.clone();
     let net_handle = rt.spawn(async move {
         let mut cur_res = config.resolution;
@@ -608,7 +638,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                         plan,
                         fps,
                         bitrate_mbps,
-                        config.yuv444,
+                        effective_yuv444,
                         cur_tier.uses_hevc(),
                         fluid_motion,
                     ) {
@@ -653,7 +683,8 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                 ViewerStreamConfig {
                     resolution: cur_res,
                     initial_scale: cur_scale,
-                    yuv444: config.yuv444,
+                    yuv444: effective_yuv444,
+                    local_hw_yuv444,
                     negotiator: neg_net.clone(),
                     audio_enabled: config.audio_enabled,
                     start_monitor: cur_monitor,
@@ -788,6 +819,7 @@ struct ViewerStreamConfig {
     resolution: StreamResolution,
     initial_scale: DisplayScaleMode,
     yuv444: bool,
+    local_hw_yuv444: bool,
     negotiator: Arc<Mutex<CodecNegotiator>>,
     audio_enabled: bool,
     start_monitor: u8,
@@ -931,6 +963,7 @@ fn emit_full_toolbar_state(
         vdd_dims: *prefs.vdd_dims.lock(),
         vdd_dpi: prefs.vdd_dpi.load(Ordering::Relaxed),
         degrade_mode: prefs.degrade_mode(),
+        yuv444_supported: prefs.can_use_hw_yuv444(),
         fps_cap: prefs.fps.load(Ordering::Relaxed),
         audio_muted,
     });
@@ -1107,6 +1140,30 @@ async fn handle_viewport_action(
             hud_notify.notify_one();
         }
         ViewportAction::SetDegradeMode(mode) => {
+            if mode == 2 && !prefs.can_use_hw_yuv444() {
+                let why = if cur_tier != CodecTier::HevcHardware {
+                    "当前会话已降级至 H.264/软编，不支持硬件 4:4:4".to_string()
+                } else {
+                    let stored = prefs.yuv444_unavailable_reason.lock().clone();
+                    if stored.is_empty() {
+                        "当前双端显卡不支持硬件 HEVC 4:4:4 编解码".to_string()
+                    } else {
+                        stored
+                    }
+                };
+                *hud_note.lock() = Some((
+                    format!("告警: 无法开启 4:4:4 原画（{why}），已保持硬件加速"),
+                    Instant::now(),
+                ));
+                sync_toolbar(
+                    *resolution.lock(),
+                    *scale_mode.lock(),
+                    active_monitor.load(Ordering::Relaxed),
+                    audio_muted.load(Ordering::Relaxed),
+                );
+                hud_notify.notify_one();
+                return true;
+            }
             let (new_yuv, new_fluid, desc) = match mode {
                 1 => (false, true, "极致跟手流畅"),
                 2 => (true, false, "YUV 4:4:4 原画"),
@@ -1502,6 +1559,7 @@ async fn drive_viewport_controls(
                 }
             }
             Some(tr) = degrade_rx.recv() => {
+                emit_toolbar();
                 // Only send `RequestCodecTier` when the Viewer's own decoder degraded (`!tr.from_host`);
                 // never echo a Host-originated `ReportActiveCodecTier` back as a permanent CAVLC lock.
                 if !tr.from_host
@@ -1885,14 +1943,23 @@ async fn run_viewer_streams(
         let g = setup.negotiator.lock();
         (g.active_tier(), g.hud_badge().map(str::to_string))
     };
+    let local_hw_yuv444 = setup.local_hw_yuv444;
+    let init_yuv444_reason = if !local_hw_yuv444 {
+        ScreenDecoder::hw_yuv444_unavailable_reason().to_string()
+    } else if (granted_caps & CAP_YUV444_NEGOTIATION) == 0 {
+        "被控端版本过旧，不支持硬件 4:4:4 能力检测".to_string()
+    } else {
+        "被控端显卡不支持硬件 HEVC 4:4:4 编码".to_string()
+    };
     let runtime_prefs = Arc::new(RuntimeToolbarPrefs::new(
         setup.fps,
-        setup.yuv444,
+        setup.yuv444 && local_hw_yuv444 && (granted_caps & CAP_YUV444_NEGOTIATION) != 0,
         setup.fluid_motion,
         init_vdd_dims,
         init_tier,
         init_badge,
     ));
+    runtime_prefs.set_yuv444_support(false, init_yuv444_reason);
     let prefs_ctrl = runtime_prefs.clone();
     let prefs_hud = runtime_prefs.clone();
     let prefs_decode = runtime_prefs.clone();
@@ -2017,6 +2084,9 @@ async fn run_viewer_streams(
                 decoder.set_force_openh264(true);
             }
             prefs_ref.codec_tier.store(tr.to.to_u8(), Ordering::Relaxed);
+            if tr.to != CodecTier::HevcHardware {
+                prefs_ref.yuv444.store(false, Ordering::Relaxed);
+            }
             *prefs_ref.codec_degrade_badge.lock() = Some(tr.hud_badge.clone());
             *note_ref.lock() = Some((tr.hud_alert.clone(), Instant::now()));
             pli_ref.store(true, Ordering::Relaxed);
@@ -3104,6 +3174,33 @@ async fn run_viewer_streams(
                         *transfer_note.lock() = Some((text, Instant::now()));
                         hud_notify.notify_one();
                     }
+                    ControlMessage::ReportYuv444Support { supported, reason } => {
+                        let eff_ok = local_hw_yuv444 && supported;
+                        let why = if !local_hw_yuv444 {
+                            ScreenDecoder::hw_yuv444_unavailable_reason().to_string()
+                        } else if reason.trim().is_empty() {
+                            "被控端显卡不支持硬件 HEVC 4:4:4 编码".to_string()
+                        } else {
+                            reason
+                        };
+                        runtime_prefs.set_yuv444_support(eff_ok, why.clone());
+                        if !eff_ok && runtime_prefs.yuv444.swap(false, Ordering::Relaxed) {
+                            *transfer_note.lock() = Some((
+                                format!("告警: 无法开启 4:4:4 原画（{why}），已自动切回硬件加速"),
+                                Instant::now(),
+                            ));
+                        }
+                        emit_full_toolbar_state(
+                            &proxy,
+                            *resolution_state.lock(),
+                            *scale_state.lock(),
+                            &topology,
+                            active_monitor.load(Ordering::Relaxed),
+                            &runtime_prefs,
+                            audio_muted.load(Ordering::Relaxed),
+                        );
+                        hud_notify.notify_one();
+                    }
                     ControlMessage::ReportActiveCodecTier { tier, reason } => {
                         let host_tier = CodecTier::from_u8(tier);
                         let maybe_tr = neg_ctrl_rx.lock().on_host_reported_tier(host_tier, &reason);
@@ -3116,8 +3213,20 @@ async fn run_viewer_streams(
                             runtime_prefs
                                 .codec_tier
                                 .store(tr.to.to_u8(), Ordering::Relaxed);
+                            if tr.to != CodecTier::HevcHardware {
+                                runtime_prefs.yuv444.store(false, Ordering::Relaxed);
+                            }
                             *runtime_prefs.codec_degrade_badge.lock() = Some(tr.hud_badge.clone());
                             *transfer_note.lock() = Some((tr.hud_alert.clone(), Instant::now()));
+                            emit_full_toolbar_state(
+                                &proxy,
+                                *resolution_state.lock(),
+                                *scale_state.lock(),
+                                &topology,
+                                active_monitor.load(Ordering::Relaxed),
+                                &runtime_prefs,
+                                audio_muted.load(Ordering::Relaxed),
+                            );
                             if tr.to.clamps_to_1080p() {
                                 let _ = degrade_tx.send(tr);
                             }
@@ -3406,6 +3515,12 @@ mod tests {
         );
         assert_eq!(prefs.degrade_mode(), 1);
         assert_eq!(prefs.active_tier(), CodecTier::HevcHardware);
+        assert!(!prefs.can_use_hw_yuv444());
+        prefs.set_yuv444_support(true, String::new());
+        assert!(prefs.can_use_hw_yuv444());
+        prefs.codec_tier.store(CodecTier::AvcHardware.to_u8(), Ordering::Relaxed);
+        assert!(!prefs.can_use_hw_yuv444());
+        prefs.codec_tier.store(CodecTier::HevcHardware.to_u8(), Ordering::Relaxed);
         prefs.yuv444.store(true, Ordering::Relaxed);
         assert_eq!(prefs.degrade_mode(), 2);
 

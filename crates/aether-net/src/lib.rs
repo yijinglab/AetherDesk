@@ -10,7 +10,7 @@ use aether_proto::{
     ClipboardFileEntry, ControlMessage, CursorPosDatagram, FileTransferFrame, InputEvent,
     RemoteDirEntry, SequencedInputFrame, SignedNodeLease, AETHER_ALPN, CAP_CLIPBOARD_MEDIA,
     CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_TRUSTED_AUTH,
-    FILE_CHUNK_BYTES,
+    CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FILE_CHUNK_BYTES,
     MAX_CLIPBOARD_FILE_BATCH_BYTES, MAX_CLIPBOARD_FILE_BATCH_ITEMS, MAX_CLIPBOARD_IMAGE_PIXELS,
     MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_FILE_TRANSFER_BYTES, PACKET_TYPE_AUDIO,
     PACKET_TYPE_CURSOR_POS, PACKET_TYPE_RECEIVER_FEEDBACK, PACKET_TYPE_URGENT_INPUT,
@@ -2048,7 +2048,12 @@ impl AetherNode {
                 protocol_version: PROTOCOL_VERSION,
                 viewer_endpoint_id: self.identity.public_bytes(),
                 short_code: normalized_code.clone(),
-                requested_caps: requested_caps | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC,
+                requested_caps: requested_caps
+                    | CAP_TRUSTED_AUTH
+                    | CAP_CODEC_NEGOTIATION
+                    | CAP_CLIPBOARD_MEDIA
+                    | CAP_CURSOR_SHAPE_RESYNC
+                    | CAP_YUV444_NEGOTIATION,
             },
         )
         .await?;
@@ -2357,7 +2362,7 @@ impl AetherNode {
 
         match host_pake.verify_viewer_response(&pake_msg_a, &client_confirm_mac) {
             Ok((server_confirm_mac, _audit_key)) => {
-                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC);
+                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -2428,7 +2433,7 @@ impl AetherNode {
             &signature,
         ) {
             Ok(()) => {
-                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC);
+                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -2525,7 +2530,7 @@ impl AetherNode {
             _ => None,
         };
         if let Some(server_confirm_mac) = server_confirm_mac {
-            let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC);
+            let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC);
             write_control_msg(
                 &mut ctrl_tx,
                 &ControlMessage::AuthResult {

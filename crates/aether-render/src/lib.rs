@@ -1253,6 +1253,7 @@ pub enum ViewportEvent {
         vdd_dims: (u32, u32),
         vdd_dpi: u16,
         degrade_mode: u8,
+        yuv444_supported: bool,
         fps_cap: u8,
         audio_muted: bool,
     },
@@ -3530,6 +3531,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 vdd_dims,
                 vdd_dpi,
                 degrade_mode,
+                yuv444_supported,
                 fps_cap,
                 audio_muted,
             } => {
@@ -3553,6 +3555,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     gpu.overlay_state.vdd_dims = vdd_dims;
                     gpu.overlay_state.vdd_dpi = vdd_dpi;
                     gpu.overlay_state.degrade_mode = degrade_mode;
+                    gpu.overlay_state.yuv444_supported = yuv444_supported;
                     gpu.overlay_state.fps_cap = fps_cap;
                     gpu.overlay_state.audio_muted = audio_muted;
                     gpu.overlay_state.dirty = true;

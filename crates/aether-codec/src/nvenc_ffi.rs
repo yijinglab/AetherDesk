@@ -44,6 +44,8 @@ pub const NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX: u32 = 0x0;
 pub const NV_ENC_BUFFER_FORMAT_UNDEFINED: u32 = 0x0000_0000;
 pub const NV_ENC_BUFFER_FORMAT_NV12: u32 = 0x0000_0001;
 pub const NV_ENC_BUFFER_FORMAT_ARGB: u32 = 0x0100_0000;
+pub const NV_ENC_BUFFER_FORMAT_AYUV: u32 = 0x0400_0000;
+pub const NV_ENC_BUFFER_FORMAT_ABGR: u32 = 0x1000_0000;
 
 pub const NV_ENC_INPUT_IMAGE: u32 = 0x0;
 
@@ -101,11 +103,27 @@ pub const NV_ENC_HEVC_PROFILE_MAIN_GUID: NvGuid = NvGuid {
     data4: [0x87, 0x8f, 0xf1, 0x25, 0x3b, 0x4d, 0xfd, 0xec],
 };
 
+/// `{51EC32B5-1B4C-453C-9CBD-B616BD621341}` (HEVC Range Extensions / FRExt for native 4:4:4).
+pub const NV_ENC_HEVC_PROFILE_FREXT_GUID: NvGuid = NvGuid {
+    data1: 0x51ec_32b5,
+    data2: 0x1b4c,
+    data3: 0x453c,
+    data4: [0x9c, 0xbd, 0xb6, 0x16, 0xbd, 0x62, 0x13, 0x41],
+};
+
 pub const NV_ENC_PRESET_P1_GUID: NvGuid = NvGuid {
     data1: 0xfc0a_8d3e,
     data2: 0x45f8,
     data3: 0x4cf8,
     data4: [0x80, 0xc7, 0x29, 0x88, 0x71, 0x59, 0x0e, 0xbf],
+};
+
+/// `{F581CFB8-88D6-4381-93F0-DF13F9C27DAB}` (P2: ultra-fast 4K/4:4:4 real-time ULL preset).
+pub const NV_ENC_PRESET_P2_GUID: NvGuid = NvGuid {
+    data1: 0xf581_cfb8,
+    data2: 0x88d6,
+    data3: 0x4381,
+    data4: [0x93, 0xf0, 0xdf, 0x13, 0xf9, 0xc2, 0x7d, 0xab],
 };
 
 /// `{90A7B826-DF06-4862-B9D2-CD6D73A08681}` (P4: balanced; still ~2-4 ms at 4K on current GPUs).

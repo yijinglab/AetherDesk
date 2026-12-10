@@ -12,11 +12,11 @@ use crate::nv12_layout::is_nv12_zero_poisoned;
 use crate::nvdec_ffi::{
     CUcontext, CUdevice, CUvideodecoder, CUvideoparser, CUvideoctxlock, CudaRectI16,
     CuvidPicParamsPrefix, NvdecApi, CUDA_MEMCPY2D, CUDA_SUCCESS, CUDA_VIDEO_CHROMA_420,
-    CUDA_VIDEO_CODEC_H264, CUDA_VIDEO_CODEC_HEVC, CUDA_VIDEO_CREATE_PREFER_CUVID,
-    CUDA_VIDEO_DEINTERLACE_WEAVE, CUDA_VIDEO_SURFACE_NV12, CUVIDDECODECAPS, CUVIDDECODECREATEINFO,
-    CUVIDPARSERDISPINFO, CUVIDPARSERPARAMS, CUVIDPROCPARAMS, CUVIDRECONFIGUREDECODERINFO,
-    CUVIDSOURCEDATAPACKET, CUVIDEOFORMAT, CUVID_PKT_ENDOFPICTURE, CU_MEMORYTYPE_DEVICE,
-    CU_MEMORYTYPE_HOST,
+    CUDA_VIDEO_CHROMA_444, CUDA_VIDEO_CODEC_H264, CUDA_VIDEO_CODEC_HEVC,
+    CUDA_VIDEO_CREATE_PREFER_CUVID, CUDA_VIDEO_DEINTERLACE_WEAVE, CUDA_VIDEO_SURFACE_NV12,
+    CUDA_VIDEO_SURFACE_YUV444, CUVIDDECODECAPS, CUVIDDECODECREATEINFO, CUVIDPARSERDISPINFO,
+    CUVIDPARSERPARAMS, CUVIDPROCPARAMS, CUVIDRECONFIGUREDECODERINFO, CUVIDSOURCEDATAPACKET,
+    CUVIDEOFORMAT, CUVID_PKT_ENDOFPICTURE, CU_MEMORYTYPE_DEVICE, CU_MEMORYTYPE_HOST,
 };
 use crate::{ChromaMode, DecodedYuvPlanes, VideoCodec};
 use std::ffi::c_void;
@@ -45,6 +45,7 @@ struct ParserCallbackState {
     chroma_format: i32,
     bit_depth_minus8: u32,
     bt709: bool,
+    verified_good_frames: u32,
     recycle: Option<DecodedYuvPlanes>,
     output: Option<DecodedYuvPlanes>,
     last_error: Option<String>,
@@ -112,6 +113,7 @@ unsafe extern "system" fn on_video_sequence(
                 state.width = target_w;
                 state.height = target_h;
                 state.coded_height = target_h;
+                state.verified_good_frames = 0;
                 return state.num_surfaces as i32;
             }
         }
@@ -125,6 +127,11 @@ unsafe extern "system" fn on_video_sequence(
     let num_surfaces = req_surfaces.max(10).min(20);
     let max_w = coded_w.max(4096);
     let max_h = coded_h.max(4096);
+    let out_fmt = if chroma_fmt == CUDA_VIDEO_CHROMA_444 {
+        CUDA_VIDEO_SURFACE_YUV444
+    } else {
+        CUDA_VIDEO_SURFACE_NV12
+    };
     let mut create_info = CUVIDDECODECREATEINFO {
         ulWidth: coded_w,
         ulHeight: coded_h,
@@ -136,7 +143,7 @@ unsafe extern "system" fn on_video_sequence(
         ulMaxWidth: max_w,
         ulMaxHeight: max_h,
         display_area,
-        OutputFormat: CUDA_VIDEO_SURFACE_NV12,
+        OutputFormat: out_fmt,
         DeinterlaceMode: CUDA_VIDEO_DEINTERLACE_WEAVE,
         ulTargetWidth: target_w,
         ulTargetHeight: target_h,
@@ -165,6 +172,7 @@ unsafe extern "system" fn on_video_sequence(
     state.codec_type = f.codec;
     state.chroma_format = chroma_fmt;
     state.bit_depth_minus8 = bit_depth;
+    state.verified_good_frames = 0;
     num_surfaces as i32
 }
 
@@ -200,6 +208,75 @@ unsafe fn map_and_copy_decoded_frame(
 
     let w = state.width as usize;
     let h = state.height as usize;
+
+    if state.chroma_format == CUDA_VIDEO_CHROMA_444 {
+        let mut out = state.recycle.take().unwrap_or_else(|| DecodedYuvPlanes {
+            width: state.width,
+            height: state.height,
+            chroma: ChromaMode::Yuv444,
+            bt709: true,
+            y_plane: Vec::new(),
+            u_plane: Vec::new(),
+            v_plane: Vec::new(),
+        });
+        out.width = state.width;
+        out.height = state.height;
+        out.chroma = ChromaMode::Yuv444;
+        out.bt709 = true;
+        out.y_plane.resize(w * h, 0);
+        out.u_plane.resize(w * h, 0);
+        out.v_plane.resize(w * h, 0);
+
+        let plane_stride = (pitch as u64) * u64::from(state.coded_height);
+        let copy_y = CUDA_MEMCPY2D {
+            srcMemoryType: CU_MEMORYTYPE_DEVICE,
+            srcDevice: dev_ptr,
+            srcPitch: pitch as usize,
+            dstMemoryType: CU_MEMORYTYPE_HOST,
+            dstHost: out.y_plane.as_mut_ptr() as *mut c_void,
+            dstPitch: w,
+            WidthInBytes: w,
+            Height: h,
+            ..Default::default()
+        };
+        let copy_u = CUDA_MEMCPY2D {
+            srcMemoryType: CU_MEMORYTYPE_DEVICE,
+            srcDevice: dev_ptr + plane_stride,
+            srcPitch: pitch as usize,
+            dstMemoryType: CU_MEMORYTYPE_HOST,
+            dstHost: out.u_plane.as_mut_ptr() as *mut c_void,
+            dstPitch: w,
+            WidthInBytes: w,
+            Height: h,
+            ..Default::default()
+        };
+        let copy_v = CUDA_MEMCPY2D {
+            srcMemoryType: CU_MEMORYTYPE_DEVICE,
+            srcDevice: dev_ptr + plane_stride * 2,
+            srcPitch: pitch as usize,
+            dstMemoryType: CU_MEMORYTYPE_HOST,
+            dstHost: out.v_plane.as_mut_ptr() as *mut c_void,
+            dstPitch: w,
+            WidthInBytes: w,
+            Height: h,
+            ..Default::default()
+        };
+        let rc_y = (state.api.cuMemcpy2D)(&copy_y);
+        let rc_u = (state.api.cuMemcpy2D)(&copy_u);
+        let rc_v = (state.api.cuMemcpy2D)(&copy_v);
+        let _ = (state.api.cuvidUnmapVideoFrame64)(state.decoder, dev_ptr);
+
+        if rc_y != CUDA_SUCCESS || rc_u != CUDA_SUCCESS || rc_v != CUDA_SUCCESS {
+            state.last_error = Some(format!(
+                "cuMemcpy2D(YUV444) failed: y={rc_y}, u={rc_u}, v={rc_v}"
+            ));
+            return 0;
+        }
+        state.verified_good_frames = state.verified_good_frames.saturating_add(1);
+        state.output = Some(out);
+        return 1;
+    }
+
     let uv_h = h / 2;
 
     let mut out = state.recycle.take().unwrap_or_else(|| DecodedYuvPlanes {
@@ -255,12 +332,13 @@ unsafe fn map_and_copy_decoded_frame(
         return 0;
     }
 
-    if is_nv12_zero_poisoned(&out.y_plane, &out.u_plane, w, h) {
+    if state.verified_good_frames < 8 && is_nv12_zero_poisoned(&out.y_plane, &out.u_plane, w, h) {
         state.last_error = Some(format!(
             "NVDEC surface {w}x{h} returned poisoned all-zero YUV (driver green-screen guard)"
         ));
         return 0;
     }
+    state.verified_good_frames = state.verified_good_frames.saturating_add(1);
 
     state.output = Some(out);
     1
@@ -336,6 +414,62 @@ impl NvdecDecoder {
     pub fn hevc_available() -> bool {
         static AVAIL: OnceLock<bool> = OnceLock::new();
         *AVAIL.get_or_init(|| Self::new(VideoCodec::Hevc).is_ok())
+    }
+
+    /// Returns `true` iff a local NVIDIA GPU natively supports hardware HEVC 4:4:4 (`YUV444`)
+    /// decoding with planar `CUDA_VIDEO_SURFACE_YUV444` output via `cuvidGetDecoderCaps`.
+    pub fn hevc_444_available() -> bool {
+        static AVAIL_444: OnceLock<bool> = OnceLock::new();
+        *AVAIL_444.get_or_init(|| {
+            let Ok(api) = get_nvdec_api() else {
+                return false;
+            };
+            let Some(get_caps) = api.cuvidGetDecoderCaps else {
+                return false;
+            };
+            unsafe {
+                let mut count: i32 = 1;
+                if let Some(get_count) = api.cuDeviceGetCount {
+                    if get_count(&mut count) != CUDA_SUCCESS || count <= 0 {
+                        return false;
+                    }
+                }
+                for idx in 0..count.min(8) {
+                    let mut dev: CUdevice = 0;
+                    if (api.cuDeviceGet)(&mut dev, idx) != CUDA_SUCCESS {
+                        continue;
+                    }
+                    let mut ctx: CUcontext = std::ptr::null_mut();
+                    if (api.cuDevicePrimaryCtxRetain)(&mut ctx, dev) != CUDA_SUCCESS
+                        || ctx.is_null()
+                    {
+                        continue;
+                    }
+                    let mut prev: CUcontext = std::ptr::null_mut();
+                    let supported = if (api.cuCtxPushCurrent)(ctx) == CUDA_SUCCESS {
+                        let mut caps = CUVIDDECODECAPS {
+                            eCodecType: CUDA_VIDEO_CODEC_HEVC,
+                            eChromaFormat: CUDA_VIDEO_CHROMA_444,
+                            nBitDepthMinus8: 0,
+                            ..Default::default()
+                        };
+                        let ok = get_caps(&mut caps) == CUDA_SUCCESS
+                            && caps.bIsSupported != 0
+                            && (caps.nOutputFormatMask & (1u16 << (CUDA_VIDEO_SURFACE_YUV444 as u16)))
+                                != 0;
+                        let _ = (api.cuCtxPopCurrent)(&mut prev);
+                        ok
+                    } else {
+                        false
+                    };
+                    let _ = (api.cuDevicePrimaryCtxRelease)(dev);
+                    if supported {
+                        return true;
+                    }
+                }
+                false
+            }
+        })
     }
 
     /// Selects a CUDA GPU that genuinely supports hardware NVDEC decoding for `codec` via
@@ -449,6 +583,7 @@ impl NvdecDecoder {
                 chroma_format: 0,
                 bit_depth_minus8: 0,
                 bt709: true,
+                verified_good_frames: 0,
                 recycle: None,
                 output: None,
                 last_error: None,

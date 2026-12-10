@@ -30,8 +30,9 @@ use windows::{
                 Common::{
                     DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
                     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT, DXGI_FORMAT_NV12,
-                    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT,
+                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
                 },
                 IDXGIDevice,
             },
@@ -94,6 +95,7 @@ pub(crate) struct D3d11VideoConverter {
     dst_dims: (u32, u32),
     vendor_id: u32,
     preserve_exact_even_dims: bool,
+    output_bgra: bool,
     active_src_format: Option<DXGI_FORMAT>,
     nv12_pool: Vec<Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>>,
     pool_cursor: usize,
@@ -106,10 +108,11 @@ impl D3d11VideoConverter {
     fn align_dst_dims(
         vendor_id: u32,
         preserve_exact_even_dims: bool,
+        output_bgra: bool,
         dst_w: u32,
         dst_h: u32,
     ) -> (u32, u32) {
-        if preserve_exact_even_dims {
+        if preserve_exact_even_dims || output_bgra {
             return ((dst_w & !1).max(16), (dst_h & !1).max(16));
         }
         let w = (dst_w & !15).max(16);
@@ -134,6 +137,7 @@ impl D3d11VideoConverter {
         dst_w: u32,
         dst_h: u32,
         preserve_exact_even_dims: bool,
+        output_bgra: bool,
     ) -> Result<Self, String> {
         unsafe {
             let multithread = device.cast::<ID3D11Multithread>().ok();
@@ -149,7 +153,13 @@ impl D3d11VideoConverter {
                 .and_then(|a| a.GetDesc().ok())
                 .map(|desc| desc.VendorId)
                 .unwrap_or(0);
-            let (dst_w, dst_h) = Self::align_dst_dims(vendor_id, preserve_exact_even_dims, dst_w, dst_h);
+            let (dst_w, dst_h) = Self::align_dst_dims(
+                vendor_id,
+                preserve_exact_even_dims,
+                output_bgra,
+                dst_w,
+                dst_h,
+            );
 
             let video_device: ID3D11VideoDevice = device
                 .cast()
@@ -191,12 +201,16 @@ impl D3d11VideoConverter {
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             );
 
-            // Legacy bitfield: RGB Full (0..255) -> YCbCr BT.709 Studio (16..235).
+            // Legacy bitfield: RGB Full (0..255) -> YCbCr BT.709 Studio (16..235), or RGB Full for 4:4:4.
             let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
                 _bitfield: 2 << 4,
             };
             let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                _bitfield: (1 << 2) | (1 << 4),
+                _bitfield: if output_bgra {
+                    2 << 4
+                } else {
+                    (1 << 2) | (1 << 4)
+                },
             };
             video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
             video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
@@ -209,7 +223,11 @@ impl D3d11VideoConverter {
                 );
                 vc1.VideoProcessorSetOutputColorSpace1(
                     &processor,
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                    if output_bgra {
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                    } else {
+                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                    },
                 );
             }
 
@@ -251,6 +269,7 @@ impl D3d11VideoConverter {
                     dst_w,
                     dst_h,
                     vendor_id,
+                    output_bgra,
                 )?;
                 *slot = Some((tex, out_view));
             }
@@ -270,6 +289,7 @@ impl D3d11VideoConverter {
                 dst_dims: (dst_w, dst_h),
                 vendor_id,
                 preserve_exact_even_dims,
+                output_bgra,
                 active_src_format: None,
                 nv12_pool,
                 pool_cursor: 0,
@@ -298,10 +318,17 @@ impl D3d11VideoConverter {
         dst_w: u32,
         dst_h: u32,
         preserve_exact_even_dims: bool,
+        output_bgra: bool,
     ) -> bool {
-        let (aligned_w, aligned_h) =
-            Self::align_dst_dims(self.vendor_id, preserve_exact_even_dims, dst_w, dst_h);
+        let (aligned_w, aligned_h) = Self::align_dst_dims(
+            self.vendor_id,
+            preserve_exact_even_dims,
+            output_bgra,
+            dst_w,
+            dst_h,
+        );
         self.preserve_exact_even_dims == preserve_exact_even_dims
+            && self.output_bgra == output_bgra
             && self.device_generation == device_generation
             && self.device_key == (device.as_raw() as usize)
             && self.src_dims == (src_w, src_h)
@@ -315,13 +342,9 @@ impl D3d11VideoConverter {
         width: u32,
         height: u32,
         vendor_id: u32,
+        output_bgra: bool,
     ) -> Result<(ID3D11Texture2D, ID3D11VideoProcessorOutputView), String> {
-        // On Intel (`0x8086`), pad the backing NV12 allocation to 32-pixel HEVC CTU boundaries
-        // (while `VideoProcessorSetStreamDestRect` & `dst_dims()` keep exact unpadded geometry)
-        // and prefer `RENDER_TARGET | SHADER_RESOURCE | DECODER` so `VplEncoder::encode_dxgi_surface`
-        // binds the CSC output texture directly in zero-copy VRAM (`can_direct_zero_copy = true`)
-        // without an 8-12 MB `CopySubresourceRegion` across UMA!
-        let (alloc_w, alloc_h) = if vendor_id == INTEL_PCI_VENDOR_ID {
+        let (alloc_w, alloc_h) = if !output_bgra && vendor_id == INTEL_PCI_VENDOR_ID {
             (((width + 31) & !31).max(32), ((height + 31) & !31).max(32))
         } else {
             (width, height)
@@ -340,7 +363,7 @@ impl D3d11VideoConverter {
             D3D11_BIND_RENDER_TARGET.0 as u32,
         ];
         let generic_candidates = [rt_sr, rt_ve, D3D11_BIND_RENDER_TARGET.0 as u32];
-        let bind_candidates: &[u32] = if vendor_id == INTEL_PCI_VENDOR_ID {
+        let bind_candidates: &[u32] = if !output_bgra && vendor_id == INTEL_PCI_VENDOR_ID {
             &intel_candidates
         } else {
             &generic_candidates
@@ -353,16 +376,19 @@ impl D3d11VideoConverter {
             },
         };
 
-        // Always keep VideoProcessorOutputView targets local (MiscFlags = 0): many AMD WDDM
-        // drivers reject CreateVideoProcessorOutputView on SHARED_KEYEDMUTEX surfaces. Cross-device
-        // sharing (AMF) uses `shared_bridge` (SHADER_RESOURCE + SHARED_KEYEDMUTEX) after Blt.
+        let out_format = if output_bgra {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        } else {
+            DXGI_FORMAT_NV12
+        };
+
         for &bind_flags in bind_candidates {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: alloc_w,
                 Height: alloc_h,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
+                Format: out_format,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -408,6 +434,7 @@ impl D3d11VideoConverter {
                     self.dst_dims.0,
                     self.dst_dims.1,
                     self.vendor_id,
+                    self.output_bgra,
                 )?;
                 self.nv12_pool[slot_idx] = Some(pair);
             }

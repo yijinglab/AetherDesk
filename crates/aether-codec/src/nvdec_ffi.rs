@@ -29,9 +29,11 @@ pub const CUDA_VIDEO_CODEC_HEVC: cudaVideoCodec = 8;
 
 pub type cudaVideoChromaFormat = i32;
 pub const CUDA_VIDEO_CHROMA_420: cudaVideoChromaFormat = 1;
+pub const CUDA_VIDEO_CHROMA_444: cudaVideoChromaFormat = 3;
 
 pub type cudaVideoSurfaceFormat = i32;
 pub const CUDA_VIDEO_SURFACE_NV12: cudaVideoSurfaceFormat = 0;
+pub const CUDA_VIDEO_SURFACE_YUV444: cudaVideoSurfaceFormat = 2;
 
 pub type cudaVideoDeinterlaceMode = i32;
 pub const CUDA_VIDEO_DEINTERLACE_WEAVE: cudaVideoDeinterlaceMode = 0;

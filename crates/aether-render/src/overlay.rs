@@ -133,6 +133,8 @@ pub struct OverlayState {
     pub vdd_dpi: u16,
     /// `0` = OfficeSharp, `1` = FluidMotion, `2` = YUV 4:4:4
     pub degrade_mode: u8,
+    /// True only when both Host and Viewer support native hardware HEVC 4:4:4.
+    pub yuv444_supported: bool,
     /// `0` = Auto, `30`, `60`, `120`
     pub fps_cap: u8,
     pub audio_muted: bool,
@@ -179,6 +181,7 @@ impl Default for OverlayState {
             vdd_dims: (3840, 2160),
             vdd_dpi: 200,
             degrade_mode: 0,
+            yuv444_supported: false,
             fps_cap: 0,
             audio_muted: false,
             relative_mouse: false,
@@ -1455,7 +1458,17 @@ fn rasterize_scene(
     // ========================================================================
     // 2. Short-Lived Action Toast (100% Click-Through, Only Shown on Events)
     // ========================================================================
-    if state.open_popover.is_none() && !state.confirm_disconnect_open {
+    let show_toast = !state.confirm_disconnect_open
+        && match state.open_popover {
+            None => true,
+            Some(OverlayPopover::Control) => state
+                .status_details
+                .active_note
+                .as_deref()
+                .is_some_and(|n| n.starts_with("告警:")),
+            Some(OverlayPopover::StatusDetails) => false,
+        };
+    if show_toast {
         if let Some(ref note) = state.status_details.active_note {
             if !note.is_empty() {
                 let (nw, nh) = measure_text(te, note, f_sm, true);
@@ -1874,22 +1887,53 @@ fn draw_control_popover(
             .iter()
             .enumerate()
     {
-        draw_choice_btn(
-            buf,
-            te,
-            &mut state.hits,
-            w,
-            h,
-            s,
-            px + pad + (idx as u32) * (sw + gap),
-            cy,
-            sw,
-            bh,
-            lbl,
-            f_sm,
-            state.degrade_mode == mode,
-            OverlayClick::SetDegradeMode(mode),
-        );
+        let bx = px + pad + (idx as u32) * (sw + gap);
+        if mode == 2 && !state.yuv444_supported {
+            let rad = sc(7, s);
+            blend_rounded_rect(buf, w, h, bx, cy, sw, bh, rad, [17, 24, 39, 165]);
+            stroke_rounded_rect(buf, w, h, bx, cy, sw, bh, rad, [51, 65, 85, 110]);
+            let dis_lbl = "4:4:4(不支持)";
+            let (tw, th) = measure_text(te, dis_lbl, f_sm, false);
+            let tx = bx + sw.saturating_sub(tw) / 2;
+            let ty = cy + bh.saturating_sub(th) / 2;
+            draw_label(
+                buf,
+                te,
+                w,
+                h,
+                tx,
+                ty,
+                sw.saturating_sub(sc(4, s)),
+                dis_lbl,
+                f_sm,
+                false,
+                [100, 116, 139, 195],
+            );
+            state.hits.push(HitTarget {
+                x: bx,
+                y: cy,
+                w: sw,
+                h: bh,
+                action: OverlayClick::SetDegradeMode(mode),
+            });
+        } else {
+            draw_choice_btn(
+                buf,
+                te,
+                &mut state.hits,
+                w,
+                h,
+                s,
+                bx,
+                cy,
+                sw,
+                bh,
+                lbl,
+                f_sm,
+                state.degrade_mode == mode,
+                OverlayClick::SetDegradeMode(mode),
+            );
+        }
     }
     cy += bh + sc(8, s);
 

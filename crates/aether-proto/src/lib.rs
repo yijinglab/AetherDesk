@@ -64,6 +64,11 @@ pub const CAP_CODEC_NEGOTIATION: u32 = 1 << 9;
 pub const CAP_CLIPBOARD_MEDIA: u32 = 1 << 10;
 /// Indicates Host support for `ControlMessage::RequestCursorShape` cache-miss resync.
 pub const CAP_CURSOR_SHAPE_RESYNC: u32 = 1 << 11;
+/// Indicates peer support for `ControlMessage::ReportYuv444Support` dynamic hardware 4:4:4 negotiation.
+pub const CAP_YUV444_NEGOTIATION: u32 = 1 << 12;
+/// Advertised by Viewer in `Hello.requested_caps` ONLY when the Viewer's local GPU hardware
+/// decoder natively supports real-time HEVC 4:4:4 hardware decoding (`NVDEC` `CUDA_VIDEO_CHROMA_444`).
+pub const CAP_VIEWER_HW_YUV444_DEC: u32 = 1 << 13;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
@@ -610,6 +615,13 @@ pub enum ControlMessage {
     /// the full `ControlMessage::CursorShape` RGBA bitmap (closed-loop self-healing on any cache miss).
     /// Sent only when `CAP_CURSOR_SHAPE_RESYNC` is granted; appended last for wire compatibility.
     RequestCursorShape,
+    /// Host reports whether bilateral hardware YUV 4:4:4 encoding + decoding is supported on the
+    /// active display adapter (or explains why `4:4:4 原画` was rejected), preventing CPU fallback freezes.
+    /// Sent only when `CAP_YUV444_NEGOTIATION` is granted; appended last for wire compatibility.
+    ReportYuv444Support {
+        supported: bool,
+        reason: String,
+    },
 }
 
 impl ControlMessage {

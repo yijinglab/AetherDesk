@@ -225,6 +225,7 @@ impl HwDecoder {
 /// falls back to Media Foundation. Environment failures (non-NVIDIA GPU, missing DLL) are not
 /// retried because they would fail identically.
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 fn open_nvenc_with_fallback(
     device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
     width: u32,
@@ -232,6 +233,7 @@ fn open_nvenc_with_fallback(
     bitrate_kbps: u32,
     fps: u32,
     codec: VideoCodec,
+    yuv444: bool,
 ) -> Result<nvenc::NvencEncoder, String> {
     use rate_plan::{is_profile_rejection, NvencProfile};
     match nvenc::NvencEncoder::new_d3d11(
@@ -242,11 +244,12 @@ fn open_nvenc_with_fallback(
         fps,
         codec,
         NvencProfile::Quality,
+        yuv444,
     ) {
         Ok(enc) => Ok(enc),
         Err(quality_err) if is_profile_rejection(&quality_err) => {
             tracing::warn!(
-                "NVENC quality profile (P4/VBR/AQ) rejected ({quality_err}); retrying safe P1/CBR"
+                "NVENC quality profile (AQ/VBR) rejected ({quality_err}); retrying safe P1/CBR"
             );
             nvenc::NvencEncoder::new_d3d11(
                 device,
@@ -256,6 +259,7 @@ fn open_nvenc_with_fallback(
                 fps,
                 codec,
                 NvencProfile::Safe,
+                yuv444,
             )
             .map_err(|safe_err| format!("{quality_err}; safe profile: {safe_err}"))
         }
@@ -279,6 +283,10 @@ impl HwEncoder {
 
     fn is_polaris(&self) -> bool {
         matches!(self, Self::Amf(a) if a.is_polaris())
+    }
+
+    fn is_yuv444(&self) -> bool {
+        matches!(self, Self::Nvenc(n) if n.is_yuv444())
     }
 
     fn uses_d3d11_surfaces(&self) -> bool {
@@ -399,6 +407,7 @@ impl HwEncoder {
 
 const CODEC_TAG_H264_I420: u8 = 0x26;
 const CODEC_TAG_HEVC_I420: u8 = 0x27;
+const CODEC_TAG_HEVC_YUV444: u8 = 0x28;
 const CODEC_TAG_TILE_YUV444: u8 = 0x44;
 const CODEC_FLAG_KEYFRAME: u8 = 0x01;
 /// Set when 4:2:0 H.264 luma/chroma use BT.709 studio coefficients (`D3D11VideoProcessor`).
@@ -500,7 +509,7 @@ pub fn is_keyframe_packet(packet: &[u8]) -> bool {
 pub fn packet_video_codec(packet: &[u8]) -> Option<VideoCodec> {
     match *packet.first()? {
         CODEC_TAG_H264_I420 => Some(VideoCodec::H264),
-        CODEC_TAG_HEVC_I420 => Some(VideoCodec::Hevc),
+        CODEC_TAG_HEVC_I420 | CODEC_TAG_HEVC_YUV444 => Some(VideoCodec::Hevc),
         _ => None,
     }
 }
@@ -755,6 +764,8 @@ pub struct ScreenEncoder {
     target_bitrate_kbps: u32,
     target_fps: u8,
     yuv444: bool,
+    hw_yuv444_active: bool,
+    yuv444_rejection: Option<String>,
     force_next_idr: bool,
     max_output: (u32, u32),
     i420_y: Vec<u8>,
@@ -844,6 +855,8 @@ impl ScreenEncoder {
             target_bitrate_kbps: 8_000,
             target_fps: 30,
             yuv444,
+            hw_yuv444_active: false,
+            yuv444_rejection: None,
             force_next_idr: true,
             max_output: DEFAULT_MAX_OUTPUT,
             i420_y: Vec::new(),
@@ -905,6 +918,37 @@ impl ScreenEncoder {
         }
     }
 
+    /// Probes whether this Host's primary GPU natively supports hardware HEVC 4:4:4 encoding.
+    pub fn probe_primary_hw_yuv444() -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            if !hardware_encoding_allowed() || !nvenc_allowed() {
+                return Err("被控端已禁用 NVIDIA 硬件编码，不支持硬件 4:4:4".into());
+            }
+            nvenc::NvencEncoder::probe_primary_adapter_hevc_yuv444()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err("被控端系统不支持硬件 4:4:4 编码".into())
+        }
+    }
+
+    /// Checks whether the active capture `ID3D11Device` supports hardware HEVC 4:4:4 encoding.
+    #[cfg(target_os = "windows")]
+    pub fn check_device_hw_yuv444(
+        device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    ) -> Result<(), String> {
+        if !hardware_encoding_allowed() || !nvenc_allowed() {
+            return Err("被控端已禁用 NVIDIA 硬件编码，不支持硬件 4:4:4".into());
+        }
+        nvenc::NvencEncoder::supports_hevc_yuv444_on_device(device)
+    }
+
+    /// Consumes a hardware 4:4:4 rejection notice emitted when an unsupported GPU rejected `4:4:4`.
+    pub fn take_yuv444_rejection(&mut self) -> Option<String> {
+        self.yuv444_rejection.take()
+    }
+
     /// Sets the largest H.264 frame size to produce. The desktop is downscaled to fit, keeping its
     /// aspect ratio. A change of output size re-creates the encoder and emits a keyframe.
     pub fn set_max_output(&mut self, max_w: u32, max_h: u32) {
@@ -952,6 +996,7 @@ impl ScreenEncoder {
                 true,
                 bt709,
                 self.active_codec,
+                self.hw_yuv444_active,
             ))
         } else if self.discard_until_idr {
             if !self.idr_submitted_since_drop {
@@ -966,6 +1011,7 @@ impl ScreenEncoder {
                 false,
                 bt709,
                 self.active_codec,
+                self.hw_yuv444_active,
             ))
         }
     }
@@ -1041,6 +1087,7 @@ impl ScreenEncoder {
         #[cfg(target_os = "windows")]
         {
             self.hw = None;
+            self.hw_yuv444_active = false;
             self.last_d3d11_surface = None;
             self.consecutive_empty_hw_submits = 0;
             self.last_hw_output_at = None;
@@ -1068,6 +1115,7 @@ impl ScreenEncoder {
         #[cfg(target_os = "windows")]
         if force {
             self.hw = None;
+            self.hw_yuv444_active = false;
             self.last_d3d11_surface = None;
             self.consecutive_empty_hw_submits = 0;
         }
@@ -1089,7 +1137,7 @@ impl ScreenEncoder {
     /// Reports the [`CodecTier`] used on the most recent encoded frame (`None` while in YUV444
     /// lossless mode or before frame #1).
     pub fn active_codec_tier(&self) -> Option<CodecTier> {
-        if self.yuv444 || self.h264_dims.0 == 0 {
+        if (self.yuv444 && !self.hw_yuv444_active) || self.h264_dims.0 == 0 {
             return None;
         }
         #[cfg(target_os = "windows")]
@@ -1113,7 +1161,7 @@ impl ScreenEncoder {
     /// transient UAC/lock-screen/resolution-switch/2 s cooldown bridges so `presenter` never
     /// welds the session onto `OpenH264Software` and self-heals back to hardware H.265/H.264.
     pub fn permanent_codec_tier_floor(&self) -> Option<CodecTier> {
-        if self.yuv444 || self.h264_dims.0 == 0 {
+        if (self.yuv444 && !self.hw_yuv444_active) || self.h264_dims.0 == 0 {
             return None;
         }
         #[cfg(target_os = "windows")]
@@ -1135,6 +1183,15 @@ impl ScreenEncoder {
         if self.yuv444 != yuv444 {
             self.yuv444 = yuv444;
             self.force_next_idr = true;
+            self.discard_until_idr = true;
+            self.idr_submitted_since_drop = false;
+            #[cfg(target_os = "windows")]
+            {
+                self.hw = None;
+                self.hw_yuv444_active = false;
+                self.gpu_csc = None;
+                self.last_d3d11_surface = None;
+            }
         }
         self.target_bitrate_kbps = target_bitrate_kbps.clamp(500, 1_000_000);
     }
@@ -1249,6 +1306,7 @@ impl ScreenEncoder {
                 .on_device_rebuilt(hardware_encoding_allowed(), is_sw_adapter);
             self.gpu_csc = None;
             self.hw = None;
+            self.hw_yuv444_active = false;
             self.last_d3d11_surface = None;
             self.hw_retry_after = None;
             self.gpu_csc_failed = false;
@@ -1292,9 +1350,11 @@ impl ScreenEncoder {
                 .and_then(|a| a.GetDesc().ok())
                 .is_some_and(|desc| desc.VendorId == 0x8086)
         };
-        let preserve_exact_dims = is_intel_adapter
-            && vpl_allowed()
-            && self.vpl_failed_device_key != Some(dev_key_probe);
+        let want_hw_yuv444 = self.yuv444 && self.hevc_requested && !self.hevc_failed;
+        let preserve_exact_dims = want_hw_yuv444
+            || (is_intel_adapter
+                && vpl_allowed()
+                && self.vpl_failed_device_key != Some(dev_key_probe));
         let csc_matches = self.gpu_csc.as_ref().is_some_and(|c| {
             c.matches(
                 &input.device,
@@ -1304,6 +1364,7 @@ impl ScreenEncoder {
                 enc_w,
                 enc_h,
                 preserve_exact_dims,
+                want_hw_yuv444,
             )
         });
         if !csc_matches {
@@ -1318,6 +1379,7 @@ impl ScreenEncoder {
                 enc_w,
                 enc_h,
                 preserve_exact_dims,
+                want_hw_yuv444,
             ) {
                 Ok(csc) => self.gpu_csc = Some(csc),
                 Err(err) => {
@@ -1342,6 +1404,7 @@ impl ScreenEncoder {
         } else {
             VideoCodec::H264
         };
+        let mut want_hw_yuv444 = self.yuv444 && used_codec == VideoCodec::Hevc;
         // Fast <0.5 ms in-place NVENC dynamic resolution switch (`1080p <-> 1536x880 <-> 4K`)
         // without destroying the NVENC hardware session or unloading `nvEncodeAPI64.dll`.
         if self.h264_dims != (enc_w, enc_h)
@@ -1349,6 +1412,7 @@ impl ScreenEncoder {
             && self.hw_device_gen == input.device_generation
             && self.hw_bt709
             && self.active_codec == used_codec
+            && self.hw_yuv444_active == want_hw_yuv444
         {
             let target_br = self.target_bitrate_kbps;
             let target_fps = self.target_fps;
@@ -1378,6 +1442,7 @@ impl ScreenEncoder {
             && self.hw_device_gen == input.device_generation
             && self.hw_bt709
             && self.active_codec == used_codec
+            && self.hw.as_ref().is_some_and(HwEncoder::is_yuv444) == want_hw_yuv444
         {
             let fps_changed = self.h264_fps.min(60) != self.target_fps.min(60);
             let is_vpl = matches!(self.hw, Some(HwEncoder::Vpl(_)));
@@ -1402,6 +1467,7 @@ impl ScreenEncoder {
 
         // Release any previous session before opening a new one (some GPUs cap concurrent sessions).
         self.hw = None;
+        self.hw_yuv444_active = false;
         self.last_d3d11_surface = None;
         if nvenc_allowed() && self.nvenc_failed_device_key != Some(dev_key) {
             let mut nv_res = open_nvenc_with_fallback(
@@ -1411,7 +1477,40 @@ impl ScreenEncoder {
                 self.target_bitrate_kbps,
                 u32::from(self.target_fps),
                 used_codec,
+                want_hw_yuv444,
             );
+            if nv_res.is_err() && want_hw_yuv444 {
+                tracing::warn!(
+                    "NVENC Direct HEVC 4:4:4 unavailable ({}); reverting cleanly to HW 4:2:0",
+                    nv_res.as_ref().err().map(String::as_str).unwrap_or_default()
+                );
+                self.yuv444 = false;
+                want_hw_yuv444 = false;
+                self.yuv444_rejection =
+                    Some("被控端 NVIDIA 显卡不支持硬件 HEVC 4:4:4 编码".to_string());
+                if let Ok(csc) = d3d11_csc::D3d11VideoConverter::new(
+                    &input.device,
+                    &input.context,
+                    input.device_generation,
+                    input.width,
+                    input.height,
+                    enc_w,
+                    enc_h,
+                    false,
+                    false,
+                ) {
+                    self.gpu_csc = Some(csc);
+                }
+                nv_res = open_nvenc_with_fallback(
+                    &input.device,
+                    enc_w,
+                    enc_h,
+                    self.target_bitrate_kbps,
+                    u32::from(self.target_fps),
+                    used_codec,
+                    false,
+                );
+            }
             if nv_res.is_err() && used_codec == VideoCodec::Hevc {
                 if let Ok(enc_h264) = open_nvenc_with_fallback(
                     &input.device,
@@ -1420,6 +1519,7 @@ impl ScreenEncoder {
                     self.target_bitrate_kbps,
                     u32::from(self.target_fps),
                     VideoCodec::H264,
+                    false,
                 ) {
                     tracing::warn!(
                         "NVENC Direct HEVC unavailable ({}); falling back to NVENC H.264",
@@ -1434,6 +1534,7 @@ impl ScreenEncoder {
                 Ok(mut enc) => {
                     enc.set_idr_boost(self.idr_boost);
                     enc.set_qp_cap_released(self.qp_cap_released);
+                    self.hw_yuv444_active = enc.is_yuv444();
                     self.backend = format!(
                         "NVENC Direct (VRAM zero-copy, {} {} ULL)",
                         used_codec.label(),
@@ -1601,6 +1702,7 @@ impl ScreenEncoder {
                         input.height,
                         enc_w,
                         enc_h,
+                        false,
                         false,
                     ) {
                         self.gpu_csc = Some(csc);
@@ -1855,10 +1957,29 @@ impl ScreenEncoder {
         }
 
         if self.yuv444 {
-            let bgra = fallback_bgra()?;
-            return self
-                .encode_yuv444_tiles(input.width as usize, even_w, even_h, bgra)
-                .map(Some);
+            // Never silently fall back to 33 MB/frame PCIe readback + pure-CPU LZ4 YUV444 tiles
+            // on GPUs without hardware HEVC 4:4:4 encode support (e.g. AMD AMF / Intel / H.264).
+            let hw_444_check = if self.force_openh264
+                || !hardware_encoding_allowed()
+                || !nvenc_allowed()
+            {
+                Err("当前会话已禁用或降级硬件编码，不支持硬件 4:4:4".to_string())
+            } else if !self.hevc_requested || self.hevc_failed {
+                Err("硬件 4:4:4 原画需要双端 HEVC 硬件加速支持".to_string())
+            } else {
+                nvenc::NvencEncoder::supports_hevc_yuv444_on_device(&input.device)
+            };
+            if let Err(reason) = hw_444_check {
+                tracing::warn!(
+                    "rejecting YUV 4:4:4 on unsupported capture GPU ({reason}); keeping HW 4:2:0"
+                );
+                self.yuv444 = false;
+                self.hw_yuv444_active = false;
+                self.yuv444_rejection = Some(reason);
+                self.force_next_idr = true;
+                self.hw = None;
+                self.gpu_csc = None;
+            }
         }
 
         let (enc_w, enc_h) = fit_within(
@@ -1873,15 +1994,33 @@ impl ScreenEncoder {
                 .hw
                 .as_ref()
                 .is_some_and(|hw| hw.uses_d3d11_surfaces());
-            // Route NVENC Direct uniformly through VRAM `D3d11VideoConverter` (`~0.15ms` zero-copy
-            // `BGRA/RGBA/R10G10B10A2/FP16 -> BT.709 Studio NV12`) by default. Bypassing CSC when
-            // `input.dims == enc.dims` flipped an active `NvencEncoder` session mid-stream between
-            // `NV_ENC_BUFFER_FORMAT_NV12` (scaled) and `NV_ENC_BUFFER_FORMAT_ARGB` (1:1) on
-            // resolution switches and caused U/V channel-swap purple screens on IddCx RGBA/10-bit
-            // virtual display swapchains (such as NetEase UU Remote `GameViewerIddDriver`).
-            let allow_nvenc_raw_bgra = std::env::var("AETHER_NVENC_RAW_BGRA")
-                .ok()
-                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+            // When hardware NVENC HEVC 4:4:4 is active at 1:1 SDR BGRA/RGBA, pass the capture
+            // texture straight into NVENC in zero-copy VRAM (0 ms CSC, full 4:4:4 chroma).
+            // When scaled or HDR, `gpu_csc` (`output_bgra = true`) scales/tone-maps to BGRA in VRAM.
+            let nvenc_direct_444_ok = if self.hw_yuv444_active
+                && self.hw.as_ref().is_some_and(HwEncoder::is_nvenc)
+                && input.width == enc_w
+                && input.height == enc_h
+            {
+                let mut src_desc =
+                    windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+                unsafe {
+                    input.texture.GetDesc(&mut src_desc);
+                }
+                matches!(
+                    src_desc.Format,
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM
+                        | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                        | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM
+                        | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                )
+            } else {
+                false
+            };
+            let allow_nvenc_raw_bgra = nvenc_direct_444_ok
+                || std::env::var("AETHER_NVENC_RAW_BGRA")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
             if allow_nvenc_raw_bgra
                 && self.hw.as_ref().is_some_and(HwEncoder::is_nvenc)
                 && input.width == enc_w
@@ -2237,7 +2376,7 @@ impl ScreenEncoder {
     /// Re-encodes the most recent H.264 frame already resident in encoder memory (`D3D11 NV12`,
     /// CPU `NV12`, or `I420`) without holding a full desktop `BGRA` copy on the presenter thread.
     pub fn reencode_last_frame(&mut self) -> Result<Option<EncodedVideoFrame>, CodecError> {
-        if self.yuv444 {
+        if self.yuv444 && !self.hw_yuv444_active {
             return Ok(None);
         }
         #[cfg(target_os = "windows")]
@@ -2334,7 +2473,7 @@ impl ScreenEncoder {
     pub fn has_pending_hw_output(&self) -> bool {
         #[cfg(target_os = "windows")]
         {
-            return !self.yuv444
+            return (!self.yuv444 || self.hw_yuv444_active)
                 && self.hw.as_ref().is_some_and(HwEncoder::has_pending_output);
         }
         #[cfg(not(target_os = "windows"))]
@@ -2347,7 +2486,7 @@ impl ScreenEncoder {
     /// completed asynchronously on the GPU).
     pub fn poll_pending_encoded(&mut self) -> Result<Option<EncodedVideoFrame>, CodecError> {
         #[cfg(target_os = "windows")]
-        if !self.yuv444 {
+        if !self.yuv444 || self.hw_yuv444_active {
             let (w, h, bt709) = (self.h264_dims.0, self.h264_dims.1, self.hw_bt709);
             loop {
                 let polled = match self.hw.as_mut() {
@@ -2474,6 +2613,7 @@ fn wrap_h264_packet(
     is_keyframe: bool,
     bt709: bool,
     codec: VideoCodec,
+    is_yuv444: bool,
 ) -> EncodedVideoFrame {
     let mut flags = 0u8;
     if is_keyframe {
@@ -2485,6 +2625,7 @@ fn wrap_h264_packet(
     let mut out = Vec::with_capacity(CODEC_HEADER_LEN + bitstream.len());
     out.push(match codec {
         VideoCodec::H264 => CODEC_TAG_H264_I420,
+        VideoCodec::Hevc if is_yuv444 => CODEC_TAG_HEVC_YUV444,
         VideoCodec::Hevc => CODEC_TAG_HEVC_I420,
     });
     out.push(flags);
@@ -2493,7 +2634,7 @@ fn wrap_h264_packet(
     out.extend_from_slice(bitstream);
     EncodedVideoFrame {
         is_keyframe,
-        is_yuv444: false,
+        is_yuv444,
         width,
         height,
         payload: Bytes::from(out),
@@ -2694,12 +2835,18 @@ impl ScreenDecoder {
                 }
                 Ok(last_planes)
             }
-            CODEC_TAG_HEVC_I420 => {
+            CODEC_TAG_HEVC_I420 | CODEC_TAG_HEVC_YUV444 => {
                 let stream_sig = (tag, width, height);
                 if !is_keyframe && (self.awaiting_keyframe || self.active_stream != Some(stream_sig))
                 {
                     self.awaiting_keyframe = true;
                     return Err(CodecError::NeedKeyframe);
+                }
+                if tag == CODEC_TAG_HEVC_YUV444 && !Self::hevc_444_available() {
+                    return Err(CodecError::CodecDegradeRequired(
+                        VideoCodec::Hevc,
+                        Self::hw_yuv444_unavailable_reason().to_string(),
+                    ));
                 }
                 #[cfg(target_os = "windows")]
                 {
@@ -2808,6 +2955,44 @@ impl ScreenDecoder {
         #[cfg(not(target_os = "windows"))]
         {
             false
+        }
+    }
+
+    /// Whether hardware HEVC 4:4:4 (`YUV444`) decoding is natively supported on this machine.
+    pub fn hevc_444_available() -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            hardware_decoding_allowed() && nvdec::NvdecDecoder::hevc_444_available()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    /// Human-readable Chinese reason why local hardware 4:4:4 decoding is unavailable.
+    pub fn hw_yuv444_unavailable_reason() -> &'static str {
+        #[cfg(target_os = "windows")]
+        {
+            if !hardware_decoding_allowed() {
+                "主控端已禁用硬件解码"
+            } else if amf_allowed()
+                && amf::AmfDecoder::hevc_available()
+                && !nvdec::NvdecDecoder::hevc_available()
+            {
+                "主控端显卡 (AMD AMF) 不支持硬件 4:4:4 硬解"
+            } else if vpl_allowed()
+                && vpl::VplDecoder::hevc_available()
+                && !nvdec::NvdecDecoder::hevc_available()
+            {
+                "主控端显卡 (Intel) 不支持硬件 4:4:4 硬解"
+            } else {
+                "主控端显卡不支持硬件 HEVC 4:4:4 硬解"
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            "主控端系统不支持硬件 4:4:4 硬解"
         }
     }
 

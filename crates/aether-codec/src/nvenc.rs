@@ -16,11 +16,12 @@ use crate::{
         NvEncReconfigureParams, NvEncRegisterResource, NvEncodeApiFunctionList, NvGuid,
         NvencStatus, PfnNvEncodeAPICreateInstance, PfnNvEncodeAPIGetMaxSupportedVersion,
         NVENCAPI_MAJOR_VERSION, NVENCAPI_MINOR_VERSION, NVENCAPI_VERSION,
-        NVENC_INFINITE_GOPLENGTH, NV_ENCODE_API_FUNCTION_LIST_VER, NV_ENC_BUFFER_FORMAT_ARGB,
-        NV_ENC_BUFFER_FORMAT_NV12, NV_ENC_BUFFER_FORMAT_UNDEFINED, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID,
-        NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER, NV_ENC_DEVICE_TYPE_DIRECTX,
-        NV_ENC_ERR_NEED_MORE_INPUT, NV_ENC_H264_ADAPTIVE_TRANSFORM_ENABLE,
-        NV_ENC_H264_ENTROPY_CODING_MODE_CABAC, NV_ENC_H264_PROFILE_HIGH_GUID,
+        NVENC_INFINITE_GOPLENGTH, NV_ENCODE_API_FUNCTION_LIST_VER, NV_ENC_BUFFER_FORMAT_ABGR,
+        NV_ENC_BUFFER_FORMAT_ARGB, NV_ENC_BUFFER_FORMAT_NV12, NV_ENC_BUFFER_FORMAT_UNDEFINED,
+        NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_CONFIG_VER,
+        NV_ENC_CREATE_BITSTREAM_BUFFER_VER, NV_ENC_DEVICE_TYPE_DIRECTX, NV_ENC_ERR_NEED_MORE_INPUT,
+        NV_ENC_H264_ADAPTIVE_TRANSFORM_ENABLE, NV_ENC_H264_ENTROPY_CODING_MODE_CABAC,
+        NV_ENC_H264_PROFILE_HIGH_GUID, NV_ENC_HEVC_PROFILE_FREXT_GUID,
         NV_ENC_HEVC_PROFILE_MAIN_GUID, NV_ENC_INITIALIZE_PARAMS_VER, NV_ENC_INPUT_IMAGE,
         NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX, NV_ENC_LOCK_BITSTREAM_VER,
         NV_ENC_MAP_INPUT_RESOURCE_VER, NV_ENC_MULTI_PASS_DISABLED,
@@ -28,7 +29,7 @@ use crate::{
         NV_ENC_PARAMS_RC_CBR, NV_ENC_PARAMS_RC_VBR, NV_ENC_PIC_FLAG_FORCEIDR,
         NV_ENC_PIC_FLAG_OUTPUT_SPSPPS, NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_STRUCT_FRAME,
         NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR, NV_ENC_PIC_TYPE_P, NV_ENC_PRESET_CONFIG_VER,
-        NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_RC_PARAMS_VER,
+        NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_RC_PARAMS_VER,
         NV_ENC_RECONFIGURE_PARAMS_VER, NV_ENC_REGISTER_RESOURCE_VER, NV_ENC_SUCCESS,
         NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
     },
@@ -37,15 +38,25 @@ use crate::{
 };
 use core::ffi::{c_void, CStr};
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use windows::{
     core::{s, w, Interface},
     Win32::{
         Foundation::{FreeLibrary, BOOL, HMODULE},
         Graphics::{
-            Direct3D11::{ID3D11Device, ID3D11Multithread, ID3D11Texture2D, D3D11_TEXTURE2D_DESC},
+            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
+            Direct3D11::{
+                D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+            },
             Dxgi::{
-                Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12},
-                IDXGIDevice,
+                Common::{
+                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_NV12,
+                    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                },
+                CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1,
+                DXGI_ADAPTER_FLAG_SOFTWARE,
             },
         },
         System::LibraryLoader::{GetProcAddress, LoadLibraryW},
@@ -53,6 +64,8 @@ use windows::{
 };
 
 const NVIDIA_PCI_VENDOR_ID: u32 = 0x10DE;
+const AMD_PCI_VENDOR_ID: u32 = 0x1002;
+const INTEL_PCI_VENDOR_ID: u32 = 0x8086;
 
 struct D3d11LockGuard<'a>(Option<&'a ID3D11Multithread>);
 
@@ -216,10 +229,10 @@ fn apply_rate_plan(rc: &mut NvEncRcParams, plan: &RatePlan, idr_scale: u8) {
     rc.bitfields = rc_bitfields(rc.bitfields, plan);
 }
 
-fn set_bt709_vui(vui: &mut NvEncConfigH264VuiParameters) {
+fn set_bt709_vui(vui: &mut NvEncConfigH264VuiParameters, full_range: bool) {
     vui.video_signal_type_present_flag = 1;
     vui.video_format = 5; // Unspecified
-    vui.video_full_range_flag = 0; // Studio range 16..235 matches D3D11VideoProcessor
+    vui.video_full_range_flag = u32::from(full_range);
     vui.colour_description_present_flag = 1;
     vui.colour_primaries = 1; // BT.709
     vui.transfer_characteristics = 1; // BT.709
@@ -228,14 +241,15 @@ fn set_bt709_vui(vui: &mut NvEncConfigH264VuiParameters) {
 
 fn configure_low_latency_config(
     cfg: &mut NvEncConfig,
-    #[allow(dead_code)]
     codec: VideoCodec,
     plan: &RatePlan,
     idr_scale: u8,
+    yuv444: bool,
 ) {
     cfg.version = NV_ENC_CONFIG_VER;
     cfg.profile_guid = match codec {
         VideoCodec::H264 => NV_ENC_H264_PROFILE_HIGH_GUID,
+        VideoCodec::Hevc if yuv444 => NV_ENC_HEVC_PROFILE_FREXT_GUID,
         VideoCodec::Hevc => NV_ENC_HEVC_PROFILE_MAIN_GUID,
     };
     cfg.gop_length = NVENC_INFINITE_GOPLENGTH;
@@ -259,7 +273,7 @@ fn configure_low_latency_config(
                 // enableIntraRefresh (10).
                 h.bitfields =
                     (h.bitfields | (1 << 12)) & !((1 << 4) | (1 << 5) | (1 << 7) | (1 << 10));
-                set_bt709_vui(&mut h.h264_vui_parameters);
+                set_bt709_vui(&mut h.h264_vui_parameters, false);
             }
             VideoCodec::Hevc => {
                 let h = &mut cfg.encode_codec_config.hevc_config;
@@ -270,13 +284,14 @@ fn configure_low_latency_config(
                 h.max_num_ref_frames_in_dpb = 1;
                 h.slice_mode = 0;
                 h.slice_mode_data = 0;
-                // repeatSPSPPS = 1 (bit 7), chromaFormatIDC = 1 (bits 9..10), pixelBitDepthMinus8 = 0 (11..13);
+                let chroma_idc: u32 = if yuv444 { 3 } else { 1 };
+                // repeatSPSPPS = 1 (bit 7), chromaFormatIDC (bits 9..10), pixelBitDepthMinus8 = 0 (11..13);
                 // clear SEI (2, 3), disableSPSPPS (6), enableIntraRefresh (8).
                 h.bitfields = (h.bitfields
                     & !((1 << 2) | (1 << 3) | (1 << 6) | (1 << 8) | (0b11 << 9) | (0b111 << 11)))
                     | (1 << 7)
-                    | (1 << 9);
-                set_bt709_vui(&mut h.hevc_vui_parameters);
+                    | (chroma_idc << 9);
+                set_bt709_vui(&mut h.hevc_vui_parameters, yuv444);
             }
         }
     }
@@ -290,6 +305,8 @@ pub struct NvencEncoder {
     width: u32,
     height: u32,
     codec: VideoCodec,
+    yuv444: bool,
+    preset_tag: &'static str,
     idr_scale: u8,
     profile: NvencProfile,
     /// QP ceiling lifted because the link is congested (see [`Self::set_qp_cap_released`]).
@@ -304,6 +321,7 @@ pub struct NvencEncoder {
 unsafe impl Send for NvencEncoder {}
 
 impl NvencEncoder {
+    #[allow(clippy::too_many_arguments)]
     pub fn new_d3d11(
         device: &ID3D11Device,
         width: u32,
@@ -312,7 +330,11 @@ impl NvencEncoder {
         fps: u32,
         codec: VideoCodec,
         profile: NvencProfile,
+        yuv444: bool,
     ) -> Result<Self, String> {
+        if yuv444 && codec != VideoCodec::Hevc {
+            return Err("NVENC hardware 4:4:4 encoding requires HEVC".into());
+        }
         let dxgi_dev: IDXGIDevice = device
             .cast()
             .map_err(|e| format!("ID3D11Device -> IDXGIDevice: {e}"))?;
@@ -413,31 +435,48 @@ impl NvencEncoder {
             VideoCodec::Hevc => NV_ENC_CODEC_HEVC_GUID,
         };
 
-        // Quality: P4 (balanced, ~2-4 ms at 4K) with spatial AQ + QP floor. Safe: the former
-        // P1 / CBR configuration, used when a driver rejects the quality profile.
-        let (preset_guid, preset_name) = match profile {
-            NvencProfile::Quality => (NV_ENC_PRESET_P4_GUID, "P4"),
-            NvencProfile::Safe => (NV_ENC_PRESET_P1_GUID, "P1"),
+        // Quality: at 4K or 4:4:4 prefer P2 (~1.8-3 ms/frame at 4K60) with spatial AQ + VBR,
+        // falling back to P4 if an older driver rejects P2; <=2K 4:2:0 uses P4. Safe: P1 / CBR.
+        let preset_candidates: &[(NvGuid, &'static str)] = match profile {
+            NvencProfile::Quality if width >= 3200 || yuv444 => &[
+                (NV_ENC_PRESET_P2_GUID, "P2"),
+                (NV_ENC_PRESET_P4_GUID, "P4"),
+            ],
+            NvencProfile::Quality => &[(NV_ENC_PRESET_P4_GUID, "P4")],
+            NvencProfile::Safe => &[(NV_ENC_PRESET_P1_GUID, "P1")],
         };
 
         let mut preset_cfg = NvEncPresetConfig {
             version: NV_ENC_PRESET_CONFIG_VER,
             ..Default::default()
         };
-        preset_cfg.preset_cfg.version = NV_ENC_CONFIG_VER;
-        let st = unsafe {
-            get_preset_ex(
-                session.encoder,
-                codec_guid,
-                preset_guid,
-                NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
-                &mut preset_cfg,
-            )
-        };
-        if st != NV_ENC_SUCCESS {
+        let mut chosen_preset = preset_candidates[0];
+        let mut preset_st = NV_ENC_SUCCESS;
+        for &(cand_guid, cand_name) in preset_candidates {
+            preset_cfg = NvEncPresetConfig {
+                version: NV_ENC_PRESET_CONFIG_VER,
+                ..Default::default()
+            };
+            preset_cfg.preset_cfg.version = NV_ENC_CONFIG_VER;
+            preset_st = unsafe {
+                get_preset_ex(
+                    session.encoder,
+                    codec_guid,
+                    cand_guid,
+                    NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                    &mut preset_cfg,
+                )
+            };
+            if preset_st == NV_ENC_SUCCESS {
+                chosen_preset = (cand_guid, cand_name);
+                break;
+            }
+        }
+        let (preset_guid, preset_name) = chosen_preset;
+        if preset_st != NV_ENC_SUCCESS {
             return Err(session.nvenc_err(
                 &format!("nvEncGetEncodePresetConfigEx({preset_name}/ULL)"),
-                st,
+                preset_st,
             ));
         }
 
@@ -445,7 +484,7 @@ impl NvencEncoder {
         let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(800_000_000) as u32;
         let plan = RatePlan::new(profile, bitrate_bps, fps, width, height, false);
         let mut encode_config = Box::new(preset_cfg.preset_cfg);
-        configure_low_latency_config(&mut encode_config, codec, &plan, idr_scale);
+        configure_low_latency_config(&mut encode_config, codec, &plan, idr_scale, yuv444);
 
         let mut init_params = NvEncInitializeParams {
             version: NV_ENC_INITIALIZE_PARAMS_VER,
@@ -510,12 +549,145 @@ impl NvencEncoder {
             width,
             height,
             codec,
+            yuv444,
+            preset_tag: preset_name,
             idr_scale,
             profile,
             qp_cap_released: false,
             sharpness_boost: false,
             frame_idx: 0,
         })
+    }
+
+    pub fn is_yuv444(&self) -> bool {
+        self.yuv444
+    }
+
+    /// Probes whether the given D3D11 display adapter natively supports hardware HEVC 4:4:4
+    /// encoding (cached per `(VendorId, DeviceId)`). Non-NVIDIA adapters (AMD AMF, Intel) and
+    /// NVIDIA chips lacking HEVC FRExt 4:4:4 return a concise Chinese explanation.
+    pub fn supports_hevc_yuv444_on_device(device: &ID3D11Device) -> Result<(), String> {
+        let (vendor_id, device_id) = unsafe {
+            let dxgi_dev: IDXGIDevice = device
+                .cast()
+                .map_err(|_| "被控端显卡不支持硬件 4:4:4 编码".to_string())?;
+            let adapter = dxgi_dev
+                .GetAdapter()
+                .map_err(|_| "被控端显卡不支持硬件 4:4:4 编码".to_string())?;
+            let desc = adapter
+                .GetDesc()
+                .map_err(|_| "被控端显卡不支持硬件 4:4:4 编码".to_string())?;
+            (desc.VendorId, desc.DeviceId)
+        };
+        if vendor_id == AMD_PCI_VENDOR_ID {
+            return Err("被控端显卡 (AMD AMF) 不支持硬件 4:4:4 编码".into());
+        }
+        if vendor_id == INTEL_PCI_VENDOR_ID {
+            return Err("被控端显卡 (Intel) 不支持硬件 4:4:4 编码".into());
+        }
+        if vendor_id != NVIDIA_PCI_VENDOR_ID {
+            return Err("被控端显卡不支持硬件 4:4:4 编码".into());
+        }
+
+        static CACHE: OnceLock<Mutex<HashMap<(u32, u32), Result<(), String>>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(cached) = cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(vendor_id, device_id))
+            .cloned()
+        {
+            return cached;
+        }
+        let probe = Self::new_d3d11(
+            device,
+            256,
+            256,
+            12_000,
+            60,
+            VideoCodec::Hevc,
+            NvencProfile::Quality,
+            true,
+        )
+        .or_else(|_| {
+            Self::new_d3d11(
+                device,
+                256,
+                256,
+                12_000,
+                60,
+                VideoCodec::Hevc,
+                NvencProfile::Safe,
+                true,
+            )
+        })
+        .map(|_| ())
+        .map_err(|_| "被控端 NVIDIA 显卡不支持硬件 HEVC 4:4:4 编码".to_string());
+        cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert((vendor_id, device_id), probe.clone());
+        probe
+    }
+
+    /// Probes the primary DXGI hardware display adapter for hardware HEVC 4:4:4 encoding support.
+    pub fn probe_primary_adapter_hevc_yuv444() -> Result<(), String> {
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1()
+                .map_err(|_| "被控端显卡不支持硬件 4:4:4 编码".to_string())?;
+            let mut idx = 0u32;
+            let mut fallback: Option<(u32, IDXGIAdapter)> = None;
+            let mut primary: Option<(u32, IDXGIAdapter)> = None;
+            while let Ok(adapter1) = factory.EnumAdapters1(idx) {
+                idx += 1;
+                if let Ok(desc) = adapter1.GetDesc1() {
+                    let is_sw = (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
+                    if is_sw {
+                        continue;
+                    }
+                    if let Ok(base) = adapter1.cast::<IDXGIAdapter>() {
+                        if adapter1.EnumOutputs(0).is_ok() && primary.is_none() {
+                            primary = Some((desc.VendorId, base));
+                            break;
+                        }
+                        if fallback.is_none() {
+                            fallback = Some((desc.VendorId, base));
+                        }
+                    }
+                }
+            }
+            let Some((vendor_id, adapter)) = primary.or(fallback) else {
+                return Err("被控端未检测到支持硬件 4:4:4 编码的显卡".into());
+            };
+            if vendor_id == AMD_PCI_VENDOR_ID {
+                return Err("被控端显卡 (AMD AMF) 不支持硬件 4:4:4 编码".into());
+            }
+            if vendor_id == INTEL_PCI_VENDOR_ID {
+                return Err("被控端显卡 (Intel) 不支持硬件 4:4:4 编码".into());
+            }
+            if vendor_id != NVIDIA_PCI_VENDOR_ID {
+                return Err("被控端显卡不支持硬件 4:4:4 编码".into());
+            }
+            let mut dev_opt: Option<ID3D11Device> = None;
+            let flags = D3D11_CREATE_DEVICE_FLAG(
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0,
+            );
+            D3D11CreateDevice(
+                Some(&adapter),
+                D3D_DRIVER_TYPE_UNKNOWN,
+                None,
+                flags,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut dev_opt),
+                None,
+                None,
+            )
+            .map_err(|_| "被控端 NVIDIA 显卡不支持硬件 HEVC 4:4:4 编码".to_string())?;
+            let dev = dev_opt
+                .ok_or_else(|| "被控端 NVIDIA 显卡不支持硬件 HEVC 4:4:4 编码".to_string())?;
+            Self::supports_hevc_yuv444_on_device(&dev)
+        }
     }
 
     #[allow(dead_code)]
@@ -541,9 +713,13 @@ impl NvencEncoder {
 
     /// Short label of the active quality profile for the HUD.
     pub fn profile_label(&self) -> &'static str {
-        match self.profile {
-            NvencProfile::Quality => "P4 AQ VBR",
-            NvencProfile::Safe => "P1 CBR",
+        match (self.yuv444, self.profile, self.preset_tag) {
+            (true, NvencProfile::Quality, "P2") => "4:4:4 P2 AQ VBR",
+            (true, NvencProfile::Quality, _) => "4:4:4 P4 AQ VBR",
+            (true, NvencProfile::Safe, _) => "4:4:4 P1 CBR",
+            (false, NvencProfile::Quality, "P2") => "P2 AQ VBR",
+            (false, NvencProfile::Quality, _) => "P4 AQ VBR",
+            (false, NvencProfile::Safe, _) => "P1 CBR",
         }
     }
 
@@ -704,7 +880,12 @@ impl NvencEncoder {
         }
         let buffer_format = match desc.Format {
             DXGI_FORMAT_NV12 => NV_ENC_BUFFER_FORMAT_NV12,
-            DXGI_FORMAT_B8G8R8A8_UNORM => NV_ENC_BUFFER_FORMAT_ARGB,
+            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                NV_ENC_BUFFER_FORMAT_ARGB
+            }
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+                NV_ENC_BUFFER_FORMAT_ABGR
+            }
             other => {
                 return Err(format!(
                     "NVENC input texture unsupported format {:?} ({}x{})",

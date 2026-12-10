@@ -1414,6 +1414,7 @@ pub struct VplDecoder {
     stream_buf: Vec<u8>,
     init_dims: (u16, u16),
     stream_dims: (u32, u32),
+    verified_good_frames: u32,
     label: String,
 }
 
@@ -1536,6 +1537,7 @@ impl VplDecoder {
                 stream_buf: Vec::with_capacity(512 * 1024),
                 init_dims: (0, 0),
                 stream_dims: (0, 0),
+                verified_good_frames: 0,
                 label,
             })
         }
@@ -1687,6 +1689,7 @@ impl VplDecoder {
         self.surface_total_bytes = total_bytes;
         self.init_dims = (surf_w, surf_h);
         self.stream_dims = (req_w, req_h);
+        self.verified_good_frames = 0;
         self.decoder_open = true;
         Ok(())
     }
@@ -1702,6 +1705,7 @@ impl VplDecoder {
         req_w: u32,
         req_h: u32,
         bt709: bool,
+        check_zero_canary: bool,
         reuse: Option<DecodedYuvPlanes>,
     ) -> Result<Option<DecodedYuvPlanes>, String> {
         if surf.is_null() {
@@ -1781,7 +1785,7 @@ impl VplDecoder {
         out.v_plane.clear();
         copy_strided_plane_into(y_slice, pitch, w, h, &mut out.y_plane);
         copy_strided_plane_into(uv_slice, pitch, w, uv_h, &mut out.u_plane);
-        if crate::nv12_layout::is_nv12_zero_poisoned(&out.y_plane, &out.u_plane, w, h) {
+        if check_zero_canary && crate::nv12_layout::is_nv12_zero_poisoned(&out.y_plane, &out.u_plane, w, h) {
             return Err(format!(
                 "Intel oneVPL NV12 surface {w}x{h} returned poisoned all-zero YUV"
             ));
@@ -1901,8 +1905,11 @@ impl VplDecoder {
                                 width,
                                 height,
                                 bt709,
+                                self.verified_good_frames < 8,
                                 reuse,
                             )? {
+                                self.verified_good_frames =
+                                    self.verified_good_frames.saturating_add(1);
                                 latest = Some(planes);
                             }
                         }
@@ -1988,8 +1995,13 @@ impl VplDecoder {
                                             width,
                                             height,
                                             bt709,
+                                            self.verified_good_frames < 8,
                                             reuse,
                                         )?;
+                                        if latest.is_some() {
+                                            self.verified_good_frames =
+                                                self.verified_good_frames.saturating_add(1);
+                                        }
                                     }
                                     break;
                                 }
