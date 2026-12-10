@@ -471,7 +471,7 @@ pub fn generate_pba_birthday_ports(base_port: u16, limit: usize) -> Vec<u16> {
     }
     let mut out = Vec::with_capacity(limit);
     let mut seen = HashSet::with_capacity(limit);
-    let mut push = |p_i32: i32| -> bool {
+    let push = |out: &mut Vec<u16>, seen: &mut HashSet<u16>, p_i32: i32| -> bool {
         if out.len() >= limit {
             return false;
         }
@@ -486,12 +486,12 @@ pub fn generate_pba_birthday_ports(base_port: u16, limit: usize) -> Vec<u16> {
 
     // 1. Immediate cluster around `base_port`
     for off in 1..=56i32 {
-        if !push(i32::from(base_port) + off) {
+        if !push(&mut out, &mut seen, i32::from(base_port) + off) {
             return out;
         }
     }
     for off in 1..=24i32 {
-        if !push(i32::from(base_port) - off) {
+        if !push(&mut out, &mut seen, i32::from(base_port) - off) {
             return out;
         }
     }
@@ -502,7 +502,7 @@ pub fn generate_pba_birthday_ports(base_port: u16, limit: usize) -> Vec<u16> {
     for phase in [0i32, 1, 2] {
         let mut p = pba_start + phase;
         while p <= pba_end {
-            if !push(p) {
+            if !push(&mut out, &mut seen, p) {
                 return out;
             }
             p += 3;
@@ -516,7 +516,7 @@ pub fn generate_pba_birthday_ports(base_port: u16, limit: usize) -> Vec<u16> {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         let p = 1024 + ((state >> 32) as usize % (65535 - 1024));
-        if !push(p as i32) {
+        if !push(&mut out, &mut seen, p as i32) {
             break;
         }
     }

@@ -2604,6 +2604,7 @@ impl AetherNode {
                 viewer_id,
                 granted_caps,
                 configured_relay_url: self.configured_relay_url(),
+                local_endpoint: self.endpoint.clone(),
             })
         } else {
             send_auth_rejection_and_flush(

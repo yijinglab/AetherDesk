@@ -1386,18 +1386,23 @@ impl UdpFastPath {
         // 3. STUN reflexive public addresses (latest observed port first!)
         let mut cands: Vec<SocketAddr> = Vec::with_capacity(24);
         let mut seen: HashSet<SocketAddr> = HashSet::new();
-        let mut push_cand = |addr: SocketAddr| {
-            if cands.len() < 48 && addr.port() > 0 && seen.insert(addr) {
-                cands.push(addr);
-            }
-        };
+        let push_cand =
+            |cands: &mut Vec<SocketAddr>, seen: &mut HashSet<SocketAddr>, addr: SocketAddr| {
+                if cands.len() < 48 && addr.port() > 0 && seen.insert(addr) {
+                    cands.push(addr);
+                }
+            };
 
         for ip in &local_ips {
             match ip {
-                IpAddr::V4(v4) => push_cand(SocketAddr::new(IpAddr::V4(*v4), self.v4_local_port)),
+                IpAddr::V4(v4) => push_cand(
+                    &mut cands,
+                    &mut seen,
+                    SocketAddr::new(IpAddr::V4(*v4), self.v4_local_port),
+                ),
                 IpAddr::V6(v6) => {
                     if let Some(p6) = self.v6_local_port {
-                        push_cand(SocketAddr::new(IpAddr::V6(*v6), p6));
+                        push_cand(&mut cands, &mut seen, SocketAddr::new(IpAddr::V6(*v6), p6));
                     }
                 }
             }
@@ -1405,10 +1410,10 @@ impl UdpFastPath {
         if let Some(wan) = mapped_wan {
             nat_kind = NatMappingKind::EndpointIndependent;
             port_delta = 0;
-            push_cand(wan);
+            push_cand(&mut cands, &mut seen, wan);
         }
         for addr in stun_addrs {
-            push_cand(addr);
+            push_cand(&mut cands, &mut seen, addr);
         }
 
         // Loopback fallback for isolated local/CI tests with zero non-loopback interfaces or loopback relay.
@@ -1416,10 +1421,11 @@ impl UdpFastPath {
         if cands.is_empty() || relay_is_loopback || extra_local_ips.iter().any(|ip| ip.is_loopback())
         {
             self.local_has_loopback_cand.store(true, Ordering::Relaxed);
-            push_cand(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                self.v4_local_port,
-            ));
+            push_cand(
+                &mut cands,
+                &mut seen,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.v4_local_port),
+            );
         }
 
         *self.local_nat_profile.write() = (nat_kind, port_delta);
