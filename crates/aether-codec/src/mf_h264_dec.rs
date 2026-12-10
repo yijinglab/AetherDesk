@@ -672,7 +672,14 @@ impl MfH264Decoder {
             Ok(()) => {
                 if let Some(sample) = sample {
                     let reuse = latest.take().or_else(|| recycle.take());
-                    *latest = Some(self.read_nv12_picture(&sample, width, height, bt709, reuse)?);
+                    match self.read_nv12_picture(&sample, width, height, bt709, reuse) {
+                        Ok(planes) => *latest = Some(planes),
+                        Err(err) if err.starts_with("stale DXVA surface ") => {
+                            let _ = self.select_nv12_output();
+                            self.stream_changed = true;
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
                 Ok(true)
             }

@@ -285,6 +285,50 @@ impl DisplayScaleMode {
     }
 }
 
+/// Estimates the physical client dimensions `(win_w, win_h)` that `ViewportApp::initial_window_layout`
+/// will create on the primary monitor, allowing `StreamResolution::Auto` to negotiate the target
+/// resolution on frame #1 without a blind `1920x1080 -> 4K` startup resize jump.
+pub fn estimate_initial_viewport_size(host_w: u32, host_h: u32) -> Option<(u32, u32)> {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetSystemMetrics(n_index: i32) -> i32;
+            fn GetDpiForSystem() -> u32;
+        }
+        if host_w < 2 || host_h < 2 {
+            return None;
+        }
+        let (mon_w, mon_h, dpi) =
+            unsafe { (GetSystemMetrics(0), GetSystemMetrics(1), GetDpiForSystem()) };
+        if mon_w <= 0 || mon_h <= 0 {
+            return None;
+        }
+        let hw = f64::from(host_w);
+        let hh = f64::from(host_h);
+        let max_w = f64::from(mon_w) * 0.88;
+        let max_h = f64::from(mon_h) * 0.82;
+        let scale_factor = (f64::from(dpi.max(96)) / 96.0).max(1.0);
+        let mut k = scale_factor.floor();
+        while k > 1.0 && (hw * k > max_w || hh * k > max_h) {
+            k -= 1.0;
+        }
+        let fit = if hw * k <= max_w && hh * k <= max_h {
+            k
+        } else {
+            (max_w / hw).min(max_h / hh)
+        };
+        let win_w = (hw * fit).round().max(320.0).min(f64::from(mon_w)) as u32;
+        let win_h = (hh * fit).round().max(180.0).min(f64::from(mon_h)) as u32;
+        Some((win_w, win_h))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (host_w, host_h);
+        None
+    }
+}
+
 #[derive(Default)]
 struct FrameSlotState {
     latest: Option<DecodedYuvPlanes>,

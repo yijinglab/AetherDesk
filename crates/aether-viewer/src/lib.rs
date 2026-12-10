@@ -14,8 +14,8 @@ use aether_proto::{
     CAP_FILE_TRANSFER,
 };
 use aether_render::{
-    build_viewport_loop, run_viewport_blocking, DisplayScaleMode, FastMoveSlot, LatestFrameQueue,
-    ViewportAction, ViewportEvent, ViewportProxy, ViewportSinks,
+    build_viewport_loop, estimate_initial_viewport_size, run_viewport_blocking, DisplayScaleMode,
+    FastMoveSlot, LatestFrameQueue, ViewportAction, ViewportEvent, ViewportProxy, ViewportSinks,
 };
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
@@ -404,10 +404,11 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
             .connect_viewer_with_caps(&config.target, &config.passcode, requested_caps)
             .await?;
         let start_tier = shared_negotiator.lock().active_tier();
+        let est_window = estimate_initial_viewport_size(s.desktop_width, s.desktop_height);
         let plan = plan_for_tier(
             config.resolution,
             (s.desktop_width, s.desktop_height),
-            None,
+            est_window,
             plan_fps,
             start_tier,
         );

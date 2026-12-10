@@ -47,11 +47,22 @@ impl NetworkTier {
     /// full target frame rate over 50-95 ms WAN/Relay links without ACK-window starvation.
     pub fn max_inflight_frames(self) -> u32 {
         match self {
-            Self::Tier1Lan => 4,
+            Self::Tier1Lan => 6,
             Self::Tier2Ipv6Direct => 8,
             Self::Tier3Ipv4P2p => 8,
             Self::Tier4XdpRelay => 10,
             Self::Tier5PublicRelay => 8,
+        }
+    }
+
+    /// Monotonic quality rank of this network path (`0 = L5-Relay` .. `4 = L1-LAN`).
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Tier5PublicRelay => 0,
+            Self::Tier4XdpRelay => 1,
+            Self::Tier3Ipv4P2p => 2,
+            Self::Tier2Ipv6Direct => 3,
+            Self::Tier1Lan => 4,
         }
     }
 

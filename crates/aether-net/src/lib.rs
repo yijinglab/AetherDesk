@@ -590,8 +590,9 @@ pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 //
 // `AetherRealtimeCc` eliminates this without BBRv3's periodic 5-second `ProbeRtt` 50% rate drops:
 //   - RFC 7661 Congestion Window Validation: after `>= 4 s` without media bursts (`>= 380 B`
-//     packets or `>= 12 KiB` in-flight), decays `cwnd` to `36 KiB` on WAN/Relay (`min_rtt >= 6 ms`)
-//     or `256 KiB` on `< 6 ms` LAN, aligning QUIC burst size with TCP slow-start after idle.
+//     packets or `>= 12 KiB` in-flight), decays `cwnd` to `128 KiB` on WAN/Relay (`min_rtt >= 20 ms`)
+//     or `256 KiB` on `< 20 ms` LAN/Metro Direct, preventing multi-megabyte post-idle TCP
+//     bufferbloat while still sending a complete post-idle 2K/4K P-frame + cursor in 0 extra RTTs.
 //   - Lossless TCP-Tunnel Delay-Gradient Guard: on WAN/Relay (`min_rtt >= 6 ms`), caps `cwnd` at
 //     `768 KiB` (`> 100 Mbps` @ `60 ms`), freezes upward growth when `srtt - min_rtt > 65 ms`, and
 //     trims `cwnd` by `0.80x` once per RTT when `srtt - min_rtt > 110 ms`.
@@ -601,7 +602,7 @@ const CC_CUBIC_C: f64 = 0.4;
 const CC_INITIAL_WINDOW_BYTES: u64 = 64 * 1024;
 const CC_IDLE_DECAY_TIMEOUT: Duration = Duration::from_secs(4);
 const CC_LAN_IDLE_FLOOR_BYTES: u64 = 256 * 1024;
-const CC_RELAY_IDLE_FLOOR_BYTES: u64 = 36 * 1024;
+const CC_RELAY_IDLE_FLOOR_BYTES: u64 = 128 * 1024;
 const CC_WAN_MAX_WINDOW_BYTES: u64 = 768 * 1024;
 const CC_SUBSTANTIAL_PACKET_BYTES: u64 = 380;
 const CC_SUBSTANTIAL_INFLIGHT_BYTES: u64 = 12 * 1024;
@@ -693,8 +694,8 @@ impl AetherRealtimeCc {
     #[inline]
     fn is_low_rtt_lan(&self) -> bool {
         !self.observed_min_rtt.is_zero()
-            && self.observed_min_rtt < Duration::from_millis(6)
-            && self.observed_srtt < Duration::from_millis(12)
+            && self.observed_min_rtt < Duration::from_millis(20)
+            && self.observed_srtt < Duration::from_millis(35)
     }
 
     fn maybe_decay_after_idle(&mut self, now: Instant) {

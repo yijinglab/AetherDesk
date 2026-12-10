@@ -218,10 +218,17 @@ impl Drop for AmfEncoder {
                 let _ = ((*(*self.encoder).pVtbl).Flush)(self.encoder);
                 let _ = ((*(*self.encoder).pVtbl).Terminate)(self.encoder);
                 let _ = ((*(*self.encoder).pVtbl).Release)(self.encoder);
+                self.encoder = std::ptr::null_mut();
+            }
+            {
+                let _lock = AmfContextDx11Lock::acquire(self.context, self.multithread.as_ref());
+                self.reencode_nv12 = None;
+                self.imm_context.Flush();
             }
             if !self.context.is_null() {
                 let _ = ((*(*self.context).pVtbl).Terminate)(self.context);
                 let _ = ((*(*self.context).pVtbl).Release)(self.context);
+                self.context = std::ptr::null_mut();
             }
         }
     }
@@ -1167,20 +1174,20 @@ impl AmfDecoder {
         // - `LowLatencyDecode`: int64(1) on AMF >= 1.4.33, fallback bool(true) on legacy drivers.
         // - `ReorderMode = 2` (`AMF_VIDEO_DECODER_MODE_LOW_LATENCY`, 0-frame DPB reorder delay).
         // - `TimestampMode = 0` (`AMF_TS_PRESENTATION`, reliable Annex-B PTS passthrough).
-        // - `SurfaceCopy = true` (`AMF_VIDEO_DECODER_SURFACE_COPY` in `AMF_Video_Decode_API.md` §2.2):
-        //   detaches every output `AMFSurface` into an isolated standalone DX11 texture (~0.3 ms on
-        //   AMD APU UMA) so staging readback never shares a live DPB subresource with `amfrt64.dll`'s
-        //   background VCN worker thread.
+        // - `SurfaceCopy = false` (`amfdec.c` default): avoids `AMF_DIRECTX_FAILED (18)` inside
+        //   `QueryOutput()` on AMD drivers (`amfrtdrv64.dll` pre-1.4.33 / GPUOpen AMF #605) where
+        //   `D3D11_BIND_DECODER` surfaces lack `D3D11_BIND_SHADER_RESOURCE`, and eliminates a
+        //   redundant 6-8 ms 4K VRAM copy per frame. Thread safety & WDDM deferred-destruction
+        //   safety are guaranteed by `AmfContextDx11Lock` + immediate `AMFSurface::Release` after
+        //   exact 1:1 staging copy + true `AMF_EOF` drain before teardown.
         // - `AdaptiveResolutionChange = false`: avoids post-`Init` `ExtraData` mutation and
-        //   in-place `ReInit` races on legacy AMD drivers (`amfrtdrv64.dll` pre-1.4.33); resolution
-        //   changes drain to true `AMF_EOF`, flush D3D11 deferred destruction, and `Init` a fresh
-        //   CTU-aligned component with `ExtraData` attached strictly before `Init()`.
+        //   1080p-locked `AllocSize` caps; exact SPS dimensions match `CurrentSize` without looping.
         if !try_set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_i64(1)) {
             set_prop(decoder, "LowLatencyDecode", AMFVariantStruct::from_bool(true));
         }
         set_prop(decoder, "ReorderMode", AMFVariantStruct::from_i64(2));
         set_prop(decoder, "TimestampMode", AMFVariantStruct::from_i64(0));
-        set_prop(decoder, "SurfaceCopy", AMFVariantStruct::from_bool(true));
+        set_prop(decoder, "SurfaceCopy", AMFVariantStruct::from_bool(false));
         let _ = try_set_prop(
             decoder,
             "AdaptiveResolutionChange",
@@ -1323,15 +1330,15 @@ impl AmfDecoder {
         width: u32,
         height: u32,
         extradata: &[u8],
-        prefer_ctu_aligned: bool,
     ) -> Result<(u32, u32), String> {
         Self::attach_extradata(context, dec, extradata);
+        // Pass exact unpadded stream dimensions first (matching FFmpeg `amfdec.c:199` and AMD
+        // `BitStreamParserH265.cpp`: e.g. `1920x1080` / `3840x2160` rather than CTU-padded
+        // `1920x1088` / `3840x2176`), so AMF's `CurrentSize` matches the SPS conformance window
+        // without firing `AMF_RESOLUTION_CHANGED (26)` loops on every IDR! Fall back to 32/16
+        // alignment only if a driver rejects unaligned `Init`.
         let (aligned_w, aligned_h) = Self::align_coded_dims(codec, width, height);
-        let candidates = if prefer_ctu_aligned && matches!(codec, VideoCodec::Hevc) {
-            [(aligned_w, aligned_h), (width, height)]
-        } else {
-            [(width, height), (aligned_w, aligned_h)]
-        };
+        let candidates = [(width, height), (aligned_w, aligned_h)];
         let mut first_rc = AMF_OK;
         for (idx, (cw, ch)) in candidates.into_iter().enumerate() {
             if idx == 1 && (cw, ch) == candidates[0] {
@@ -1352,8 +1359,8 @@ impl AmfDecoder {
     }
 
     /// Cleanly drains to true `AMF_EOF`, tears down any existing component, flushes D3D11 deferred
-    /// destruction under `AmfContextDx11Lock`, and initializes a fresh CTU-aligned `AMFComponent`
-    /// with `ExtraData` attached strictly before `Init()`.
+    /// destruction under `AmfContextDx11Lock`, and initializes a fresh `AMFComponent` with
+    /// `ExtraData` attached strictly before `Init()`.
     unsafe fn recreate_and_init(&mut self, width: u32, height: u32) -> Result<(), String> {
         if !self.decoder.is_null() {
             if self.initialized_dims != (0, 0) {
@@ -1382,7 +1389,6 @@ impl AmfDecoder {
             width,
             height,
             &self.cached_extradata,
-            true,
         ) {
             Ok(dims) => dims,
             Err(err) => {
@@ -1471,6 +1477,24 @@ impl AmfDecoder {
             }
         }
         let (cw, ch) = self.query_reported_current_dims(req_w, req_h);
+        let can_reinit_in_place = !self.decoder.is_null()
+            && self.initialized_dims != (0, 0)
+            && cw <= self.initialized_dims.0
+            && ch <= self.initialized_dims.1;
+        if can_reinit_in_place {
+            Self::attach_extradata(self.context, self.decoder, &self.cached_extradata);
+            if ((*(*self.decoder).pVtbl).ReInit)(self.decoder, cw as i32, ch as i32) == AMF_OK {
+                {
+                    let _lock =
+                        AmfContextDx11Lock::acquire(self.context, self.multithread.as_ref());
+                    self.staging_nv12 = None;
+                    self.d3d_context.Flush();
+                }
+                self.initialized_dims = (cw, ch);
+                self.stream_dims = (req_w, req_h);
+                return Ok(());
+            }
+        }
         self.recreate_and_init(cw, ch)?;
         self.stream_dims = (req_w, req_h);
         Ok(())
@@ -1492,7 +1516,6 @@ impl AmfDecoder {
                     width,
                     height,
                     &self.cached_extradata,
-                    true,
                 ) {
                     Ok(actual_dims) => {
                         self.initialized_dims = actual_dims;
@@ -1543,7 +1566,7 @@ impl AmfDecoder {
         if desc.Format != DXGI_FORMAT_NV12 || desc.Width < 2 || desc.Height < 2 {
             return None;
         }
-        if (req_w >= 2 && desc.Width < (req_w & !1)) || (req_h >= 2 && desc.Height < (req_h & !1)) {
+        if (req_w >= 2 && desc.Width + 32 < req_w) || (req_h >= 2 && desc.Height + 32 < req_h) {
             return Some(Err(format!(
                 "AMF DX11 surface {}x{} smaller than stream {req_w}x{req_h}",
                 desc.Width, desc.Height
@@ -1701,6 +1724,34 @@ impl AmfDecoder {
         Some(Ok(out))
     }
 
+    /// Secondary non-destructive DX11 -> Host readback via `AMFSurface::Duplicate(AMF_MEMORY_HOST)`
+    /// (FFmpeg 8.1+ `libavutil/hwcontext_amf.c` commit `66770cfc38`), guarded by `AmfContextDx11Lock`
+    /// so VCN's live DX11 DPB reference texture is never mutated in place.
+    unsafe fn try_read_dx11_via_duplicate_host(
+        &mut self,
+        surf: *mut AMFSurface,
+        req_w: u32,
+        req_h: u32,
+        bt709: bool,
+        reuse: Option<DecodedYuvPlanes>,
+    ) -> Result<Option<DecodedYuvPlanes>, String> {
+        let mut host_data: *mut AMFData = std::ptr::null_mut();
+        let dup_rc = {
+            let _lock = AmfContextDx11Lock::acquire(self.context, self.multithread.as_ref());
+            ((*(*surf).pVtbl).Duplicate)(surf, AMF_MEMORY_HOST, &mut host_data)
+        };
+        if dup_rc != AMF_OK || host_data.is_null() {
+            if !host_data.is_null() {
+                let _ = ((*(*host_data).pVtbl).Release)(host_data);
+            }
+            return Err(format!("AMF Duplicate(AMF_MEMORY_HOST) failed: {dup_rc}"));
+        }
+        let Some(host_surf) = query_amf_surface_and_release(host_data) else {
+            return Err("AMF duplicated host AMFData missing IID_AMFSurface".into());
+        };
+        self.read_host_surface_planes_and_release(host_surf, req_w, req_h, bt709, reuse)
+    }
+
     unsafe fn drain_one_surface(
         &mut self,
         out_data: *mut AMFData,
@@ -1731,11 +1782,17 @@ impl AmfDecoder {
             return Ok(Some(planes));
         }
 
-        // Never invoke in-place `Convert(AMF_MEMORY_HOST)` on a live DX11 DPB surface when
-        // `SurfaceCopy = false` (mutating DPB memory type in place can corrupt reference frames).
+        // Secondary DX11 path: non-destructive `Duplicate(AMF_MEMORY_HOST)` (never `Convert` in
+        // place when `SurfaceCopy = false`, which would detach VCN's live DX11 DPB reference texture).
         if ((*(*surf).pVtbl).GetMemoryType)(surf) == AMF_MEMORY_DX11 {
+            let dup_res =
+                self.try_read_dx11_via_duplicate_host(surf, req_w, req_h, bt709, reuse.take());
             let _ = ((*(*surf).pVtbl).Release)(surf);
-            return Err("AMF DX11 surface staging readback failed".into());
+            let planes = dup_res?;
+            if planes.is_some() {
+                self.frames_decoded = self.frames_decoded.saturating_add(1);
+            }
+            return Ok(planes);
         }
 
         let conv_rc = ((*(*surf).pVtbl).Convert)(surf, AMF_MEMORY_HOST);
@@ -1848,6 +1905,12 @@ impl AmfDecoder {
         copy_strided_plane_into(y_slice, y_pitch, w, h, &mut out.y_plane);
         copy_strided_plane_into(uv_slice, uv_pitch, w, uv_h, &mut out.u_plane);
         let _ = ((*(*surf).pVtbl).Release)(surf);
+
+        let zero_uv =
+            count_leading_zero_uv_rows(&out.u_plane, w, w, 64.min(uv_h.saturating_sub(1)));
+        if zero_uv > 0 {
+            repair_shifted_uv_plane_in_place(&mut out.u_plane, w, uv_h, zero_uv);
+        }
 
         if is_nv12_zero_poisoned(&out.y_plane, &out.u_plane, w, h) {
             return Err(format!(

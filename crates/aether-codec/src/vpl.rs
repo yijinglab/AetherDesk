@@ -1703,13 +1703,13 @@ impl VplDecoder {
         req_h: u32,
         bt709: bool,
         reuse: Option<DecodedYuvPlanes>,
-    ) -> Option<DecodedYuvPlanes> {
+    ) -> Result<Option<DecodedYuvPlanes>, String> {
         if surf.is_null() {
-            return None;
+            return Ok(None);
         }
         let s = &*surf;
         if s.Data.Y.is_null() || s.Data.UV.is_null() {
-            return None;
+            return Ok(None);
         }
         let pitch = (usize::from(s.Data.PitchHigh) << 16) | usize::from(s.Data.PitchLow);
         let surf_w = usize::from(s.Info.Width);
@@ -1718,7 +1718,7 @@ impl VplDecoder {
         if (req_w >= 2 && surf_w + 32 < req_w as usize)
             || (req_h >= 2 && surf_h + 32 < req_h as usize)
         {
-            return None;
+            return Ok(None);
         }
         let crop_w = if s.Info.CropW >= 2 {
             usize::from(s.Info.CropW)
@@ -1743,7 +1743,7 @@ impl VplDecoder {
         } & !1)
             .max(2);
         if pitch < w {
-            return None;
+            return Ok(None);
         }
 
         let crop_x = usize::from(s.Info.CropX) & !1;
@@ -1759,7 +1759,7 @@ impl VplDecoder {
             && (y_start.saturating_add(y_bytes) > luma_cap
                 || uv_start.saturating_add(uv_bytes) > uv_cap)
         {
-            return None;
+            return Ok(None);
         }
 
         let y_slice = std::slice::from_raw_parts(s.Data.Y.add(y_start), y_bytes);
@@ -1782,9 +1782,11 @@ impl VplDecoder {
         copy_strided_plane_into(y_slice, pitch, w, h, &mut out.y_plane);
         copy_strided_plane_into(uv_slice, pitch, w, uv_h, &mut out.u_plane);
         if crate::nv12_layout::is_nv12_zero_poisoned(&out.y_plane, &out.u_plane, w, h) {
-            return None;
+            return Err(format!(
+                "Intel oneVPL NV12 surface {w}x{h} returned poisoned all-zero YUV"
+            ));
         }
-        Some(out)
+        Ok(Some(out))
     }
 
     pub fn decode_into(
@@ -1900,7 +1902,7 @@ impl VplDecoder {
                                 height,
                                 bt709,
                                 reuse,
-                            ) {
+                            )? {
                                 latest = Some(planes);
                             }
                         }
@@ -1987,7 +1989,7 @@ impl VplDecoder {
                                             height,
                                             bt709,
                                             reuse,
-                                        );
+                                        )?;
                                     }
                                     break;
                                 }

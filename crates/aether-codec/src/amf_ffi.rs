@@ -19,6 +19,7 @@ pub type AMF_RESULT = i32;
 // Verified against official `amf/public/include/core/Result.h`:
 pub const AMF_OK: AMF_RESULT = 0;
 pub const AMF_ALREADY_INITIALIZED: AMF_RESULT = 12;
+pub const AMF_DIRECTX_FAILED: AMF_RESULT = 18;
 pub const AMF_EOF: AMF_RESULT = 23;
 pub const AMF_REPEAT: AMF_RESULT = 24;
 pub const AMF_INPUT_FULL: AMF_RESULT = 25;
@@ -296,7 +297,11 @@ pub struct AMFSurfaceVtbl {
     pub GetProperty: unsafe extern "system" fn(*mut AMFSurface, *const u16, *mut AMFVariantStruct) -> AMF_RESULT, // 4
     pub _pad_5_12: [*const c_void; 8],                                            // 5..=12
     pub GetMemoryType: unsafe extern "system" fn(*mut AMFSurface) -> AMF_MEMORY_TYPE, // 13
-    pub Duplicate: *const c_void,                                                 // 14
+    pub Duplicate: unsafe extern "system" fn(
+        *mut AMFSurface,
+        AMF_MEMORY_TYPE,
+        *mut *mut AMFData,
+    ) -> AMF_RESULT, // 14
     pub Convert: unsafe extern "system" fn(*mut AMFSurface, AMF_MEMORY_TYPE) -> AMF_RESULT, // 15
     pub _pad_16_22: [*const c_void; 7],                                           // 16..=22
     pub GetFormat: unsafe extern "system" fn(*mut AMFSurface) -> AMF_SURFACE_FORMAT, // 23
