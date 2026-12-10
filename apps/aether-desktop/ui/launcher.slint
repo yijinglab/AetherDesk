@@ -323,13 +323,15 @@ export component MainWindow inherits Window {
     property <color> emerald-soft: root.dark-mode ? #064e3b : #ecfdf5;
 
     // Application data properties (100% compatible with main.rs)
-    in property <string> app-version: "v0.2.103";
+    in property <string> app-version: "v0.2.104";
     in property <string> local-short-code: "--- --- ---";
     in property <string> local-endpoint-id: "";
     in property <string> local-passcode: "------";
     in property <string> direct-ticket: "";
     in property <string> status-text: "正在初始化 P2P QUIC 节点...";
     in property <string> active-sharing-banner: "";
+    in-out property <bool> confirm-disconnect-open: false;
+    in-out property <bool> pending-quit-after-disconnect: false;
     in property <bool> is-elevated: false;
     in property <bool> service-installed: false;
     in property <bool> unattended-enabled: false;
@@ -640,13 +642,16 @@ export component MainWindow inherits Window {
 
                             stop-banner-ta := TouchArea {
                                 mouse-cursor: pointer;
-                                clicked => { root.disconnect-active-sharing(); }
+                                clicked => {
+                                    root.pending-quit-after-disconnect = false;
+                                    root.confirm-disconnect-open = true;
+                                }
                             }
                             HorizontalLayout {
                                 padding-left: 11px;
                                 padding-right: 11px;
                                 Text {
-                                    text: "立即断开";
+                                    text: "断开连接";
                                     color: #ffffff;
                                     font-size: 11.5px;
                                     font-weight: 600;
@@ -1999,6 +2004,97 @@ export component MainWindow inherits Window {
                         font-size: 11px;
                         vertical-alignment: center;
                         overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+
+    // Host-Side Disconnect Confirmation Modal (auto-dismisses if Viewer disconnects first)
+    if root.confirm-disconnect-open && root.active-sharing-banner != "" : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: #02061799;
+
+        TouchArea {}
+
+        Rectangle {
+            width: 364px;
+            height: 162px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 14px;
+            background: root.bg-card;
+            border-width: 1px;
+            border-color: root.border-col;
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 10px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "确认断开远程连接？";
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: root.text-primary;
+                    }
+                    Text {
+                        text: "断开后将立即结束本次远控会话，双方自动关闭远控窗口。";
+                        font-size: 12.5px;
+                        color: root.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+
+                    GhostButton {
+                        text: "取消";
+                        dark-mode: root.dark-mode;
+                        width: 88px;
+                        height: 34px;
+                        clicked => {
+                            root.confirm-disconnect-open = false;
+                            root.pending-quit-after-disconnect = false;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 96px;
+                        height: 34px;
+                        border-radius: 9px;
+                        background: disc-ok-ta.pressed
+                            ? #be123c
+                            : disc-ok-ta.has-hover
+                                ? #f43f5e
+                                : #e11d48;
+                        animate background { duration: 120ms; }
+
+                        disc-ok-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.confirm-disconnect-open = false;
+                                root.disconnect-active-sharing();
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            Text {
+                                text: "确认断开";
+                                color: #ffffff;
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                horizontal-alignment: center;
+                            }
+                        }
                     }
                 }
             }

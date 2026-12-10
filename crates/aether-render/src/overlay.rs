@@ -1,16 +1,67 @@
-//! Modern floating glass capsule toolbar, interactive popovers (Display & 4K MttVDD, Stream Quality
-//! & Scale, System Keys), top-left title-free semi-transparent 100% click-through telemetry HUD,
-//! and right-side slide-over file transfer drawer rendered natively onto the wgpu swapchain.
+//! Permanently docked top header bar (AetherDesk Slate-Dark Pro aesthetic with anti-aliased SDF
+//! vector icons), interactive Status Details and unified Control popovers, right-side file transfer
+//! drawer, and bidirectional disconnect confirmation modal rendered natively onto the wgpu swapchain.
 
 use crate::DisplayScaleMode;
 use aether_codec::StreamResolution;
 use aether_proto::RemoteDirEntry;
 
+/// Logical pixel height of the permanently docked top header bar (`36 px`).
+/// The remote desktop video canvas is positioned strictly below this bar (`y >= top_bar_height_px`),
+/// guaranteeing zero overlap with remote window titlebars or browser tabs.
+pub const TOP_BAR_LOGICAL_H: u32 = 36;
+
+/// Physical pixel height of the docked top header bar at the given window DPI scale factor.
+#[inline]
+pub fn top_bar_height_px(ui_scale: f32) -> u32 {
+    sc(TOP_BAR_LOGICAL_H, ui_scale.clamp(1.0, 2.25))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusDetailsSnapshot {
+    /// Signal quality level `1..=4` rendered as a 4-bar vector signal meter.
+    pub signal_level: u8,
+    pub session_timer_text: String,
+    pub rtt_text: String,
+    pub frame_latency_text: String,
+    pub fps_text: String,
+    pub bitrate_text: String,
+    pub loss_text: String,
+    pub channel_text: String,
+    pub remote_addr_text: String,
+    pub app_version_text: String,
+    pub resolution_text: String,
+    pub codec_text: String,
+    pub capture_text: String,
+    /// Optional short-lived action/status toast (e.g. P2P upgrade, clipboard sync, virtual display).
+    pub active_note: Option<String>,
+}
+
+impl Default for StatusDetailsSnapshot {
+    fn default() -> Self {
+        Self {
+            signal_level: 4,
+            session_timer_text: "00:00".into(),
+            rtt_text: "测量中...".into(),
+            frame_latency_text: "-- ms".into(),
+            fps_text: "-- FPS".into(),
+            bitrate_text: "--".into(),
+            loss_text: "0.0%".into(),
+            channel_text: "正在协商加密通道...".into(),
+            remote_addr_text: "--".into(),
+            app_version_text: concat!("v", env!("CARGO_PKG_VERSION")).into(),
+            resolution_text: "--".into(),
+            codec_text: "--".into(),
+            capture_text: "DXGI 桌面复制 + 硬件光标".into(),
+            active_note: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayPopover {
-    Display,
-    Quality,
-    Actions,
+    StatusDetails,
+    Control,
 }
 
 #[derive(Debug, Clone)]
@@ -25,9 +76,6 @@ pub struct HitTarget {
 #[derive(Debug, Clone)]
 pub enum OverlayClick {
     Swallow,
-    CollapseToolbar,
-    ExpandToolbar,
-    ToggleHud,
     TogglePopover(OverlayPopover),
     SelectMonitor(u8),
     ToggleVdd,
@@ -37,6 +85,7 @@ pub enum OverlayClick {
     SetDegradeMode(u8),
     SetResolution(StreamResolution),
     SetScale(DisplayScaleMode),
+    ToggleFullscreen,
     SetFpsCap(u8),
     ToggleAudio,
     SendCtrlAltDel,
@@ -44,7 +93,9 @@ pub enum OverlayClick {
     ToggleRelativeMouse,
     ToggleSysKeyGrab,
     ToggleFiles,
-    Disconnect,
+    RequestDisconnect,
+    ConfirmDisconnect,
+    CancelDisconnect,
     FileUp,
     FileRoots,
     FileRefresh,
@@ -54,27 +105,24 @@ pub enum OverlayClick {
 }
 
 pub struct OverlayState {
-    pub pinned: bool,
-    pub collapsed: bool,
-    pub hover_top_zone: bool,
-    pub last_hover_at: std::time::Instant,
+    pub peer_label: String,
     pub open_popover: Option<OverlayPopover>,
-    /// Top-left title-free semi-transparent click-through telemetry HUD (`Ctrl+Alt+H` or pill click).
-    pub show_stats: bool,
     pub show_files: bool,
     pub hud_pill_text: String,
-    pub hud_line1: String,
-    pub hud_line2: String,
     pub hud_warn: bool,
+    pub status_details: StatusDetailsSnapshot,
+    pub status_pill_x: u32,
     pub resolution: StreamResolution,
     pub resolution_label: String,
     pub scale_mode: DisplayScaleMode,
     pub scale_label: String,
+    pub is_fullscreen: bool,
     pub monitor_count: u8,
     pub active_monitor: u8,
     pub monitor_label: String,
     pub vdd_enabled: bool,
     pub active_is_vdd: bool,
+    pub known_vdd_monitor: Option<u8>,
     pub vdd_dims: (u32, u32),
     pub vdd_dpi: u16,
     /// `0` = OfficeSharp, `1` = FluidMotion, `2` = YUV 4:4:4
@@ -84,6 +132,7 @@ pub struct OverlayState {
     pub audio_muted: bool,
     pub relative_mouse: bool,
     pub sys_key_grab: bool,
+    pub confirm_disconnect_open: bool,
     pub reconnect_banner: Option<String>,
     pub file_status: Option<String>,
     pub file_cwd: String,
@@ -100,26 +149,24 @@ pub struct OverlayState {
 impl Default for OverlayState {
     fn default() -> Self {
         Self {
-            pinned: true,
-            collapsed: false,
-            hover_top_zone: false,
-            last_hover_at: std::time::Instant::now(),
+            peer_label: "远程桌面".into(),
             open_popover: None,
-            show_stats: true,
             show_files: false,
             hud_pill_text: "连接中".into(),
-            hud_line1: String::new(),
-            hud_line2: String::new(),
             hud_warn: false,
+            status_details: StatusDetailsSnapshot::default(),
+            status_pill_x: 0,
             resolution: StreamResolution::Auto,
             resolution_label: "Auto".into(),
             scale_mode: DisplayScaleMode::Fit,
             scale_label: "适应".into(),
+            is_fullscreen: false,
             monitor_count: 1,
             active_monitor: 0,
-            monitor_label: "屏幕 1/1".into(),
+            monitor_label: "屏幕 1".into(),
             vdd_enabled: false,
             active_is_vdd: false,
+            known_vdd_monitor: None,
             vdd_dims: (3840, 2160),
             vdd_dpi: 200,
             degrade_mode: 0,
@@ -127,6 +174,7 @@ impl Default for OverlayState {
             audio_muted: false,
             relative_mouse: false,
             sys_key_grab: true,
+            confirm_disconnect_open: false,
             reconnect_banner: None,
             file_status: None,
             file_cwd: String::new(),
@@ -143,17 +191,6 @@ impl Default for OverlayState {
 }
 
 impl OverlayState {
-    pub fn should_show_toolbar(&self) -> bool {
-        if self.collapsed {
-            return false;
-        }
-        self.pinned
-            || self.open_popover.is_some()
-            || self.show_files
-            || self.hover_top_zone
-            || self.last_hover_at.elapsed() < std::time::Duration::from_secs(3)
-    }
-
     pub fn hit_test(&self, px: f64, py: f64) -> Option<OverlayClick> {
         let x = px.max(0.0).round() as u32;
         let y = py.max(0.0).round() as u32;
@@ -712,18 +749,6 @@ impl OverlayRenderer {
         ui_scale: f32,
         state: &mut OverlayState,
     ) {
-        let show_bar = state.should_show_toolbar();
-        let show_ear = state.collapsed;
-        let show_hud = state.show_stats && !state.hud_line1.is_empty();
-        if !show_bar
-            && !show_ear
-            && !show_hud
-            && !state.show_files
-            && state.reconnect_banner.is_none()
-        {
-            state.hits.clear();
-            return;
-        }
         let w = surf_w.max(1);
         let h = surf_h.max(1);
         let scale_q = (ui_scale.clamp(1.0, 2.25) * 100.0).round() as u32;
@@ -748,7 +773,6 @@ impl OverlayRenderer {
                 h,
                 ui_scale.clamp(1.0, 2.25),
                 state,
-                show_bar,
             );
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -801,6 +825,9 @@ fn draw_label(
     bold: bool,
     color: [u8; 4],
 ) -> u32 {
+    if max_w == 0 || text.is_empty() {
+        return 0;
+    }
     let run = te.shape_and_rasterize(text, px, bold);
     let draw_w = run.width.min(max_w);
     let draw_h = run.height;
@@ -823,13 +850,22 @@ fn draw_label(
     draw_w
 }
 
-/// Public pure rasterizer entry point (also exercised directly by unit tests to verify that the
-/// top-left telemetry HUD registers zero `HitTarget`s and stays 100% mouse click-through).
+/// Public pure rasterizer entry point exercised by unit tests to verify top-bar controls,
+/// video-area click-through below `top_bar_height_px`, popovers, and disconnect modal blocking.
 pub fn rasterize_overlay_for_test(state: &mut OverlayState, w: u32, h: u32) {
     let mut pixels = vec![0u8; (w * h * 4) as usize];
     let mut te = TextEngine::default();
-    let show_bar = state.should_show_toolbar();
-    rasterize_scene(&mut pixels, &mut te, w, h, 1.0, state, show_bar);
+    rasterize_scene(&mut pixels, &mut te, w, h, 1.0, state);
+}
+
+fn signal_color(level: u8, warn: bool) -> [u8; 4] {
+    if level <= 1 {
+        [244, 63, 94, 250] // Rose-500
+    } else if level == 2 || warn {
+        [245, 158, 11, 250] // Amber-500
+    } else {
+        [16, 185, 129, 250] // Emerald-500
+    }
 }
 
 #[inline(never)]
@@ -840,7 +876,6 @@ fn rasterize_scene(
     h: u32,
     s: f32,
     state: &mut OverlayState,
-    show_bar: bool,
 ) {
     buf.fill(0);
     state.hits.clear();
@@ -850,317 +885,483 @@ fn rasterize_scene(
     let f_lg = sc(13, s) as u16;
 
     // ========================================================================
-    // 1. Top-Left Title-Free, Semi-Transparent, 100% Mouse Click-Through HUD
-    //    (Deliberately pushes ZERO `HitTarget`s into `state.hits`!)
+    // 1. Permanently Docked Top Header Bar (`y = 0 .. top_bar_h`, Slate-Dark Pro)
     // ========================================================================
-    if state.show_stats && !state.hud_line1.is_empty() {
-        let hx = sc(10, s);
-        let hy = sc(10, s);
-        let pad_x = sc(10, s);
-        let pad_y = sc(6, s);
-        let dot_r = sc(3, s);
-        let dot_space = dot_r * 2 + sc(6, s);
-
-        let (w1, h1) = measure_text(te, &state.hud_line1, f_md, true);
-        let (w2, h2) = if state.hud_line2.is_empty() {
-            (0, 0)
-        } else {
-            measure_text(te, &state.hud_line2, f_sm, false)
-        };
-        let max_box_w = w.saturating_sub(hx * 2).max(60);
-        let content_w = (dot_space + w1).max(w2);
-        let box_w = (content_w + pad_x * 2).min(max_box_w);
-        let line_gap = if h2 > 0 { sc(3, s) } else { 0 };
-        let box_h = pad_y * 2 + h1 + line_gap + h2;
-        let rad = sc(8, s);
-
-        // High-transparency dark glass (`alpha = 112` ~ 44%) + subtle white/10 border
-        blend_rounded_rect(buf, w, h, hx, hy, box_w, box_h, rad, [10, 15, 26, 112]);
-        stroke_rounded_rect(buf, w, h, hx, hy, box_w, box_h, rad, [255, 255, 255, 26]);
-
-        let dot_col = if state.hud_warn {
-            [251, 191, 36, 235]
-        } else {
-            [52, 211, 153, 235]
-        };
-        fill_circle(
+    let top_bar_h = top_bar_height_px(s).min(h);
+    blend_rounded_rect(buf, w, h, 0, 0, w, top_bar_h, 0, [11, 17, 30, 255]);
+    if top_bar_h >= 2 {
+        blend_rounded_rect(
             buf,
             w,
             h,
-            (hx + pad_x + dot_r) as i32,
-            (hy + pad_y + h1 / 2) as i32,
-            dot_r as i32,
-            dot_col,
+            0,
+            top_bar_h - 1,
+            w,
+            1,
+            0,
+            [30, 41, 59, 255],
         );
+    }
+    state.hits.push(HitTarget {
+        x: 0,
+        y: 0,
+        w,
+        h: top_bar_h,
+        action: OverlayClick::Swallow,
+    });
+
+    let btn_h = sc(26, s).min(top_bar_h.saturating_sub(2)).max(1);
+    let btn_y = (top_bar_h.saturating_sub(btn_h)) / 2;
+    let btn_rad = sc(7, s);
+    let gap = sc(6, s);
+    let icon_btn_w = sc(30, s);
+
+    // ---- 1a. Right Controls (laid out right-to-left so action icons never clip) ----
+    let mut rx = w.saturating_sub(sc(8, s));
+
+    // (1) Standalone Disconnect Icon Button (crimson power symbol)
+    let disc_x = rx.saturating_sub(icon_btn_w);
+    blend_rounded_rect(
+        buf,
+        w,
+        h,
+        disc_x,
+        btn_y,
+        icon_btn_w,
+        btn_h,
+        btn_rad,
+        [225, 29, 72, 232],
+    );
+    stroke_rounded_rect(
+        buf,
+        w,
+        h,
+        disc_x,
+        btn_y,
+        icon_btn_w,
+        btn_h,
+        btn_rad,
+        [251, 113, 133, 185],
+    );
+    draw_icon_power(
+        buf,
+        w,
+        h,
+        disc_x as f32 + icon_btn_w as f32 * 0.5,
+        btn_y as f32 + btn_h as f32 * 0.5,
+        s,
+        [255, 255, 255, 255],
+    );
+    state.hits.push(HitTarget {
+        x: disc_x,
+        y: btn_y,
+        w: icon_btn_w,
+        h: btn_h,
+        action: OverlayClick::RequestDisconnect,
+    });
+    rx = disc_x.saturating_sub(gap);
+
+    // (2) Standalone File Transfer Icon Button (folder icon)
+    let file_x = rx.saturating_sub(icon_btn_w);
+    let (file_bg, file_bd, file_fg) = if state.show_files {
+        ([37, 99, 235, 235], [96, 165, 250, 225], [255, 255, 255, 255])
+    } else {
+        ([22, 32, 51, 235], [51, 65, 85, 185], [226, 232, 240, 250])
+    };
+    blend_rounded_rect(buf, w, h, file_x, btn_y, icon_btn_w, btn_h, btn_rad, file_bg);
+    stroke_rounded_rect(buf, w, h, file_x, btn_y, icon_btn_w, btn_h, btn_rad, file_bd);
+    draw_icon_folder(
+        buf,
+        w,
+        h,
+        file_x as f32 + icon_btn_w as f32 * 0.5,
+        btn_y as f32 + btn_h as f32 * 0.5,
+        s,
+        file_fg,
+    );
+    state.hits.push(HitTarget {
+        x: file_x,
+        y: btn_y,
+        w: icon_btn_w,
+        h: btn_h,
+        action: OverlayClick::ToggleFiles,
+    });
+    rx = file_x.saturating_sub(gap);
+
+    // (3) Standalone Audio Icon Button (speaker + waves / muted slash)
+    let aud_x = rx.saturating_sub(icon_btn_w);
+    let (aud_bg, aud_bd, aud_fg) = if state.audio_muted {
+        ([159, 18, 57, 220], [251, 113, 133, 195], [254, 205, 211, 255])
+    } else {
+        ([22, 32, 51, 235], [51, 65, 85, 185], [226, 232, 240, 250])
+    };
+    blend_rounded_rect(buf, w, h, aud_x, btn_y, icon_btn_w, btn_h, btn_rad, aud_bg);
+    stroke_rounded_rect(buf, w, h, aud_x, btn_y, icon_btn_w, btn_h, btn_rad, aud_bd);
+    draw_icon_speaker(
+        buf,
+        w,
+        h,
+        aud_x as f32 + icon_btn_w as f32 * 0.5,
+        btn_y as f32 + btn_h as f32 * 0.5,
+        s,
+        state.audio_muted,
+        aud_fg,
+    );
+    state.hits.push(HitTarget {
+        x: aud_x,
+        y: btn_y,
+        w: icon_btn_w,
+        h: btn_h,
+        action: OverlayClick::ToggleAudio,
+    });
+    rx = aud_x.saturating_sub(gap);
+
+    // (4) Standalone Control Menu Button (sliders icon + "控制" + chevron)
+    let (ctrl_tw, ctrl_th) = measure_text(te, "控制", f_md, true);
+    let ctrl_pad = sc(9, s);
+    let sliders_w = sc(13, s);
+    let chev_w = sc(7, s);
+    let ctrl_w = ctrl_pad + sliders_w + sc(5, s) + ctrl_tw + sc(5, s) + chev_w + ctrl_pad;
+    let ctrl_x = rx.saturating_sub(ctrl_w);
+    let ctrl_open = state.open_popover == Some(OverlayPopover::Control);
+    let (ctrl_bg, ctrl_bd, ctrl_fg) = if ctrl_open {
+        ([37, 99, 235, 235], [96, 165, 250, 230], [255, 255, 255, 255])
+    } else {
+        ([22, 32, 51, 235], [51, 65, 85, 185], [241, 245, 249, 255])
+    };
+    blend_rounded_rect(buf, w, h, ctrl_x, btn_y, ctrl_w, btn_h, btn_rad, ctrl_bg);
+    stroke_rounded_rect(buf, w, h, ctrl_x, btn_y, ctrl_w, btn_h, btn_rad, ctrl_bd);
+    draw_icon_sliders(
+        buf,
+        w,
+        h,
+        (ctrl_x + ctrl_pad) as f32 + sliders_w as f32 * 0.5,
+        btn_y as f32 + btn_h as f32 * 0.5,
+        s,
+        ctrl_fg,
+    );
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        ctrl_x + ctrl_pad + sliders_w + sc(5, s),
+        btn_y + (btn_h.saturating_sub(ctrl_th)) / 2,
+        ctrl_tw + sc(2, s),
+        "控制",
+        f_md,
+        true,
+        ctrl_fg,
+    );
+    draw_icon_chevron_down(
+        buf,
+        w,
+        h,
+        (ctrl_x + ctrl_w - ctrl_pad) as f32 - chev_w as f32 * 0.5,
+        btn_y as f32 + btn_h as f32 * 0.5,
+        s,
+        ctrl_open,
+        ctrl_fg,
+    );
+    state.hits.push(HitTarget {
+        x: ctrl_x,
+        y: btn_y,
+        w: ctrl_w,
+        h: btn_h,
+        action: OverlayClick::TogglePopover(OverlayPopover::Control),
+    });
+    rx = ctrl_x.saturating_sub(sc(10, s));
+
+    // (5) Clickable Status Pill (4-bar signal meter + latency/FPS + session timer -> Status Details)
+    let status_txt = format!(
+        "{}  {}",
+        state.hud_pill_text, state.status_details.session_timer_text
+    );
+    let (st_tw, st_th) = measure_text(te, &status_txt, f_md, true);
+    let st_pad = sc(9, s);
+    let sig_w = sc(15, s);
+    let st_w = (st_pad + sig_w + sc(6, s) + st_tw + sc(6, s) + chev_w + st_pad)
+        .min(rx.saturating_sub(sc(120, s)).max(sc(96, s)));
+    let st_x = rx.saturating_sub(st_w);
+    state.status_pill_x = st_x;
+    let st_open = state.open_popover == Some(OverlayPopover::StatusDetails);
+    let (st_bg, st_bd) = if st_open {
+        ([30, 58, 138, 228], [96, 165, 250, 235])
+    } else if state.hud_warn {
+        ([69, 26, 3, 220], [245, 158, 11, 200])
+    } else {
+        ([18, 27, 45, 238], [51, 65, 85, 185])
+    };
+    blend_rounded_rect(buf, w, h, st_x, btn_y, st_w, btn_h, btn_rad, st_bg);
+    stroke_rounded_rect(buf, w, h, st_x, btn_y, st_w, btn_h, btn_rad, st_bd);
+    let sig_col = signal_color(state.status_details.signal_level, state.hud_warn);
+    draw_icon_signal_bars(
+        buf,
+        w,
+        h,
+        st_x + st_pad,
+        btn_y + (btn_h.saturating_sub(sc(13, s))) / 2,
+        s,
+        state.status_details.signal_level,
+        sig_col,
+    );
+    let st_text_max_w = st_w.saturating_sub(st_pad * 2 + sig_w + sc(12, s) + chev_w);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        st_x + st_pad + sig_w + sc(6, s),
+        btn_y + (btn_h.saturating_sub(st_th)) / 2,
+        st_text_max_w,
+        &status_txt,
+        f_md,
+        true,
+        [241, 245, 249, 252],
+    );
+    draw_icon_chevron_down(
+        buf,
+        w,
+        h,
+        (st_x + st_w - st_pad) as f32 - chev_w as f32 * 0.5,
+        btn_y as f32 + btn_h as f32 * 0.5,
+        s,
+        st_open,
+        [148, 163, 184, 240],
+    );
+    state.hits.push(HitTarget {
+        x: st_x,
+        y: btn_y,
+        w: st_w,
+        h: btn_h,
+        action: OverlayClick::TogglePopover(OverlayPopover::StatusDetails),
+    });
+
+    // ---- 1b. Left Section: Peer Identity + Controlled Screen Tabs ----
+    let left_limit = st_x.saturating_sub(sc(10, s));
+    let mut lx = sc(10, s);
+
+    if !state.peer_label.is_empty() && left_limit > sc(260, s) {
+        let mon_icon_w = sc(14, s);
+        let (peer_tw, peer_th) = measure_text(te, &state.peer_label, f_md, true);
+        let max_peer_tw = peer_tw.min(sc(126, s));
+        draw_icon_monitor(
+            buf,
+            w,
+            h,
+            lx as f32 + mon_icon_w as f32 * 0.5,
+            btn_y as f32 + btn_h as f32 * 0.5,
+            s,
+            [96, 165, 250, 245],
+        );
+        lx += mon_icon_w + sc(6, s);
         draw_label(
             buf,
             te,
             w,
             h,
-            hx + pad_x + dot_space,
-            hy + pad_y,
-            box_w.saturating_sub(pad_x * 2 + dot_space),
-            &state.hud_line1,
+            lx,
+            btn_y + (btn_h.saturating_sub(peer_th)) / 2,
+            max_peer_tw,
+            &state.peer_label,
             f_md,
             true,
-            [241, 245, 249, 232],
+            [226, 232, 240, 245],
         );
-        if h2 > 0 {
+        lx += max_peer_tw + sc(9, s);
+        // Subtle vertical separator between peer identity and screen tabs
+        blend_rounded_rect(
+            buf,
+            w,
+            h,
+            lx,
+            btn_y + sc(4, s),
+            1,
+            btn_h.saturating_sub(sc(8, s)),
+            0,
+            [51, 65, 85, 190],
+        );
+        lx += sc(9, s);
+    }
+
+    let total_mons = state.monitor_count.max(1);
+    for idx in 0..total_mons {
+        let is_cur = state.active_monitor == idx;
+        let is_vdd_tab = (state.active_is_vdd && is_cur)
+            || (state.vdd_enabled && state.known_vdd_monitor == Some(idx));
+        let lbl = if is_vdd_tab {
+            let tag = if state.vdd_dims.0 >= 3800 {
+                "4K"
+            } else if state.vdd_dims.0 >= 2500 {
+                "2K"
+            } else {
+                "1080P"
+            };
+            format!("虚拟屏 {tag}")
+        } else {
+            format!("屏幕 {}", idx + 1)
+        };
+        let show_close_x = is_vdd_tab && state.vdd_enabled;
+        let (tw, th) = measure_text(te, &lbl, f_md, is_cur);
+        let pad_l = sc(9, s);
+        let pad_r = if show_close_x { sc(6, s) } else { sc(9, s) };
+        let close_w = if show_close_x { sc(18, s) } else { 0 };
+        let tab_w = pad_l + tw + pad_r + close_w;
+        if lx + tab_w > left_limit {
+            break;
+        }
+        let (tab_bg, tab_bd, tab_fg) = if is_cur {
+            ([37, 99, 235, 232], [96, 165, 250, 230], [255, 255, 255, 255])
+        } else {
+            ([22, 32, 51, 228], [51, 65, 85, 180], [203, 213, 225, 245])
+        };
+        blend_rounded_rect(buf, w, h, lx, btn_y, tab_w, btn_h, btn_rad, tab_bg);
+        stroke_rounded_rect(buf, w, h, lx, btn_y, tab_w, btn_h, btn_rad, tab_bd);
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            lx + pad_l,
+            btn_y + (btn_h.saturating_sub(th)) / 2,
+            tw + sc(2, s),
+            &lbl,
+            f_md,
+            is_cur,
+            tab_fg,
+        );
+        state.hits.push(HitTarget {
+            x: lx,
+            y: btn_y,
+            w: tab_w,
+            h: btn_h,
+            action: OverlayClick::SelectMonitor(idx),
+        });
+        if show_close_x {
+            let cx_box = lx + tab_w.saturating_sub(close_w);
+            draw_icon_close_x(
+                buf,
+                w,
+                h,
+                cx_box as f32 + close_w as f32 * 0.45,
+                btn_y as f32 + btn_h as f32 * 0.5,
+                s,
+                if is_cur {
+                    [219, 234, 254, 245]
+                } else {
+                    [148, 163, 184, 235]
+                },
+            );
+            state.hits.push(HitTarget {
+                x: cx_box,
+                y: btn_y,
+                w: close_w,
+                h: btn_h,
+                action: OverlayClick::ToggleVdd,
+            });
+        }
+        lx += tab_w + sc(5, s);
+    }
+
+    if !state.vdd_enabled {
+        let add_lbl = "+ 虚拟屏";
+        let (aw, ah) = measure_text(te, add_lbl, f_sm, true);
+        let add_w = aw + sc(16, s);
+        if lx + add_w <= left_limit {
+            blend_rounded_rect(
+                buf,
+                w,
+                h,
+                lx,
+                btn_y,
+                add_w,
+                btn_h,
+                btn_rad,
+                [18, 28, 46, 225],
+            );
+            stroke_rounded_rect(
+                buf,
+                w,
+                h,
+                lx,
+                btn_y,
+                add_w,
+                btn_h,
+                btn_rad,
+                [59, 130, 246, 150],
+            );
             draw_label(
                 buf,
                 te,
                 w,
                 h,
-                hx + pad_x,
-                hy + pad_y + h1 + line_gap,
-                box_w.saturating_sub(pad_x * 2),
-                &state.hud_line2,
+                lx + sc(8, s),
+                btn_y + (btn_h.saturating_sub(ah)) / 2,
+                aw + sc(2, s),
+                add_lbl,
                 f_sm,
-                false,
-                [203, 213, 225, 195],
+                true,
+                [147, 197, 253, 250],
             );
+            state.hits.push(HitTarget {
+                x: lx,
+                y: btn_y,
+                w: add_w,
+                h: btn_h,
+                action: OverlayClick::ToggleVdd,
+            });
         }
     }
 
     // ========================================================================
-    // 2. Collapsed Top-Center Mini Trigger Tab OR Floating Glass Capsule Toolbar
+    // 2. Short-Lived Action Toast (100% Click-Through, Only Shown on Events)
     // ========================================================================
-    let mut bar_bottom_y = sc(48, s);
-
-    if state.collapsed {
-        let ear_lbl = format!("展开控制栏 ({}) v", state.hud_pill_text);
-        let (tw, th) = measure_text(te, &ear_lbl, f_sm, true);
-        let pad_x = sc(14, s);
-        let ew = tw + pad_x * 2 + sc(12, s);
-        let eh = th + sc(10, s);
-        let ex = w.saturating_sub(ew) / 2;
-        let ey = 0u32;
-        blend_rounded_rect(buf, w, h, ex, ey, ew, eh, sc(9, s), [15, 23, 42, 214]);
-        stroke_rounded_rect(buf, w, h, ex, ey, ew, eh, sc(9, s), [100, 116, 139, 135]);
-        let dot_col = if state.hud_warn {
-            [251, 191, 36, 245]
-        } else {
-            [52, 211, 153, 245]
-        };
-        fill_circle(
-            buf,
-            w,
-            h,
-            (ex + sc(10, s)) as i32,
-            (ey + eh / 2) as i32,
-            sc(3, s) as i32,
-            dot_col,
-        );
-        draw_label(
-            buf,
-            te,
-            w,
-            h,
-            ex + sc(18, s),
-            ey + (eh.saturating_sub(th)) / 2,
-            ew.saturating_sub(sc(22, s)),
-            &ear_lbl,
-            f_sm,
-            true,
-            [241, 245, 249, 250],
-        );
-        state.hits.push(HitTarget {
-            x: ex,
-            y: ey,
-            w: ew,
-            h: eh,
-            action: OverlayClick::ExpandToolbar,
-        });
-    } else if show_bar {
-        let hud_tag = if state.show_stats { "HUD开" } else { "HUD关" };
-        let hud_btn_lbl = format!("{} · {hud_tag}", state.hud_pill_text);
-        let mon_lbl = format!("{} v", state.monitor_label);
-        let qual_lbl = format!("{} · {} v", state.resolution_label, state.scale_label);
-        let aud_lbl = if state.audio_muted { "静音" } else { "声音" };
-
-        let pills: [(OverlayClick, &str, [u8; 4], [u8; 4], bool); 8] = [
-            (
-                OverlayClick::CollapseToolbar,
-                "^",
-                [30, 41, 59, 165],
-                [203, 213, 225, 245],
-                true,
-            ),
-            (
-                OverlayClick::ToggleHud,
-                &hud_btn_lbl,
-                if state.show_stats {
-                    [37, 99, 235, 88]
+    if state.open_popover.is_none() && !state.confirm_disconnect_open {
+        if let Some(ref note) = state.status_details.active_note {
+            if !note.is_empty() {
+                let (nw, nh) = measure_text(te, note, f_sm, true);
+                let pad_x = sc(10, s);
+                let pad_y = sc(5, s);
+                let box_w = (nw + pad_x * 2).min(w.saturating_sub(sc(24, s)));
+                let box_h = nh + pad_y * 2;
+                let tx = sc(12, s);
+                let ty = top_bar_h + sc(8, s);
+                let is_alert = note.starts_with("告警:") || state.hud_warn;
+                let (bg, bd, fg) = if is_alert {
+                    ([120, 53, 15, 220], [245, 158, 11, 210], [254, 243, 199, 255])
                 } else {
-                    [30, 41, 59, 145]
-                },
-                if state.show_stats {
-                    [191, 219, 254, 255]
-                } else {
-                    [203, 213, 225, 240]
-                },
-                true,
-            ),
-            (
-                OverlayClick::TogglePopover(OverlayPopover::Display),
-                &mon_lbl,
-                if state.open_popover == Some(OverlayPopover::Display) {
-                    [37, 99, 235, 235]
-                } else if state.vdd_enabled {
-                    [79, 70, 229, 95]
-                } else {
-                    [30, 41, 59, 145]
-                },
-                [248, 250, 252, 255],
-                true,
-            ),
-            (
-                OverlayClick::TogglePopover(OverlayPopover::Quality),
-                &qual_lbl,
-                if state.open_popover == Some(OverlayPopover::Quality) {
-                    [37, 99, 235, 235]
-                } else {
-                    [30, 41, 59, 145]
-                },
-                [248, 250, 252, 255],
-                true,
-            ),
-            (
-                OverlayClick::ToggleAudio,
-                aud_lbl,
-                if state.audio_muted {
-                    [190, 24, 93, 130]
-                } else {
-                    [30, 41, 59, 145]
-                },
-                if state.audio_muted {
-                    [253, 164, 175, 255]
-                } else {
-                    [226, 232, 240, 250]
-                },
-                false,
-            ),
-            (
-                OverlayClick::TogglePopover(OverlayPopover::Actions),
-                "控制 v",
-                if state.open_popover == Some(OverlayPopover::Actions) {
-                    [37, 99, 235, 235]
-                } else {
-                    [30, 41, 59, 145]
-                },
-                [248, 250, 252, 255],
-                true,
-            ),
-            (
-                OverlayClick::ToggleFiles,
-                "文件",
-                if state.show_files {
-                    [37, 99, 235, 235]
-                } else {
-                    [30, 41, 59, 145]
-                },
-                [248, 250, 252, 255],
-                true,
-            ),
-            (
-                OverlayClick::Disconnect,
-                "断开",
-                [225, 29, 72, 220],
-                [255, 255, 255, 255],
-                true,
-            ),
-        ];
-
-        let pad_x = sc(10, s);
-        let gap = sc(5, s);
-        let btn_h = sc(28, s);
-        let bar_pad = sc(6, s);
-
-        let mut measured: Vec<(u32, u32)> = Vec::with_capacity(pills.len());
-        for (_, lbl, _, _, bold) in &pills {
-            let (tw, th) = measure_text(te, lbl, f_md, *bold);
-            measured.push((tw + pad_x * 2, th));
-        }
-        let total_w: u32 = measured.iter().map(|(bw, _)| *bw).sum::<u32>()
-            + gap * (pills.len().saturating_sub(1) as u32)
-            + bar_pad * 2;
-        let bar_x = w.saturating_sub(total_w) / 2;
-        let bar_y = sc(8, s);
-        let bar_h = btn_h + bar_pad * 2;
-        bar_bottom_y = bar_y + bar_h;
-
-        let bar_rad = sc(14, s);
-        blend_rounded_rect(buf, w, h, bar_x, bar_y, total_w, bar_h, bar_rad, [15, 23, 42, 218]);
-        stroke_rounded_rect(
-            buf,
-            w,
-            h,
-            bar_x,
-            bar_y,
-            total_w,
-            bar_h,
-            bar_rad,
-            [100, 116, 139, 145],
-        );
-
-        state.hits.push(HitTarget {
-            x: bar_x,
-            y: bar_y,
-            w: total_w,
-            h: bar_h,
-            action: OverlayClick::Swallow,
-        });
-        let mut cx = bar_x + bar_pad;
-        let cy = bar_y + bar_pad;
-        let pill_rad = sc(9, s);
-        for ((act, lbl, bg, fg, bold), &(bw, th)) in std::hint::black_box(&pills[..]).iter().zip(measured.iter()) {
-            let act = act.clone();
-            let lbl = *lbl;
-            let bg = *bg;
-            let fg = *fg;
-            let bold = *bold;
-            blend_rounded_rect(buf, w, h, cx, cy, bw, btn_h, pill_rad, bg);
-            if matches!(act, OverlayClick::ToggleHud) && state.show_stats {
-                stroke_rounded_rect(buf, w, h, cx, cy, bw, btn_h, pill_rad, [96, 165, 250, 140]);
+                    ([15, 23, 42, 200], [59, 130, 246, 150], [226, 232, 240, 248])
+                };
+                blend_rounded_rect(buf, w, h, tx, ty, box_w, box_h, sc(8, s), bg);
+                stroke_rounded_rect(buf, w, h, tx, ty, box_w, box_h, sc(8, s), bd);
+                draw_label(
+                    buf,
+                    te,
+                    w,
+                    h,
+                    tx + pad_x,
+                    ty + pad_y,
+                    box_w.saturating_sub(pad_x * 2),
+                    note,
+                    f_sm,
+                    true,
+                    fg,
+                );
             }
-            draw_label(
-                buf,
-                te,
-                w,
-                h,
-                cx + pad_x,
-                cy + (btn_h.saturating_sub(th)) / 2,
-                bw.saturating_sub(pad_x),
-                lbl,
-                f_md,
-                bold,
-                fg,
-            );
-            state.hits.push(HitTarget {
-                x: cx,
-                y: cy,
-                w: bw,
-                h: btn_h,
-                action: act,
-            });
-            cx += bw + gap;
         }
+    }
 
-        // ====================================================================
-        // 3. Interactive Popover Menus (Display & VDD / Quality / Actions)
-        // ====================================================================
-        if let Some(pop) = state.open_popover {
-            let pop_y = bar_bottom_y + sc(6, s);
-            match pop {
-                OverlayPopover::Display => {
-                    draw_display_popover(buf, te, w, h, s, pop_y, f_sm, f_md, f_lg, state);
-                }
-                OverlayPopover::Quality => {
-                    draw_quality_popover(buf, te, w, h, s, pop_y, f_sm, f_md, f_lg, state);
-                }
-                OverlayPopover::Actions => {
-                    draw_actions_popover(buf, te, w, h, s, pop_y, f_sm, f_md, f_lg, state);
-                }
+    // ========================================================================
+    // 3. Interactive Popovers (Status Details / Unified Control Menu)
+    // ========================================================================
+    if let Some(pop) = state.open_popover {
+        let pop_y = top_bar_h + sc(6, s);
+        match pop {
+            OverlayPopover::StatusDetails => {
+                draw_status_details_popover(buf, te, w, h, s, pop_y, f_sm, f_md, f_lg, state);
+            }
+            OverlayPopover::Control => {
+                draw_control_popover(buf, te, w, h, s, pop_y, f_sm, f_md, f_lg, state);
             }
         }
     }
@@ -1193,10 +1394,17 @@ fn rasterize_scene(
     }
 
     // ========================================================================
-    // 5. Right-Side Slide-Over File Transfer Drawer
+    // 5. Right-Side Slide-Over File Transfer Drawer (Starts Below Top Bar)
     // ========================================================================
     if state.show_files {
-        draw_files_drawer(buf, te, w, h, s, bar_bottom_y, f_sm, f_md, f_lg, state);
+        draw_files_drawer(buf, te, w, h, s, top_bar_h, f_sm, f_md, f_lg, state);
+    }
+
+    // ========================================================================
+    // 6. Centered Disconnect Confirmation Modal (Topmost Layer, Blocks Clicks)
+    // ========================================================================
+    if state.confirm_disconnect_open {
+        draw_disconnect_modal(buf, te, w, h, s, f_sm, f_md, f_lg, state);
     }
 }
 
@@ -1218,16 +1426,16 @@ fn draw_choice_btn(
     active: bool,
     action: OverlayClick,
 ) {
-    let rad = sc(8, s);
+    let rad = sc(7, s);
     let bg = if active {
         [37, 99, 235, 235]
     } else {
-        [30, 41, 59, 200]
+        [24, 34, 53, 215]
     };
     let border = if active {
-        [96, 165, 250, 220]
+        [96, 165, 250, 225]
     } else {
-        [51, 65, 85, 180]
+        [51, 65, 85, 185]
     };
     blend_rounded_rect(buf, w, h, x, y, bw, bh, rad, bg);
     stroke_rounded_rect(buf, w, h, x, y, bw, bh, rad, border);
@@ -1258,7 +1466,196 @@ fn draw_choice_btn(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn draw_display_popover(
+fn draw_status_details_popover(
+    buf: &mut [u8],
+    te: &mut TextEngine,
+    w: u32,
+    h: u32,
+    s: f32,
+    pop_y: u32,
+    f_sm: u16,
+    f_md: u16,
+    f_lg: u16,
+    state: &mut OverlayState,
+) {
+    let d = state.status_details.clone();
+    let rows: [(&str, &str); 11] = [
+        ("网络延迟", &d.rtt_text),
+        ("画面延迟", &d.frame_latency_text),
+        ("实时帧率", &d.fps_text),
+        ("带宽占用", &d.bitrate_text),
+        ("丢包率", &d.loss_text),
+        ("传输通道", &d.channel_text),
+        ("对端地址", &d.remote_addr_text),
+        ("客户端版本", &d.app_version_text),
+        ("画面规格", &d.resolution_text),
+        ("编解码器", &d.codec_text),
+        ("采集方式", &d.capture_text),
+    ];
+
+    let pw = sc(348, s).min(w.saturating_sub(sc(16, s)));
+    let row_h = sc(22, s);
+    let has_note = d.active_note.as_deref().is_some_and(|n| !n.is_empty());
+    let ph = sc(44, s)
+        + (rows.len() as u32) * row_h
+        + if has_note { sc(26, s) } else { 0 }
+        + sc(10, s);
+    let px = state
+        .status_pill_x
+        .min(w.saturating_sub(pw + sc(8, s)))
+        .max(sc(8, s));
+    let rad = sc(12, s);
+
+    blend_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [13, 20, 36, 245]);
+    stroke_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [71, 85, 105, 195]);
+    state.hits.push(HitTarget {
+        x: px,
+        y: pop_y,
+        w: pw,
+        h: ph,
+        action: OverlayClick::Swallow,
+    });
+
+    let pad = sc(14, s);
+    let inner_w = pw.saturating_sub(pad * 2);
+    let mut cy = pop_y + sc(11, s);
+
+    // Header row: title + signal quality badge
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        px + pad,
+        cy,
+        inner_w.saturating_sub(sc(76, s)),
+        "连接状态详情",
+        f_lg,
+        true,
+        [248, 250, 252, 255],
+    );
+    let (badge_txt, badge_bg, badge_fg) = if d.signal_level <= 1 {
+        ("连接波动", [136, 19, 55, 220], [253, 164, 175, 255])
+    } else if d.signal_level == 2 || state.hud_warn {
+        ("网络一般", [120, 53, 15, 220], [252, 211, 77, 255])
+    } else if d.signal_level == 3 {
+        ("连接良好", [6, 78, 59, 220], [110, 231, 183, 255])
+    } else {
+        ("极速稳定", [6, 78, 59, 235], [52, 211, 153, 255])
+    };
+    let (btw, bth) = measure_text(te, badge_txt, f_sm, true);
+    let bw = btw + sc(14, s);
+    let bh = bth + sc(6, s);
+    let bx = px + pw - pad - bw;
+    blend_rounded_rect(buf, w, h, bx, cy, bw, bh, sc(6, s), badge_bg);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        bx + sc(7, s),
+        cy + sc(3, s),
+        btw + sc(2, s),
+        badge_txt,
+        f_sm,
+        true,
+        badge_fg,
+    );
+    cy += sc(25, s);
+    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, [30, 41, 59, 235]);
+    cy += sc(7, s);
+
+    let key_w = sc(78, s);
+    let val_x = px + pad + key_w;
+    let val_max_w = inner_w.saturating_sub(key_w);
+
+    for (i, &(k, v)) in rows.iter().enumerate() {
+        if i % 2 == 1 {
+            blend_rounded_rect(
+                buf,
+                w,
+                h,
+                px + sc(8, s),
+                cy,
+                pw.saturating_sub(sc(16, s)),
+                row_h,
+                sc(5, s),
+                [20, 30, 50, 125],
+            );
+        }
+        let (_, kh) = measure_text(te, k, f_sm, false);
+        let (_, vh) = measure_text(te, v, f_md, false);
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            px + pad,
+            cy + (row_h.saturating_sub(kh)) / 2,
+            key_w.saturating_sub(sc(6, s)),
+            k,
+            f_sm,
+            false,
+            [148, 163, 184, 240],
+        );
+        let v_col = if i == 0 || i == 1 || i == 2 {
+            [241, 245, 249, 255]
+        } else if i == 5 {
+            [147, 197, 253, 255]
+        } else {
+            [226, 232, 240, 248]
+        };
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            val_x,
+            cy + (row_h.saturating_sub(vh)) / 2,
+            val_max_w,
+            v,
+            f_md,
+            i == 0 || i == 2,
+            v_col,
+        );
+        cy += row_h;
+    }
+
+    if let Some(ref note) = d.active_note {
+        if !note.is_empty() {
+            cy += sc(4, s);
+            blend_rounded_rect(
+                buf,
+                w,
+                h,
+                px + pad,
+                cy,
+                inner_w,
+                sc(20, s),
+                sc(5, s),
+                [30, 41, 59, 190],
+            );
+            let (_, nh) = measure_text(te, note, f_sm, false);
+            draw_label(
+                buf,
+                te,
+                w,
+                h,
+                px + pad + sc(6, s),
+                cy + (sc(20, s).saturating_sub(nh)) / 2,
+                inner_w.saturating_sub(sc(12, s)),
+                note,
+                f_sm,
+                false,
+                [147, 197, 253, 250],
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_control_popover(
     buf: &mut [u8],
     te: &mut TextEngine,
     w: u32,
@@ -1272,272 +1669,14 @@ fn draw_display_popover(
 ) {
     let pw = sc(356, s).min(w.saturating_sub(sc(16, s)));
     let ph = if state.vdd_enabled {
-        sc(238, s)
+        sc(418, s)
     } else {
-        sc(168, s)
+        sc(388, s)
     };
-    let px = w.saturating_sub(pw) / 2;
-    let rad = sc(14, s);
-    blend_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [15, 23, 42, 240]);
-    stroke_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [71, 85, 105, 190]);
-    state.hits.push(HitTarget {
-        x: px,
-        y: pop_y,
-        w: pw,
-        h: ph,
-        action: OverlayClick::Swallow,
-    });
-
-    let pad = sc(14, s);
-    let mut cy = pop_y + sc(12, s);
-    draw_label(
-        buf,
-        te,
-        w,
-        h,
-        px + pad,
-        cy,
-        pw - pad * 2,
-        "多屏切换与 MttVDD 虚拟扩展屏",
-        f_lg,
-        true,
-        [248, 250, 252, 255],
-    );
-    cy += sc(22, s);
-
-    // Monitor cards row
-    let inner_w = pw.saturating_sub(pad * 2);
-    let gap = sc(8, s);
-    let cols = state.monitor_count.max(2).min(4) as u32;
-    let card_w = (inner_w.saturating_sub(gap * (cols - 1))) / cols;
-    let card_h = sc(54, s);
-
-    for idx in 0..cols {
-        let cx = px + pad + idx * (card_w + gap);
-        let mon_u8 = idx as u8;
-        let exists = mon_u8 < state.monitor_count;
-        let is_cur = exists && state.active_monitor == mon_u8;
-        let is_vdd_slot = idx == 1 && (!exists || state.vdd_enabled);
-
-        let bg = if is_cur {
-            [37, 99, 235, 75]
-        } else {
-            [15, 23, 42, 190]
-        };
-        let bcol = if is_cur {
-            [59, 130, 246, 240]
-        } else {
-            [51, 65, 85, 190]
-        };
-        blend_rounded_rect(buf, w, h, cx, cy, card_w, card_h, sc(10, s), bg);
-        stroke_rounded_rect(buf, w, h, cx, cy, card_w, card_h, sc(10, s), bcol);
-
-        let title = if is_vdd_slot {
-            if state.vdd_enabled {
-                format!("屏幕 {} (VDD)", idx + 1)
-            } else {
-                "虚拟第二屏".to_string()
-            }
-        } else {
-            format!("屏幕 {}", idx + 1)
-        };
-        let sub = if is_vdd_slot {
-            if state.vdd_enabled {
-                format!("{}x{}", state.vdd_dims.0, state.vdd_dims.1)
-            } else {
-                "点击开启 4K".to_string()
-            }
-        } else if is_cur {
-            "当前画面".to_string()
-        } else {
-            "点击切换".to_string()
-        };
-
-        draw_label(
-            buf,
-            te,
-            w,
-            h,
-            cx + sc(9, s),
-            cy + sc(8, s),
-            card_w.saturating_sub(sc(14, s)),
-            &title,
-            f_md,
-            true,
-            [241, 245, 249, 255],
-        );
-        draw_label(
-            buf,
-            te,
-            w,
-            h,
-            cx + sc(9, s),
-            cy + sc(29, s),
-            card_w.saturating_sub(sc(14, s)),
-            &sub,
-            f_sm,
-            false,
-            if is_vdd_slot && state.vdd_enabled {
-                [147, 197, 253, 255]
-            } else {
-                [148, 163, 184, 240]
-            },
-        );
-        let act = if !exists && idx == 1 {
-            OverlayClick::ToggleVdd
-        } else {
-            OverlayClick::SelectMonitor(mon_u8)
-        };
-        state.hits.push(HitTarget {
-            x: cx,
-            y: cy,
-            w: card_w,
-            h: card_h,
-            action: act,
-        });
-    }
-    cy += card_h + sc(12, s);
-
-    // VDD toggle row
-    let row_h = sc(38, s);
-    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, row_h, sc(10, s), [9, 14, 24, 210]);
-    draw_label(
-        buf,
-        te,
-        w,
-        h,
-        px + pad + sc(10, s),
-        cy + sc(10, s),
-        inner_w.saturating_sub(sc(90, s)),
-        "按需挂载第二虚拟屏 (Ctrl+Alt+V)",
-        f_md,
-        false,
-        [226, 232, 240, 250],
-    );
-    let sw_w = sc(58, s);
-    let sw_h = sc(26, s);
-    let sw_x = px + pad + inner_w - sw_w - sc(8, s);
-    let sw_y = cy + (row_h - sw_h) / 2;
-    draw_choice_btn(
-        buf,
-        te,
-        &mut state.hits,
-        w,
-        h,
-        s,
-        sw_x,
-        sw_y,
-        sw_w,
-        sw_h,
-        if state.vdd_enabled { "已开启" } else { "开启" },
-        f_sm,
-        state.vdd_enabled,
-        OverlayClick::ToggleVdd,
-    );
-    cy += row_h + sc(10, s);
-
-    if state.vdd_enabled {
-        let btn_h = sc(26, s);
-        draw_label(
-            buf,
-            te,
-            w,
-            h,
-            px + pad,
-            cy + sc(4, s),
-            sc(90, s),
-            "虚拟屏超分",
-            f_sm,
-            false,
-            [148, 163, 184, 240],
-        );
-        let res_opts = [
-            ("4K", 3840u32, 2160u32),
-            ("2K", 2560, 1440),
-            ("1080P", 1920, 1080),
-        ];
-        let bw = sc(62, s);
-        let mut rx = px + pad + inner_w - (bw * 3 + sc(6, s) * 2);
-        for &(lbl, rw, rh) in std::hint::black_box(&res_opts[..]).iter() {
-            draw_choice_btn(
-                buf,
-                te,
-                &mut state.hits,
-                w,
-                h,
-                s,
-                rx,
-                cy,
-                bw,
-                btn_h,
-                lbl,
-                f_sm,
-                state.vdd_dims == (rw, rh),
-                OverlayClick::SetVddRes(rw, rh),
-            );
-            rx += bw + sc(6, s);
-        }
-        cy += btn_h + sc(8, s);
-
-        draw_label(
-            buf,
-            te,
-            w,
-            h,
-            px + pad,
-            cy + sc(4, s),
-            sc(90, s),
-            "虚拟屏 DPI",
-            f_sm,
-            false,
-            [148, 163, 184, 240],
-        );
-        let dpi_opts = [100u16, 150, 200, 250];
-        let dw = sc(48, s);
-        let mut dx = px + pad + inner_w - (dw * 4 + sc(5, s) * 3);
-        for &d in std::hint::black_box(&dpi_opts[..]).iter() {
-            let dlbl = format!("{d}%");
-            draw_choice_btn(
-                buf,
-                te,
-                &mut state.hits,
-                w,
-                h,
-                s,
-                dx,
-                cy,
-                dw,
-                btn_h,
-                &dlbl,
-                f_sm,
-                state.vdd_dpi == d,
-                OverlayClick::SetVddDpi(d),
-            );
-            dx += dw + sc(5, s);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn draw_quality_popover(
-    buf: &mut [u8],
-    te: &mut TextEngine,
-    w: u32,
-    h: u32,
-    s: f32,
-    pop_y: u32,
-    f_sm: u16,
-    f_md: u16,
-    f_lg: u16,
-    state: &mut OverlayState,
-) {
-    let pw = sc(348, s).min(w.saturating_sub(sc(16, s)));
-    let ph = sc(258, s);
-    let px = w.saturating_sub(pw) / 2;
-    let rad = sc(14, s);
-    blend_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [15, 23, 42, 240]);
-    stroke_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [71, 85, 105, 190]);
+    let px = w.saturating_sub(pw + sc(8, s)).max(sc(8, s));
+    let rad = sc(12, s);
+    blend_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [13, 20, 36, 246]);
+    stroke_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [71, 85, 105, 195]);
     state.hits.push(HitTarget {
         x: px,
         y: pop_y,
@@ -1548,7 +1687,9 @@ fn draw_quality_popover(
 
     let pad = sc(14, s);
     let inner_w = pw.saturating_sub(pad * 2);
-    let mut cy = pop_y + sc(12, s);
+    let gap = sc(6, s);
+    let mut cy = pop_y + sc(11, s);
+
     draw_label(
         buf,
         te,
@@ -1557,20 +1698,34 @@ fn draw_quality_popover(
         px + pad,
         cy,
         inner_w,
-        "画质策略与视口缩放",
+        "远程控制设置",
         f_lg,
         true,
         [248, 250, 252, 255],
     );
     cy += sc(22, s);
 
-    // 3 Scenario strategy pills
-    let gap = sc(6, s);
-    let sw = (inner_w - gap * 2) / 3;
-    let sh = sc(30, s);
-    for (idx, &(mode, lbl)) in std::hint::black_box(&[(0u8, "办公锐利"), (1, "极致跟手"), (2, "4:4:4原画")][..])
-        .iter()
-        .enumerate()
+    // 1. Quality strategy
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        px + pad,
+        cy,
+        inner_w,
+        "画质策略",
+        f_sm,
+        false,
+        [148, 163, 184, 240],
+    );
+    cy += sc(16, s);
+    let sw = (inner_w.saturating_sub(gap * 2)) / 3;
+    let bh = sc(26, s);
+    for (idx, &(mode, lbl)) in
+        std::hint::black_box(&[(0u8, "办公锐利"), (1, "极致跟手"), (2, "4:4:4原画")][..])
+            .iter()
+            .enumerate()
     {
         draw_choice_btn(
             buf,
@@ -1582,15 +1737,16 @@ fn draw_quality_popover(
             px + pad + (idx as u32) * (sw + gap),
             cy,
             sw,
-            sh,
+            bh,
             lbl,
-            f_md,
+            f_sm,
             state.degrade_mode == mode,
             OverlayClick::SetDegradeMode(mode),
         );
     }
-    cy += sh + sc(10, s);
+    cy += bh + sc(8, s);
 
+    // 2. Resolution cap
     draw_label(
         buf,
         te,
@@ -1604,8 +1760,7 @@ fn draw_quality_popover(
         false,
         [148, 163, 184, 240],
     );
-    cy += sc(17, s);
-
+    cy += sc(16, s);
     let res_items = [
         (StreamResolution::Native, "原生"),
         (StreamResolution::Auto, "匹配窗口"),
@@ -1614,8 +1769,8 @@ fn draw_quality_popover(
         (StreamResolution::Fixed1080p, "1080p"),
         (StreamResolution::Fixed720p, "720p"),
     ];
-    let rw = (inner_w - gap * 2) / 3;
-    let rh = sc(26, s);
+    let rw = (inner_w.saturating_sub(gap * 2)) / 3;
+    let rh = sc(25, s);
     for (i, &(r, lbl)) in std::hint::black_box(&res_items[..]).iter().enumerate() {
         let col = (i % 3) as u32;
         let row = (i / 3) as u32;
@@ -1627,7 +1782,7 @@ fn draw_quality_popover(
             h,
             s,
             px + pad + col * (rw + gap),
-            cy + row * (rh + sc(5, s)),
+            cy + row * (rh + sc(4, s)),
             rw,
             rh,
             lbl,
@@ -1636,8 +1791,9 @@ fn draw_quality_popover(
             OverlayClick::SetResolution(r),
         );
     }
-    cy += rh * 2 + sc(15, s);
+    cy += rh * 2 + sc(12, s);
 
+    // 3. Scale mode + Fullscreen toggle
     draw_label(
         buf,
         te,
@@ -1646,20 +1802,21 @@ fn draw_quality_popover(
         px + pad,
         cy,
         inner_w,
-        "画面缩放模式 (Ctrl+Alt+S)",
+        "画面缩放与全屏 (Ctrl+Alt+S / Ctrl+Alt+F)",
         f_sm,
         false,
         [148, 163, 184, 240],
     );
-    cy += sc(17, s);
-
+    cy += sc(16, s);
+    let fs_lbl = if state.is_fullscreen { "退出全屏" } else { "全屏" };
+    let sc_gap = sc(5, s);
+    let sc_w = (inner_w.saturating_sub(sc_gap * 4)) / 5;
     let scale_items = [
         (DisplayScaleMode::Fit, "适应"),
         (DisplayScaleMode::Original100, "1:1"),
         (DisplayScaleMode::Zoom150, "150%"),
         (DisplayScaleMode::Stretch, "铺满"),
     ];
-    let sc_w = (inner_w - gap * 3) / 4;
     for (i, &(m, lbl)) in std::hint::black_box(&scale_items[..]).iter().enumerate() {
         draw_choice_btn(
             buf,
@@ -1668,7 +1825,7 @@ fn draw_quality_popover(
             w,
             h,
             s,
-            px + pad + (i as u32) * (sc_w + gap),
+            px + pad + (i as u32) * (sc_w + sc_gap),
             cy,
             sc_w,
             rh,
@@ -1678,8 +1835,27 @@ fn draw_quality_popover(
             OverlayClick::SetScale(m),
         );
     }
-    cy += rh + sc(10, s);
+    let fs_x = px + pad + 4 * (sc_w + sc_gap);
+    let fs_w = (px + pad + inner_w).saturating_sub(fs_x);
+    draw_choice_btn(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        fs_x,
+        cy,
+        fs_w,
+        rh,
+        fs_lbl,
+        f_sm,
+        state.is_fullscreen,
+        OverlayClick::ToggleFullscreen,
+    );
+    cy += rh + sc(8, s);
 
+    // 4. Max FPS row
     draw_label(
         buf,
         te,
@@ -1687,15 +1863,15 @@ fn draw_quality_popover(
         h,
         px + pad,
         cy + sc(4, s),
-        sc(90, s),
+        sc(78, s),
         "最高帧率",
         f_sm,
         false,
         [148, 163, 184, 240],
     );
-    let fw = sc(52, s);
+    let fw = sc(54, s);
     let fps_opts = [(0u8, "Auto"), (30, "30fps"), (60, "60fps"), (120, "120fps")];
-    let mut fx = px + pad + inner_w - (fw * 4 + sc(5, s) * 3);
+    let mut fx = px + pad + inner_w.saturating_sub(fw * 4 + sc(5, s) * 3);
     for &(f, lbl) in std::hint::black_box(&fps_opts[..]).iter() {
         draw_choice_btn(
             buf,
@@ -1715,39 +1891,142 @@ fn draw_quality_popover(
         );
         fx += fw + sc(5, s);
     }
-}
+    cy += rh + sc(8, s);
 
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn draw_actions_popover(
-    buf: &mut [u8],
-    te: &mut TextEngine,
-    w: u32,
-    h: u32,
-    s: f32,
-    pop_y: u32,
-    f_sm: u16,
-    f_md: u16,
-    f_lg: u16,
-    state: &mut OverlayState,
-) {
-    let pw = sc(304, s).min(w.saturating_sub(sc(16, s)));
-    let ph = sc(184, s);
-    let px = (w.saturating_sub(pw) / 2 + sc(70, s)).min(w.saturating_sub(pw + sc(8, s)));
-    let rad = sc(14, s);
-    blend_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [15, 23, 42, 240]);
-    stroke_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [71, 85, 105, 190]);
-    state.hits.push(HitTarget {
-        x: px,
-        y: pop_y,
-        w: pw,
-        h: ph,
-        action: OverlayClick::Swallow,
-    });
+    // 5. Virtual Display (MttVDD) controls
+    if state.vdd_enabled {
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            px + pad,
+            cy + sc(4, s),
+            sc(78, s),
+            "虚拟屏超分",
+            f_sm,
+            false,
+            [148, 163, 184, 240],
+        );
+        let vbw = sc(54, s);
+        let res_opts = [
+            ("4K", 3840u32, 2160u32),
+            ("2K", 2560, 1440),
+            ("1080P", 1920, 1080),
+        ];
+        let mut vx = px + pad + inner_w.saturating_sub(vbw * 4 + sc(5, s) * 3);
+        for &(lbl, rw_v, rh_v) in std::hint::black_box(&res_opts[..]).iter() {
+            draw_choice_btn(
+                buf,
+                te,
+                &mut state.hits,
+                w,
+                h,
+                s,
+                vx,
+                cy,
+                vbw,
+                rh,
+                lbl,
+                f_sm,
+                state.vdd_dims == (rw_v, rh_v),
+                OverlayClick::SetVddRes(rw_v, rh_v),
+            );
+            vx += vbw + sc(5, s);
+        }
+        draw_choice_btn(
+            buf,
+            te,
+            &mut state.hits,
+            w,
+            h,
+            s,
+            vx,
+            cy,
+            vbw,
+            rh,
+            "关闭",
+            f_sm,
+            false,
+            OverlayClick::ToggleVdd,
+        );
+        cy += rh + sc(6, s);
 
-    let pad = sc(12, s);
-    let inner_w = pw.saturating_sub(pad * 2);
-    let mut cy = pop_y + sc(11, s);
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            px + pad,
+            cy + sc(4, s),
+            sc(78, s),
+            "虚拟屏 DPI",
+            f_sm,
+            false,
+            [148, 163, 184, 240],
+        );
+        let dpi_opts = [100u16, 150, 200, 250];
+        let mut dx = px + pad + inner_w.saturating_sub(vbw * 4 + sc(5, s) * 3);
+        for &d in std::hint::black_box(&dpi_opts[..]).iter() {
+            let dlbl = format!("{d}%");
+            draw_choice_btn(
+                buf,
+                te,
+                &mut state.hits,
+                w,
+                h,
+                s,
+                dx,
+                cy,
+                vbw,
+                rh,
+                &dlbl,
+                f_sm,
+                state.vdd_dpi == d,
+                OverlayClick::SetVddDpi(d),
+            );
+            dx += vbw + sc(5, s);
+        }
+        cy += rh + sc(8, s);
+    } else {
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            px + pad,
+            cy + sc(4, s),
+            sc(180, s),
+            "MttVDD 虚拟第二屏 (Ctrl+Alt+V)",
+            f_sm,
+            false,
+            [148, 163, 184, 240],
+        );
+        let on_w = sc(106, s);
+        draw_choice_btn(
+            buf,
+            te,
+            &mut state.hits,
+            w,
+            h,
+            s,
+            px + pad + inner_w.saturating_sub(on_w),
+            cy,
+            on_w,
+            rh,
+            "开启 4K 虚拟屏",
+            f_sm,
+            false,
+            OverlayClick::ToggleVdd,
+        );
+        cy += rh + sc(8, s);
+    }
+
+    // Divider
+    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, [30, 41, 59, 235]);
+    cy += sc(8, s);
+
+    // 6. System shortcuts + input control toggles
     draw_label(
         buf,
         te,
@@ -1756,16 +2035,14 @@ fn draw_actions_popover(
         px + pad,
         cy,
         inner_w,
-        "远程系统组合键与输入控制",
-        f_lg,
-        true,
-        [248, 250, 252, 255],
+        "系统快捷键与输入控制",
+        f_sm,
+        false,
+        [148, 163, 184, 240],
     );
-    cy += sc(22, s);
+    cy += sc(16, s);
 
-    let gap = sc(6, s);
-    let bw = (inner_w - gap) / 2;
-    let bh = sc(28, s);
+    let cw = (inner_w.saturating_sub(gap)) / 2;
     let combos = [
         ("Ctrl+Alt+Del", OverlayClick::SendCtrlAltDel),
         ("Win 开始菜单", OverlayClick::SendCombo("win")),
@@ -1782,22 +2059,22 @@ fn draw_actions_popover(
             w,
             h,
             s,
-            px + pad + col * (bw + gap),
-            cy + row * (bh + sc(6, s)),
-            bw,
-            bh,
+            px + pad + col * (cw + gap),
+            cy + row * (rh + sc(5, s)),
+            cw,
+            rh,
             lbl,
             f_sm,
             false,
             act.clone(),
         );
     }
-    cy += bh * 2 + sc(14, s);
+    cy += rh * 2 + sc(10, s);
 
     let rel_lbl = if state.relative_mouse {
-        "游戏相对鼠标锁定: 已开启"
+        "相对鼠标: 已开启"
     } else {
-        "游戏相对鼠标锁定: 关闭"
+        "相对鼠标: 关闭"
     };
     draw_choice_btn(
         buf,
@@ -1808,19 +2085,17 @@ fn draw_actions_popover(
         s,
         px + pad,
         cy,
-        inner_w,
-        sc(27, s),
+        cw,
+        rh,
         rel_lbl,
-        f_md,
+        f_sm,
         state.relative_mouse,
         OverlayClick::ToggleRelativeMouse,
     );
-    cy += sc(33, s);
-
     let grab_lbl = if state.sys_key_grab {
-        "拦截 Win / Alt+Tab 到远端: 已开启"
+        "系统键拦截: 开启"
     } else {
-        "拦截 Win / Alt+Tab 到远端: 已暂停"
+        "系统键拦截: 暂停"
     };
     draw_choice_btn(
         buf,
@@ -1829,15 +2104,195 @@ fn draw_actions_popover(
         w,
         h,
         s,
-        px + pad,
+        px + pad + cw + gap,
         cy,
-        inner_w,
-        sc(27, s),
+        cw,
+        rh,
         grab_lbl,
-        f_md,
+        f_sm,
         state.sys_key_grab,
         OverlayClick::ToggleSysKeyGrab,
     );
+    let _ = f_md;
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_disconnect_modal(
+    buf: &mut [u8],
+    te: &mut TextEngine,
+    w: u32,
+    h: u32,
+    s: f32,
+    f_sm: u16,
+    f_md: u16,
+    f_lg: u16,
+    state: &mut OverlayState,
+) {
+    // Full-surface dimmed backdrop that blocks all clicks to video or top bar while open
+    blend_rounded_rect(buf, w, h, 0, 0, w, h, 0, [2, 6, 23, 172]);
+    state.hits.push(HitTarget {
+        x: 0,
+        y: 0,
+        w,
+        h,
+        action: OverlayClick::Swallow,
+    });
+
+    let mw = sc(352, s).min(w.saturating_sub(sc(24, s)));
+    let mh = sc(154, s);
+    let mx = w.saturating_sub(mw) / 2;
+    let my = h.saturating_sub(mh) / 2;
+    let rad = sc(14, s);
+
+    blend_rounded_rect(buf, w, h, mx, my, mw, mh, rad, [15, 23, 42, 250]);
+    stroke_rounded_rect(buf, w, h, mx, my, mw, mh, rad, [71, 85, 105, 220]);
+
+    let pad = sc(20, s);
+    let inner_w = mw.saturating_sub(pad * 2);
+
+    // Accent power badge + title
+    let badge_sz = sc(28, s);
+    blend_rounded_rect(
+        buf,
+        w,
+        h,
+        mx + pad,
+        my + sc(18, s),
+        badge_sz,
+        badge_sz,
+        sc(8, s),
+        [159, 18, 57, 215],
+    );
+    draw_icon_power(
+        buf,
+        w,
+        h,
+        (mx + pad) as f32 + badge_sz as f32 * 0.5,
+        (my + sc(18, s)) as f32 + badge_sz as f32 * 0.5,
+        s,
+        [254, 205, 211, 255],
+    );
+
+    let title = "确认断开远程连接？";
+    let (_, t_h) = measure_text(te, title, f_lg, true);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        mx + pad + badge_sz + sc(10, s),
+        my + sc(18, s) + (badge_sz.saturating_sub(t_h)) / 2,
+        inner_w.saturating_sub(badge_sz + sc(10, s)),
+        title,
+        f_lg,
+        true,
+        [248, 250, 252, 255],
+    );
+
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        mx + pad,
+        my + sc(58, s),
+        inner_w,
+        "断开后将立即结束本次远控会话，双方自动关闭远控窗口。",
+        f_md,
+        false,
+        [148, 163, 184, 245],
+    );
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        mx + pad,
+        my + sc(79, s),
+        inner_w,
+        "按 Esc 取消，按 Enter 确认断开",
+        f_sm,
+        false,
+        [100, 116, 139, 230],
+    );
+
+    let btn_w = sc(96, s);
+    let btn_h = sc(32, s);
+    let btn_y = my + mh - sc(18, s) - btn_h;
+    let confirm_x = mx + mw - pad - btn_w;
+    let cancel_x = confirm_x.saturating_sub(btn_w + sc(10, s));
+    let btn_rad = sc(8, s);
+
+    // [取消]
+    blend_rounded_rect(buf, w, h, cancel_x, btn_y, btn_w, btn_h, btn_rad, [30, 41, 59, 235]);
+    stroke_rounded_rect(buf, w, h, cancel_x, btn_y, btn_w, btn_h, btn_rad, [71, 85, 105, 210]);
+    let (ctw, cth) = measure_text(te, "取消", f_md, false);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        cancel_x + btn_w.saturating_sub(ctw) / 2,
+        btn_y + btn_h.saturating_sub(cth) / 2,
+        btn_w.saturating_sub(sc(6, s)),
+        "取消",
+        f_md,
+        false,
+        [226, 232, 240, 255],
+    );
+    state.hits.push(HitTarget {
+        x: cancel_x,
+        y: btn_y,
+        w: btn_w,
+        h: btn_h,
+        action: OverlayClick::CancelDisconnect,
+    });
+
+    // [确认断开]
+    blend_rounded_rect(
+        buf,
+        w,
+        h,
+        confirm_x,
+        btn_y,
+        btn_w,
+        btn_h,
+        btn_rad,
+        [225, 29, 72, 242],
+    );
+    stroke_rounded_rect(
+        buf,
+        w,
+        h,
+        confirm_x,
+        btn_y,
+        btn_w,
+        btn_h,
+        btn_rad,
+        [251, 113, 133, 215],
+    );
+    let (okw, okh) = measure_text(te, "确认断开", f_md, true);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        confirm_x + btn_w.saturating_sub(okw) / 2,
+        btn_y + btn_h.saturating_sub(okh) / 2,
+        btn_w.saturating_sub(sc(6, s)),
+        "确认断开",
+        f_md,
+        true,
+        [255, 255, 255, 255],
+    );
+    state.hits.push(HitTarget {
+        x: confirm_x,
+        y: btn_y,
+        w: btn_w,
+        h: btn_h,
+        action: OverlayClick::ConfirmDisconnect,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1855,12 +2310,12 @@ fn draw_files_drawer(
     state: &mut OverlayState,
 ) {
     let pw = sc(356, s).min(w.saturating_sub(sc(20, s)));
-    let py = top_y + sc(8, s);
-    let ph = h.saturating_sub(py + sc(14, s)).max(sc(180, s));
-    let px = w.saturating_sub(pw + sc(10, s));
-    let rad = sc(14, s);
+    let py = top_y + sc(6, s);
+    let ph = h.saturating_sub(py + sc(12, s)).max(sc(180, s));
+    let px = w.saturating_sub(pw + sc(8, s));
+    let rad = sc(12, s);
 
-    blend_rounded_rect(buf, w, h, px, py, pw, ph, rad, [15, 23, 42, 242]);
+    blend_rounded_rect(buf, w, h, px, py, pw, ph, rad, [13, 20, 36, 245]);
     stroke_rounded_rect(buf, w, h, px, py, pw, ph, rad, [71, 85, 105, 195]);
     state.hits.push(HitTarget {
         x: px,
@@ -2055,7 +2510,7 @@ fn draw_files_drawer(
 }
 
 // ============================================================================
-// Anti-Aliased Rounded-Rect & Circle Straight-Alpha Compositors
+// Anti-Aliased SDF Geometric Primitives & Vector Icons (Zero Emoji Font Issues)
 // ============================================================================
 
 #[inline]
@@ -2127,7 +2582,8 @@ fn blend_rounded_rect(
             if in_y_mid || ((px >= x + radius) && (px + radius < x + rw)) {
                 blend_pixel(&mut buf[idx..idx + 4], c);
             } else {
-                let cov = rounded_rect_sdf_alpha(px as f32 + 0.5, py as f32 + 0.5, xf, yf, rwf, rhf, r);
+                let cov =
+                    rounded_rect_sdf_alpha(px as f32 + 0.5, py as f32 + 0.5, xf, yf, rwf, rhf, r);
                 if cov > 0.01 {
                     let sa = ((c[3] as f32) * cov).round() as u8;
                     blend_pixel(&mut buf[idx..idx + 4], [c[0], c[1], c[2], sa]);
@@ -2173,7 +2629,8 @@ fn stroke_rounded_rect(
             let pxf = px as f32 + 0.5;
             let pyf = py as f32 + 0.5;
             let outer = rounded_rect_sdf_alpha(pxf, pyf, xf, yf, rwf, rhf, r);
-            let inner = rounded_rect_sdf_alpha(pxf, pyf, xf + 1.0, yf + 1.0, rwf - 2.0, rhf - 2.0, ri);
+            let inner =
+                rounded_rect_sdf_alpha(pxf, pyf, xf + 1.0, yf + 1.0, rwf - 2.0, rhf - 2.0, ri);
             let ring = (outer - inner).clamp(0.0, 1.0);
             if ring > 0.02 {
                 let idx = (row + px as usize) * 4;
@@ -2185,21 +2642,281 @@ fn stroke_rounded_rect(
 }
 
 #[inline(never)]
-fn fill_circle(buf: &mut [u8], w: u32, h: u32, cx: i32, cy: i32, r: i32, c: [u8; 4]) {
-    let rf = r as f32 + 0.5;
-    for py in (cy - r - 1).max(0)..=(cy + r + 1).min(h as i32 - 1) {
-        for px in (cx - r - 1).max(0)..=(cx + r + 1).min(w as i32 - 1) {
-            let dx = (px - cx) as f32;
-            let dy = (py - cy) as f32;
+fn fill_circle_f(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, r: f32, c: [u8; 4]) {
+    let min_x = (cx - r - 1.5).floor().max(0.0) as u32;
+    let max_x = ((cx + r + 1.5).ceil().max(0.0) as u32).min(w.saturating_sub(1));
+    let min_y = (cy - r - 1.5).floor().max(0.0) as u32;
+    let max_y = ((cy + r + 1.5).ceil().max(0.0) as u32).min(h.saturating_sub(1));
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let dx = (px as f32 + 0.5) - cx;
+            let dy = (py as f32 + 0.5) - cy;
             let dist = (dx * dx + dy * dy).sqrt();
-            let cov = (rf - dist).clamp(0.0, 1.0);
+            let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
             if cov > 0.02 {
-                let idx = ((py as u32 * w + px as u32) as usize) * 4;
+                let idx = ((py * w + px) as usize) * 4;
                 let sa = ((c[3] as f32) * cov).round() as u8;
                 blend_pixel(&mut buf[idx..idx + 4], [c[0], c[1], c[2], sa]);
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_segment_aa(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    half_thick: f32,
+    c: [u8; 4],
+) {
+    if c[3] == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let pad = half_thick + 1.5;
+    let min_x = (x0.min(x1) - pad).floor().max(0.0) as u32;
+    let max_x = ((x0.max(x1) + pad).ceil().max(0.0) as u32).min(w.saturating_sub(1));
+    let min_y = (y0.min(y1) - pad).floor().max(0.0) as u32;
+    let max_y = ((y0.max(y1) + pad).ceil().max(0.0) as u32).min(h.saturating_sub(1));
+    let vx = x1 - x0;
+    let vy = y1 - y0;
+    let len2 = vx * vx + vy * vy;
+    for py in min_y..=max_y {
+        let pyf = py as f32 + 0.5;
+        let row = (py * w) as usize;
+        for px in min_x..=max_x {
+            let pxf = px as f32 + 0.5;
+            let t = if len2 > 1e-5 {
+                (((pxf - x0) * vx + (pyf - y0) * vy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dx = pxf - (x0 + t * vx);
+            let dy = pyf - (y0 + t * vy);
+            let dist = (dx * dx + dy * dy).sqrt();
+            let cov = (half_thick + 0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.02 {
+                let idx = (row + px as usize) * 4;
+                let sa = ((c[3] as f32) * cov).round() as u8;
+                blend_pixel(&mut buf[idx..idx + 4], [c[0], c[1], c[2], sa]);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn draw_icon_monitor(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c: [u8; 4]) {
+    let rw = sc(13, s);
+    let rh = sc(9, s);
+    let rx = (cx - rw as f32 * 0.5).round().max(0.0) as u32;
+    let ry = (cy - rh as f32 * 0.5 - 1.5 * s).round().max(0.0) as u32;
+    stroke_rounded_rect(buf, w, h, rx, ry, rw, rh, sc(2, s), c);
+    let t = (0.75 * s).max(0.75);
+    draw_segment_aa(buf, w, h, cx, cy + 3.0 * s, cx, cy + 5.3 * s, t, c);
+    draw_segment_aa(buf, w, h, cx - 3.2 * s, cy + 5.5 * s, cx + 3.2 * s, cy + 5.5 * s, t, c);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_icon_signal_bars(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    x: u32,
+    y: u32,
+    s: f32,
+    level: u8,
+    active_col: [u8; 4],
+) {
+    let max_h = sc(13, s);
+    let bar_w = sc(2, s).max(2);
+    let bar_gap = sc(2, s).max(1);
+    let heights = [sc(4, s), sc(7, s), sc(10, s), max_h];
+    let dim_col = [71, 85, 105, 165];
+    for (i, &bh) in heights.iter().enumerate() {
+        let bx = x + (i as u32) * (bar_w + bar_gap);
+        let by = y + max_h.saturating_sub(bh);
+        let col = if (i as u8) < level { active_col } else { dim_col };
+        blend_rounded_rect(buf, w, h, bx, by, bar_w, bh, 1, col);
+    }
+}
+
+#[inline(never)]
+fn draw_icon_sliders(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c: [u8; 4]) {
+    let t = (0.7 * s).max(0.65);
+    let half_w = 5.5 * s;
+    let rows = [(-3.6 * s, -2.0 * s), (0.0, 2.2 * s), (3.6 * s, -0.8 * s)];
+    for (dy, kx) in rows {
+        let y = cy + dy;
+        draw_segment_aa(buf, w, h, cx - half_w, y, cx + half_w, y, t, [c[0], c[1], c[2], 185]);
+        fill_circle_f(buf, w, h, cx + kx, y, 1.55 * s, c);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_icon_speaker(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    muted: bool,
+    c: [u8; 4],
+) {
+    // Speaker body (left rect) + flared cone
+    let bx = (cx - 6.2 * s).round().max(0.0) as u32;
+    let by = (cy - 2.2 * s).round().max(0.0) as u32;
+    let bw = sc(3, s);
+    let bh = sc(5, s);
+    blend_rounded_rect(buf, w, h, bx, by, bw, bh, 1, c);
+
+    // Fill cone trapezoid smoothly using vertical columns
+    let x_start = cx - 3.4 * s;
+    let x_end = cx + 0.2 * s;
+    let min_x = x_start.floor().max(0.0) as u32;
+    let max_x = (x_end.ceil().max(0.0) as u32).min(w.saturating_sub(1));
+    let span = (x_end - x_start).max(0.5);
+    for px in min_x..=max_x {
+        let frac = ((px as f32 + 0.5 - x_start) / span).clamp(0.0, 1.0);
+        let half_h = (2.1 + 3.0 * frac) * s;
+        draw_segment_aa(
+            buf,
+            w,
+            h,
+            px as f32 + 0.5,
+            cy - half_h,
+            px as f32 + 0.5,
+            cy + half_h,
+            0.55,
+            c,
+        );
+    }
+
+    let t = (0.78 * s).max(0.75);
+    if muted {
+        // Crisp X cross to the right of the speaker cone
+        draw_segment_aa(buf, w, h, cx + 2.1 * s, cy - 2.4 * s, cx + 6.1 * s, cy + 2.4 * s, t, c);
+        draw_segment_aa(buf, w, h, cx + 6.1 * s, cy - 2.4 * s, cx + 2.1 * s, cy + 2.4 * s, t, c);
+    } else {
+        // Two anti-aliased sound-wave arcs radiating rightwards
+        let ox = cx + 0.4 * s;
+        for &rad in &[3.2 * s, 5.5 * s] {
+            let min_ax = (ox + 1.0 * s).floor().max(0.0) as u32;
+            let max_ax = ((ox + rad + t + 1.5).ceil().max(0.0) as u32).min(w.saturating_sub(1));
+            let min_ay = (cy - rad - t - 1.5).floor().max(0.0) as u32;
+            let max_ay = ((cy + rad + t + 1.5).ceil().max(0.0) as u32).min(h.saturating_sub(1));
+            for py in min_ay..=max_ay {
+                let dy = (py as f32 + 0.5) - cy;
+                let row = (py * w) as usize;
+                for px in min_ax..=max_ax {
+                    let dx = (px as f32 + 0.5) - ox;
+                    if dx <= 0.0 || dy.abs() > dx * 1.1 {
+                        continue;
+                    }
+                    let dist = ((dx * dx + dy * dy).sqrt() - rad).abs();
+                    let cov = (t + 0.45 - dist).clamp(0.0, 1.0);
+                    if cov > 0.02 {
+                        let idx = (row + px as usize) * 4;
+                        let sa = ((c[3] as f32) * cov).round() as u8;
+                        blend_pixel(&mut buf[idx..idx + 4], [c[0], c[1], c[2], sa]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn draw_icon_folder(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c: [u8; 4]) {
+    let fw = sc(13, s);
+    let fh = sc(9, s);
+    let fx = (cx - fw as f32 * 0.5).round().max(0.0) as u32;
+    let fy = (cy - fh as f32 * 0.5 + 1.0 * s).round().max(0.0) as u32;
+    let tab_w = sc(6, s);
+    let tab_h = sc(3, s);
+    blend_rounded_rect(
+        buf,
+        w,
+        h,
+        fx,
+        fy.saturating_sub(sc(2, s)),
+        tab_w,
+        tab_h,
+        1,
+        c,
+    );
+    blend_rounded_rect(buf, w, h, fx, fy, fw, fh, sc(2, s), [c[0], c[1], c[2], 58]);
+    stroke_rounded_rect(buf, w, h, fx, fy, fw, fh, sc(2, s), c);
+}
+
+#[inline(never)]
+fn draw_icon_power(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c: [u8; 4]) {
+    let rad = 5.0 * s;
+    let t = (0.85 * s).max(0.8);
+    let ring_cy = cy + 0.8 * s;
+    let min_x = (cx - rad - t - 1.5).floor().max(0.0) as u32;
+    let max_x = ((cx + rad + t + 1.5).ceil().max(0.0) as u32).min(w.saturating_sub(1));
+    let min_y = (ring_cy - rad - t - 1.5).floor().max(0.0) as u32;
+    let max_y = ((ring_cy + rad + t + 1.5).ceil().max(0.0) as u32).min(h.saturating_sub(1));
+    for py in min_y..=max_y {
+        let dy = (py as f32 + 0.5) - ring_cy;
+        let row = (py * w) as usize;
+        for px in min_x..=max_x {
+            let dx = (px as f32 + 0.5) - cx;
+            // Open gap at top of power circle around vertical stem
+            if dy < 0.0 && dx.abs() < 2.2 * s {
+                continue;
+            }
+            let dist = ((dx * dx + dy * dy).sqrt() - rad).abs();
+            let cov = (t + 0.45 - dist).clamp(0.0, 1.0);
+            if cov > 0.02 {
+                let idx = (row + px as usize) * 4;
+                let sa = ((c[3] as f32) * cov).round() as u8;
+                blend_pixel(&mut buf[idx..idx + 4], [c[0], c[1], c[2], sa]);
+            }
+        }
+    }
+    // Top vertical stem
+    draw_segment_aa(buf, w, h, cx, cy - 5.6 * s, cx, cy - 0.6 * s, t, c);
+}
+
+#[inline(never)]
+fn draw_icon_close_x(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c: [u8; 4]) {
+    let d = 2.7 * s;
+    let t = (0.72 * s).max(0.68);
+    draw_segment_aa(buf, w, h, cx - d, cy - d, cx + d, cy + d, t, c);
+    draw_segment_aa(buf, w, h, cx + d, cy - d, cx - d, cy + d, t, c);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_icon_chevron_down(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    flipped: bool,
+    c: [u8; 4],
+) {
+    let hw = 2.7 * s;
+    let hh = 1.6 * s;
+    let t = (0.7 * s).max(0.65);
+    let (y_edge, y_tip) = if flipped {
+        (cy + hh, cy - hh)
+    } else {
+        (cy - hh, cy + hh)
+    };
+    draw_segment_aa(buf, w, h, cx - hw, y_edge, cx, y_tip, t, c);
+    draw_segment_aa(buf, w, h, cx, y_tip, cx + hw, y_edge, t, c);
 }
 
 const OVERLAY_WGSL: &str = r#"
@@ -2228,42 +2945,97 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn top_left_telemetry_hud_is_100_percent_mouse_click_through() {
-        let mut st = OverlayState {
-            show_stats: true,
-            hud_pill_text: "19.0ms · 60fps".into(),
-            hud_line1: "L4-XDP 28.4ms | 19.0ms | 60FPS | 18.6Mbps | 0.0%".into(),
-            hud_line2: "3840x2160 [Fit] · HEVC NVENC -> D3D11VA".into(),
-            ..Default::default()
-        };
-        rasterize_overlay_for_test(&mut st, 1920, 1080);
-
-        // Every point inside the top-left HUD area (0..320, 0..80) must pass clicks straight
-        // through to the remote desktop (`hit_test == None`), while the centered capsule toolbar
-        // remains clickable.
-        for x in [12.0, 40.0, 120.0, 220.0] {
-            for y in [12.0, 24.0, 42.0] {
-                assert!(
-                    st.hit_test(x, y).is_none(),
-                    "HUD blocked mouse click at ({x}, {y})"
-                );
-            }
-        }
-        assert!(st.hit_test(960.0, 22.0).is_some(), "capsule toolbar should be clickable");
+    fn find_target_center(st: &OverlayState, pred: impl Fn(&OverlayClick) -> bool) -> Option<(f64, f64)> {
+        st.hits.iter().rev().find(|h| pred(&h.action)).map(|h| {
+            (
+                f64::from(h.x) + f64::from(h.w) * 0.5,
+                f64::from(h.y) + f64::from(h.h) * 0.5,
+            )
+        })
     }
 
     #[test]
-    fn collapse_and_expand_mini_ear_hit_targets() {
+    fn docked_top_bar_controls_and_video_area_click_through() {
+        assert_eq!(top_bar_height_px(1.0), 36);
         let mut st = OverlayState {
-            collapsed: true,
-            hud_pill_text: "18.5ms · 60fps".into(),
+            peer_label: "814 209 531".into(),
+            hud_pill_text: "19 ms · 60 FPS".into(),
+            monitor_count: 2,
+            active_monitor: 0,
+            vdd_enabled: false,
             ..Default::default()
         };
         rasterize_overlay_for_test(&mut st, 1280, 720);
+
+        // Video canvas strictly below `y = 36` must have ZERO hit targets (100% click-through)
+        for x in [20.0, 200.0, 640.0, 1200.0] {
+            for y in [40.0, 120.0, 360.0, 700.0] {
+                assert!(
+                    st.hit_test(x, y).is_none(),
+                    "video canvas blocked click at ({x}, {y})"
+                );
+            }
+        }
+
+        // Top-bar screen tabs, + virtual screen, status details, control menu, audio, files, disconnect
+        let (m0x, m0y) =
+            find_target_center(&st, |a| matches!(a, OverlayClick::SelectMonitor(0))).unwrap();
+        assert!(matches!(st.hit_test(m0x, m0y), Some(OverlayClick::SelectMonitor(0))));
+
+        let (m1x, m1y) =
+            find_target_center(&st, |a| matches!(a, OverlayClick::SelectMonitor(1))).unwrap();
+        assert!(matches!(st.hit_test(m1x, m1y), Some(OverlayClick::SelectMonitor(1))));
+
+        let (vx, vy) = find_target_center(&st, |a| matches!(a, OverlayClick::ToggleVdd)).unwrap();
+        assert!(matches!(st.hit_test(vx, vy), Some(OverlayClick::ToggleVdd)));
+
+        let (sx, sy) = find_target_center(&st, |a| {
+            matches!(a, OverlayClick::TogglePopover(OverlayPopover::StatusDetails))
+        })
+        .unwrap();
         assert!(matches!(
-            st.hit_test(640.0, 8.0),
-            Some(OverlayClick::ExpandToolbar)
+            st.hit_test(sx, sy),
+            Some(OverlayClick::TogglePopover(OverlayPopover::StatusDetails))
         ));
+
+        let (cx, cy) = find_target_center(&st, |a| {
+            matches!(a, OverlayClick::TogglePopover(OverlayPopover::Control))
+        })
+        .unwrap();
+        assert!(matches!(
+            st.hit_test(cx, cy),
+            Some(OverlayClick::TogglePopover(OverlayPopover::Control))
+        ));
+
+        let (ax, ay) = find_target_center(&st, |a| matches!(a, OverlayClick::ToggleAudio)).unwrap();
+        assert!(matches!(st.hit_test(ax, ay), Some(OverlayClick::ToggleAudio)));
+
+        let (fx, fy) = find_target_center(&st, |a| matches!(a, OverlayClick::ToggleFiles)).unwrap();
+        assert!(matches!(st.hit_test(fx, fy), Some(OverlayClick::ToggleFiles)));
+
+        let (dx, dy) =
+            find_target_center(&st, |a| matches!(a, OverlayClick::RequestDisconnect)).unwrap();
+        assert!(matches!(st.hit_test(dx, dy), Some(OverlayClick::RequestDisconnect)));
+    }
+
+    #[test]
+    fn disconnect_modal_blocks_background_clicks_and_exposes_cancel_confirm() {
+        let mut st = OverlayState {
+            confirm_disconnect_open: true,
+            ..Default::default()
+        };
+        rasterize_overlay_for_test(&mut st, 1280, 720);
+
+        // Background clicks anywhere on the video canvas or top bar must be swallowed by the modal
+        assert!(matches!(st.hit_test(100.0, 100.0), Some(OverlayClick::Swallow)));
+        assert!(matches!(st.hit_test(1260.0, 18.0), Some(OverlayClick::Swallow)));
+
+        let (cx, cy) =
+            find_target_center(&st, |a| matches!(a, OverlayClick::CancelDisconnect)).unwrap();
+        assert!(matches!(st.hit_test(cx, cy), Some(OverlayClick::CancelDisconnect)));
+
+        let (okx, oky) =
+            find_target_center(&st, |a| matches!(a, OverlayClick::ConfirmDisconnect)).unwrap();
+        assert!(matches!(st.hit_test(okx, oky), Some(OverlayClick::ConfirmDisconnect)));
     }
 }

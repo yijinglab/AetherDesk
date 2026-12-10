@@ -3312,7 +3312,23 @@ pub async fn serve_authenticated_peer(
     input_dgram_task.abort();
     file_accept_task.abort();
     cursor_ctrl_task.abort();
-    conn.close(0u32.into(), b"session ended");
+    if conn.close_reason().is_none() {
+        let tx_disc = ctrl_tx.clone();
+        let _ = tokio::time::timeout(Duration::from_millis(80), async move {
+            let mut guard = tx_disc.lock().await;
+            let _ = aether_net::write_control_msg(
+                &mut guard,
+                &ControlMessage::Disconnect {
+                    reason: "host disconnected".into(),
+                },
+            )
+            .await;
+            let _ = guard.finish();
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    conn.close(1u32.into(), b"host disconnected");
     // Wait until DXGI capture, hardware encoder, input, and audio threads exit cleanly.
     let _ = tokio::task::spawn_blocking(move || {
         let _ = cap_handle.join();

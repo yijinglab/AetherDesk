@@ -621,12 +621,12 @@ fn run_headless_service_host() -> anyhow::Result<()> {
         let mut last_sig = sig_url.unwrap_or_default();
         let mut last_rel = relay_url.unwrap_or_default();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(250));
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
             let mut ticks: u64 = 0;
             loop {
                 tick.tick().await;
                 ticks = ticks.wrapping_add(1);
-                let mut status_dirty = ticks % 4 == 0;
+                let mut status_dirty = ticks % 10 == 0;
 
                 if let Some(cmd) = read_json_file::<ServiceHostCommand>(&service_cmd_path()) {
                     if cmd.cmd_seq != last_cmd_seq {
@@ -830,8 +830,17 @@ fn setup_tray_and_m2_callbacks(
     );
 
     let min_flag = minimize_to_tray.clone();
+    let ui_close = ui.as_weak();
     ui.window().on_close_requested(move || {
         if min_flag.load(Ordering::Relaxed) {
+            slint::CloseRequestResponse::HideWindow
+        } else if let Some(w) = ui_close.upgrade() {
+            if !w.get_active_sharing_banner().is_empty() {
+                w.set_pending_quit_after_disconnect(true);
+                w.set_confirm_disconnect_open(true);
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+            let _ = slint::quit_event_loop();
             slint::CloseRequestResponse::HideWindow
         } else {
             let _ = slint::quit_event_loop();
@@ -1239,8 +1248,20 @@ fn main() -> anyhow::Result<()> {
             ipc_disc.update(|c| {
                 c.disconnect_seq = c.disconnect_seq.wrapping_add(1);
             });
+            let mut quit_after = false;
             if let Some(win) = ui_weak.upgrade() {
+                quit_after = win.get_pending_quit_after_disconnect();
+                win.set_pending_quit_after_disconnect(false);
+                win.set_confirm_disconnect_open(false);
                 win.set_active_sharing_banner("".into());
+            }
+            if quit_after {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(180));
+                    let _ = slint::invoke_from_event_loop(|| {
+                        let _ = slint::quit_event_loop();
+                    });
+                });
             }
         });
     }
@@ -1531,7 +1552,12 @@ fn main() -> anyhow::Result<()> {
                                         w.set_status_text(val.into());
                                     }
                                     if let Some(val) = b {
+                                        let cleared = val.is_empty();
                                         w.set_active_sharing_banner(val.into());
+                                        if cleared {
+                                            w.set_confirm_disconnect_open(false);
+                                            w.set_pending_quit_after_disconnect(false);
+                                        }
                                     }
                                     if let Some(val) = p {
                                         w.set_local_passcode(val.into());
@@ -1751,6 +1777,8 @@ fn main() -> anyhow::Result<()> {
                                     let _ = slint::invoke_from_event_loop(move || {
                                         if let Some(w) = ui_off.upgrade() {
                                             w.set_active_sharing_banner("".into());
+                                            w.set_confirm_disconnect_open(false);
+                                            w.set_pending_quit_after_disconnect(false);
                                             if let Some(next) = next_pass {
                                                 w.set_local_passcode(next.into());
                                             }

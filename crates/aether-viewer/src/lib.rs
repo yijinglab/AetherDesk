@@ -694,6 +694,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
             actions: Some(action_tx),
             initial_scale: config.scale,
             latest_frame: Some(latest_frame),
+            proxy: Some(proxy),
             fast_move,
         },
     );
@@ -932,7 +933,6 @@ fn emit_full_toolbar_state(
         degrade_mode: prefs.degrade_mode(),
         fps_cap: prefs.fps.load(Ordering::Relaxed),
         audio_muted,
-        show_stats: None,
     });
 }
 
@@ -1562,6 +1562,15 @@ async fn drive_viewport_controls(
                         let _ = out.send(ControlMessage::RequestCursorShape);
                     }
                     continue;
+                }
+                if matches!(action, ViewportAction::Disconnect) {
+                    let _ = out.send(ControlMessage::Disconnect {
+                        reason: "viewer disconnected".into(),
+                    });
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    conn_files.close(1u32.into(), b"viewer disconnected");
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    return;
                 }
                 if !handle_viewport_action(
                     action,
@@ -2662,13 +2671,6 @@ async fn run_viewer_streams(
             let live_mon_count = topology_hud.monitor_count.load(Ordering::Relaxed).max(1);
             let is_vdd = topology_hud.active_is_owned_vdd.load(Ordering::Relaxed);
             let mon_idx = mon_hud.load(Ordering::Relaxed);
-            let mon_tag = if is_vdd {
-                "  ·  虚拟副屏".to_string()
-            } else if live_mon_count > 1 {
-                format!("  ·  屏幕 {}/{live_mon_count}", mon_idx + 1)
-            } else {
-                String::new()
-            };
             let decoder_name = decoder_label_hud.lock().clone();
             let yuv444_hud = prefs_hud.yuv444.load(Ordering::Relaxed);
             let live_tier = prefs_hud.active_tier();
@@ -2696,20 +2698,97 @@ async fn run_viewer_streams(
             let has_alert_note = active_note
                 .as_deref()
                 .is_some_and(|n| n.starts_with("告警:"));
-            let note_str = active_note
-                .map(|n| format!("  ·  {n}"))
-                .unwrap_or_default();
+
+            let elapsed_secs = session_started.elapsed().as_secs();
+            let session_timer_text = {
+                let h = elapsed_secs / 3600;
+                let m = (elapsed_secs % 3600) / 60;
+                let s = elapsed_secs % 60;
+                if h > 0 {
+                    format!("{h:02}:{m:02}:{s:02}")
+                } else {
+                    format!("{m:02}:{s:02}")
+                }
+            };
+            let signal_level = if rtt_ms <= 0.05 && total_ms <= 0.05 {
+                3
+            } else if loss_pct >= 5.0 || total_ms >= 150.0 {
+                1
+            } else if loss_pct >= 2.0 || total_ms >= 85.0 {
+                2
+            } else if loss_pct >= 0.5 || total_ms >= 45.0 {
+                3
+            } else {
+                4
+            };
+            let channel_text = if xdp_fp_ready {
+                "XDP 内核加速中转 (AES-256-GCM)".to_string()
+            } else {
+                match path.as_ref() {
+                    Some(p) if p.mode_label == "LAN" => "LAN 局域网直连 (TLS 1.3)".to_string(),
+                    Some(p) if p.mode_label == "VPN-Direct" => {
+                        "虚拟专网直连 (TLS 1.3)".to_string()
+                    }
+                    Some(p) if p.is_direct => format!("{} 原生直连 (TLS 1.3)", p.mode_label),
+                    Some(_) => "QUIC 安全加密中转 (TLS 1.3)".to_string(),
+                    None => "正在协商加密通道...".to_string(),
+                }
+            };
+            let remote_addr_text = if xdp_fp_ready {
+                udp_fp_hud
+                    .read()
+                    .as_ref()
+                    .map(|fp| fp.relay_addr().to_string())
+                    .unwrap_or_else(|| "--".into())
+            } else {
+                path.as_ref()
+                    .map(|p| p.peer_addr.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        if !nat_summary_fb.is_empty() {
+                            nat_summary_fb.clone()
+                        } else {
+                            "--".into()
+                        }
+                    })
+            };
+            let capture_text = if is_vdd {
+                "DXGI 虚拟扩展屏采集 + 硬件光标".to_string()
+            } else if live_mon_count > 1 {
+                format!("DXGI 桌面复制 (屏幕 {}/{live_mon_count})", mon_idx + 1)
+            } else {
+                "DXGI 桌面复制 + 硬件光标".to_string()
+            };
 
             let pill_text = if total_ms > 0.05 {
-                format!("{total_ms:.0}ms · {fps}fps")
+                format!("{total_ms:.0} ms · {fps} FPS")
             } else {
-                format!("--ms · {fps}fps")
+                format!("-- ms · {fps} FPS")
             };
-            let line1 = format!(
-                "{mode_short} {rtt_ms:.1}ms  |  {total_ms:.1}ms (编{enc_ms:.1} 网{net_ms:.1} 解{dec_ms:.1})  |  {fps} FPS  |  {rate_str}  |  丢包 {loss_pct:.1}%"
-            );
-            let line2 =
-                format!("{vw}x{vh} [{scale_str}]  ·  {codec_short}{badge_str}{mon_tag}{note_str}");
+            let details = aether_render::overlay::StatusDetailsSnapshot {
+                signal_level,
+                session_timer_text,
+                rtt_text: if rtt_ms > 0.05 {
+                    format!("{rtt_ms:.1} ms")
+                } else {
+                    "测量中...".into()
+                },
+                frame_latency_text: if total_ms > 0.05 {
+                    format!("{total_ms:.1} ms (编 {enc_ms:.1} / 网 {net_ms:.1} / 解 {dec_ms:.1})")
+                } else {
+                    "-- ms".into()
+                },
+                fps_text: format!("{fps} FPS"),
+                bitrate_text: rate_str,
+                loss_text: format!("{loss_pct:.1}%"),
+                channel_text,
+                remote_addr_text,
+                app_version_text: concat!("v", env!("CARGO_PKG_VERSION")).to_string(),
+                resolution_text: format!("{vw}x{vh} · {scale_str}"),
+                codec_text: format!("{codec_short}{badge_str}"),
+                capture_text,
+                active_note,
+            };
             let title_suffix = format!("{vw}x{vh} [{scale_str}]  ·  {mode_short}");
             let warn = loss_pct >= 2.0 || total_ms >= 90.0 || has_alert_note;
             let _ = (format_latency_stages, telemetry.encoded_fps, telemetry.drops);
@@ -2719,9 +2798,8 @@ async fn run_viewer_streams(
             let _ = proxy_stats.send_event(ViewportEvent::UpdateHudTelemetry {
                 title_suffix,
                 pill_text,
-                line1,
-                line2,
                 warn,
+                details,
             });
         };
 
@@ -2730,6 +2808,17 @@ async fn run_viewer_streams(
         loop {
             tokio::select! {
                 Some(out_msg) = ctrl_out_rx.recv() => {
+                    if matches!(out_msg, ControlMessage::Disconnect { .. }) {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(80),
+                            aether_net::write_control_msg(&mut ctrl_tx, &out_msg),
+                        )
+                        .await;
+                        let _ = ctrl_tx.finish();
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        conn_hud.close(1u32.into(), b"viewer disconnected");
+                        break;
+                    }
                     if aether_net::write_control_msg(&mut ctrl_tx, &out_msg).await.is_err() {
                         break;
                     }
@@ -2905,6 +2994,7 @@ async fn run_viewer_streams(
 
     // 5. Reliable control stream receiver + in-session file/viewport control multiplexing
     let mut ctrl_rx = session.ctrl_rx;
+    let conn_close_watch = session.conn.clone();
     let mut host_disconnect_reason: Option<String> = None;
     let mut active_udp_fp_task: Option<tokio::task::JoinHandle<()>> = None;
     let neg_ctrl_rx = setup.negotiator.clone();
@@ -2965,6 +3055,7 @@ async fn run_viewer_streams(
         tokio::select! {
             _ = &mut ctrl_fut => break,
             _ = &mut upload_fut => break,
+            _ = conn_close_watch.closed() => break,
             msg_res = aether_net::read_control_msg(&mut ctrl_rx) => {
                 let Ok(msg) = msg_res else {
                     break;
@@ -3151,6 +3242,13 @@ async fn run_viewer_streams(
         }
     }
 
+    if let Some(ref reason) = host_disconnect_reason {
+        tracing::info!("remote session closed by host: {reason}");
+    }
+    // Close the remote control window immediately as soon as either side ends the session
+    // instead of waiting on decoder/audio teardown or entering a 35s auto-reconnect loop.
+    let _ = proxy.send_event(ViewportEvent::CloseSession);
+
     if let Some(prev) = active_udp_fp_task.take() {
         prev.abort();
     }
@@ -3180,7 +3278,7 @@ async fn run_viewer_streams(
     })
     .await;
 
-    let should_reconnect = host_disconnect_reason.is_none();
+    let should_reconnect = false;
     let res_out = *resolution_state.lock();
     let scale_out = *scale_state.lock();
     let mon_out = active_monitor.load(Ordering::Relaxed);
