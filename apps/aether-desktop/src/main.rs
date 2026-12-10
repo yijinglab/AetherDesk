@@ -1485,7 +1485,8 @@ fn main() -> anyhow::Result<()> {
 
             loop {
                 if service_tray::is_service_running() {
-                    if let Some(prev_node) = node_holder.write().take() {
+                    let prev_node = { node_holder.write().take() };
+                    if let Some(prev_node) = prev_node {
                         prev_node.shutdown().await;
                     }
                     if let Some(st) = read_json_file::<ServiceHostStatus>(&service_status_path()) {
