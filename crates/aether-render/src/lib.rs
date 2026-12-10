@@ -16,11 +16,11 @@ use wgpu::util::DeviceExt;
 use winit::window::CustomCursor;
 use winit::{
     application::ApplicationHandler,
-    dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size},
+    dpi::{PhysicalPosition, PhysicalSize},
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     keyboard::{KeyCode, ModifiersState, PhysicalKey},
-    window::{CursorIcon, Fullscreen, Window, WindowId},
+    window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId},
 };
 
 #[cfg(target_os = "windows")]
@@ -29,7 +29,7 @@ mod win32_viewport {
         collections::HashMap,
         ffi::c_void,
         sync::{
-            atomic::{AtomicIsize, AtomicU8, Ordering},
+            atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering},
             Arc, Mutex, OnceLock,
         },
     };
@@ -42,6 +42,8 @@ mod win32_viewport {
     const WM_SETCURSOR: u32 = 0x0020;
     const WM_SETICON: u32 = 0x0080;
     const WM_NCDESTROY: u32 = 0x0082;
+    const WM_NCCALCSIZE: u32 = 0x0083;
+    const WM_NCACTIVATE: u32 = 0x0086;
     const WM_SYSCOMMAND: u32 = 0x0112;
     const HTCLIENT: i16 = 1;
     const SC_KEYMENU: usize = 0xF100;
@@ -60,6 +62,16 @@ mod win32_viewport {
     const REG_EXPAND_SZ: u32 = 2;
     const REG_DWORD: u32 = 4;
     const SPI_GETMOUSETRAILS: u32 = 0x005E;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_ROUND: u32 = 2;
+    // Slate-800 (`#1E293B`) in Win32 COLORREF `0x00BBGGRR`
+    const BORDER_COLOR_SLATE: u32 = 0x003B_291E;
 
     const CURSOR_MODE_NATIVE: u8 = 0;
     const CURSOR_MODE_HIDDEN: u8 = 1;
@@ -73,12 +85,35 @@ mod win32_viewport {
     }
 
     #[repr(C)]
-    #[derive(Default)]
+    #[derive(Default, Clone, Copy)]
     struct WinRect {
         left: i32,
         top: i32,
         right: i32,
         bottom: i32,
+    }
+
+    #[repr(C)]
+    struct NcCalcSizeParams {
+        rgrc: [WinRect; 3],
+        lppos: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct WinMonitorInfo {
+        cb_size: u32,
+        rc_monitor: WinRect,
+        rc_work: WinRect,
+        dw_flags: u32,
+    }
+
+    #[repr(C)]
+    struct DwmMargins {
+        cx_left_width: i32,
+        cx_right_width: i32,
+        cy_top_height: i32,
+        cy_bottom_height: i32,
     }
 
     #[repr(C)]
@@ -161,6 +196,7 @@ mod win32_viewport {
     struct Win32WindowCursorState {
         mode: AtomicU8,
         hcursor: AtomicIsize,
+        fullscreen: AtomicBool,
     }
 
     static WINDOW_CURSORS: OnceLock<Mutex<HashMap<isize, Arc<Win32WindowCursorState>>>> =
@@ -210,6 +246,30 @@ mod win32_viewport {
             f_win_ini: u32,
         ) -> i32;
         fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+        fn IsZoomed(h_wnd: isize) -> i32;
+        fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
+        fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut WinMonitorInfo) -> i32;
+        fn GetWindowRect(h_wnd: isize, lp_rect: *mut WinRect) -> i32;
+        fn SetWindowPos(
+            h_wnd: isize,
+            h_wnd_insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmExtendFrameIntoClientArea(h_wnd: isize, p_mar_inset: *const DwmMargins) -> i32;
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -286,6 +346,37 @@ mod win32_viewport {
         _u_id_subclass: usize,
         dw_ref_data: usize,
     ) -> isize {
+        if u_msg == WM_NCCALCSIZE && w_param != 0 && l_param != 0 {
+            let is_fs = if dw_ref_data != 0 {
+                let state = &*(dw_ref_data as *const Win32WindowCursorState);
+                state.fullscreen.load(Ordering::Acquire)
+            } else {
+                false
+            };
+            // Remove the classic OS non-client titlebar and borders completely so our unified
+            // 36px dark header bar fuses seamlessly with the window chrome. When maximized (and
+            // not borderless fullscreen), clamp to the monitor's work area so the window never
+            // covers the Windows taskbar or clips 8px around the outer edges.
+            if IsZoomed(hwnd) != 0 && !is_fs {
+                let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if hmon != 0 {
+                    let mut mi = WinMonitorInfo {
+                        cb_size: std::mem::size_of::<WinMonitorInfo>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                        let params = &mut *(l_param as *mut NcCalcSizeParams);
+                        params.rgrc[0] = mi.rc_work;
+                    }
+                }
+            }
+            return 0;
+        }
+        if u_msg == WM_NCACTIVATE {
+            // Keep DWM active/inactive shadow updates without letting DefWindowProcW repaint a
+            // classic non-client caption over our custom top bar.
+            return DefSubclassProc(hwnd, u_msg, w_param, -1);
+        }
         if u_msg == WM_SYSCOMMAND && (w_param & 0xFFF0) == SC_KEYMENU {
             // Suppress bare Alt / F10 system-menu activation so Win32 never enters its modal
             // menu loop and swallows subsequent remote keyboard/mouse events.
@@ -668,16 +759,36 @@ mod win32_viewport {
         }
     }
 
+    pub fn set_window_fullscreen_state(window: &Window, fullscreen: bool) {
+        if let Some(hwnd) = window_hwnd(window) {
+            if let Some(st) = window_cursor_map()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&hwnd)
+                .cloned()
+            {
+                st.fullscreen.store(fullscreen, Ordering::Release);
+            }
+        }
+    }
+
     /// Detaches local IMM32 IME composition, suppresses `SC_KEYMENU` modal freezes, installs the
-    /// Win32 `WM_SETCURSOR` client-area handler, and applies the embedded AetherDesk application
-    /// icon (resource ID 1) to `window`.
-    pub fn harden_window_input(window: &Window) {
+    /// Win32 `WM_NCCALCSIZE` / `WM_NCACTIVATE` / `WM_SETCURSOR` subclass (fusing the 36px dark
+    /// control bar directly into the window chrome while preserving Win10/11 Aero Snap, DWM
+    /// rounded corners/shadow, and work-area maximize bounds), and applies the embedded AetherDesk
+    /// application icon (resource ID 1) to `window`.
+    pub fn harden_window_input(
+        window: &Window,
+        target_size: PhysicalSize<u32>,
+        target_pos: Option<PhysicalPosition<i32>>,
+    ) {
         if let Some(hwnd) = window_hwnd(window) {
             unsafe {
                 let _ = ImmAssociateContext(hwnd, 0);
                 let state = Arc::new(Win32WindowCursorState {
                     mode: AtomicU8::new(CURSOR_MODE_NATIVE),
                     hcursor: AtomicIsize::new(0),
+                    fullscreen: AtomicBool::new(false),
                 });
                 let raw_ref = Arc::into_raw(state.clone()) as usize;
                 if SetWindowSubclass(hwnd, viewport_subclass_proc, VIEWPORT_SUBCLASS_ID, raw_ref)
@@ -690,6 +801,51 @@ mod win32_viewport {
                 } else {
                     let _ = Arc::from_raw(raw_ref as *const Win32WindowCursorState);
                 }
+                let dark_on: u32 = 1;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&dark_on as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let corner_pref: u32 = DWMWCP_ROUND;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&corner_pref as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let border_col: u32 = BORDER_COLOR_SLATE;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    (&border_col as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let margins = DwmMargins {
+                    cx_left_width: 0,
+                    cx_right_width: 0,
+                    cy_top_height: 0,
+                    cy_bottom_height: 1,
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+                let (wx, wy) = if let Some(pos) = target_pos {
+                    (pos.x, pos.y)
+                } else {
+                    let mut rc = WinRect::default();
+                    let _ = GetWindowRect(hwnd, &mut rc);
+                    (rc.left, rc.top)
+                };
+                let _ = SetWindowPos(
+                    hwnd,
+                    0,
+                    wx,
+                    wy,
+                    target_size.width.max(320) as i32,
+                    target_size.height.max(220) as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
                 let hinst = GetModuleHandleW(std::ptr::null());
                 if hinst != 0 {
                     let big = LoadImageW(
@@ -1445,6 +1601,7 @@ impl GpuVideoState {
         overlay_state.scale_mode = scale_mode;
         overlay_state.scale_label = scale_mode.zh_label().to_string();
         overlay_state.is_fullscreen = window.fullscreen().is_some();
+        overlay_state.is_maximized = window.is_maximized();
         #[cfg(target_os = "windows")]
         {
             overlay_state.sys_key_grab = win_ll_hook::is_grabbing();
@@ -1797,8 +1954,12 @@ impl GpuVideoState {
             }
             rpass.set_scissor_rect(0, 0, tex_w, tex_h);
             let now_fs = self.window.fullscreen().is_some();
-            if self.overlay_state.is_fullscreen != now_fs {
+            let now_max = self.window.is_maximized();
+            if self.overlay_state.is_fullscreen != now_fs
+                || self.overlay_state.is_maximized != now_max
+            {
                 self.overlay_state.is_fullscreen = now_fs;
+                self.overlay_state.is_maximized = now_max;
                 self.overlay_state.dirty = true;
             }
             self.overlay_renderer.prepare_and_draw(
@@ -2279,10 +2440,60 @@ struct ViewportApp {
     relative_mouse: bool,
     /// Set once the user confirms disconnect so a follow-up close exits immediately.
     disconnecting: bool,
+    /// Tracks recent empty-titlebar click `(time, client_pos, window_outer_pos)` for double-click maximize.
+    last_titlebar_click: Option<(Instant, PhysicalPosition<f64>, Option<PhysicalPosition<i32>>)>,
     /// Optional event-loop proxy used by the disconnect failsafe exit timer.
     proxy: Option<ViewportProxy>,
     /// Late-bound UI-thread fast path for absolute mouse moves (see [`FastMoveSlot`]).
     fast_move: FastMoveSlot,
+}
+
+fn compute_resize_direction(
+    px: f64,
+    py: f64,
+    w: f64,
+    h: f64,
+    ui_scale: f32,
+) -> Option<ResizeDirection> {
+    if w <= 16.0 || h <= 16.0 {
+        return None;
+    }
+    let s = f64::from(ui_scale.clamp(1.0, 2.25));
+    let b = (5.0 * s).round().max(4.0);
+    let top_b = (4.0 * s).round().max(3.0);
+    let c = (10.0 * s).round().max(8.0);
+    let on_left = px < b;
+    let on_right = px >= w - b;
+    let on_top = py < top_b;
+    let on_bottom = py >= h - b;
+    if (on_top && px < c) || (on_left && py < c) {
+        Some(ResizeDirection::NorthWest)
+    } else if (on_top && px >= w - c) || (on_right && py < c) {
+        Some(ResizeDirection::NorthEast)
+    } else if (on_bottom && px < c) || (on_left && py >= h - c) {
+        Some(ResizeDirection::SouthWest)
+    } else if (on_bottom && px >= w - c) || (on_right && py >= h - c) {
+        Some(ResizeDirection::SouthEast)
+    } else if on_left {
+        Some(ResizeDirection::West)
+    } else if on_right {
+        Some(ResizeDirection::East)
+    } else if on_top {
+        Some(ResizeDirection::North)
+    } else if on_bottom {
+        Some(ResizeDirection::South)
+    } else {
+        None
+    }
+}
+
+fn resize_cursor_icon(dir: ResizeDirection) -> CursorIcon {
+    match dir {
+        ResizeDirection::North | ResizeDirection::South => CursorIcon::NsResize,
+        ResizeDirection::East | ResizeDirection::West => CursorIcon::EwResize,
+        ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::NwseResize,
+        ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::NeswResize,
+    }
 }
 
 fn derive_peer_label(title_prefix: &str) -> String {
@@ -2373,8 +2584,8 @@ impl ViewportApp {
     fn initial_window_layout(
         &self,
         event_loop: &ActiveEventLoop,
-    ) -> (Size, Option<PhysicalPosition<i32>>) {
-        let fallback: Size = LogicalSize::new(1280.0, 720.0).into();
+    ) -> (PhysicalSize<u32>, Option<PhysicalPosition<i32>>) {
+        let fallback = PhysicalSize::new(1280, 720 + overlay::TOP_BAR_LOGICAL_H);
         let Some(monitor) = event_loop
             .primary_monitor()
             .or_else(|| event_loop.available_monitors().next())
@@ -2389,7 +2600,7 @@ impl ViewportApp {
         let host_h = f64::from(self.initial_h);
         let ui_scale = monitor.scale_factor().clamp(1.0, 2.25) as f32;
         let top_px = overlay::top_bar_height_px(ui_scale);
-        // Leave clear margin for the title bar, docked top header bar, window borders, and taskbar.
+        // Leave clear margin for the fused top header bar and Windows taskbar.
         let max_w = f64::from(mon.width) * 0.88;
         let max_h = (f64::from(mon.height) * 0.84 - f64::from(top_px)).max(180.0);
 
@@ -2413,8 +2624,28 @@ impl ViewportApp {
         let centered_x = mon_pos.x + ((mon.width as i32 - win_w as i32).max(0) / 2);
         let centered_y = mon_pos.y + ((mon.height as i32 - win_h as i32).max(0) / 2);
         (
-            PhysicalSize::new(win_w, win_h).into(),
+            PhysicalSize::new(win_w, win_h),
             Some(PhysicalPosition::new(centered_x, centered_y)),
+        )
+    }
+
+    fn resize_direction_at(&self, pos: PhysicalPosition<f64>) -> Option<ResizeDirection> {
+        if self.relative_mouse {
+            return None;
+        }
+        let gpu = self.gpu.as_ref()?;
+        if gpu.overlay_state.confirm_disconnect_open
+            || gpu.window.is_maximized()
+            || gpu.window.fullscreen().is_some()
+        {
+            return None;
+        }
+        compute_resize_direction(
+            pos.x,
+            pos.y,
+            f64::from(gpu.surface_config.width),
+            f64::from(gpu.surface_config.height),
+            gpu.ui_scale(),
         )
     }
 
@@ -2435,12 +2666,15 @@ impl ViewportApp {
     fn toggle_fullscreen(&mut self) {
         if let Some(gpu) = &mut self.gpu {
             let next_fs = gpu.window.fullscreen().is_none();
+            #[cfg(target_os = "windows")]
+            win32_viewport::set_window_fullscreen_state(&gpu.window, next_fs);
             if next_fs {
                 gpu.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
             } else {
                 gpu.window.set_fullscreen(None);
             }
             gpu.overlay_state.is_fullscreen = next_fs;
+            gpu.overlay_state.is_maximized = gpu.window.is_maximized();
             gpu.overlay_state.open_popover = None;
             gpu.overlay_state.dirty = true;
             gpu.render_current();
@@ -2570,6 +2804,8 @@ impl ViewportApp {
             } else {
                 self.apply_scaled_cursor(event_loop);
             }
+        } else if over_ui && self.last_applied_native_icon != Some(CursorIcon::Default) {
+            self.show_local_default_cursor();
         }
     }
 
@@ -2716,6 +2952,65 @@ impl ViewportApp {
         self.release_forwarded_input();
         match click {
             C::Swallow => {}
+            C::DragTitleBar => {
+                if let Some(gpu) = &mut self.gpu {
+                    if gpu.overlay_state.open_popover.is_some() {
+                        gpu.overlay_state.open_popover = None;
+                        gpu.overlay_state.dirty = true;
+                        gpu.render_current();
+                    }
+                    let now = Instant::now();
+                    let cur_pos = self.last_cursor_pos.unwrap_or(PhysicalPosition::new(0.0, 0.0));
+                    let cur_win_pos = gpu.window.outer_position().ok();
+                    let is_dbl = self.last_titlebar_click.is_some_and(|(t, prev_p, prev_w)| {
+                        let win_stationary = match (prev_w, cur_win_pos) {
+                            (Some(a), Some(b)) => (a.x - b.x).abs() <= 3 && (a.y - b.y).abs() <= 3,
+                            _ => true,
+                        };
+                        win_stationary
+                            && now.saturating_duration_since(t) <= Duration::from_millis(450)
+                            && (cur_pos.x - prev_p.x).hypot(cur_pos.y - prev_p.y) <= 8.0
+                    });
+                    if is_dbl {
+                        self.last_titlebar_click = None;
+                        if gpu.window.fullscreen().is_some() {
+                            self.toggle_fullscreen();
+                        } else {
+                            let next_max = !gpu.window.is_maximized();
+                            gpu.window.set_maximized(next_max);
+                        }
+                    } else {
+                        self.last_titlebar_click = Some((now, cur_pos, cur_win_pos));
+                        if gpu.window.fullscreen().is_none() {
+                            let _ = gpu.window.drag_window();
+                        }
+                    }
+                }
+            }
+            C::MinimizeWindow => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.hover_pos = None;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                    gpu.window.set_minimized(true);
+                }
+            }
+            C::ToggleMaximizeWindow => {
+                let is_fs = self
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|g| g.window.fullscreen().is_some());
+                if is_fs {
+                    self.toggle_fullscreen();
+                } else if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.hover_pos = None;
+                    gpu.overlay_state.dirty = true;
+                    let next_max = !gpu.window.is_maximized();
+                    gpu.window.set_maximized(next_max);
+                }
+            }
             C::TogglePopover(pop) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.overlay_state.open_popover = if gpu.overlay_state.open_popover == Some(pop) {
@@ -3024,6 +3319,10 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
         let mut attrs = Window::default_attributes()
             .with_title(&self.window_title_prefix)
             .with_inner_size(win_size);
+        #[cfg(not(target_os = "windows"))]
+        {
+            attrs = attrs.with_decorations(false);
+        }
         if let Some(pos) = win_pos {
             attrs = attrs.with_position(winit::dpi::Position::Physical(pos));
         }
@@ -3033,7 +3332,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 win.set_ime_allowed(false);
                 #[cfg(target_os = "windows")]
                 {
-                    win32_viewport::harden_window_input(&win);
+                    win32_viewport::harden_window_input(&win, win_size, win_pos);
                     win_ll_hook::start_for_window(&win, &self.input_tx);
                 }
                 let win_arc = Arc::new(win);
@@ -3451,6 +3750,41 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     }
                     return;
                 }
+                if let Some(dir) = self.resize_direction_at(position) {
+                    if let Some(gpu) = &mut self.gpu {
+                        if gpu.overlay_state.hover_pos.take().is_some() {
+                            gpu.overlay_state.dirty = true;
+                            gpu.window.request_redraw();
+                        }
+                    }
+                    self.cursor_over_ui = true;
+                    self.apply_native_cursor_icon(resize_cursor_icon(dir));
+                    return;
+                }
+                if let Some(gpu) = &mut self.gpu {
+                    let top_px = gpu.top_bar_px();
+                    let new_hover = if position.y <= f64::from(top_px) {
+                        Some((
+                            position.x.max(0.0).round() as u32,
+                            position.y.max(0.0).round() as u32,
+                        ))
+                    } else {
+                        None
+                    };
+                    let prev_idx = gpu.overlay_state.hover_pos.and_then(|(hx, hy)| {
+                        gpu.overlay_state
+                            .hovered_hit_index(f64::from(hx), f64::from(hy))
+                    });
+                    let next_idx = new_hover.and_then(|(hx, hy)| {
+                        gpu.overlay_state
+                            .hovered_hit_index(f64::from(hx), f64::from(hy))
+                    });
+                    gpu.overlay_state.hover_pos = new_hover;
+                    if prev_idx != next_idx {
+                        gpu.overlay_state.dirty = true;
+                        gpu.window.request_redraw();
+                    }
+                }
                 if let Some(gpu) = &mut self.gpu {
                     if matches!(
                         gpu.scale_mode,
@@ -3512,6 +3846,12 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor_over_ui = false;
+                if let Some(gpu) = &mut self.gpu {
+                    if gpu.overlay_state.hover_pos.take().is_some() {
+                        gpu.overlay_state.dirty = true;
+                        gpu.window.request_redraw();
+                    }
+                }
                 if self.cursor_in_video {
                     self.cursor_in_video = false;
                     self.show_local_default_cursor();
@@ -3534,6 +3874,15 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 if let Some(kind) = mapped {
                     if pressed && kind == MouseButtonKind::Left && !self.relative_mouse {
                         if let Some(pos) = self.last_cursor_pos {
+                            if !modal_open {
+                                if let Some(dir) = self.resize_direction_at(pos) {
+                                    self.release_forwarded_input();
+                                    if let Some(gpu) = &self.gpu {
+                                        let _ = gpu.window.drag_resize_window(dir);
+                                    }
+                                    return;
+                                }
+                            }
                             let click = self
                                 .gpu
                                 .as_ref()
@@ -3954,6 +4303,7 @@ pub fn run_viewport_blocking(
         modifiers: ModifiersState::empty(),
         relative_mouse: false,
         disconnecting: false,
+        last_titlebar_click: None,
         proxy: sinks.proxy,
         fast_move: sinks.fast_move,
     };
@@ -4170,6 +4520,23 @@ mod tests {
         );
         assert_eq!(stretch.y, f64::from(top));
         assert_eq!(stretch.h, 720.0);
+    }
+
+    #[test]
+    fn test_frameless_resize_grip_detects_edges_and_corners_only() {
+        use super::compute_resize_direction;
+        use winit::window::ResizeDirection as R;
+        assert_eq!(compute_resize_direction(2.0, 2.0, 1280.0, 756.0, 1.0), Some(R::NorthWest));
+        assert_eq!(compute_resize_direction(1278.0, 2.0, 1280.0, 756.0, 1.0), Some(R::NorthEast));
+        assert_eq!(compute_resize_direction(2.0, 754.0, 1280.0, 756.0, 1.0), Some(R::SouthWest));
+        assert_eq!(compute_resize_direction(1278.0, 754.0, 1280.0, 756.0, 1.0), Some(R::SouthEast));
+        assert_eq!(compute_resize_direction(640.0, 2.0, 1280.0, 756.0, 1.0), Some(R::North));
+        assert_eq!(compute_resize_direction(640.0, 754.0, 1280.0, 756.0, 1.0), Some(R::South));
+        assert_eq!(compute_resize_direction(2.0, 300.0, 1280.0, 756.0, 1.0), Some(R::West));
+        assert_eq!(compute_resize_direction(1278.0, 300.0, 1280.0, 756.0, 1.0), Some(R::East));
+        // Interior of top bar buttons (y = 18) and video canvas (y = 300) must NOT trigger resize
+        assert_eq!(compute_resize_direction(1260.0, 18.0, 1280.0, 756.0, 1.0), None);
+        assert_eq!(compute_resize_direction(640.0, 300.0, 1280.0, 756.0, 1.0), None);
     }
 }
 

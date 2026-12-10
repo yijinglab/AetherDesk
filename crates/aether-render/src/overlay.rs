@@ -76,6 +76,9 @@ pub struct HitTarget {
 #[derive(Debug, Clone)]
 pub enum OverlayClick {
     Swallow,
+    DragTitleBar,
+    MinimizeWindow,
+    ToggleMaximizeWindow,
     TogglePopover(OverlayPopover),
     SelectMonitor(u8),
     ToggleVdd,
@@ -112,11 +115,14 @@ pub struct OverlayState {
     pub hud_warn: bool,
     pub status_details: StatusDetailsSnapshot,
     pub status_pill_x: u32,
+    pub control_btn_right_x: u32,
+    pub hover_pos: Option<(u32, u32)>,
     pub resolution: StreamResolution,
     pub resolution_label: String,
     pub scale_mode: DisplayScaleMode,
     pub scale_label: String,
     pub is_fullscreen: bool,
+    pub is_maximized: bool,
     pub monitor_count: u8,
     pub active_monitor: u8,
     pub monitor_label: String,
@@ -156,11 +162,14 @@ impl Default for OverlayState {
             hud_warn: false,
             status_details: StatusDetailsSnapshot::default(),
             status_pill_x: 0,
+            control_btn_right_x: 0,
+            hover_pos: None,
             resolution: StreamResolution::Auto,
             resolution_label: "Auto".into(),
             scale_mode: DisplayScaleMode::Fit,
             scale_label: "适应".into(),
             is_fullscreen: false,
+            is_maximized: false,
             monitor_count: 1,
             active_monitor: 0,
             monitor_label: "屏幕 1".into(),
@@ -191,15 +200,20 @@ impl Default for OverlayState {
 }
 
 impl OverlayState {
-    pub fn hit_test(&self, px: f64, py: f64) -> Option<OverlayClick> {
+    pub fn hovered_hit_index(&self, px: f64, py: f64) -> Option<usize> {
         let x = px.max(0.0).round() as u32;
         let y = py.max(0.0).round() as u32;
-        for h in self.hits.iter().rev() {
+        for (idx, h) in self.hits.iter().enumerate().rev() {
             if x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h {
-                return Some(h.action.clone());
+                return Some(idx);
             }
         }
         None
+    }
+
+    pub fn hit_test(&self, px: f64, py: f64) -> Option<OverlayClick> {
+        let idx = self.hovered_hit_index(px, py)?;
+        Some(self.hits[idx].action.clone())
     }
 
     pub fn point_over_ui(&self, px: f64, py: f64) -> bool {
@@ -868,6 +882,11 @@ fn signal_color(level: u8, warn: bool) -> [u8; 4] {
     }
 }
 
+#[inline]
+fn rect_hovered(hover: Option<(u32, u32)>, x: u32, y: u32, w: u32, h: u32) -> bool {
+    hover.is_some_and(|(hx, hy)| hx >= x && hx < x + w && hy >= y && hy < y + h)
+}
+
 #[inline(never)]
 fn rasterize_scene(
     buf: &mut [u8],
@@ -883,9 +902,14 @@ fn rasterize_scene(
     let f_sm = sc(11, s) as u16;
     let f_md = sc(12, s) as u16;
     let f_lg = sc(13, s) as u16;
+    let hover = if state.confirm_disconnect_open {
+        None
+    } else {
+        state.hover_pos
+    };
 
     // ========================================================================
-    // 1. Permanently Docked Top Header Bar (`y = 0 .. top_bar_h`, Slate-Dark Pro)
+    // 1. Unified Single-Row Custom Window Titlebar & Control Bar (`y = 0 .. top_bar_h`)
     // ========================================================================
     let top_bar_h = top_bar_height_px(s).min(h);
     blend_rounded_rect(buf, w, h, 0, 0, w, top_bar_h, 0, [11, 17, 30, 255]);
@@ -907,7 +931,7 @@ fn rasterize_scene(
         y: 0,
         w,
         h: top_bar_h,
-        action: OverlayClick::Swallow,
+        action: OverlayClick::DragTitleBar,
     });
 
     let btn_h = sc(26, s).min(top_bar_h.saturating_sub(2)).max(1);
@@ -916,11 +940,109 @@ fn rasterize_scene(
     let gap = sc(6, s);
     let icon_btn_w = sc(30, s);
 
-    // ---- 1a. Right Controls (laid out right-to-left so action icons never clip) ----
-    let mut rx = w.saturating_sub(sc(8, s));
+    // ---- 1a. Far-Right Window Caption Controls (Minimize ─, Maximize/Restore □/❐, Close ✕) ----
+    let cap_w = sc(40, s);
+    let cap_h = top_bar_h.saturating_sub(1).max(1);
+    let cap_cy = cap_h as f32 * 0.5;
+
+    // Close (✕) — flush top-right, crimson highlight on hover, opens disconnect confirmation modal
+    let close_x = w.saturating_sub(cap_w);
+    let close_hov = rect_hovered(hover, close_x, 0, cap_w, cap_h);
+    if close_hov {
+        blend_rounded_rect(buf, w, h, close_x, 0, cap_w, cap_h, 0, [225, 29, 72, 248]);
+    }
+    draw_icon_caption_close(
+        buf,
+        w,
+        h,
+        close_x as f32 + cap_w as f32 * 0.5,
+        cap_cy,
+        s,
+        if close_hov {
+            [255, 255, 255, 255]
+        } else {
+            [203, 213, 225, 240]
+        },
+    );
+    state.hits.push(HitTarget {
+        x: close_x,
+        y: 0,
+        w: cap_w,
+        h: cap_h,
+        action: OverlayClick::RequestDisconnect,
+    });
+
+    // Maximize / Restore (□ / ❐)
+    let max_x = close_x.saturating_sub(cap_w);
+    let max_hov = rect_hovered(hover, max_x, 0, cap_w, cap_h);
+    if max_hov {
+        blend_rounded_rect(buf, w, h, max_x, 0, cap_w, cap_h, 0, [30, 41, 59, 235]);
+    }
+    let max_col = if max_hov {
+        [248, 250, 252, 255]
+    } else {
+        [203, 213, 225, 240]
+    };
+    if state.is_maximized || state.is_fullscreen {
+        draw_icon_caption_restore(buf, w, h, max_x as f32 + cap_w as f32 * 0.5, cap_cy, s, max_col);
+    } else {
+        draw_icon_caption_maximize(buf, w, h, max_x as f32 + cap_w as f32 * 0.5, cap_cy, s, max_col);
+    }
+    state.hits.push(HitTarget {
+        x: max_x,
+        y: 0,
+        w: cap_w,
+        h: cap_h,
+        action: OverlayClick::ToggleMaximizeWindow,
+    });
+
+    // Minimize (─)
+    let min_x = max_x.saturating_sub(cap_w);
+    let min_hov = rect_hovered(hover, min_x, 0, cap_w, cap_h);
+    if min_hov {
+        blend_rounded_rect(buf, w, h, min_x, 0, cap_w, cap_h, 0, [30, 41, 59, 235]);
+    }
+    draw_icon_caption_minimize(
+        buf,
+        w,
+        h,
+        min_x as f32 + cap_w as f32 * 0.5,
+        cap_cy,
+        s,
+        if min_hov {
+            [248, 250, 252, 255]
+        } else {
+            [203, 213, 225, 240]
+        },
+    );
+    state.hits.push(HitTarget {
+        x: min_x,
+        y: 0,
+        w: cap_w,
+        h: cap_h,
+        action: OverlayClick::MinimizeWindow,
+    });
+
+    // Subtle vertical separator between session controls and OS window caption buttons
+    let div_x = min_x.saturating_sub(sc(6, s));
+    blend_rounded_rect(
+        buf,
+        w,
+        h,
+        div_x,
+        btn_y + sc(4, s),
+        1,
+        btn_h.saturating_sub(sc(8, s)),
+        0,
+        [51, 65, 85, 195],
+    );
+
+    // ---- 1b. Right Session Controls (laid out right-to-left before the divider) ----
+    let mut rx = div_x.saturating_sub(sc(8, s));
 
     // (1) Standalone Disconnect Icon Button (crimson power symbol)
     let disc_x = rx.saturating_sub(icon_btn_w);
+    let disc_hov = rect_hovered(hover, disc_x, btn_y, icon_btn_w, btn_h);
     blend_rounded_rect(
         buf,
         w,
@@ -930,7 +1052,11 @@ fn rasterize_scene(
         icon_btn_w,
         btn_h,
         btn_rad,
-        [225, 29, 72, 232],
+        if disc_hov {
+            [244, 63, 94, 248]
+        } else {
+            [225, 29, 72, 228]
+        },
     );
     stroke_rounded_rect(
         buf,
@@ -941,7 +1067,7 @@ fn rasterize_scene(
         icon_btn_w,
         btn_h,
         btn_rad,
-        [251, 113, 133, 185],
+        [251, 113, 133, 195],
     );
     draw_icon_power(
         buf,
@@ -963,8 +1089,11 @@ fn rasterize_scene(
 
     // (2) Standalone File Transfer Icon Button (folder icon)
     let file_x = rx.saturating_sub(icon_btn_w);
+    let file_hov = rect_hovered(hover, file_x, btn_y, icon_btn_w, btn_h);
     let (file_bg, file_bd, file_fg) = if state.show_files {
         ([37, 99, 235, 235], [96, 165, 250, 225], [255, 255, 255, 255])
+    } else if file_hov {
+        ([33, 47, 74, 242], [71, 85, 105, 215], [248, 250, 252, 255])
     } else {
         ([22, 32, 51, 235], [51, 65, 85, 185], [226, 232, 240, 250])
     };
@@ -990,8 +1119,11 @@ fn rasterize_scene(
 
     // (3) Standalone Audio Icon Button (speaker + waves / muted slash)
     let aud_x = rx.saturating_sub(icon_btn_w);
+    let aud_hov = rect_hovered(hover, aud_x, btn_y, icon_btn_w, btn_h);
     let (aud_bg, aud_bd, aud_fg) = if state.audio_muted {
-        ([159, 18, 57, 220], [251, 113, 133, 195], [254, 205, 211, 255])
+        ([159, 18, 57, 225], [251, 113, 133, 200], [254, 205, 211, 255])
+    } else if aud_hov {
+        ([33, 47, 74, 242], [71, 85, 105, 215], [248, 250, 252, 255])
     } else {
         ([22, 32, 51, 235], [51, 65, 85, 185], [226, 232, 240, 250])
     };
@@ -1023,9 +1155,13 @@ fn rasterize_scene(
     let chev_w = sc(7, s);
     let ctrl_w = ctrl_pad + sliders_w + sc(5, s) + ctrl_tw + sc(5, s) + chev_w + ctrl_pad;
     let ctrl_x = rx.saturating_sub(ctrl_w);
+    state.control_btn_right_x = ctrl_x + ctrl_w;
     let ctrl_open = state.open_popover == Some(OverlayPopover::Control);
+    let ctrl_hov = rect_hovered(hover, ctrl_x, btn_y, ctrl_w, btn_h);
     let (ctrl_bg, ctrl_bd, ctrl_fg) = if ctrl_open {
         ([37, 99, 235, 235], [96, 165, 250, 230], [255, 255, 255, 255])
+    } else if ctrl_hov {
+        ([33, 47, 74, 242], [71, 85, 105, 215], [255, 255, 255, 255])
     } else {
         ([22, 32, 51, 235], [51, 65, 85, 185], [241, 245, 249, 255])
     };
@@ -1070,7 +1206,7 @@ fn rasterize_scene(
         h: btn_h,
         action: OverlayClick::TogglePopover(OverlayPopover::Control),
     });
-    rx = ctrl_x.saturating_sub(sc(10, s));
+    rx = ctrl_x.saturating_sub(sc(8, s));
 
     // (5) Clickable Status Pill (4-bar signal meter + latency/FPS + session timer -> Status Details)
     let status_txt = format!(
@@ -1085,10 +1221,13 @@ fn rasterize_scene(
     let st_x = rx.saturating_sub(st_w);
     state.status_pill_x = st_x;
     let st_open = state.open_popover == Some(OverlayPopover::StatusDetails);
+    let st_hov = rect_hovered(hover, st_x, btn_y, st_w, btn_h);
     let (st_bg, st_bd) = if st_open {
         ([30, 58, 138, 228], [96, 165, 250, 235])
     } else if state.hud_warn {
         ([69, 26, 3, 220], [245, 158, 11, 200])
+    } else if st_hov {
+        ([30, 44, 68, 242], [71, 85, 105, 215])
     } else {
         ([18, 27, 45, 238], [51, 65, 85, 185])
     };
@@ -1673,7 +1812,15 @@ fn draw_control_popover(
     } else {
         sc(388, s)
     };
-    let px = w.saturating_sub(pw + sc(8, s)).max(sc(8, s));
+    let px = if state.control_btn_right_x > 0 {
+        state
+            .control_btn_right_x
+            .saturating_sub(pw)
+            .min(w.saturating_sub(pw + sc(8, s)))
+            .max(sc(8, s))
+    } else {
+        w.saturating_sub(pw + sc(8, s)).max(sc(8, s))
+    };
     let rad = sc(12, s);
     blend_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [13, 20, 36, 246]);
     stroke_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [71, 85, 105, 195]);
@@ -2895,6 +3042,46 @@ fn draw_icon_close_x(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c
     draw_segment_aa(buf, w, h, cx + d, cy - d, cx - d, cy + d, t, c);
 }
 
+#[inline(never)]
+fn draw_icon_caption_minimize(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c: [u8; 4]) {
+    let hw = 5.0 * s;
+    let t = (0.65 * s).max(0.6);
+    draw_segment_aa(buf, w, h, cx - hw, cy, cx + hw, cy, t, c);
+}
+
+#[inline(never)]
+fn draw_icon_caption_maximize(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c: [u8; 4]) {
+    let side = sc(10, s);
+    let rx = (cx - side as f32 * 0.5).round().max(0.0) as u32;
+    let ry = (cy - side as f32 * 0.5).round().max(0.0) as u32;
+    stroke_rounded_rect(buf, w, h, rx, ry, side, side, 1, c);
+}
+
+#[inline(never)]
+fn draw_icon_caption_restore(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c: [u8; 4]) {
+    let side = sc(8, s);
+    let off = sc(2, s);
+    let fx = (cx - side as f32 * 0.5 - off as f32 * 0.5).round().max(0.0) as u32;
+    let fy = (cy - side as f32 * 0.5 + off as f32 * 0.5).round().max(0.0) as u32;
+    stroke_rounded_rect(buf, w, h, fx, fy, side, side, 1, c);
+    // Back overlapping top-right L corner
+    let t = (0.6 * s).max(0.55);
+    let bx0 = (fx + off) as f32;
+    let by0 = (fy.saturating_sub(off)) as f32;
+    let bx1 = (fx + off + side).saturating_sub(1) as f32;
+    let by1 = (fy + side.saturating_sub(off)).saturating_sub(1) as f32;
+    draw_segment_aa(buf, w, h, bx0, by0, bx1, by0, t, c);
+    draw_segment_aa(buf, w, h, bx1, by0, bx1, by1, t, c);
+}
+
+#[inline(never)]
+fn draw_icon_caption_close(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c: [u8; 4]) {
+    let d = 4.6 * s;
+    let t = (0.68 * s).max(0.65);
+    draw_segment_aa(buf, w, h, cx - d, cy - d, cx + d, cy + d, t, c);
+    draw_segment_aa(buf, w, h, cx + d, cy - d, cx - d, cy + d, t, c);
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn draw_icon_chevron_down(
@@ -3016,6 +3203,22 @@ mod tests {
         let (dx, dy) =
             find_target_center(&st, |a| matches!(a, OverlayClick::RequestDisconnect)).unwrap();
         assert!(matches!(st.hit_test(dx, dy), Some(OverlayClick::RequestDisconnect)));
+
+        // Unified window caption buttons on the same row: Minimize, Maximize/Restore, Close
+        let (minx, miny) =
+            find_target_center(&st, |a| matches!(a, OverlayClick::MinimizeWindow)).unwrap();
+        assert!(matches!(st.hit_test(minx, miny), Some(OverlayClick::MinimizeWindow)));
+
+        let (maxx, maxy) =
+            find_target_center(&st, |a| matches!(a, OverlayClick::ToggleMaximizeWindow)).unwrap();
+        assert!(matches!(
+            st.hit_test(maxx, maxy),
+            Some(OverlayClick::ToggleMaximizeWindow)
+        ));
+        assert!(matches!(st.hit_test(1265.0, 18.0), Some(OverlayClick::RequestDisconnect)));
+
+        // Empty center space on the fused top bar acts as draggable window titlebar
+        assert!(matches!(st.hit_test(520.0, 18.0), Some(OverlayClick::DragTitleBar)));
     }
 
     #[test]
