@@ -686,13 +686,19 @@ impl UdpFastPath {
         let v4_local_port = std_v4.local_addr()?.port();
         configure_udp_socket(&std_v4, false, 8 * 1024 * 1024);
         let v4_socket = Arc::new(UdpSocket::from_std(std_v4)?);
+        // Prime Tokio's Interest::WRITABLE readiness bit so t=0 non-blocking try_send_to()
+        // calls never fail with spurious WouldBlock before the first epoll_wait tick.
+        let _ = v4_socket.writable().await;
 
         let (v6_socket, v6_local_port) = match std::net::UdpSocket::bind("[::]:0") {
             Ok(std_v6) => {
                 let port = std_v6.local_addr().ok().map(|a| a.port());
                 configure_udp_socket(&std_v6, true, 8 * 1024 * 1024);
                 match UdpSocket::from_std(std_v6) {
-                    Ok(s) => (Some(Arc::new(s)), port),
+                    Ok(s) => {
+                        let _ = s.writable().await;
+                        (Some(Arc::new(s)), port)
+                    }
                     Err(_) => (None, None),
                 }
             }
@@ -858,23 +864,21 @@ impl UdpFastPath {
     }
 
     #[inline]
-    fn seal_and_send_on(
+    fn seal_packet_into(
         &self,
-        sock: &UdpSocket,
-        dst: SocketAddr,
         is_direct: bool,
         plaintext: &[u8],
-    ) -> bool {
+        wire: &mut [u8; 1500],
+    ) -> Option<usize> {
         let total = UDP_RELAY_HEADER_LEN + plaintext.len() + E2EE_TAG_LEN;
         if total > 1472 {
-            return false;
+            return None;
         }
         let seq = if is_direct {
             DIRECT_SEQ_BIT | (self.next_direct_seq.fetch_add(1, Ordering::Relaxed) & !DIRECT_SEQ_BIT)
         } else {
             self.next_relay_seq.fetch_add(1, Ordering::Relaxed) & !DIRECT_SEQ_BIT
         };
-        let mut wire = [0u8; 1500];
         let sealed_len = e2ee_seal_into(
             &self.e2ee_cipher,
             self.session_id_send,
@@ -891,8 +895,32 @@ impl UdpFastPath {
         wire[0..8].copy_from_slice(&self.session_id_send.to_be_bytes());
         wire[8..16].copy_from_slice(&seq.to_be_bytes());
         wire[16..24].copy_from_slice(&mac.to_be_bytes());
-        sock.try_send_to(&wire[..UDP_RELAY_HEADER_LEN + sealed_len], dst)
-            .is_ok()
+        Some(UDP_RELAY_HEADER_LEN + sealed_len)
+    }
+
+    #[inline]
+    fn seal_and_send_on(
+        &self,
+        sock: &UdpSocket,
+        dst: SocketAddr,
+        is_direct: bool,
+        plaintext: &[u8],
+    ) -> bool {
+        let mut wire = [0u8; 1500];
+        let Some(len) = self.seal_packet_into(is_direct, plaintext, &mut wire) else {
+            return false;
+        };
+        sock.try_send_to(&wire[..len], dst).is_ok()
+    }
+
+    #[inline]
+    fn seal_direct_probe_req(&self, nonce: u64, wire: &mut [u8; 1500]) -> Option<usize> {
+        let now_us = self.epoch.elapsed().as_micros() as u64;
+        let mut msg = [0u8; 17];
+        msg[0] = INTERNAL_P2P_PROBE_REQ;
+        msg[1..9].copy_from_slice(&now_us.to_be_bytes());
+        msg[9..17].copy_from_slice(&nonce.to_be_bytes());
+        self.seal_packet_into(true, &msg, wire)
     }
 
     #[inline]
@@ -1204,6 +1232,20 @@ impl UdpFastPath {
         }
 
         if pt_len == 17 && pt[0] == INTERNAL_P2P_PROBE_REQ {
+            // Do not answer probes buffered from already-superseded losing Birthday aux sockets
+            // once another direct route is live — keeps both peers locked onto the winning port!
+            let is_primary = Arc::ptr_eq(via_sock, &self.v4_socket)
+                || self.v6_socket.as_ref().is_some_and(|s6| Arc::ptr_eq(via_sock, s6));
+            if !is_primary {
+                let losing_aux = self.active_direct.read().as_ref().is_some_and(|r| {
+                    now_ms.saturating_sub(r.last_rx_ms.load(Ordering::Relaxed))
+                        < DIRECT_ROUTE_SILENCE_MS
+                        && !Arc::ptr_eq(&r.socket, via_sock)
+                });
+                if losing_aux {
+                    return None;
+                }
+            }
             let sent_ts = u64::from_be_bytes(pt[1..9].try_into().unwrap());
             let nonce = u64::from_be_bytes(pt[9..17].try_into().unwrap());
             self.send_direct_probe_ack(via_sock, src_addr, sent_ts, nonce);
@@ -1651,6 +1693,11 @@ impl UdpFastPath {
             vec![peer_target.port()]
         };
 
+        // Gate probe launch via a watch channel so ALL 48 aux task handles are registered in
+        // `self.aux_tasks` BEFORE the first probe transmits — guaranteeing deterministic cleanup
+        // of all 47 losing sockets the instant any single aux socket promotes!
+        let (go_tx, go_rx) = tokio::sync::watch::channel(false);
+
         for idx in 0..BIRTHDAY_AUX_SOCKET_COUNT {
             let Ok(std_s) = std::net::UdpSocket::bind("0.0.0.0:0") else {
                 break;
@@ -1661,14 +1708,40 @@ impl UdpFastPath {
             };
             let aux_sock = Arc::new(tokio_s);
             let dst = SocketAddr::new(peer_target.ip(), target_ports[idx % target_ports.len()]);
-            let _ = self.send_direct_probe_req(&aux_sock, dst, OsRng.next_u64());
 
             let weak_fp = Arc::downgrade(self);
             let sock_rx = Arc::clone(&aux_sock);
             let aux_tx = self.aux_tx.clone();
             let sid_recv = self.session_id_recv;
             let relay_secret = self.relay_secret;
+            let mut go = go_rx.clone();
             let task = tokio::spawn(async move {
+                let started = *go.borrow();
+                if !started {
+                    let _ = go.changed().await;
+                }
+                let ready = *go.borrow();
+                if !ready {
+                    return;
+                }
+                // Transmit the initial 0xFD probe via async `send_to().await` so Tokio awaits
+                // `Interest::WRITABLE` on this freshly bound socket (never silently dropping with
+                // `WouldBlock` and simultaneously priming `try_send_to()` for replies & media!).
+                let probe_pkt = {
+                    let Some(up) = weak_fp.upgrade() else {
+                        return;
+                    };
+                    if up.is_direct_active() {
+                        return;
+                    }
+                    let mut wire = [0u8; 1500];
+                    up.seal_direct_probe_req(OsRng.next_u64(), &mut wire)
+                        .map(|n| (wire, n))
+                };
+                if let Some((wire, n)) = probe_pkt {
+                    let _ = sock_rx.send_to(&wire[..n], dst).await;
+                }
+
                 let mut buf = [0u8; 2048];
                 let expire_at = tokio::time::Instant::now() + BIRTHDAY_AUX_TTL;
                 let mut promoted = false;
@@ -1753,8 +1826,8 @@ impl UdpFastPath {
                         break;
                     }
                     if !promoted {
-                        // Once our aux socket becomes the promoted direct socket, raise its
-                        // socket buffers to 8 MiB and stay alive for the session lifetime.
+                        // Once our aux socket becomes the promoted direct socket, stay alive
+                        // for the lifetime of the session.
                         if up
                             .active_direct
                             .read()
@@ -1769,26 +1842,29 @@ impl UdpFastPath {
             newly_spawned.push((aux_sock, task));
         }
 
-        let mut list = self.aux_tasks.lock();
-        // Keep any currently promoted aux socket alive; abort stale unpromoted aux sockets.
-        let active_sock = self
-            .active_direct
-            .read()
-            .as_ref()
-            .map(|r| Arc::clone(&r.socket));
-        let mut retained = Vec::new();
-        for (sock, h) in list.drain(..) {
-            if active_sock
+        {
+            let mut list = self.aux_tasks.lock();
+            // Keep any currently promoted aux socket alive; abort stale unpromoted aux sockets.
+            let active_sock = self
+                .active_direct
+                .read()
                 .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, &sock))
-            {
-                retained.push((sock, h));
-            } else {
-                h.abort();
+                .map(|r| Arc::clone(&r.socket));
+            let mut retained = Vec::new();
+            for (sock, h) in list.drain(..) {
+                if active_sock
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &sock))
+                {
+                    retained.push((sock, h));
+                } else {
+                    h.abort();
+                }
             }
+            retained.extend(newly_spawned);
+            *list = retained;
         }
-        retained.extend(newly_spawned);
-        *list = retained;
+        let _ = go_tx.send(true);
     }
 }
 
