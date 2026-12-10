@@ -12,33 +12,53 @@ use std::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 use wgpu::util::DeviceExt;
+#[cfg(not(target_os = "windows"))]
+use winit::window::CustomCursor;
 use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size},
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     keyboard::{KeyCode, ModifiersState, PhysicalKey},
-    window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId},
+    window::{CursorIcon, Fullscreen, Window, WindowId},
 };
 
 #[cfg(target_os = "windows")]
 mod win32_viewport {
+    use std::{
+        collections::HashMap,
+        ffi::c_void,
+        sync::{
+            atomic::{AtomicIsize, AtomicU8, Ordering},
+            Arc, Mutex, OnceLock,
+        },
+    };
     use winit::{
         dpi::{PhysicalPosition, PhysicalSize},
         raw_window_handle::{HasWindowHandle, RawWindowHandle},
         window::Window,
     };
 
+    const WM_SETCURSOR: u32 = 0x0020;
     const WM_SETICON: u32 = 0x0080;
     const WM_NCDESTROY: u32 = 0x0082;
     const WM_SYSCOMMAND: u32 = 0x0112;
+    const HTCLIENT: i16 = 1;
     const SC_KEYMENU: usize = 0xF100;
     const ICON_SMALL: usize = 0;
     const ICON_BIG: usize = 1;
     const IMAGE_ICON: u32 = 1;
     const LR_DEFAULTSIZE: u32 = 0x0040;
     const LR_SHARED: u32 = 0x8000;
+    const BI_BITFIELDS: u32 = 3;
+    const DIB_RGB_COLORS: u32 = 0;
+    const LCS_SRGB: u32 = 0x7352_4742;
+    const IDC_ARROW_ID: usize = 32512;
     const VIEWPORT_SUBCLASS_ID: usize = 0xAE74_E101;
+
+    const CURSOR_MODE_DEFAULT: u8 = 0;
+    const CURSOR_MODE_HIDDEN: u8 = 1;
+    const CURSOR_MODE_CUSTOM: u8 = 2;
 
     #[repr(C)]
     #[derive(Default)]
@@ -54,6 +74,95 @@ mod win32_viewport {
         top: i32,
         right: i32,
         bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct WinCiexyz {
+        ciexyz_x: i32,
+        ciexyz_y: i32,
+        ciexyz_z: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct WinCiexyzTriple {
+        ciexyz_red: WinCiexyz,
+        ciexyz_green: WinCiexyz,
+        ciexyz_blue: WinCiexyz,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BitmapV5Header {
+        b_v5_size: u32,
+        b_v5_width: i32,
+        b_v5_height: i32,
+        b_v5_planes: u16,
+        b_v5_bit_count: u16,
+        b_v5_compression: u32,
+        b_v5_size_image: u32,
+        b_v5_x_pels_per_meter: i32,
+        b_v5_y_pels_per_meter: i32,
+        b_v5_clr_used: u32,
+        b_v5_clr_important: u32,
+        b_v5_red_mask: u32,
+        b_v5_green_mask: u32,
+        b_v5_blue_mask: u32,
+        b_v5_alpha_mask: u32,
+        b_v5_cs_type: u32,
+        b_v5_endpoints: WinCiexyzTriple,
+        b_v5_gamma_red: u32,
+        b_v5_gamma_green: u32,
+        b_v5_gamma_blue: u32,
+        b_v5_intent: u32,
+        b_v5_profile_data: u32,
+        b_v5_profile_size: u32,
+        b_v5_reserved: u32,
+    }
+
+    const _: [(); 124] = [(); std::mem::size_of::<BitmapV5Header>()];
+
+    #[repr(C)]
+    struct WinIconInfo {
+        f_icon: i32,
+        x_hotspot: u32,
+        y_hotspot: u32,
+        hbm_mask: isize,
+        hbm_color: isize,
+    }
+
+    struct Win32CursorHandle(isize);
+
+    impl Drop for Win32CursorHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    let _ = DestroyIcon(self.0);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct Win32CustomCursor(Arc<Win32CursorHandle>);
+
+    impl Win32CustomCursor {
+        pub fn handle(&self) -> isize {
+            self.0 .0
+        }
+    }
+
+    struct Win32WindowCursorState {
+        mode: AtomicU8,
+        hcursor: AtomicIsize,
+    }
+
+    static WINDOW_CURSORS: OnceLock<Mutex<HashMap<isize, Arc<Win32WindowCursorState>>>> =
+        OnceLock::new();
+
+    fn window_cursor_map() -> &'static Mutex<HashMap<isize, Arc<Win32WindowCursorState>>> {
+        WINDOW_CURSORS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
     type SubclassProc = unsafe extern "system" fn(
@@ -84,6 +193,32 @@ mod win32_viewport {
             fu_load: u32,
         ) -> isize;
         fn SendMessageW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn GetDC(h_wnd: isize) -> isize;
+        fn ReleaseDC(h_wnd: isize, h_dc: isize) -> i32;
+        fn CreateIconIndirect(piconinfo: *const WinIconInfo) -> isize;
+        fn DestroyIcon(h_icon: isize) -> i32;
+        fn SetCursor(h_cursor: isize) -> isize;
+        fn LoadCursorW(h_instance: isize, lp_cursor_name: usize) -> isize;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateDIBSection(
+            hdc: isize,
+            pbmi: *const c_void,
+            usage: u32,
+            ppv_bits: *mut *mut u8,
+            h_section: isize,
+            offset: u32,
+        ) -> isize;
+        fn CreateBitmap(
+            n_width: i32,
+            n_height: i32,
+            n_planes: u32,
+            n_bit_count: u32,
+            lp_bits: *const c_void,
+        ) -> isize;
+        fn DeleteObject(ho: isize) -> i32;
     }
 
     #[link(name = "imm32")]
@@ -118,15 +253,45 @@ mod win32_viewport {
         w_param: usize,
         l_param: isize,
         _u_id_subclass: usize,
-        _dw_ref_data: usize,
+        dw_ref_data: usize,
     ) -> isize {
         if u_msg == WM_SYSCOMMAND && (w_param & 0xFFF0) == SC_KEYMENU {
             // Suppress bare Alt / F10 system-menu activation so Win32 never enters its modal
             // menu loop and swallows subsequent remote keyboard/mouse events.
             return 0;
         }
+        if u_msg == WM_SETCURSOR && ((l_param & 0xFFFF) as i16) == HTCLIENT && dw_ref_data != 0 {
+            let state = &*(dw_ref_data as *const Win32WindowCursorState);
+            match state.mode.load(Ordering::Acquire) {
+                CURSOR_MODE_HIDDEN => {
+                    let _ = SetCursor(0);
+                    return 1;
+                }
+                CURSOR_MODE_CUSTOM => {
+                    let h = state.hcursor.load(Ordering::Acquire);
+                    if h != 0 {
+                        let _ = SetCursor(h);
+                    } else {
+                        let _ = SetCursor(LoadCursorW(0, IDC_ARROW_ID));
+                    }
+                    return 1;
+                }
+                _ => {
+                    let _ = SetCursor(LoadCursorW(0, IDC_ARROW_ID));
+                    return 1;
+                }
+            }
+        }
         if u_msg == WM_NCDESTROY {
             let _ = RemoveWindowSubclass(hwnd, viewport_subclass_proc, VIEWPORT_SUBCLASS_ID);
+            if let Some(map) = WINDOW_CURSORS.get() {
+                map.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&hwnd);
+            }
+            if dw_ref_data != 0 {
+                let _ = Arc::from_raw(dw_ref_data as *const Win32WindowCursorState);
+            }
         }
         DefSubclassProc(hwnd, u_msg, w_param, l_param)
     }
@@ -139,13 +304,193 @@ mod win32_viewport {
         }
     }
 
-    /// Detaches local IMM32 IME composition, suppresses `SC_KEYMENU` modal freezes, and
-    /// applies the embedded AetherDesk application icon (resource ID 1) to `window`.
+    /// Creates a spec-compliant Win32 ARGB `HCURSOR` using a top-down 32-bpp `BITMAPV5HEADER`
+    /// (`BI_BITFIELDS`, premultiplied BGRA) paired with an explicit `WORD`-aligned 1-bpp AND mask
+    /// (`1` where `alpha < 8`, `0` where `alpha >= 8`). Works reliably even when the Viewer PC uses
+    /// Windows 11 Accessibility "Custom" colored/inverted/scaled pointers or custom `.cur`/`.ani`
+    /// themes, where `winit`'s default unaligned/unmasked `CreateIconIndirect` turns invisible.
+    pub fn create_argb_cursor(
+        rgba: &[u8],
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+    ) -> Option<Win32CustomCursor> {
+        let w = usize::from(width);
+        let h = usize::from(height);
+        if w == 0 || h == 0 || w % 16 != 0 || rgba.len() != w.checked_mul(h)?.checked_mul(4)? {
+            return None;
+        }
+        unsafe {
+            let screen_dc = GetDC(0);
+            if screen_dc == 0 {
+                return None;
+            }
+            let bi = BitmapV5Header {
+                b_v5_size: std::mem::size_of::<BitmapV5Header>() as u32,
+                b_v5_width: w as i32,
+                b_v5_height: -(h as i32), // top-down DIB
+                b_v5_planes: 1,
+                b_v5_bit_count: 32,
+                b_v5_compression: BI_BITFIELDS,
+                b_v5_size_image: (w * h * 4) as u32,
+                b_v5_red_mask: 0x00FF_0000,
+                b_v5_green_mask: 0x0000_FF00,
+                b_v5_blue_mask: 0x0000_00FF,
+                b_v5_alpha_mask: 0xFF00_0000,
+                b_v5_cs_type: LCS_SRGB,
+                ..Default::default()
+            };
+
+            let mut bits_ptr: *mut u8 = std::ptr::null_mut();
+            let hbm_color = CreateDIBSection(
+                screen_dc,
+                (&bi as *const BitmapV5Header).cast::<c_void>(),
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                0,
+                0,
+            );
+            let _ = ReleaseDC(0, screen_dc);
+            if hbm_color == 0 || bits_ptr.is_null() {
+                if hbm_color != 0 {
+                    let _ = DeleteObject(hbm_color);
+                }
+                return None;
+            }
+
+            let dst = std::slice::from_raw_parts_mut(bits_ptr, w * h * 4);
+            let row_bytes = ((w + 15) / 16) * 2;
+            let mut mask_bits = vec![0xFFu8; row_bytes * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = (y * w + x) * 4;
+                    let r = u16::from(rgba[idx]);
+                    let g = u16::from(rgba[idx + 1]);
+                    let b = u16::from(rgba[idx + 2]);
+                    let a = rgba[idx + 3];
+                    let a16 = u16::from(a);
+                    // Premultiplied BGRA (Microsoft KB318876 / Chromium IconUtil convention).
+                    dst[idx] = ((b * a16 + 127) / 255) as u8;
+                    dst[idx + 1] = ((g * a16 + 127) / 255) as u8;
+                    dst[idx + 2] = ((r * a16 + 127) / 255) as u8;
+                    dst[idx + 3] = a;
+                    if a >= 8 {
+                        mask_bits[y * row_bytes + (x / 8)] &= !(0x80u8 >> (x & 7));
+                    }
+                }
+            }
+
+            let hbm_mask = CreateBitmap(
+                w as i32,
+                h as i32,
+                1,
+                1,
+                mask_bits.as_ptr().cast::<c_void>(),
+            );
+            if hbm_mask == 0 {
+                let _ = DeleteObject(hbm_color);
+                return None;
+            }
+
+            let ii = WinIconInfo {
+                f_icon: 0, // FALSE -> cursor
+                x_hotspot: u32::from(hotspot_x.min(width.saturating_sub(1))),
+                y_hotspot: u32::from(hotspot_y.min(height.saturating_sub(1))),
+                hbm_mask,
+                hbm_color,
+            };
+            let hcur = CreateIconIndirect(&ii);
+            let _ = DeleteObject(hbm_color);
+            let _ = DeleteObject(hbm_mask);
+            if hcur == 0 {
+                None
+            } else {
+                Some(Win32CustomCursor(Arc::new(Win32CursorHandle(hcur))))
+            }
+        }
+    }
+
+    pub fn set_client_cursor_hidden(window: &Window) {
+        if let Some(hwnd) = window_hwnd(window) {
+            if let Some(st) = window_cursor_map()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&hwnd)
+                .cloned()
+            {
+                st.hcursor.store(0, Ordering::Release);
+                st.mode.store(CURSOR_MODE_HIDDEN, Ordering::Release);
+            }
+            if query_client_cursor_pos(window).is_some() {
+                unsafe {
+                    let _ = SetCursor(0);
+                }
+            }
+        }
+    }
+
+    pub fn set_client_cursor_default(window: &Window) {
+        if let Some(hwnd) = window_hwnd(window) {
+            if let Some(st) = window_cursor_map()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&hwnd)
+                .cloned()
+            {
+                st.hcursor.store(0, Ordering::Release);
+                st.mode.store(CURSOR_MODE_DEFAULT, Ordering::Release);
+            }
+            if query_client_cursor_pos(window).is_some() {
+                unsafe {
+                    let _ = SetCursor(LoadCursorW(0, IDC_ARROW_ID));
+                }
+            }
+        }
+    }
+
+    pub fn set_client_cursor_custom(window: &Window, cursor: &Win32CustomCursor) {
+        if let Some(hwnd) = window_hwnd(window) {
+            let h = cursor.handle();
+            if let Some(st) = window_cursor_map()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&hwnd)
+                .cloned()
+            {
+                st.hcursor.store(h, Ordering::Release);
+                st.mode.store(CURSOR_MODE_CUSTOM, Ordering::Release);
+            }
+            if query_client_cursor_pos(window).is_some() && h != 0 {
+                unsafe {
+                    let _ = SetCursor(h);
+                }
+            }
+        }
+    }
+
+    /// Detaches local IMM32 IME composition, suppresses `SC_KEYMENU` modal freezes, installs the
+    /// Win32 `WM_SETCURSOR` client-area handler, and applies the embedded AetherDesk application
+    /// icon (resource ID 1) to `window`.
     pub fn harden_window_input(window: &Window) {
         if let Some(hwnd) = window_hwnd(window) {
             unsafe {
                 let _ = ImmAssociateContext(hwnd, 0);
-                let _ = SetWindowSubclass(hwnd, viewport_subclass_proc, VIEWPORT_SUBCLASS_ID, 0);
+                let state = Arc::new(Win32WindowCursorState {
+                    mode: AtomicU8::new(CURSOR_MODE_DEFAULT),
+                    hcursor: AtomicIsize::new(0),
+                });
+                let raw_ref = Arc::into_raw(state.clone()) as usize;
+                if SetWindowSubclass(hwnd, viewport_subclass_proc, VIEWPORT_SUBCLASS_ID, raw_ref)
+                    != 0
+                {
+                    window_cursor_map()
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(hwnd, state);
+                } else {
+                    let _ = Arc::from_raw(raw_ref as *const Win32WindowCursorState);
+                }
                 let hinst = GetModuleHandleW(std::ptr::null());
                 if hinst != 0 {
                     let big = LoadImageW(
@@ -1549,51 +1894,79 @@ impl LruCursorShapeCache {
     }
 }
 
+fn has_visible_cursor_pixels(rgba: &[u8], width: u16, height: u16) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let expected = usize::from(width)
+        .saturating_mul(usize::from(height))
+        .saturating_mul(4);
+    rgba.len() == expected && rgba.chunks_exact(4).any(|px| px[3] >= 16)
+}
+
+fn cursor_canvas_side(gw: u16, gh: u16) -> u16 {
+    gw.max(gh).max(1).div_ceil(32).clamp(1, 4) * 32
+}
+
 fn scaled_cursor_dims(src: &CachedRemoteCursor, rendered_vid_h: f32, host_h: u32) -> (u16, u16) {
-    let scale = (rendered_vid_h / (host_h.max(1) as f32)).clamp(0.20, 2.0);
-    if (scale - 1.0).abs() < 0.06 {
+    let raw_scale = (rendered_vid_h / (host_h.max(1) as f32)).clamp(0.20, 2.0);
+    let max_src = f32::from(src.width.max(src.height).max(1));
+    let cap_scale = if max_src * raw_scale > 128.0 {
+        128.0 / max_src
+    } else {
+        raw_scale
+    };
+    if (cap_scale - 1.0).abs() < 0.06 && src.width <= 128 && src.height <= 128 {
         return (src.width.max(1), src.height.max(1));
     }
-    let dw = ((f32::from(src.width.max(1)) * scale).round() as usize).clamp(12, 128) as u16;
-    let dh = ((f32::from(src.height.max(1)) * scale).round() as usize).clamp(12, 128) as u16;
+    let dw = ((f32::from(src.width.max(1)) * cap_scale).round() as usize).clamp(12, 128) as u16;
+    let dh = ((f32::from(src.height.max(1)) * cap_scale).round() as usize).clamp(12, 128) as u16;
     (dw, dh)
 }
 
 /// Resamples an RGBA cursor bitmap proportionally to `(rendered_viewport_height / remote_desktop_height)`
-/// using bilinear filtering so high-DPI 4K host cursors never appear oversized on lower-resolution viewers.
+/// using bilinear filtering and pads the glyph into a standard 32-multiple square transparent canvas
+/// (`32x32`, `64x64`, `96x96`, or `128x128`) so Windows WDDM cursor planes, GDI 1-bpp `WORD`-aligned
+/// `hbmMask` scanlines, and Windows 11 Custom Pointer compositors always display it cleanly.
 fn scale_cursor_proportional(
     src: &CachedRemoteCursor,
     rendered_vid_h: f32,
     host_h: u32,
 ) -> (Vec<u8>, u16, u16, u16, u16) {
-    let scale = (rendered_vid_h / (host_h.max(1) as f32)).clamp(0.20, 2.0);
-
-    if (scale - 1.0).abs() < 0.06 {
-        return (
-            src.rgba.clone(),
-            src.width,
-            src.height,
-            src.hotspot_x.min(src.width.saturating_sub(1)),
-            src.hotspot_y.min(src.height.saturating_sub(1)),
-        );
-    }
-
     let sw = usize::from(src.width.max(1));
     let sh = usize::from(src.height.max(1));
-    let (dw_u16, dh_u16) = scaled_cursor_dims(src, rendered_vid_h, host_h);
-    let dw = usize::from(dw_u16);
-    let dh = usize::from(dh_u16);
+    let (gw_u16, gh_u16) = scaled_cursor_dims(src, rendered_vid_h, host_h);
+    let gw = usize::from(gw_u16);
+    let gh = usize::from(gh_u16);
+    let canvas_u16 = cursor_canvas_side(gw_u16, gh_u16);
+    let canvas = usize::from(canvas_u16);
 
-    let mut dst = vec![0u8; dw * dh * 4];
-    for dy in 0..dh {
-        let fy = ((dy as f32 + 0.5) * (sh as f32) / (dh as f32) - 0.5).clamp(0.0, (sh - 1) as f32);
+    let mut dst = vec![0u8; canvas * canvas * 4];
+    if gw == sw && gh == sh {
+        for y in 0..gh {
+            let src_row_start = y * sw * 4;
+            let src_row_end = (src_row_start + gw * 4).min(src.rgba.len());
+            if src_row_start < src_row_end {
+                let dst_row_start = y * canvas * 4;
+                let copy_len = src_row_end - src_row_start;
+                dst[dst_row_start..dst_row_start + copy_len]
+                    .copy_from_slice(&src.rgba[src_row_start..src_row_end]);
+            }
+        }
+        let hx = src.hotspot_x.min(gw_u16.saturating_sub(1));
+        let hy = src.hotspot_y.min(gh_u16.saturating_sub(1));
+        return (dst, canvas_u16, canvas_u16, hx, hy);
+    }
+
+    for dy in 0..gh {
+        let fy = ((dy as f32 + 0.5) * (sh as f32) / (gh as f32) - 0.5).clamp(0.0, (sh - 1) as f32);
         let y0 = fy.floor() as usize;
         let y1 = (y0 + 1).min(sh - 1);
         let wy = fy - (y0 as f32);
 
-        for dx in 0..dw {
+        for dx in 0..gw {
             let fx =
-                ((dx as f32 + 0.5) * (sw as f32) / (dw as f32) - 0.5).clamp(0.0, (sw - 1) as f32);
+                ((dx as f32 + 0.5) * (sw as f32) / (gw as f32) - 0.5).clamp(0.0, (sw - 1) as f32);
             let x0 = fx.floor() as usize;
             let x1 = (x0 + 1).min(sw - 1);
             let wx = fx - (x0 as f32);
@@ -1602,7 +1975,7 @@ fn scale_cursor_proportional(
             let idx10 = (y0 * sw + x1) * 4;
             let idx01 = (y1 * sw + x0) * 4;
             let idx11 = (y1 * sw + x1) * 4;
-            let out_idx = (dy * dw + dx) * 4;
+            let out_idx = (dy * canvas + dx) * 4;
 
             for c in 0..4 {
                 let p00 = f32::from(src.rgba.get(idx00 + c).copied().unwrap_or(0));
@@ -1616,12 +1989,12 @@ fn scale_cursor_proportional(
         }
     }
 
-    let hx = ((f32::from(src.hotspot_x) * (dw as f32) / (sw as f32)).round() as u16)
-        .min((dw as u16).saturating_sub(1));
-    let hy = ((f32::from(src.hotspot_y) * (dh as f32) / (sh as f32)).round() as u16)
-        .min((dh as u16).saturating_sub(1));
+    let hx = ((f32::from(src.hotspot_x) * (gw as f32) / (sw as f32)).round() as u16)
+        .min(gw_u16.saturating_sub(1));
+    let hy = ((f32::from(src.hotspot_y) * (gh as f32) / (sh as f32)).round() as u16)
+        .min(gh_u16.saturating_sub(1));
 
-    (dst, dw as u16, dh as u16, hx, hy)
+    (dst, canvas_u16, canvas_u16, hx, hy)
 }
 
 struct ViewportApp {
@@ -1639,7 +2012,12 @@ struct ViewportApp {
     last_cursor_pos: Option<PhysicalPosition<f64>>,
     cached_cursor: Option<([u8; 32], CachedRemoteCursor)>,
     cursor_shape_cache: LruCursorShapeCache,
+    #[cfg(not(target_os = "windows"))]
     hw_cursor_cache: HashMap<([u8; 32], u16, u16), CustomCursor>,
+    #[cfg(target_os = "windows")]
+    win32_cursor_cache: HashMap<([u8; 32], u16, u16), win32_viewport::Win32CustomCursor>,
+    #[cfg(target_os = "windows")]
+    active_win32_cursor: Option<win32_viewport::Win32CustomCursor>,
     hw_cursor_order: std::collections::VecDeque<([u8; 32], u16, u16)>,
     last_applied_cursor_key: Option<([u8; 32], u16, u16)>,
     last_cursor_refresh_req_at: Option<Instant>,
@@ -1683,6 +2061,8 @@ impl ViewportApp {
             if enabled {
                 let _ = window.set_cursor_grab(winit::window::CursorGrabMode::Confined);
                 window.set_cursor_visible(false);
+                #[cfg(target_os = "windows")]
+                win32_viewport::set_client_cursor_hidden(window);
                 let size = window.inner_size();
                 let _ = window.set_cursor_position(PhysicalPosition::new(
                     f64::from(size.width) / 2.0,
@@ -1691,12 +2071,19 @@ impl ViewportApp {
             } else {
                 let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
                 window.set_cursor_visible(true);
+                #[cfg(target_os = "windows")]
+                win32_viewport::set_client_cursor_default(window);
             }
+        }
+        #[cfg(target_os = "windows")]
+        if enabled {
+            self.active_win32_cursor = None;
         }
         if enabled {
             self.local_cursor_hidden = true;
         } else {
             self.local_cursor_hidden = false;
+            self.last_applied_cursor_key = None;
             self.apply_scaled_cursor(event_loop);
         }
     }
@@ -1791,6 +2178,12 @@ impl ViewportApp {
         if let Some(gpu) = &self.gpu {
             gpu.window.set_cursor_visible(true);
             gpu.window.set_cursor(CursorIcon::Default);
+            #[cfg(target_os = "windows")]
+            win32_viewport::set_client_cursor_default(&gpu.window);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.active_win32_cursor = None;
         }
         self.local_cursor_hidden = false;
     }
@@ -1827,6 +2220,12 @@ impl ViewportApp {
         };
         if !self.remote_cursor_visible {
             gpu.window.set_cursor_visible(false);
+            #[cfg(target_os = "windows")]
+            win32_viewport::set_client_cursor_hidden(&gpu.window);
+            #[cfg(target_os = "windows")]
+            {
+                self.active_win32_cursor = None;
+            }
             self.local_cursor_hidden = true;
             self.last_applied_cursor_key = None;
             return;
@@ -1836,6 +2235,7 @@ impl ViewportApp {
             self.local_cursor_hidden = false;
         }
         let Some((shape_hash, cur)) = &self.cached_cursor else {
+            self.show_local_default_cursor();
             return;
         };
         let host_h = if self.initial_h >= 2 {
@@ -1849,23 +2249,53 @@ impl ViewportApp {
         if self.last_applied_cursor_key == Some(key) {
             return;
         }
-        if let Some(hw) = self.hw_cursor_cache.get(&key) {
-            gpu.window.set_cursor(hw.clone());
-            self.last_applied_cursor_key = Some(key);
-            return;
-        }
-        let (rgba, w, h, hx, hy) = scale_cursor_proportional(cur, rendered_h, host_h);
-        if let Ok(src) = CustomCursor::from_rgba(rgba, w, h, hx, hy) {
-            let hw_cursor = event_loop.create_custom_cursor(src);
-            if self.hw_cursor_order.len() >= aether_proto::CURSOR_SHAPE_CACHE_CAPACITY * 2 {
-                if let Some(old_key) = self.hw_cursor_order.pop_front() {
-                    self.hw_cursor_cache.remove(&old_key);
-                }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = event_loop;
+            if let Some(win_cur) = self.win32_cursor_cache.get(&key).cloned() {
+                win32_viewport::set_client_cursor_custom(&gpu.window, &win_cur);
+                self.active_win32_cursor = Some(win_cur);
+                self.last_applied_cursor_key = Some(key);
+                return;
             }
-            self.hw_cursor_order.push_back(key);
-            self.hw_cursor_cache.insert(key, hw_cursor.clone());
-            gpu.window.set_cursor(hw_cursor);
-            self.last_applied_cursor_key = Some(key);
+            let (rgba, w, h, hx, hy) = scale_cursor_proportional(cur, rendered_h, host_h);
+            if let Some(win_cur) = win32_viewport::create_argb_cursor(&rgba, w, h, hx, hy) {
+                if self.hw_cursor_order.len() >= aether_proto::CURSOR_SHAPE_CACHE_CAPACITY * 2 {
+                    if let Some(old_key) = self.hw_cursor_order.pop_front() {
+                        self.win32_cursor_cache.remove(&old_key);
+                    }
+                }
+                self.hw_cursor_order.push_back(key);
+                self.win32_cursor_cache.insert(key, win_cur.clone());
+                win32_viewport::set_client_cursor_custom(&gpu.window, &win_cur);
+                self.active_win32_cursor = Some(win_cur);
+                self.last_applied_cursor_key = Some(key);
+            } else {
+                self.show_local_default_cursor();
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(hw) = self.hw_cursor_cache.get(&key) {
+                gpu.window.set_cursor(hw.clone());
+                self.last_applied_cursor_key = Some(key);
+                return;
+            }
+            let (rgba, w, h, hx, hy) = scale_cursor_proportional(cur, rendered_h, host_h);
+            if let Ok(src) = CustomCursor::from_rgba(rgba, w, h, hx, hy) {
+                let hw_cursor = event_loop.create_custom_cursor(src);
+                if self.hw_cursor_order.len() >= aether_proto::CURSOR_SHAPE_CACHE_CAPACITY * 2 {
+                    if let Some(old_key) = self.hw_cursor_order.pop_front() {
+                        self.hw_cursor_cache.remove(&old_key);
+                    }
+                }
+                self.hw_cursor_order.push_back(key);
+                self.hw_cursor_cache.insert(key, hw_cursor.clone());
+                gpu.window.set_cursor(hw_cursor);
+                self.last_applied_cursor_key = Some(key);
+            } else {
+                self.show_local_default_cursor();
+            }
         }
     }
 
@@ -2155,9 +2585,18 @@ impl ViewportApp {
         }
         if inside && (nx, ny) != self.last_norm_pos {
             self.last_norm_pos = (nx, ny);
-            let _ = self
-                .input_tx
-                .send(InputEvent::MouseMove { norm_x: nx, norm_y: ny });
+            if let Some(fast) = self
+                .fast_move
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+            {
+                fast(nx, ny);
+            } else {
+                let _ = self
+                    .input_tx
+                    .send(InputEvent::MouseMove { norm_x: nx, norm_y: ny });
+            }
         }
     }
 
@@ -2265,6 +2704,12 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 hotspot_x,
                 hotspot_y,
             } => {
+                if !has_visible_cursor_pixels(&rgba, width, height) {
+                    self.cached_cursor = None;
+                    self.last_applied_cursor_key = None;
+                    self.apply_scaled_cursor(event_loop);
+                    return;
+                }
                 let entry = CachedRemoteCursor {
                     rgba,
                     width,
@@ -2275,7 +2720,10 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 if let Some(evicted_hash) =
                     self.cursor_shape_cache.insert(shape_hash, entry.clone())
                 {
+                    #[cfg(not(target_os = "windows"))]
                     self.hw_cursor_cache.retain(|k, _| k.0 != evicted_hash);
+                    #[cfg(target_os = "windows")]
+                    self.win32_cursor_cache.retain(|k, _| k.0 != evicted_hash);
                     self.hw_cursor_order.retain(|k| k.0 != evicted_hash);
                 }
                 self.cached_cursor = Some((shape_hash, entry));
@@ -2316,12 +2764,17 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             ViewportEvent::UpdateRemoteDesktopSize { width, height } => {
                 let w = width.max(2);
                 let h = height.max(2);
-                if self.initial_w != w || self.initial_h != h {
+                let changed = self.initial_w != w || self.initial_h != h;
+                if changed {
                     self.initial_w = w;
                     self.initial_h = h;
                     self.last_applied_cursor_key = None;
                     self.apply_scaled_cursor(event_loop);
                 }
+                // Snap the Host cursor immediately to the live local pointer position after any
+                // monitor switch or virtual-display resize instead of leaving it stranded at center.
+                self.last_norm_pos = (u16::MAX, u16::MAX);
+                self.sync_cursor_inside_video(event_loop);
             }
             ViewportEvent::UpdateTitleStats(stats) => {
                 if let Some(gpu) = &mut self.gpu {
@@ -3037,7 +3490,12 @@ pub fn run_viewport_blocking(
         cursor_shape_cache: LruCursorShapeCache::with_capacity(
             aether_proto::CURSOR_SHAPE_CACHE_CAPACITY,
         ),
+        #[cfg(not(target_os = "windows"))]
         hw_cursor_cache: HashMap::new(),
+        #[cfg(target_os = "windows")]
+        win32_cursor_cache: HashMap::new(),
+        #[cfg(target_os = "windows")]
+        active_win32_cursor: None,
         hw_cursor_order: std::collections::VecDeque::new(),
         last_applied_cursor_key: None,
         last_cursor_refresh_req_at: None,
@@ -3111,6 +3569,62 @@ mod tests {
             cache.insert(h, dummy(extra));
         }
         assert_eq!(cache.select(&hand).unwrap().rgba[0], 3);
+    }
+
+    #[test]
+    fn test_scale_cursor_proportional_pads_to_32_aligned_square_canvas_and_guards_empty() {
+        use crate::{
+            has_visible_cursor_pixels, scale_cursor_proportional, scaled_cursor_dims,
+            CachedRemoteCursor,
+        };
+        let mut rgba_32 = vec![0u8; 32 * 32 * 4];
+        rgba_32[0..4].copy_from_slice(&[255, 80, 160, 255]);
+        assert!(has_visible_cursor_pixels(&rgba_32, 32, 32));
+        assert!(!has_visible_cursor_pixels(&vec![0u8; 32 * 32 * 4], 32, 32));
+
+        let cur32 = CachedRemoteCursor {
+            rgba: rgba_32,
+            width: 32,
+            height: 32,
+            hotspot_x: 4,
+            hotspot_y: 6,
+        };
+        // 4K host (2160) displayed in 1280px tall window -> glyph ~19x19, padded to 32x32!
+        let (gw, gh) = scaled_cursor_dims(&cur32, 1280.0, 2160);
+        assert_eq!((gw, gh), (19, 19));
+        let (padded, cw, ch, hx, hy) = scale_cursor_proportional(&cur32, 1280.0, 2160);
+        assert_eq!((cw, ch), (32, 32));
+        assert_eq!(padded.len(), 32 * 32 * 4);
+        assert!(hx < gw && hy < gh);
+        assert!(has_visible_cursor_pixels(&padded, cw, ch));
+
+        // 48x48 custom cursor at 1:1 -> padded to 64x64 square!
+        let mut rgba_48 = vec![0u8; 48 * 48 * 4];
+        rgba_48[0..4].copy_from_slice(&[10, 200, 50, 255]);
+        let cur48 = CachedRemoteCursor {
+            rgba: rgba_48,
+            width: 48,
+            height: 48,
+            hotspot_x: 2,
+            hotspot_y: 3,
+        };
+        let (padded48, cw48, ch48, hx48, hy48) = scale_cursor_proportional(&cur48, 1080.0, 1080);
+        assert_eq!((cw48, ch48), (64, 64));
+        assert_eq!((hx48, hy48), (2, 3));
+        assert_eq!(&padded48[0..4], &[10, 200, 50, 255]);
+
+        // 100x100 custom cursor at 1:1 -> padded to 128x128 square!
+        let mut rgba_100 = vec![0u8; 100 * 100 * 4];
+        rgba_100[0..4].copy_from_slice(&[20, 40, 240, 255]);
+        let cur100 = CachedRemoteCursor {
+            rgba: rgba_100,
+            width: 100,
+            height: 100,
+            hotspot_x: 10,
+            hotspot_y: 12,
+        };
+        let (_p100, cw100, ch100, _, _) = scale_cursor_proportional(&cur100, 1080.0, 1080);
+        assert_eq!((cw100, ch100), (128, 128));
     }
 
     #[test]

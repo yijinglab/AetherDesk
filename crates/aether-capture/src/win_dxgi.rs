@@ -1,6 +1,7 @@
 use crate::{
     cursor_icon::{
         compute_cursor_shape_hash, decode_win32_icon_planes_to_rgba, draw_inverting_pixels,
+        has_visible_rgba_pixels, recover_rgba_from_black_white_dibs,
     },
     cursor_vis::CursorVisibilityTracker,
     CaptureTick, CapturedDesktopFrame, CursorShapeData, CursorUpdate,
@@ -275,6 +276,71 @@ impl DxgiCapturer {
 
     pub fn monitor_index(&self) -> u32 {
         self.monitor_index
+    }
+
+    /// Switches capture to `target_monitor_index`, reusing the existing `ID3D11Device` whenever
+    /// the target display lives on the same physical GPU adapter (`adapter_luid`). Avoids bumping
+    /// `device_generation` so NVENC/AMF/oneVPL encoders stay hot across Screen 1 <-> Screen 2
+    /// switches instead of spending 300-1,000 ms tearing down and reopening hardware sessions.
+    pub fn switch_monitor_in_place(&mut self, target_monitor_index: u32) -> anyhow::Result<()> {
+        let name = device_name_at_index(target_monitor_index);
+        self.switch_bound_in_place(target_monitor_index, name)
+    }
+
+    /// Switches capture directly to `device_name` (`\\.\DISPLAYn`), reusing the existing
+    /// `ID3D11Device` when the output is on the same GPU adapter.
+    pub fn switch_device_in_place(&mut self, device_name: &str) -> anyhow::Result<()> {
+        let idx = find_monitor_index_by_device_name(device_name)
+            .with_context(|| format!("display output {device_name} not found in DXGI"))?;
+        self.switch_bound_in_place(idx, Some(device_name.to_string()))
+    }
+
+    fn switch_bound_in_place(
+        &mut self,
+        target_monitor_index: u32,
+        new_bound_name: Option<String>,
+    ) -> anyhow::Result<()> {
+        ensure_capture_thread_per_monitor_dpi_v2();
+        Self::rebind_thread_to_input_desktop();
+        unsafe {
+            if self.device.GetDeviceRemovedReason().is_ok() {
+                if let Ok((adapter1, output1)) = Self::find_monitor_output(target_monitor_index) {
+                    let new_luid = adapter1
+                        .GetDesc1()
+                        .map(|d| d.AdapterLuid)
+                        .unwrap_or_default();
+                    if new_luid.LowPart == self.adapter_luid.LowPart
+                        && new_luid.HighPart == self.adapter_luid.HighPart
+                    {
+                        self.dupl = None;
+                        let new_dupl = {
+                            let _lock = D3d11LockGuard::acquire(&self.device);
+                            output1.DuplicateOutput(&self.device)
+                        };
+                        if let Ok(dupl) = new_dupl {
+                            self.monitor_index = target_monitor_index;
+                            self.bound_name = new_bound_name;
+                            self.bound_missing_since = None;
+                            self.has_captured_initial = false;
+                            self.consecutive_reacquires = 0;
+                            self.install_reacquired_dupl(output1, dupl);
+                            let (_, init_pos) = query_global_win32_cursor_info();
+                            self.cursor_vis
+                                .reset_for_output_change(init_pos, Instant::now());
+                            self.force_hcursor_refresh = true;
+                            tracing::info!(
+                                "DXGI switched output in-place on existing D3D11Device ({}x{}, zero encoder teardown)",
+                                self.width,
+                                self.height
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        *self = Self::new_bound(target_monitor_index, new_bound_name)?;
+        Ok(())
     }
 
     fn new_bound(target_monitor_index: u32, bound_name: Option<String>) -> anyhow::Result<Self> {
@@ -773,7 +839,7 @@ impl DxgiCapturer {
             // single 16 ms VBlank wait so static desktops never stay stuck at 0 FPS on connect/reconnect.
             let effective_timeout = if (!self.has_captured_initial || self.needs_static_refresh)
                 && timeout_ms == 0
-                && self.dupl_opened_at.elapsed() >= Duration::from_millis(50)
+                && self.dupl_opened_at.elapsed() >= Duration::from_millis(20)
             {
                 16
             } else {
@@ -981,7 +1047,7 @@ impl DxgiCapturer {
             // frame 0) on initial open AND after any `0x887A0026` reacquire (`reacquire_generation > 0`
             // previously disabled `allow_initial_static` forever if `ACCESS_LOST` fired within 80 ms!).
             let allow_static_refresh = (!self.has_captured_initial || self.needs_static_refresh)
-                && self.dupl_opened_at.elapsed() >= Duration::from_millis(50);
+                && self.dupl_opened_at.elapsed() >= Duration::from_millis(20);
             let frame = if frame_info.LastPresentTime != 0
                 || frame_info.AccumulatedFrames > 0
                 || allow_static_refresh
@@ -1297,16 +1363,47 @@ impl DxgiCapturer {
         let (real_h, rgba) = match shape_info.Type as i32 {
             t if t == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 => {
                 let mut out = vec![0u8; w * pos_h * 4];
+                let mut any_alpha = false;
+                let mut any_rgb = false;
                 for y in 0..pos_h {
                     for x in 0..w {
                         let s = y * pitch + x * 4;
                         let d = (y * w + x) * 4;
                         if s + 3 < self.pointer_buf.len() {
-                            out[d] = self.pointer_buf[s + 2];
-                            out[d + 1] = self.pointer_buf[s + 1];
-                            out[d + 2] = self.pointer_buf[s];
-                            out[d + 3] = self.pointer_buf[s + 3];
+                            let b = self.pointer_buf[s];
+                            let g = self.pointer_buf[s + 1];
+                            let r = self.pointer_buf[s + 2];
+                            let a = self.pointer_buf[s + 3];
+                            any_alpha |= a != 0;
+                            any_rgb |= (r | g | b) != 0;
+                            out[d] = r;
+                            out[d + 1] = g;
+                            out[d + 2] = b;
+                            out[d + 3] = a;
                         }
+                    }
+                }
+                if !any_alpha {
+                    // Legacy 32-bpp BGRX custom `.cur`/`.ani` cursors report `alpha == 0` on every
+                    // pixel in DXGI `COLOR` mode while keeping transparency in Win32 `hbmMask`.
+                    // Recover the exact alpha/mask via Win32 `HCURSOR` (or mark non-black RGB opaque)
+                    // so custom cursor themes never turn 100% transparent on the Viewer.
+                    let (_, _, g_hcur) = query_global_win32_cursor_full();
+                    if let Some(win32_shape) = extract_win32_hcursor_shape(g_hcur) {
+                        self.last_hotspot = (
+                            i32::from(win32_shape.hotspot_x),
+                            i32::from(win32_shape.hotspot_y),
+                        );
+                        return Some(win32_shape);
+                    }
+                    if any_rgb {
+                        for px in out.chunks_exact_mut(4) {
+                            if (px[0] | px[1] | px[2]) != 0 {
+                                px[3] = 255;
+                            }
+                        }
+                    } else {
+                        return None;
                     }
                 }
                 (pos_h, out)
@@ -1384,6 +1481,9 @@ impl DxgiCapturer {
             _ => return None,
         };
 
+        if !has_visible_rgba_pixels(&rgba) {
+            return None;
+        }
         let shape_hash = compute_cursor_shape_hash(
             w as u16,
             real_h as u16,
@@ -1608,7 +1708,7 @@ unsafe fn read_hbitmap_top_down_bgra(
     }
     let w = bm.bmWidth;
     let h = bm.bmHeight.abs();
-    if w <= 0 || h <= 0 || w > 256 || h > 512 {
+    if w <= 0 || h <= 0 || w > 512 || h > 1024 {
         return None;
     }
     let (wu, hu) = (w as usize, h as usize);
@@ -1641,7 +1741,193 @@ unsafe fn read_hbitmap_top_down_bgra(
     Some((wu, hu, buf))
 }
 
-/// Extracts `CursorShapeData` directly from a live Win32 `HCURSOR` handle via `GetIconInfo` + `GetDIBits`.
+/// Fallback Win32 `DrawIconEx(..., DI_NORMAL)` dual-pass (black + white background) cursor
+/// extractor for animated `.ani` custom cursors and custom themes where `GetIconInfo` fails or
+/// returns empty/zero-alpha planes.
+fn extract_hcursor_via_draw_icon_ex(
+    h_cursor: isize,
+    preferred_dims: Option<(usize, usize)>,
+    hotspot: (u16, u16),
+) -> Option<CursorShapeData> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct RawBitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDC(h_wnd: isize) -> isize;
+        fn ReleaseDC(h_wnd: isize, h_dc: isize) -> i32;
+        fn DrawIconEx(
+            hdc: isize,
+            x_left: i32,
+            y_top: i32,
+            h_icon: isize,
+            cx_width: i32,
+            cy_width: i32,
+            istep_if_ani_cur: u32,
+            hbr_flicker_free_draw: isize,
+            di_flags: u32,
+        ) -> i32;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: isize) -> isize;
+        fn DeleteDC(hdc: isize) -> i32;
+        fn CreateDIBSection(
+            hdc: isize,
+            pbmi: *const c_void,
+            usage: u32,
+            ppv_bits: *mut *mut u8,
+            h_section: isize,
+            offset: u32,
+        ) -> isize;
+        fn SelectObject(hdc: isize, h: isize) -> isize;
+        fn DeleteObject(ho: isize) -> i32;
+    }
+
+    const DI_NORMAL: u32 = 0x0003;
+    const SM_CXCURSOR: i32 = 13;
+    const SM_CYCURSOR: i32 = 14;
+    const DIB_RGB_COLORS_RAW: u32 = 0;
+
+    if h_cursor == 0 {
+        return None;
+    }
+
+    unsafe {
+        let (w, h) = match preferred_dims {
+            Some((pw, ph)) if pw > 0 && ph > 0 => (pw.clamp(16, 128), ph.clamp(16, 128)),
+            _ => {
+                let sw = GetSystemMetrics(SM_CXCURSOR).clamp(32, 128) as usize;
+                let sh = GetSystemMetrics(SM_CYCURSOR).clamp(32, 128) as usize;
+                (sw, sh)
+            }
+        };
+
+        let screen_dc = GetDC(0);
+        if screen_dc == 0 {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc == 0 {
+            let _ = ReleaseDC(0, screen_dc);
+            return None;
+        }
+
+        let bmi = RawBitmapInfoHeader {
+            bi_size: std::mem::size_of::<RawBitmapInfoHeader>() as u32,
+            bi_width: w as i32,
+            bi_height: -(h as i32), // top-down
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0, // BI_RGB
+            bi_size_image: (w * h * 4) as u32,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        };
+
+        let mut bits_ptr: *mut u8 = std::ptr::null_mut();
+        let dib = CreateDIBSection(
+            mem_dc,
+            (&bmi as *const RawBitmapInfoHeader).cast::<c_void>(),
+            DIB_RGB_COLORS_RAW,
+            &mut bits_ptr,
+            0,
+            0,
+        );
+        if dib == 0 || bits_ptr.is_null() {
+            if dib != 0 {
+                let _ = DeleteObject(dib);
+            }
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(0, screen_dc);
+            return None;
+        }
+
+        let old_bm = SelectObject(mem_dc, dib);
+        let byte_len = w * h * 4;
+        let dib_slice = std::slice::from_raw_parts_mut(bits_ptr, byte_len);
+
+        // Pass 1: draw onto opaque black
+        for px in dib_slice.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0, 0, 0, 255]);
+        }
+        let ok_black = DrawIconEx(
+            mem_dc,
+            0,
+            0,
+            h_cursor,
+            w as i32,
+            h as i32,
+            0,
+            0,
+            DI_NORMAL,
+        ) != 0;
+        let bgra_black = dib_slice.to_vec();
+
+        // Pass 2: draw onto opaque white
+        for px in dib_slice.chunks_exact_mut(4) {
+            px.copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let ok_white = ok_black
+            && DrawIconEx(
+                mem_dc,
+                0,
+                0,
+                h_cursor,
+                w as i32,
+                h as i32,
+                0,
+                0,
+                DI_NORMAL,
+            ) != 0;
+        let bgra_white = dib_slice.to_vec();
+
+        if old_bm != 0 {
+            let _ = SelectObject(mem_dc, old_bm);
+        }
+        let _ = DeleteObject(dib);
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(0, screen_dc);
+
+        if !ok_white {
+            return None;
+        }
+
+        let rgba = recover_rgba_from_black_white_dibs(w, h, &bgra_black, &bgra_white)?;
+        let hx = hotspot.0.min((w.saturating_sub(1)) as u16);
+        let hy = hotspot.1.min((h.saturating_sub(1)) as u16);
+        let shape_hash = compute_cursor_shape_hash(w as u16, h as u16, hx, hy, &rgba);
+        Some(CursorShapeData {
+            shape_hash,
+            hotspot_x: hx,
+            hotspot_y: hy,
+            width: w as u16,
+            height: h as u16,
+            rgba_pixels: rgba,
+        })
+    }
+}
+
+/// Extracts `CursorShapeData` directly from a live Win32 `HCURSOR` handle via `GetIconInfo` +
+/// `GetDIBits`, falling back to dual-pass `DrawIconEx` for animated `.ani` or custom cursors.
 fn extract_win32_hcursor_shape(h_cursor: isize) -> Option<CursorShapeData> {
     use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, HICON, ICONINFO};
 
@@ -1650,7 +1936,9 @@ fn extract_win32_hcursor_shape(h_cursor: isize) -> Option<CursorShapeData> {
     }
     unsafe {
         let mut ii = ICONINFO::default();
-        GetIconInfo(HICON(h_cursor as *mut std::ffi::c_void), &mut ii).ok()?;
+        if GetIconInfo(HICON(h_cursor as *mut std::ffi::c_void), &mut ii).is_err() {
+            return extract_hcursor_via_draw_icon_ex(h_cursor, None, (0, 0));
+        }
         let _mask_guard = GdiBitmapGuard(ii.hbmMask);
         let _color_guard = GdiBitmapGuard(ii.hbmColor);
 
@@ -1668,18 +1956,37 @@ fn extract_win32_hcursor_shape(h_cursor: isize) -> Option<CursorShapeData> {
             .as_ref()
             .map(|(cw, ch, cbuf)| (*cw, *ch, cbuf.as_slice()));
 
-        let (real_w, real_h, rgba) =
-            decode_win32_icon_planes_to_rgba(mw, mh, &mask_bgra, color_ref)?;
-        let hx = (ii.xHotspot as usize).min(real_w.saturating_sub(1)) as u16;
-        let hy = (ii.yHotspot as usize).min(real_h.saturating_sub(1)) as u16;
-        let shape_hash = compute_cursor_shape_hash(real_w as u16, real_h as u16, hx, hy, &rgba);
-        Some(CursorShapeData {
-            shape_hash,
-            hotspot_x: hx,
-            hotspot_y: hy,
-            width: real_w as u16,
-            height: real_h as u16,
-            rgba_pixels: rgba,
-        })
+        if let Some((real_w, real_h, rgba)) =
+            decode_win32_icon_planes_to_rgba(mw, mh, &mask_bgra, color_ref)
+        {
+            if has_visible_rgba_pixels(&rgba) {
+                let hx = (ii.xHotspot as usize).min(real_w.saturating_sub(1)) as u16;
+                let hy = (ii.yHotspot as usize).min(real_h.saturating_sub(1)) as u16;
+                let shape_hash =
+                    compute_cursor_shape_hash(real_w as u16, real_h as u16, hx, hy, &rgba);
+                return Some(CursorShapeData {
+                    shape_hash,
+                    hotspot_x: hx,
+                    hotspot_y: hy,
+                    width: real_w as u16,
+                    height: real_h as u16,
+                    rgba_pixels: rgba,
+                });
+            }
+        }
+
+        let pref_dims = color_tuple.map(|(cw, ch, _)| (cw, ch)).or_else(|| {
+            if mw > 0 && mh >= 2 {
+                let eff_h = if mh == mw.saturating_mul(2) { mh / 2 } else { mh };
+                Some((mw, eff_h))
+            } else {
+                None
+            }
+        });
+        let hotspot = (
+            ii.xHotspot.min(u32::from(u16::MAX)) as u16,
+            ii.yHotspot.min(u32::from(u16::MAX)) as u16,
+        );
+        extract_hcursor_via_draw_icon_ex(h_cursor, pref_dims, hotspot)
     }
 }

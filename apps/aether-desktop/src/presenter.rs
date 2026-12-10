@@ -9,8 +9,9 @@ use aether_media::{
 use aether_net::{HostSession, IncomingDatagram, ViewerSession};
 use aether_proto::{
     normalize_cursor_coord, ControlMessage, CursorPosDatagram, InputEvent, InputOrderer,
-    SequencedInputFrame, CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC,
-    CAP_CODEC_NEGOTIATION, CAP_FILE_TRANSFER, CAP_INPUT_CONTROL, CURSOR_SHAPE_CACHE_CAPACITY,
+    ReceiverFeedbackDatagram, SequencedInputFrame, CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA,
+    CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION, CAP_FILE_TRANSFER, CAP_INPUT_CONTROL,
+    CURSOR_SHAPE_CACHE_CAPACITY,
 };
 use parking_lot::{Condvar, Mutex};
 use std::{
@@ -29,11 +30,12 @@ use std::{
 /// Standing-queue drain: when a frame's send->ACK time exceeds its 30 s floor by more than
 /// DRAIN_ENTER_US, stop sending new frames until the frames already in flight are acknowledged
 /// (the queue is then empty), and resume once the excess is below DRAIN_EXIT_US.
-const DRAIN_ENTER_US: u32 = 120_000;
-const DRAIN_EXIT_US: u32 = 40_000;
+const DRAIN_ENTER_US: u32 = 75_000;
+const DRAIN_EXIT_US: u32 = 25_000;
 /// Host-measured ACK delay above this counts as congestion even if the viewer-side delay estimate
-/// missed it. High on purpose: 4K keyframe serialization and decode jitter stay well below it.
-const HOST_QUEUE_BACKSTOP_US: u32 = 95_000;
+/// missed it. High enough to absorb 4K frame serialization jitter while catching relay bufferbloat
+/// early before latency snowballs into a timeout disconnect.
+const HOST_QUEUE_BACKSTOP_US: u32 = 35_000;
 /// Stall recovery is derived from the measured send->ACK round trip (3x, clamped 60..400ms) so
 /// low-RTT links recover in ~60ms instead of waiting a fixed 800ms.
 /// Disabled (0): AMF/NVENC ULL hardware encoders have zero reorder delay, so firing synthetic
@@ -359,6 +361,9 @@ pub async fn serve_authenticated_peer(
     let allocated_udp_session: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
     let (input_frame_tx, input_frame_rx) =
         std::sync::mpsc::channel::<(SequencedInputFrame, bool)>();
+    let (fb_dgram_tx, mut fb_dgram_rx) =
+        tokio::sync::mpsc::unbounded_channel::<ReceiverFeedbackDatagram>();
+    let tx_delivery = Arc::new(Mutex::new(DeliveryRate::new(Duration::from_millis(600))));
     let input_enabled = (granted_caps & CAP_INPUT_CONTROL) != 0;
 
     // Self-healing raw UDP relay fast-path supervisor (`aether-relay:3478/udp`, eBPF/XDP):
@@ -374,6 +379,7 @@ pub async fn serve_authenticated_peer(
         let fp_slot = udp_fastpath.clone();
         let alloc_slot = allocated_udp_session.clone();
         let fp_input_tx = input_frame_tx.clone();
+        let fp_fb_tx = fb_dgram_tx.clone();
         let fp_nack_cache = retransmit_cache.clone();
         let stop_fp = Arc::new(AtomicBool::new(false));
         let stop_fp_task = stop_fp.clone();
@@ -495,6 +501,7 @@ pub async fn serve_authenticated_peer(
                 let fp_rx = fp.clone();
                 let stop_rx = stop_fp_task.clone();
                 let rx_input_tx = fp_input_tx.clone();
+                let rx_fb_tx = fp_fb_tx.clone();
                 let rx_nack_cache = fp_nack_cache.clone();
                 let rx_conn = conn_fp.clone();
                 let rx_task = tokio::spawn(async move {
@@ -515,6 +522,9 @@ pub async fn serve_authenticated_peer(
                                         let _ = rx_conn.send_datagram(shard);
                                     }
                                 }
+                            }
+                            Ok(IncomingDatagram::ReceiverFeedback(fb)) => {
+                                let _ = rx_fb_tx.send(fb);
                             }
                             _ => {}
                         }
@@ -733,6 +743,8 @@ pub async fn serve_authenticated_peer(
     // skips feeding app-limited idle VBR rates into `AbrController`.
     let link_saturated_hint = Arc::new(AtomicBool::new(false));
     let saturated_ctrl = link_saturated_hint.clone();
+    let tx_delivery_ctrl = tx_delivery.clone();
+    let wake_ctrl = capture_wake.clone();
     let mut ctrl_rx = session.ctrl_rx;
     let ctrl_task = tokio::spawn(async move {
         let mut abr = AbrController::new(15_000, 30);
@@ -742,9 +754,36 @@ pub async fn serve_authenticated_peer(
         let mut ack_rtt_floor = WindowedMin::new(Duration::from_secs(30), Duration::from_millis(500));
         let mut delivery = DeliveryRate::new(Duration::from_millis(600));
         let mut last_abr_sample_at: Option<Instant> = None;
+        let mut highest_processed_fb_seq: u32 = 0;
+        let mut fb_dgram_open = true;
         while !stop_ctrl.load(Ordering::Relaxed) {
-            let Ok(msg) = HostSession::recv_control(&mut ctrl_rx).await else {
-                break;
+            let msg = tokio::select! {
+                res = HostSession::recv_control(&mut ctrl_rx) => {
+                    match res {
+                        Ok(m) => m,
+                        Err(_) => break,
+                    }
+                }
+                maybe_fb = fb_dgram_rx.recv(), if fb_dgram_open => {
+                    let Some(mut fb) = maybe_fb else {
+                        fb_dgram_open = false;
+                        continue;
+                    };
+                    while let Ok(more) = fb_dgram_rx.try_recv() {
+                        if more.highest_frame_seq >= fb.highest_frame_seq {
+                            fb.highest_frame_seq = more.highest_frame_seq;
+                            fb.queuing_delay_us = more.queuing_delay_us;
+                        }
+                        fb.loss_rate_permille = fb.loss_rate_permille.max(more.loss_rate_permille);
+                        fb.request_keyframe |= more.request_keyframe;
+                    }
+                    ControlMessage::ReceiverFeedback {
+                        highest_frame_seq: fb.highest_frame_seq,
+                        loss_rate_permille: fb.loss_rate_permille,
+                        queuing_delay_us: fb.queuing_delay_us,
+                        request_keyframe: fb.request_keyframe,
+                    }
+                }
             };
             match msg {
                 ControlMessage::ReceiverFeedback {
@@ -753,6 +792,10 @@ pub async fn serve_authenticated_peer(
                     queuing_delay_us,
                     request_keyframe,
                 } => {
+                    if highest_frame_seq < highest_processed_fb_seq && !request_keyframe {
+                        continue;
+                    }
+                    highest_processed_fb_seq = highest_processed_fb_seq.max(highest_frame_seq);
                     let (measured_rtt_us, all_frames_acked) = {
                         let mut times = sent_times_ctrl.lock();
                         let mut rtt = 0u32;
@@ -770,8 +813,9 @@ pub async fn serve_authenticated_peer(
                         }
                         (rtt, times.is_empty())
                     };
-                    // Prefer unblocked QUIC path RTT & Direct/Relay flag so fixed propagation or relay
-                    // latency drives path-aware auto-negotiation rather than false congestion backoff.
+                    // Prefer unblocked QUIC path RTT on direct/L5 links, and real `3478/udp`
+                    // send->ACK RTT when `L4-XDP` carries the video stream (never mask XDP queue
+                    // inflation behind an idle `:3340/tcp` QUIC socket!).
                     let path_stats = aether_net::active_path_stats(&conn_ctrl);
                     let fast_direct = aether_net::is_fast_direct_path(path_stats.as_ref());
                     let xdp_active = !fast_direct
@@ -784,11 +828,7 @@ pub async fn serve_authenticated_peer(
                         .map(|s| s.rtt.as_micros() as u32)
                         .unwrap_or(0);
                     let transport_rtt_us = if xdp_active && measured_rtt_us > 0 {
-                        if quic_rtt_us > 0 {
-                            quic_rtt_us.min(measured_rtt_us)
-                        } else {
-                            measured_rtt_us
-                        }
+                        measured_rtt_us
                     } else if quic_rtt_us > 0 {
                         quic_rtt_us
                     } else {
@@ -847,18 +887,21 @@ pub async fn serve_authenticated_peer(
                     } else {
                         (0, 0)
                     };
-                    // Measured link capacity: only feed ABR when the sender was genuinely pushing
-                    // traffic or hitting real queue congestion; idle VBR frames (1-5 Mbps while
-                    // reading static text) or normal relay RTT in-flight counts must not poison `measured_cap`.
+                    // Feed actual sender-transmitted video rate into `abr.note_sent_rate` and
+                    // receiver-ACKed delivery rate into `abr.note_delivery_rate` whenever the path
+                    // is loaded or congested so ABR discovers true ECS/ISP bandwidth caps fast.
+                    let now_rate = Instant::now();
                     let path_loaded = had_backlog || saturated_ctrl.swap(false, Ordering::Relaxed);
-                    let observed_kbps = delivery.kbps(Instant::now());
-                    // Always update observed send rate (0 when idle / <3 frames in 600 ms) so
-                    // `idle_frozen` stays active above 15 Mbps (preventing blind LAN ramp to
-                    // 1000 Mbps) while still allowing automatic recovery below 15 Mbps.
-                    abr.note_sent_rate(observed_kbps.unwrap_or(0));
+                    let sent_kbps = tx_delivery_ctrl.lock().kbps(now_rate).unwrap_or(0);
+                    let observed_kbps = delivery.kbps(now_rate);
+                    abr.note_sent_rate(sent_kbps);
                     if let Some(kbps) = observed_kbps {
                         let target_now = cfg_ctrl.lock().decision.target_bitrate_kbps;
-                        if path_loaded && kbps >= (target_now * 75 / 100) {
+                        let congested_now = path_loaded
+                            || queuing_delay_us > 15_000
+                            || ack_queue_us > 25_000
+                            || loss_rate_permille >= 15;
+                        if congested_now || kbps >= (target_now * 75 / 100) {
                             abr.note_delivery_rate(kbps);
                         }
                     }
@@ -1048,6 +1091,7 @@ pub async fn serve_authenticated_peer(
                 }
                 ControlMessage::SwitchMonitor { monitor_index } => {
                     cfg_ctrl.lock().switch_monitor = Some(monitor_index);
+                    wake_ctrl.notify();
                 }
                 ControlMessage::StreamViewport {
                     max_width,
@@ -1061,14 +1105,8 @@ pub async fn serve_authenticated_peer(
                         g.min_locked_tier
                     );
                     g.max_output = (eff_w, eff_h);
-                    // Preserve virtual display desktop geometry when OpenH264 1080p stream clamp is active.
-                    if !g.min_locked_tier.clamps_to_1080p()
-                        && max_width < 65_535
-                        && max_height < 65_535
-                    {
-                        let hz = u32::from(g.decision.max_fps).max(60);
-                        g.pending_vdd_mode = Some(VddResolution::clamped(cw, ch, hz));
-                    }
+                    drop(g);
+                    wake_ctrl.notify();
                 }
                 ControlMessage::SetVirtualDisplayMode {
                     width,
@@ -1081,6 +1119,7 @@ pub async fn serve_authenticated_peer(
                         "viewer requested virtual display mode {width}x{height}@{refresh_hz}Hz -> {mode}"
                     );
                     cfg_ctrl.lock().pending_vdd_mode = Some(mode);
+                    wake_ctrl.notify();
                 }
                 ControlMessage::SetVirtualDisplayEnabled {
                     enabled,
@@ -1102,10 +1141,13 @@ pub async fn serve_authenticated_peer(
                         );
                     }
                     g.pending_vdd_toggle = Some((enabled, mode));
+                    drop(g);
+                    wake_ctrl.notify();
                 }
                 ControlMessage::SetVirtualDisplayDpi { dpi_percent } => {
                     tracing::info!("viewer requested virtual display DPI {dpi_percent}%");
                     cfg_ctrl.lock().pending_vdd_dpi = Some(dpi_percent);
+                    wake_ctrl.notify();
                 }
                 ControlMessage::ClipboardText { text } => {
                     if let Some(bridge) = &clipboard {
@@ -1131,6 +1173,7 @@ pub async fn serve_authenticated_peer(
                 }
                 ControlMessage::RequestCursorShape => {
                     force_cursor_ctrl.store(true, Ordering::Relaxed);
+                    wake_ctrl.notify();
                 }
                 ControlMessage::Disconnect { .. } => break,
                 _ => {}
@@ -1187,6 +1230,7 @@ pub async fn serve_authenticated_peer(
 
     let conn_urgent = conn.clone();
     let urgent_frame_tx = input_frame_tx;
+    let dgram_fb_tx = fb_dgram_tx;
     let nack_cache_rx = retransmit_cache.clone();
     let udp_fp_nack = udp_fastpath.clone();
     let input_dgram_task = tokio::spawn(async move {
@@ -1221,6 +1265,9 @@ pub async fn serve_authenticated_peer(
                             }
                         }
                     }
+                }
+                Ok(IncomingDatagram::ReceiverFeedback(fb)) => {
+                    let _ = dgram_fb_tx.send(fb);
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -2000,9 +2047,9 @@ pub async fn serve_authenticated_peer(
             // while NEVER dropping final resting frames because capture resumes immediately as soon
             // as `slot_producer` is consumed!
             if slot_producer.is_occupied()
-                && last_pixel_store_at.elapsed() < Duration::from_millis(8)
+                && last_pixel_store_at.elapsed() < Duration::from_millis(4)
             {
-                std::thread::sleep(Duration::from_millis(2));
+                wake_cap.wait_timeout(Duration::from_millis(1));
                 continue;
             }
 
@@ -2177,6 +2224,7 @@ pub async fn serve_authenticated_peer(
     let stop_enc = stop_flag.clone();
     let sender_backlog = sender_backlogged.clone();
     let saturated_enc = link_saturated_hint;
+    let tx_delivery_enc = tx_delivery;
     let ctrl_tx_fallback = ctrl_tx.clone();
     let sent_times_enc = frame_sent_times.clone();
     let conn_enc = conn.clone();
@@ -2322,14 +2370,14 @@ pub async fn serve_authenticated_peer(
                 hud_target_kbps.store(effective_target_kbps, Ordering::Relaxed);
                 hud_queue_ms.store(state_snap.ack_queue_us / 1000, Ordering::Relaxed);
 
-                // Schmitt-trigger 3-step hardware FPS governor (`60 <-> 45 <-> 30`) with wide
-                // hysteresis deadbands (`16.5..25.5 ms`, `24.5..35.0 ms`) and 1.5 s recovery dwell
-                // so `effective_fps` never oscillates (`30 <-> 45 fps` every 50 ms).
+                // Schmitt-trigger 3-step hardware FPS governor (`60 <-> 45 <-> 30`) with relaxed
+                // 4K encode thresholds and 1.0 s recovery dwell so smooth 4K 60 FPS motion never
+                // gets stuck at 30/45 FPS after a brief display-switch spike.
                 let step_elapsed = last_hw_fps_step_at.elapsed();
-                let slow_45_enter_us = if active_enc_w >= 3200 { 24_500 } else { 26_500 };
+                let slow_45_enter_us = 26_000;
                 match hw_fps_cap {
                     60 => {
-                        if encode_latency_ewma_us > 35_000
+                        if encode_latency_ewma_us > 36_000
                             && step_elapsed >= Duration::from_millis(400)
                         {
                             hw_fps_cap = 30;
@@ -2342,14 +2390,14 @@ pub async fn serve_authenticated_peer(
                         }
                     }
                     45 => {
-                        if encode_latency_ewma_us > 35_000
+                        if encode_latency_ewma_us > 36_000
                             && step_elapsed >= Duration::from_millis(400)
                         {
                             hw_fps_cap = 30;
                             last_hw_fps_step_at = Instant::now();
                         } else if encode_latency_ewma_us > 0
-                            && encode_latency_ewma_us < 16_500
-                            && step_elapsed >= Duration::from_millis(1_500)
+                            && encode_latency_ewma_us < 18_500
+                            && step_elapsed >= Duration::from_millis(1_000)
                         {
                             hw_fps_cap = 60;
                             last_hw_fps_step_at = Instant::now();
@@ -2357,8 +2405,8 @@ pub async fn serve_authenticated_peer(
                     }
                     _ => {
                         if encode_latency_ewma_us > 0
-                            && encode_latency_ewma_us < 24_500
-                            && step_elapsed >= Duration::from_millis(1_500)
+                            && encode_latency_ewma_us < 26_500
+                            && step_elapsed >= Duration::from_millis(1_000)
                         {
                             hw_fps_cap = 45;
                             last_hw_fps_step_at = Instant::now();
@@ -2435,13 +2483,19 @@ pub async fn serve_authenticated_peer(
                 }
                 let tier_cap = state_snap.active_tier.max_inflight_frames();
                 let max_in_flight = if draining {
-                    // Never collapse a >=35ms WAN/Relay link into `max_in_flight = 1` stop-and-wait
-                    // (~7 FPS on a 130ms ACK loop); keeping 2 frames in flight drains standing
-                    // queue smoothly within ~1 RTT while maintaining responsive interactive motion.
-                    if ack_rtt_us >= 35_000 { 2 } else { 1 }
+                    // Never collapse a >=35ms WAN/Relay link into stop-and-wait (~7 FPS); keeping
+                    // 2-3 frames in flight drains standing queue smoothly within ~1 RTT while
+                    // preserving fluid interactive pointer feedback on 4K displays.
+                    if ack_rtt_us >= 35_000 && effective_fps >= 45 {
+                        3
+                    } else if ack_rtt_us >= 25_000 {
+                        2
+                    } else {
+                        1
+                    }
                 } else {
-                    ((f32::from(effective_fps.max(15)) * rtt_secs).ceil() as u32 + 1)
-                        .clamp(3, tier_cap.min(6))
+                    ((f32::from(effective_fps.max(15)) * rtt_secs).ceil() as u32 + 2)
+                        .clamp(4, tier_cap.min(8))
                 };
                 // ACKs of in-flight frames legitimately take as long as the queue is deep, so the
                 // stall timeout grows with it; otherwise a deep queue would be mistaken for a dead
@@ -2584,6 +2638,11 @@ pub async fn serve_authenticated_peer(
                 let want_hevc = state_snap.hevc && !state_snap.force_openh264;
                 let output_size_changed = applied_max_output != (0, 0)
                     && state_snap.max_output != applied_max_output;
+                if epoch_switched || output_size_changed {
+                    encode_latency_ewma_us = 0;
+                    hw_fps_cap = 60;
+                    draining = false;
+                }
                 let codec_switch_pending = want_hevc != applied_hevc
                     || state_snap.force_openh264 != applied_force_openh264
                     || output_size_changed;
@@ -3058,8 +3117,10 @@ pub async fn serve_authenticated_peer(
                     let pace_params =
                         if encoded.is_keyframe && !low_rtt_direct && datagrams.len() > 16 {
                             Some((8usize, Duration::from_millis(90)))
-                        } else if !low_rtt_direct && datagrams.len() > 36 {
-                            Some((12usize, Duration::from_millis(5)))
+                        } else if !low_rtt_direct && datagrams.len() > 16 {
+                            let max_p_pace = (min_interval * 3 / 4)
+                                .clamp(Duration::from_millis(4), Duration::from_millis(16));
+                            Some((8usize, max_p_pace))
                         } else if low_rtt_direct && datagrams.len() > 36 {
                             Some((16usize, Duration::from_millis(3)))
                         } else {
@@ -3093,7 +3154,7 @@ pub async fn serve_authenticated_peer(
                                 (bitrate_bps.saturating_mul(5) / 4).max(3_000_000)
                             }
                         } else {
-                            (bitrate_bps.saturating_mul(3) / 2).max(1_500_000)
+                            (bitrate_bps.saturating_mul(5) / 4).max(2_000_000)
                         };
                         let raw_udp_floor = if active_udp_fp.is_some() {
                             let chunks_est = datagrams.len().div_ceil(chunk_size) as u64;
@@ -3150,11 +3211,13 @@ pub async fn serve_authenticated_peer(
                     // Record transmit timestamp AFTER the last shard leaves the sender so deliberate
                     // IDR burst pacing never inflates `measured_rtt_us` / `ack_queue_us` / `draining`.
                     last_frame_sent = Instant::now();
+                    let payload_bytes = encoded.payload.len() as u32;
+                    tx_delivery_enc.lock().on_acked(last_frame_sent, payload_bytes);
                     let mut times = sent_times_enc.lock();
                     if times.len() >= 64 {
                         times.pop_front();
                     }
-                    times.push_back((seq, last_frame_sent, encoded.payload.len() as u32));
+                    times.push_back((seq, last_frame_sent, payload_bytes));
                 }
                 if frame_dropped {
                     local_drop_count += 1;

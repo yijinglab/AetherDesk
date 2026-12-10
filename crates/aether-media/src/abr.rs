@@ -674,8 +674,11 @@ impl AbrController {
             }
         } else if clean_link && can_ramp && !idle_frozen {
             // Ramp faster while far below the path ceiling so a fresh session reaches full quality
-            // in ~3-4s instead of ~15s, then slow down near the ceiling to avoid overshoot.
-            let factor = if self.current_bitrate_kbps.saturating_mul(2) < effective_max_bitrate {
+            // in ~3-4s instead of ~15s, then slow down near the ceiling (and above 15 Mbps on
+            // relay links) to avoid overshooting cloud/ISP token-bucket policers.
+            let factor = if !is_direct && self.current_bitrate_kbps >= RELAY_START_KBPS {
+                1.12
+            } else if self.current_bitrate_kbps.saturating_mul(2) < effective_max_bitrate {
                 1.30
             } else {
                 1.10

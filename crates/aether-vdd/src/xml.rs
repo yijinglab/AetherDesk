@@ -9,14 +9,32 @@ use std::path::{Path, PathBuf};
 /// Default location of Virtual-Display-Driver's XML configuration file on Windows.
 pub const DEFAULT_VDD_SETTINGS_PATH: &str = r"C:\VirtualDisplayDriver\vdd_settings.xml";
 
-/// Resolves the active `vdd_settings.xml` path (honoring `AETHER_VDD_SETTINGS_PATH` if set).
+/// Alternative locations used by modern `Virtual-Display-Driver` (`MttVDD`) and `IddSampleDriver`
+/// installers on Windows when `C:\VirtualDisplayDriver\vdd_settings.xml` does not exist yet.
+const ALT_VDD_SETTINGS_PATHS: &[&str] = &[
+    r"C:\Program Files\Virtual Display Driver\vdd_settings.xml",
+    r"C:\IddSampleDriver\vdd_settings.xml",
+];
+
+/// Resolves the active `vdd_settings.xml` path (honoring `AETHER_VDD_SETTINGS_PATH` if set, and
+/// automatically detecting existing modern `Program Files\Virtual Display Driver` installs).
 pub fn settings_path() -> PathBuf {
     if let Some(custom) = std::env::var_os("AETHER_VDD_SETTINGS_PATH") {
         if !custom.is_empty() {
             return PathBuf::from(custom);
         }
     }
-    PathBuf::from(DEFAULT_VDD_SETTINGS_PATH)
+    let default = PathBuf::from(DEFAULT_VDD_SETTINGS_PATH);
+    if default.exists() {
+        return default;
+    }
+    for candidate in ALT_VDD_SETTINGS_PATHS {
+        let path = PathBuf::from(candidate);
+        if path.exists() {
+            return path;
+        }
+    }
+    default
 }
 
 /// Parses `<monitors>...<count>N</count>...</monitors>` from `vdd_settings.xml`.

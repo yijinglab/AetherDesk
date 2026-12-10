@@ -21,7 +21,9 @@ pub const PACKET_TYPE_CURSOR_POS: u8 = 0x02;
 pub const PACKET_TYPE_AUDIO: u8 = 0x03;
 pub const PACKET_TYPE_URGENT_INPUT: u8 = 0x04;
 pub const PACKET_TYPE_VIDEO_NACK: u8 = 0x05;
+pub const PACKET_TYPE_RECEIVER_FEEDBACK: u8 = 0x06;
 pub const MAX_VIDEO_NACK_SHARDS: usize = 16;
+pub const RECEIVER_FEEDBACK_DATAGRAM_LEN: usize = 12;
 
 /// Video shard header bitflags.
 pub const FLAG_KEYFRAME: u8 = 0b0000_0001;
@@ -182,6 +184,52 @@ impl VideoNackDatagram {
         Ok(Self {
             frame_seq,
             missing_shards,
+        })
+    }
+}
+
+/// Out-of-band 12-byte credit-window & ABR receiver feedback datagram (`PACKET_TYPE_RECEIVER_FEEDBACK`),
+/// routed over `3478/udp` XDP fast-path or QUIC UDP datagrams so per-frame credit ACKs never suffer
+/// head-of-line blocking behind TCP `:3340` WebSocket relay traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiverFeedbackDatagram {
+    pub highest_frame_seq: u32,
+    pub loss_rate_permille: u16,
+    pub queuing_delay_us: u32,
+    pub request_keyframe: bool,
+}
+
+impl ReceiverFeedbackDatagram {
+    pub fn to_bytes(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(RECEIVER_FEEDBACK_DATAGRAM_LEN);
+        buf.put_u8(PACKET_TYPE_RECEIVER_FEEDBACK);
+        buf.put_u8(u8::from(self.request_keyframe));
+        buf.put_u16(self.loss_rate_permille);
+        buf.put_u32(self.highest_frame_seq);
+        buf.put_u32(self.queuing_delay_us);
+        buf.freeze()
+    }
+
+    pub fn from_bytes(mut src: &[u8]) -> Result<Self, ProtoError> {
+        if src.len() < RECEIVER_FEEDBACK_DATAGRAM_LEN {
+            return Err(ProtoError::Truncated {
+                expected: RECEIVER_FEEDBACK_DATAGRAM_LEN,
+                actual: src.len(),
+            });
+        }
+        let tag = src.get_u8();
+        if tag != PACKET_TYPE_RECEIVER_FEEDBACK {
+            return Err(ProtoError::UnexpectedPacketType(tag));
+        }
+        let request_keyframe = src.get_u8() != 0;
+        let loss_rate_permille = src.get_u16();
+        let highest_frame_seq = src.get_u32();
+        let queuing_delay_us = src.get_u32();
+        Ok(Self {
+            highest_frame_seq,
+            loss_rate_permille,
+            queuing_delay_us,
+            request_keyframe,
         })
     }
 }
@@ -1482,6 +1530,31 @@ mod tests {
         assert_eq!(
             CursorPosDatagram::from_bytes(&hidden.to_bytes()).unwrap(),
             hidden
+        );
+    }
+
+    #[test]
+    fn test_receiver_feedback_datagram_roundtrip() {
+        let fb = ReceiverFeedbackDatagram {
+            highest_frame_seq: 123_456,
+            loss_rate_permille: 27,
+            queuing_delay_us: 18_450,
+            request_keyframe: true,
+        };
+        let encoded = fb.to_bytes();
+        assert_eq!(encoded.len(), RECEIVER_FEEDBACK_DATAGRAM_LEN);
+        assert_eq!(RECEIVER_FEEDBACK_DATAGRAM_LEN, 12);
+        assert_eq!(ReceiverFeedbackDatagram::from_bytes(&encoded).unwrap(), fb);
+
+        let normal = ReceiverFeedbackDatagram {
+            highest_frame_seq: 99,
+            loss_rate_permille: 0,
+            queuing_delay_us: 1_200,
+            request_keyframe: false,
+        };
+        assert_eq!(
+            ReceiverFeedbackDatagram::from_bytes(&normal.to_bytes()).unwrap(),
+            normal
         );
     }
 

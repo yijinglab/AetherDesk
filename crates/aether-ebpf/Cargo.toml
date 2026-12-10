@@ -1,6 +1,6 @@
 [package]
 name = "aether-ebpf"
-version = "0.2.101"
+version = "0.2.102"
 edition = "2021"
 license = "MIT"
 publish = false

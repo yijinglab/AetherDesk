@@ -228,7 +228,7 @@ impl DesktopCapturer {
     pub fn switch_monitor(&mut self, monitor_index: u32) -> anyhow::Result<()> {
         #[cfg(target_os = "windows")]
         {
-            self.inner = win_dxgi::DxgiCapturer::new(monitor_index)?;
+            self.inner.switch_monitor_in_place(monitor_index)?;
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -242,7 +242,7 @@ impl DesktopCapturer {
     pub fn switch_device(&mut self, device_name: &str) -> anyhow::Result<()> {
         #[cfg(target_os = "windows")]
         {
-            self.inner = win_dxgi::DxgiCapturer::open_device(device_name)?;
+            self.inner.switch_device_in_place(device_name)?;
         }
         #[cfg(not(target_os = "windows"))]
         {

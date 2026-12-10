@@ -136,6 +136,80 @@ pub fn decode_win32_icon_planes_to_rgba(
     Some((mask_w, half_h, out))
 }
 
+/// Returns `true` when `rgba` is a valid tightly packed RGBA8 buffer containing at least one
+/// visible pixel (`alpha >= 16`). Guards both Host capture and Viewer rendering against empty or
+/// broken 32-bit `BGRX` / animated `.ani` cursor bitmaps that would make the pointer invisible.
+pub fn has_visible_rgba_pixels(rgba: &[u8]) -> bool {
+    rgba.len() >= 4
+        && rgba.len() % 4 == 0
+        && rgba.chunks_exact(4).any(|px| px[3] >= 16)
+}
+
+/// Recovers straight `RGBA8` pixels (including smooth translucency and screen-inverting XOR pixels)
+/// from two 32-bpp BGRA DIB passes rendered via Win32 `DrawIconEx(..., DI_NORMAL)`:
+/// - `bgra_on_black`: rendered onto opaque black (`[0, 0, 0]`)
+/// - `bgra_on_white`: rendered onto opaque white (`[255, 255, 255]`)
+///
+/// Works reliably for animated `.ani` cursors, legacy masked `.cur` packs, and custom pointers
+/// where `GetIconInfo` returns empty or non-alpha planes.
+pub fn recover_rgba_from_black_white_dibs(
+    w: usize,
+    h: usize,
+    bgra_on_black: &[u8],
+    bgra_on_white: &[u8],
+) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let px_count = w.checked_mul(h)?;
+    let needed = px_count.checked_mul(4)?;
+    if bgra_on_black.len() < needed || bgra_on_white.len() < needed {
+        return None;
+    }
+
+    let mut out = vec![0u8; needed];
+    let mut invert = vec![false; px_count];
+    for i in 0..px_count {
+        let off = i * 4;
+        let (bb, gb, rb) = (bgra_on_black[off], bgra_on_black[off + 1], bgra_on_black[off + 2]);
+        let (bw, gw, rw) = (bgra_on_white[off], bgra_on_white[off + 1], bgra_on_white[off + 2]);
+
+        // Screen-inverting XOR pixel draws bright on black and dark on white (`C_black > C_white`).
+        if rb > rw.saturating_add(16) || gb > gw.saturating_add(16) || bb > bw.saturating_add(16) {
+            invert[i] = true;
+            continue;
+        }
+
+        let diff_r = i32::from(rw) - i32::from(rb);
+        let diff_g = i32::from(gw) - i32::from(gb);
+        let diff_b = i32::from(bw) - i32::from(bb);
+        let diff_min = diff_r.min(diff_g).min(diff_b).clamp(0, 255);
+        let alpha = (255 - diff_min) as u8;
+        if alpha == 0 {
+            continue;
+        }
+        if alpha == 255 {
+            out[off..off + 4].copy_from_slice(&[rb, gb, bb, 255]);
+        } else {
+            let a_u32 = u32::from(alpha);
+            let unpremul = |c: u8| -> u8 {
+                ((u32::from(c) * 255 + a_u32 / 2) / a_u32).min(255) as u8
+            };
+            out[off] = unpremul(rb);
+            out[off + 1] = unpremul(gb);
+            out[off + 2] = unpremul(bb);
+            out[off + 3] = alpha;
+        }
+    }
+
+    draw_inverting_pixels(&mut out, &invert, w, h);
+    if has_visible_rgba_pixels(&out) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +253,38 @@ mod tests {
             decode_win32_icon_planes_to_rgba(2, 1, &mask_bgra, Some((2, 1, &color_bgra))).unwrap();
         assert_eq!((w, h), (2, 1));
         assert_eq!(rgba, vec![16, 128, 255, 200, 0, 0, 0, 0]);
+        assert!(has_visible_rgba_pixels(&rgba));
+        assert!(!has_visible_rgba_pixels(&[0u8; 16]));
+    }
+
+    #[test]
+    fn test_recover_rgba_from_black_white_dibs_custom_color_shadow_and_xor() {
+        // 4x1 strip:
+        // [0]: opaque custom neon pink (R=255, G=40, B=180, A=255)
+        // [1]: 50% translucent black drop shadow (A=128 -> on black=0, on white=127)
+        // [2]: screen-inverting XOR pixel (on black=255, on white=0)
+        // [3]: transparent background (on black=0, on white=255) -> receives white outline from [2]
+        let bgra_black = [
+            180u8, 40, 255, 255,
+            0, 0, 0, 255,
+            255, 255, 255, 255,
+            0, 0, 0, 255,
+        ];
+        let bgra_white = [
+            180u8, 40, 255, 255,
+            127, 127, 127, 255,
+            0, 0, 0, 255,
+            255, 255, 255, 255,
+        ];
+        let rgba = recover_rgba_from_black_white_dibs(4, 1, &bgra_black, &bgra_white).unwrap();
+        assert_eq!(&rgba[0..4], &[255, 40, 180, 255]);
+        assert_eq!(&rgba[4..8], &[0, 0, 0, 128]);
+        assert_eq!(&rgba[8..12], &[0, 0, 0, 255]);
+        assert_eq!(&rgba[12..16], &[255, 255, 255, 255]);
+
+        // All-transparent DIB pair must return None (never emit an invisible cursor).
+        let empty_black = [0u8, 0, 0, 255, 0, 0, 0, 255];
+        let empty_white = [255u8, 255, 255, 255, 255, 255, 255, 255];
+        assert!(recover_rgba_from_black_white_dibs(2, 1, &empty_black, &empty_white).is_none());
     }
 }

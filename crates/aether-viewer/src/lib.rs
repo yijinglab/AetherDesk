@@ -9,9 +9,9 @@ use aether_input::{clipboard_staging_root, ClipboardBridge, ClipboardItem};
 use aether_media::FrameReassembler;
 use aether_net::{AetherNode, DualPathInputSender, IncomingDatagram, QuicConnection, ViewerSession};
 use aether_proto::{
-    summarize_target_label, ControlMessage, InputEvent, CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA,
-    CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE,
-    CAP_FILE_TRANSFER,
+    summarize_target_label, ControlMessage, InputEvent, ReceiverFeedbackDatagram, CAP_AUDIO_STREAM,
+    CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC,
+    CAP_DEFAULT_INTERACTIVE, CAP_FILE_TRANSFER,
 };
 use aether_render::{
     build_viewport_loop, estimate_initial_viewport_size, run_viewport_blocking, DisplayScaleMode,
@@ -1915,6 +1915,26 @@ async fn run_viewer_streams(
     let rx_video_bytes = Arc::new(AtomicU64::new(0));
     let rx_keyframes = Arc::new(AtomicU32::new(0));
     let rx_last_hud_us = Arc::new(AtomicU64::new(0));
+    let viewer_udp_fp = aether_net::new_shared_udp_fastpath();
+
+    #[inline]
+    fn send_fast_feedback_dgram(
+        udp_fp: &aether_net::SharedUdpFastPath,
+        conn: &QuicConnection,
+        highest_frame_seq: u32,
+        loss_shared: &AtomicU32,
+        qdelay_shared: &AtomicU32,
+        request_keyframe: bool,
+    ) {
+        let dgram = ReceiverFeedbackDatagram {
+            highest_frame_seq,
+            loss_rate_permille: loss_shared.load(Ordering::Relaxed).min(u32::from(u16::MAX)) as u16,
+            queuing_delay_us: qdelay_shared.load(Ordering::Relaxed),
+            request_keyframe,
+        }
+        .to_bytes();
+        aether_net::send_datagram_prefer_fastpath(udp_fp, conn, dgram);
+    }
 
     // 1. Gap-aware H.264 / HEVC / YUV444 decoder thread
     let decode_queue_worker = decode_queue.clone();
@@ -1933,6 +1953,10 @@ async fn run_viewer_streams(
     let note_decode = transfer_note.clone();
     let hud_wake_decode = hud_notify.clone();
     let rtt_decode = latest_rtt_us.clone();
+    let udp_fp_decode = viewer_udp_fp.clone();
+    let conn_ack_decode = session.conn.clone();
+    let loss_decode = loss_permille_shared.clone();
+    let qdelay_decode = queue_delay_shared.clone();
     let decode_handle = std::thread::spawn(move || {
         let mut decoder = ScreenDecoder::new();
         if prefs_decode.active_tier().forces_openh264() {
@@ -1961,6 +1985,10 @@ async fn run_viewer_streams(
         let note_one = note_decode.clone();
         let hud_one = hud_wake_decode.clone();
         let deg_tx_one = degrade_tx_decode.clone();
+        let udp_fp_one = udp_fp_decode.clone();
+        let conn_ack_one = conn_ack_decode.clone();
+        let loss_one = loss_decode.clone();
+        let qdelay_one = qdelay_decode.clone();
 
         let commit_degrade = |tr: TierDegradeTransition,
                               decoder: &mut ScreenDecoder,
@@ -2045,12 +2073,29 @@ async fn run_viewer_streams(
                         if latest_one.push_latest(planes) {
                             let _ = proxy_one.send_event(ViewportEvent::FrameAvailable);
                         }
+                        send_fast_feedback_dgram(
+                            &udp_fp_one,
+                            &conn_ack_one,
+                            seq,
+                            &loss_one,
+                            &qdelay_one,
+                            false,
+                        );
                         notify_one.notify_one();
                         true
                     } else if !decoder.is_awaiting_keyframe() {
                         // Hardware decoder cleanly accepted the IDR / warm-up frame into its DPB
                         // lookahead queue: allow sequential P-frames to enter and flush frame #1!
                         *awaiting_recovery = false;
+                        send_fast_feedback_dgram(
+                            &udp_fp_one,
+                            &conn_ack_one,
+                            seq,
+                            &loss_one,
+                            &qdelay_one,
+                            false,
+                        );
+                        notify_one.notify_one();
                         true
                     } else {
                         *awaiting_recovery = true;
@@ -2149,6 +2194,14 @@ async fn run_viewer_streams(
                         if last_pli_at.elapsed() >= Duration::from_millis(180) {
                             last_pli_at = Instant::now();
                             pli_decode.store(true, Ordering::Relaxed);
+                            send_fast_feedback_dgram(
+                                &udp_fp_decode,
+                                &conn_ack_decode,
+                                seq,
+                                &loss_decode,
+                                &qdelay_decode,
+                                true,
+                            );
                             notify_decode.notify_one();
                         }
                     }
@@ -2257,6 +2310,14 @@ async fn run_viewer_streams(
                         if last_pli_at.elapsed() >= Duration::from_millis(180) {
                             last_pli_at = Instant::now();
                             pli_decode.store(true, Ordering::Relaxed);
+                            send_fast_feedback_dgram(
+                                &udp_fp_decode,
+                                &conn_ack_decode,
+                                max_pending,
+                                &loss_decode,
+                                &qdelay_decode,
+                                true,
+                            );
                             notify_decode.notify_one();
                         }
                     }
@@ -2284,7 +2345,6 @@ async fn run_viewer_streams(
     let (shard_tx, shard_rx) = std::sync::mpsc::sync_channel::<(Bytes, u32)>(1024);
     let reasm_stop = Arc::new(AtomicBool::new(false));
     let reasm_stop_worker = reasm_stop.clone();
-    let viewer_udp_fp = aether_net::new_shared_udp_fastpath();
     let epoch_reasm = epoch;
     let conn_nack = session.conn.clone();
     let udp_fp_nack = viewer_udp_fp.clone();
@@ -2413,7 +2473,13 @@ async fn run_viewer_streams(
                 dgram_res = ViewerSession::next_datagram(&conn_dgram) => {
                     match dgram_res {
                         Ok(d) => d,
-                        Err(_) => break,
+                        Err(err) => {
+                            if conn_dgram.close_reason().is_some() {
+                                break;
+                            }
+                            tracing::debug!("ignored transient viewer datagram error: {err:#}");
+                            continue;
+                        }
                     }
                 }
                 maybe_fp = udp_fp_rx.recv() => {
@@ -2452,7 +2518,6 @@ async fn run_viewer_streams(
                 _ => {}
             }
         }
-        let _ = proxy_dgram_close.send_event(ViewportEvent::CloseSession);
     });
 
     // 2b. Dedicated reliable video UniStream fallback receiver
@@ -2660,6 +2725,8 @@ async fn run_viewer_streams(
             });
         };
 
+        let mut last_reliable_fb_at = Instant::now() - Duration::from_secs(1);
+
         loop {
             tokio::select! {
                 Some(out_msg) = ctrl_out_rx.recv() => {
@@ -2669,14 +2736,31 @@ async fn run_viewer_streams(
                 }
                 _ = notify_fb.notified() => {
                     let req_kf = pli_fb.swap(false, Ordering::Relaxed);
-                    let fb = ControlMessage::ReceiverFeedback {
-                        highest_frame_seq: ack_seq_fb.load(Ordering::Relaxed),
-                        loss_rate_permille: loss_fb.load(Ordering::Relaxed) as u16,
-                        queuing_delay_us: qdelay_fb.load(Ordering::Relaxed),
-                        request_keyframe: req_kf,
-                    };
-                    if aether_net::write_control_msg(&mut ctrl_tx, &fb).await.is_err() {
-                        break;
+                    let seq = ack_seq_fb.load(Ordering::Relaxed);
+                    let loss_pm = loss_fb.load(Ordering::Relaxed).min(u32::from(u16::MAX)) as u16;
+                    let qd_us = qdelay_fb.load(Ordering::Relaxed);
+                    // Per-frame credit ACKs always ride the zero-HoL UDP/XDP fast-path; only
+                    // mirror onto TCP `:3340` BiStream #0 on PLI requests or at >=120 ms cadence
+                    // so TCP delayed-ACK/loss never stalls the Host encoder credit window.
+                    send_fast_feedback_dgram(
+                        &udp_fp_hud,
+                        &conn_hud,
+                        seq,
+                        &loss_fb,
+                        &qdelay_fb,
+                        req_kf,
+                    );
+                    if req_kf || last_reliable_fb_at.elapsed() >= Duration::from_millis(120) {
+                        last_reliable_fb_at = Instant::now();
+                        let fb = ControlMessage::ReceiverFeedback {
+                            highest_frame_seq: seq,
+                            loss_rate_permille: loss_pm,
+                            queuing_delay_us: qd_us,
+                            request_keyframe: req_kf,
+                        };
+                        if aether_net::write_control_msg(&mut ctrl_tx, &fb).await.is_err() {
+                            break;
+                        }
                     }
                 }
                 _ = hud_wake.notified() => {
@@ -2692,6 +2776,7 @@ async fn run_viewer_streams(
                     .await;
 
                     let req_kf = pli_fb.swap(false, Ordering::Relaxed);
+                    last_reliable_fb_at = Instant::now();
                     let fb = ControlMessage::ReceiverFeedback {
                         highest_frame_seq: ack_seq_fb.load(Ordering::Relaxed),
                         loss_rate_permille: loss_fb.load(Ordering::Relaxed) as u16,

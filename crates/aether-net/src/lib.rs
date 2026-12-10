@@ -13,8 +13,9 @@ use aether_proto::{
     FILE_CHUNK_BYTES,
     MAX_CLIPBOARD_FILE_BATCH_BYTES, MAX_CLIPBOARD_FILE_BATCH_ITEMS, MAX_CLIPBOARD_IMAGE_PIXELS,
     MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_FILE_TRANSFER_BYTES, PACKET_TYPE_AUDIO,
-    PACKET_TYPE_CURSOR_POS, PACKET_TYPE_URGENT_INPUT, PACKET_TYPE_VIDEO, PACKET_TYPE_VIDEO_NACK,
-    PROTOCOL_VERSION, SEQUENCED_INPUT_STREAM_MAGIC, VideoNackDatagram,
+    PACKET_TYPE_CURSOR_POS, PACKET_TYPE_RECEIVER_FEEDBACK, PACKET_TYPE_URGENT_INPUT,
+    PACKET_TYPE_VIDEO, PACKET_TYPE_VIDEO_NACK, PROTOCOL_VERSION, ReceiverFeedbackDatagram,
+    SEQUENCED_INPUT_STREAM_MAGIC, VideoNackDatagram,
 };
 use aether_signal::SignalClient;
 use anyhow::Context;
@@ -67,7 +68,7 @@ pub fn new_shared_udp_fastpath() -> SharedUdpFastPath {
 }
 
 #[inline]
-fn send_datagram_prefer_fastpath(
+pub fn send_datagram_prefer_fastpath(
     udp_fp: &SharedUdpFastPath,
     conn: &Connection,
     dgram: Bytes,
@@ -90,6 +91,7 @@ pub enum IncomingDatagram {
     AudioPacket(AudioDatagram),
     UrgentInput(SequencedInputFrame),
     VideoNack(VideoNackDatagram),
+    ReceiverFeedback(ReceiverFeedbackDatagram),
     Other(Bytes),
 }
 
@@ -966,7 +968,8 @@ fn build_quic_transport_config() -> QuicTransportConfig {
         .congestion_controller_factory(Arc::new(AetherRealtimeCcConfig))
         .initial_rtt(Duration::from_millis(2))
         .ack_frequency_config(Some(ack_freq))
-        .keep_alive_interval(Duration::from_secs(3))
+        .keep_alive_interval(Duration::from_secs(2))
+        .max_idle_timeout(Some(VarInt::from_u32(45_000).into()))
         .build()
 }
 
@@ -2743,9 +2746,9 @@ fn unpack_pos(packed: u32) -> (u16, u16) {
 /// A datagram can be lost and mouse moves are not retransmitted, so the handle also records the
 /// newest position; [`DualPathInputSender`]'s owner polls [`FastMoveSender::take_unsettled`] and
 /// re-sends the final resting position over the reliable path once the pointer has stopped.
-/// Minimum interval (~154 Hz) between outgoing fast-path UDP mouse-move datagrams so 1000 Hz
-/// gaming mice never flood Relay sockets with 1000 PPS while keeping local cursor render at 0 ms.
-const FAST_MOVE_MIN_INTERVAL_US: u64 = 6_500;
+/// Minimum interval (250 Hz) between outgoing fast-path UDP mouse-move datagrams so 1000 Hz
+/// gaming mice never flood Relay sockets while keeping high-DPI 4K cursor motion silky smooth.
+const FAST_MOVE_MIN_INTERVAL_US: u64 = 4_000;
 
 #[derive(Clone)]
 pub struct FastMoveSender {
@@ -5318,6 +5321,10 @@ pub fn parse_incoming_datagram(raw: Bytes) -> anyhow::Result<IncomingDatagram> {
         PACKET_TYPE_VIDEO_NACK => {
             let nack = VideoNackDatagram::decode(&raw)?;
             Ok(IncomingDatagram::VideoNack(nack))
+        }
+        PACKET_TYPE_RECEIVER_FEEDBACK => {
+            let fb = ReceiverFeedbackDatagram::from_bytes(&raw)?;
+            Ok(IncomingDatagram::ReceiverFeedback(fb))
         }
         _ => Ok(IncomingDatagram::Other(raw)),
     }
