@@ -133,10 +133,11 @@ pub const MAX_QP: QpLimits = QpLimits {
     inter_p: 32,
     intra: 30,
 };
-/// Hard weak-network QP ceiling: even under congestion, never exceed QP 35 (prevents QP 38-51 blocking).
+/// Hard weak-network QP ceiling: under congestion or queue spikes, allow QP up to 36/38 so
+/// 2K/4K window drags and scrolls strictly obey the backed-off bitrate without blasting bursts.
 pub const MAX_QP_RELAXED: QpLimits = QpLimits {
-    inter_p: 35,
-    intra: 35,
+    inter_p: 38,
+    intra: 36,
 };
 /// Stop-motion text sharpening QP ceiling applied to settle P-frames after scrolling stops.
 pub const MAX_QP_SHARP: QpLimits = QpLimits {
@@ -179,7 +180,14 @@ impl RatePlan {
         height: u32,
         qp_cap_released: bool,
     ) -> Self {
-        let vbv_bits = single_frame_vbv_bits(bitrate_bps, fps, width, height);
+        let rc_fps = u64::from(fps.clamp(15, 60));
+        let vbv_bits = if qp_cap_released {
+            // Under congestion/queue spikes, bind VBV tightly to 2 average frames (bypassing the
+            // 4.14 Mbit 4K pixel floor) so a sudden scroll burst cannot overshoot the network pipe.
+            ((u64::from(bitrate_bps) / rc_fps) * 2).clamp(256 * 1024, 16 * 1024 * 1024) as u32
+        } else {
+            single_frame_vbv_bits(bitrate_bps, fps, width, height)
+        };
         match profile {
             NvencProfile::Safe => Self {
                 profile,
@@ -195,8 +203,12 @@ impl RatePlan {
                 profile,
                 vbr: true,
                 average_bps: bitrate_bps,
-                // 25% headroom for the short burst of a window switch; the VBV bounds its size.
-                max_bps: (u64::from(bitrate_bps) * 5 / 4).min(u64::from(u32::MAX)) as u32,
+                // Zero burst overshoot (`1.0x`) while congested; 25% headroom on clean links.
+                max_bps: if qp_cap_released {
+                    bitrate_bps
+                } else {
+                    (u64::from(bitrate_bps) * 5 / 4).min(u64::from(u32::MAX)) as u32
+                },
                 vbv_bits,
                 aq_strength: Some(AQ_STRENGTH),
                 min_qp: Some(MIN_QP),
@@ -320,11 +332,18 @@ mod tests {
     }
 
     #[test]
-    fn test_releasing_the_cap_relaxes_max_qp_to_hard_35_ceiling() {
+    fn test_releasing_the_cap_relaxes_max_qp_and_tightens_vbv_for_congestion() {
         let held = RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, false);
         let released = RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, true);
         assert_eq!(released.max_qp, Some(MAX_QP_RELAXED));
-        assert!(released.max_qp.unwrap().inter_p <= 35);
+        assert_eq!(released.max_qp.unwrap().inter_p, 38);
+        assert_eq!(released.max_qp.unwrap().intra, 36);
+        assert_eq!(released.max_bps, released.average_bps);
+        assert!(
+            released.vbv_bits < 1_000_000 && released.vbv_bits < held.vbv_bits,
+            "congested 4K VBV must clamp to ~2 average frames, got {}",
+            released.vbv_bits
+        );
         assert_eq!(released.min_qp, held.min_qp);
         assert_eq!(released.aq_strength, held.aq_strength);
         assert_eq!(released.average_bps, held.average_bps);
@@ -366,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn test_released_plan_keeps_max_qp_enabled_with_35_ceiling() {
+    fn test_released_plan_keeps_max_qp_enabled_with_relaxed_ceiling() {
         let held = rc_bitfields(0, &RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, false));
         let released = rc_bitfields(0, &RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, true));
         assert_eq!(held, released);

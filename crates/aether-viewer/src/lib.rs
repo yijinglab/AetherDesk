@@ -12,10 +12,11 @@ use aether_net::{
     QuicConnection, ViewerSession,
 };
 use aether_proto::{
-    summarize_target_label, ControlMessage, InputEvent, ReceiverFeedbackDatagram,
+    summarize_target_label, ControlMessage, InputEvent, ReceiverFeedbackDatagram, VideoShardHeader,
     CAP_AUDIO_CONTROL, CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC,
     CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_DRAG_DROP_FILES,
     CAP_FILE_TRANSFER, CAP_P2P_UDP_PUNCH, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION,
+    FLAG_SYNTHETIC,
 };
 use aether_render::{
     build_viewport_loop, estimate_initial_viewport_size, run_viewport_blocking, DisplayScaleMode,
@@ -2363,7 +2364,7 @@ async fn run_viewer_streams(
                         true
                     } else {
                         *awaiting_recovery = true;
-                        if last_pli_at.elapsed() >= Duration::from_millis(180) {
+                        if last_pli_at.elapsed() >= Duration::from_millis(120) {
                             *last_pli_at = Instant::now();
                             pli_one.store(true, Ordering::Relaxed);
                             notify_one.notify_one();
@@ -2388,7 +2389,7 @@ async fn run_viewer_streams(
                         }
                     }
                     *awaiting_recovery = true;
-                    if last_pli_at.elapsed() >= Duration::from_millis(180) {
+                    if last_pli_at.elapsed() >= Duration::from_millis(120) {
                         *last_pli_at = Instant::now();
                         pli_one.store(true, Ordering::Relaxed);
                         notify_one.notify_one();
@@ -2407,7 +2408,7 @@ async fn run_viewer_streams(
             if decode_queue_worker.take_overflow() {
                 awaiting_recovery_keyframe = true;
                 pending.clear();
-                if last_pli_at.elapsed() >= Duration::from_millis(180) {
+                if last_pli_at.elapsed() >= Duration::from_millis(120) {
                     last_pli_at = Instant::now();
                     pli_decode.store(true, Ordering::Relaxed);
                     notify_decode.notify_one();
@@ -2437,7 +2438,7 @@ async fn run_viewer_streams(
                     // Reject broken-chain P-frames while awaiting IDR recovery so corrupted motion
                     // vectors never smear black blocks across text, and advance credit ACK window.
                     ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
-                    if last_pli_at.elapsed() >= Duration::from_millis(180) {
+                    if last_pli_at.elapsed() >= Duration::from_millis(120) {
                         last_pli_at = Instant::now();
                         pli_decode.store(true, Ordering::Relaxed);
                         notify_decode.notify_one();
@@ -2446,28 +2447,24 @@ async fn run_viewer_streams(
                 } else if seq <= last_decoded_seq {
                     skip_drain = true;
                 } else if last_decoded_seq == 0 || seq > last_decoded_seq + 1 {
-                    if last_decoded_seq == 0 {
-                        awaiting_recovery_keyframe = true;
-                    }
-                    if pending.len() < 8 {
-                        pending.entry(seq).or_insert_with(|| (payload, Instant::now()));
-                    } else {
-                        awaiting_recovery_keyframe = true;
-                        ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
-                        pending.clear();
-                        if last_pli_at.elapsed() >= Duration::from_millis(180) {
-                            last_pli_at = Instant::now();
-                            pli_decode.store(true, Ordering::Relaxed);
-                            send_fast_feedback_dgram(
-                                &udp_fp_decode,
-                                &conn_ack_decode,
-                                seq,
-                                &loss_decode,
-                                &qdelay_decode,
-                                true,
-                            );
-                            notify_decode.notify_one();
-                        }
+                    // `FrameReassembler` already ran reorder + NACK recovery and permanently
+                    // pruned any skipped `< seq` frames. Fire PLI at 0 ms immediately instead of
+                    // stacking a redundant second 130 ms `pending` stall waiting for a deleted seq!
+                    awaiting_recovery_keyframe = true;
+                    ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
+                    pending.clear();
+                    if last_pli_at.elapsed() >= Duration::from_millis(120) {
+                        last_pli_at = Instant::now();
+                        pli_decode.store(true, Ordering::Relaxed);
+                        send_fast_feedback_dgram(
+                            &udp_fp_decode,
+                            &conn_ack_decode,
+                            seq,
+                            &loss_decode,
+                            &qdelay_decode,
+                            true,
+                        );
+                        notify_decode.notify_one();
                     }
                     skip_drain = true;
                 } else if decode_one(
@@ -2571,7 +2568,7 @@ async fn run_viewer_streams(
                         let max_pending = pending.keys().next_back().copied().unwrap_or(oldest_seq);
                         ack_seq_decode.fetch_max(max_pending, Ordering::Relaxed);
                         pending.clear();
-                        if last_pli_at.elapsed() >= Duration::from_millis(180) {
+                        if last_pli_at.elapsed() >= Duration::from_millis(120) {
                             last_pli_at = Instant::now();
                             pli_decode.store(true, Ordering::Relaxed);
                             send_fast_feedback_dgram(
@@ -2586,7 +2583,7 @@ async fn run_viewer_streams(
                         }
                     }
                 }
-                if awaiting_recovery_keyframe && last_pli_at.elapsed() >= Duration::from_millis(180)
+                if awaiting_recovery_keyframe && last_pli_at.elapsed() >= Duration::from_millis(120)
                 {
                     last_pli_at = Instant::now();
                     pli_decode.store(true, Ordering::Relaxed);
@@ -2620,6 +2617,8 @@ async fn run_viewer_streams(
             let mut reassembler = FrameReassembler::new(24);
             let mut last_decay = Instant::now();
             let mut gap_flush_deadline: Option<Instant> = None;
+            let mut last_clock_frame_seq: u32 = 0;
+            let mut shards_seen_since_decay = false;
 
             let compute_nack_grace = || -> (bool, Duration) {
                 let path_stats = aether_net::active_path_stats(&conn_nack);
@@ -2634,23 +2633,17 @@ async fn run_viewer_streams(
                     .max(path_rtt_ms)
                     .clamp(2, 200);
                 let grace = if is_lan_nack {
-                    Duration::from_millis(16)
+                    Duration::from_millis(10)
                 } else {
-                    Duration::from_millis(u64::from(live_rtt_ms) * 3 / 2 + 14)
-                        .clamp(Duration::from_millis(24), Duration::from_millis(115))
+                    Duration::from_millis(u64::from(live_rtt_ms) * 5 / 4 + 10)
+                        .clamp(Duration::from_millis(18), Duration::from_millis(65))
                 };
                 (is_lan_nack, grace)
             };
 
-            let mut push_reassembled = |assembled: aether_media::ReassembledFrame,
-                                        now_us: u32,
-                                        reassembler: &mut FrameReassembler| {
+            let mut push_reassembled = |assembled: aether_media::ReassembledFrame| {
                 if assembled.is_keyframe {
                     rx_kf_dgram.fetch_add(1, Ordering::Relaxed);
-                }
-                if !assembled.is_synthetic {
-                    let sample_arrival_us = assembled.first_arrival_us.unwrap_or(now_us);
-                    reassembler.update_arrival_clock(sample_arrival_us, assembled.capture_ts_us);
                 }
                 if let Some(dump) = viewer_dump.as_mut() {
                     dump.write_packet(&assembled.bitstream);
@@ -2666,14 +2659,25 @@ async fn run_viewer_streams(
                     Some(dl) => dl
                         .saturating_duration_since(Instant::now())
                         .min(Duration::from_millis(3)),
-                    None => Duration::from_millis(30),
+                    None => Duration::from_millis(20),
                 };
                 match shard_rx.recv_timeout(wait) {
                     Ok((raw, now_us)) => {
+                        // Sample one-way queuing delay immediately on the first arriving shard of
+                        // each new non-synthetic frame so mid-burst loss stalls never blind ABR!
+                        if let Ok(hdr) = VideoShardHeader::decode(&raw) {
+                            if (hdr.flags & FLAG_SYNTHETIC) == 0
+                                && hdr.frame_seq > last_clock_frame_seq
+                            {
+                                last_clock_frame_seq = hdr.frame_seq;
+                                shards_seen_since_decay = true;
+                                reassembler.update_arrival_clock(now_us, hdr.capture_ts_us);
+                            }
+                        }
                         if let Ok(Some(assembled)) = reassembler.push_datagram_at(raw, now_us) {
-                            push_reassembled(assembled, now_us, &mut reassembler);
+                            push_reassembled(assembled);
                             for ready in reassembler.drain_ready_frames(false) {
-                                push_reassembled(ready, now_us, &mut reassembler);
+                                push_reassembled(ready);
                             }
                             if !reassembler.has_inflight_nack() {
                                 gap_flush_deadline = None;
@@ -2692,9 +2696,9 @@ async fn run_viewer_streams(
                     let nack_delay_us = if is_lan_nack { 2_500 } else { 6_000 };
                     let nacks = reassembler.poll_nack_requests(now_us, nack_delay_us);
                     if !nacks.is_empty() {
-                        let min_dl = Instant::now() + nack_grace;
-                        if gap_flush_deadline.is_none_or(|cur| cur < min_dl) {
-                            gap_flush_deadline = Some(min_dl);
+                        // Never push an existing older frame's deadline further into the future!
+                        if gap_flush_deadline.is_none() {
+                            gap_flush_deadline = Some(Instant::now() + nack_grace);
                         }
                         for nack in nacks {
                             let encoded_nack = nack.encode();
@@ -2712,17 +2716,27 @@ async fn run_viewer_streams(
                 if let Some(dl) = gap_flush_deadline {
                     if Instant::now() >= dl {
                         gap_flush_deadline = None;
-                        let now_us = epoch_reasm.elapsed().as_micros() as u32;
                         for ready in reassembler.drain_ready_frames(true) {
-                            push_reassembled(ready, now_us, &mut reassembler);
+                            push_reassembled(ready);
+                        }
+                        if reassembler.has_inflight_nack() {
+                            let (_, next_grace) = compute_nack_grace();
+                            gap_flush_deadline = Some(Instant::now() + next_grace);
                         }
                     }
                 }
-                if last_decay.elapsed() >= Duration::from_millis(120) {
+                if last_decay.elapsed() >= Duration::from_millis(40) {
                     last_decay = Instant::now();
                     let stats = reassembler.snapshot_and_decay_stats();
                     loss_dgram.store(u32::from(stats.loss_rate_permille), Ordering::Relaxed);
-                    qdelay_dgram.store(stats.estimated_queuing_delay_us, Ordering::Relaxed);
+                    if shards_seen_since_decay {
+                        shards_seen_since_decay = false;
+                        qdelay_dgram.store(stats.estimated_queuing_delay_us, Ordering::Relaxed);
+                    } else {
+                        // Gently decay queued delay across quiet ticks instead of zeroing mid-stall.
+                        let prev = qdelay_dgram.load(Ordering::Relaxed);
+                        qdelay_dgram.store(prev.saturating_mul(3) / 4, Ordering::Relaxed);
+                    }
                 }
             }
         })

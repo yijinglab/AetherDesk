@@ -700,7 +700,7 @@ impl MfH264Encoder {
         if codec == VideoCodec::H264 {
             let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
         }
-        let max_qp = if qp_cap_released { 35u32 } else { 32u32 };
+        let max_qp = if qp_cap_released { 38u32 } else { 32u32 };
         let _ = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(max_qp));
         // Balanced quality/speed (40/100) avoids Intel QSV TU7 / extreme fast-mode macroblocking
         // on 2K/4K scrolling text while keeping hardware encode time well within the 60fps budget.
@@ -810,10 +810,10 @@ impl MfH264Encoder {
     /// because runtime VBV changes flush the NVIDIA MFT pipeline.
     pub fn set_idr_boost(&mut self, _factor: u32) {}
 
-    /// Releases (`true`) or restores (`false`) the MaxQP ceiling (`32` <-> `35`, hard-capped <= 35).
+    /// Releases (`true`) or restores (`false`) the MaxQP ceiling (`32` <-> `38`).
     pub fn set_qp_cap_released(&mut self, released: bool) {
         if let Some(api) = &self.codec_api {
-            let max_qp = if released { 35u32 } else { 32u32 };
+            let max_qp = if released { 38u32 } else { 32u32 };
             unsafe {
                 let _ = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(max_qp));
             }
@@ -826,7 +826,7 @@ impl MfH264Encoder {
             let max_qp = if active {
                 25u32
             } else if qp_cap_released {
-                35u32
+                38u32
             } else {
                 32u32
             };

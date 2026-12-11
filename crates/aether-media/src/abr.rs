@@ -47,10 +47,10 @@ impl NetworkTier {
     /// full target frame rate over 50-95 ms WAN/Relay links without ACK-window starvation.
     pub fn max_inflight_frames(self) -> u32 {
         match self {
-            Self::Tier1Lan => 6,
-            Self::Tier2Ipv6Direct => 8,
-            Self::Tier3Ipv4P2p => 8,
-            Self::Tier4XdpRelay => 10,
+            Self::Tier1Lan => 4,
+            Self::Tier2Ipv6Direct => 6,
+            Self::Tier3Ipv4P2p => 6,
+            Self::Tier4XdpRelay => 7,
             Self::Tier5PublicRelay => 8,
         }
     }
@@ -399,6 +399,25 @@ impl AbrController {
         }
     }
 
+    /// Called when desktop motion resumes after `>= 3 s` of 0-FPS idle on a non-LAN WAN/XDP path.
+    /// Soft-clamps a stale pre-idle bitrate (`30-45 Mbps`) to `<= 12 Mbps` for one `RAMP_COOLDOWN`
+    /// so the first post-idle scroll/drag burst never slams a cold ISP/ECS token-bucket policer.
+    pub fn on_wan_idle_resume(&mut self) {
+        self.on_wan_idle_resume_at(Instant::now());
+    }
+
+    pub fn on_wan_idle_resume_at(&mut self, now: Instant) {
+        self.congested_streak = 0;
+        self.smoothed_qdelay_us = 0;
+        self.last_ramp_at = Some(now);
+        if self.auto_bitrate {
+            let soft_cap = 12_000u32.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
+            if self.current_bitrate_kbps > soft_cap {
+                self.current_bitrate_kbps = soft_cap;
+            }
+        }
+    }
+
     /// Records the recent actual video send/ack throughput (kbps). When a static desktop sends
     /// less than 25% of `current_bitrate_kbps`, ABR freezes upward probing so idle periods never
     /// inflate target bitrate blindly.
@@ -659,10 +678,10 @@ impl AbrController {
                 let factor = if backlog { 0.70 } else { 0.80 };
                 self.current_bitrate_kbps = backed_off(self.current_bitrate_kbps, factor);
                 self.last_backoff_at = Some(now);
-                let qp_release_thresh = if self.fluid_motion { 8_000 } else { 4_000 };
-                if self.current_bitrate_kbps <= qp_release_thresh {
-                    self.congested_qp_released = true;
-                }
+                // Immediately release the encoder QP/VBV sharpness lock on confirmed severe
+                // congestion (even at 15-45 Mbps) so 2K/4K window drags obey the backed-off rate
+                // on the very next frame instead of blasting 40-70 Mbps into ISP/ECS queues!
+                self.congested_qp_released = true;
             }
         } else if moderate_congestion {
             if can_backoff && backoff_confirmed {
@@ -686,6 +705,11 @@ impl AbrController {
             self.current_bitrate_kbps =
                 ((self.current_bitrate_kbps as f32 * factor) as u32 + 400).min(effective_max_bitrate);
             self.last_ramp_at = Some(now);
+        }
+
+        // Relock the tight MaxQP sharpness cap as soon as the link is cleanly drained (`eff_qdelay_us`
+        // EWMA < 8 ms, RTT inflation < 5 ms, loss <= 0.2%) and bitrate is above the recovery threshold.
+        if clean_link {
             let qp_relock_thresh = if self.fluid_motion { 10_000 } else { 6_000 };
             if self.current_bitrate_kbps >= qp_relock_thresh {
                 self.congested_qp_released = false;
@@ -1531,5 +1555,51 @@ mod tests {
         abr.note_sent_rate_at(t_idle + Duration::from_secs(2), 6_000);
         let d_recovered = abr.on_path_sample_at(t_idle + Duration::from_secs(2), 0, 2_000, 48_000, false);
         assert!(d_recovered.target_bitrate_kbps > 6_000);
+    }
+
+    #[test]
+    fn test_high_bitrate_queue_spike_releases_qp_cap_and_wan_idle_clamps_burst() {
+        let mut abr = AbrController::new(15_000, 60);
+        abr.set_auto_negotiation(true, true, 15, 60, 2_000, 45_000);
+        abr.on_tier_upgrade(NetworkTier::Tier4XdpRelay);
+        let mut t = Instant::now();
+        let mut d = abr.on_path_sample_at(t, 0, 1_500, 25_000, false);
+        for _ in 0..8 {
+            t += Duration::from_secs(1);
+            abr.note_sent_rate_at(t, d.target_bitrate_kbps);
+            d = abr.on_path_sample_at(t, 0, 1_500, 25_000, false);
+        }
+        assert!(d.target_bitrate_kbps >= 30_000, "ramped to {}", d.target_bitrate_kbps);
+        assert!(!d.release_qp_cap);
+
+        // Sudden 40ms standing queue spike at >30 Mbps must IMMEDIATELY release QP/VBV cap
+        // on confirmed congestion (instead of waiting until bitrate collapses below 4 Mbps).
+        t += Duration::from_millis(400);
+        let _ = abr.on_path_sample_at(t, 0, 40_000, 65_000, false);
+        t += Duration::from_millis(120);
+        let d_cong = abr.on_path_sample_at(t, 0, 45_000, 70_000, false);
+        assert!(
+            d_cong.release_qp_cap,
+            "confirmed high-bitrate queue spike must release QP/VBV cap at {} kbps",
+            d_cong.target_bitrate_kbps
+        );
+
+        // Once queue drains across several clean samples (EWMA < 8 ms), QP cap relocks cleanly.
+        let mut d_clean = d_cong;
+        for _ in 0..8 {
+            t += Duration::from_millis(120);
+            d_clean = abr.on_path_sample_at(t, 0, 1_000, 25_000, false);
+        }
+        assert!(!d_clean.release_qp_cap, "drained clean link must relock tight QP cap");
+
+        // Resuming from >=3s static desktop idle on XDP/WAN soft-clamps to <=12 Mbps.
+        t += Duration::from_secs(5);
+        abr.on_wan_idle_resume_at(t);
+        let d_resume = abr.on_path_sample_at(t + Duration::from_millis(100), 0, 1_500, 25_000, false);
+        assert!(
+            d_resume.target_bitrate_kbps <= 12_000,
+            "WAN idle resume must soft-start <=12 Mbps, got {}",
+            d_resume.target_bitrate_kbps
+        );
     }
 }

@@ -354,6 +354,11 @@ impl AmfEncoder {
     }
 
     fn compute_vbv_bits(&self, bitrate_bps: u64, enc_fps: u32) -> u64 {
+        if self.qp_cap_released {
+            // Tight 2-frame congestion VBV eliminates 4-6 Mbit overshoot bursts during queue spikes.
+            let per_frame = bitrate_bps / u64::from(enc_fps.max(15));
+            return (per_frame * 2).clamp(512_000, 16_000_000);
+        }
         let min_vbv = u64::from(single_frame_vbv_bits(
             bitrate_bps.min(u64::from(u32::MAX)) as u32,
             enc_fps,

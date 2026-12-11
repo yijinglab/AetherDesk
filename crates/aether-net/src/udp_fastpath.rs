@@ -307,10 +307,15 @@ impl ClientAntiReplay {
 }
 
 // ---------------------------------------------------------------------------
-// Cross-platform UDP socket tuning (8 MiB buffers, DSCP EF, SIO_UDP_CONNRESET)
+// Cross-platform UDP socket tuning (bounded SO_SNDBUF, 4 MiB RX, DSCP EF)
 // ---------------------------------------------------------------------------
 
-fn configure_udp_socket(std_sock: &std::net::UdpSocket, is_ipv6: bool, buf_bytes: i32) {
+fn configure_udp_socket(
+    std_sock: &std::net::UdpSocket,
+    is_ipv6: bool,
+    snd_buf_bytes: i32,
+    rcv_buf_bytes: i32,
+) {
     let _ = std_sock.set_nonblocking(true);
 
     #[cfg(windows)]
@@ -344,8 +349,8 @@ fn configure_udp_socket(std_sock: &std::net::UdpSocket, is_ipv6: bool, buf_bytes
                 ) -> i32;
             }
             // SOL_SOCKET = 0xFFFF, SO_SNDBUF = 0x1001, SO_RCVBUF = 0x1002
-            let _ = setsockopt(raw, 0xFFFF, 0x1001, (&buf_bytes as *const i32).cast(), 4);
-            let _ = setsockopt(raw, 0xFFFF, 0x1002, (&buf_bytes as *const i32).cast(), 4);
+            let _ = setsockopt(raw, 0xFFFF, 0x1001, (&snd_buf_bytes as *const i32).cast(), 4);
+            let _ = setsockopt(raw, 0xFFFF, 0x1002, (&rcv_buf_bytes as *const i32).cast(), 4);
             if !is_ipv6 {
                 // IPPROTO_IP = 0, IP_TOS = 3
                 let _ = setsockopt(raw, 0, 3, (&dscp_ef as *const i32).cast(), 4);
@@ -380,17 +385,41 @@ fn configure_udp_socket(std_sock: &std::net::UdpSocket, is_ipv6: bool, buf_bytes
                 ) -> i32;
             }
             // SOL_SOCKET = 1, SO_SNDBUF = 7, SO_RCVBUF = 8, IPPROTO_IP = 0, IP_TOS = 1
-            let _ = setsockopt(raw, 1, 7, (&buf_bytes as *const i32).cast(), 4);
-            let _ = setsockopt(raw, 1, 8, (&buf_bytes as *const i32).cast(), 4);
+            let _ = setsockopt(raw, 1, 7, (&snd_buf_bytes as *const i32).cast(), 4);
+            let _ = setsockopt(raw, 1, 8, (&rcv_buf_bytes as *const i32).cast(), 4);
             if !is_ipv6 {
                 let _ = setsockopt(raw, 0, 1, (&dscp_ef as *const i32).cast(), 4);
             }
         }
     }
 
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = (is_ipv6, buf_bytes);
+        use std::os::fd::AsRawFd;
+        let raw = std_sock.as_raw_fd();
+        let dscp_ef: i32 = 0xB8;
+        unsafe {
+            extern "C" {
+                fn setsockopt(
+                    sockfd: i32,
+                    level: i32,
+                    optname: i32,
+                    optval: *const u8,
+                    optlen: u32,
+                ) -> i32;
+            }
+            // SOL_SOCKET = 0xFFFF, SO_SNDBUF = 0x1001, SO_RCVBUF = 0x1002, IPPROTO_IP = 0, IP_TOS = 3
+            let _ = setsockopt(raw, 0xFFFF, 0x1001, (&snd_buf_bytes as *const i32).cast(), 4);
+            let _ = setsockopt(raw, 0xFFFF, 0x1002, (&rcv_buf_bytes as *const i32).cast(), 4);
+            if !is_ipv6 {
+                let _ = setsockopt(raw, 0, 3, (&dscp_ef as *const i32).cast(), 4);
+            }
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (is_ipv6, snd_buf_bytes, rcv_buf_bytes);
     }
 }
 
@@ -684,7 +713,9 @@ impl UdpFastPath {
     ) -> anyhow::Result<Arc<Self>> {
         let std_v4 = std::net::UdpSocket::bind("0.0.0.0:0")?;
         let v4_local_port = std_v4.local_addr()?.port();
-        configure_udp_socket(&std_v4, false, 8 * 1024 * 1024);
+        // Bound SO_SNDBUF to 512 KiB (prevents multi-second kernel bufferbloat) while keeping
+        // 4 MiB SO_RCVBUF so bursty 4K IDR shards never overflow the receiver socket queue.
+        configure_udp_socket(&std_v4, false, 512 * 1024, 4 * 1024 * 1024);
         let v4_socket = Arc::new(UdpSocket::from_std(std_v4)?);
         // Prime Tokio's Interest::WRITABLE readiness bit so t=0 non-blocking try_send_to()
         // calls never fail with spurious WouldBlock before the first epoll_wait tick.
@@ -693,7 +724,7 @@ impl UdpFastPath {
         let (v6_socket, v6_local_port) = match std::net::UdpSocket::bind("[::]:0") {
             Ok(std_v6) => {
                 let port = std_v6.local_addr().ok().map(|a| a.port());
-                configure_udp_socket(&std_v6, true, 8 * 1024 * 1024);
+                configure_udp_socket(&std_v6, true, 512 * 1024, 4 * 1024 * 1024);
                 match UdpSocket::from_std(std_v6) {
                     Ok(s) => {
                         let _ = s.writable().await;
@@ -1702,7 +1733,7 @@ impl UdpFastPath {
             let Ok(std_s) = std::net::UdpSocket::bind("0.0.0.0:0") else {
                 break;
             };
-            configure_udp_socket(&std_s, false, 512 * 1024);
+            configure_udp_socket(&std_s, false, 256 * 1024, 512 * 1024);
             let Ok(tokio_s) = UdpSocket::from_std(std_s) else {
                 break;
             };

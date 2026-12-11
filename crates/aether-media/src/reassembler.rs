@@ -283,7 +283,7 @@ impl FrameReassembler {
             .values()
             .next()
             .is_some_and(|s| !s.completed && s.nack_sent);
-        let max_reorder_gap = if oldest_has_nack { 8 } else { 4 };
+        let max_reorder_gap = if oldest_has_nack { 6 } else { 3 };
         let gap_too_wide = self
             .slots
             .keys()

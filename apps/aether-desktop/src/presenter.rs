@@ -29,14 +29,13 @@ use std::{
 /// The floor must stay at 4: on a LAN the QUIC RTT is ~1-2ms, so a 2-frame window leaves no room
 /// for decode jitter and turns any single lost frame into a full pipeline stall.
 /// Standing-queue drain: when a frame's send->ACK time exceeds its 30 s floor by more than
-/// DRAIN_ENTER_US, stop sending new frames until the frames already in flight are acknowledged
-/// (the queue is then empty), and resume once the excess is below DRAIN_EXIT_US.
-const DRAIN_ENTER_US: u32 = 75_000;
-const DRAIN_EXIT_US: u32 = 25_000;
+/// DRAIN_ENTER_US, throttle in-flight frames down to 1-2 until the excess drops below DRAIN_EXIT_US.
+const DRAIN_ENTER_US: u32 = 25_000;
+const DRAIN_EXIT_US: u32 = 10_000;
 /// Host-measured ACK delay above this counts as congestion even if the viewer-side delay estimate
 /// missed it. High enough to absorb 4K frame serialization jitter while catching relay bufferbloat
 /// early before latency snowballs into a timeout disconnect.
-const HOST_QUEUE_BACKSTOP_US: u32 = 35_000;
+const HOST_QUEUE_BACKSTOP_US: u32 = 20_000;
 /// Stall recovery is derived from the measured send->ACK round trip (3x, clamped 60..400ms) so
 /// low-RTT links recover in ~60ms instead of waiting a fixed 800ms.
 /// Disabled (0): AMF/NVENC ULL hardware encoders have zero reorder delay, so firing synthetic
@@ -160,9 +159,12 @@ struct SharedEncoderState {
     /// `false` = OfficeSharp (default: lock native/requested resolution, lower bitrate + FPS on weak links);
     /// `true` = FluidMotion (lock native/requested resolution and FPS, lower only bitrate on weak links).
     fluid_motion: bool,
-    /// Set by the encoder thread when desktop motion resumes after `>= 10 s` of 0-FPS idle on an
+    /// Set by the encoder thread when desktop motion resumes after `>= 4 s` of 0-FPS idle on an
     /// `L5-Relay` TCP WebSocket tunnel so `ctrl_task` soft-starts ABR alongside TCP slow-start.
     relay_idle_resumed: bool,
+    /// Set by the encoder thread when desktop motion resumes after `>= 3 s` of 0-FPS idle on a
+    /// non-LAN WAN/XDP path so `ctrl_task` synchronizes ABR's 12 Mbps soft-start clamp.
+    wan_idle_resumed: bool,
 }
 
 /// Capacity-1 overwrite slot decoupling DXGI screen capture from network congestion.
@@ -338,6 +340,7 @@ pub async fn serve_authenticated_peer(
         auto_bitrate: true,
         fluid_motion: false,
         relay_idle_resumed: false,
+        wan_idle_resumed: false,
     }));
 
     let active_monitor = Arc::new(AtomicU32::new(0));
@@ -961,7 +964,7 @@ pub async fn serve_authenticated_peer(
                         continue;
                     }
                     highest_processed_fb_seq = highest_processed_fb_seq.max(highest_frame_seq);
-                    let (measured_rtt_us, all_frames_acked) = {
+                    let (measured_rtt_us, all_frames_acked, oldest_unacked_age_us) = {
                         let mut times = sent_times_ctrl.lock();
                         let mut rtt = 0u32;
                         let acked_at = Instant::now();
@@ -976,7 +979,11 @@ pub async fn serve_authenticated_peer(
                                 break;
                             }
                         }
-                        (rtt, times.is_empty())
+                        let oldest_age = times
+                            .front()
+                            .map(|&(_, ts, _)| ts.elapsed().as_micros().min(u128::from(u32::MAX)) as u32)
+                            .unwrap_or(0);
+                        (rtt, times.is_empty(), oldest_age)
                     };
                     // Prefer unblocked QUIC path RTT on direct/L5 links, and real `3478/udp`
                     // send->ACK RTT when `L4-XDP` carries the video stream (never mask XDP queue
@@ -1041,12 +1048,17 @@ pub async fn serve_authenticated_peer(
                         abr.set_network_tier(active_tier);
                     }
                     prev_tier = active_tier;
-                    let relay_idle_resumed = {
+                    let (relay_idle_resumed, wan_idle_resumed) = {
                         let mut g = cfg_ctrl.lock();
-                        std::mem::take(&mut g.relay_idle_resumed)
+                        (
+                            std::mem::take(&mut g.relay_idle_resumed),
+                            std::mem::take(&mut g.wan_idle_resumed),
+                        )
                     };
                     if relay_idle_resumed && active_tier == NetworkTier::Tier5PublicRelay {
                         abr.on_relay_idle_resume();
+                    } else if wan_idle_resumed && active_tier != NetworkTier::Tier1Lan {
+                        abr.on_wan_idle_resume();
                     }
                     let had_backlog = backlog_ctrl.swap(false, Ordering::Relaxed);
                     if had_backlog {
@@ -1054,7 +1066,7 @@ pub async fn serve_authenticated_peer(
                     }
                     // Floor of the send->ACK time over 30 s (a real sliding minimum, so a standing
                     // queue is never absorbed into the baseline) and the excess over it.
-                    let (ack_floor_us, ack_queue_us) = if measured_rtt_us > 0 {
+                    let (ack_floor_us, mut ack_queue_us) = if measured_rtt_us > 0 {
                         let now_us = ack_epoch.elapsed().as_micros() as u64;
                         let floor = ack_rtt_floor
                             .update(now_us, i64::from(measured_rtt_us))
@@ -1063,6 +1075,21 @@ pub async fn serve_authenticated_peer(
                     } else {
                         (0, 0)
                     };
+                    // Live unacked head-of-line age backstop: detects standing queues mid-stall
+                    // even when delayed ACKs haven't returned yet (`measured_rtt_us == 0`).
+                    if oldest_unacked_age_us > 0 {
+                        let base_floor = if ack_floor_us > 0 {
+                            ack_floor_us
+                        } else {
+                            let prev_min = cfg_ctrl.lock().min_ack_rtt_us;
+                            if prev_min > 0 { prev_min } else { transport_rtt_us }
+                        };
+                        if base_floor > 0 {
+                            let inflight_excess = oldest_unacked_age_us
+                                .saturating_sub(base_floor.saturating_add(16_000));
+                            ack_queue_us = ack_queue_us.max(inflight_excess);
+                        }
+                    }
                     // Feed actual sender-transmitted video rate into `abr.note_sent_rate` and
                     // receiver-ACKed delivery rate into `abr.note_delivery_rate` whenever the path
                     // is loaded or congested so ABR discovers true ECS/ISP bandwidth caps fast.
@@ -1090,6 +1117,7 @@ pub async fn serve_authenticated_peer(
                     };
                     let should_sample_abr = tier_changed
                         || relay_idle_resumed
+                        || wan_idle_resumed
                         || had_backlog
                         || loss_rate_permille >= 20
                         || last_abr_sample_at
@@ -1129,6 +1157,10 @@ pub async fn serve_authenticated_peer(
                         // Clear stale queue-delay estimates once every sent frame has been ACKed
                         // so sporadic typing/dragging never inherits a frozen `draining` state.
                         guard.ack_queue_us = 0;
+                    } else if ack_queue_us > 0 {
+                        // Propagate mid-stall unacked head age so `enc_handle` enters fast-drain
+                        // immediately instead of waiting for delayed ACKs to return.
+                        guard.ack_queue_us = guard.ack_queue_us.max(ack_queue_us);
                     }
                     if highest_frame_seq > guard.highest_acked_seq {
                         guard.highest_acked_seq = highest_frame_seq;
@@ -2554,8 +2586,9 @@ pub async fn serve_authenticated_peer(
         path_rtt: Duration,
     }
 
-    let (pacer_tx, pacer_rx) = std::sync::mpsc::sync_channel::<EncodedSendJob>(2);
+    let (pacer_tx, pacer_rx) = std::sync::mpsc::sync_channel::<EncodedSendJob>(1);
     let pacer_queued = Arc::new(AtomicU32::new(0));
+    let pacer_pending_bytes = Arc::new(AtomicU64::new(0));
     let pacer_dropped = Arc::new(AtomicBool::new(false));
     let pacer_drop_count = Arc::new(AtomicU64::new(0));
 
@@ -2565,9 +2598,11 @@ pub async fn serve_authenticated_peer(
     let nack_cache_pacer = retransmit_cache.clone();
     let tx_delivery_pacer = tx_delivery;
     let sent_times_pacer = frame_sent_times.clone();
+    let sent_times_enc = frame_sent_times;
     let last_idr_seq_pacer = last_idr_sent_seq.clone();
     let last_idr_us_pacer = last_idr_sent_us.clone();
     let pacer_queued_rx = pacer_queued.clone();
+    let pacer_pending_bytes_rx = pacer_pending_bytes.clone();
     let pacer_dropped_rx = pacer_dropped.clone();
     let pacer_drop_count_rx = pacer_drop_count.clone();
     let pacer_handle = std::thread::Builder::new()
@@ -2586,6 +2621,7 @@ pub async fn serve_authenticated_peer(
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 };
+                let job_payload_bytes = job.encoded.payload.len() as u64;
 
                 let mut frame_dropped = false;
                 let is_relay_tier = matches!(
@@ -2628,16 +2664,12 @@ pub async fn serve_authenticated_peer(
                         if let Some(ref fp) = active_udp_fp {
                             for dgram in dgrams {
                                 let mut sent = false;
-                                for attempt in 0..20 {
+                                for _ in 0..3 {
                                     if fp.try_send_datagram(dgram) {
                                         sent = true;
                                         break;
                                     }
-                                    std::thread::sleep(Duration::from_micros(if attempt < 4 {
-                                        200
-                                    } else {
-                                        800
-                                    }));
+                                    std::thread::sleep(Duration::from_micros(150));
                                 }
                                 if !sent {
                                     return false;
@@ -2668,11 +2700,11 @@ pub async fn serve_authenticated_peer(
                             }
                         } else if active_udp_fp.is_some()
                             && !job.low_rtt_direct
-                            && datagrams.len() > 28
+                            && datagrams.len() > 10
                         {
                             let max_p_pace = (job.min_interval * 3 / 5)
-                                .clamp(Duration::from_millis(2), Duration::from_millis(9));
-                            Some((16usize, max_p_pace))
+                                .clamp(Duration::from_millis(2), Duration::from_millis(10));
+                            Some((8usize, max_p_pace))
                         } else if active_udp_fp.is_none()
                             && !job.low_rtt_direct
                             && datagrams.len() > 16
@@ -2709,8 +2741,10 @@ pub async fn serve_authenticated_peer(
                             } else {
                                 (bitrate_bps.saturating_mul(5) / 4).max(3_000_000)
                             }
-                        } else {
+                        } else if job.low_rtt_direct {
                             (bitrate_bps.saturating_mul(5) / 4).max(3_000_000)
+                        } else {
+                            (bitrate_bps.saturating_mul(21) / 20).max(2_500_000)
                         };
                         let raw_udp_floor = if active_udp_fp.is_some() {
                             let chunks_est = datagrams.len().div_ceil(chunk_size) as u64;
@@ -2786,6 +2820,7 @@ pub async fn serve_authenticated_peer(
                     }
                 }
                 pacer_queued_rx.fetch_sub(1, Ordering::Release);
+                pacer_pending_bytes_rx.fetch_sub(job_payload_bytes, Ordering::Release);
             }
         })
         .expect("spawn aether-video-pacer thread");
@@ -3052,16 +3087,13 @@ pub async fn serve_authenticated_peer(
                 let bdp_window = ((f32::from(effective_fps.max(24)) * rtt_secs).ceil() as u32 + 2)
                     .clamp(4, tier_cap);
                 let max_in_flight = if draining {
-                    // Drain standing queue smoothly while maintaining >=3-4 frames in flight on
-                    // 35-80 ms WAN/XDP relay paths so 4K 30/60 FPS never self-throttles to 12 FPS.
-                    let floor = if ack_rtt_us >= 35_000 {
-                        3
-                    } else if ack_rtt_us >= 20_000 {
-                        2
-                    } else {
+                    // Aggressive fast-drain: collapse in-flight credit to 1 frame on >50 ms queue
+                    // (or 2 frames on 25-50 ms queue) so standing bufferbloat empties in ~1 RTT!
+                    if state_snap.ack_queue_us > 50_000 {
                         1
-                    };
-                    (bdp_window * 2 / 3).max(floor)
+                    } else {
+                        2.min(bdp_window)
+                    }
                 } else {
                     bdp_window
                 };
@@ -3076,7 +3108,7 @@ pub async fn serve_authenticated_peer(
                     // Only treat an in-flight ceiling hit as congestion when the send->ACK queue
                     // is actually growing above the RTT floor; pure propagation-RTT pacing on a
                     // clean relay link (q1-3ms) must not trigger immediate 0.70 ABR backoff.
-                    let queue_growing = draining || state_snap.ack_queue_us > 35_000;
+                    let queue_growing = draining || state_snap.ack_queue_us > 20_000;
                     if state_snap.highest_acked_seq > 0 && queue_growing {
                         saturated_enc.store(true, Ordering::Relaxed);
                         let since = *backlog_since.get_or_insert_with(Instant::now);
@@ -3099,13 +3131,24 @@ pub async fn serve_authenticated_peer(
                     }
                     // Genuine feedback stall: skip the unacknowledged frames and force one IDR so
                     // the receiver resyncs immediately instead of waiting for the next PLI round trip.
-                    let mut g = shared_cfg.lock();
-                    // Advance credit by 1 frame (never clear the entire window) and avoid slamming
-                    // a 400KB IDR into a deep queue when ACKs are merely delayed.
-                    g.highest_acked_seq = g.highest_acked_seq.saturating_add(1).min(sent_seq);
-                    g.last_ack_at = Instant::now();
-                    if in_flight > 0 && state_snap.ack_queue_us < 100_000 {
-                        g.force_keyframe = true;
+                    let advanced_ack = {
+                        let mut g = shared_cfg.lock();
+                        // Advance credit by 1 frame (never clear the entire window) and avoid slamming
+                        // a 400KB IDR into a deep queue when ACKs are merely delayed.
+                        g.highest_acked_seq = g.highest_acked_seq.saturating_add(1).min(sent_seq);
+                        g.last_ack_at = Instant::now();
+                        if in_flight > 0 && state_snap.ack_queue_us < 100_000 {
+                            g.force_keyframe = true;
+                        }
+                        g.highest_acked_seq
+                    };
+                    let mut times = sent_times_enc.lock();
+                    while let Some(&(s, _, _)) = times.front() {
+                        if s <= advanced_ack {
+                            times.pop_front();
+                        } else {
+                            break;
+                        }
                     }
                 }
 
@@ -3145,13 +3188,24 @@ pub async fn serve_authenticated_peer(
                     udp_fp_was_active = false;
                 }
 
-                // Latency-bounded local queue (Sunshine-style frame skipping). Whatever sits unsent in
-                // quinn's buffer is stale video, so allow only ~1.5 frames at the target rate
-                // (~32 KiB at 10 Mbps / 60 fps instead of the old fixed 512 KiB = ~410 ms). Over
-                // budget -> skip capture/encode of a new frame: skipping *before* encoding keeps the
-                // P-frame reference chain intact and the latest-frame slot keeps the newest desktop.
+                // Latency-bounded local queue (Sunshine-style frame skipping). Whatever sits unsent
+                // in quinn's buffer OR unacknowledged beyond wire BDP on UdpFastPath is stale video,
+                // so skip capturing/encoding a new frame before encoding (keeping the P-frame
+                // reference chain intact while `frame_slot` coalesces the newest desktop image).
                 let queued_bytes = if udp_fp_ready_now {
-                    0
+                    let unacked_wire: u64 = sent_times_enc
+                        .lock()
+                        .iter()
+                        .filter(|&&(s, _, _)| s > state_snap.highest_acked_seq)
+                        .map(|&(_, _, b)| u64::from(b))
+                        .sum();
+                    let total_unacked = unacked_wire
+                        .saturating_add(pacer_pending_bytes.load(Ordering::Acquire))
+                        as usize;
+                    let wire_bdp_bytes = ((u64::from(effective_target_kbps) * 1_000 / 8)
+                        .saturating_mul(u64::from(ack_rtt_us))
+                        / 1_000_000) as usize;
+                    total_unacked.saturating_sub(wire_bdp_bytes)
                 } else {
                     aether_net::DATAGRAM_SEND_BUFFER_BYTES
                         .saturating_sub(conn_enc.datagram_send_buffer_space())
@@ -3161,18 +3215,19 @@ pub async fn serve_authenticated_peer(
                     effective_fps,
                 );
                 let res_burst_floor = if active_enc_w >= 3200 {
-                    128 * 1024
-                } else if active_enc_w >= 2560 {
                     96 * 1024
+                } else if active_enc_w >= 2560 {
+                    72 * 1024
                 } else {
-                    64 * 1024
+                    48 * 1024
                 };
-                // Give 2K/4K VBR scroll bursts ~2x frame headroom (384 KiB floor on direct LAN,
-                // 96-128 KiB single-frame floor on WAN/Relay) so normal 4K P-frames never trip false backlog.
+                // Give 2K/4K VBR scroll bursts tight excess-queue headroom (384 KiB floor on LAN,
+                // 1.5x base / 48-96 KiB floor on WAN/Relay) so bursts trigger pre-encode coalescing
+                // instead of flooding OS/router/relay FIFO buffers.
                 let queue_budget = if low_rtt_direct {
                     base_budget.saturating_mul(2).max(384 * 1024)
                 } else {
-                    base_budget.saturating_mul(2).max(res_burst_floor)
+                    (base_budget.saturating_mul(3) / 2).max(res_burst_floor)
                 };
                 if queued_bytes >= queue_budget / 2 {
                     saturated_enc.store(true, Ordering::Relaxed);
@@ -3204,9 +3259,9 @@ pub async fn serve_authenticated_peer(
                 backlog_since = None;
                 backlog_active = false;
 
-                // Keep at most 2 encoded frames queued for the dedicated FEC/pacer thread so the
-                // GPU stays continuously saturated without overflowing or breaking P-frame chains.
-                if pacer_queued.load(Ordering::Acquire) >= 2 {
+                // Keep at most 1 encoded frame queued for the dedicated FEC/pacer thread so stale
+                // frames never stack between GPU encode and network transmit.
+                if pacer_queued.load(Ordering::Acquire) >= 1 {
                     maybe_send_telemetry(
                         &mut last_telemetry_at,
                         &mut encoded_count,
@@ -3432,9 +3487,10 @@ pub async fn serve_authenticated_peer(
                             if g.decision.target_bitrate_kbps > 8_000 {
                                 g.decision.target_bitrate_kbps = 8_000;
                             }
-                        } else if post_idle_resume && !fast_direct_path && g.auto_bitrate {
-                            if g.decision.target_bitrate_kbps > 16_000 {
-                                g.decision.target_bitrate_kbps = 16_000;
+                        } else if post_idle_resume && !low_rtt_direct && g.auto_bitrate {
+                            g.wan_idle_resumed = true;
+                            if g.decision.target_bitrate_kbps > 12_000 {
+                                g.decision.target_bitrate_kbps = 12_000;
                             }
                         }
                         let fk = g.force_keyframe;
@@ -3720,9 +3776,12 @@ pub async fn serve_authenticated_peer(
                     fast_direct_path,
                     path_rtt,
                 };
+                let job_bytes = job.encoded.payload.len() as u64;
                 pacer_queued.fetch_add(1, Ordering::Release);
+                pacer_pending_bytes.fetch_add(job_bytes, Ordering::Release);
                 if pacer_tx.send(job).is_err() {
                     pacer_queued.fetch_sub(1, Ordering::Release);
+                    pacer_pending_bytes.fetch_sub(job_bytes, Ordering::Release);
                     break;
                 }
 
