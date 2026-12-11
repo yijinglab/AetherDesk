@@ -2076,6 +2076,18 @@ impl GpuVideoState {
             }
         };
 
+        let ui_scale = self.ui_scale();
+        let top_px = overlay::effective_top_bar_height_px(ui_scale, now_fs)
+            .min(tex_h.saturating_sub(1));
+        let maybe_backdrop = self.overlay_renderer.prepare(
+            &self.device,
+            &self.queue,
+            tex_w,
+            tex_h,
+            ui_scale,
+            &mut self.overlay_state,
+        );
+
         let view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -2084,6 +2096,31 @@ impl GpuVideoState {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Viewport Present Encoder"),
             });
+
+        // Fast 1/4-resolution video backdrop pass rendered ONLY while a frosted-glass popover,
+        // floating fullscreen capsule, drawer, toast, or modal is open (`backdrop-filter: blur(16px)`).
+        if let Some((bd_view, bd_w, bd_h)) = maybe_backdrop {
+            let mut bd_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Glass Backdrop Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: bd_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            bd_pass.set_viewport(0.0, 0.0, bd_w as f32, bd_h as f32, 0.0, 1.0);
+            if self.has_first_frame {
+                bd_pass.set_pipeline(&self.pipeline);
+                bd_pass.set_bind_group(0, &self.bind_group, &[]);
+                bd_pass.draw(0..3, 0..1);
+            }
+        }
 
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2101,9 +2138,6 @@ impl GpuVideoState {
                 occlusion_query_set: None,
             });
             rpass.set_viewport(0.0, 0.0, tex_w as f32, tex_h as f32, 0.0, 1.0);
-            let ui_scale = self.ui_scale();
-            let top_px = overlay::effective_top_bar_height_px(ui_scale, now_fs)
-                .min(tex_h.saturating_sub(1));
             if self.has_first_frame {
                 rpass.set_scissor_rect(0, top_px, tex_w, tex_h.saturating_sub(top_px).max(1));
                 rpass.set_pipeline(&self.pipeline);
@@ -2116,15 +2150,7 @@ impl GpuVideoState {
                 rpass.draw(0..3, 0..1);
             }
             rpass.set_scissor_rect(0, 0, tex_w, tex_h);
-            self.overlay_renderer.prepare_and_draw(
-                &self.device,
-                &self.queue,
-                &mut rpass,
-                tex_w,
-                tex_h,
-                ui_scale,
-                &mut self.overlay_state,
-            );
+            self.overlay_renderer.draw(&mut rpass);
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));

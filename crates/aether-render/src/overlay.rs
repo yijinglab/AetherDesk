@@ -1,6 +1,7 @@
-//! Permanently docked top header bar (AetherDesk Slate-Dark Pro aesthetic with anti-aliased SDF
-//! vector icons), interactive Status Details and unified Control popovers, right-side file transfer
-//! drawer, and bidirectional disconnect confirmation modal rendered natively onto the wgpu swapchain.
+//! Permanently docked top header bar (macOS / Linear light vibrancy aesthetic with anti-aliased SDF
+//! vector icons, GPU frosted-glass backdrop blur, segmented controls, switches, and `<kbd>` badges),
+//! interactive Status Details and unified Control popovers, right-side file transfer drawer, and
+//! bidirectional disconnect confirmation modal rendered natively onto the wgpu swapchain.
 
 use crate::DisplayScaleMode;
 use aether_codec::StreamResolution;
@@ -73,6 +74,42 @@ pub enum OverlayPopover {
     StatusDetails,
     Control,
 }
+
+#[derive(Debug, Clone, Copy)]
+pub struct GlassRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub radius: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TextWeight {
+    Regular,
+    Medium,
+    Semibold,
+    Bold,
+}
+
+// ============================================================================
+// Linear / macOS Light Vibrancy Design Tokens
+// ============================================================================
+const ACCENT_INDIGO: [u8; 4] = [79, 70, 229, 255]; // #4F46E5 (Indigo-600)
+const ACCENT_INDIGO_HOVER: [u8; 4] = [67, 56, 202, 255]; // #4338CA (Indigo-700)
+const ACCENT_INDIGO_SOFT: [u8; 4] = [238, 242, 255, 242]; // #EEF2FF (Indigo-50)
+const ACCENT_INDIGO_BORDER: [u8; 4] = [79, 70, 229, 48];
+const HAIRLINE_BORDER: [u8; 4] = [15, 23, 42, 16]; // 1px solid rgba(15,23,42,0.06)
+const HAIRLINE_SUBTLE: [u8; 4] = [15, 23, 42, 12];
+const HAIRLINE_DIVIDER: [u8; 4] = [15, 23, 42, 14];
+const CARD_SPECULAR_TOP: [u8; 4] = [255, 255, 255, 210];
+const GLASS_PANEL_BG: [u8; 4] = [255, 255, 255, 206]; // ~81% frosted white over GPU blur(16px)
+const TOP_BAR_BG: [u8; 4] = [250, 251, 253, 255]; // #FAFBFC
+const TRACK_BG: [u8; 4] = [241, 245, 249, 230]; // #F1F5F9
+const TEXT_PRIMARY: [u8; 4] = [15, 23, 42, 255]; // #0F172A
+const TEXT_SECONDARY: [u8; 4] = [51, 65, 85, 255]; // #334155
+const TEXT_MUTED: [u8; 4] = [100, 116, 139, 255]; // #64748B
+const TEXT_DISABLED: [u8; 4] = [148, 163, 184, 255]; // #94A3B8
 
 #[derive(Debug, Clone)]
 pub struct HitTarget {
@@ -158,6 +195,7 @@ pub struct OverlayState {
     pub file_entries: Vec<RemoteDirEntry>,
     pub file_error: Option<String>,
     pub hits: Vec<HitTarget>,
+    pub glass_rects: Vec<GlassRect>,
     pub dirty: bool,
     pub tex_w: u32,
     pub tex_h: u32,
@@ -204,6 +242,7 @@ impl Default for OverlayState {
             file_entries: Vec::new(),
             file_error: None,
             hits: Vec::new(),
+            glass_rects: Vec::new(),
             dirty: true,
             tex_w: 0,
             tex_h: 0,
@@ -246,7 +285,7 @@ struct GlyphRun {
 
 #[cfg(target_os = "windows")]
 mod win_text {
-    use super::GlyphRun;
+    use super::{GlyphRun, TextWeight};
     use std::collections::HashMap;
     use std::sync::OnceLock;
 
@@ -320,14 +359,14 @@ mod win_text {
 
     static GAMMA_LUT: OnceLock<[u8; 1021]> = OnceLock::new();
 
-    /// Stem-darkening sRGB coverage LUT (`powf(0.72)`) applied after 2x2 box downsampling so
-    /// dark-on-light UI glyphs blended through `Rgba8UnormSrgb` look bold, crisp, and uniform.
+    /// Clean sRGB coverage LUT (`powf(0.86)`) applied after 2x2 box downsampling so `Regular`,
+    /// `Medium`, `Semibold`, and `Bold` weights stay crisp and well-differentiated on `Rgba8Unorm`.
     fn gamma_lut() -> &'static [u8; 1021] {
         GAMMA_LUT.get_or_init(|| {
             let mut lut = [0u8; 1021];
             for (i, slot) in lut.iter_mut().enumerate().skip(1) {
                 let norm = (i as f32) / 1020.0;
-                *slot = (norm.powf(0.72) * 255.0).round().clamp(1.0, 255.0) as u8;
+                *slot = (norm.powf(0.86) * 255.0).round().clamp(1.0, 255.0) as u8;
             }
             lut
         })
@@ -347,8 +386,8 @@ mod win_text {
         dib_bits: *mut u32,
         dib_w: u32,
         dib_h: u32,
-        fonts: HashMap<(u16, bool), isize>,
-        cache: HashMap<(String, u16, bool), GlyphRun>,
+        fonts: HashMap<(u16, TextWeight, bool), isize>,
+        cache: HashMap<(String, u16, TextWeight, bool), GlyphRun>,
     }
 
     unsafe impl Send for TextEngine {}
@@ -387,22 +426,31 @@ mod win_text {
     }
 
     impl TextEngine {
-        fn ensure_font(&mut self, ss_px_height: u16, bold: bool) -> isize {
-            let key = (ss_px_height.max(16), bold);
+        fn ensure_font(&mut self, ss_px_height: u16, weight: TextWeight, mono: bool) -> isize {
+            let key = (ss_px_height.max(16), weight, mono);
             if let Some(&hf) = self.fonts.get(&key) {
                 return hf;
             }
-            let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
-            // Use Semibold (600) for regular UI text and Bold (700) for active/header labels so
-            // CJK + Latin glyphs never degenerate into thin washed-out hairlines.
-            let weight = if bold { 700 } else { 600 };
+            // Tabular monospace (`Consolas`) for numeric telemetry, timers, codes, and `<kbd>`
+            // keycaps; `Microsoft YaHei UI` with genuine 400/500/600/700 hierarchy for UI text.
+            let face: Vec<u16> = if mono {
+                "Consolas\0".encode_utf16().collect()
+            } else {
+                "Microsoft YaHei UI\0".encode_utf16().collect()
+            };
+            let c_weight = match weight {
+                TextWeight::Regular => 400,
+                TextWeight::Medium => 500,
+                TextWeight::Semibold => 600,
+                TextWeight::Bold => 700,
+            };
             let hf = unsafe {
                 CreateFontW(
                     -(i32::from(key.0)),
                     0,
                     0,
                     0,
-                    weight,
+                    c_weight,
                     0,
                     0,
                     0,
@@ -459,20 +507,32 @@ mod win_text {
         }
 
         #[inline(never)]
-        pub fn shape_and_rasterize(&mut self, text: &str, px_height: u16, bold: bool) -> &GlyphRun {
-            let key = (text.to_string(), px_height.max(10), bold);
+        pub fn shape_and_rasterize(
+            &mut self,
+            text: &str,
+            px_height: u16,
+            weight: TextWeight,
+            mono: bool,
+        ) -> &GlyphRun {
+            let key = (text.to_string(), px_height.max(10), weight, mono);
             if !self.cache.contains_key(&key) {
                 if self.cache.len() >= 512 {
                     self.cache.clear();
                 }
-                let run = self.rasterize_uncached(text, key.1, bold);
+                let run = self.rasterize_uncached(text, key.1, weight, mono);
                 self.cache.insert(key.clone(), run);
             }
             self.cache.get(&key).expect("cached glyph run")
         }
 
         #[inline(never)]
-        fn rasterize_uncached(&mut self, text: &str, px_height: u16, bold: bool) -> GlyphRun {
+        fn rasterize_uncached(
+            &mut self,
+            text: &str,
+            px_height: u16,
+            weight: TextWeight,
+            mono: bool,
+        ) -> GlyphRun {
             if text.is_empty() || self.hdc == 0 {
                 return GlyphRun {
                     width: 0,
@@ -482,7 +542,7 @@ mod win_text {
             }
             let wide: Vec<u16> = text.encode_utf16().collect();
             let ss_px = px_height.saturating_mul(2).clamp(20, 160);
-            let hf = self.ensure_font(ss_px, bold);
+            let hf = self.ensure_font(ss_px, weight, mono);
             unsafe {
                 if hf != 0 {
                     let _ = SelectObject(self.hdc, hf);
@@ -557,7 +617,7 @@ mod win_text {
 
 #[cfg(not(target_os = "windows"))]
 mod fallback_text {
-    use super::GlyphRun;
+    use super::{GlyphRun, TextWeight};
     use ab_glyph::{point, Font, FontRef, FontVec, PxScale, ScaleFont};
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
@@ -741,10 +801,23 @@ mod fallback_text {
 
     impl TextEngine {
         #[inline(never)]
-        pub fn shape_and_rasterize(&mut self, text: &str, px_height: u16, bold: bool) -> GlyphRun {
+        pub fn shape_and_rasterize(
+            &mut self,
+            text: &str,
+            px_height: u16,
+            weight: TextWeight,
+            mono: bool,
+        ) -> GlyphRun {
             let fonts = init_system_fonts();
             if let Some(ref primary) = fonts.primary {
-                return rasterize_truetype(primary, fonts.fallback.as_ref(), text, px_height, bold);
+                return rasterize_truetype(
+                    primary,
+                    fonts.fallback.as_ref(),
+                    text,
+                    px_height,
+                    weight,
+                    mono,
+                );
             }
             rasterize_ascii_fallback(text, px_height)
         }
@@ -755,7 +828,8 @@ mod fallback_text {
         fallback: Option<&FontVec>,
         text: &str,
         px_height: u16,
-        bold: bool,
+        weight: TextWeight,
+        mono: bool,
     ) -> GlyphRun {
         let out_h = (px_height as u32).max(10);
         if text.is_empty() {
@@ -770,7 +844,32 @@ mod fallback_text {
         let ascent = p_scaled.ascent();
         let descent = p_scaled.descent();
         let line_span = (ascent - descent).max(1.0);
-        let baseline_y = ((out_h as f32 - line_span) * 0.5 + ascent).clamp(ascent * 0.72, out_h as f32 - 1.0);
+        let baseline_y =
+            ((out_h as f32 - line_span) * 0.5 + ascent).clamp(ascent * 0.72, out_h as f32 - 1.0);
+
+        let extra_adv = match weight {
+            TextWeight::Regular => 0.0,
+            TextWeight::Medium => 0.15,
+            TextWeight::Semibold => 0.35,
+            TextWeight::Bold => 0.50,
+        };
+        // Precompute fixed tabular advance across ASCII digits `'0'..='9'` so numeric telemetry,
+        // timers, and `<kbd>` badges align with zero jitter (`tabular-nums`).
+        let mut digit_adv: f32 = 0.0;
+        for d in '0'..='9' {
+            let g = primary.glyph_id(d);
+            let a = if g.0 != 0 {
+                p_scaled.h_advance(g)
+            } else if let Some(fb) = fallback {
+                fb.as_scaled(scale).h_advance(fb.glyph_id(d))
+            } else {
+                p_scaled.h_advance(g)
+            };
+            if a > digit_adv {
+                digit_adv = a;
+            }
+        }
+        digit_adv = (digit_adv + extra_adv).max(px_height as f32 * 0.52);
 
         struct Positioned {
             use_fallback: bool,
@@ -796,31 +895,55 @@ mod fallback_text {
                 (false, p_gid)
             };
 
+            let tabular_cell = ch.is_ascii_digit() || (mono && ch.is_ascii() && !ch.is_whitespace());
             if !use_fb {
-                if let Some(prev) = prev_primary_gid {
-                    pen_x += p_scaled.kern(prev, gid);
+                let raw_adv = p_scaled.h_advance(gid) + extra_adv;
+                if tabular_cell {
+                    let cell = digit_adv.max(raw_adv);
+                    let gx = pen_x + (cell - raw_adv) * 0.5;
+                    positioned.push(Positioned {
+                        use_fallback: false,
+                        glyph: gid.with_scale_and_position(scale, point(gx, baseline_y)),
+                    });
+                    pen_x += cell;
+                    prev_primary_gid = None;
+                } else {
+                    if let Some(prev) = prev_primary_gid {
+                        pen_x += p_scaled.kern(prev, gid);
+                    }
+                    positioned.push(Positioned {
+                        use_fallback: false,
+                        glyph: gid.with_scale_and_position(scale, point(pen_x, baseline_y)),
+                    });
+                    pen_x += raw_adv;
+                    prev_primary_gid = Some(gid);
                 }
-                let advance = p_scaled.h_advance(gid) + if bold { 0.45 } else { 0.0 };
-                positioned.push(Positioned {
-                    use_fallback: false,
-                    glyph: gid.with_scale_and_position(scale, point(pen_x, baseline_y)),
-                });
-                pen_x += advance;
-                prev_primary_gid = Some(gid);
             } else if let Some(fb) = fallback {
                 let fb_scaled = fb.as_scaled(scale);
-                let advance = fb_scaled.h_advance(gid) + if bold { 0.45 } else { 0.0 };
+                let raw_adv = fb_scaled.h_advance(gid) + extra_adv;
+                let (gx, step) = if tabular_cell {
+                    let cell = digit_adv.max(raw_adv);
+                    (pen_x + (cell - raw_adv) * 0.5, cell)
+                } else {
+                    (pen_x, raw_adv)
+                };
                 positioned.push(Positioned {
                     use_fallback: true,
-                    glyph: gid.with_scale_and_position(scale, point(pen_x, baseline_y)),
+                    glyph: gid.with_scale_and_position(scale, point(gx, baseline_y)),
                 });
-                pen_x += advance;
+                pen_x += step;
                 prev_primary_gid = None;
             }
         }
 
         let out_w = (pen_x.ceil() as u32 + 2).max(1);
         let mut alpha = vec![0u8; (out_w * out_h) as usize];
+        let cov_gamma = match weight {
+            TextWeight::Regular => 0.94,
+            TextWeight::Medium => 0.85,
+            TextWeight::Semibold => 0.78,
+            TextWeight::Bold => 0.72,
+        };
 
         for item in positioned {
             let font_ref = if item.use_fallback {
@@ -835,7 +958,7 @@ mod fallback_text {
                     let py = bb.min.y.floor() as i32 + gy as i32;
                     if px >= 0 && py >= 0 && (px as u32) < out_w && (py as u32) < out_h {
                         let c = cov.clamp(0.0, 1.0);
-                        let boosted = if bold { c.powf(0.76) } else { c.powf(0.88) };
+                        let boosted = c.powf(cov_gamma);
                         let a = (boosted * 255.0).round().clamp(0.0, 255.0) as u8;
                         let idx = (py as u32 * out_w + px as u32) as usize;
                         if a > alpha[idx] {
@@ -846,12 +969,16 @@ mod fallback_text {
             }
         }
 
-        if bold && out_w >= 2 {
-            // Subtle horizontal stem-darkening matching Windows GDI bold clarity on HiDPI/Retina.
+        let stem_boost: u16 = match weight {
+            TextWeight::Regular | TextWeight::Medium => 0,
+            TextWeight::Semibold => 120,
+            TextWeight::Bold => 168,
+        };
+        if stem_boost > 0 && out_w >= 2 {
             for y in 0..out_h {
                 let row = (y * out_w) as usize;
                 for x in (1..out_w as usize).rev() {
-                    let left = ((alpha[row + x - 1] as u16) * 165 / 255) as u8;
+                    let left = ((alpha[row + x - 1] as u16) * stem_boost / 255) as u8;
                     if left > alpha[row + x] {
                         alpha[row + x] = left;
                     }
@@ -976,21 +1103,28 @@ use win_text::TextEngine;
 use fallback_text::TextEngine;
 
 pub struct OverlayRenderer {
+    surface_format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    backdrop_sampler: wgpu::Sampler,
     texture: wgpu::Texture,
+    backdrop_texture: wgpu::Texture,
+    backdrop_view: wgpu::TextureView,
+    glass_uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     pixels: Vec<u8>,
     tex_w: u32,
     tex_h: u32,
+    backdrop_w: u32,
+    backdrop_h: u32,
     text_engine: TextEngine,
 }
 
 impl OverlayRenderer {
     pub fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Overlay Quad Shader"),
+            label: Some("Overlay Glass Quad Shader"),
             source: wgpu::ShaderSource::Wgsl(OVERLAY_WGSL.into()),
         });
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1010,6 +1144,32 @@ impl OverlayRenderer {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -1051,29 +1211,77 @@ impl OverlayRenderer {
             label: Some("Overlay Nearest Sampler"),
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
-        let (texture, bind_group) = Self::alloc_tex(device, &bind_group_layout, &sampler, 16, 16);
+        let backdrop_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Overlay Glass Backdrop Linear Sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let glass_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Overlay Glass Uniforms"),
+            size: 96,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let (texture, backdrop_texture, backdrop_view, bind_group) = Self::alloc_textures(
+            device,
+            surface_format,
+            &bind_group_layout,
+            &sampler,
+            &backdrop_sampler,
+            &glass_uniform_buf,
+            16,
+            16,
+            4,
+            4,
+        );
         Self {
+            surface_format,
             pipeline,
             bind_group_layout,
             sampler,
+            backdrop_sampler,
             texture,
+            backdrop_texture,
+            backdrop_view,
+            glass_uniform_buf,
             bind_group,
             pixels: vec![0; 16 * 16 * 4],
             tex_w: 16,
             tex_h: 16,
+            backdrop_w: 4,
+            backdrop_h: 4,
             text_engine: TextEngine::default(),
         }
     }
 
-    fn alloc_tex(
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_textures(
         device: &wgpu::Device,
+        surface_format: wgpu::TextureFormat,
         layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
+        backdrop_sampler: &wgpu::Sampler,
+        glass_uniform_buf: &wgpu::Buffer,
         w: u32,
         h: u32,
-    ) -> (wgpu::Texture, wgpu::BindGroup) {
+        bw: u32,
+        bh: u32,
+    ) -> (wgpu::Texture, wgpu::Texture, wgpu::TextureView, wgpu::BindGroup) {
+        // CRITICAL: Match swapchain sRGB transfer semantics! `GpuVideoState` uses non-sRGB
+        // `Bgra8Unorm`; using `Rgba8UnormSrgb` here previously applied hardware `c^2.2` decoding
+        // without re-encoding, distorting `#2563EB` into glaring `#001AE6` and darkening borders.
+        let overlay_format = if surface_format.is_srgb() {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Overlay RGBA Texture"),
             size: wgpu::Extent3d {
@@ -1084,11 +1292,26 @@ impl OverlayRenderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format: overlay_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        let bd_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Overlay Glass Backdrop Texture"),
+            size: wgpu::Extent3d {
+                width: bw.max(1),
+                height: bh.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: surface_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bd_view = bd_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Overlay BindGroup"),
             layout,
@@ -1101,30 +1324,62 @@ impl OverlayRenderer {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&bd_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(backdrop_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: glass_uniform_buf.as_entire_binding(),
+                },
             ],
         });
-        (tex, bg)
+        (tex, bd_tex, bd_view, bg)
     }
 
-    pub fn prepare_and_draw<'a>(
-        &'a mut self,
+    /// Updates the CPU-rasterized overlay texture and frosted-glass uniform buffer when dirty.
+    /// Returns `Some((backdrop_view, backdrop_w, backdrop_h))` iff at least one frosted-glass panel
+    /// is currently visible so the caller renders the 1/4-scale video backdrop pass on demand.
+    pub fn prepare(
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        rpass: &mut wgpu::RenderPass<'a>,
         surf_w: u32,
         surf_h: u32,
         ui_scale: f32,
         state: &mut OverlayState,
-    ) {
+    ) -> Option<(&wgpu::TextureView, u32, u32)> {
         let w = surf_w.max(1);
         let h = surf_h.max(1);
-        let scale_q = (ui_scale.clamp(1.0, 2.25) * 100.0).round() as u32;
+        let clamped_s = ui_scale.clamp(1.0, 2.25);
+        let scale_q = (clamped_s * 100.0).round() as u32;
         if self.tex_w != w || self.tex_h != h {
+            let bw = (w / 4).max(1);
+            let bh = (h / 4).max(1);
             self.tex_w = w;
             self.tex_h = h;
+            self.backdrop_w = bw;
+            self.backdrop_h = bh;
             self.pixels.resize((w * h * 4) as usize, 0);
-            let (t, bg) = Self::alloc_tex(device, &self.bind_group_layout, &self.sampler, w, h);
+            let (t, bdt, bdv, bg) = Self::alloc_textures(
+                device,
+                self.surface_format,
+                &self.bind_group_layout,
+                &self.sampler,
+                &self.backdrop_sampler,
+                &self.glass_uniform_buf,
+                w,
+                h,
+                bw,
+                bh,
+            );
             self.texture = t;
+            self.backdrop_texture = bdt;
+            self.backdrop_view = bdv;
             self.bind_group = bg;
             state.dirty = true;
         }
@@ -1138,7 +1393,7 @@ impl OverlayRenderer {
                 &mut self.text_engine,
                 w,
                 h,
-                ui_scale.clamp(1.0, 2.25),
+                clamped_s,
                 state,
             );
             queue.write_texture(
@@ -1160,7 +1415,35 @@ impl OverlayRenderer {
                     depth_or_array_layers: 1,
                 },
             );
+            let count = state.glass_rects.len().min(4);
+            let mut words = [0.0f32; 24];
+            words[0] = w as f32;
+            words[1] = h as f32;
+            words[2] = 16.0 * clamped_s;
+            words[3] = count as f32;
+            for (i, gr) in state.glass_rects.iter().take(4).enumerate() {
+                let base = 4 + i * 4;
+                words[base] = gr.x as f32;
+                words[base + 1] = gr.y as f32;
+                words[base + 2] = gr.w as f32;
+                words[base + 3] = gr.h as f32;
+                words[20 + i] = gr.radius as f32;
+            }
+            let mut ubytes = [0u8; 96];
+            for (i, f) in words.iter().enumerate() {
+                ubytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_ne_bytes());
+            }
+            queue.write_buffer(&self.glass_uniform_buf, 0, &ubytes);
         }
+        if state.glass_rects.is_empty() {
+            None
+        } else {
+            Some((&self.backdrop_view, self.backdrop_w, self.backdrop_h))
+        }
+    }
+
+    pub fn draw<'a>(&'a self, rpass: &mut wgpu::RenderPass<'a>) {
+        let _ = &self.backdrop_texture;
         rpass.set_pipeline(&self.pipeline);
         rpass.set_bind_group(0, &self.bind_group, &[]);
         rpass.draw(0..3, 0..1);
@@ -1172,8 +1455,14 @@ fn sc(px: u32, s: f32) -> u32 {
 }
 
 #[inline(never)]
-fn measure_text(te: &mut TextEngine, text: &str, px: u16, bold: bool) -> (u32, u32) {
-    let run = te.shape_and_rasterize(text, px, bold);
+fn measure_text(
+    te: &mut TextEngine,
+    text: &str,
+    px: u16,
+    weight: TextWeight,
+    mono: bool,
+) -> (u32, u32) {
+    let run = te.shape_and_rasterize(text, px, weight, mono);
     (run.width, run.height)
 }
 
@@ -1189,13 +1478,14 @@ fn draw_label(
     max_w: u32,
     text: &str,
     px: u16,
-    bold: bool,
+    weight: TextWeight,
+    mono: bool,
     color: [u8; 4],
 ) -> u32 {
     if max_w == 0 || text.is_empty() {
         return 0;
     }
-    let run = te.shape_and_rasterize(text, px, bold);
+    let run = te.shape_and_rasterize(text, px, weight, mono);
     let draw_w = run.width.min(max_w);
     let draw_h = run.height;
     let x1 = (x + draw_w).min(w);
@@ -1251,7 +1541,9 @@ fn rasterize_scene(
 ) {
     buf.fill(0);
     state.hits.clear();
+    state.glass_rects.clear();
 
+    let f_kbd = sc(11, s) as u16;
     let f_sm = sc(12, s) as u16;
     let f_md = sc(13, s) as u16;
     let f_lg = sc(15, s) as u16;
@@ -1262,17 +1554,25 @@ fn rasterize_scene(
     };
 
     // ========================================================================
-    // 1. Fullscreen Top-Right Floating Control Pill  OR  Windowed Top Header Bar
+    // 1. Fullscreen Top-Right Floating Frosted Pill  OR  Windowed Top Bar
     // ========================================================================
     let (pop_y, toast_y, drawer_top_y) = if state.is_fullscreen {
         let ctrl_open = state.open_popover == Some(OverlayPopover::Control);
-        let (ctrl_tw, ctrl_th) = measure_text(te, "控制", f_md, true);
+        let (ctrl_tw, ctrl_th) = measure_text(te, "控制", f_md, TextWeight::Medium, false);
         let pad_x = sc(12, s);
         let sig_w = sc(15, s);
         let sliders_w = sc(14, s);
         let chev_w = sc(8, s);
         let fab_h = sc(32, s).min(h.saturating_sub(4)).max(1);
-        let fab_w = (pad_x + sig_w + sc(7, s) + sliders_w + sc(6, s) + ctrl_tw + sc(6, s) + chev_w + pad_x)
+        let fab_w = (pad_x
+            + sig_w
+            + sc(8, s)
+            + sliders_w
+            + sc(6, s)
+            + ctrl_tw
+            + sc(6, s)
+            + chev_w
+            + pad_x)
             .min(w.saturating_sub(sc(16, s)));
         let fab_x = w.saturating_sub(fab_w + sc(14, s));
         let fab_y = sc(10, s);
@@ -1281,34 +1581,34 @@ fn rasterize_scene(
         state.status_pill_x = fab_x + fab_w;
 
         let fab_hov = rect_hovered(hover, fab_x, fab_y, fab_w, fab_h);
-        let (fab_bg, fab_bd, fab_fg, sig_override) = if ctrl_open {
+        let (fab_bg, fab_bd, fab_fg, icon_col) = if ctrl_open {
             (
-                [37, 99, 235, 250],
-                [29, 78, 216, 255],
-                [255, 255, 255, 255],
-                Some([191, 219, 254, 255]),
+                [238, 242, 255, 226],
+                ACCENT_INDIGO_BORDER,
+                ACCENT_INDIGO,
+                ACCENT_INDIGO,
             )
         } else if fab_hov {
-            (
-                [255, 255, 255, 252],
-                [96, 165, 250, 255],
-                [29, 78, 216, 255],
-                None,
-            )
+            ([255, 255, 255, 232], HAIRLINE_BORDER, TEXT_PRIMARY, ACCENT_INDIGO)
         } else {
-            (
-                [255, 255, 255, 228],
-                [203, 213, 225, 240],
-                [15, 23, 42, 255],
-                None,
-            )
+            ([255, 255, 255, 198], HAIRLINE_BORDER, TEXT_PRIMARY, ACCENT_INDIGO)
         };
-        draw_soft_shadow(buf, w, h, fab_x, fab_y, fab_w, fab_h, fab_rad, s, 44);
-        blend_rounded_rect(buf, w, h, fab_x, fab_y, fab_w, fab_h, fab_rad, fab_bg);
-        stroke_rounded_rect(buf, w, h, fab_x, fab_y, fab_w, fab_h, fab_rad, fab_bd);
+        draw_glass_card(
+            buf,
+            &mut state.glass_rects,
+            w,
+            h,
+            fab_x,
+            fab_y,
+            fab_w,
+            fab_h,
+            fab_rad,
+            s,
+            fab_bg,
+            fab_bd,
+        );
 
-        let sig_col = sig_override
-            .unwrap_or_else(|| signal_color(state.status_details.signal_level, state.hud_warn));
+        let sig_col = signal_color(state.status_details.signal_level, state.hud_warn);
         draw_icon_signal_bars(
             buf,
             w,
@@ -1319,25 +1619,25 @@ fn rasterize_scene(
             state.status_details.signal_level,
             sig_col,
         );
-        let sliders_cx = (fab_x + pad_x + sig_w + sc(7, s)) as f32 + sliders_w as f32 * 0.5;
+        let sliders_cx = (fab_x + pad_x + sig_w + sc(8, s)) as f32 + sliders_w as f32 * 0.5;
         let fab_cy = fab_y as f32 + fab_h as f32 * 0.5;
-        let icon_col = if ctrl_open {
-            [255, 255, 255, 255]
-        } else {
-            [37, 99, 235, 255]
-        };
         draw_icon_sliders(buf, w, h, sliders_cx, fab_cy, s, icon_col);
         draw_label(
             buf,
             te,
             w,
             h,
-            fab_x + pad_x + sig_w + sc(7, s) + sliders_w + sc(6, s),
+            fab_x + pad_x + sig_w + sc(8, s) + sliders_w + sc(6, s),
             fab_y + (fab_h.saturating_sub(ctrl_th)) / 2,
             ctrl_tw + sc(2, s),
             "控制",
             f_md,
-            true,
+            if ctrl_open {
+                TextWeight::Semibold
+            } else {
+                TextWeight::Medium
+            },
+            false,
             fab_fg,
         );
         draw_icon_chevron_down(
@@ -1348,7 +1648,7 @@ fn rasterize_scene(
             fab_cy,
             s,
             ctrl_open,
-            fab_fg,
+            if ctrl_open { ACCENT_INDIGO } else { TEXT_MUTED },
         );
         state.hits.push(HitTarget {
             x: fab_x,
@@ -1360,21 +1660,11 @@ fn rasterize_scene(
 
         (fab_y + fab_h + sc(8, s), sc(12, s), fab_y + fab_h + sc(4, s))
     } else {
-        // Windowed / Maximized Unified Single-Row Custom Titlebar & Control Bar (`40px` Light UI)
+        // Windowed / Maximized Unified Single-Row Custom Titlebar & Control Bar (`40px` Linear Light)
         let top_bar_h = top_bar_height_px(s).min(h);
-        blend_rounded_rect(buf, w, h, 0, 0, w, top_bar_h, 0, [248, 250, 252, 255]);
+        blend_rounded_rect(buf, w, h, 0, 0, w, top_bar_h, 0, TOP_BAR_BG);
         if top_bar_h >= 2 {
-            blend_rounded_rect(
-                buf,
-                w,
-                h,
-                0,
-                top_bar_h - 1,
-                w,
-                1,
-                0,
-                [203, 213, 225, 255],
-            );
+            blend_rounded_rect(buf, w, h, 0, top_bar_h - 1, w, 1, 0, HAIRLINE_BORDER);
         }
         state.hits.push(HitTarget {
             x: 0,
@@ -1388,18 +1678,17 @@ fn rasterize_scene(
         let btn_y = (top_bar_h.saturating_sub(btn_h)) / 2;
         let btn_rad = sc(8, s);
         let gap = sc(6, s);
-        let icon_btn_w = sc(32, s);
+        let icon_btn_w = sc(30, s);
 
         // ---- 1a. Far-Right Window Caption Controls (Minimize ─, Maximize/Restore □/❐, Close ✕) ----
         let cap_w = sc(42, s);
         let cap_h = top_bar_h.saturating_sub(1).max(1);
         let cap_cy = cap_h as f32 * 0.5;
 
-        // Close (✕) — flush top-right, crimson highlight on hover
         let close_x = w.saturating_sub(cap_w);
         let close_hov = rect_hovered(hover, close_x, 0, cap_w, cap_h);
         if close_hov {
-            blend_rounded_rect(buf, w, h, close_x, 0, cap_w, cap_h, 0, [225, 29, 72, 250]);
+            blend_rounded_rect(buf, w, h, close_x, 0, cap_w, cap_h, 0, [225, 29, 72, 245]);
         }
         draw_icon_caption_close(
             buf,
@@ -1411,7 +1700,7 @@ fn rasterize_scene(
             if close_hov {
                 [255, 255, 255, 255]
             } else {
-                [51, 65, 85, 255]
+                TEXT_SECONDARY
             },
         );
         state.hits.push(HitTarget {
@@ -1422,17 +1711,12 @@ fn rasterize_scene(
             action: OverlayClick::RequestDisconnect,
         });
 
-        // Maximize / Restore (□ / ❐)
         let max_x = close_x.saturating_sub(cap_w);
         let max_hov = rect_hovered(hover, max_x, 0, cap_w, cap_h);
         if max_hov {
-            blend_rounded_rect(buf, w, h, max_x, 0, cap_w, cap_h, 0, [226, 232, 240, 255]);
+            blend_rounded_rect(buf, w, h, max_x, 0, cap_w, cap_h, 0, [15, 23, 42, 14]);
         }
-        let max_col = if max_hov {
-            [15, 23, 42, 255]
-        } else {
-            [51, 65, 85, 255]
-        };
+        let max_col = if max_hov { TEXT_PRIMARY } else { TEXT_SECONDARY };
         if state.is_maximized || state.is_fullscreen {
             draw_icon_caption_restore(
                 buf,
@@ -1462,11 +1746,10 @@ fn rasterize_scene(
             action: OverlayClick::ToggleMaximizeWindow,
         });
 
-        // Minimize (─)
         let min_x = max_x.saturating_sub(cap_w);
         let min_hov = rect_hovered(hover, min_x, 0, cap_w, cap_h);
         if min_hov {
-            blend_rounded_rect(buf, w, h, min_x, 0, cap_w, cap_h, 0, [226, 232, 240, 255]);
+            blend_rounded_rect(buf, w, h, min_x, 0, cap_w, cap_h, 0, [15, 23, 42, 14]);
         }
         draw_icon_caption_minimize(
             buf,
@@ -1475,11 +1758,7 @@ fn rasterize_scene(
             min_x as f32 + cap_w as f32 * 0.5,
             cap_cy,
             s,
-            if min_hov {
-                [15, 23, 42, 255]
-            } else {
-                [51, 65, 85, 255]
-            },
+            if min_hov { TEXT_PRIMARY } else { TEXT_SECONDARY },
         );
         state.hits.push(HitTarget {
             x: min_x,
@@ -1489,56 +1768,33 @@ fn rasterize_scene(
             action: OverlayClick::MinimizeWindow,
         });
 
-        // Subtle vertical separator between session controls and OS window caption buttons
+        // Subtle vertical hairline between session controls and OS window caption buttons
         let div_x = min_x.saturating_sub(sc(6, s));
         blend_rounded_rect(
             buf,
             w,
             h,
             div_x,
-            btn_y + sc(5, s),
+            btn_y + sc(6, s),
             1,
-            btn_h.saturating_sub(sc(10, s)),
+            btn_h.saturating_sub(sc(12, s)),
             0,
-            [203, 213, 225, 255],
+            HAIRLINE_DIVIDER,
         );
 
-        // ---- 1b. Right Session Controls (laid out right-to-left before the divider) ----
+        // ---- 1b. Right Session Controls (lightweight hairline surfaces + micro-shadows) ----
         let mut rx = div_x.saturating_sub(sc(8, s));
 
-        // (1) Standalone Disconnect Icon Button (exit-doorway `[→`)
+        // (1) Disconnect Icon Button (exit-doorway `[→`)
         let disc_x = rx.saturating_sub(icon_btn_w);
         let disc_hov = rect_hovered(hover, disc_x, btn_y, icon_btn_w, btn_h);
-        blend_rounded_rect(
-            buf,
-            w,
-            h,
-            disc_x,
-            btn_y,
-            icon_btn_w,
-            btn_h,
-            btn_rad,
-            if disc_hov {
-                [255, 228, 230, 255]
-            } else {
-                [255, 241, 242, 255]
-            },
-        );
-        stroke_rounded_rect(
-            buf,
-            w,
-            h,
-            disc_x,
-            btn_y,
-            icon_btn_w,
-            btn_h,
-            btn_rad,
-            if disc_hov {
-                [244, 63, 94, 255]
-            } else {
-                [253, 164, 175, 255]
-            },
-        );
+        if disc_hov {
+            blend_rounded_rect(buf, w, h, disc_x, btn_y, icon_btn_w, btn_h, btn_rad, [255, 228, 230, 255]);
+            stroke_rounded_rect(buf, w, h, disc_x, btn_y, icon_btn_w, btn_h, btn_rad, [244, 63, 94, 70]);
+        } else {
+            blend_rounded_rect(buf, w, h, disc_x, btn_y, icon_btn_w, btn_h, btn_rad, [255, 241, 242, 210]);
+            stroke_rounded_rect(buf, w, h, disc_x, btn_y, icon_btn_w, btn_h, btn_rad, [244, 63, 94, 34]);
+        }
         draw_icon_disconnect_exit(
             buf,
             w,
@@ -1561,16 +1817,19 @@ fn rasterize_scene(
         });
         rx = disc_x.saturating_sub(gap);
 
-        // (2) Standalone File Transfer Icon Button (folder icon)
+        // (2) File Transfer Icon Button
         let file_x = rx.saturating_sub(icon_btn_w);
         let file_hov = rect_hovered(hover, file_x, btn_y, icon_btn_w, btn_h);
         let (file_bg, file_bd, file_fg) = if state.show_files {
-            ([239, 246, 255, 255], [59, 130, 246, 255], [29, 78, 216, 255])
+            (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER, ACCENT_INDIGO)
         } else if file_hov {
-            ([239, 246, 255, 255], [147, 197, 253, 255], [29, 78, 216, 255])
+            ([255, 255, 255, 255], HAIRLINE_BORDER, ACCENT_INDIGO)
         } else {
-            ([255, 255, 255, 255], [203, 213, 225, 255], [51, 65, 85, 255])
+            ([255, 255, 255, 220], HAIRLINE_BORDER, TEXT_SECONDARY)
         };
+        if file_hov || state.show_files {
+            draw_micro_shadow(buf, w, h, file_x, btn_y, icon_btn_w, btn_h, btn_rad, s);
+        }
         blend_rounded_rect(buf, w, h, file_x, btn_y, icon_btn_w, btn_h, btn_rad, file_bg);
         stroke_rounded_rect(buf, w, h, file_x, btn_y, icon_btn_w, btn_h, btn_rad, file_bd);
         draw_icon_folder(
@@ -1591,20 +1850,23 @@ fn rasterize_scene(
         });
         rx = file_x.saturating_sub(gap);
 
-        // (3) Standalone Audio Icon Button (speaker + waves / muted cross)
+        // (3) Audio Mute Icon Button
         let aud_x = rx.saturating_sub(icon_btn_w);
         let aud_hov = rect_hovered(hover, aud_x, btn_y, icon_btn_w, btn_h);
         let (aud_bg, aud_bd, aud_fg) = if state.audio_muted {
             if aud_hov {
-                ([255, 228, 230, 255], [244, 63, 94, 255], [190, 18, 60, 255])
+                ([255, 228, 230, 255], [244, 63, 94, 70], [190, 18, 60, 255])
             } else {
-                ([255, 241, 242, 255], [253, 164, 175, 255], [225, 29, 72, 255])
+                ([255, 241, 242, 230], [244, 63, 94, 38], [225, 29, 72, 255])
             }
         } else if aud_hov {
-            ([239, 246, 255, 255], [147, 197, 253, 255], [29, 78, 216, 255])
+            ([255, 255, 255, 255], HAIRLINE_BORDER, ACCENT_INDIGO)
         } else {
-            ([255, 255, 255, 255], [203, 213, 225, 255], [51, 65, 85, 255])
+            ([255, 255, 255, 220], HAIRLINE_BORDER, TEXT_SECONDARY)
         };
+        if aud_hov {
+            draw_micro_shadow(buf, w, h, aud_x, btn_y, icon_btn_w, btn_h, btn_rad, s);
+        }
         blend_rounded_rect(buf, w, h, aud_x, btn_y, icon_btn_w, btn_h, btn_rad, aud_bg);
         stroke_rounded_rect(buf, w, h, aud_x, btn_y, icon_btn_w, btn_h, btn_rad, aud_bd);
         draw_icon_speaker(
@@ -1626,8 +1888,8 @@ fn rasterize_scene(
         });
         rx = aud_x.saturating_sub(gap);
 
-        // (4) Standalone Control Menu Button (sliders icon + bold "控制" + chevron)
-        let (ctrl_tw, ctrl_th) = measure_text(te, "控制", f_md, true);
+        // (4) Control Menu Button — soft Indigo tint when open (zero heavy solid blue block!)
+        let (ctrl_tw, ctrl_th) = measure_text(te, "控制", f_md, TextWeight::Medium, false);
         let ctrl_pad = sc(10, s);
         let sliders_w = sc(14, s);
         let chev_w = sc(8, s);
@@ -1637,27 +1899,13 @@ fn rasterize_scene(
         let ctrl_open = state.open_popover == Some(OverlayPopover::Control);
         let ctrl_hov = rect_hovered(hover, ctrl_x, btn_y, ctrl_w, btn_h);
         let (ctrl_bg, ctrl_bd, ctrl_fg, ctrl_icon_fg) = if ctrl_open {
-            (
-                [37, 99, 235, 255],
-                [29, 78, 216, 255],
-                [255, 255, 255, 255],
-                [255, 255, 255, 255],
-            )
+            (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER, ACCENT_INDIGO, ACCENT_INDIGO)
         } else if ctrl_hov {
-            (
-                [239, 246, 255, 255],
-                [96, 165, 250, 255],
-                [29, 78, 216, 255],
-                [37, 99, 235, 255],
-            )
+            ([255, 255, 255, 255], ACCENT_INDIGO_BORDER, TEXT_PRIMARY, ACCENT_INDIGO)
         } else {
-            (
-                [255, 255, 255, 255],
-                [203, 213, 225, 255],
-                [15, 23, 42, 255],
-                [37, 99, 235, 255],
-            )
+            ([255, 255, 255, 245], HAIRLINE_BORDER, TEXT_PRIMARY, ACCENT_INDIGO)
         };
+        draw_micro_shadow(buf, w, h, ctrl_x, btn_y, ctrl_w, btn_h, btn_rad, s);
         blend_rounded_rect(buf, w, h, ctrl_x, btn_y, ctrl_w, btn_h, btn_rad, ctrl_bg);
         stroke_rounded_rect(buf, w, h, ctrl_x, btn_y, ctrl_w, btn_h, btn_rad, ctrl_bd);
         draw_icon_sliders(
@@ -1679,7 +1927,12 @@ fn rasterize_scene(
             ctrl_tw + sc(2, s),
             "控制",
             f_md,
-            true,
+            if ctrl_open {
+                TextWeight::Semibold
+            } else {
+                TextWeight::Medium
+            },
+            false,
             ctrl_fg,
         );
         draw_icon_chevron_down(
@@ -1690,7 +1943,7 @@ fn rasterize_scene(
             btn_y as f32 + btn_h as f32 * 0.5,
             s,
             ctrl_open,
-            ctrl_fg,
+            if ctrl_open { ACCENT_INDIGO } else { TEXT_MUTED },
         );
         state.hits.push(HitTarget {
             x: ctrl_x,
@@ -1701,29 +1954,29 @@ fn rasterize_scene(
         });
         rx = ctrl_x.saturating_sub(sc(8, s));
 
-        // (5) Clickable Status Pill (4-bar signal meter + bold latency/FPS + session timer)
-        let status_txt = format!(
-            "{}  {}",
-            state.hud_pill_text, state.status_details.session_timer_text
-        );
-        let (st_tw, st_th) = measure_text(te, &status_txt, f_md, true);
+        // (5) Clickable Status Pill (4-bar signal + tabular monospace RTT/FPS + muted timer)
+        let (hud_tw, hud_th) = measure_text(te, &state.hud_pill_text, f_sm, TextWeight::Medium, true);
+        let timer_txt = &state.status_details.session_timer_text;
+        let (tm_tw, tm_th) = measure_text(te, timer_txt, f_sm, TextWeight::Regular, true);
         let st_pad = sc(10, s);
         let sig_w = sc(15, s);
-        let st_w = (st_pad + sig_w + sc(7, s) + st_tw + sc(6, s) + chev_w + st_pad)
+        let inner_sep_w = sc(10, s);
+        let st_w = (st_pad + sig_w + sc(7, s) + hud_tw + inner_sep_w + tm_tw + sc(6, s) + chev_w + st_pad)
             .min(rx.saturating_sub(sc(120, s)).max(sc(104, s)));
         let st_x = rx.saturating_sub(st_w);
         state.status_pill_x = st_x;
         let st_open = state.open_popover == Some(OverlayPopover::StatusDetails);
         let st_hov = rect_hovered(hover, st_x, btn_y, st_w, btn_h);
         let (st_bg, st_bd, st_fg) = if st_open {
-            ([239, 246, 255, 255], [59, 130, 246, 255], [29, 78, 216, 255])
+            (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER, ACCENT_INDIGO)
         } else if state.hud_warn {
-            ([255, 251, 235, 255], [245, 158, 11, 255], [180, 83, 9, 255])
+            ([255, 251, 235, 250], [245, 158, 11, 88], [180, 83, 9, 255])
         } else if st_hov {
-            ([239, 246, 255, 255], [147, 197, 253, 255], [15, 23, 42, 255])
+            ([255, 255, 255, 255], ACCENT_INDIGO_BORDER, TEXT_PRIMARY)
         } else {
-            ([255, 255, 255, 255], [203, 213, 225, 255], [15, 23, 42, 255])
+            ([255, 255, 255, 245], HAIRLINE_BORDER, TEXT_PRIMARY)
         };
+        draw_micro_shadow(buf, w, h, st_x, btn_y, st_w, btn_h, btn_rad, s);
         blend_rounded_rect(buf, w, h, st_x, btn_y, st_w, btn_h, btn_rad, st_bg);
         stroke_rounded_rect(buf, w, h, st_x, btn_y, st_w, btn_h, btn_rad, st_bd);
         let sig_col = signal_color(state.status_details.signal_level, state.hud_warn);
@@ -1737,20 +1990,51 @@ fn rasterize_scene(
             state.status_details.signal_level,
             sig_col,
         );
+        let text_start_x = st_x + st_pad + sig_w + sc(7, s);
         let st_text_max_w = st_w.saturating_sub(st_pad * 2 + sig_w + sc(13, s) + chev_w);
-        draw_label(
+        let drawn_hud = draw_label(
             buf,
             te,
             w,
             h,
-            st_x + st_pad + sig_w + sc(7, s),
-            btn_y + (btn_h.saturating_sub(st_th)) / 2,
+            text_start_x,
+            btn_y + (btn_h.saturating_sub(hud_th)) / 2,
             st_text_max_w,
-            &status_txt,
-            f_md,
+            &state.hud_pill_text,
+            f_sm,
+            TextWeight::Medium,
             true,
             st_fg,
         );
+        let rem_for_timer = st_text_max_w.saturating_sub(drawn_hud + inner_sep_w);
+        if rem_for_timer >= sc(24, s) {
+            let sep_x = text_start_x + drawn_hud + sc(5, s);
+            blend_rounded_rect(
+                buf,
+                w,
+                h,
+                sep_x,
+                btn_y + sc(8, s),
+                1,
+                btn_h.saturating_sub(sc(16, s)),
+                0,
+                HAIRLINE_DIVIDER,
+            );
+            draw_label(
+                buf,
+                te,
+                w,
+                h,
+                text_start_x + drawn_hud + inner_sep_w,
+                btn_y + (btn_h.saturating_sub(tm_th)) / 2,
+                rem_for_timer,
+                timer_txt,
+                f_sm,
+                TextWeight::Regular,
+                true,
+                TEXT_MUTED,
+            );
+        }
         draw_icon_chevron_down(
             buf,
             w,
@@ -1759,7 +2043,7 @@ fn rasterize_scene(
             btn_y as f32 + btn_h as f32 * 0.5,
             s,
             st_open,
-            [71, 85, 105, 255],
+            if st_open { ACCENT_INDIGO } else { TEXT_MUTED },
         );
         state.hits.push(HitTarget {
             x: st_x,
@@ -1769,13 +2053,14 @@ fn rasterize_scene(
             action: OverlayClick::TogglePopover(OverlayPopover::StatusDetails),
         });
 
-        // ---- 1c. Left Section: Peer Identity + Segmented Controlled Screen Tabs ----
+        // ---- 1c. Left Section: Tabular Peer Code + Elevated White Segmented Screen Tabs ----
         let left_limit = st_x.saturating_sub(sc(10, s));
         let mut lx = sc(12, s);
 
         if !state.peer_label.is_empty() && left_limit > sc(270, s) {
             let mon_icon_w = sc(15, s);
-            let (peer_tw, peer_th) = measure_text(te, &state.peer_label, f_md, true);
+            let (peer_tw, peer_th) =
+                measure_text(te, &state.peer_label, f_md, TextWeight::Semibold, true);
             let max_peer_tw = peer_tw.min(sc(132, s));
             draw_icon_monitor(
                 buf,
@@ -1784,7 +2069,7 @@ fn rasterize_scene(
                 lx as f32 + mon_icon_w as f32 * 0.5,
                 btn_y as f32 + btn_h as f32 * 0.5,
                 s,
-                [37, 99, 235, 255],
+                ACCENT_INDIGO,
             );
             lx += mon_icon_w + sc(6, s);
             draw_label(
@@ -1797,8 +2082,9 @@ fn rasterize_scene(
                 max_peer_tw,
                 &state.peer_label,
                 f_md,
+                TextWeight::Semibold,
                 true,
-                [15, 23, 42, 255],
+                TEXT_PRIMARY,
             );
             lx += max_peer_tw + sc(10, s);
             blend_rounded_rect(
@@ -1806,21 +2092,21 @@ fn rasterize_scene(
                 w,
                 h,
                 lx,
-                btn_y + sc(5, s),
+                btn_y + sc(6, s),
                 1,
-                btn_h.saturating_sub(sc(10, s)),
+                btn_h.saturating_sub(sc(12, s)),
                 0,
-                [203, 213, 225, 255],
+                HAIRLINE_DIVIDER,
             );
             lx += sc(10, s);
         }
 
         let total_mons = state.monitor_count.max(1);
-        // Pre-measure screen tabs so they sit inside a unified segmented pill track
         let seg_pad = sc(3, s);
         let seg_gap = sc(3, s);
         let seg_inner_h = btn_h.saturating_sub(seg_pad * 2).max(1);
         let seg_inner_y = btn_y + seg_pad;
+        let dot_slot = sc(11, s);
         let mut mon_tabs: Vec<(u8, String, bool, bool, u32, u32, u32, u32)> = Vec::new();
         let mut track_inner_w = 0u32;
         for idx in 0..total_mons {
@@ -1840,8 +2126,13 @@ fn rasterize_scene(
                 format!("屏幕 {}", idx + 1)
             };
             let show_close_x = is_vdd_tab && state.vdd_enabled;
-            let (tw, th) = measure_text(te, &lbl, f_sm, true);
-            let pad_l = sc(10, s);
+            let weight = if is_cur {
+                TextWeight::Semibold
+            } else {
+                TextWeight::Medium
+            };
+            let (tw, th) = measure_text(te, &lbl, f_sm, weight, false);
+            let pad_l = sc(9, s) + if is_cur { dot_slot } else { 0 };
             let pad_r = if show_close_x { sc(4, s) } else { sc(10, s) };
             let close_w = if show_close_x { sc(18, s) } else { 0 };
             let tab_w = pad_l + tw + pad_r + close_w;
@@ -1861,25 +2152,15 @@ fn rasterize_scene(
 
         if !mon_tabs.is_empty() {
             let track_w = seg_pad * 2 + track_inner_w;
-            blend_rounded_rect(buf, w, h, lx, btn_y, track_w, btn_h, btn_rad, [226, 232, 240, 210]);
-            stroke_rounded_rect(buf, w, h, lx, btn_y, track_w, btn_h, btn_rad, [203, 213, 225, 255]);
+            blend_rounded_rect(buf, w, h, lx, btn_y, track_w, btn_h, btn_rad, TRACK_BG);
+            stroke_rounded_rect(buf, w, h, lx, btn_y, track_w, btn_h, btn_rad, HAIRLINE_SUBTLE);
             let mut tx = lx + seg_pad;
-            let inner_rad = btn_rad.saturating_sub(2).max(4);
+            let inner_rad = btn_rad.saturating_sub(2).max(5);
             for (idx, lbl, is_cur, is_vdd_tab, tab_w, tw, th, close_w) in mon_tabs {
                 let show_close_x = close_w > 0;
                 let tab_hov = rect_hovered(hover, tx, seg_inner_y, tab_w, seg_inner_h);
-                let (tab_bg, tab_fg) = if is_cur {
-                    if is_vdd_tab {
-                        ([79, 70, 229, 255], [255, 255, 255, 255])
-                    } else {
-                        ([37, 99, 235, 255], [255, 255, 255, 255])
-                    }
-                } else if tab_hov {
-                    ([255, 255, 255, 245], [15, 23, 42, 255])
-                } else {
-                    ([0, 0, 0, 0], [51, 65, 85, 255])
-                };
-                if tab_bg[3] > 0 {
+                if is_cur {
+                    draw_micro_shadow(buf, w, h, tx, seg_inner_y, tab_w, seg_inner_h, inner_rad, s);
                     blend_rounded_rect(
                         buf,
                         w,
@@ -1889,20 +2170,67 @@ fn rasterize_scene(
                         tab_w,
                         seg_inner_h,
                         inner_rad,
-                        tab_bg,
+                        [255, 255, 255, 255],
+                    );
+                    stroke_rounded_rect(
+                        buf,
+                        w,
+                        h,
+                        tx,
+                        seg_inner_y,
+                        tab_w,
+                        seg_inner_h,
+                        inner_rad,
+                        HAIRLINE_BORDER,
+                    );
+                    // Small refined accent dot indicating active display (replaces solid blue pill!)
+                    let dot_col = if is_vdd_tab {
+                        [124, 58, 237, 255] // Violet-600
+                    } else {
+                        ACCENT_INDIGO
+                    };
+                    fill_circle_f(
+                        buf,
+                        w,
+                        h,
+                        (tx + sc(9, s)) as f32 + 2.2 * s,
+                        seg_inner_y as f32 + seg_inner_h as f32 * 0.5,
+                        2.6 * s,
+                        dot_col,
+                    );
+                } else if tab_hov {
+                    blend_rounded_rect(
+                        buf,
+                        w,
+                        h,
+                        tx,
+                        seg_inner_y,
+                        tab_w,
+                        seg_inner_h,
+                        inner_rad,
+                        [255, 255, 255, 145],
                     );
                 }
+                let text_x = tx + sc(9, s) + if is_cur { dot_slot } else { 0 };
+                let (tab_fg, tab_wt) = if is_cur {
+                    (TEXT_PRIMARY, TextWeight::Semibold)
+                } else if tab_hov {
+                    (TEXT_PRIMARY, TextWeight::Medium)
+                } else {
+                    (TEXT_MUTED, TextWeight::Medium)
+                };
                 draw_label(
                     buf,
                     te,
                     w,
                     h,
-                    tx + sc(10, s),
+                    text_x,
                     seg_inner_y + (seg_inner_h.saturating_sub(th)) / 2,
                     tw + sc(2, s),
                     &lbl,
                     f_sm,
-                    true,
+                    tab_wt,
+                    false,
                     tab_fg,
                 );
                 state.hits.push(HitTarget {
@@ -1921,11 +2249,7 @@ fn rasterize_scene(
                         cx_box as f32 + close_w as f32 * 0.45,
                         seg_inner_y as f32 + seg_inner_h as f32 * 0.5,
                         s,
-                        if is_cur {
-                            [224, 231, 255, 255]
-                        } else {
-                            [71, 85, 105, 255]
-                        },
+                        TEXT_MUTED,
                     );
                     state.hits.push(HitTarget {
                         x: cx_box,
@@ -1942,10 +2266,13 @@ fn rasterize_scene(
 
         if !state.vdd_enabled {
             let add_lbl = "+ 虚拟屏";
-            let (aw, ah) = measure_text(te, add_lbl, f_sm, true);
+            let (aw, ah) = measure_text(te, add_lbl, f_sm, TextWeight::Medium, false);
             let add_w = aw + sc(18, s);
             if lx + add_w <= left_limit {
                 let add_hov = rect_hovered(hover, lx, btn_y, add_w, btn_h);
+                if add_hov {
+                    draw_micro_shadow(buf, w, h, lx, btn_y, add_w, btn_h, btn_rad, s);
+                }
                 blend_rounded_rect(
                     buf,
                     w,
@@ -1956,9 +2283,9 @@ fn rasterize_scene(
                     btn_h,
                     btn_rad,
                     if add_hov {
-                        [237, 233, 254, 255]
+                        ACCENT_INDIGO_SOFT
                     } else {
-                        [245, 243, 255, 255]
+                        [255, 255, 255, 235]
                     },
                 );
                 stroke_rounded_rect(
@@ -1971,9 +2298,9 @@ fn rasterize_scene(
                     btn_h,
                     btn_rad,
                     if add_hov {
-                        [139, 92, 246, 255]
+                        ACCENT_INDIGO_BORDER
                     } else {
-                        [196, 181, 253, 255]
+                        HAIRLINE_BORDER
                     },
                 );
                 draw_label(
@@ -1986,8 +2313,9 @@ fn rasterize_scene(
                     aw + sc(2, s),
                     add_lbl,
                     f_sm,
-                    true,
-                    [109, 40, 217, 255],
+                    TextWeight::Medium,
+                    false,
+                    if add_hov { ACCENT_INDIGO } else { TEXT_SECONDARY },
                 );
                 state.hits.push(HitTarget {
                     x: lx,
@@ -2003,7 +2331,7 @@ fn rasterize_scene(
     };
 
     // ========================================================================
-    // 2. Short-Lived Action Toast (100% Click-Through, Clean Light Pill)
+    // 2. Short-Lived Action Toast (100% Click-Through, Frosted Light Glass)
     // ========================================================================
     let show_toast = !state.confirm_disconnect_open
         && match state.open_popover {
@@ -2018,33 +2346,65 @@ fn rasterize_scene(
     if show_toast {
         if let Some(ref note) = state.status_details.active_note {
             if !note.is_empty() {
-                let (nw, nh) = measure_text(te, note, f_sm, true);
+                let (nw, nh) = measure_text(te, note, f_sm, TextWeight::Medium, false);
                 let pad_x = sc(12, s);
-                let pad_y = sc(6, s);
-                let box_w = (nw + pad_x * 2).min(w.saturating_sub(sc(28, s)));
+                let pad_y = sc(7, s);
+                let dot_space = sc(12, s);
+                let box_w = (nw + pad_x * 2 + dot_space).min(w.saturating_sub(sc(28, s)));
                 let box_h = nh + pad_y * 2;
                 let tx = sc(14, s);
                 let ty = toast_y;
                 let is_alert = note.starts_with("告警:") || note.contains("失败");
-                let (bg, bd, fg) = if is_alert {
-                    ([255, 251, 235, 252], [245, 158, 11, 250], [180, 83, 9, 255])
+                let (bg, bd, dot_col, fg) = if is_alert {
+                    (
+                        [255, 251, 235, 224],
+                        [245, 158, 11, 70],
+                        [245, 158, 11, 255],
+                        [180, 83, 9, 255],
+                    )
                 } else {
-                    ([255, 255, 255, 250], [147, 197, 253, 255], [15, 23, 42, 255])
+                    (
+                        GLASS_PANEL_BG,
+                        HAIRLINE_BORDER,
+                        ACCENT_INDIGO,
+                        TEXT_PRIMARY,
+                    )
                 };
-                draw_soft_shadow(buf, w, h, tx, ty, box_w, box_h, sc(9, s), s, 36);
-                blend_rounded_rect(buf, w, h, tx, ty, box_w, box_h, sc(9, s), bg);
-                stroke_rounded_rect(buf, w, h, tx, ty, box_w, box_h, sc(9, s), bd);
+                draw_glass_card(
+                    buf,
+                    &mut state.glass_rects,
+                    w,
+                    h,
+                    tx,
+                    ty,
+                    box_w,
+                    box_h,
+                    sc(10, s),
+                    s,
+                    bg,
+                    bd,
+                );
+                fill_circle_f(
+                    buf,
+                    w,
+                    h,
+                    (tx + pad_x) as f32 + 2.5 * s,
+                    ty as f32 + box_h as f32 * 0.5,
+                    2.8 * s,
+                    dot_col,
+                );
                 draw_label(
                     buf,
                     te,
                     w,
                     h,
-                    tx + pad_x,
+                    tx + pad_x + dot_space,
                     ty + pad_y,
-                    box_w.saturating_sub(pad_x * 2),
+                    box_w.saturating_sub(pad_x * 2 + dot_space),
                     note,
                     f_sm,
-                    true,
+                    TextWeight::Medium,
+                    false,
                     fg,
                 );
             }
@@ -2052,7 +2412,7 @@ fn rasterize_scene(
     }
 
     // ========================================================================
-    // 3. Interactive Popovers (Status Details / Unified Control Menu)
+    // 3. Interactive Frosted-Glass Popovers (Status Details / Control Center)
     // ========================================================================
     if let Some(pop) = state.open_popover {
         match pop {
@@ -2060,24 +2420,37 @@ fn rasterize_scene(
                 draw_status_details_popover(buf, te, w, h, s, pop_y, f_sm, f_md, f_lg, hover, state);
             }
             OverlayPopover::Control => {
-                draw_control_popover(buf, te, w, h, s, pop_y, f_sm, f_md, f_lg, hover, state);
+                draw_control_popover(
+                    buf, te, w, h, s, pop_y, f_kbd, f_sm, f_md, f_lg, hover, state,
+                );
             }
         }
     }
 
     // ========================================================================
-    // 4. Reconnect / Network Status Banner (Bottom-Center, Clean Light Amber)
+    // 4. Reconnect / Network Status Banner (Bottom-Center, Frosted Amber)
     // ========================================================================
     if let Some(ref banner) = state.reconnect_banner {
         let bw = (w.saturating_sub(sc(40, s))).min(sc(640, s));
         let bh = sc(38, s);
         let bx = w.saturating_sub(bw) / 2;
         let by = h.saturating_sub(bh + sc(22, s));
-        let rad = sc(10, s);
-        draw_soft_shadow(buf, w, h, bx, by, bw, bh, rad, s, 40);
-        blend_rounded_rect(buf, w, h, bx, by, bw, bh, rad, [255, 251, 235, 252]);
-        stroke_rounded_rect(buf, w, h, bx, by, bw, bh, rad, [245, 158, 11, 250]);
-        let (_, th) = measure_text(te, banner, f_md, true);
+        let rad = sc(11, s);
+        draw_glass_card(
+            buf,
+            &mut state.glass_rects,
+            w,
+            h,
+            bx,
+            by,
+            bw,
+            bh,
+            rad,
+            s,
+            [255, 251, 235, 224],
+            [245, 158, 11, 80],
+        );
+        let (_, th) = measure_text(te, banner, f_md, TextWeight::Medium, false);
         draw_label(
             buf,
             te,
@@ -2088,26 +2461,28 @@ fn rasterize_scene(
             bw.saturating_sub(sc(28, s)),
             banner,
             f_md,
-            true,
+            TextWeight::Medium,
+            false,
             [180, 83, 9, 255],
         );
     }
 
     // ========================================================================
-    // 5. Right-Side Slide-Over File Transfer Drawer
+    // 5. Right-Side Frosted Slide-Over File Transfer Drawer
     // ========================================================================
     if state.show_files {
         draw_files_drawer(buf, te, w, h, s, drawer_top_y, f_sm, f_md, f_lg, hover, state);
     }
 
     // ========================================================================
-    // 6. Centered Disconnect Confirmation Modal (Topmost Layer, Blocks Clicks)
+    // 6. Centered Frosted Disconnect Confirmation Modal (Topmost Layer)
     // ========================================================================
     if state.confirm_disconnect_open {
-        draw_disconnect_modal(buf, te, w, h, s, f_sm, f_md, f_lg, state);
+        draw_disconnect_modal(buf, te, w, h, s, f_kbd, f_sm, f_md, f_lg, state);
     }
 }
 
+/// 5-layer diffused ambient + key shadow matching macOS / Linear floating panels.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn draw_soft_shadow(
@@ -2126,9 +2501,11 @@ fn draw_soft_shadow(
         return;
     }
     let layers = [
-        (sc(6, s), sc(4, s), (u32::from(base_alpha) * 28 / 100) as u8),
-        (sc(3, s), sc(2, s), (u32::from(base_alpha) * 48 / 100) as u8),
-        (sc(1, s), sc(1, s), (u32::from(base_alpha) * 75 / 100) as u8),
+        (sc(14, s), sc(8, s), (u32::from(base_alpha) * 10 / 100) as u8),
+        (sc(9, s), sc(5, s), (u32::from(base_alpha) * 16 / 100) as u8),
+        (sc(5, s), sc(3, s), (u32::from(base_alpha) * 24 / 100) as u8),
+        (sc(2, s), sc(2, s), (u32::from(base_alpha) * 32 / 100) as u8),
+        (sc(1, s), sc(1, s), (u32::from(base_alpha) * 40 / 100) as u8),
     ];
     for (spread, dy, a) in layers {
         if a == 0 {
@@ -2142,9 +2519,144 @@ fn draw_soft_shadow(
     }
 }
 
+/// Delicate 2-layer elevation micro-shadow for active segmented thumbs, switches, and top-bar pills.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn draw_section_header(
+fn draw_micro_shadow(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    x: u32,
+    y: u32,
+    rw: u32,
+    rh: u32,
+    radius: u32,
+    s: f32,
+) {
+    if rw == 0 || rh == 0 {
+        return;
+    }
+    let sp2 = sc(2, s);
+    let dy1 = sc(1, s);
+    blend_rounded_rect(
+        buf,
+        w,
+        h,
+        x.saturating_sub(sp2),
+        y + dy1,
+        rw + sp2 * 2,
+        rh + sp2,
+        radius + sp2,
+        [15, 23, 42, 8],
+    );
+    blend_rounded_rect(
+        buf,
+        w,
+        h,
+        x.saturating_sub(1),
+        y + dy1,
+        rw + 2,
+        rh + 1,
+        radius + 1,
+        [15, 23, 42, 13],
+    );
+}
+
+/// Draws a frosted-glass floating card with diffused shadow, GPU `backdrop-filter: blur(16px)`
+/// region registration, subtle inner top highlight, and `1px solid rgba(15,23,42,0.06)` border.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_glass_card(
+    buf: &mut [u8],
+    glass_rects: &mut Vec<GlassRect>,
+    w: u32,
+    h: u32,
+    x: u32,
+    y: u32,
+    rw: u32,
+    rh: u32,
+    radius: u32,
+    s: f32,
+    bg: [u8; 4],
+    border: [u8; 4],
+) {
+    if glass_rects.len() < 4 {
+        glass_rects.push(GlassRect {
+            x,
+            y,
+            w: rw,
+            h: rh,
+            radius,
+        });
+    }
+    draw_soft_shadow(buf, w, h, x, y, rw, rh, radius, s, 40);
+    blend_rounded_rect(buf, w, h, x, y, rw, rh, radius, bg);
+    // Subtle top-edge inner specular highlight (macOS vibrancy glass rim)
+    if rw > radius * 2 + 2 && rh >= 3 {
+        blend_rounded_rect(
+            buf,
+            w,
+            h,
+            x + radius,
+            y + 1,
+            rw.saturating_sub(radius * 2),
+            1,
+            0,
+            CARD_SPECULAR_TOP,
+        );
+    }
+    stroke_rounded_rect(buf, w, h, x, y, rw, rh, radius, border);
+}
+
+/// Renders a lightweight `<kbd>` keyboard shortcut badge right-aligned against `right_x` and
+/// returns the new available left X edge (`badge_x - gap`).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_kbd_badge(
+    buf: &mut [u8],
+    te: &mut TextEngine,
+    w: u32,
+    h: u32,
+    s: f32,
+    right_x: u32,
+    center_y: u32,
+    key_text: &str,
+    f_kbd: u16,
+) -> u32 {
+    let (tw, th) = measure_text(te, key_text, f_kbd, TextWeight::Regular, true);
+    let pad_x = sc(6, s);
+    let bw = tw + pad_x * 2;
+    let bh = (th + sc(4, s)).max(sc(18, s));
+    let bx = right_x.saturating_sub(bw);
+    let by = center_y.saturating_sub(bh / 2);
+    let rad = sc(5, s);
+
+    // Subtle 1px lower keycap lip + soft cool-gray surface + hairline border
+    blend_rounded_rect(buf, w, h, bx, by + 1, bw, bh, rad, [15, 23, 42, 22]);
+    blend_rounded_rect(buf, w, h, bx, by, bw, bh, rad, [241, 245, 249, 242]);
+    stroke_rounded_rect(buf, w, h, bx, by, bw, bh, rad, [15, 23, 42, 20]);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        bx + pad_x,
+        by + (bh.saturating_sub(th)) / 2,
+        tw + 2,
+        key_text,
+        f_kbd,
+        TextWeight::Regular,
+        true,
+        TEXT_MUTED,
+    );
+    bx
+}
+
+/// Draws a clean section heading (`Medium` slate) on the left and zero or more `<kbd>` shortcut
+/// badges right-aligned on the far right — keeping titles uncluttered and scannable.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_section_header_with_kbd(
     buf: &mut [u8],
     te: &mut TextEngine,
     w: u32,
@@ -2152,43 +2664,276 @@ fn draw_section_header(
     s: f32,
     x: u32,
     y: u32,
-    max_w: u32,
+    row_w: u32,
+    row_h: u32,
     title: &str,
+    shortcuts: &[&str],
     font_px: u16,
+    f_kbd: u16,
 ) {
-    let bar_w = sc(3, s).max(2);
-    let bar_h = sc(12, s);
-    let (_, th) = measure_text(te, title, font_px, true);
-    let row_h = th.max(bar_h);
-    blend_rounded_rect(
-        buf,
-        w,
-        h,
-        x,
-        y + (row_h.saturating_sub(bar_h)) / 2,
-        bar_w,
-        bar_h,
-        bar_w / 2,
-        [37, 99, 235, 255],
-    );
+    let mut right_edge = x + row_w;
+    let cy = y + row_h / 2;
+    for &kbd in shortcuts.iter().rev() {
+        let bx = draw_kbd_badge(buf, te, w, h, s, right_edge, cy, kbd, f_kbd);
+        right_edge = bx.saturating_sub(sc(4, s));
+    }
+    let (_, th) = measure_text(te, title, font_px, TextWeight::Medium, false);
     draw_label(
         buf,
         te,
         w,
         h,
-        x + bar_w + sc(6, s),
+        x,
         y + (row_h.saturating_sub(th)) / 2,
-        max_w.saturating_sub(bar_w + sc(6, s)),
+        right_edge.saturating_sub(x + sc(4, s)),
         title,
         font_px,
-        true,
-        [30, 41, 59, 255],
+        TextWeight::Medium,
+        false,
+        [71, 85, 105, 255],
     );
 }
 
+struct SegItem<'a> {
+    label: &'a str,
+    active: bool,
+    enabled: bool,
+    mono: bool,
+    action: OverlayClick,
+}
+
+/// Modern macOS / Linear Segmented Control: recessed cool-gray track with an elevated pure-white
+/// active thumb + micro-shadow (replacing heavy bordered blue capsule grids).
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn draw_choice_btn(
+fn draw_segmented_control(
+    buf: &mut [u8],
+    te: &mut TextEngine,
+    hits: &mut Vec<HitTarget>,
+    w: u32,
+    h: u32,
+    s: f32,
+    x: u32,
+    y: u32,
+    ctrl_w: u32,
+    ctrl_h: u32,
+    font_px: u16,
+    items: &[SegItem<'_>],
+    hover: Option<(u32, u32)>,
+) {
+    if items.is_empty() || ctrl_w < 8 || ctrl_h < 8 {
+        return;
+    }
+    let rad = sc(9, s);
+    let pad = sc(3, s);
+    let inner_rad = rad.saturating_sub(2).max(5);
+    blend_rounded_rect(buf, w, h, x, y, ctrl_w, ctrl_h, rad, TRACK_BG);
+    stroke_rounded_rect(buf, w, h, x, y, ctrl_w, ctrl_h, rad, HAIRLINE_SUBTLE);
+
+    let inner_x = x + pad;
+    let inner_y = y + pad;
+    let inner_w = ctrl_w.saturating_sub(pad * 2);
+    let inner_h = ctrl_h.saturating_sub(pad * 2).max(1);
+    let n = items.len() as u32;
+    let seg_gap = sc(2, s);
+    let total_gap = seg_gap * n.saturating_sub(1);
+    let base_seg_w = inner_w.saturating_sub(total_gap) / n;
+
+    let mut cx = inner_x;
+    for (idx, item) in items.iter().enumerate() {
+        let is_last = idx + 1 == items.len();
+        let sw = if is_last {
+            (inner_x + inner_w).saturating_sub(cx)
+        } else {
+            base_seg_w
+        };
+        let hovered = !item.active && item.enabled && rect_hovered(hover, cx, inner_y, sw, inner_h);
+        if item.active {
+            draw_micro_shadow(buf, w, h, cx, inner_y, sw, inner_h, inner_rad, s);
+            blend_rounded_rect(
+                buf,
+                w,
+                h,
+                cx,
+                inner_y,
+                sw,
+                inner_h,
+                inner_rad,
+                [255, 255, 255, 255],
+            );
+            stroke_rounded_rect(
+                buf,
+                w,
+                h,
+                cx,
+                inner_y,
+                sw,
+                inner_h,
+                inner_rad,
+                HAIRLINE_BORDER,
+            );
+        } else if hovered {
+            blend_rounded_rect(
+                buf,
+                w,
+                h,
+                cx,
+                inner_y,
+                sw,
+                inner_h,
+                inner_rad,
+                [255, 255, 255, 138],
+            );
+        }
+        let (fg, wt) = if item.active {
+            (TEXT_PRIMARY, TextWeight::Semibold)
+        } else if !item.enabled {
+            (TEXT_DISABLED, TextWeight::Regular)
+        } else if hovered {
+            (TEXT_PRIMARY, TextWeight::Medium)
+        } else {
+            (TEXT_MUTED, TextWeight::Regular)
+        };
+        let (tw, th) = measure_text(te, item.label, font_px, wt, item.mono);
+        let tx = cx + sw.saturating_sub(tw) / 2;
+        let ty = inner_y + inner_h.saturating_sub(th) / 2;
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            tx,
+            ty,
+            sw.saturating_sub(sc(4, s)),
+            item.label,
+            font_px,
+            wt,
+            item.mono,
+            fg,
+        );
+        hits.push(HitTarget {
+            x: cx,
+            y,
+            w: sw,
+            h: ctrl_h,
+            action: item.action.clone(),
+        });
+        cx += sw + seg_gap;
+    }
+}
+
+/// Modern macOS / iOS Switch Row: left title + optional right-aligned `<kbd>` badge + right pill toggle.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_toggle_row(
+    buf: &mut [u8],
+    te: &mut TextEngine,
+    hits: &mut Vec<HitTarget>,
+    w: u32,
+    h: u32,
+    s: f32,
+    x: u32,
+    y: u32,
+    row_w: u32,
+    row_h: u32,
+    label: &str,
+    shortcut: Option<&str>,
+    checked: bool,
+    f_md: u16,
+    f_kbd: u16,
+    hover: Option<(u32, u32)>,
+    action: OverlayClick,
+) {
+    let row_rad = sc(8, s);
+    let hovered = rect_hovered(hover, x, y, row_w, row_h);
+    if hovered {
+        blend_rounded_rect(buf, w, h, x, y, row_w, row_h, row_rad, [15, 23, 42, 10]);
+    }
+
+    let sw_w = sc(36, s);
+    let sw_h = sc(20, s);
+    let sw_rad = sw_h / 2;
+    let sw_x = x + row_w - sc(4, s) - sw_w;
+    let sw_y = y + (row_h.saturating_sub(sw_h)) / 2;
+
+    let track_col = if checked {
+        if hovered {
+            ACCENT_INDIGO_HOVER
+        } else {
+            ACCENT_INDIGO
+        }
+    } else if hovered {
+        [148, 163, 184, 235]
+    } else {
+        [203, 213, 225, 235]
+    };
+    blend_rounded_rect(buf, w, h, sw_x, sw_y, sw_w, sw_h, sw_rad, track_col);
+    let knob_pad = sc(2, s);
+    let knob_d = sw_h.saturating_sub(knob_pad * 2).max(4);
+    let knob_x = if checked {
+        sw_x + sw_w - knob_pad - knob_d
+    } else {
+        sw_x + knob_pad
+    };
+    let knob_y = sw_y + knob_pad;
+    draw_micro_shadow(buf, w, h, knob_x, knob_y, knob_d, knob_d, knob_d / 2, s);
+    blend_rounded_rect(
+        buf,
+        w,
+        h,
+        knob_x,
+        knob_y,
+        knob_d,
+        knob_d,
+        knob_d / 2,
+        [255, 255, 255, 255],
+    );
+
+    let mut text_limit = sw_x.saturating_sub(sc(8, s));
+    if let Some(kbd) = shortcut {
+        let kbx = draw_kbd_badge(
+            buf,
+            te,
+            w,
+            h,
+            s,
+            text_limit,
+            y + row_h / 2,
+            kbd,
+            f_kbd,
+        );
+        text_limit = kbx.saturating_sub(sc(6, s));
+    }
+
+    let (_, th) = measure_text(te, label, f_md, TextWeight::Medium, false);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        x + sc(4, s),
+        y + (row_h.saturating_sub(th)) / 2,
+        text_limit.saturating_sub(x + sc(4, s)),
+        label,
+        f_md,
+        TextWeight::Medium,
+        false,
+        TEXT_PRIMARY,
+    );
+
+    hits.push(HitTarget {
+        x,
+        y,
+        w: row_w,
+        h: row_h,
+        action,
+    });
+}
+
+/// Lightweight hairline ghost action button (replaces heavy bordered gray/blue capsule buttons).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_ghost_chip(
     buf: &mut [u8],
     te: &mut TextEngine,
     hits: &mut Vec<HitTarget>,
@@ -2200,38 +2945,73 @@ fn draw_choice_btn(
     bw: u32,
     bh: u32,
     label: &str,
+    kbd: Option<&str>,
     font_px: u16,
+    f_kbd: u16,
     active: bool,
+    danger: bool,
     hover: Option<(u32, u32)>,
     action: OverlayClick,
 ) {
     let rad = sc(8, s);
-    let hovered = !active && rect_hovered(hover, x, y, bw, bh);
-    let (bg, border, fg, use_bold) = if active {
-        ([37, 99, 235, 255], [29, 78, 216, 255], [255, 255, 255, 255], true)
+    let hovered = rect_hovered(hover, x, y, bw, bh);
+    let (bg, border, fg, wt) = if danger {
+        if hovered {
+            ([225, 29, 72, 248], [190, 18, 60, 255], [255, 255, 255, 255], TextWeight::Semibold)
+        } else {
+            ([255, 241, 242, 225], [244, 63, 94, 42], [225, 29, 72, 255], TextWeight::Medium)
+        }
+    } else if active {
+        (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER, ACCENT_INDIGO, TextWeight::Semibold)
     } else if hovered {
-        ([239, 246, 255, 255], [96, 165, 250, 255], [29, 78, 216, 255], true)
+        ([255, 255, 255, 255], ACCENT_INDIGO_BORDER, TEXT_PRIMARY, TextWeight::Medium)
     } else {
-        ([241, 245, 249, 255], [203, 213, 225, 255], [30, 41, 59, 255], false)
+        ([255, 255, 255, 195], HAIRLINE_BORDER, TEXT_SECONDARY, TextWeight::Medium)
     };
+    if hovered || active {
+        draw_micro_shadow(buf, w, h, x, y, bw, bh, rad, s);
+    }
     blend_rounded_rect(buf, w, h, x, y, bw, bh, rad, bg);
     stroke_rounded_rect(buf, w, h, x, y, bw, bh, rad, border);
-    let (tw, th) = measure_text(te, label, font_px, use_bold);
-    let tx = x + bw.saturating_sub(tw) / 2;
-    let ty = y + bh.saturating_sub(th) / 2;
-    draw_label(
-        buf,
-        te,
-        w,
-        h,
-        tx,
-        ty,
-        bw.saturating_sub(sc(4, s)),
-        label,
-        font_px,
-        use_bold,
-        fg,
-    );
+
+    if let Some(k) = kbd {
+        let kbx = draw_kbd_badge(buf, te, w, h, s, x + bw - sc(6, s), y + bh / 2, k, f_kbd);
+        let avail_w = kbx.saturating_sub(x + sc(14, s));
+        let (_, th) = measure_text(te, label, font_px, wt, false);
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            x + sc(10, s),
+            y + bh.saturating_sub(th) / 2,
+            avail_w,
+            label,
+            font_px,
+            wt,
+            false,
+            fg,
+        );
+    } else {
+        let is_mono_label = label.starts_with("Ctrl+");
+        let (tw, th) = measure_text(te, label, font_px, wt, is_mono_label);
+        let tx = x + bw.saturating_sub(tw) / 2;
+        let ty = y + bh.saturating_sub(th) / 2;
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            tx,
+            ty,
+            bw.saturating_sub(sc(6, s)),
+            label,
+            font_px,
+            wt,
+            is_mono_label,
+            fg,
+        );
+    }
     hits.push(HitTarget {
         x,
         y,
@@ -2257,26 +3037,27 @@ fn draw_status_details_popover(
     state: &mut OverlayState,
 ) {
     let d = state.status_details.clone();
-    let rows: [(&str, &str); 11] = [
-        ("网络延迟", &d.rtt_text),
-        ("画面延迟", &d.frame_latency_text),
-        ("实时帧率", &d.fps_text),
-        ("带宽占用", &d.bitrate_text),
-        ("丢包率", &d.loss_text),
-        ("传输通道", &d.channel_text),
-        ("对端地址", &d.remote_addr_text),
-        ("客户端版本", &d.app_version_text),
-        ("画面规格", &d.resolution_text),
-        ("编解码器", &d.codec_text),
-        ("采集方式", &d.capture_text),
+    // (label, value, is_tabular_mono, is_primary_metric)
+    let rows: [(&str, &str, bool, bool); 11] = [
+        ("网络延迟", &d.rtt_text, true, true),
+        ("画面延迟", &d.frame_latency_text, true, true),
+        ("实时帧率", &d.fps_text, true, true),
+        ("带宽占用", &d.bitrate_text, true, false),
+        ("丢包率", &d.loss_text, true, false),
+        ("传输通道", &d.channel_text, false, true),
+        ("对端地址", &d.remote_addr_text, true, false),
+        ("客户端版本", &d.app_version_text, true, false),
+        ("画面规格", &d.resolution_text, true, false),
+        ("编解码器", &d.codec_text, false, false),
+        ("采集方式", &d.capture_text, false, false),
     ];
 
-    let pw = sc(368, s).min(w.saturating_sub(sc(16, s)));
-    let row_h = sc(24, s);
+    let pw = sc(376, s).min(w.saturating_sub(sc(16, s)));
+    let row_h = sc(25, s);
     let has_note = d.active_note.as_deref().is_some_and(|n| !n.is_empty());
     let ph = sc(48, s)
         + (rows.len() as u32) * row_h
-        + if has_note { sc(28, s) } else { 0 }
+        + if has_note { sc(30, s) } else { 0 }
         + sc(12, s);
     let px = if state.is_fullscreen {
         state
@@ -2292,9 +3073,20 @@ fn draw_status_details_popover(
     };
     let rad = sc(14, s);
 
-    draw_soft_shadow(buf, w, h, px, pop_y, pw, ph, rad, s, 48);
-    blend_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [255, 255, 255, 254]);
-    stroke_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [203, 213, 225, 255]);
+    draw_glass_card(
+        buf,
+        &mut state.glass_rects,
+        w,
+        h,
+        px,
+        pop_y,
+        pw,
+        ph,
+        rad,
+        s,
+        GLASS_PANEL_BG,
+        HAIRLINE_BORDER,
+    );
     state.hits.push(HitTarget {
         x: px,
         y: pop_y,
@@ -2307,8 +3099,7 @@ fn draw_status_details_popover(
     let inner_w = pw.saturating_sub(pad * 2);
     let mut cy = pop_y + sc(13, s);
 
-    // Header row: bold title + signal quality badge (+ "← 控制" shortcut when in fullscreen)
-    let (_, title_h) = measure_text(te, "连接状态详情", f_lg, true);
+    let (_, title_h) = measure_text(te, "连接状态详情", f_lg, TextWeight::Bold, false);
     draw_label(
         buf,
         te,
@@ -2319,17 +3110,18 @@ fn draw_status_details_popover(
         inner_w.saturating_sub(sc(140, s)),
         "连接状态详情",
         f_lg,
-        true,
-        [15, 23, 42, 255],
+        TextWeight::Bold,
+        false,
+        TEXT_PRIMARY,
     );
     let mut hdr_rx = px + pw - pad;
     if state.is_fullscreen {
         let back_lbl = "← 控制";
-        let (btw, _) = measure_text(te, back_lbl, f_sm, true);
-        let back_w = btw + sc(14, s);
+        let (btw, _) = measure_text(te, back_lbl, f_sm, TextWeight::Medium, false);
+        let back_w = btw + sc(16, s);
         let back_h = sc(24, s);
         let back_x = hdr_rx.saturating_sub(back_w);
-        draw_choice_btn(
+        draw_ghost_chip(
             buf,
             te,
             &mut state.hits,
@@ -2341,49 +3133,63 @@ fn draw_status_details_popover(
             back_w,
             back_h,
             back_lbl,
+            None,
             f_sm,
+            f_sm,
+            false,
             false,
             hover,
             OverlayClick::TogglePopover(OverlayPopover::Control),
         );
         hdr_rx = back_x.saturating_sub(sc(6, s));
     }
-    let (badge_txt, badge_bg, badge_fg) = if d.signal_level <= 1 {
-        ("连接波动", [255, 228, 230, 255], [190, 18, 60, 255])
+    let (badge_txt, badge_bg, dot_col, badge_fg) = if d.signal_level <= 1 {
+        ("连接波动", [255, 228, 230, 240], [225, 29, 72, 255], [190, 18, 60, 255])
     } else if d.signal_level == 2 || state.hud_warn {
-        ("网络一般", [254, 243, 199, 255], [180, 83, 9, 255])
+        ("网络一般", [254, 243, 199, 240], [245, 158, 11, 255], [180, 83, 9, 255])
     } else if d.signal_level == 3 {
-        ("连接良好", [220, 252, 231, 255], [21, 128, 61, 255])
+        ("连接良好", [220, 252, 231, 240], [16, 185, 129, 255], [21, 128, 61, 255])
     } else {
-        ("极速稳定", [209, 250, 229, 255], [4, 120, 87, 255])
+        ("极速稳定", [209, 250, 229, 240], [16, 185, 129, 255], [4, 120, 87, 255])
     };
-    let (btw, bth) = measure_text(te, badge_txt, f_sm, true);
-    let bw = btw + sc(14, s);
+    let (btw, bth) = measure_text(te, badge_txt, f_sm, TextWeight::Medium, false);
+    let dot_sp = sc(10, s);
+    let bw = btw + sc(16, s) + dot_sp;
     let bh = bth + sc(6, s);
     let bx = hdr_rx.saturating_sub(bw);
-    blend_rounded_rect(buf, w, h, bx, cy, bw, bh, sc(7, s), badge_bg);
+    blend_rounded_rect(buf, w, h, bx, cy, bw, bh, bh / 2, badge_bg);
+    fill_circle_f(
+        buf,
+        w,
+        h,
+        (bx + sc(8, s)) as f32 + 2.0 * s,
+        cy as f32 + bh as f32 * 0.5,
+        2.6 * s,
+        dot_col,
+    );
     draw_label(
         buf,
         te,
         w,
         h,
-        bx + sc(7, s),
+        bx + sc(8, s) + dot_sp,
         cy + sc(3, s),
         btw + sc(2, s),
         badge_txt,
         f_sm,
-        true,
+        TextWeight::Medium,
+        false,
         badge_fg,
     );
     cy += title_h.max(bh) + sc(9, s);
-    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, [226, 232, 240, 255]);
+    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, HAIRLINE_DIVIDER);
     cy += sc(8, s);
 
     let key_w = sc(84, s);
     let val_x = px + pad + key_w;
     let val_max_w = inner_w.saturating_sub(key_w);
 
-    for (i, &(k, v)) in rows.iter().enumerate() {
+    for (i, &(k, v, is_mono, is_emphasis)) in rows.iter().enumerate() {
         if i % 2 == 1 {
             blend_rounded_rect(
                 buf,
@@ -2394,12 +3200,17 @@ fn draw_status_details_popover(
                 pw.saturating_sub(sc(20, s)),
                 row_h,
                 sc(6, s),
-                [248, 250, 252, 255],
+                [15, 23, 42, 7],
             );
         }
-        let (_, kh) = measure_text(te, k, f_sm, false);
-        let is_emphasis = i == 0 || i == 1 || i == 2 || i == 5;
-        let (_, vh) = measure_text(te, v, f_md, is_emphasis);
+        let (_, kh) = measure_text(te, k, f_sm, TextWeight::Regular, false);
+        let val_wt = if is_emphasis {
+            TextWeight::Semibold
+        } else {
+            TextWeight::Regular
+        };
+        let val_px = if is_mono { f_sm } else { f_md };
+        let (_, vh) = measure_text(te, v, val_px, val_wt, is_mono);
         draw_label(
             buf,
             te,
@@ -2410,15 +3221,16 @@ fn draw_status_details_popover(
             key_w.saturating_sub(sc(6, s)),
             k,
             f_sm,
+            TextWeight::Regular,
             false,
-            [71, 85, 105, 255],
+            TEXT_MUTED,
         );
-        let v_col = if i == 0 || i == 1 || i == 2 {
-            [15, 23, 42, 255]
-        } else if i == 5 {
-            [37, 99, 235, 255]
+        let v_col = if i == 5 {
+            ACCENT_INDIGO
+        } else if is_emphasis {
+            TEXT_PRIMARY
         } else {
-            [30, 41, 59, 255]
+            TEXT_SECONDARY
         };
         draw_label(
             buf,
@@ -2429,8 +3241,9 @@ fn draw_status_details_popover(
             cy + (row_h.saturating_sub(vh)) / 2,
             val_max_w,
             v,
-            f_md,
-            is_emphasis,
+            val_px,
+            val_wt,
+            is_mono,
             v_col,
         );
         cy += row_h;
@@ -2438,8 +3251,8 @@ fn draw_status_details_popover(
 
     if let Some(ref note) = d.active_note {
         if !note.is_empty() {
-            cy += sc(5, s);
-            let note_h = sc(22, s);
+            cy += sc(6, s);
+            let note_h = sc(24, s);
             blend_rounded_rect(
                 buf,
                 w,
@@ -2448,10 +3261,10 @@ fn draw_status_details_popover(
                 cy,
                 inner_w,
                 note_h,
-                sc(6, s),
-                [239, 246, 255, 255],
+                sc(7, s),
+                ACCENT_INDIGO_SOFT,
             );
-            let (_, nh) = measure_text(te, note, f_sm, true);
+            let (_, nh) = measure_text(te, note, f_sm, TextWeight::Medium, false);
             draw_label(
                 buf,
                 te,
@@ -2462,8 +3275,9 @@ fn draw_status_details_popover(
                 inner_w.saturating_sub(sc(16, s)),
                 note,
                 f_sm,
-                true,
-                [29, 78, 216, 255],
+                TextWeight::Medium,
+                false,
+                ACCENT_INDIGO,
             );
         }
     }
@@ -2478,40 +3292,44 @@ fn draw_control_popover(
     h: u32,
     s: f32,
     pop_y: u32,
+    f_kbd: u16,
     f_sm: u16,
     f_md: u16,
     f_lg: u16,
     hover: Option<(u32, u32)>,
     state: &mut OverlayState,
 ) {
-    let pw = sc(380, s).min(w.saturating_sub(sc(16, s)));
+    let pw = sc(400, s).min(w.saturating_sub(sc(16, s)));
     let pad = sc(16, s);
     let inner_w = pw.saturating_sub(pad * 2);
     let gap = sc(6, s);
+    let seg_h = sc(30, s);
     let rh = sc(28, s);
-    let sec_h = sc(19, s);
+    let sec_h = sc(22, s);
+    let toggle_h = sc(30, s);
 
     // Exact dynamic popover height matching all rendered rows cleanly
     let fs_extra = if state.is_fullscreen {
-        rh + sc(10, s) + sec_h + rh + sc(10, s) + sc(10, s)
+        rh + sc(10, s) + sec_h + seg_h + sc(10, s) + sc(10, s)
     } else {
         0
     };
-    let vdd_extra = if state.vdd_enabled {
-        rh + sc(6, s) + rh + sc(10, s)
+    let vdd_sub_extra = if state.vdd_enabled {
+        sc(8, s) + rh + sc(6, s) + rh + sc(8, s) + sc(6, s)
     } else {
-        rh + sc(10, s)
+        0
     };
     let raw_ph = sc(14, s)
-        + sc(38, s)
+        + sc(36, s) // Header + divider
         + fs_extra
-        + (sec_h + rh + sc(10, s)) // Quality
-        + (sec_h + rh * 2 + sc(5, s) + sc(10, s)) // Resolution
-        + (sec_h + rh + sc(10, s)) // Scale + Fullscreen
-        + (rh + sc(10, s)) // FPS
-        + vdd_extra // VDD
-        + sc(10, s) // Divider
-        + (sec_h + rh * 2 + sc(5, s) + sc(6, s) + rh) // Shortcuts + input
+        + (sec_h + seg_h + sc(10, s)) // Quality segmented control
+        + (sec_h + seg_h + sc(10, s)) // Resolution single-row 6-segment control
+        + (sec_h + seg_h + sc(10, s)) // Scale 4-segment control
+        + (seg_h + sc(10, s)) // Inline FPS segmented control
+        + sc(11, s) // Hairline divider
+        + (toggle_h * 4 + sc(3, s) * 3 + vdd_sub_extra + sc(8, s)) // 4 Toggle switch rows + optional VDD specs
+        + sc(11, s) // Hairline divider
+        + (sec_h + rh * 2 + sc(6, s)) // System shortcut ghost chips
         + sc(14, s);
     let ph = raw_ph.min(h.saturating_sub(pop_y + sc(8, s)).max(sc(260, s)));
 
@@ -2525,9 +3343,20 @@ fn draw_control_popover(
         w.saturating_sub(pw + sc(8, s)).max(sc(8, s))
     };
     let rad = sc(14, s);
-    draw_soft_shadow(buf, w, h, px, pop_y, pw, ph, rad, s, 50);
-    blend_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [255, 255, 255, 254]);
-    stroke_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [203, 213, 225, 255]);
+    draw_glass_card(
+        buf,
+        &mut state.glass_rects,
+        w,
+        h,
+        px,
+        pop_y,
+        pw,
+        ph,
+        rad,
+        s,
+        GLASS_PANEL_BG,
+        HAIRLINE_BORDER,
+    );
     state.hits.push(HitTarget {
         x: px,
         y: pop_y,
@@ -2538,46 +3367,73 @@ fn draw_control_popover(
 
     let mut cy = pop_y + sc(14, s);
 
-    // Header row: Bold "远程控制中心" + Live telemetry status pill -> StatusDetails
-    let (_, title_h) = measure_text(te, "远程控制中心", f_lg, true);
+    // Header row: Bold "控制中心" + Live tabular telemetry status pill -> StatusDetails
+    let (_, title_h) = measure_text(te, "控制中心", f_lg, TextWeight::Bold, false);
     draw_label(
         buf,
         te,
         w,
         h,
         px + pad,
-        cy + sc(2, s),
-        inner_w.saturating_sub(sc(156, s)),
-        "远程控制中心",
+        cy + sc(1, s),
+        inner_w.saturating_sub(sc(176, s)),
+        "控制中心",
         f_lg,
-        true,
-        [15, 23, 42, 255],
+        TextWeight::Bold,
+        false,
+        TEXT_PRIMARY,
     );
-    let stat_lbl = format!("{} · 详情", state.hud_pill_text);
-    let (stw, sth) = measure_text(te, &stat_lbl, f_sm, true);
-    let pill_w = (stw + sc(20, s)).min(sc(168, s));
+    let (htw, hth) = measure_text(te, &state.hud_pill_text, f_sm, TextWeight::Medium, true);
+    let (dtw, dth) = measure_text(te, "详情 ›", f_sm, TextWeight::Medium, false);
+    let dot_sp = sc(10, s);
+    let pill_w = (sc(10, s) + dot_sp + htw + sc(8, s) + dtw + sc(10, s)).min(sc(196, s));
     let pill_h = sc(24, s);
     let pill_x = px + pw - pad - pill_w;
     let pill_hov = rect_hovered(hover, pill_x, cy, pill_w, pill_h);
-    let (p_bg, p_bd, p_fg) = if pill_hov {
-        ([219, 234, 254, 255], [59, 130, 246, 255], [29, 78, 216, 255])
+    let (p_bg, p_bd) = if pill_hov {
+        (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER)
     } else {
-        ([239, 246, 255, 255], [191, 219, 254, 255], [37, 99, 235, 255])
+        ([248, 250, 252, 235], HAIRLINE_BORDER)
     };
     blend_rounded_rect(buf, w, h, pill_x, cy, pill_w, pill_h, pill_h / 2, p_bg);
     stroke_rounded_rect(buf, w, h, pill_x, cy, pill_w, pill_h, pill_h / 2, p_bd);
+    let sig_dot = signal_color(state.status_details.signal_level, state.hud_warn);
+    fill_circle_f(
+        buf,
+        w,
+        h,
+        (pill_x + sc(9, s)) as f32 + 2.0 * s,
+        cy as f32 + pill_h as f32 * 0.5,
+        2.7 * s,
+        sig_dot,
+    );
+    let drawn_h = draw_label(
+        buf,
+        te,
+        w,
+        h,
+        pill_x + sc(9, s) + dot_sp,
+        cy + (pill_h.saturating_sub(hth)) / 2,
+        pill_w.saturating_sub(sc(28, s) + dtw),
+        &state.hud_pill_text,
+        f_sm,
+        TextWeight::Medium,
+        true,
+        TEXT_PRIMARY,
+    );
     draw_label(
         buf,
         te,
         w,
         h,
-        pill_x + sc(10, s),
-        cy + (pill_h.saturating_sub(sth)) / 2,
-        pill_w.saturating_sub(sc(16, s)),
-        &stat_lbl,
+        pill_x + sc(9, s) + dot_sp + drawn_h + sc(6, s),
+        cy + (pill_h.saturating_sub(dth)) / 2,
+        dtw + 2,
+        "详情 ›",
         f_sm,
-        true,
-        p_fg,
+        TextWeight::Medium,
+        false,
+        ACCENT_INDIGO,
     );
     state.hits.push(HitTarget {
         x: pill_x,
@@ -2588,15 +3444,15 @@ fn draw_control_popover(
     });
 
     cy += title_h.max(pill_h) + sc(8, s);
-    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, [226, 232, 240, 255]);
+    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, HAIRLINE_DIVIDER);
     cy += sc(10, s);
 
-    // Fullscreen-Only Quick Actions & Screen Switcher (since top bar is hidden in fullscreen!)
+    // Fullscreen-Only Quick Actions & Screen Switcher (since top bar is hidden in fullscreen)
     if state.is_fullscreen {
         let q_gap = sc(6, s);
         let qw = (inner_w.saturating_sub(q_gap * 3)) / 4;
         let aud_lbl = if state.audio_muted { "已静音" } else { "声音 开" };
-        draw_choice_btn(
+        draw_ghost_chip(
             buf,
             te,
             &mut state.hits,
@@ -2608,12 +3464,15 @@ fn draw_control_popover(
             qw,
             rh,
             aud_lbl,
+            None,
             f_sm,
+            f_kbd,
             !state.audio_muted,
+            state.audio_muted,
             hover,
             OverlayClick::ToggleAudio,
         );
-        draw_choice_btn(
+        draw_ghost_chip(
             buf,
             te,
             &mut state.hits,
@@ -2625,12 +3484,15 @@ fn draw_control_popover(
             qw,
             rh,
             "文件快传",
+            None,
             f_sm,
+            f_kbd,
             state.show_files,
+            false,
             hover,
             OverlayClick::ToggleFiles,
         );
-        draw_choice_btn(
+        draw_ghost_chip(
             buf,
             te,
             &mut state.hits,
@@ -2642,451 +3504,100 @@ fn draw_control_popover(
             qw,
             rh,
             "退出全屏",
+            None,
             f_sm,
+            f_kbd,
+            false,
             false,
             hover,
             OverlayClick::ToggleFullscreen,
         );
-        // Crimson-accented Disconnect button
         let disc_x = px + pad + (qw + q_gap) * 3;
         let disc_w = (px + pad + inner_w).saturating_sub(disc_x);
-        let disc_hov = rect_hovered(hover, disc_x, cy, disc_w, rh);
-        let disc_rad = sc(8, s);
-        blend_rounded_rect(
-            buf,
-            w,
-            h,
-            disc_x,
-            cy,
-            disc_w,
-            rh,
-            disc_rad,
-            if disc_hov {
-                [225, 29, 72, 255]
-            } else {
-                [255, 241, 242, 255]
-            },
-        );
-        stroke_rounded_rect(
-            buf,
-            w,
-            h,
-            disc_x,
-            cy,
-            disc_w,
-            rh,
-            disc_rad,
-            if disc_hov {
-                [190, 18, 60, 255]
-            } else {
-                [253, 164, 175, 255]
-            },
-        );
-        let (dtw, dth) = measure_text(te, "断开连接", f_sm, true);
-        draw_label(
+        draw_ghost_chip(
             buf,
             te,
+            &mut state.hits,
             w,
             h,
-            disc_x + disc_w.saturating_sub(dtw) / 2,
-            cy + rh.saturating_sub(dth) / 2,
-            disc_w.saturating_sub(sc(4, s)),
+            s,
+            disc_x,
+            cy,
+            disc_w,
+            rh,
             "断开连接",
+            None,
             f_sm,
-            true,
-            if disc_hov {
-                [255, 255, 255, 255]
-            } else {
-                [225, 29, 72, 255]
-            },
-        );
-        state.hits.push(HitTarget {
-            x: disc_x,
-            y: cy,
-            w: disc_w,
-            h: rh,
-            action: OverlayClick::RequestDisconnect,
-        });
-        cy += rh + sc(10, s);
-
-        // Monitor switcher row inside fullscreen Control Menu
-        draw_section_header(buf, te, w, h, s, px + pad, cy, inner_w, "切换远端屏幕", f_sm);
-        cy += sec_h;
-        let total_mons = state.monitor_count.max(1);
-        let mut mx = px + pad;
-        let m_limit = px + pad + inner_w;
-        for idx in 0..total_mons {
-            let is_cur = state.active_monitor == idx;
-            let is_vdd_tab = (state.active_is_vdd && is_cur)
-                || (state.vdd_enabled && state.known_vdd_monitor == Some(idx));
-            let mlbl = if is_vdd_tab {
-                "虚拟屏".to_string()
-            } else {
-                format!("屏幕 {}", idx + 1)
-            };
-            let (tw, _) = measure_text(te, &mlbl, f_sm, true);
-            let mw = (tw + sc(20, s)).max(sc(66, s));
-            if mx + mw > m_limit {
-                break;
-            }
-            draw_choice_btn(
-                buf,
-                te,
-                &mut state.hits,
-                w,
-                h,
-                s,
-                mx,
-                cy,
-                mw,
-                rh,
-                &mlbl,
-                f_sm,
-                is_cur,
-                hover,
-                OverlayClick::SelectMonitor(idx),
-            );
-            mx += mw + gap;
-        }
-        if !state.vdd_enabled {
-            let v_lbl = "+ 虚拟屏";
-            let (tw, _) = measure_text(te, v_lbl, f_sm, true);
-            let vw = (tw + sc(18, s)).max(sc(72, s));
-            if mx + vw <= m_limit {
-                draw_choice_btn(
-                    buf,
-                    te,
-                    &mut state.hits,
-                    w,
-                    h,
-                    s,
-                    mx,
-                    cy,
-                    vw,
-                    rh,
-                    v_lbl,
-                    f_sm,
-                    false,
-                    hover,
-                    OverlayClick::ToggleVdd,
-                );
-            }
-        }
-        cy += rh + sc(10, s);
-        blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, [226, 232, 240, 255]);
-        cy += sc(10, s);
-    }
-
-    // 1. Quality strategy
-    draw_section_header(buf, te, w, h, s, px + pad, cy, inner_w, "画质策略", f_sm);
-    cy += sec_h;
-    let sw = (inner_w.saturating_sub(gap * 2)) / 3;
-    for (idx, &(mode, lbl)) in
-        std::hint::black_box(&[(0u8, "办公锐利"), (1, "极致跟手"), (2, "4:4:4 原画")][..])
-            .iter()
-            .enumerate()
-    {
-        let bx = px + pad + (idx as u32) * (sw + gap);
-        if mode == 2 && !state.yuv444_supported {
-            let r_btn = sc(8, s);
-            blend_rounded_rect(buf, w, h, bx, cy, sw, rh, r_btn, [241, 245, 249, 255]);
-            stroke_rounded_rect(buf, w, h, bx, cy, sw, rh, r_btn, [226, 232, 240, 255]);
-            let dis_lbl = "4:4:4(不支持)";
-            let (tw, th) = measure_text(te, dis_lbl, f_sm, false);
-            let tx = bx + sw.saturating_sub(tw) / 2;
-            let ty = cy + rh.saturating_sub(th) / 2;
-            draw_label(
-                buf,
-                te,
-                w,
-                h,
-                tx,
-                ty,
-                sw.saturating_sub(sc(4, s)),
-                dis_lbl,
-                f_sm,
-                false,
-                [148, 163, 184, 255],
-            );
-            state.hits.push(HitTarget {
-                x: bx,
-                y: cy,
-                w: sw,
-                h: rh,
-                action: OverlayClick::SetDegradeMode(mode),
-            });
-        } else {
-            draw_choice_btn(
-                buf,
-                te,
-                &mut state.hits,
-                w,
-                h,
-                s,
-                bx,
-                cy,
-                sw,
-                rh,
-                lbl,
-                f_sm,
-                state.degrade_mode == mode,
-                hover,
-                OverlayClick::SetDegradeMode(mode),
-            );
-        }
-    }
-    cy += rh + sc(10, s);
-
-    // 2. Resolution cap
-    draw_section_header(
-        buf,
-        te,
-        w,
-        h,
-        s,
-        px + pad,
-        cy,
-        inner_w,
-        "编码分辨率上限 (Ctrl+Alt+R)",
-        f_sm,
-    );
-    cy += sec_h;
-    let res_items = [
-        (StreamResolution::Native, "原生"),
-        (StreamResolution::Auto, "匹配窗口"),
-        (StreamResolution::Fixed2160p, "4K"),
-        (StreamResolution::Fixed1440p, "2K"),
-        (StreamResolution::Fixed1080p, "1080p"),
-        (StreamResolution::Fixed720p, "720p"),
-    ];
-    let rw = (inner_w.saturating_sub(gap * 2)) / 3;
-    for (i, &(r, lbl)) in std::hint::black_box(&res_items[..]).iter().enumerate() {
-        let col = (i % 3) as u32;
-        let row = (i / 3) as u32;
-        draw_choice_btn(
-            buf,
-            te,
-            &mut state.hits,
-            w,
-            h,
-            s,
-            px + pad + col * (rw + gap),
-            cy + row * (rh + sc(5, s)),
-            rw,
-            rh,
-            lbl,
-            f_sm,
-            state.resolution == r,
-            hover,
-            OverlayClick::SetResolution(r),
-        );
-    }
-    cy += rh * 2 + sc(5, s) + sc(10, s);
-
-    // 3. Scale mode + Fullscreen toggle
-    draw_section_header(
-        buf,
-        te,
-        w,
-        h,
-        s,
-        px + pad,
-        cy,
-        inner_w,
-        "画面缩放与全屏 (Ctrl+Alt+S / Ctrl+Alt+F)",
-        f_sm,
-    );
-    cy += sec_h;
-    let fs_lbl = if state.is_fullscreen { "退出全屏" } else { "全屏" };
-    let sc_gap = sc(5, s);
-    let sc_w = (inner_w.saturating_sub(sc_gap * 4)) / 5;
-    let scale_items = [
-        (DisplayScaleMode::Fit, "适应"),
-        (DisplayScaleMode::Original100, "1:1"),
-        (DisplayScaleMode::Zoom150, "150%"),
-        (DisplayScaleMode::Stretch, "铺满"),
-    ];
-    for (i, &(m, lbl)) in std::hint::black_box(&scale_items[..]).iter().enumerate() {
-        draw_choice_btn(
-            buf,
-            te,
-            &mut state.hits,
-            w,
-            h,
-            s,
-            px + pad + (i as u32) * (sc_w + sc_gap),
-            cy,
-            sc_w,
-            rh,
-            lbl,
-            f_sm,
-            state.scale_mode == m,
-            hover,
-            OverlayClick::SetScale(m),
-        );
-    }
-    let fs_x = px + pad + 4 * (sc_w + sc_gap);
-    let fs_w = (px + pad + inner_w).saturating_sub(fs_x);
-    draw_choice_btn(
-        buf,
-        te,
-        &mut state.hits,
-        w,
-        h,
-        s,
-        fs_x,
-        cy,
-        fs_w,
-        rh,
-        fs_lbl,
-        f_sm,
-        state.is_fullscreen,
-        hover,
-        OverlayClick::ToggleFullscreen,
-    );
-    cy += rh + sc(10, s);
-
-    // 4. Max FPS row
-    draw_section_header(buf, te, w, h, s, px + pad, cy + sc(6, s), sc(84, s), "最高帧率", f_sm);
-    let fw = sc(58, s);
-    let fps_opts = [(0u8, "Auto"), (30, "30fps"), (60, "60fps"), (120, "120fps")];
-    let mut fx = px + pad + inner_w.saturating_sub(fw * 4 + sc(5, s) * 3);
-    for &(f, lbl) in std::hint::black_box(&fps_opts[..]).iter() {
-        draw_choice_btn(
-            buf,
-            te,
-            &mut state.hits,
-            w,
-            h,
-            s,
-            fx,
-            cy,
-            fw,
-            rh,
-            lbl,
-            f_sm,
-            state.fps_cap == f,
-            hover,
-            OverlayClick::SetFpsCap(f),
-        );
-        fx += fw + sc(5, s);
-    }
-    cy += rh + sc(10, s);
-
-    // 5. Virtual Display (MttVDD) controls
-    if state.vdd_enabled {
-        draw_section_header(buf, te, w, h, s, px + pad, cy + sc(6, s), sc(84, s), "虚拟屏超分", f_sm);
-        let vbw = sc(58, s);
-        let res_opts = [
-            ("4K", 3840u32, 2160u32),
-            ("2K", 2560, 1440),
-            ("1080P", 1920, 1080),
-        ];
-        let mut vx = px + pad + inner_w.saturating_sub(vbw * 4 + sc(5, s) * 3);
-        for &(lbl, rw_v, rh_v) in std::hint::black_box(&res_opts[..]).iter() {
-            draw_choice_btn(
-                buf,
-                te,
-                &mut state.hits,
-                w,
-                h,
-                s,
-                vx,
-                cy,
-                vbw,
-                rh,
-                lbl,
-                f_sm,
-                state.vdd_dims == (rw_v, rh_v),
-                hover,
-                OverlayClick::SetVddRes(rw_v, rh_v),
-            );
-            vx += vbw + sc(5, s);
-        }
-        draw_choice_btn(
-            buf,
-            te,
-            &mut state.hits,
-            w,
-            h,
-            s,
-            vx,
-            cy,
-            vbw,
-            rh,
-            "关闭",
-            f_sm,
+            f_kbd,
             false,
+            true,
             hover,
-            OverlayClick::ToggleVdd,
+            OverlayClick::RequestDisconnect,
         );
-        cy += rh + sc(6, s);
-
-        draw_section_header(buf, te, w, h, s, px + pad, cy + sc(6, s), sc(84, s), "虚拟屏 DPI", f_sm);
-        let dpi_opts = [100u16, 150, 200, 250];
-        let mut dx = px + pad + inner_w.saturating_sub(vbw * 4 + sc(5, s) * 3);
-        for &d in std::hint::black_box(&dpi_opts[..]).iter() {
-            let dlbl = format!("{d}%");
-            draw_choice_btn(
-                buf,
-                te,
-                &mut state.hits,
-                w,
-                h,
-                s,
-                dx,
-                cy,
-                vbw,
-                rh,
-                &dlbl,
-                f_sm,
-                state.vdd_dpi == d,
-                hover,
-                OverlayClick::SetVddDpi(d),
-            );
-            dx += vbw + sc(5, s);
-        }
         cy += rh + sc(10, s);
-    } else {
-        draw_section_header(
+
+        draw_section_header_with_kbd(
             buf,
             te,
             w,
             h,
             s,
             px + pad,
-            cy + sc(6, s),
-            sc(210, s),
-            "MttVDD 虚拟第二屏 (Ctrl+Alt+V)",
+            cy,
+            inner_w,
+            sec_h,
+            "切换远端屏幕",
+            &["Ctrl+Alt+M"],
             f_sm,
+            f_kbd,
         );
-        let on_w = sc(118, s);
-        draw_choice_btn(
+        cy += sec_h;
+        let total_mons = state.monitor_count.clamp(1, 6);
+        let mon_labels: Vec<String> = (0..total_mons)
+            .map(|idx| {
+                let is_cur = state.active_monitor == idx;
+                let is_vdd_tab = (state.active_is_vdd && is_cur)
+                    || (state.vdd_enabled && state.known_vdd_monitor == Some(idx));
+                if is_vdd_tab {
+                    "虚拟屏".to_string()
+                } else {
+                    format!("屏幕 {}", idx + 1)
+                }
+            })
+            .collect();
+        let seg_mon_items: Vec<SegItem<'_>> = mon_labels
+            .iter()
+            .enumerate()
+            .map(|(i, lbl)| SegItem {
+                label: lbl.as_str(),
+                active: state.active_monitor == i as u8,
+                enabled: true,
+                mono: false,
+                action: OverlayClick::SelectMonitor(i as u8),
+            })
+            .collect();
+        draw_segmented_control(
             buf,
             te,
             &mut state.hits,
             w,
             h,
             s,
-            px + pad + inner_w.saturating_sub(on_w),
+            px + pad,
             cy,
-            on_w,
-            rh,
-            "开启 4K 虚拟屏",
+            inner_w,
+            seg_h,
             f_sm,
-            false,
+            &seg_mon_items,
             hover,
-            OverlayClick::ToggleVdd,
         );
-        cy += rh + sc(10, s);
+        cy += seg_h + sc(10, s);
+        blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, HAIRLINE_DIVIDER);
+        cy += sc(10, s);
     }
 
-    // Divider
-    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, [226, 232, 240, 255]);
-    cy += sc(10, s);
-
-    // 6. System shortcuts + input control toggles
-    draw_section_header(
+    // 1. Quality strategy — 3-way Segmented Control
+    draw_section_header_with_kbd(
         buf,
         te,
         w,
@@ -3095,22 +3606,514 @@ fn draw_control_popover(
         px + pad,
         cy,
         inner_w,
-        "系统快捷键与输入控制",
+        sec_h,
+        "画质策略",
+        &[],
         f_sm,
+        f_kbd,
+    );
+    cy += sec_h;
+    let yuv_lbl = if state.yuv444_supported {
+        "4:4:4 原画"
+    } else {
+        "4:4:4 不可用"
+    };
+    let quality_items = [
+        SegItem {
+            label: "办公锐利",
+            active: state.degrade_mode == 0,
+            enabled: true,
+            mono: false,
+            action: OverlayClick::SetDegradeMode(0),
+        },
+        SegItem {
+            label: "极致跟手",
+            active: state.degrade_mode == 1,
+            enabled: true,
+            mono: false,
+            action: OverlayClick::SetDegradeMode(1),
+        },
+        SegItem {
+            label: yuv_lbl,
+            active: state.degrade_mode == 2 && state.yuv444_supported,
+            enabled: state.yuv444_supported,
+            mono: false,
+            action: OverlayClick::SetDegradeMode(2),
+        },
+    ];
+    draw_segmented_control(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        px + pad,
+        cy,
+        inner_w,
+        seg_h,
+        f_sm,
+        &quality_items,
+        hover,
+    );
+    cy += seg_h + sc(10, s);
+
+    // 2. Encoding Resolution Cap — right-aligned `<kbd>Ctrl+Alt+R</kbd>` + single-row 6-way Segmented Control
+    draw_section_header_with_kbd(
+        buf,
+        te,
+        w,
+        h,
+        s,
+        px + pad,
+        cy,
+        inner_w,
+        sec_h,
+        "编码分辨率上限",
+        &["Ctrl+Alt+R"],
+        f_sm,
+        f_kbd,
+    );
+    cy += sec_h;
+    let res_items = [
+        SegItem {
+            label: "原生",
+            active: state.resolution == StreamResolution::Native,
+            enabled: true,
+            mono: false,
+            action: OverlayClick::SetResolution(StreamResolution::Native),
+        },
+        SegItem {
+            label: "自动",
+            active: state.resolution == StreamResolution::Auto,
+            enabled: true,
+            mono: false,
+            action: OverlayClick::SetResolution(StreamResolution::Auto),
+        },
+        SegItem {
+            label: "4K",
+            active: state.resolution == StreamResolution::Fixed2160p,
+            enabled: true,
+            mono: true,
+            action: OverlayClick::SetResolution(StreamResolution::Fixed2160p),
+        },
+        SegItem {
+            label: "2K",
+            active: state.resolution == StreamResolution::Fixed1440p,
+            enabled: true,
+            mono: true,
+            action: OverlayClick::SetResolution(StreamResolution::Fixed1440p),
+        },
+        SegItem {
+            label: "1080p",
+            active: state.resolution == StreamResolution::Fixed1080p,
+            enabled: true,
+            mono: true,
+            action: OverlayClick::SetResolution(StreamResolution::Fixed1080p),
+        },
+        SegItem {
+            label: "720p",
+            active: state.resolution == StreamResolution::Fixed720p,
+            enabled: true,
+            mono: true,
+            action: OverlayClick::SetResolution(StreamResolution::Fixed720p),
+        },
+    ];
+    draw_segmented_control(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        px + pad,
+        cy,
+        inner_w,
+        seg_h,
+        f_sm,
+        &res_items,
+        hover,
+    );
+    cy += seg_h + sc(10, s);
+
+    // 3. Display Scale Mode — right-aligned `<kbd>Ctrl+Alt+S</kbd>` + 4-way Segmented Control
+    draw_section_header_with_kbd(
+        buf,
+        te,
+        w,
+        h,
+        s,
+        px + pad,
+        cy,
+        inner_w,
+        sec_h,
+        "画面缩放比例",
+        &["Ctrl+Alt+S"],
+        f_sm,
+        f_kbd,
+    );
+    cy += sec_h;
+    let scale_items = [
+        SegItem {
+            label: "适应",
+            active: state.scale_mode == DisplayScaleMode::Fit,
+            enabled: true,
+            mono: false,
+            action: OverlayClick::SetScale(DisplayScaleMode::Fit),
+        },
+        SegItem {
+            label: "1:1",
+            active: state.scale_mode == DisplayScaleMode::Original100,
+            enabled: true,
+            mono: true,
+            action: OverlayClick::SetScale(DisplayScaleMode::Original100),
+        },
+        SegItem {
+            label: "150%",
+            active: state.scale_mode == DisplayScaleMode::Zoom150,
+            enabled: true,
+            mono: true,
+            action: OverlayClick::SetScale(DisplayScaleMode::Zoom150),
+        },
+        SegItem {
+            label: "铺满",
+            active: state.scale_mode == DisplayScaleMode::Stretch,
+            enabled: true,
+            mono: false,
+            action: OverlayClick::SetScale(DisplayScaleMode::Stretch),
+        },
+    ];
+    draw_segmented_control(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        px + pad,
+        cy,
+        inner_w,
+        seg_h,
+        f_sm,
+        &scale_items,
+        hover,
+    );
+    cy += seg_h + sc(10, s);
+
+    // 4. Max FPS inline row — label left + compact tabular Segmented Control right
+    let (_, fh) = measure_text(te, "最高帧率", f_sm, TextWeight::Medium, false);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        px + pad,
+        cy + (seg_h.saturating_sub(fh)) / 2,
+        sc(88, s),
+        "最高帧率",
+        f_sm,
+        TextWeight::Medium,
+        false,
+        [71, 85, 105, 255],
+    );
+    let fps_ctrl_w = sc(240, s).min(inner_w.saturating_sub(sc(80, s)));
+    let fps_items = [
+        SegItem {
+            label: "Auto",
+            active: state.fps_cap == 0,
+            enabled: true,
+            mono: true,
+            action: OverlayClick::SetFpsCap(0),
+        },
+        SegItem {
+            label: "30",
+            active: state.fps_cap == 30,
+            enabled: true,
+            mono: true,
+            action: OverlayClick::SetFpsCap(30),
+        },
+        SegItem {
+            label: "60",
+            active: state.fps_cap == 60,
+            enabled: true,
+            mono: true,
+            action: OverlayClick::SetFpsCap(60),
+        },
+        SegItem {
+            label: "120",
+            active: state.fps_cap == 120,
+            enabled: true,
+            mono: true,
+            action: OverlayClick::SetFpsCap(120),
+        },
+    ];
+    draw_segmented_control(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        px + pad + inner_w.saturating_sub(fps_ctrl_w),
+        cy,
+        fps_ctrl_w,
+        seg_h,
+        f_sm,
+        &fps_items,
+        hover,
+    );
+    cy += seg_h + sc(10, s);
+
+    // Hairline Divider
+    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, HAIRLINE_DIVIDER);
+    cy += sc(10, s);
+
+    // 5. Modern Switch Rows (Fullscreen, MttVDD Virtual Display, Relative Mouse, Sys Key Grab)
+    draw_toggle_row(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        px + pad,
+        cy,
+        inner_w,
+        toggle_h,
+        "全屏沉浸显示",
+        Some("Ctrl+Alt+F"),
+        state.is_fullscreen,
+        f_md,
+        f_kbd,
+        hover,
+        OverlayClick::ToggleFullscreen,
+    );
+    cy += toggle_h + sc(3, s);
+
+    draw_toggle_row(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        px + pad,
+        cy,
+        inner_w,
+        toggle_h,
+        "虚拟扩展第二屏",
+        Some("Ctrl+Alt+V"),
+        state.vdd_enabled,
+        f_md,
+        f_kbd,
+        hover,
+        OverlayClick::ToggleVdd,
+    );
+    cy += toggle_h + sc(3, s);
+
+    if state.vdd_enabled {
+        let sub_h = sc(8, s) + rh + sc(6, s) + rh + sc(8, s);
+        let sub_rad = sc(10, s);
+        blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, sub_h, sub_rad, [248, 250, 252, 200]);
+        stroke_rounded_rect(buf, w, h, px + pad, cy, inner_w, sub_h, sub_rad, HAIRLINE_SUBTLE);
+        let sub_pad = sc(10, s);
+        let sub_inner = inner_w.saturating_sub(sub_pad * 2);
+        let mut sy = cy + sc(8, s);
+
+        let (_, vh1) = measure_text(te, "超分规格", f_sm, TextWeight::Regular, false);
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            px + pad + sub_pad,
+            sy + (rh.saturating_sub(vh1)) / 2,
+            sc(76, s),
+            "超分规格",
+            f_sm,
+            TextWeight::Regular,
+            false,
+            TEXT_MUTED,
+        );
+        let vdd_ctrl_w = sc(224, s).min(sub_inner.saturating_sub(sc(74, s)));
+        let vdd_res_items = [
+            SegItem {
+                label: "4K",
+                active: state.vdd_dims == (3840, 2160),
+                enabled: true,
+                mono: true,
+                action: OverlayClick::SetVddRes(3840, 2160),
+            },
+            SegItem {
+                label: "2K",
+                active: state.vdd_dims == (2560, 1440),
+                enabled: true,
+                mono: true,
+                action: OverlayClick::SetVddRes(2560, 1440),
+            },
+            SegItem {
+                label: "1080P",
+                active: state.vdd_dims == (1920, 1080),
+                enabled: true,
+                mono: true,
+                action: OverlayClick::SetVddRes(1920, 1080),
+            },
+        ];
+        draw_segmented_control(
+            buf,
+            te,
+            &mut state.hits,
+            w,
+            h,
+            s,
+            px + pad + sub_pad + sub_inner.saturating_sub(vdd_ctrl_w),
+            sy,
+            vdd_ctrl_w,
+            rh,
+            f_sm,
+            &vdd_res_items,
+            hover,
+        );
+        sy += rh + sc(6, s);
+
+        let (_, vh2) = measure_text(te, "缩放 DPI", f_sm, TextWeight::Regular, false);
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            px + pad + sub_pad,
+            sy + (rh.saturating_sub(vh2)) / 2,
+            sc(76, s),
+            "缩放 DPI",
+            f_sm,
+            TextWeight::Regular,
+            false,
+            TEXT_MUTED,
+        );
+        let vdd_dpi_items = [
+            SegItem {
+                label: "100%",
+                active: state.vdd_dpi == 100,
+                enabled: true,
+                mono: true,
+                action: OverlayClick::SetVddDpi(100),
+            },
+            SegItem {
+                label: "150%",
+                active: state.vdd_dpi == 150,
+                enabled: true,
+                mono: true,
+                action: OverlayClick::SetVddDpi(150),
+            },
+            SegItem {
+                label: "200%",
+                active: state.vdd_dpi == 200,
+                enabled: true,
+                mono: true,
+                action: OverlayClick::SetVddDpi(200),
+            },
+            SegItem {
+                label: "250%",
+                active: state.vdd_dpi == 250,
+                enabled: true,
+                mono: true,
+                action: OverlayClick::SetVddDpi(250),
+            },
+        ];
+        draw_segmented_control(
+            buf,
+            te,
+            &mut state.hits,
+            w,
+            h,
+            s,
+            px + pad + sub_pad + sub_inner.saturating_sub(vdd_ctrl_w),
+            sy,
+            vdd_ctrl_w,
+            rh,
+            f_sm,
+            &vdd_dpi_items,
+            hover,
+        );
+        cy += sub_h + sc(6, s);
+    }
+
+    draw_toggle_row(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        px + pad,
+        cy,
+        inner_w,
+        toggle_h,
+        "相对鼠标锁定",
+        Some("Ctrl+Alt+Shift+Z"),
+        state.relative_mouse,
+        f_md,
+        f_kbd,
+        hover,
+        OverlayClick::ToggleRelativeMouse,
+    );
+    cy += toggle_h + sc(3, s);
+
+    draw_toggle_row(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        px + pad,
+        cy,
+        inner_w,
+        toggle_h,
+        "系统快捷键拦截",
+        Some("Win / Alt"),
+        state.sys_key_grab,
+        f_md,
+        f_kbd,
+        hover,
+        OverlayClick::ToggleSysKeyGrab,
+    );
+    cy += toggle_h + sc(8, s);
+
+    // Hairline Divider
+    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, HAIRLINE_DIVIDER);
+    cy += sc(10, s);
+
+    // 6. System shortcut quick commands (lightweight hairline ghost chips)
+    draw_section_header_with_kbd(
+        buf,
+        te,
+        w,
+        h,
+        s,
+        px + pad,
+        cy,
+        inner_w,
+        sec_h,
+        "发送系统指令",
+        &[],
+        f_sm,
+        f_kbd,
     );
     cy += sec_h;
 
     let cw = (inner_w.saturating_sub(gap)) / 2;
-    let combos = [
-        ("Ctrl+Alt+Del", OverlayClick::SendCtrlAltDel),
-        ("Win 开始菜单", OverlayClick::SendCombo("win")),
-        ("任务管理器", OverlayClick::SendCombo("taskmgr")),
-        ("锁定电脑 (Win+L)", OverlayClick::SendCombo("lock")),
+    let combos: [(&str, Option<&str>, OverlayClick); 4] = [
+        ("Ctrl+Alt+Del", None, OverlayClick::SendCtrlAltDel),
+        ("Win 开始菜单", None, OverlayClick::SendCombo("win")),
+        ("任务管理器", None, OverlayClick::SendCombo("taskmgr")),
+        ("锁定屏幕", Some("Win+L"), OverlayClick::SendCombo("lock")),
     ];
-    for (i, &(lbl, ref act)) in std::hint::black_box(&combos[..]).iter().enumerate() {
+    for (i, &(lbl, kbd_opt, ref act)) in std::hint::black_box(&combos[..]).iter().enumerate() {
         let col = (i % 2) as u32;
         let row = (i / 2) as u32;
-        draw_choice_btn(
+        draw_ghost_chip(
             buf,
             te,
             &mut state.hits,
@@ -3118,63 +4121,19 @@ fn draw_control_popover(
             h,
             s,
             px + pad + col * (cw + gap),
-            cy + row * (rh + sc(5, s)),
+            cy + row * (rh + sc(6, s)),
             cw,
             rh,
             lbl,
+            kbd_opt,
             f_sm,
+            f_kbd,
+            false,
             false,
             hover,
             act.clone(),
         );
     }
-    cy += rh * 2 + sc(5, s) + sc(6, s);
-
-    let rel_lbl = if state.relative_mouse {
-        "相对鼠标: 已开启"
-    } else {
-        "相对鼠标: 关闭"
-    };
-    draw_choice_btn(
-        buf,
-        te,
-        &mut state.hits,
-        w,
-        h,
-        s,
-        px + pad,
-        cy,
-        cw,
-        rh,
-        rel_lbl,
-        f_sm,
-        state.relative_mouse,
-        hover,
-        OverlayClick::ToggleRelativeMouse,
-    );
-    let grab_lbl = if state.sys_key_grab {
-        "系统键拦截: 开启"
-    } else {
-        "系统键拦截: 暂停"
-    };
-    draw_choice_btn(
-        buf,
-        te,
-        &mut state.hits,
-        w,
-        h,
-        s,
-        px + pad + cw + gap,
-        cy,
-        cw,
-        rh,
-        grab_lbl,
-        f_sm,
-        state.sys_key_grab,
-        hover,
-        OverlayClick::ToggleSysKeyGrab,
-    );
-    let _ = f_md;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3185,13 +4144,14 @@ fn draw_disconnect_modal(
     w: u32,
     h: u32,
     s: f32,
+    f_kbd: u16,
     f_sm: u16,
     f_md: u16,
     f_lg: u16,
     state: &mut OverlayState,
 ) {
-    // Subtle light-frosted scrim that blocks clicks to video or top bar while open
-    blend_rounded_rect(buf, w, h, 0, 0, w, h, 0, [15, 23, 42, 72]);
+    // Subtle translucent scrim that blocks clicks to video or top bar while open
+    blend_rounded_rect(buf, w, h, 0, 0, w, h, 0, [15, 23, 42, 64]);
     state.hits.push(HitTarget {
         x: 0,
         y: 0,
@@ -3200,20 +4160,30 @@ fn draw_disconnect_modal(
         action: OverlayClick::Swallow,
     });
 
-    let mw = sc(372, s).min(w.saturating_sub(sc(24, s)));
-    let mh = sc(164, s);
+    let mw = sc(384, s).min(w.saturating_sub(sc(24, s)));
+    let mh = sc(168, s);
     let mx = w.saturating_sub(mw) / 2;
     let my = h.saturating_sub(mh) / 2;
     let rad = sc(14, s);
 
-    draw_soft_shadow(buf, w, h, mx, my, mw, mh, rad, s, 60);
-    blend_rounded_rect(buf, w, h, mx, my, mw, mh, rad, [255, 255, 255, 255]);
-    stroke_rounded_rect(buf, w, h, mx, my, mw, mh, rad, [203, 213, 225, 255]);
+    draw_glass_card(
+        buf,
+        &mut state.glass_rects,
+        w,
+        h,
+        mx,
+        my,
+        mw,
+        mh,
+        rad,
+        s,
+        [255, 255, 255, 224],
+        HAIRLINE_BORDER,
+    );
 
     let pad = sc(20, s);
     let inner_w = mw.saturating_sub(pad * 2);
 
-    // Accent exit-doorway badge + title
     let badge_sz = sc(28, s);
     blend_rounded_rect(
         buf,
@@ -3235,7 +4205,7 @@ fn draw_disconnect_modal(
         badge_sz,
         badge_sz,
         sc(8, s),
-        [253, 164, 175, 255],
+        [244, 63, 94, 42],
     );
     draw_icon_disconnect_exit(
         buf,
@@ -3248,7 +4218,7 @@ fn draw_disconnect_modal(
     );
 
     let title = "确认断开远程连接？";
-    let (_, t_h) = measure_text(te, title, f_lg, true);
+    let (_, t_h) = measure_text(te, title, f_lg, TextWeight::Bold, false);
     draw_label(
         buf,
         te,
@@ -3259,8 +4229,9 @@ fn draw_disconnect_modal(
         inner_w.saturating_sub(badge_sz + sc(10, s)),
         title,
         f_lg,
-        true,
-        [15, 23, 42, 255],
+        TextWeight::Bold,
+        false,
+        TEXT_PRIMARY,
     );
 
     draw_label(
@@ -3273,21 +4244,50 @@ fn draw_disconnect_modal(
         inner_w,
         "断开后将立即结束本次远控会话，双方自动关闭远控窗口。",
         f_md,
+        TextWeight::Regular,
         false,
-        [71, 85, 105, 250],
+        TEXT_SECONDARY,
     );
+
+    // Inline `<kbd>Esc</kbd> 取消 · <kbd>Enter</kbd> 确认断开`
+    let hint_cy = my + sc(90, s);
+    let mut hx = mx + pad;
+    let esc_w = measure_text(te, "Esc", f_kbd, TextWeight::Regular, true).0 + sc(12, s);
+    let _ = draw_kbd_badge(buf, te, w, h, s, hx + esc_w, hint_cy, "Esc", f_kbd);
+    hx += esc_w + sc(6, s);
+    let (cw1, ch1) = measure_text(te, "取消   ", f_sm, TextWeight::Regular, false);
     draw_label(
         buf,
         te,
         w,
         h,
-        mx + pad,
-        my + sc(79, s),
-        inner_w,
-        "按 Esc 取消，按 Enter 确认断开",
+        hx,
+        hint_cy.saturating_sub(ch1 / 2),
+        cw1 + 2,
+        "取消   ",
         f_sm,
+        TextWeight::Regular,
         false,
-        [100, 116, 139, 245],
+        TEXT_MUTED,
+    );
+    hx += cw1;
+    let ent_w = measure_text(te, "Enter", f_kbd, TextWeight::Regular, true).0 + sc(12, s);
+    let _ = draw_kbd_badge(buf, te, w, h, s, hx + ent_w, hint_cy, "Enter", f_kbd);
+    hx += ent_w + sc(6, s);
+    let (cw2, ch2) = measure_text(te, "确认断开", f_sm, TextWeight::Regular, false);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        hx,
+        hint_cy.saturating_sub(ch2 / 2),
+        cw2 + 2,
+        "确认断开",
+        f_sm,
+        TextWeight::Regular,
+        false,
+        TEXT_MUTED,
     );
 
     let btn_w = sc(96, s);
@@ -3297,9 +4297,9 @@ fn draw_disconnect_modal(
     let cancel_x = confirm_x.saturating_sub(btn_w + sc(10, s));
     let btn_rad = sc(8, s);
 
-    // [取消]
     let modal_hov = state.hover_pos;
     let cancel_hov = rect_hovered(modal_hov, cancel_x, btn_y, btn_w, btn_h);
+    draw_micro_shadow(buf, w, h, cancel_x, btn_y, btn_w, btn_h, btn_rad, s);
     blend_rounded_rect(
         buf,
         w,
@@ -3310,13 +4310,13 @@ fn draw_disconnect_modal(
         btn_h,
         btn_rad,
         if cancel_hov {
-            [226, 232, 240, 255]
-        } else {
             [241, 245, 249, 255]
+        } else {
+            [255, 255, 255, 255]
         },
     );
-    stroke_rounded_rect(buf, w, h, cancel_x, btn_y, btn_w, btn_h, btn_rad, [203, 213, 225, 255]);
-    let (ctw, cth) = measure_text(te, "取消", f_md, true);
+    stroke_rounded_rect(buf, w, h, cancel_x, btn_y, btn_w, btn_h, btn_rad, HAIRLINE_BORDER);
+    let (ctw, cth) = measure_text(te, "取消", f_md, TextWeight::Medium, false);
     draw_label(
         buf,
         te,
@@ -3327,8 +4327,9 @@ fn draw_disconnect_modal(
         btn_w.saturating_sub(sc(6, s)),
         "取消",
         f_md,
-        true,
-        [30, 41, 59, 255],
+        TextWeight::Medium,
+        false,
+        TEXT_SECONDARY,
     );
     state.hits.push(HitTarget {
         x: cancel_x,
@@ -3338,8 +4339,8 @@ fn draw_disconnect_modal(
         action: OverlayClick::CancelDisconnect,
     });
 
-    // [确认断开]
     let ok_hov = rect_hovered(modal_hov, confirm_x, btn_y, btn_w, btn_h);
+    draw_micro_shadow(buf, w, h, confirm_x, btn_y, btn_w, btn_h, btn_rad, s);
     blend_rounded_rect(
         buf,
         w,
@@ -3355,18 +4356,7 @@ fn draw_disconnect_modal(
             [225, 29, 72, 255]
         },
     );
-    stroke_rounded_rect(
-        buf,
-        w,
-        h,
-        confirm_x,
-        btn_y,
-        btn_w,
-        btn_h,
-        btn_rad,
-        [190, 18, 60, 255],
-    );
-    let (okw, okh) = measure_text(te, "确认断开", f_md, true);
+    let (okw, okh) = measure_text(te, "确认断开", f_md, TextWeight::Semibold, false);
     draw_label(
         buf,
         te,
@@ -3377,7 +4367,8 @@ fn draw_disconnect_modal(
         btn_w.saturating_sub(sc(6, s)),
         "确认断开",
         f_md,
-        true,
+        TextWeight::Semibold,
+        false,
         [255, 255, 255, 255],
     );
     state.hits.push(HitTarget {
@@ -3404,15 +4395,26 @@ fn draw_files_drawer(
     hover: Option<(u32, u32)>,
     state: &mut OverlayState,
 ) {
-    let pw = sc(372, s).min(w.saturating_sub(sc(20, s)));
+    let pw = sc(376, s).min(w.saturating_sub(sc(20, s)));
     let py = top_y + sc(6, s);
     let ph = h.saturating_sub(py + sc(12, s)).max(sc(180, s));
     let px = w.saturating_sub(pw + sc(8, s));
     let rad = sc(14, s);
 
-    draw_soft_shadow(buf, w, h, px, py, pw, ph, rad, s, 48);
-    blend_rounded_rect(buf, w, h, px, py, pw, ph, rad, [255, 255, 255, 254]);
-    stroke_rounded_rect(buf, w, h, px, py, pw, ph, rad, [203, 213, 225, 255]);
+    draw_glass_card(
+        buf,
+        &mut state.glass_rects,
+        w,
+        h,
+        px,
+        py,
+        pw,
+        ph,
+        rad,
+        s,
+        GLASS_PANEL_BG,
+        HAIRLINE_BORDER,
+    );
     state.hits.push(HitTarget {
         x: px,
         y: py,
@@ -3432,21 +4434,22 @@ fn draw_files_drawer(
         pw.saturating_sub(sc(188, s)),
         "远程文件快传",
         f_lg,
-        true,
-        [15, 23, 42, 255],
+        TextWeight::Bold,
+        false,
+        TEXT_PRIMARY,
     );
 
     let nav_btns = [
         ("上级", sc(46, s), OverlayClick::FileUp),
         ("盘符", sc(46, s), OverlayClick::FileRoots),
         ("刷新", sc(46, s), OverlayClick::FileRefresh),
-        ("X", sc(28, s), OverlayClick::FileClose),
+        ("✕", sc(28, s), OverlayClick::FileClose),
     ];
     let mut nx = px + pw - pad;
     let btn_h = sc(26, s);
     for &(lbl, bw, ref act) in std::hint::black_box(&nav_btns[..]).iter().rev() {
         nx = nx.saturating_sub(bw);
-        draw_choice_btn(
+        draw_ghost_chip(
             buf,
             te,
             &mut state.hits,
@@ -3458,7 +4461,10 @@ fn draw_files_drawer(
             bw,
             btn_h,
             lbl,
+            None,
             f_sm,
+            f_sm,
+            false,
             false,
             hover,
             act.clone(),
@@ -3471,7 +4477,7 @@ fn draw_files_drawer(
     } else {
         state.file_cwd.clone()
     };
-    let bar_y = py + sc(38, s);
+    let bar_y = py + sc(40, s);
     blend_rounded_rect(
         buf,
         w,
@@ -3480,8 +4486,8 @@ fn draw_files_drawer(
         bar_y,
         pw - pad * 2,
         sc(24, s),
-        sc(6, s),
-        [241, 245, 249, 255],
+        sc(7, s),
+        TRACK_BG,
     );
     stroke_rounded_rect(
         buf,
@@ -3491,8 +4497,8 @@ fn draw_files_drawer(
         bar_y,
         pw - pad * 2,
         sc(24, s),
-        sc(6, s),
-        [203, 213, 225, 255],
+        sc(7, s),
+        HAIRLINE_SUBTLE,
     );
     draw_label(
         buf,
@@ -3504,11 +4510,12 @@ fn draw_files_drawer(
         pw - pad * 2 - sc(16, s),
         &cwd_label,
         f_sm,
-        false,
-        [51, 65, 85, 250],
+        TextWeight::Regular,
+        true,
+        TEXT_SECONDARY,
     );
 
-    let mut row_y = bar_y + sc(30, s);
+    let mut row_y = bar_y + sc(32, s);
     if let Some(ref err) = state.file_error {
         draw_label(
             buf,
@@ -3520,6 +4527,7 @@ fn draw_files_drawer(
             pw - pad * 2,
             err,
             f_sm,
+            TextWeight::Medium,
             false,
             [220, 38, 38, 255],
         );
@@ -3528,16 +4536,19 @@ fn draw_files_drawer(
 
     let footer_h = sc(44, s);
     let max_y = py + ph - footer_h;
-    let row_h = sc(26, s);
+    let row_h = sc(27, s);
 
     for entry in state.file_entries.iter().take(24) {
         if row_y + row_h > max_y {
             break;
         }
-        let (bg, bd) = if entry.is_dir {
-            ([239, 246, 255, 255], [191, 219, 254, 255])
+        let row_hov = rect_hovered(hover, px + pad, row_y, pw - pad * 2, row_h);
+        let (bg, bd) = if row_hov {
+            (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER)
+        } else if entry.is_dir {
+            ([255, 255, 255, 210], HAIRLINE_BORDER)
         } else {
-            ([248, 250, 252, 255], [226, 232, 240, 255])
+            ([255, 255, 255, 165], HAIRLINE_SUBTLE)
         };
         blend_rounded_rect(
             buf,
@@ -3563,9 +4574,9 @@ fn draw_files_drawer(
         );
         let prefix = if entry.is_dir { "[目录] " } else { "[下载] " };
         let color = if entry.is_dir {
-            [29, 78, 216, 255]
+            ACCENT_INDIGO
         } else {
-            [30, 41, 59, 255]
+            TEXT_PRIMARY
         };
         let size_str = if entry.is_dir {
             String::new()
@@ -3575,7 +4586,7 @@ fn draw_files_drawer(
             format!(" ({} KB)", (entry.size + 1023) / 1024)
         };
         let line = format!("{prefix}{}{size_str}", entry.name);
-        let (_, th) = measure_text(te, &line, f_md, false);
+        let (_, th) = measure_text(te, &line, f_sm, TextWeight::Medium, false);
         draw_label(
             buf,
             te,
@@ -3585,7 +4596,12 @@ fn draw_files_drawer(
             row_y + (row_h.saturating_sub(th)) / 2,
             pw - pad * 2 - sc(16, s),
             &line,
-            f_md,
+            f_sm,
+            if entry.is_dir {
+                TextWeight::Medium
+            } else {
+                TextWeight::Regular
+            },
             false,
             color,
         );
@@ -3611,7 +4627,7 @@ fn draw_files_drawer(
     let foot_col = if state.file_status.is_some() {
         [5, 150, 105, 255]
     } else {
-        [100, 116, 139, 245]
+        TEXT_MUTED
     };
     draw_label(
         buf,
@@ -3623,6 +4639,7 @@ fn draw_files_drawer(
         pw - pad * 2,
         hint,
         f_sm,
+        TextWeight::Regular,
         false,
         foot_col,
     );
@@ -4081,6 +5098,11 @@ struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
 };
+struct GlassUniforms {
+    info: vec4<f32>, // xy = surf_size, z = blur_radius_px, w = rect_count
+    rects: array<vec4<f32>, 4>,
+    radii: vec4<f32>,
+};
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     var out: VsOut;
@@ -4092,9 +5114,70 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 }
 @group(0) @binding(0) var overlay_tex: texture_2d<f32>;
 @group(0) @binding(1) var overlay_samp: sampler;
+@group(0) @binding(2) var backdrop_tex: texture_2d<f32>;
+@group(0) @binding(3) var backdrop_samp: sampler;
+@group(0) @binding(4) var<uniform> glass: GlassUniforms;
+
+fn glass_rrect_cov(p: vec2<f32>, rect: vec4<f32>, radius: f32) -> f32 {
+    let center = rect.xy + rect.zw * 0.5;
+    let r = min(radius, min(rect.z, rect.w) * 0.5);
+    let q = abs(p - center) - (rect.zw * 0.5 - vec2<f32>(r, r));
+    let dist = length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+    return clamp(0.5 - dist, 0.0, 1.0);
+}
+
+fn sample_frosted_backdrop(uv: vec2<f32>, px_step: vec2<f32>) -> vec3<f32> {
+    let r1 = px_step * 0.45;
+    let r2 = px_step * 0.95;
+    let d1 = r1 * 0.7071;
+    let d2 = r2 * 0.7071;
+    var acc = textureSampleLevel(backdrop_tex, backdrop_samp, uv, 0.0).rgb * 0.16;
+    acc += textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv + vec2<f32>( r1.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb * 0.09;
+    acc += textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv + vec2<f32>(-r1.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb * 0.09;
+    acc += textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv + vec2<f32>(0.0,  r1.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb * 0.09;
+    acc += textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv + vec2<f32>(0.0, -r1.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb * 0.09;
+    acc += textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv + vec2<f32>( d1.x,  d1.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb * 0.06;
+    acc += textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv + vec2<f32>(-d1.x,  d1.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb * 0.06;
+    acc += textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv + vec2<f32>( d1.x, -d1.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb * 0.06;
+    acc += textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv + vec2<f32>(-d1.x, -d1.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb * 0.06;
+    acc += textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv + vec2<f32>( r2.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb * 0.035;
+    acc += textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv + vec2<f32>(-r2.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb * 0.035;
+    acc += textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv + vec2<f32>(0.0,  r2.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb * 0.035;
+    acc += textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv + vec2<f32>(0.0, -r2.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb * 0.035;
+    acc += textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv + vec2<f32>( d2.x,  d2.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb * 0.025;
+    acc += textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv + vec2<f32>(-d2.x,  d2.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb * 0.025;
+    acc += textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv + vec2<f32>( d2.x, -d2.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb * 0.025;
+    acc += textureSampleLevel(backdrop_tex, backdrop_samp, clamp(uv + vec2<f32>(-d2.x, -d2.y), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb * 0.025;
+    return acc;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    return textureSample(overlay_tex, overlay_samp, in.uv);
+    let ov = textureSampleLevel(overlay_tex, overlay_samp, in.uv, 0.0);
+    let count = glass.info.w;
+    if (count < 0.5) {
+        return ov;
+    }
+    let p = in.pos.xy;
+    var cov = glass_rrect_cov(p, glass.rects[0], glass.radii.x);
+    if (count > 1.5) {
+        cov = max(cov, glass_rrect_cov(p, glass.rects[1], glass.radii.y));
+    }
+    if (count > 2.5) {
+        cov = max(cov, glass_rrect_cov(p, glass.rects[2], glass.radii.z));
+    }
+    if (count > 3.5) {
+        cov = max(cov, glass_rrect_cov(p, glass.rects[3], glass.radii.w));
+    }
+    if (cov <= 0.001) {
+        return ov;
+    }
+    let px_step = vec2<f32>(glass.info.z) / max(glass.info.xy, vec2<f32>(1.0, 1.0));
+    let blurred = sample_frosted_backdrop(in.uv, px_step);
+    let frosted_rgb = ov.rgb * ov.a + blurred * (1.0 - ov.a);
+    let out_a = cov + ov.a * (1.0 - cov);
+    let pm = frosted_rgb * cov + (ov.rgb * ov.a) * (1.0 - cov);
+    return vec4<f32>(pm / max(out_a, 0.0001), out_a);
 }
 "#;
 
@@ -4268,6 +5351,49 @@ mod tests {
             find_target_center(&st, |a| matches!(a, OverlayClick::RequestDisconnect)),
         ] {
             assert!(check.is_some(), "fullscreen control popover missing expected action");
+        }
+        assert!(
+            !st.glass_rects.is_empty(),
+            "fullscreen floating pill and popover should register frosted-glass backdrop rects"
+        );
+    }
+
+    #[test]
+    fn control_popover_exposes_segmented_controls_and_toggles() {
+        let mut st = OverlayState {
+            peer_label: "814 209 531".into(),
+            hud_pill_text: "18 ms · 60 FPS".into(),
+            open_popover: Some(OverlayPopover::Control),
+            vdd_enabled: true,
+            ..Default::default()
+        };
+        rasterize_overlay_for_test(&mut st, 1280, 900);
+        assert!(
+            !st.glass_rects.is_empty(),
+            "open control popover must register a frosted-glass backdrop rect"
+        );
+        for check in [
+            find_target_center(&st, |a| matches!(a, OverlayClick::SetDegradeMode(0))),
+            find_target_center(&st, |a| matches!(a, OverlayClick::SetDegradeMode(2))),
+            find_target_center(&st, |a| {
+                matches!(a, OverlayClick::SetResolution(StreamResolution::Fixed2160p))
+            }),
+            find_target_center(&st, |a| {
+                matches!(a, OverlayClick::SetResolution(StreamResolution::Fixed720p))
+            }),
+            find_target_center(&st, |a| {
+                matches!(a, OverlayClick::SetScale(DisplayScaleMode::Original100))
+            }),
+            find_target_center(&st, |a| matches!(a, OverlayClick::SetFpsCap(60))),
+            find_target_center(&st, |a| matches!(a, OverlayClick::ToggleFullscreen)),
+            find_target_center(&st, |a| matches!(a, OverlayClick::ToggleVdd)),
+            find_target_center(&st, |a| matches!(a, OverlayClick::SetVddRes(3840, 2160))),
+            find_target_center(&st, |a| matches!(a, OverlayClick::SetVddDpi(200))),
+            find_target_center(&st, |a| matches!(a, OverlayClick::ToggleRelativeMouse)),
+            find_target_center(&st, |a| matches!(a, OverlayClick::ToggleSysKeyGrab)),
+            find_target_center(&st, |a| matches!(a, OverlayClick::SendCtrlAltDel)),
+        ] {
+            assert!(check.is_some(), "control popover missing expected segmented/toggle control");
         }
     }
 }

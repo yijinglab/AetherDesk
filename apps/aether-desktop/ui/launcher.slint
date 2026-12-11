@@ -14,7 +14,7 @@ export struct TrustedPeerItem {
 }
 
 // ============================================================================
-// Custom Modern Components (Linear / ToDesk Pro style, Light & Dark aware)
+// Custom Modern Components (Linear / macOS Light Vibrancy, Light & Dark aware)
 // ============================================================================
 
 component PrimaryButton inherits Rectangle {
@@ -23,14 +23,17 @@ component PrimaryButton inherits Rectangle {
     callback clicked();
 
     height: 36px;
-    border-radius: 10px;
+    border-radius: 9px;
     background: !root.enabled
         ? #94a3b8
         : ta.pressed
-            ? #1e40af
+            ? #3730a3
             : ta.has-hover
-                ? #1d4ed8
-                : #2563eb;
+                ? #4338ca
+                : #4f46e5;
+    drop-shadow-blur: root.enabled ? 10px : 0px;
+    drop-shadow-offset-y: root.enabled ? 3px : 0px;
+    drop-shadow-color: #4f46e52b;
     animate background { duration: 120ms; }
 
     ta := TouchArea {
@@ -62,18 +65,21 @@ component GhostButton inherits Rectangle {
     callback clicked();
 
     height: 32px;
-    border-radius: 9px;
+    border-radius: 8px;
     border-width: 1px;
     border-color: ta.has-hover
-        ? (root.dark-mode ? #3b475e : #cbd5e1)
-        : (root.dark-mode ? #263043 : #e2e8f0);
+        ? (root.dark-mode ? #ffffff2b : #0f172a24)
+        : (root.dark-mode ? #ffffff17 : #0f172a12);
     background: !root.enabled
         ? (root.dark-mode ? #111622 : #f1f5f9)
         : ta.pressed
-            ? (root.dark-mode ? #1e293b : #e2e8f0)
+            ? (root.dark-mode ? #1e293b : #eef2f6)
             : ta.has-hover
                 ? (root.dark-mode ? #1a2333 : #f8fafc)
                 : (root.dark-mode ? #151b26 : #ffffff);
+    drop-shadow-blur: root.enabled && !root.dark-mode ? 4px : 0px;
+    drop-shadow-offset-y: root.enabled && !root.dark-mode ? 1px : 0px;
+    drop-shadow-color: #0f172a0a;
     animate background { duration: 120ms; }
 
     ta := TouchArea {
@@ -101,21 +107,25 @@ component GhostButton inherits Rectangle {
     }
 }
 
+// Elevated Segmented Control Item (replaces heavy bordered pill buttons)
 component PillToggle inherits Rectangle {
     in property <string> text;
     in property <bool> active: false;
     in property <bool> dark-mode: false;
     callback clicked();
 
-    height: 28px;
-    border-radius: 14px;
+    height: 26px;
+    border-radius: 7px;
     border-width: 1px;
     border-color: root.active
-        ? (root.dark-mode ? #2563eb : #93c5fd)
-        : (root.dark-mode ? #263043 : #e2e8f0);
+        ? (root.dark-mode ? #ffffff1f : #0f172a12)
+        : transparent;
     background: root.active
-        ? (root.dark-mode ? #172554 : #eff6ff)
-        : (ta.has-hover ? (root.dark-mode ? #1e293b : #e2e8f0) : (root.dark-mode ? #0f141e : #f1f5f9));
+        ? (root.dark-mode ? #1e293b : #ffffff)
+        : (ta.has-hover ? (root.dark-mode ? #ffffff10 : #ffffff99) : transparent);
+    drop-shadow-blur: root.active ? 4px : 0px;
+    drop-shadow-offset-y: root.active ? 1px : 0px;
+    drop-shadow-color: root.dark-mode ? #00000040 : #0f172a14;
     animate background { duration: 120ms; }
 
     ta := TouchArea {
@@ -124,16 +134,87 @@ component PillToggle inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 9px;
-        padding-right: 9px;
+        padding-left: 10px;
+        padding-right: 10px;
         alignment: center;
         Text {
             text: root.text;
             font-size: 11.5px;
-            font-weight: 500;
+            font-weight: root.active ? 600 : 400;
             color: root.active
-                ? (root.dark-mode ? #60a5fa : #2563eb)
-                : (root.dark-mode ? #94a3b8 : #475569);
+                ? (root.dark-mode ? #f8fafc : #0f172a)
+                : (root.dark-mode ? #94a3b8 : #64748b);
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Compact elevated chip for quick cyclers inside recessed tracks
+component QuickChip inherits Rectangle {
+    in property <string> text;
+    in property <bool> mono: false;
+    in property <bool> dark-mode: false;
+    callback clicked();
+
+    height: 24px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: ta.has-hover
+        ? (root.dark-mode ? #ffffff29 : #4f46e533)
+        : (root.dark-mode ? #ffffff14 : #0f172a10);
+    background: ta.pressed
+        ? (root.dark-mode ? #1e293b : #eef2ff)
+        : ta.has-hover
+            ? (root.dark-mode ? #1b2434 : #ffffff)
+            : (root.dark-mode ? #151b26 : #ffffff);
+    drop-shadow-blur: root.dark-mode ? 0px : 3px;
+    drop-shadow-offset-y: root.dark-mode ? 0px : 1px;
+    drop-shadow-color: #0f172a0d;
+    animate background { duration: 110ms; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        alignment: center;
+        Text {
+            text: root.text;
+            font-family: root.mono ? "Consolas" : "";
+            font-size: 11px;
+            font-weight: 500;
+            color: ta.has-hover
+                ? (root.dark-mode ? #818cf8 : #4f46e5)
+                : (root.dark-mode ? #e2e8f0 : #334155);
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Subtle keyboard shortcut badge (<kbd> style)
+component KbdBadge inherits Rectangle {
+    in property <string> text;
+    in property <bool> dark-mode: false;
+
+    height: 19px;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: root.dark-mode ? #ffffff1c : #0f172a14;
+    background: root.dark-mode ? #1e293b : #f1f5f9;
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        alignment: center;
+        Text {
+            text: root.text;
+            font-family: "Consolas";
+            font-size: 10.5px;
+            font-weight: 500;
+            color: root.dark-mode ? #94a3b8 : #64748b;
             vertical-alignment: center;
         }
     }
@@ -144,11 +225,11 @@ component ToggleSwitch inherits Rectangle {
     in property <bool> dark-mode: false;
     callback toggled(bool);
 
-    width: 38px;
+    width: 36px;
     height: 20px;
     border-radius: 10px;
     background: root.checked
-        ? #2563eb
+        ? #4f46e5
         : (root.dark-mode ? #334155 : #cbd5e1);
     animate background { duration: 150ms; }
 
@@ -157,8 +238,11 @@ component ToggleSwitch inherits Rectangle {
         height: 16px;
         border-radius: 8px;
         background: #ffffff;
+        drop-shadow-blur: 3px;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-color: #0f172a28;
         y: 2px;
-        x: root.checked ? 20px : 2px;
+        x: root.checked ? 18px : 2px;
         animate x { duration: 150ms; easing: ease-out; }
     }
 
@@ -180,14 +264,18 @@ component NavTabButton inherits Rectangle {
     callback clicked();
 
     height: 52px;
-    border-radius: 11px;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: root.active
+        ? (root.dark-mode ? #6366f138 : #4f46e51c)
+        : transparent;
     background: root.active
-        ? (root.dark-mode ? #172554 : #dbeafe)
-        : (ta.has-hover ? (root.dark-mode ? #1a2233 : #e2e8f0) : transparent);
+        ? (root.dark-mode ? #1e1b4b : #eef2ff)
+        : (ta.has-hover ? (root.dark-mode ? #ffffff0d : #0f172a08) : transparent);
     animate background { duration: 120ms; }
 
     property <color> fg: root.active
-        ? (root.dark-mode ? #60a5fa : #2563eb)
+        ? (root.dark-mode ? #818cf8 : #4f46e5)
         : (root.dark-mode ? #94a3b8 : #64748b);
 
     ta := TouchArea {
@@ -270,14 +358,15 @@ component NavTabButton inherits Rectangle {
         border-radius: 7.5px;
         border-width: 1.5px;
         border-color: root.active
-            ? (root.dark-mode ? #172554 : #dbeafe)
-            : (root.dark-mode ? #0b0e14 : #f1f5f9);
-        background: root.active ? #2563eb : (root.dark-mode ? #263248 : #cbd5e1);
+            ? (root.dark-mode ? #1e1b4b : #eef2ff)
+            : (root.dark-mode ? #0b0e14 : #f1f3f7);
+        background: root.active ? #4f46e5 : (root.dark-mode ? #263248 : #cbd5e1);
 
         Text {
             width: 100%;
             height: 100%;
             text: root.badge-count > 99 ? "99+" : ("" + root.badge-count);
+            font-family: "Consolas";
             font-size: 9.5px;
             font-weight: 700;
             color: root.active ? #ffffff : (root.dark-mode ? #e2e8f0 : #334155);
@@ -309,16 +398,19 @@ export component MainWindow inherits Window {
     in-out property <int> active-tab: 0;
     in-out property <bool> hide-local-passcode: false;
 
-    property <color> bg-window: root.dark-mode ? #0f131b : #f8fafc;
-    property <color> bg-rail: root.dark-mode ? #0b0e14 : #f1f5f9;
+    property <color> bg-window: root.dark-mode ? #0f131b : #f6f7f9;
+    property <color> bg-rail: root.dark-mode ? #0b0e14 : #f1f3f7;
     property <color> bg-card: root.dark-mode ? #151a24 : #ffffff;
-    property <color> bg-subtle: root.dark-mode ? #0c1017 : #f1f5f9;
-    property <color> border-col: root.dark-mode ? #232b3b : #e2e8f0;
+    property <color> bg-subtle: root.dark-mode ? #0c1017 : #f3f5f8;
+    property <color> bg-track: root.dark-mode ? #0f1522 : #f1f5f9;
+    property <color> border-col: root.dark-mode ? #ffffff14 : #0f172a0f;
+    property <color> shadow-card: root.dark-mode ? #00000040 : #0f172a0b;
     property <color> text-primary: root.dark-mode ? #f1f5f9 : #0f172a;
     property <color> text-secondary: root.dark-mode ? #94a3b8 : #475569;
     property <color> text-muted: root.dark-mode ? #64748b : #64748b;
-    property <color> accent: root.dark-mode ? #3b82f6 : #2563eb;
-    property <color> accent-soft: root.dark-mode ? #172554 : #eff6ff;
+    property <color> accent: root.dark-mode ? #6366f1 : #4f46e5;
+    property <color> accent-soft: root.dark-mode ? #1e1b4b : #eef2ff;
+    property <color> accent-border: root.dark-mode ? #4338ca : #4f46e52b;
     property <color> emerald: root.dark-mode ? #10b981 : #059669;
     property <color> emerald-soft: root.dark-mode ? #064e3b : #ecfdf5;
 
@@ -467,7 +559,9 @@ export component MainWindow inherits Window {
                             padding-right: 7px;
                             Text {
                                 text: root.app-version;
+                                font-family: "Consolas";
                                 font-size: 11px;
+                                font-weight: 500;
                                 color: root.text-muted;
                                 vertical-alignment: center;
                             }
@@ -539,10 +633,13 @@ export component MainWindow inherits Window {
                         y: (parent.height - self.height) / 2;
                         border-radius: 8px;
                         background: upd-hdr-ta.pressed
-                            ? #1e40af
+                            ? #3730a3
                             : upd-hdr-ta.has-hover
-                                ? #1d4ed8
-                                : #2563eb;
+                                ? #4338ca
+                                : #4f46e5;
+                        drop-shadow-blur: 8px;
+                        drop-shadow-offset-y: 2px;
+                        drop-shadow-color: #4f46e52b;
                         animate background { duration: 120ms; }
 
                         upd-hdr-ta := TouchArea {
@@ -561,7 +658,7 @@ export component MainWindow inherits Window {
                                 width: 6px;
                                 height: 6px;
                                 border-radius: 3px;
-                                background: #bfdbfe;
+                                background: #c7d2fe;
                                 y: (parent.height - self.height) / 2;
                             }
                             Text {
@@ -648,6 +745,7 @@ export component MainWindow inherits Window {
 
                     Text {
                         text: root.app-version;
+                        font-family: "Consolas";
                         font-size: 10px;
                         color: root.text-muted;
                         horizontal-alignment: center;
@@ -751,6 +849,9 @@ export component MainWindow inherits Window {
                             border-color: root.border-col;
                             border-width: 1px;
                             border-radius: 14px;
+                            drop-shadow-blur: 16px;
+                            drop-shadow-offset-y: 4px;
+                            drop-shadow-color: root.shadow-card;
 
                             VerticalLayout {
                                 padding: 18px;
@@ -764,7 +865,7 @@ export component MainWindow inherits Window {
                                         Text {
                                             text: "允许控制本机";
                                             font-size: 14.5px;
-                                            font-weight: 700;
+                                            font-weight: 600;
                                             color: root.text-primary;
                                         }
                                         Text {
@@ -780,6 +881,14 @@ export component MainWindow inherits Window {
                                         HorizontalLayout {
                                             padding-left: 9px;
                                             padding-right: 9px;
+                                            spacing: 5px;
+                                            Rectangle {
+                                                width: 6px;
+                                                height: 6px;
+                                                border-radius: 3px;
+                                                background: root.emerald;
+                                                y: (parent.height - self.height) / 2;
+                                            }
                                             Text {
                                                 text: "可连接";
                                                 font-size: 11px;
@@ -814,6 +923,7 @@ export component MainWindow inherits Window {
                                             }
                                             Text {
                                                 text: root.local-short-code;
+                                                font-family: "Consolas";
                                                 font-size: 24px;
                                                 font-weight: 700;
                                                 color: root.accent;
@@ -871,6 +981,7 @@ export component MainWindow inherits Window {
                                             }
                                             Text {
                                                 text: root.hide-local-passcode ? "••• •••" : root.local-passcode;
+                                                font-family: "Consolas";
                                                 font-size: 20px;
                                                 font-weight: 700;
                                                 color: root.emerald;
@@ -950,6 +1061,9 @@ export component MainWindow inherits Window {
                             border-color: root.border-col;
                             border-width: 1px;
                             border-radius: 14px;
+                            drop-shadow-blur: 16px;
+                            drop-shadow-offset-y: 4px;
+                            drop-shadow-color: root.shadow-card;
 
                             VerticalLayout {
                                 padding: 18px;
@@ -961,7 +1075,7 @@ export component MainWindow inherits Window {
                                     Text {
                                         text: "控制远程设备";
                                         font-size: 14.5px;
-                                        font-weight: 700;
+                                        font-weight: 600;
                                         color: root.text-primary;
                                     }
                                     Text {
@@ -1026,83 +1140,107 @@ export component MainWindow inherits Window {
 
                                 Rectangle { height: 1px; background: root.border-col; }
 
-                                // In-place Quick Quality Pills + Advanced Link
+                                // Recessed Quick-Config Bar + Native Audio ToggleSwitch + Advanced Link
                                 HorizontalLayout {
                                     spacing: 6px;
                                     alignment: space-between;
 
-                                    HorizontalLayout {
-                                        spacing: 4px;
-                                        alignment: start;
+                                    Rectangle {
+                                        height: 30px;
+                                        border-radius: 8px;
+                                        background: root.bg-track;
+                                        border-width: 1px;
+                                        border-color: root.border-col;
 
-                                        PillToggle {
-                                            text: root.stream-resolution-index == 0 ? "原生分辨率"
-                                                : root.stream-resolution-index == 1 ? "自动分辨率"
-                                                : root.stream-resolution-index == 2 ? "4K"
-                                                : root.stream-resolution-index == 3 ? "2K"
-                                                : root.stream-resolution-index == 4 ? "1080p" : "720p";
-                                            active: true;
-                                            dark-mode: root.dark-mode;
-                                            clicked => {
-                                                root.stream-resolution-index = root.stream-resolution-index >= 5
-                                                    ? 0
-                                                    : root.stream-resolution-index + 1;
+                                        HorizontalLayout {
+                                            padding: 3px;
+                                            spacing: 3px;
+                                            alignment: start;
+
+                                            QuickChip {
+                                                text: root.stream-resolution-index == 0 ? "原生"
+                                                    : root.stream-resolution-index == 1 ? "自动"
+                                                    : root.stream-resolution-index == 2 ? "4K"
+                                                    : root.stream-resolution-index == 3 ? "2K"
+                                                    : root.stream-resolution-index == 4 ? "1080p" : "720p";
+                                                mono: root.stream-resolution-index >= 2;
+                                                dark-mode: root.dark-mode;
+                                                clicked => {
+                                                    root.stream-resolution-index = root.stream-resolution-index >= 5
+                                                        ? 0
+                                                        : root.stream-resolution-index + 1;
+                                                }
                                             }
-                                        }
-                                        PillToggle {
-                                            text: root.stream-fps-index == 0 ? "Auto FPS"
-                                                : root.stream-fps-index == 1 ? "30 FPS"
-                                                : root.stream-fps-index == 2 ? "60 FPS"
-                                                : root.stream-fps-index == 3 ? "90 FPS" : "120 FPS";
-                                            active: true;
-                                            dark-mode: root.dark-mode;
-                                            clicked => {
-                                                root.stream-fps-index = root.stream-fps-index == 0 ? 2
-                                                    : root.stream-fps-index == 2 ? 4
-                                                    : root.stream-fps-index == 4 ? 1 : 0;
+                                            QuickChip {
+                                                text: root.stream-fps-index == 0 ? "Auto"
+                                                    : root.stream-fps-index == 1 ? "30fps"
+                                                    : root.stream-fps-index == 2 ? "60fps"
+                                                    : root.stream-fps-index == 3 ? "90fps" : "120fps";
+                                                mono: true;
+                                                dark-mode: root.dark-mode;
+                                                clicked => {
+                                                    root.stream-fps-index = root.stream-fps-index == 0 ? 2
+                                                        : root.stream-fps-index == 2 ? 4
+                                                        : root.stream-fps-index == 4 ? 1 : 0;
+                                                }
                                             }
-                                        }
-                                        PillToggle {
-                                            text: root.yuv444-enabled ? "4:4:4 原画"
-                                                : (root.degrade-policy-index == 1 ? "极致跟手" : "办公锐利");
-                                            active: true;
-                                            dark-mode: root.dark-mode;
-                                            clicked => {
-                                                if (!root.yuv444-enabled && root.degrade-policy-index == 0) {
-                                                    root.degrade-policy-index = 1;
-                                                    root.save-degrade-policy(1);
-                                                } else if (!root.yuv444-enabled && root.degrade-policy-index == 1) {
-                                                    root.yuv444-enabled = true;
-                                                    root.degrade-policy-index = 0;
-                                                    root.save-degrade-policy(0);
-                                                } else {
-                                                    root.yuv444-enabled = false;
-                                                    root.degrade-policy-index = 0;
-                                                    root.save-degrade-policy(0);
+                                            QuickChip {
+                                                text: root.yuv444-enabled ? "4:4:4"
+                                                    : (root.degrade-policy-index == 1 ? "跟手" : "锐利");
+                                                mono: root.yuv444-enabled;
+                                                dark-mode: root.dark-mode;
+                                                clicked => {
+                                                    if (!root.yuv444-enabled && root.degrade-policy-index == 0) {
+                                                        root.degrade-policy-index = 1;
+                                                        root.save-degrade-policy(1);
+                                                    } else if (!root.yuv444-enabled && root.degrade-policy-index == 1) {
+                                                        root.yuv444-enabled = true;
+                                                        root.degrade-policy-index = 0;
+                                                        root.save-degrade-policy(0);
+                                                    } else {
+                                                        root.yuv444-enabled = false;
+                                                        root.degrade-policy-index = 0;
+                                                        root.save-degrade-policy(0);
+                                                    }
                                                 }
                                             }
                                         }
-                                        PillToggle {
-                                            text: root.audio-enabled ? "音频 开" : "音频 关";
-                                            active: root.audio-enabled;
-                                            dark-mode: root.dark-mode;
-                                            clicked => { root.audio-enabled = !root.audio-enabled; }
-                                        }
                                     }
 
-                                    Rectangle {
-                                        height: 28px;
-                                        TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => { root.active-tab = 3; }
-                                        }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: end;
+
                                         HorizontalLayout {
+                                            spacing: 5px;
                                             Text {
-                                                text: "高级 →";
+                                                text: "音频";
                                                 font-size: 11.5px;
-                                                font-weight: 600;
-                                                color: root.accent;
+                                                font-weight: 500;
+                                                color: root.text-secondary;
                                                 vertical-alignment: center;
+                                            }
+                                            ToggleSwitch {
+                                                checked <=> root.audio-enabled;
+                                                dark-mode: root.dark-mode;
+                                                y: (parent.height - self.height) / 2;
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            height: 28px;
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.active-tab = 3; }
+                                            }
+                                            HorizontalLayout {
+                                                Text {
+                                                    text: "高级 →";
+                                                    font-size: 11.5px;
+                                                    font-weight: 500;
+                                                    color: root.accent;
+                                                    vertical-alignment: center;
+                                                }
                                             }
                                         }
                                     }
@@ -1118,6 +1256,9 @@ export component MainWindow inherits Window {
                         border-width: 1px;
                         border-radius: 14px;
                         height: 122px;
+                        drop-shadow-blur: 16px;
+                        drop-shadow-offset-y: 4px;
+                        drop-shadow-color: root.shadow-card;
 
                         VerticalLayout {
                             padding-left: 16px;
@@ -1146,7 +1287,9 @@ export component MainWindow inherits Window {
                                             padding-right: 7px;
                                             Text {
                                                 text: root.total-known-peers;
+                                                font-family: "Consolas";
                                                 font-size: 11px;
+                                                font-weight: 500;
                                                 color: root.text-secondary;
                                                 vertical-alignment: center;
                                             }
@@ -1189,7 +1332,7 @@ export component MainWindow inherits Window {
                                         height: 100%;
                                         clip: true;
                                         background: card-ta.has-hover ? root.accent-soft : root.bg-subtle;
-                                        border-color: card-ta.has-hover ? root.accent : root.border-col;
+                                        border-color: card-ta.has-hover ? root.accent-border : root.border-col;
                                         border-width: 1px;
                                         border-radius: 10px;
 
@@ -1256,6 +1399,7 @@ export component MainWindow inherits Window {
                                                 Text {
                                                     horizontal-stretch: 1;
                                                     text: peer.short-code;
+                                                    font-family: "Consolas";
                                                     font-size: 11.5px;
                                                     color: root.text-muted;
                                                     vertical-alignment: center;
@@ -1268,7 +1412,7 @@ export component MainWindow inherits Window {
                                                         height: 22px;
                                                         border-radius: 6px;
                                                         border-width: 1px;
-                                                        border-color: fill-ta.has-hover ? root.accent : root.border-col;
+                                                        border-color: fill-ta.has-hover ? root.accent-border : root.border-col;
                                                         background: root.bg-card;
                                                         fill-ta := TouchArea {
                                                             mouse-cursor: pointer;
@@ -1291,7 +1435,7 @@ export component MainWindow inherits Window {
                                                         height: 22px;
                                                         border-radius: 6px;
                                                         border-width: 1px;
-                                                        border-color: direct-ta.has-hover ? root.accent : (root.dark-mode ? #1e3a8a : #bfdbfe);
+                                                        border-color: direct-ta.has-hover ? root.accent : root.accent-border;
                                                         background: direct-ta.has-hover ? root.accent : root.accent-soft;
                                                         direct-ta := TouchArea {
                                                             mouse-cursor: pointer;
@@ -1357,13 +1501,23 @@ export component MainWindow inherits Window {
                             Text {
                                 text: "设备列表";
                                 font-size: 16px;
-                                font-weight: 700;
+                                font-weight: 600;
                                 color: root.text-primary;
                             }
-                            Text {
-                                text: "一键发起直连、星标置顶或修改备注名（回车保存）";
-                                font-size: 12px;
-                                color: root.text-muted;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                Text {
+                                    text: "一键发起直连、星标置顶或修改备注名";
+                                    font-size: 12px;
+                                    color: root.text-muted;
+                                    vertical-alignment: center;
+                                }
+                                KbdBadge {
+                                    text: "Enter 保存";
+                                    dark-mode: root.dark-mode;
+                                    y: (parent.height - self.height) / 2;
+                                }
                             }
                         }
 
@@ -1379,24 +1533,34 @@ export component MainWindow inherits Window {
                                 text <=> root.peer-search-query;
                                 edited(q) => { root.filter-known-peers(q, root.peer-filter-favorites); }
                             }
-                            PillToggle {
-                                text: "全部";
-                                active: !root.peer-filter-favorites;
-                                dark-mode: root.dark-mode;
+                            Rectangle {
+                                height: 32px;
                                 y: (parent.height - self.height) / 2;
-                                clicked => {
-                                    root.peer-filter-favorites = false;
-                                    root.filter-known-peers(root.peer-search-query, false);
-                                }
-                            }
-                            PillToggle {
-                                text: "★ 收藏";
-                                active: root.peer-filter-favorites;
-                                dark-mode: root.dark-mode;
-                                y: (parent.height - self.height) / 2;
-                                clicked => {
-                                    root.peer-filter-favorites = true;
-                                    root.filter-known-peers(root.peer-search-query, true);
+                                border-radius: 9px;
+                                background: root.bg-track;
+                                border-width: 1px;
+                                border-color: root.border-col;
+                                HorizontalLayout {
+                                    padding: 3px;
+                                    spacing: 2px;
+                                    PillToggle {
+                                        text: "全部";
+                                        active: !root.peer-filter-favorites;
+                                        dark-mode: root.dark-mode;
+                                        clicked => {
+                                            root.peer-filter-favorites = false;
+                                            root.filter-known-peers(root.peer-search-query, false);
+                                        }
+                                    }
+                                    PillToggle {
+                                        text: "★ 收藏";
+                                        active: root.peer-filter-favorites;
+                                        dark-mode: root.dark-mode;
+                                        clicked => {
+                                            root.peer-filter-favorites = true;
+                                            root.filter-known-peers(root.peer-search-query, true);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1408,6 +1572,9 @@ export component MainWindow inherits Window {
                         border-width: 1px;
                         border-radius: 14px;
                         height: 110px;
+                        drop-shadow-blur: 16px;
+                        drop-shadow-offset-y: 4px;
+                        drop-shadow-color: root.shadow-card;
                         Text {
                             text: "暂无保存的设备记录，连接过的设备会自动出现在这里。";
                             font-size: 13px;
@@ -1425,11 +1592,13 @@ export component MainWindow inherits Window {
 
                             for peer in root.known-peers : Rectangle {
                                 height: 64px;
-                                clip: true;
                                 background: root.bg-card;
                                 border-color: root.border-col;
                                 border-width: 1px;
                                 border-radius: 13px;
+                                drop-shadow-blur: 12px;
+                                drop-shadow-offset-y: 3px;
+                                drop-shadow-color: root.shadow-card;
 
                                 HorizontalLayout {
                                     padding-left: 14px;
@@ -1484,6 +1653,7 @@ export component MainWindow inherits Window {
                                                 padding-right: 8px;
                                                 Text {
                                                     text: peer.short-code;
+                                                    font-family: "Consolas";
                                                     font-size: 12px;
                                                     font-weight: 600;
                                                     color: root.text-secondary;
@@ -1569,7 +1739,7 @@ export component MainWindow inherits Window {
                             Text {
                                 text: "安全与无人值守";
                                 font-size: 16px;
-                                font-weight: 700;
+                                font-weight: 600;
                                 color: root.text-primary;
                             }
                             Text {
@@ -1589,6 +1759,9 @@ export component MainWindow inherits Window {
                                 border-color: root.border-col;
                                 border-width: 1px;
                                 border-radius: 14px;
+                                drop-shadow-blur: 14px;
+                                drop-shadow-offset-y: 3px;
+                                drop-shadow-color: root.shadow-card;
 
                                 VerticalLayout {
                                     padding: 16px;
@@ -1599,7 +1772,7 @@ export component MainWindow inherits Window {
                                         Text {
                                             text: "无人值守固定密码";
                                             font-size: 13.5px;
-                                            font-weight: 700;
+                                            font-weight: 600;
                                             color: root.text-primary;
                                             vertical-alignment: center;
                                         }
@@ -1653,6 +1826,9 @@ export component MainWindow inherits Window {
                                 border-color: root.border-col;
                                 border-width: 1px;
                                 border-radius: 14px;
+                                drop-shadow-blur: 14px;
+                                drop-shadow-offset-y: 3px;
+                                drop-shadow-color: root.shadow-card;
 
                                 VerticalLayout {
                                     padding: 16px;
@@ -1664,7 +1840,7 @@ export component MainWindow inherits Window {
                                         Text {
                                             text: "系统权限与后台服务";
                                             font-size: 13.5px;
-                                            font-weight: 700;
+                                            font-weight: 600;
                                             color: root.text-primary;
                                             vertical-alignment: center;
                                         }
@@ -1709,6 +1885,9 @@ export component MainWindow inherits Window {
                             border-color: root.border-col;
                             border-width: 1px;
                             border-radius: 14px;
+                            drop-shadow-blur: 14px;
+                            drop-shadow-offset-y: 3px;
+                            drop-shadow-color: root.shadow-card;
 
                             VerticalLayout {
                                 padding: 16px;
@@ -1723,7 +1902,7 @@ export component MainWindow inherits Window {
                                         Text {
                                             text: "连接二次验证（手动确认接受远控）";
                                             font-size: 13.5px;
-                                            font-weight: 700;
+                                            font-weight: 600;
                                             color: root.text-primary;
                                             vertical-alignment: center;
                                         }
@@ -1769,6 +1948,9 @@ export component MainWindow inherits Window {
                             border-color: root.border-col;
                             border-width: 1px;
                             border-radius: 14px;
+                            drop-shadow-blur: 14px;
+                            drop-shadow-offset-y: 3px;
+                            drop-shadow-color: root.shadow-card;
 
                             VerticalLayout {
                                 padding: 16px;
@@ -1779,7 +1961,7 @@ export component MainWindow inherits Window {
                                     Text {
                                         text: "本机身份与直连票据";
                                         font-size: 13.5px;
-                                        font-weight: 700;
+                                        font-weight: 600;
                                         color: root.text-primary;
                                     }
                                     Text {
@@ -1832,6 +2014,9 @@ export component MainWindow inherits Window {
                             border-color: root.border-col;
                             border-width: 1px;
                             border-radius: 14px;
+                            drop-shadow-blur: 14px;
+                            drop-shadow-offset-y: 3px;
+                            drop-shadow-color: root.shadow-card;
 
                             VerticalLayout {
                                 padding: 16px;
@@ -1840,7 +2025,7 @@ export component MainWindow inherits Window {
                                 Text {
                                     text: "受信任控制端白名单 (" + root.trusted-peers.length + " · 免密连接)";
                                     font-size: 13.5px;
-                                    font-weight: 700;
+                                    font-weight: 600;
                                     color: root.text-primary;
                                 }
 
@@ -1903,7 +2088,7 @@ export component MainWindow inherits Window {
                             Text {
                                 text: "网络节点与画质偏好";
                                 font-size: 16px;
-                                font-weight: 700;
+                                font-weight: 600;
                                 color: root.text-primary;
                             }
                             Text {
@@ -1923,6 +2108,9 @@ export component MainWindow inherits Window {
                                 border-color: root.border-col;
                                 border-width: 1px;
                                 border-radius: 14px;
+                                drop-shadow-blur: 14px;
+                                drop-shadow-offset-y: 3px;
+                                drop-shadow-color: root.shadow-card;
 
                                 VerticalLayout {
                                     padding: 18px;
@@ -1931,7 +2119,7 @@ export component MainWindow inherits Window {
                                     Text {
                                         text: "自建信令与中继节点";
                                         font-size: 14px;
-                                        font-weight: 700;
+                                        font-weight: 600;
                                         color: root.text-primary;
                                     }
 
@@ -2010,6 +2198,9 @@ export component MainWindow inherits Window {
                                 border-color: root.border-col;
                                 border-width: 1px;
                                 border-radius: 14px;
+                                drop-shadow-blur: 14px;
+                                drop-shadow-offset-y: 3px;
+                                drop-shadow-color: root.shadow-card;
 
                                 VerticalLayout {
                                     padding: 18px;
@@ -2018,44 +2209,53 @@ export component MainWindow inherits Window {
                                     Text {
                                         text: "视频编码与窗口行为";
                                         font-size: 14px;
-                                        font-weight: 700;
+                                        font-weight: 600;
                                         color: root.text-primary;
                                     }
 
-                                    // 3 One-Click Scenario Mode Presets
-                                    HorizontalLayout {
-                                        spacing: 6px;
-                                        PillToggle {
-                                            horizontal-stretch: 1;
-                                            text: "文字办公锐利";
-                                            active: !root.yuv444-enabled && root.degrade-policy-index == 0;
-                                            dark-mode: root.dark-mode;
-                                            clicked => {
-                                                root.yuv444-enabled = false;
-                                                root.degrade-policy-index = 0;
-                                                root.save-degrade-policy(0);
+                                    // 3 One-Click Scenario Mode Presets (Modern Segmented Control)
+                                    Rectangle {
+                                        height: 32px;
+                                        border-radius: 9px;
+                                        background: root.bg-track;
+                                        border-width: 1px;
+                                        border-color: root.border-col;
+
+                                        HorizontalLayout {
+                                            padding: 3px;
+                                            spacing: 3px;
+                                            PillToggle {
+                                                horizontal-stretch: 1;
+                                                text: "文字办公锐利";
+                                                active: !root.yuv444-enabled && root.degrade-policy-index == 0;
+                                                dark-mode: root.dark-mode;
+                                                clicked => {
+                                                    root.yuv444-enabled = false;
+                                                    root.degrade-policy-index = 0;
+                                                    root.save-degrade-policy(0);
+                                                }
                                             }
-                                        }
-                                        PillToggle {
-                                            horizontal-stretch: 1;
-                                            text: "极致跟手流畅";
-                                            active: !root.yuv444-enabled && root.degrade-policy-index == 1;
-                                            dark-mode: root.dark-mode;
-                                            clicked => {
-                                                root.yuv444-enabled = false;
-                                                root.degrade-policy-index = 1;
-                                                root.save-degrade-policy(1);
+                                            PillToggle {
+                                                horizontal-stretch: 1;
+                                                text: "极致跟手流畅";
+                                                active: !root.yuv444-enabled && root.degrade-policy-index == 1;
+                                                dark-mode: root.dark-mode;
+                                                clicked => {
+                                                    root.yuv444-enabled = false;
+                                                    root.degrade-policy-index = 1;
+                                                    root.save-degrade-policy(1);
+                                                }
                                             }
-                                        }
-                                        PillToggle {
-                                            horizontal-stretch: 1;
-                                            text: "4:4:4 原画";
-                                            active: root.yuv444-enabled;
-                                            dark-mode: root.dark-mode;
-                                            clicked => {
-                                                root.yuv444-enabled = true;
-                                                root.degrade-policy-index = 0;
-                                                root.save-degrade-policy(0);
+                                            PillToggle {
+                                                horizontal-stretch: 1;
+                                                text: "4:4:4 原画";
+                                                active: root.yuv444-enabled;
+                                                dark-mode: root.dark-mode;
+                                                clicked => {
+                                                    root.yuv444-enabled = true;
+                                                    root.degrade-policy-index = 0;
+                                                    root.save-degrade-policy(0);
+                                                }
                                             }
                                         }
                                     }
@@ -2208,19 +2408,22 @@ export component MainWindow inherits Window {
         y: 0px;
         width: 100%;
         height: 100%;
-        background: #0f172a38;
+        background: #0f172a30;
 
         TouchArea {}
 
         Rectangle {
-            width: 364px;
-            height: 162px;
+            width: 376px;
+            height: 168px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            border-radius: 14px;
+            border-radius: 16px;
             background: #ffffff;
             border-width: 1px;
-            border-color: #cbd5e1;
+            border-color: #0f172a12;
+            drop-shadow-blur: 28px;
+            drop-shadow-offset-y: 10px;
+            drop-shadow-color: #0f172a24;
 
             VerticalLayout {
                 padding: 20px;
@@ -2232,7 +2435,7 @@ export component MainWindow inherits Window {
                     Text {
                         text: "确认断开远程连接？";
                         font-size: 15px;
-                        font-weight: 700;
+                        font-weight: 600;
                         color: #0f172a;
                     }
                     Text {
@@ -2261,12 +2464,15 @@ export component MainWindow inherits Window {
                     Rectangle {
                         width: 96px;
                         height: 34px;
-                        border-radius: 9px;
+                        border-radius: 8px;
                         background: disc-ok-ta.pressed
                             ? #be123c
                             : disc-ok-ta.has-hover
                                 ? #f43f5e
                                 : #e11d48;
+                        drop-shadow-blur: 10px;
+                        drop-shadow-offset-y: 3px;
+                        drop-shadow-color: #e11d482b;
                         animate background { duration: 120ms; }
 
                         disc-ok-ta := TouchArea {
@@ -2299,19 +2505,22 @@ export component MainWindow inherits Window {
         y: 0px;
         width: 100%;
         height: 100%;
-        background: #0f172a38;
+        background: #0f172a30;
 
         TouchArea {}
 
         Rectangle {
-            width: 432px;
+            width: 436px;
             height: upd-col.preferred-height;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            border-radius: 14px;
+            border-radius: 16px;
             background: #ffffff;
             border-width: 1px;
-            border-color: #cbd5e1;
+            border-color: #0f172a12;
+            drop-shadow-blur: 28px;
+            drop-shadow-offset-y: 10px;
+            drop-shadow-color: #0f172a24;
 
             upd-col := VerticalLayout {
                 padding: 20px;
@@ -2324,7 +2533,7 @@ export component MainWindow inherits Window {
                     Text {
                         text: "发现新版本 " + root.update-latest-version;
                         font-size: 15.5px;
-                        font-weight: 700;
+                        font-weight: 600;
                         color: #0f172a;
                         vertical-alignment: center;
                     }
@@ -2332,17 +2541,18 @@ export component MainWindow inherits Window {
                     Rectangle {
                         height: 22px;
                         border-radius: 6px;
-                        background: #eff6ff;
+                        background: #eef2ff;
                         border-width: 1px;
-                        border-color: #bfdbfe;
+                        border-color: #4f46e52b;
                         HorizontalLayout {
                             padding-left: 8px;
                             padding-right: 8px;
                             Text {
                                 text: root.app-version + "  →  " + root.update-latest-version;
+                                font-family: "Consolas";
                                 font-size: 11px;
                                 font-weight: 600;
-                                color: #1d4ed8;
+                                color: #4f46e5;
                                 vertical-alignment: center;
                             }
                         }
@@ -2353,7 +2563,7 @@ export component MainWindow inherits Window {
                     border-radius: 10px;
                     background: #f8fafc;
                     border-width: 1px;
-                    border-color: #e2e8f0;
+                    border-color: #0f172a0f;
 
                     VerticalLayout {
                         padding: 12px;
@@ -2383,21 +2593,22 @@ export component MainWindow inherits Window {
                             text: root.update-status-detail != "" ? root.update-status-detail : "正在下载更新包...";
                             font-size: 11.5px;
                             font-weight: 500;
-                            color: #1d4ed8;
+                            color: #4338ca;
                             overflow: elide;
                         }
                         Text {
                             text: root.update-progress-pct + "%";
+                            font-family: "Consolas";
                             font-size: 11.5px;
                             font-weight: 700;
-                            color: #2563eb;
+                            color: #4f46e5;
                         }
                     }
 
                     Rectangle {
                         height: 8px;
                         border-radius: 4px;
-                        background: #e2e8f0;
+                        background: #f1f5f9;
                         clip: true;
 
                         Rectangle {
@@ -2406,7 +2617,7 @@ export component MainWindow inherits Window {
                             height: parent.height;
                             width: parent.width * min(100, max(0, root.update-progress-pct)) / 100;
                             border-radius: 4px;
-                            background: #2563eb;
+                            background: #4f46e5;
                             animate width { duration: 120ms; }
                         }
                     }
@@ -2453,19 +2664,22 @@ export component MainWindow inherits Window {
         y: 0px;
         width: 100%;
         height: 100%;
-        background: #0f172a45;
+        background: #0f172a36;
 
         TouchArea {}
 
         Rectangle {
-            width: 428px;
+            width: 432px;
             height: appr-col.preferred-height;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            border-radius: 14px;
+            border-radius: 16px;
             background: #ffffff;
             border-width: 1px;
-            border-color: #cbd5e1;
+            border-color: #0f172a12;
+            drop-shadow-blur: 28px;
+            drop-shadow-offset-y: 10px;
+            drop-shadow-color: #0f172a24;
 
             appr-col := VerticalLayout {
                 padding: 20px;
@@ -2478,7 +2692,7 @@ export component MainWindow inherits Window {
                     Text {
                         text: "远程控制连接请求（二次验证）";
                         font-size: 15px;
-                        font-weight: 700;
+                        font-weight: 600;
                         color: #0f172a;
                         vertical-alignment: center;
                     }
@@ -2494,6 +2708,7 @@ export component MainWindow inherits Window {
                             padding-right: 8px;
                             Text {
                                 text: root.approval-remaining-secs + " 秒后自动拒绝";
+                                font-family: "Consolas";
                                 font-size: 11px;
                                 font-weight: 600;
                                 color: #b45309;
@@ -2507,7 +2722,7 @@ export component MainWindow inherits Window {
                     border-radius: 10px;
                     background: #f8fafc;
                     border-width: 1px;
-                    border-color: #e2e8f0;
+                    border-color: #0f172a0f;
 
                     VerticalLayout {
                         padding: 12px;
@@ -2526,9 +2741,10 @@ export component MainWindow inherits Window {
                                 }
                                 Text {
                                     text: root.approval-caller-code;
+                                    font-family: "Consolas";
                                     font-size: 18px;
                                     font-weight: 700;
-                                    color: #2563eb;
+                                    color: #4f46e5;
                                 }
                             }
 
@@ -2555,6 +2771,7 @@ export component MainWindow inherits Window {
 
                         if root.approval-caller-pubkey != "" : Text {
                             text: "控制端公钥指纹: " + root.approval-caller-pubkey;
+                            font-family: "Consolas";
                             font-size: 11px;
                             color: #64748b;
                             overflow: elide;
@@ -2603,19 +2820,22 @@ export component MainWindow inherits Window {
         y: 0px;
         width: 100%;
         height: 100%;
-        background: #0f172a38;
+        background: #0f172a30;
 
         TouchArea {}
 
         Rectangle {
-            width: 404px;
+            width: 408px;
             height: err-col.preferred-height;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            border-radius: 14px;
+            border-radius: 16px;
             background: #ffffff;
             border-width: 1px;
-            border-color: #cbd5e1;
+            border-color: #0f172a12;
+            drop-shadow-blur: 28px;
+            drop-shadow-offset-y: 10px;
+            drop-shadow-color: #0f172a24;
 
             err-col := VerticalLayout {
                 padding: 20px;
@@ -2649,7 +2869,7 @@ export component MainWindow inherits Window {
                     Text {
                         text: root.connect-error-title != "" ? root.connect-error-title : "连接失败";
                         font-size: 15px;
-                        font-weight: 700;
+                        font-weight: 600;
                         color: #0f172a;
                         vertical-alignment: center;
                     }
