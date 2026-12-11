@@ -124,8 +124,8 @@ component PillToggle inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
+        padding-left: 9px;
+        padding-right: 9px;
         alignment: center;
         Text {
             text: root.text;
@@ -343,6 +343,7 @@ export component MainWindow inherits Window {
     in-out property <string> trust-pubkey-input: "";
     in-out property <string> trust-alias-input: "";
     in property <[KnownPeerItem]> known-peers: [];
+    in property <[KnownPeerItem]> recent-peers: [];
     in property <int> total-known-peers: 0;
     in-out property <string> peer-search-query: "";
     in-out property <bool> peer-filter-favorites: false;
@@ -928,12 +929,14 @@ export component MainWindow inherits Window {
                                             mouse-cursor: pointer;
                                             clicked => { root.active-tab = 2; }
                                         }
-                                        Text {
-                                            text: root.unattended-enabled ? "DPAPI 无人值守: 开 →" : "DPAPI 无人值守: 关 →";
-                                            font-size: 11px;
-                                            font-weight: 500;
-                                            color: root.unattended-enabled ? root.emerald : root.text-muted;
-                                            vertical-alignment: center;
+                                        HorizontalLayout {
+                                            Text {
+                                                text: root.unattended-enabled ? "DPAPI 无人值守: 开 →" : "DPAPI 无人值守: 关 →";
+                                                font-size: 11px;
+                                                font-weight: 500;
+                                                color: root.unattended-enabled ? root.emerald : root.text-muted;
+                                                vertical-alignment: center;
+                                            }
                                         }
                                     }
                                 }
@@ -1029,7 +1032,7 @@ export component MainWindow inherits Window {
                                     alignment: space-between;
 
                                     HorizontalLayout {
-                                        spacing: 5px;
+                                        spacing: 4px;
                                         alignment: start;
 
                                         PillToggle {
@@ -1093,12 +1096,14 @@ export component MainWindow inherits Window {
                                             mouse-cursor: pointer;
                                             clicked => { root.active-tab = 3; }
                                         }
-                                        Text {
-                                            text: "高级 →";
-                                            font-size: 11.5px;
-                                            font-weight: 600;
-                                            color: root.accent;
-                                            vertical-alignment: center;
+                                        HorizontalLayout {
+                                            Text {
+                                                text: "高级 →";
+                                                font-size: 11.5px;
+                                                font-weight: 600;
+                                                color: root.accent;
+                                                vertical-alignment: center;
+                                            }
                                         }
                                     }
                                 }
@@ -1112,7 +1117,7 @@ export component MainWindow inherits Window {
                         border-color: root.border-col;
                         border-width: 1px;
                         border-radius: 14px;
-                        height: 118px;
+                        height: 122px;
 
                         VerticalLayout {
                             padding-left: 16px;
@@ -1154,29 +1159,35 @@ export component MainWindow inherits Window {
                                         mouse-cursor: pointer;
                                         clicked => { root.active-tab = 1; }
                                     }
-                                    Text {
-                                        text: "管理全部 →";
-                                        font-size: 12px;
-                                        font-weight: 500;
-                                        color: root.accent;
-                                        vertical-alignment: center;
+                                    HorizontalLayout {
+                                        Text {
+                                            text: "管理全部 →";
+                                            font-size: 12px;
+                                            font-weight: 500;
+                                            color: root.accent;
+                                            vertical-alignment: center;
+                                        }
                                     }
                                 }
                             }
 
-                            if root.known-peers.length == 0 : Text {
+                            if root.recent-peers.length == 0 : Text {
                                 text: "暂无历史设备，连接成功后会自动显示在这里方便一键填入。";
                                 font-size: 12px;
                                 color: root.text-muted;
                                 vertical-alignment: center;
                             }
 
-                            if root.known-peers.length > 0 : HorizontalLayout {
-                                spacing: 10px;
-                                for peer[idx] in root.known-peers : Rectangle {
-                                    if idx < 3 : Rectangle {
+                            if root.recent-peers.length > 0 : HorizontalLayout {
+                                spacing: 12px;
+                                for peer in root.recent-peers : Rectangle {
+                                    height: 64px;
+                                    horizontal-stretch: 1;
+
+                                    Rectangle {
                                         width: 100%;
-                                        height: 62px;
+                                        height: 100%;
+                                        clip: true;
                                         background: card-ta.has-hover ? root.accent-soft : root.bg-subtle;
                                         border-color: card-ta.has-hover ? root.accent : root.border-col;
                                         border-width: 1px;
@@ -1188,7 +1199,10 @@ export component MainWindow inherits Window {
                                         }
 
                                         VerticalLayout {
-                                            padding: 10px;
+                                            padding-left: 12px;
+                                            padding-right: 12px;
+                                            padding-top: 9px;
+                                            padding-bottom: 9px;
                                             spacing: 6px;
                                             alignment: space-between;
 
@@ -1208,41 +1222,76 @@ export component MainWindow inherits Window {
                                                     Text {
                                                         horizontal-stretch: 1;
                                                         text: peer.alias == "" ? peer.short-code : peer.alias;
-                                                        font-size: 12px;
+                                                        font-size: 12.5px;
                                                         font-weight: 600;
                                                         color: root.text-primary;
                                                         vertical-alignment: center;
                                                         overflow: elide;
                                                     }
                                                 }
-                                                Text {
-                                                    text: peer.favorite ? "★" : "☆";
-                                                    font-size: 12px;
-                                                    color: peer.favorite ? #f59e0b : root.text-muted;
-                                                    vertical-alignment: center;
+                                                Rectangle {
+                                                    width: 20px;
+                                                    height: 20px;
+                                                    border-radius: 5px;
+                                                    background: star-ta.has-hover ? root.bg-card : transparent;
+                                                    star-ta := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.toggle-peer-favorite(peer.short-code, !peer.favorite); }
+                                                    }
+                                                    Text {
+                                                        width: 100%;
+                                                        height: 100%;
+                                                        text: peer.favorite ? "★" : "☆";
+                                                        font-size: 12.5px;
+                                                        color: peer.favorite ? #f59e0b : root.text-muted;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
                                                 }
                                             }
 
                                             HorizontalLayout {
                                                 alignment: space-between;
+                                                spacing: 8px;
                                                 Text {
+                                                    horizontal-stretch: 1;
                                                     text: peer.short-code;
-                                                    font-size: 11px;
-                                                    color: root.text-secondary;
+                                                    font-size: 11.5px;
+                                                    color: root.text-muted;
                                                     vertical-alignment: center;
+                                                    overflow: elide;
                                                 }
                                                 HorizontalLayout {
-                                                    spacing: 8px;
-                                                    Text {
-                                                        text: "填入";
-                                                        font-size: 11px;
-                                                        font-weight: 500;
-                                                        color: root.text-secondary;
-                                                        vertical-alignment: center;
+                                                    spacing: 6px;
+                                                    alignment: end;
+                                                    Rectangle {
+                                                        height: 22px;
+                                                        border-radius: 6px;
+                                                        border-width: 1px;
+                                                        border-color: fill-ta.has-hover ? root.accent : root.border-col;
+                                                        background: root.bg-card;
+                                                        fill-ta := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => { root.select-known-peer(peer.short-code); }
+                                                        }
+                                                        HorizontalLayout {
+                                                            padding-left: 8px;
+                                                            padding-right: 8px;
+                                                            alignment: center;
+                                                            Text {
+                                                                text: "填入";
+                                                                font-size: 11px;
+                                                                font-weight: 500;
+                                                                color: fill-ta.has-hover ? root.accent : root.text-secondary;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
                                                     }
                                                     Rectangle {
-                                                        height: 20px;
+                                                        height: 22px;
                                                         border-radius: 6px;
+                                                        border-width: 1px;
+                                                        border-color: direct-ta.has-hover ? root.accent : (root.dark-mode ? #1e3a8a : #bfdbfe);
                                                         background: direct-ta.has-hover ? root.accent : root.accent-soft;
                                                         direct-ta := TouchArea {
                                                             mouse-cursor: pointer;
@@ -1260,11 +1309,12 @@ export component MainWindow inherits Window {
                                                             }
                                                         }
                                                         HorizontalLayout {
-                                                            padding-left: 7px;
-                                                            padding-right: 7px;
+                                                            padding-left: 8px;
+                                                            padding-right: 8px;
+                                                            alignment: center;
                                                             Text {
                                                                 text: "直连 →";
-                                                                font-size: 10.5px;
+                                                                font-size: 11px;
                                                                 font-weight: 600;
                                                                 color: direct-ta.has-hover ? #ffffff : root.accent;
                                                                 vertical-alignment: center;
@@ -1275,6 +1325,16 @@ export component MainWindow inherits Window {
                                             }
                                         }
                                     }
+                                }
+                                if root.recent-peers.length < 2 : Rectangle {
+                                    height: 64px;
+                                    horizontal-stretch: 1;
+                                    background: transparent;
+                                }
+                                if root.recent-peers.length < 3 : Rectangle {
+                                    height: 64px;
+                                    horizontal-stretch: 1;
+                                    background: transparent;
                                 }
                             }
                         }
@@ -1365,6 +1425,7 @@ export component MainWindow inherits Window {
 
                             for peer in root.known-peers : Rectangle {
                                 height: 64px;
+                                clip: true;
                                 background: root.bg-card;
                                 border-color: root.border-col;
                                 border-width: 1px;

@@ -905,6 +905,17 @@ async fn apply_signal_and_relay_live(
 fn refresh_known_peers_ui(ui: &MainWindow, store: &KnownPeerStore) {
     let all = store.list();
     ui.set_total_known_peers(all.len() as i32);
+    let recent_items: Vec<KnownPeerItem> = all
+        .iter()
+        .take(3)
+        .map(|p| KnownPeerItem {
+            short_code: format_short_code_pretty(&p.short_code).into(),
+            alias: p.alias.clone().into(),
+            favorite: p.favorite,
+            status: p.last_status.clone().into(),
+        })
+        .collect();
+    ui.set_recent_peers(slint::ModelRc::new(slint::VecModel::from(recent_items)));
     let q_raw = ui.get_peer_search_query().to_string();
     let q = q_raw.trim().to_ascii_lowercase();
     let q_digits: String = q.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
