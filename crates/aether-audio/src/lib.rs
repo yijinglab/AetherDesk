@@ -328,27 +328,27 @@ fn run_viewer_audio_loop_windows(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .pop_next();
 
-            let samples_to_write: &[f32] = match action {
+            let (samples_to_write, is_silence): (&[f32], bool) = match action {
                 JitterAction::Play(pkt) => {
                     if decoder.decode_frame(&pkt, &mut pcm_out).is_ok() {
-                        &pcm_out
+                        (&pcm_out, false)
                     } else if decoder.decode_plc(&mut pcm_out).is_ok() {
-                        &pcm_out
+                        (&pcm_out, false)
                     } else {
-                        &silence_frame
+                        (&silence_frame, true)
                     }
                 }
                 JitterAction::ConcealPlc => {
                     if decoder.decode_plc(&mut pcm_out).is_ok() {
-                        &pcm_out
+                        (&pcm_out, false)
                     } else {
-                        &silence_frame
+                        (&silence_frame, true)
                     }
                 }
-                JitterAction::Silence => &silence_frame,
+                JitterAction::Silence => (&silence_frame, true),
             };
 
-            let write_res = if matches!(action, JitterAction::Silence) {
+            let write_res = if is_silence {
                 p.write_silence(AUDIO_FRAME_SAMPLES as u32)
             } else {
                 p.write_stereo_48k(samples_to_write)
