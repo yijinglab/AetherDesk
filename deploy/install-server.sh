@@ -41,6 +41,8 @@ HAS_CAP_BPF=0
 DEPLOY_MODE=""
 DOCKER_COMPOSE_CMD=""
 RELEASE_TAG=""
+RELEASE_API_JSON=""
+OFFICIAL_SHA256SUMS=""
 GH_PREFIX=""
 
 # ----------------------------- 终端颜色与日志 ----------------------------------
@@ -684,36 +686,71 @@ resolve_latest_release_tag() {
     if [ -n "${TARGET_VERSION}" ]; then
         RELEASE_TAG="${TARGET_VERSION}"
         log_info "使用指定版本 Tag: ${RELEASE_TAG}"
-        return 0
-    fi
-
-    log_info "正在查询 GitHub 最新正式版 Release (${GITHUB_REPO})..."
-    local api_json tag=""
-    api_json="$(curl -fsSL --connect-timeout 10 --max-time 20 \
-        -H "User-Agent: AetherDesk-Deploy" \
-        "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" 2>/dev/null || true)"
-    if [ -n "${api_json}" ]; then
-        tag="$(printf '%s\n' "${api_json}" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
-    fi
-
-    # 若 GitHub API 触发匿名限流 (403)，回退至 /releases/latest 302 跳转解析真实 Tag
-    if [ -z "${tag}" ]; then
-        local eff_url=""
-        eff_url="$(curl -fsSLI --connect-timeout 10 --max-time 20 -o /dev/null -w '%{url_effective}' \
-            "${GH_PREFIX}https://github.com/${GITHUB_REPO}/releases/latest" 2>/dev/null || true)"
-        if [[ "${eff_url}" == *"/releases/tag/"* ]]; then
-            tag="${eff_url##*/releases/tag/}"
-            tag="${tag%%[?#]*}"
-        fi
-    fi
-
-    if [ -z "${tag}" ]; then
-        tag="m1-latest"
-        log_warn "未能查询到正式版本 Tag，回退至滚动构建通道: ${tag}"
+        RELEASE_API_JSON="$(curl -fsSL --connect-timeout 10 --max-time 20 \
+            -H "User-Agent: AetherDesk-Deploy" \
+            "https://api.github.com/repos/${GITHUB_REPO}/releases/tags/${RELEASE_TAG}" 2>/dev/null || true)"
     else
-        log_ok "获取到最新版本: ${tag}"
+        log_info "正在查询 GitHub 最新正式版 Release (${GITHUB_REPO})..."
+        local tag=""
+        RELEASE_API_JSON="$(curl -fsSL --connect-timeout 10 --max-time 20 \
+            -H "User-Agent: AetherDesk-Deploy" \
+            "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" 2>/dev/null || true)"
+        if [ -n "${RELEASE_API_JSON}" ]; then
+            tag="$(printf '%s\n' "${RELEASE_API_JSON}" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
+        fi
+
+        # 若 GitHub API 触发匿名限流 (403)，回退至官方 github.com /releases/latest 302 跳转解析真实 Tag
+        if [ -z "${tag}" ]; then
+            local eff_url=""
+            eff_url="$(curl -fsSLI --connect-timeout 10 --max-time 20 -o /dev/null -w '%{url_effective}' \
+                "https://github.com/${GITHUB_REPO}/releases/latest" 2>/dev/null || true)"
+            if [[ "${eff_url}" == *"/releases/tag/"* ]]; then
+                tag="${eff_url##*/releases/tag/}"
+                tag="${tag%%[?#]*}"
+            fi
+        fi
+
+        if [ -z "${tag}" ]; then
+            tag="m1-latest"
+            log_warn "未能查询到正式版本 Tag，回退至滚动构建通道: ${tag}"
+        else
+            log_ok "获取到最新版本: ${tag}"
+        fi
+        RELEASE_TAG="${tag}"
     fi
-    RELEASE_TAG="${tag}"
+
+    # 从官方 GitHub 通道拉取 SHA256SUMS.txt（不经由第三方镜像），用于校验下载文件防劫持
+    OFFICIAL_SHA256SUMS="$(curl -fsSL --connect-timeout 10 --max-time 20 \
+        -H "User-Agent: AetherDesk-Deploy" \
+        "https://github.com/${GITHUB_REPO}/releases/download/${RELEASE_TAG}/SHA256SUMS.txt" 2>/dev/null || true)"
+}
+
+lookup_official_sha256() {
+    local asset_name="$1"
+    local expected=""
+
+    if [ -n "${RELEASE_API_JSON}" ]; then
+        expected="$(printf '%s\n' "${RELEASE_API_JSON}" | awk -v target="\"${asset_name}\"" '
+            $0 ~ "\"name\"[[:space:]]*:[[:space:]]*" target { in_asset=1; next }
+            in_asset && /"digest"[[:space:]]*:[[:space:]]*"sha256:/ {
+                sub(/.*"sha256:/, "", $0)
+                sub(/".*/, "", $0)
+                print tolower($0)
+                exit
+            }
+            in_asset && /"browser_download_url"/ { in_asset=0 }
+        ' || true)"
+    fi
+
+    if [ -z "${expected}" ] && [ -n "${OFFICIAL_SHA256SUMS}" ]; then
+        expected="$(printf '%s\n' "${OFFICIAL_SHA256SUMS}" | awk -v target="${asset_name}" '
+            $2 == target || $2 == ("*" target) { print tolower($1); exit }
+        ' || true)"
+    fi
+
+    if [[ "${expected}" =~ ^[0-9a-f]{64}$ ]]; then
+        printf '%s' "${expected}"
+    fi
 }
 
 download_elf_binary() {
@@ -740,6 +777,19 @@ download_elf_binary() {
     if [ "${magic}" != "7f454c46" ]; then
         rm -f "${tmp_path}"
         die "校验失败: ${asset_name} 不是合法的 Linux ELF 可执行文件（magic=${magic}），可能下载被代理拦截"
+    fi
+
+    local expected_sha="" actual_sha=""
+    expected_sha="$(lookup_official_sha256 "${asset_name}" || true)"
+    if [ -n "${expected_sha}" ] && command -v sha256sum >/dev/null 2>&1; then
+        actual_sha="$(sha256sum "${tmp_path}" | awk '{print tolower($1)}')"
+        if [ "${actual_sha}" != "${expected_sha}" ]; then
+            rm -f "${tmp_path}"
+            die "安全校验拦截: ${asset_name} SHA-256 不匹配（实际 ${actual_sha}，官方 ${expected_sha}），疑似下载源被劫持！"
+        fi
+        log_ok "SHA-256 官方指纹校验通过 (${asset_name}: ${actual_sha:0:16}..)"
+    elif [ -n "${GH_PREFIX}" ]; then
+        log_warn "未能从 GitHub 官方通道获取到 ${asset_name} 的 SHA-256 指纹，请确认加速代理 ${GH_PROXY} 可信"
     fi
 
     chmod 0755 "${tmp_path}"

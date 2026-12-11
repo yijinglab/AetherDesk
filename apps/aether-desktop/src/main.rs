@@ -23,7 +23,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(target_os = "windows")]
@@ -158,6 +158,10 @@ struct ServiceHostCommand {
     pub signal_url: String,
     pub relay_url: String,
     pub unattended_seq: u64,
+    #[serde(default)]
+    pub issued_at_unix_ms: u64,
+    #[serde(default)]
+    pub prepare_update_restart_seq: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -178,7 +182,8 @@ struct GuiServiceCmdSync {
 }
 
 impl GuiServiceCmdSync {
-    fn new(initial: ServiceHostCommand) -> Self {
+    fn new(mut initial: ServiceHostCommand) -> Self {
+        initial.issued_at_unix_ms = now_unix_ms();
         write_json_atomic(&service_cmd_path(), &initial);
         Self {
             state: Mutex::new(initial),
@@ -189,11 +194,62 @@ impl GuiServiceCmdSync {
         let snapshot = {
             let mut g = self.state.lock();
             g.cmd_seq = g.cmd_seq.wrapping_add(1).max(1);
+            g.issued_at_unix_ms = now_unix_ms();
             f(&mut g);
             g.clone()
         };
         write_json_atomic(&service_cmd_path(), &snapshot);
     }
+}
+
+fn update_passcode_lease_path(machine_scope: bool) -> PathBuf {
+    app_data_dir(machine_scope).join("update_passcode_lease.dpapi")
+}
+
+/// Seals the current 6-digit temporary passcode into a one-time, version-bound, short-TTL (120s)
+/// DPAPI lease strictly for a verified self-update restart.
+fn save_one_time_update_passcode_lease(passcode: &str, target_version: &str) {
+    let now_ms = now_unix_ms();
+    for machine_scope in [true, false] {
+        let path = update_passcode_lease_path(machine_scope);
+        if let Ok(sealed) =
+            aether_crypto::seal_update_passcode_lease(passcode, target_version, now_ms, machine_scope)
+        {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&path, sealed);
+        }
+    }
+}
+
+/// Unconditionally deletes any leftover update passcode lease files on normal launches/exits.
+fn clear_one_time_update_passcode_lease() {
+    for machine_scope in [true, false] {
+        let _ = std::fs::remove_file(update_passcode_lease_path(machine_scope));
+    }
+}
+
+/// Consumes (reads and immediately deletes) the one-time DPAPI update passcode lease strictly when
+/// relaunched with `--after-update`, verifying version match & 120s TTL.
+fn consume_one_time_update_passcode_lease() -> Option<String> {
+    let now_ms = now_unix_ms();
+    let mut restored: Option<String> = None;
+    for machine_scope in [true, false] {
+        let path = update_passcode_lease_path(machine_scope);
+        if let Ok(bytes) = std::fs::read(&path) {
+            let _ = std::fs::remove_file(&path);
+            if restored.is_none() {
+                restored = aether_crypto::unseal_update_passcode_lease(
+                    &bytes,
+                    env!("CARGO_PKG_VERSION"),
+                    now_ms,
+                    120_000,
+                );
+            }
+        }
+    }
+    restored
 }
 
 /// Unifies `%LOCALAPPDATA%\AetherDesk` and `C:\ProgramData\AetherDesk` into a single canonical
@@ -394,6 +450,7 @@ fn save_fluid_motion_locally(fluid: bool) {
 struct ActiveHostSession {
     id: u64,
     stop_flag: Arc<AtomicBool>,
+    updating_restart: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     done_notify: Arc<tokio::sync::Notify>,
 }
@@ -560,8 +617,12 @@ fn run_headless_service_host() -> anyhow::Result<()> {
     ));
 
     let init_cmd = read_json_file::<ServiceHostCommand>(&service_cmd_path());
+    // Adopt GUI's command passcode at service boot ONLY if written within the last 30s (e.g.
+    // right after a self-update restart or service start from GUI); cold OS reboots MUST always
+    // start with a brand-new temporary passcode.
     let init_passcode = init_cmd
         .as_ref()
+        .filter(|c| c.issued_at_unix_ms > 0 && now_unix_ms().saturating_sub(c.issued_at_unix_ms) <= 30_000)
         .map(|c| c.active_passcode.trim().to_string())
         .filter(|p| p.len() == 6 && p.chars().all(|ch| ch.is_ascii_digit()))
         .unwrap_or_else(generate_6digit_passcode);
@@ -587,8 +648,13 @@ fn run_headless_service_host() -> anyhow::Result<()> {
     rt.block_on(async move {
         let short_code = identity.short_code().to_string();
         let node = AetherNode::bind(identity, sig_url.clone(), relay_url.clone()).await?;
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
         let _ = node.publish_lease_once().await;
+        let node_repub = node.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let _ = node_repub.publish_lease_once().await;
+        });
 
         let active_session: Arc<Mutex<Option<ActiveHostSession>>> = Arc::new(Mutex::new(None));
         let session_seq = Arc::new(AtomicU64::new(0));
@@ -619,6 +685,10 @@ fn run_headless_service_host() -> anyhow::Result<()> {
         let mut last_cmd_seq = init_cmd.as_ref().map(|c| c.cmd_seq).unwrap_or(0);
         let mut last_disconnect_seq = init_cmd.as_ref().map(|c| c.disconnect_seq).unwrap_or(0);
         let mut last_unatt_seq = init_cmd.as_ref().map(|c| c.unattended_seq).unwrap_or(0);
+        let mut last_update_restart_seq = init_cmd
+            .as_ref()
+            .map(|c| c.prepare_update_restart_seq)
+            .unwrap_or(0);
         let mut last_sig = sig_url.unwrap_or_default();
         let mut last_rel = relay_url.unwrap_or_default();
         tokio::spawn(async move {
@@ -641,6 +711,14 @@ fn run_headless_service_host() -> anyhow::Result<()> {
                         if cmd.unattended_seq != last_unatt_seq {
                             last_unatt_seq = cmd.unattended_seq;
                             *unatt_ipc.write() = unatt_store_ipc.load();
+                        }
+                        if cmd.prepare_update_restart_seq != last_update_restart_seq {
+                            last_update_restart_seq = cmd.prepare_update_restart_seq;
+                            if let Some(sess) = sess_ipc.lock().as_ref() {
+                                sess.updating_restart.store(true, Ordering::Relaxed);
+                                sess.stop_flag.store(true, Ordering::Relaxed);
+                            }
+                            status_dirty = true;
                         }
                         if cmd.disconnect_seq != last_disconnect_seq {
                             last_disconnect_seq = cmd.disconnect_seq;
@@ -734,11 +812,13 @@ fn run_headless_service_host() -> anyhow::Result<()> {
                     let my_id = session_seq.fetch_add(1, Ordering::AcqRel) + 1;
                     let peer_short = format!("{:.10}", host_session.viewer_id.to_string());
                     let stop_flag = Arc::new(AtomicBool::new(false));
+                    let updating_restart = Arc::new(AtomicBool::new(false));
                     let finished = Arc::new(AtomicBool::new(false));
                     let done_notify = Arc::new(tokio::sync::Notify::new());
                     *active_session.lock() = Some(ActiveHostSession {
                         id: my_id,
                         stop_flag: stop_flag.clone(),
+                        updating_restart: updating_restart.clone(),
                         finished: finished.clone(),
                         done_notify: done_notify.clone(),
                     });
@@ -765,8 +845,15 @@ fn run_headless_service_host() -> anyhow::Result<()> {
                     let pass_done = active_passcode.clone();
                     let auto_rot_done = auto_rotate_passcode.clone();
                     let status_done = ipc_status.clone();
+                    let upd_done = updating_restart.clone();
                     tokio::spawn(async move {
-                        let _ = presenter::serve_authenticated_peer(host_session, stop_flag, tx).await;
+                        let _ = presenter::serve_authenticated_peer(
+                            host_session,
+                            stop_flag,
+                            updating_restart,
+                            tx,
+                        )
+                        .await;
                         finished.store(true, Ordering::Release);
                         done_notify.notify_waiters();
                         if seq_done.load(Ordering::Acquire) == my_id {
@@ -779,7 +866,9 @@ fn run_headless_service_host() -> anyhow::Result<()> {
                             node_done.refresh_transport_after_session().await;
                             let mut g = status_done.lock();
                             g.active_sharing_banner.clear();
-                            if auto_rot_done.load(Ordering::Relaxed) {
+                            if auto_rot_done.load(Ordering::Relaxed)
+                                && !upd_done.load(Ordering::Relaxed)
+                            {
                                 let next = generate_6digit_passcode();
                                 *pass_done.write() = next.clone();
                                 g.active_passcode = next;
@@ -1063,10 +1152,27 @@ fn main() -> anyhow::Result<()> {
     {
         let args: Vec<String> = std::env::args().collect();
         if let Some(pos) = args.iter().position(|a| a == "--apply-staged-update") {
-            if let Some(staged_arg) = args.get(pos + 1) {
-                service_tray::wait_for_previous_tray_exit(Duration::from_secs(3));
-                return updater::apply_staged_binary_and_relaunch(Path::new(staged_arg));
-            }
+            let staged_arg = args
+                .get(pos + 1)
+                .ok_or_else(|| anyhow::anyhow!("missing staged update path"))?;
+            let sha_arg = args
+                .iter()
+                .position(|a| a == "--expected-sha256")
+                .and_then(|i| args.get(i + 1))
+                .ok_or_else(|| anyhow::anyhow!("missing --expected-sha256 for staged update"))?;
+            let ver_arg = args
+                .iter()
+                .position(|a| a == "--target-version")
+                .and_then(|i| args.get(i + 1))
+                .ok_or_else(|| anyhow::anyhow!("missing --target-version for staged update"))?;
+            let expected_sha = aether_crypto::parse_sha256_digest(sha_arg)
+                .ok_or_else(|| anyhow::anyhow!("invalid --expected-sha256 hex digest"))?;
+            service_tray::wait_for_previous_tray_exit(Duration::from_secs(3));
+            return updater::apply_staged_binary_and_relaunch(
+                Path::new(staged_arg.trim_matches('"')),
+                &expected_sha,
+                ver_arg,
+            );
         }
     }
 
@@ -1122,13 +1228,13 @@ fn main() -> anyhow::Result<()> {
     ));
     let known_peers_store = Arc::new(KnownPeerStore::default());
     let existing_svc_status = read_json_file::<ServiceHostStatus>(&service_status_path());
-    let init_passcode = if service_tray::is_service_running() {
-        existing_svc_status
-            .as_ref()
-            .map(|s| s.active_passcode.trim().to_string())
-            .filter(|p| p.len() == 6 && p.chars().all(|ch| ch.is_ascii_digit()))
-            .unwrap_or_else(generate_6digit_passcode)
+    // Preserve the pre-update 6-digit temporary passcode STRICTLY when relaunched from a verified
+    // self-update (`--after-update` + valid one-time DPAPI version-bound lease). Every normal
+    // launch / close-and-reopen MUST generate a brand-new temporary passcode!
+    let init_passcode = if after_update {
+        consume_one_time_update_passcode_lease().unwrap_or_else(generate_6digit_passcode)
     } else {
+        clear_one_time_update_passcode_lease();
         generate_6digit_passcode()
     };
     let active_passcode = Arc::new(RwLock::new(init_passcode.clone()));
@@ -1178,6 +1284,8 @@ fn main() -> anyhow::Result<()> {
         signal_url: ui.get_signal_url_input().to_string().trim().to_string(),
         relay_url: ui.get_relay_url_input().to_string().trim().to_string(),
         unattended_seq: prev_cmd.unattended_seq,
+        issued_at_unix_ms: now_unix_ms(),
+        prepare_update_restart_seq: prev_cmd.prepare_update_restart_seq,
     }));
 
     // Auto-upgrade an already-installed `AetherDeskSvc` in place whenever the executable version
@@ -1615,8 +1723,9 @@ fn main() -> anyhow::Result<()> {
                     }
                 };
 
-                // Give iroh 700ms to discover home relay and local sockets so direct ticket is populated
-                tokio::time::sleep(Duration::from_millis(700)).await;
+                // Give iroh 250ms to bind local sockets & publish immediately so post-update
+                // auto-reconnect finds the restarted Host within ~1s, then refresh again at +1s.
+                tokio::time::sleep(Duration::from_millis(250)).await;
                 let mut last_ticket = node.export_direct_ticket();
                 let _ = node.publish_lease_once().await;
                 *node_holder.write() = Some(node.clone());
@@ -1662,7 +1771,7 @@ fn main() -> anyhow::Result<()> {
                 let node_ticket = node.clone();
                 let ui_ticket = ui_weak.clone();
                 let ticket_task = tokio::spawn(async move {
-                    for delay in [2_500u64, 3_500, 30_000] {
+                    for delay in [1_000u64, 2_500, 5_000, 30_000] {
                         tokio::time::sleep(Duration::from_millis(delay)).await;
                         if node_ticket.endpoint().is_closed() {
                             return;
@@ -1735,11 +1844,13 @@ fn main() -> anyhow::Result<()> {
                             let my_id = sess_seq_boot.fetch_add(1, Ordering::AcqRel) + 1;
                             let peer_short = format!("{:.10}", host_session.viewer_id.to_string());
                             let stop_flag = Arc::new(AtomicBool::new(false));
+                            let updating_restart = Arc::new(AtomicBool::new(false));
                             let finished = Arc::new(AtomicBool::new(false));
                             let done_notify = Arc::new(tokio::sync::Notify::new());
                             *sess_holder.lock() = Some(ActiveHostSession {
                                 id: my_id,
                                 stop_flag: stop_flag.clone(),
+                                updating_restart: updating_restart.clone(),
                                 finished: finished.clone(),
                                 done_notify: done_notify.clone(),
                             });
@@ -1772,10 +1883,12 @@ fn main() -> anyhow::Result<()> {
                             let sess_seq_done = sess_seq_boot.clone();
                             let auto_rotate_done = auto_rot_boot.clone();
                             let node_done = node.clone();
+                            let upd_done = updating_restart.clone();
                             tokio::spawn(async move {
                                 let _ = presenter::serve_authenticated_peer(
                                     host_session,
                                     stop_flag,
+                                    updating_restart,
                                     on_notice,
                                 )
                                 .await;
@@ -1790,7 +1903,9 @@ fn main() -> anyhow::Result<()> {
                                         }
                                     }
                                     node_done.refresh_transport_after_session().await;
-                                    let next_pass = if auto_rotate_done.load(Ordering::Relaxed) {
+                                    let next_pass = if auto_rotate_done.load(Ordering::Relaxed)
+                                        && !upd_done.load(Ordering::Relaxed)
+                                    {
                                         let next = generate_6digit_passcode();
                                         *pass_rotate.write() = next.clone();
                                         Some(next)
@@ -1900,34 +2015,66 @@ fn main() -> anyhow::Result<()> {
         let ui_dl = ui.as_weak();
         let info_holder = latest_update_info.clone();
         let sess_dl = active_session.clone();
+        let pass_dl = active_passcode.clone();
+        let ipc_dl = ipc_cmd.clone();
         ui.on_confirm_self_update(move || {
             let Some(info) = info_holder.lock().clone() else {
                 return;
             };
-            if let Some(sess) = sess_dl.lock().as_ref() {
-                sess.stop_flag.store(true, Ordering::Relaxed);
-            }
             if let Some(w) = ui_dl.upgrade() {
                 if w.get_update_downloading() {
                     return;
                 }
                 w.set_update_downloading(true);
                 w.set_update_progress_pct(1);
-                w.set_update_status_detail("正在准备下载更新包...".into());
+                w.set_update_status_detail("正在准备安全下载（更新期间保持远控连接）...".into());
                 w.set_update_error("".into());
             }
             let ui_prog = ui_dl.clone();
             let ui_done = ui_dl.clone();
+            let sess_handoff = sess_dl.clone();
+            let pass_handoff = pass_dl.clone();
+            let ipc_handoff = ipc_dl.clone();
             rt_dl.spawn(async move {
-                let res = updater::download_and_apply_update(info, move |pct, detail| {
-                    let ui_c = ui_prog.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(w) = ui_c.upgrade() {
-                            w.set_update_progress_pct(pct);
-                            w.set_update_status_detail(detail.into());
+                let res = updater::download_and_apply_update(
+                    info,
+                    move |pct, detail| {
+                        let ui_c = ui_prog.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_c.upgrade() {
+                                w.set_update_progress_pct(pct);
+                                w.set_update_status_detail(detail.into());
+                            }
+                        });
+                    },
+                    move |target_ver| {
+                        // Triggered ONLY at 99% after cryptographic SHA-256 + PE64 verification passes:
+                        // 1. Seal the current 6-digit temporary passcode in a one-time DPAPI lease.
+                        let cur_pass = pass_handoff.read().clone();
+                        save_one_time_update_passcode_lease(&cur_pass, target_ver);
+
+                        // 2. Gracefully notify any active remote Viewer with `DISCONNECT_REASON_HOST_UPDATING`
+                        //    so its remote window stays open and reconnects seamlessly in ~1-2s.
+                        if let Some(sess) = sess_handoff.lock().clone() {
+                            sess.updating_restart.store(true, Ordering::Relaxed);
+                            sess.stop_flag.store(true, Ordering::Relaxed);
+                            let deadline = Instant::now() + Duration::from_millis(450);
+                            while !sess.finished.load(Ordering::Acquire)
+                                && Instant::now() < deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
                         }
-                    });
-                })
+                        if service_tray::is_service_running() {
+                            ipc_handoff.update(|c| {
+                                c.prepare_update_restart_seq =
+                                    c.prepare_update_restart_seq.wrapping_add(1).max(1);
+                                c.active_passcode = cur_pass.clone();
+                            });
+                            std::thread::sleep(Duration::from_millis(350));
+                        }
+                    },
+                )
                 .await;
                 if let Err(err) = res {
                     let msg = format!("自动更新失败: {err:#}");
@@ -1969,5 +2116,11 @@ fn main() -> anyhow::Result<()> {
         });
     }
     slint::run_event_loop_until_quit()?;
+    // Normal user close/quit: clear any stale update lease and immediately rotate AetherDeskSvc's
+    // temporary 6-digit passcode so a closed-and-reopened instance NEVER reuses an old passcode.
+    clear_one_time_update_passcode_lease();
+    ipc_cmd.update(|c| {
+        c.active_passcode = generate_6digit_passcode();
+    });
     Ok(())
 }

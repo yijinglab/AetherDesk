@@ -70,14 +70,33 @@ pub fn spawn_remote_viewer_process(
             }
         };
 
+        // Redirect child stderr to a dedicated file instead of a parent-owned anonymous pipe so
+        // self-updating & restarting the parent Launcher NEVER breaks an open remote control session!
+        let err_log_dir = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("AetherDesk")
+            .join("logs");
+        let _ = std::fs::create_dir_all(&err_log_dir);
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let err_log_path = err_log_dir.join(format!("viewer_err_{ts_ms}_{}.log", std::process::id()));
+        let stderr_cfg = std::fs::File::create(&err_log_path)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
+
         let mut child = match Command::new(exe_path)
             .arg("--internal-viewer")
             .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(stderr_cfg)
             .spawn()
         {
             Ok(c) => c,
             Err(err) => {
+                let _ = std::fs::remove_file(&err_log_path);
                 on_status(format!("Failed to launch viewer process: {err}"));
                 return;
             }
@@ -91,12 +110,17 @@ pub fn spawn_remote_viewer_process(
 
         on_status(format!("Session active: {short_label}"));
 
-        match child.wait_with_output() {
-            Ok(out) if out.status.success() => {
+        match child.wait() {
+            Ok(status) if status.success() => {
+                let _ = std::fs::remove_file(&err_log_path);
                 on_status(format!("Session ended ({short_label})"));
             }
-            Ok(out) => {
-                let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            Ok(status) => {
+                let err_txt = std::fs::read_to_string(&err_log_path)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let _ = std::fs::remove_file(&err_log_path);
                 let lines: Vec<&str> = err_txt.lines().collect();
                 // A panic prints `thread '..' panicked at <file>:<line>:<col>:` and the message on the
                 // next line. Keep both: the message alone does not say where to look.
@@ -125,7 +149,7 @@ pub fn spawn_remote_viewer_process(
                             .find(|l| !l.trim().is_empty() && !l.starts_with("note:"))
                             .map(str::to_string)
                     })
-                    .unwrap_or_else(|| match out.status.code() {
+                    .unwrap_or_else(|| match status.code() {
                         Some(code) => {
                             format!("viewer exited with code {code} (0x{:08X})", code as u32)
                         }
@@ -135,6 +159,7 @@ pub fn spawn_remote_viewer_process(
                 on_status(format!("Session error: {summary}"));
             }
             Err(err) => {
+                let _ = std::fs::remove_file(&err_log_path);
                 on_status(format!("Viewer wait error: {err}"));
             }
         }

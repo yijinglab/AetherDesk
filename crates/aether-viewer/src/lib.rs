@@ -600,18 +600,22 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                 (s, p)
             } else {
                 attempt += 1;
-                if attempt > 6 {
+                const MAX_UPDATE_RECONNECT_ATTEMPTS: u32 = 15;
+                if attempt > MAX_UPDATE_RECONNECT_ATTEMPTS {
                     let _ = proxy_net.send_event(ViewportEvent::SetOverlayStatus(Some(
-                        "DISCONNECTED (RECONNECT TIMED OUT)".into(),
+                        "被控端更新重启重连超时，请重新发起连接".into(),
                     )));
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     let _ = proxy_net.send_event(ViewportEvent::CloseSession);
                     break;
                 }
-                let backoff = Duration::from_secs((1u64 << (attempt - 1).min(3)).min(8));
+                let backoff = if attempt <= 8 {
+                    Duration::from_millis(1200)
+                } else {
+                    Duration::from_millis(2000)
+                };
                 let _ = proxy_net.send_event(ViewportEvent::SetOverlayStatus(Some(format!(
-                    "LINK LOST - RECONNECTING IN {}S (ATTEMPT {attempt}/6)...",
-                    backoff.as_secs()
+                    "被控端正在应用更新并重启，正在自动恢复连接 ({attempt}/{MAX_UPDATE_RECONNECT_ATTEMPTS})..."
                 ))));
                 tokio::time::sleep(backoff).await;
                 if shutdown_net.load(Ordering::Relaxed) {
@@ -706,7 +710,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                     initial_note: if attempt == 0 {
                         initial_note.clone()
                     } else {
-                        Some("Reconnected".into())
+                        Some("被控端已完成更新，连接已自动恢复".into())
                     },
                     fps,
                     bitrate_mbps,
@@ -3648,12 +3652,19 @@ async fn run_viewer_streams(
         }
     }
 
+    let host_updating = host_disconnect_reason.as_deref()
+        == Some(aether_proto::DISCONNECT_REASON_HOST_UPDATING);
     if let Some(ref reason) = host_disconnect_reason {
         tracing::info!("remote session closed by host: {reason}");
     }
-    // Close the remote control window immediately as soon as either side ends the session
-    // instead of waiting on decoder/audio teardown or entering a 35s auto-reconnect loop.
-    let _ = proxy.send_event(ViewportEvent::CloseSession);
+    if host_updating {
+        let _ = proxy.send_event(ViewportEvent::SetOverlayStatus(Some(
+            "被控端正在应用更新并重启，正在保持窗口并自动重连...".into(),
+        )));
+    } else {
+        // Close the remote control window immediately on normal user/peer disconnect.
+        let _ = proxy.send_event(ViewportEvent::CloseSession);
+    }
 
     if let Some(prev) = active_udp_fp_task.take() {
         prev.abort();
@@ -3684,7 +3695,7 @@ async fn run_viewer_streams(
     })
     .await;
 
-    let should_reconnect = false;
+    let should_reconnect = host_updating;
     let res_out = *resolution_state.lock();
     let scale_out = *scale_state.lock();
     let mon_out = active_monitor.load(Ordering::Relaxed);

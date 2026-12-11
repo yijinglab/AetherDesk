@@ -560,6 +560,234 @@ pub fn unseal_secret_bytes(sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoEr
     Ok(Zeroizing::new(sealed.to_vec()))
 }
 
+/// Constant-time comparison for 32-byte cryptographic digests / MACs.
+pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// Parses an optional `"sha256:"` prefix followed by 64 hexadecimal characters into a 32-byte digest.
+pub fn parse_sha256_digest(raw: &str) -> Option<[u8; 32]> {
+    let trimmed = raw.trim();
+    let hex_part = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if hex_part.len() != 64 {
+        return None;
+    }
+    let decoded = hex::decode(hex_part).ok()?;
+    decoded.try_into().ok()
+}
+
+/// Computes the standard FIPS 180-4 SHA-256 digest of `data` in pure Rust (zero extra dependencies).
+pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    #[inline(always)]
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let off = i * 4;
+            w[i] = u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let full_blocks = data.len() / 64;
+    for i in 0..full_blocks {
+        let off = i * 64;
+        let block: &[u8; 64] = data[off..off + 64].try_into().unwrap();
+        compress(&mut state, block);
+    }
+
+    let rem = &data[full_blocks * 64..];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut tail = [0u8; 64];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    if rem.len() < 56 {
+        tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        compress(&mut state, &tail);
+    } else {
+        compress(&mut state, &tail);
+        let mut tail2 = [0u8; 64];
+        tail2[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        compress(&mut state, &tail2);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Computes the lowercase 64-character hexadecimal SHA-256 digest of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(sha256_digest(data))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct UpdatePasscodeLeasePayload {
+    passcode: String,
+    target_version: String,
+    issued_at_unix_ms: u64,
+    nonce: [u8; 16],
+    mac: [u8; 32],
+}
+
+fn normalize_semver_core(ver: &str) -> &str {
+    ver.trim().trim_start_matches(['v', 'V'])
+}
+
+fn compute_update_lease_mac(
+    passcode: &str,
+    target_version: &str,
+    issued_at_unix_ms: u64,
+    nonce: &[u8; 16],
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"aetherdesk-update-passcode-lease-v1:");
+    h.update(passcode.as_bytes());
+    h.update(b":");
+    h.update(normalize_semver_core(target_version).as_bytes());
+    h.update(b":");
+    h.update(&issued_at_unix_ms.to_le_bytes());
+    h.update(b":");
+    h.update(nonce);
+    *h.finalize().as_bytes()
+}
+
+/// Seals a one-time, version-bound, short-TTL 6-digit temporary passcode lease via Windows DPAPI
+/// so the freshly self-updated binary can preserve the pre-update connection passcode while normal
+/// restarts always rotate the temporary passcode.
+pub fn seal_update_passcode_lease(
+    passcode: &str,
+    target_version: &str,
+    issued_at_unix_ms: u64,
+    machine_scope: bool,
+) -> Result<Vec<u8>, CryptoError> {
+    let clean_pass = passcode.trim();
+    if clean_pass.len() != 6 || !clean_pass.chars().all(|c| c.is_ascii_digit()) {
+        return Err(CryptoError::UnsealFailed(
+            "update passcode lease requires a 6-digit ASCII passcode".into(),
+        ));
+    }
+    let clean_ver = normalize_semver_core(target_version);
+    if clean_ver.is_empty() {
+        return Err(CryptoError::UnsealFailed(
+            "update passcode lease requires a non-empty target version".into(),
+        ));
+    }
+    let mut nonce = [0u8; 16];
+    OsRng.fill(&mut nonce);
+    let mac = compute_update_lease_mac(clean_pass, clean_ver, issued_at_unix_ms, &nonce);
+    let payload = UpdatePasscodeLeasePayload {
+        passcode: clean_pass.to_string(),
+        target_version: clean_ver.to_string(),
+        issued_at_unix_ms,
+        nonce,
+        mac,
+    };
+    let json = serde_json::to_vec(&payload)
+        .map_err(|e| CryptoError::UnsealFailed(format!("serialize lease failed: {e}")))?;
+    seal_secret_bytes_scoped(&json, machine_scope)
+}
+
+/// Unseals and strictly verifies a one-time DPAPI update passcode lease against the currently
+/// running binary version (`running_version`) and TTL (`max_ttl_ms`).
+pub fn unseal_update_passcode_lease(
+    sealed: &[u8],
+    running_version: &str,
+    now_unix_ms: u64,
+    max_ttl_ms: u64,
+) -> Option<String> {
+    let raw = unseal_secret_bytes(sealed).ok()?;
+    let payload: UpdatePasscodeLeasePayload = serde_json::from_slice(&raw).ok()?;
+    if payload.passcode.len() != 6 || !payload.passcode.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let expected_mac = compute_update_lease_mac(
+        &payload.passcode,
+        &payload.target_version,
+        payload.issued_at_unix_ms,
+        &payload.nonce,
+    );
+    if !constant_time_eq_32(&expected_mac, &payload.mac) {
+        return None;
+    }
+    if normalize_semver_core(&payload.target_version) != normalize_semver_core(running_version) {
+        return None;
+    }
+    if now_unix_ms.saturating_add(5_000) < payload.issued_at_unix_ms {
+        return None;
+    }
+    if now_unix_ms.saturating_sub(payload.issued_at_unix_ms) > max_ttl_ms {
+        return None;
+    }
+    Some(payload.passcode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,5 +918,60 @@ mod tests {
         assert_eq!(reloaded.public_bytes(), host_id.public_bytes());
         assert_eq!(reloaded.short_code(), host_id.short_code());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_sha256_nist_vectors_and_parse() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // 56-byte input exercises the 2-block tail padding branch.
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        let parsed = parse_sha256_digest(
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )
+        .unwrap();
+        assert!(constant_time_eq_32(&parsed, &sha256_digest(b"abc")));
+        assert!(!constant_time_eq_32(&parsed, &sha256_digest(b"abd")));
+        assert!(parse_sha256_digest("sha256:deadbeef").is_none());
+    }
+
+    #[test]
+    fn test_update_passcode_lease_ttl_and_version_binding() {
+        let t0 = 1_700_000_000_000u64;
+        let sealed = seal_update_passcode_lease("482910", "v0.2.111", t0, false).unwrap();
+
+        // Matching version within TTL succeeds.
+        assert_eq!(
+            unseal_update_passcode_lease(&sealed, "0.2.111", t0 + 15_000, 120_000).as_deref(),
+            Some("482910")
+        );
+        // Mismatched version is rejected (prevents reuse if update failed/reverted).
+        assert_eq!(
+            unseal_update_passcode_lease(&sealed, "0.2.110", t0 + 15_000, 120_000),
+            None
+        );
+        // Expired TTL is rejected (prevents reuse across later normal restarts).
+        assert_eq!(
+            unseal_update_passcode_lease(&sealed, "0.2.111", t0 + 125_000, 120_000),
+            None
+        );
+        // Tampered payload is rejected.
+        let mut tampered = sealed.clone();
+        if let Some(last) = tampered.last_mut() {
+            *last ^= 0xFF;
+        }
+        assert_eq!(
+            unseal_update_passcode_lease(&tampered, "0.2.111", t0 + 1_000, 120_000),
+            None
+        );
     }
 }

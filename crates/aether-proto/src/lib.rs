@@ -2109,7 +2109,50 @@ mod tests {
         pe[0x80 + 24..0x80 + 26].copy_from_slice(&0x010Bu16.to_le_bytes());
         assert!(validate_pe64_executable(&pe, 256, None).is_err());
     }
+
+    #[test]
+    fn test_validate_aetherdesk_pe64_update_enforces_identity_version_and_not_dll() {
+        let mut pe = vec![0u8; 1024];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        #[cfg(target_arch = "aarch64")]
+        let arch_machine = 0xAA64u16;
+        #[cfg(not(target_arch = "aarch64"))]
+        let arch_machine = 0x8664u16;
+        pe[0x84..0x86].copy_from_slice(&arch_machine.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections = 1
+        pe[0x80 + 20..0x80 + 22].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader
+        pe[0x80 + 22..0x80 + 24].copy_from_slice(&0x0022u16.to_le_bytes()); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+        let opt = 0x80 + 24;
+        pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+        pe[opt + 68..opt + 70].copy_from_slice(&2u16.to_le_bytes()); // WINDOWS_GUI
+        let sec = opt + 240;
+        pe[sec..sec + 6].copy_from_slice(b".rdata");
+        pe[sec + 16..sec + 20].copy_from_slice(&128u32.to_le_bytes()); // SizeOfRawData
+        pe[sec + 20..sec + 24].copy_from_slice(&512u32.to_le_bytes()); // PointerToRawData
+        pe[512..522].copy_from_slice(b"AetherDesk");
+        pe[540..548].copy_from_slice(b"v0.2.111");
+
+        assert!(validate_aetherdesk_pe64_update(&pe, 256, 1024, "v0.2.111").is_ok());
+        // Replay/downgrade of older binary must fail version watermark check.
+        assert!(validate_aetherdesk_pe64_update(&pe, 256, 1024, "v0.2.112").is_err());
+
+        // DLL characteristic must be rejected.
+        let mut dll = pe.clone();
+        dll[0x80 + 22..0x80 + 24].copy_from_slice(&0x2022u16.to_le_bytes());
+        assert!(validate_aetherdesk_pe64_update(&dll, 256, 1024, "v0.2.111").is_err());
+
+        // Unrelated executable missing "AetherDesk" identity must be rejected.
+        let mut unrelated = pe.clone();
+        unrelated[512..522].copy_from_slice(b"MalwareExe");
+        assert!(validate_aetherdesk_pe64_update(&unrelated, 256, 1024, "v0.2.111").is_err());
+    }
 }
+
+/// Special `ControlMessage::Disconnect.reason` sent strictly when the Host is restarting into a
+/// verified self-update binary so the Viewer keeps its window open and auto-reconnects seamlessly.
+pub const DISCONNECT_REASON_HOST_UPDATING: &str = "aether_host_self_updating_reconnect";
 
 /// Parses a semantic version tag such as `"0.2.109"`, `"v0.2.109"`, or `"v1.0.2-beta"` into `(major, minor, patch)`.
 pub fn parse_semver_tag(tag: &str) -> Option<(u32, u32, u32)> {
@@ -2184,5 +2227,118 @@ pub fn validate_pe64_executable(
             "invalid executable: expected PE32+ magic 0x020B, got 0x{opt_magic:04x}"
         ));
     }
+    Ok(())
+}
+
+/// Strict anti-hijack / anti-downgrade structural validation for downloaded `aether-desktop.exe`
+/// updates: verifies exact expected byte length, PE32+ executable (non-DLL), exact host CPU
+/// architecture, Windows GUI/CUI subsystem, bounded section table, and embedded `"AetherDesk"` +
+/// target `"vX.Y.Z"` version watermark.
+pub fn validate_aetherdesk_pe64_update(
+    bytes: &[u8],
+    min_size: usize,
+    expected_size: u64,
+    expected_version_tag: &str,
+) -> Result<(), String> {
+    if expected_size < min_size as u64 {
+        return Err(format!(
+            "expected update size ({expected_size} bytes) is below minimum {min_size} bytes"
+        ));
+    }
+    validate_pe64_executable(bytes, min_size, Some(expected_size))?;
+
+    let e_lfanew = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    let machine = u16::from_le_bytes([bytes[e_lfanew + 4], bytes[e_lfanew + 5]]);
+    #[cfg(target_arch = "x86_64")]
+    if machine != 0x8664 {
+        return Err(format!(
+            "executable architecture mismatch: expected AMD64 (0x8664), got 0x{machine:04x}"
+        ));
+    }
+    #[cfg(target_arch = "aarch64")]
+    if machine != 0xAA64 {
+        return Err(format!(
+            "executable architecture mismatch: expected ARM64 (0xAA64), got 0x{machine:04x}"
+        ));
+    }
+
+    let num_sections = u16::from_le_bytes([bytes[e_lfanew + 6], bytes[e_lfanew + 7]]) as usize;
+    if !(1..=96).contains(&num_sections) {
+        return Err(format!("invalid PE section count: {num_sections}"));
+    }
+    let opt_hdr_size = u16::from_le_bytes([bytes[e_lfanew + 20], bytes[e_lfanew + 21]]) as usize;
+    if opt_hdr_size < 112 {
+        return Err(format!("PE32+ optional header too short ({opt_hdr_size} bytes)"));
+    }
+    let characteristics = u16::from_le_bytes([bytes[e_lfanew + 22], bytes[e_lfanew + 23]]);
+    if (characteristics & 0x0002) == 0 || (characteristics & 0x2000) != 0 {
+        return Err(format!(
+            "rejected non-executable or DLL PE image (characteristics=0x{characteristics:04x})"
+        ));
+    }
+
+    let opt_off = e_lfanew + 24;
+    let sec_table = opt_off
+        .checked_add(opt_hdr_size)
+        .ok_or_else(|| "PE optional header offset overflow".to_string())?;
+    let sec_end = sec_table
+        .checked_add(num_sections.saturating_mul(40))
+        .ok_or_else(|| "PE section table overflow".to_string())?;
+    if sec_end > bytes.len() {
+        return Err("truncated PE section table".to_string());
+    }
+
+    let subsystem = u16::from_le_bytes([bytes[opt_off + 68], bytes[opt_off + 69]]);
+    if subsystem != 2 && subsystem != 3 {
+        return Err(format!(
+            "unsupported Windows PE subsystem={subsystem} (expected GUI=2 or CUI=3)"
+        ));
+    }
+
+    for i in 0..num_sections {
+        let sec = sec_table + i * 40;
+        let raw_size = u32::from_le_bytes([
+            bytes[sec + 16],
+            bytes[sec + 17],
+            bytes[sec + 18],
+            bytes[sec + 19],
+        ]) as usize;
+        let raw_ptr = u32::from_le_bytes([
+            bytes[sec + 20],
+            bytes[sec + 21],
+            bytes[sec + 22],
+            bytes[sec + 23],
+        ]) as usize;
+        if raw_size > 0
+            && raw_ptr
+                .checked_add(raw_size)
+                .is_none_or(|end| end > bytes.len())
+        {
+            return Err(format!(
+                "corrupt PE section #{i}: raw range 0x{raw_ptr:x}+0x{raw_size:x} exceeds file size"
+            ));
+        }
+    }
+
+    fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    if !contains_subslice(bytes, b"AetherDesk") {
+        return Err("binary identity check failed: missing AetherDesk signature marker".to_string());
+    }
+    let clean_ver = expected_version_tag
+        .trim()
+        .trim_start_matches(['v', 'V']);
+    if clean_ver.is_empty() {
+        return Err("expected target version tag is empty".to_string());
+    }
+    let version_marker = format!("v{clean_ver}");
+    if !contains_subslice(bytes, version_marker.as_bytes()) {
+        return Err(format!(
+            "binary version watermark mismatch: downloaded executable does not contain {version_marker}"
+        ));
+    }
+
     Ok(())
 }

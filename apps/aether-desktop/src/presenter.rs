@@ -306,6 +306,7 @@ impl Drop for WinTimerPeriodGuard {
 pub async fn serve_authenticated_peer(
     session: HostSession,
     stop_flag: Arc<AtomicBool>,
+    updating_restart: Arc<AtomicBool>,
     on_notice: HostNotice,
 ) -> anyhow::Result<()> {
     let _timer_guard = WinTimerPeriodGuard::activate_1ms();
@@ -3751,23 +3752,31 @@ pub async fn serve_authenticated_peer(
     input_dgram_task.abort();
     file_accept_task.abort();
     cursor_ctrl_task.abort();
+    let is_update_restart = updating_restart.load(Ordering::Relaxed);
+    let disconnect_reason = if is_update_restart {
+        aether_proto::DISCONNECT_REASON_HOST_UPDATING
+    } else {
+        "host disconnected"
+    };
     if conn.close_reason().is_none() {
         let tx_disc = ctrl_tx.clone();
-        let _ = tokio::time::timeout(Duration::from_millis(80), async move {
+        let flush_ms = if is_update_restart { 220 } else { 80 };
+        let reason_owned = disconnect_reason.to_string();
+        let _ = tokio::time::timeout(Duration::from_millis(flush_ms), async move {
             let mut guard = tx_disc.lock().await;
             let _ = aether_net::write_control_msg(
                 &mut guard,
                 &ControlMessage::Disconnect {
-                    reason: "host disconnected".into(),
+                    reason: reason_owned,
                 },
             )
             .await;
             let _ = guard.finish();
         })
         .await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(if is_update_restart { 45 } else { 20 })).await;
     }
-    conn.close(1u32.into(), b"host disconnected");
+    conn.close(1u32.into(), disconnect_reason.as_bytes());
     // Wait until DXGI capture, hardware encoder, video pacer, input, and audio threads exit cleanly.
     let _ = tokio::task::spawn_blocking(move || {
         let _ = cap_handle.join();
