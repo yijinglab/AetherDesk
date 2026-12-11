@@ -28,8 +28,9 @@ jobs:
         run: |
           set -euo pipefail
           if ! gh release view v0.2.117 --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            git fetch origin tag v0.2.117 --depth=1
             run_sha="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/48826213794" --jq .head_sha)"
-            tag_sha="$(git rev-parse 'v0.2.117^{commit}')"
+            tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/v0.2.117" --jq .sha)"
             if [ "$run_sha" != "$tag_sha" ]; then
               echo "SHA mismatch: run=${run_sha} tag=${tag_sha}"
               exit 1
