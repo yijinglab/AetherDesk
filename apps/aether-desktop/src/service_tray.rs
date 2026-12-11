@@ -162,6 +162,40 @@ mod win_impl {
         }
     }
 
+    /// Destroys the current process's hidden tray window and removes its system tray icon before
+    /// spawning a freshly self-updated process so single-instance detection never races.
+    pub fn shutdown_system_tray() {
+        let raw = TRAY_HWND.swap(0, Ordering::AcqRel);
+        if raw == 0 {
+            return;
+        }
+        unsafe {
+            let hwnd = HWND(raw as *mut c_void);
+            let mut nid = NOTIFYICONDATAW::default();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = 1;
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            let _ = PostMessageW(hwnd, WM_DESTROY, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// Waits briefly after a self-update relaunch for the previous instance's tray window to vanish.
+    pub fn wait_for_previous_tray_exit(max_wait: std::time::Duration) {
+        let deadline = std::time::Instant::now() + max_wait;
+        while std::time::Instant::now() < deadline {
+            let exists = unsafe {
+                FindWindowW(w!("AetherDeskTrayWindow"), PCWSTR::null())
+                    .map(|h| !h.0.is_null())
+                    .unwrap_or(false)
+            };
+            if !exists {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+    }
+
     unsafe extern "system" fn find_main_hwnd_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let mut pid: u32 = 0;
         let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -572,6 +606,38 @@ mod win_impl {
         }
     }
 
+    /// Stops `AetherDeskSvc` (and its `--headless-host` child) if currently running so in-place
+    /// self-update binary replacement never hits a locked `.old` image. The newly launched version's
+    /// startup hook (`ensure_service_updated_and_running`) restarts the service automatically.
+    pub fn stop_service_if_running() {
+        unsafe {
+            let name_w = wide_null(SERVICE_NAME_STR);
+            let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)
+            else {
+                return;
+            };
+            if let Ok(svc) = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ALL_ACCESS) {
+                let mut st = SERVICE_STATUS::default();
+                if QueryServiceStatus(svc, &mut st).is_ok() && st.dwCurrentState != SERVICE_STOPPED
+                {
+                    let mut stop_st = SERVICE_STATUS::default();
+                    let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut stop_st);
+                    for _ in 0..25 {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        let mut cur = SERVICE_STATUS::default();
+                        if QueryServiceStatus(svc, &mut cur).is_ok()
+                            && cur.dwCurrentState == SERVICE_STOPPED
+                        {
+                            break;
+                        }
+                    }
+                }
+                let _ = CloseServiceHandle(svc);
+            }
+            let _ = CloseServiceHandle(scm);
+        }
+    }
+
     pub fn uninstall_service() -> anyhow::Result<()> {
         unsafe {
             let name_w = wide_null(SERVICE_NAME_STR);
@@ -810,6 +876,38 @@ mod win_impl {
     pub fn spawn_system_tray(_on_show: impl Fn() + Send + Sync + 'static, _on_quit: impl Fn() + Send + Sync + 'static) {}
     pub fn install_and_start_service() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
     pub fn ensure_service_updated_and_running() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
+    /// Stops `AetherDeskSvc` (and its `--headless-host` child) if currently running so in-place
+    /// self-update binary replacement never hits a locked `.old` image. The newly launched version's
+    /// startup hook (`ensure_service_updated_and_running`) restarts the service automatically.
+    pub fn stop_service_if_running() {
+        unsafe {
+            let name_w = wide_null(SERVICE_NAME_STR);
+            let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)
+            else {
+                return;
+            };
+            if let Ok(svc) = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ALL_ACCESS) {
+                let mut st = SERVICE_STATUS::default();
+                if QueryServiceStatus(svc, &mut st).is_ok() && st.dwCurrentState != SERVICE_STOPPED
+                {
+                    let mut stop_st = SERVICE_STATUS::default();
+                    let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut stop_st);
+                    for _ in 0..25 {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        let mut cur = SERVICE_STATUS::default();
+                        if QueryServiceStatus(svc, &mut cur).is_ok()
+                            && cur.dwCurrentState == SERVICE_STOPPED
+                        {
+                            break;
+                        }
+                    }
+                }
+                let _ = CloseServiceHandle(svc);
+            }
+            let _ = CloseServiceHandle(scm);
+        }
+    }
+
     pub fn uninstall_service() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
     pub fn is_service_installed() -> bool { false }
     pub fn is_service_running() -> bool { false }
@@ -817,6 +915,9 @@ mod win_impl {
     pub fn ensure_software_sas_policy() {}
     pub fn run_windows_service_dispatcher() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
     pub fn notify_existing_instance_to_show() -> bool { false }
+    pub fn shutdown_system_tray() {}
+    pub fn wait_for_previous_tray_exit(_max_wait: std::time::Duration) {}
+    pub fn stop_service_if_running() {}
     pub fn bring_main_window_to_front() {}
 }
 
@@ -824,6 +925,7 @@ pub use win_impl::{
     bring_main_window_to_front, ensure_service_updated_and_running, ensure_shared_programdata_acl,
     ensure_software_sas_policy, install_and_start_service, is_service_installed,
     is_service_running, notify_existing_instance_to_show, run_windows_service_dispatcher,
-    spawn_system_tray, uninstall_service,
+    shutdown_system_tray, spawn_system_tray, stop_service_if_running, uninstall_service,
+    wait_for_previous_tray_exit,
 };
 

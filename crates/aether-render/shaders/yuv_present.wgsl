@@ -139,7 +139,7 @@ fn sample_uv_area(uv: vec2<f32>, foot_uv: vec2<f32>, ratio: f32, is_nv12: bool) 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if (in.uv.x < 0.0 || in.uv.x > 1.0 || in.uv.y < 0.0 || in.uv.y > 1.0) {
-        return vec4<f32>(0.051, 0.067, 0.090, 1.0);
+        return vec4<f32>(0.945, 0.961, 0.976, 1.0);
     }
 
     let tex_size = vec2<f32>(textureDimensions(tex_y));

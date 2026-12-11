@@ -323,7 +323,7 @@ export component MainWindow inherits Window {
     property <color> emerald-soft: root.dark-mode ? #064e3b : #ecfdf5;
 
     // Application data properties (100% compatible with main.rs)
-    in property <string> app-version: "v0.2.108";
+    in property <string> app-version: "v0.2.109";
     in property <string> local-short-code: "--- --- ---";
     in property <string> local-endpoint-id: "";
     in property <string> local-passcode: "------";
@@ -363,6 +363,19 @@ export component MainWindow inherits Window {
     in property <bool> local-signal-running: false;
     in-out property <bool> auto-rotate-passcode: false;
 
+    // Self-update state (auto-check GitHub Releases + one-click download/replace/restart)
+    in-out property <bool> update-checking: false;
+    in-out property <bool> update-available: false;
+    in-out property <bool> update-modal-open: false;
+    in-out property <bool> update-downloading: false;
+    in-out property <int> update-progress-pct: 0;
+    in-out property <string> update-latest-version: "";
+    in-out property <string> update-notes: "";
+    in-out property <string> update-status-detail: "";
+    in-out property <string> update-error: "";
+
+    callback check-for-updates(bool);
+    callback confirm-self-update();
     callback refresh-passcode();
     callback toggle-auto-rotate-passcode(bool);
     callback connect-remote(string, string, bool, int, int, int, string);
@@ -501,15 +514,53 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    GhostButton {
-                        text: root.dark-mode ? "浅色" : "暗夜";
-                        dark-mode: root.dark-mode;
+                    if root.update-available : Rectangle {
                         height: 28px;
                         y: (parent.height - self.height) / 2;
-                        clicked => {
-                            root.dark-mode = !root.dark-mode;
-                            Palette.color-scheme = root.dark-mode ? ColorScheme.dark : ColorScheme.light;
+                        border-radius: 8px;
+                        background: upd-hdr-ta.pressed
+                            ? #1e40af
+                            : upd-hdr-ta.has-hover
+                                ? #1d4ed8
+                                : #2563eb;
+                        animate background { duration: 120ms; }
+
+                        upd-hdr-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.update-error = "";
+                                root.update-modal-open = true;
+                            }
                         }
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 5px;
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: #bfdbfe;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            Text {
+                                text: "发现新版 " + root.update-latest-version + " · 更新";
+                                font-size: 11.5px;
+                                font-weight: 600;
+                                color: #ffffff;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    if !root.update-available : GhostButton {
+                        text: root.update-checking ? "检查中..." : "检查更新";
+                        dark-mode: false;
+                        enabled: !root.update-checking;
+                        height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        clicked => { root.check-for-updates(true); }
                     }
                 }
             }
@@ -2010,13 +2061,13 @@ export component MainWindow inherits Window {
         }
     }
 
-    // Host-Side Disconnect Confirmation Modal (auto-dismisses if Viewer disconnects first)
+    // Host-Side Disconnect Confirmation Modal (Clean Light UI, auto-dismisses if Viewer disconnects first)
     if root.confirm-disconnect-open && root.active-sharing-banner != "" : Rectangle {
         x: 0px;
         y: 0px;
         width: 100%;
         height: 100%;
-        background: #02061799;
+        background: #0f172a38;
 
         TouchArea {}
 
@@ -2026,9 +2077,9 @@ export component MainWindow inherits Window {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-radius: 14px;
-            background: root.bg-card;
+            background: #ffffff;
             border-width: 1px;
-            border-color: root.border-col;
+            border-color: #cbd5e1;
 
             VerticalLayout {
                 padding: 20px;
@@ -2041,12 +2092,12 @@ export component MainWindow inherits Window {
                         text: "确认断开远程连接？";
                         font-size: 15px;
                         font-weight: 700;
-                        color: root.text-primary;
+                        color: #0f172a;
                     }
                     Text {
                         text: "断开后将立即结束本次远控会话，双方自动关闭远控窗口。";
                         font-size: 12.5px;
-                        color: root.text-secondary;
+                        color: #475569;
                         wrap: word-wrap;
                     }
                 }
@@ -2057,7 +2108,7 @@ export component MainWindow inherits Window {
 
                     GhostButton {
                         text: "取消";
-                        dark-mode: root.dark-mode;
+                        dark-mode: false;
                         width: 88px;
                         height: 34px;
                         clicked => {
@@ -2094,6 +2145,160 @@ export component MainWindow inherits Window {
                                 vertical-alignment: center;
                                 horizontal-alignment: center;
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Self-Update Modal (Clean Light UI — version diff, release notes, download progress & auto-restart)
+    if root.update-modal-open : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: #0f172a38;
+
+        TouchArea {}
+
+        Rectangle {
+            width: 432px;
+            height: upd-col.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 14px;
+            background: #ffffff;
+            border-width: 1px;
+            border-color: #cbd5e1;
+
+            upd-col := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    Text {
+                        text: "发现新版本 " + root.update-latest-version;
+                        font-size: 15.5px;
+                        font-weight: 700;
+                        color: #0f172a;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        height: 22px;
+                        border-radius: 6px;
+                        background: #eff6ff;
+                        border-width: 1px;
+                        border-color: #bfdbfe;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: root.app-version + "  →  " + root.update-latest-version;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: #1d4ed8;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    border-radius: 10px;
+                    background: #f8fafc;
+                    border-width: 1px;
+                    border-color: #e2e8f0;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 4px;
+
+                        Text {
+                            text: "更新说明";
+                            font-size: 11.5px;
+                            font-weight: 600;
+                            color: #64748b;
+                        }
+                        Text {
+                            text: root.update-notes != "" ? root.update-notes : "包含最新性能优化与稳定性修复。";
+                            font-size: 12px;
+                            color: #334155;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if root.update-downloading : VerticalLayout {
+                    spacing: 6px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: root.update-status-detail != "" ? root.update-status-detail : "正在下载更新包...";
+                            font-size: 11.5px;
+                            font-weight: 500;
+                            color: #1d4ed8;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.update-progress-pct + "%";
+                            font-size: 11.5px;
+                            font-weight: 700;
+                            color: #2563eb;
+                        }
+                    }
+
+                    Rectangle {
+                        height: 8px;
+                        border-radius: 4px;
+                        background: #e2e8f0;
+                        clip: true;
+
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            height: parent.height;
+                            width: parent.width * min(100, max(0, root.update-progress-pct)) / 100;
+                            border-radius: 4px;
+                            background: #2563eb;
+                            animate width { duration: 120ms; }
+                        }
+                    }
+                }
+
+                if root.update-error != "" : Text {
+                    text: root.update-error;
+                    font-size: 11.5px;
+                    color: #dc2626;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+
+                    GhostButton {
+                        text: "稍后更新";
+                        dark-mode: false;
+                        enabled: !root.update-downloading;
+                        width: 92px;
+                        height: 34px;
+                        clicked => {
+                            root.update-modal-open = false;
+                        }
+                    }
+
+                    PrimaryButton {
+                        text: root.update-downloading ? "更新中..." : "立即更新并重启";
+                        enabled: !root.update-downloading;
+                        height: 34px;
+                        clicked => {
+                            root.confirm-self-update();
                         }
                     }
                 }

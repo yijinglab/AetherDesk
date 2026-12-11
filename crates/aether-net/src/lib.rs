@@ -9,9 +9,10 @@ use aether_crypto::{
 use aether_proto::{
     normalize_short_code, sanitize_filename, sanitize_relative_clipboard_path, AudioDatagram,
     ClipboardFileEntry, ControlMessage, CursorPosDatagram, FileTransferFrame, InputEvent,
-    RemoteDirEntry, SequencedInputFrame, SignedNodeLease, AETHER_ALPN, CAP_CLIPBOARD_MEDIA,
-    CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_P2P_UDP_PUNCH,
-    CAP_TRUSTED_AUTH, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FILE_CHUNK_BYTES,
+    RemoteDirEntry, SequencedInputFrame, SignedNodeLease, AETHER_ALPN, CAP_AUDIO_CONTROL,
+    CAP_CLIPBOARD_MEDIA, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE,
+    CAP_P2P_UDP_PUNCH, CAP_TRUSTED_AUTH, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION,
+    FILE_CHUNK_BYTES,
     MAX_CLIPBOARD_FILE_BATCH_BYTES, MAX_CLIPBOARD_FILE_BATCH_ITEMS, MAX_CLIPBOARD_IMAGE_PIXELS,
     MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_FILE_TRANSFER_BYTES, PACKET_TYPE_AUDIO,
     PACKET_TYPE_CURSOR_POS, PACKET_TYPE_RECEIVER_FEEDBACK, PACKET_TYPE_URGENT_INPUT,
@@ -2103,7 +2104,8 @@ impl AetherNode {
                     | CAP_CLIPBOARD_MEDIA
                     | CAP_CURSOR_SHAPE_RESYNC
                     | CAP_YUV444_NEGOTIATION
-                    | CAP_P2P_UDP_PUNCH,
+                    | CAP_P2P_UDP_PUNCH
+                    | CAP_AUDIO_CONTROL,
             },
         )
         .await?;
@@ -2412,7 +2414,7 @@ impl AetherNode {
 
         match host_pake.verify_viewer_response(&pake_msg_a, &client_confirm_mac) {
             Ok((server_confirm_mac, _audit_key)) => {
-                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH);
+                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH | CAP_AUDIO_CONTROL);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -2484,7 +2486,7 @@ impl AetherNode {
             &signature,
         ) {
             Ok(()) => {
-                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH);
+                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH | CAP_AUDIO_CONTROL);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -2582,7 +2584,7 @@ impl AetherNode {
             _ => None,
         };
         if let Some(server_confirm_mac) = server_confirm_mac {
-            let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH);
+            let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH | CAP_AUDIO_CONTROL);
             write_control_msg(
                 &mut ctrl_tx,
                 &ControlMessage::AuthResult {

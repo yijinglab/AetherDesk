@@ -12,10 +12,10 @@ use aether_net::{
     QuicConnection, ViewerSession,
 };
 use aether_proto::{
-    summarize_target_label, ControlMessage, InputEvent, ReceiverFeedbackDatagram, CAP_AUDIO_STREAM,
-    CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC,
-    CAP_DEFAULT_INTERACTIVE, CAP_FILE_TRANSFER, CAP_P2P_UDP_PUNCH, CAP_VIEWER_HW_YUV444_DEC,
-    CAP_YUV444_NEGOTIATION,
+    summarize_target_label, ControlMessage, InputEvent, ReceiverFeedbackDatagram,
+    CAP_AUDIO_CONTROL, CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC,
+    CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_FILE_TRANSFER,
+    CAP_P2P_UDP_PUNCH, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION,
 };
 use aether_render::{
     build_viewport_loop, estimate_initial_viewport_size, run_viewport_blocking, DisplayScaleMode,
@@ -496,12 +496,8 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let mut requested_caps = if config.audio_enabled {
-        CAP_DEFAULT_INTERACTIVE
-    } else {
-        CAP_DEFAULT_INTERACTIVE & !CAP_AUDIO_STREAM
-    };
-    requested_caps |= CAP_YUV444_NEGOTIATION | CAP_P2P_UDP_PUNCH;
+    let mut requested_caps =
+        CAP_DEFAULT_INTERACTIVE | CAP_YUV444_NEGOTIATION | CAP_P2P_UDP_PUNCH | CAP_AUDIO_CONTROL;
     if local_hw_yuv444 {
         requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
     }
@@ -560,6 +556,11 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
             })
             .await?;
         }
+        if !config.audio_enabled && (s.granted_caps & CAP_AUDIO_CONTROL) != 0 {
+            let _ = s
+                .send_control(&ControlMessage::SetAudioMuted { muted: true })
+                .await;
+        }
         Ok::<(ViewerSession, StreamPlan, u8), anyhow::Error>((s, plan, start_mon))
     })?;
 
@@ -585,6 +586,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         let mut cur_res = config.resolution;
         let mut cur_scale = config.scale;
         let mut cur_monitor = first_monitor;
+        let mut cur_audio_muted = !config.audio_enabled;
         let mut first_bundle = Some((first_session, first_plan));
         let mut attempt: u32 = 0;
 
@@ -661,6 +663,11 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                         })
                         .await?;
                     }
+                    if cur_audio_muted && (s.granted_caps & CAP_AUDIO_CONTROL) != 0 {
+                        let _ = s
+                            .send_control(&ControlMessage::SetAudioMuted { muted: true })
+                            .await;
+                    }
                     Ok::<(ViewerSession, StreamPlan), anyhow::Error>((s, plan))
                 }
                 .await;
@@ -690,7 +697,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                     yuv444: effective_yuv444,
                     local_hw_yuv444,
                     negotiator: neg_net.clone(),
-                    audio_enabled: config.audio_enabled,
+                    initial_audio_muted: cur_audio_muted,
                     start_monitor: cur_monitor,
                     initial_note: if attempt == 0 {
                         initial_note.clone()
@@ -710,6 +717,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
             cur_res = exit_state.resolution;
             cur_scale = exit_state.scale;
             cur_monitor = exit_state.monitor;
+            cur_audio_muted = exit_state.audio_muted;
             if !exit_state.should_reconnect || shutdown_net.load(Ordering::Relaxed) {
                 let _ = proxy_net.send_event(ViewportEvent::CloseSession);
                 break;
@@ -825,7 +833,7 @@ struct ViewerStreamConfig {
     yuv444: bool,
     local_hw_yuv444: bool,
     negotiator: Arc<Mutex<CodecNegotiator>>,
-    audio_enabled: bool,
+    initial_audio_muted: bool,
     start_monitor: u8,
     initial_note: Option<String>,
     fps: u8,
@@ -841,6 +849,7 @@ struct SessionExitState {
     resolution: StreamResolution,
     scale: DisplayScaleMode,
     monitor: u8,
+    audio_muted: bool,
     should_reconnect: bool,
 }
 
@@ -976,6 +985,7 @@ fn emit_full_toolbar_state(
 #[allow(clippy::too_many_arguments)]
 async fn handle_viewport_action(
     action: ViewportAction,
+    granted_caps: u32,
     out: &UnboundedSender<ControlMessage>,
     input_tx_ctrl: &UnboundedSender<InputEvent>,
     conn_files: &QuicConnection,
@@ -1357,6 +1367,9 @@ async fn handle_viewport_action(
             if let Some(ref audio) = audio_handle {
                 let muted = audio.toggle_muted();
                 audio_muted.store(muted, Ordering::Relaxed);
+                if (granted_caps & CAP_AUDIO_CONTROL) != 0 {
+                    let _ = out.send(ControlMessage::SetAudioMuted { muted });
+                }
                 *hud_note.lock() = Some((
                     if muted { "音频: 已静音" } else { "音频: 已开启" }.to_string(),
                     Instant::now(),
@@ -1368,10 +1381,17 @@ async fn handle_viewport_action(
                     muted,
                 );
             } else {
+                audio_muted.store(true, Ordering::Relaxed);
                 *hud_note.lock() = Some((
-                    "当前会话未开启远程音频".to_string(),
+                    "被控端未开启远程音频通道".to_string(),
                     Instant::now(),
                 ));
+                sync_toolbar(
+                    *resolution.lock(),
+                    *scale_mode.lock(),
+                    active_monitor.load(Ordering::Relaxed),
+                    true,
+                );
             }
             hud_notify.notify_one();
         }
@@ -1607,6 +1627,7 @@ async fn drive_viewport_controls(
                     break;
                 };
                 if matches!(action, ViewportAction::WindowFocused) {
+                    emit_toolbar();
                     if let Some(ref cb) = clipboard_ctrl {
                         cb.recheck_now();
                     }
@@ -1636,6 +1657,7 @@ async fn drive_viewport_controls(
                 }
                 if !handle_viewport_action(
                     action,
+                    granted_caps,
                     &out,
                     &input_tx_ctrl,
                     &conn_files,
@@ -1704,13 +1726,17 @@ async fn run_viewer_streams(
     )));
     let hud_notify = Arc::new(Notify::new());
 
-    let audio_handle = if setup.audio_enabled && (granted_caps & CAP_AUDIO_STREAM) != 0 {
-        Some(Arc::new(ViewerAudioHandle::spawn()))
+    let audio_handle = if (granted_caps & CAP_AUDIO_STREAM) != 0 {
+        Some(Arc::new(ViewerAudioHandle::spawn_with_mute(
+            setup.initial_audio_muted,
+        )))
     } else {
         None
     };
     let audio_active = audio_handle.is_some();
-    let audio_muted = Arc::new(AtomicBool::new(false));
+    let audio_muted = Arc::new(AtomicBool::new(
+        setup.initial_audio_muted || audio_handle.is_none(),
+    ));
 
     // Two-way rich clipboard sync (UTF-8 text + lossless PNG images + CF_HDROP files/folders)
     let clip_sync_allowed = (granted_caps & CAP_CLIPBOARD_SYNC) != 0;
@@ -3488,10 +3514,12 @@ async fn run_viewer_streams(
     let res_out = *resolution_state.lock();
     let scale_out = *scale_state.lock();
     let mon_out = active_monitor.load(Ordering::Relaxed);
+    let muted_out = audio_muted.load(Ordering::Relaxed);
     SessionExitState {
         resolution: res_out,
         scale: scale_out,
         monitor: mon_out,
+        audio_muted: muted_out,
         should_reconnect,
     }
 }

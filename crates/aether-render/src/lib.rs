@@ -71,7 +71,7 @@ mod win32_viewport {
     const DWMWA_BORDER_COLOR: u32 = 34;
     const DWMWCP_ROUND: u32 = 2;
     // Slate-800 (`#1E293B`) in Win32 COLORREF `0x00BBGGRR`
-    const BORDER_COLOR_SLATE: u32 = 0x003B_291E;
+    const BORDER_COLOR_LIGHT: u32 = 0x00E1_D5CB;
 
     const CURSOR_MODE_NATIVE: u8 = 0;
     const CURSOR_MODE_HIDDEN: u8 = 1;
@@ -801,7 +801,7 @@ mod win32_viewport {
                 } else {
                     let _ = Arc::from_raw(raw_ref as *const Win32WindowCursorState);
                 }
-                let dark_on: u32 = 1;
+                let dark_on: u32 = 0;
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -815,7 +815,7 @@ mod win32_viewport {
                     (&corner_pref as *const u32).cast::<c_void>(),
                     std::mem::size_of::<u32>() as u32,
                 );
-                let border_col: u32 = BORDER_COLOR_SLATE;
+                let border_col: u32 = BORDER_COLOR_LIGHT;
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_BORDER_COLOR,
@@ -1927,9 +1927,9 @@ impl GpuVideoState {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.051,
-                            g: 0.067,
-                            b: 0.090,
+                            r: 0.945,
+                            g: 0.961,
+                            b: 0.976,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -2447,6 +2447,8 @@ struct ViewportApp {
     last_titlebar_click: Option<(Instant, PhysicalPosition<f64>, Option<PhysicalPosition<i32>>)>,
     /// Optional event-loop proxy used by the disconnect failsafe exit timer.
     proxy: Option<ViewportProxy>,
+    /// Buffers any initial `UpdateToolbarState` event that arrives before `resumed()` builds `gpu`.
+    pending_toolbar_event: Option<ViewportEvent>,
     /// Late-bound UI-thread fast path for absolute mouse moves (see [`FastMoveSlot`]).
     fast_move: FastMoveSlot,
 }
@@ -3102,6 +3104,11 @@ impl ViewportApp {
                 }
             }
             C::ToggleAudio => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.audio_muted = !gpu.overlay_state.audio_muted;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
                 if let Some(tx) = &self.action_tx {
                     let _ = tx.send(ViewportAction::ToggleAudioMute);
                 }
@@ -3350,6 +3357,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     Ok(state) => {
                         let size = state.live_client_size();
                         self.gpu = Some(state);
+                        if let Some(pending) = self.pending_toolbar_event.take() {
+                            self.user_event(event_loop, pending);
+                        }
                         self.report_surface_size(size);
                         self.sync_cursor_inside_video(event_loop);
                     }
@@ -3583,6 +3593,24 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     gpu.overlay_state.audio_muted = audio_muted;
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
+                } else {
+                    self.pending_toolbar_event = Some(ViewportEvent::UpdateToolbarState {
+                        resolution,
+                        resolution_label,
+                        scale_mode,
+                        scale_label,
+                        monitor_count,
+                        active_monitor,
+                        monitor_label,
+                        vdd_enabled,
+                        active_is_vdd,
+                        vdd_dims,
+                        vdd_dpi,
+                        degrade_mode,
+                        yuv444_supported,
+                        fps_cap,
+                        audio_muted,
+                    });
                 }
             }
             ViewportEvent::RemoteDirListing {
@@ -4083,6 +4111,11 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         }
                         PhysicalKey::Code(KeyCode::KeyA) => {
                             self.release_forwarded_input();
+                            if let Some(gpu) = &mut self.gpu {
+                                gpu.overlay_state.audio_muted = !gpu.overlay_state.audio_muted;
+                                gpu.overlay_state.dirty = true;
+                                gpu.render_current();
+                            }
                             if let Some(tx) = &self.action_tx {
                                 let _ = tx.send(ViewportAction::ToggleAudioMute);
                             }
@@ -4340,6 +4373,7 @@ pub fn run_viewport_blocking(
         disconnecting: false,
         last_titlebar_click: None,
         proxy: sinks.proxy,
+        pending_toolbar_event: None,
         fast_move: sinks.fast_move,
     };
     tracing::info!(

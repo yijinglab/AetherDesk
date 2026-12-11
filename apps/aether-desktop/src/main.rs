@@ -2,6 +2,7 @@
 
 mod presenter;
 mod service_tray;
+mod updater;
 mod viewer_worker;
 
 use aether_capture::DesktopCapturer;
@@ -1058,12 +1059,28 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Elevated handoff mode for replacing an executable in a UAC-protected folder
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(pos) = args.iter().position(|a| a == "--apply-staged-update") {
+            if let Some(staged_arg) = args.get(pos + 1) {
+                service_tray::wait_for_previous_tray_exit(Duration::from_secs(3));
+                return updater::apply_staged_binary_and_relaunch(Path::new(staged_arg));
+            }
+        }
+    }
+
+    let after_update = std::env::args().any(|a| a == "--after-update");
+    if after_update {
+        service_tray::wait_for_previous_tray_exit(Duration::from_secs(3));
+    }
+
     // Automatically request Administrator elevation on Windows startup so Host `SendInput` never
     // freezes due to UIPI when clicking elevated apps (Task Manager, proxies, terminals, installers).
     // If the user declines the UAC prompt, fall through cleanly in non-admin mode without looping.
     // If AetherDesk is already running in the system tray, double-clicking the executable again
     // wakes the existing window to the foreground instead of launching a duplicate instance.
-    if service_tray::notify_existing_instance_to_show() {
+    if !after_update && service_tray::notify_existing_instance_to_show() {
         return Ok(());
     }
 
@@ -1081,7 +1098,8 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
+        updater::cleanup_stale_update_files(after_update);
         let _ = aether_vdd::VddController::new().cleanup_stale_owned_display();
     });
 
@@ -1123,6 +1141,11 @@ fn main() -> anyhow::Result<()> {
 
     let ui = MainWindow::new()?;
     ui.set_app_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
+    if after_update {
+        ui.set_status_text(
+            format!("已成功自动更新至最新版 v{}", env!("CARGO_PKG_VERSION")).into(),
+        );
+    }
     ui.set_is_elevated(is_process_elevated());
     ui.set_service_installed(service_tray::is_service_installed());
     ui.set_unattended_enabled(unattended_passcode.read().is_some());
@@ -1797,6 +1820,137 @@ fn main() -> anyhow::Result<()> {
                 ticket_task.abort();
                 *node_holder.write() = None;
             }
+        });
+    }
+
+    // Self-update check & one-click download/replace/restart wiring
+    let latest_update_info: Arc<Mutex<Option<updater::ReleaseUpdateInfo>>> =
+        Arc::new(Mutex::new(None));
+    {
+        let rt_upd = rt.handle().clone();
+        let ui_upd = ui.as_weak();
+        let info_holder = latest_update_info.clone();
+        ui.on_check_for_updates(move |manual| {
+            if let Some(w) = ui_upd.upgrade() {
+                if w.get_update_checking() || w.get_update_downloading() {
+                    return;
+                }
+                w.set_update_checking(true);
+                w.set_update_error("".into());
+                if manual {
+                    w.set_status_text("正在检测最新版本...".into());
+                }
+            }
+            let ui_inner = ui_upd.clone();
+            let info_inner = info_holder.clone();
+            rt_upd.spawn(async move {
+                match updater::check_latest_release().await {
+                    Ok(Some(info)) => {
+                        let latest_tag = info.latest_version.clone();
+                        let notes = info.release_notes.clone();
+                        *info_inner.lock() = Some(info);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_inner.upgrade() {
+                                w.set_update_checking(false);
+                                w.set_update_available(true);
+                                w.set_update_latest_version(latest_tag.clone().into());
+                                w.set_update_notes(notes.into());
+                                w.set_update_error("".into());
+                                w.set_update_modal_open(true);
+                                w.set_status_text(format!("发现新版本 {latest_tag}").into());
+                            }
+                        });
+                    }
+                    Ok(None) => {
+                        *info_inner.lock() = None;
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_inner.upgrade() {
+                                w.set_update_checking(false);
+                                w.set_update_available(false);
+                                if manual {
+                                    w.set_status_text(
+                                        format!(
+                                            "当前已是最新版本 v{}",
+                                            env!("CARGO_PKG_VERSION")
+                                        )
+                                        .into(),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        let msg = format!("检查更新失败: {err}");
+                        tracing::debug!("{msg}");
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_inner.upgrade() {
+                                w.set_update_checking(false);
+                                if manual {
+                                    w.set_status_text(msg.into());
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+    {
+        let rt_dl = rt.handle().clone();
+        let ui_dl = ui.as_weak();
+        let info_holder = latest_update_info.clone();
+        let sess_dl = active_session.clone();
+        ui.on_confirm_self_update(move || {
+            let Some(info) = info_holder.lock().clone() else {
+                return;
+            };
+            if let Some(sess) = sess_dl.lock().as_ref() {
+                sess.stop_flag.store(true, Ordering::Relaxed);
+            }
+            if let Some(w) = ui_dl.upgrade() {
+                if w.get_update_downloading() {
+                    return;
+                }
+                w.set_update_downloading(true);
+                w.set_update_progress_pct(1);
+                w.set_update_status_detail("正在准备下载更新包...".into());
+                w.set_update_error("".into());
+            }
+            let ui_prog = ui_dl.clone();
+            let ui_done = ui_dl.clone();
+            rt_dl.spawn(async move {
+                let res = updater::download_and_apply_update(info, move |pct, detail| {
+                    let ui_c = ui_prog.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = ui_c.upgrade() {
+                            w.set_update_progress_pct(pct);
+                            w.set_update_status_detail(detail.into());
+                        }
+                    });
+                })
+                .await;
+                if let Err(err) = res {
+                    let msg = format!("自动更新失败: {err:#}");
+                    tracing::warn!("{msg}");
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = ui_done.upgrade() {
+                            w.set_update_downloading(false);
+                            w.set_update_error(msg.into());
+                        }
+                    });
+                }
+            });
+        });
+    }
+    {
+        let ui_auto = ui.as_weak();
+        rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = ui_auto.upgrade() {
+                    w.invoke_check_for_updates(false);
+                }
+            });
         });
     }
 

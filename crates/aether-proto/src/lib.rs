@@ -73,6 +73,8 @@ pub const CAP_VIEWER_HW_YUV444_DEC: u32 = 1 << 13;
 /// direct P2P UDP hole punching on `UdpFastPath` (STUN NAT classify, UPnP/PCP/NAT-PMP,
 /// simultaneous IPv6/Cone open, delta-port prediction & PBA Birthday multi-socket pool).
 pub const CAP_P2P_UDP_PUNCH: u32 = 1 << 14;
+/// Indicates peer support for `ControlMessage::SetAudioMuted` dynamic audio stream pause/resume.
+pub const CAP_AUDIO_CONTROL: u32 = 1 << 15;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
@@ -641,6 +643,12 @@ pub enum ControlMessage {
         candidates: Vec<String>,
         /// `false` = initial offer ("reply with your candidates and punch"); `true` = synchronized go-signal.
         is_ack_sync: bool,
+    },
+    /// Viewer tells the Host whether remote audio playback is currently muted so the Host can pause
+    /// WASAPI loopback Opus encoding & transmission immediately. Sent only when `CAP_AUDIO_CONTROL`
+    /// is granted; appended last to preserve bincode variant discriminants.
+    SetAudioMuted {
+        muted: bool,
     },
 }
 
@@ -2006,4 +2014,125 @@ mod tests {
             assert_eq!(&tagged[9..32], &base[9..32]);
         }
     }
+
+    #[test]
+    fn set_audio_muted_roundtrips_and_cap_bit_is_distinct() {
+        assert_eq!(CAP_AUDIO_CONTROL, 1 << 15);
+        assert_eq!(CAP_AUDIO_CONTROL & CAP_P2P_UDP_PUNCH, 0);
+        let framed = ControlMessage::SetAudioMuted { muted: true }
+            .encode_framed()
+            .unwrap();
+        match ControlMessage::decode_payload(&framed[4..]).unwrap() {
+            ControlMessage::SetAudioMuted { muted } => assert!(muted),
+            other => panic!("unexpected control message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn semver_comparison_handles_v_prefix_and_multi_digit_patch() {
+        assert_eq!(parse_semver_tag("0.2.109"), Some((0, 2, 109)));
+        assert_eq!(parse_semver_tag("v0.2.110"), Some((0, 2, 110)));
+        assert_eq!(parse_semver_tag(" V1.3.4-rc1 "), Some((1, 3, 4)));
+        assert_eq!(parse_semver_tag("m1-latest"), None);
+        assert!(is_newer_semver("0.2.108", "v0.2.109"));
+        assert!(is_newer_semver("v0.2.99", "v0.2.109"));
+        assert!(!is_newer_semver("0.2.109", "v0.2.109"));
+        assert!(!is_newer_semver("0.2.109", "v0.2.108"));
+        assert!(!is_newer_semver("0.2.109", "m1-latest"));
+    }
+
+    #[test]
+    fn validate_pe64_rejects_html_truncated_and_accepts_pe32_plus() {
+        assert!(validate_pe64_executable(b"<html>404 Not Found</html>", 16, None).is_err());
+
+        let mut pe = vec![0u8; 512];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        pe[0x80 + 24..0x80 + 26].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+        assert!(validate_pe64_executable(&pe, 256, Some(512)).is_ok());
+        assert!(validate_pe64_executable(&pe, 256, Some(1024)).is_err());
+        assert!(validate_pe64_executable(&pe, 1024, None).is_err());
+
+        // Reject 32-bit PE32 optional header magic
+        pe[0x80 + 24..0x80 + 26].copy_from_slice(&0x010Bu16.to_le_bytes());
+        assert!(validate_pe64_executable(&pe, 256, None).is_err());
+    }
+}
+
+/// Parses a semantic version tag such as `"0.2.109"`, `"v0.2.109"`, or `"v1.0.2-beta"` into `(major, minor, patch)`.
+pub fn parse_semver_tag(tag: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = tag.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let core = stripped.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Returns `true` strictly when both versions parse cleanly as `major.minor.patch` and `candidate > current`.
+pub fn is_newer_semver(current: &str, candidate: &str) -> bool {
+    match (parse_semver_tag(current), parse_semver_tag(candidate)) {
+        (Some(cur), Some(cand)) => cand > cur,
+        _ => false,
+    }
+}
+
+/// Validates that a downloaded self-update buffer is a complete, non-truncated 64-bit Windows PE32+ executable
+/// (`MZ` DOS header + valid `e_lfanew` + `PE\0\0` signature + AMD64/ARM64 machine + PE32+ `0x020B` magic).
+pub fn validate_pe64_executable(
+    bytes: &[u8],
+    min_size: usize,
+    expected_size: Option<u64>,
+) -> Result<(), String> {
+    if bytes.len() < min_size.max(0x44) {
+        return Err(format!(
+            "downloaded file too small ({} bytes < minimum {} bytes)",
+            bytes.len(),
+            min_size
+        ));
+    }
+    if let Some(exp) = expected_size.filter(|&n| n > 0) {
+        if bytes.len() as u64 != exp {
+            return Err(format!(
+                "downloaded file size mismatch (got {} bytes, expected {} bytes)",
+                bytes.len(),
+                exp
+            ));
+        }
+    }
+    if &bytes[0..2] != b"MZ" {
+        return Err("invalid executable: missing MZ DOS header".to_string());
+    }
+    let e_lfanew = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    if e_lfanew < 0x40 || e_lfanew.saturating_add(26) > bytes.len() {
+        return Err(format!(
+            "invalid executable: e_lfanew offset 0x{e_lfanew:x} out of range"
+        ));
+    }
+    if &bytes[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return Err("invalid executable: missing PE\\0\\0 signature".to_string());
+    }
+    let machine = u16::from_le_bytes([bytes[e_lfanew + 4], bytes[e_lfanew + 5]]);
+    if machine != 0x8664 && machine != 0xAA64 {
+        return Err(format!(
+            "unsupported executable architecture machine=0x{machine:04x}"
+        ));
+    }
+    let opt_magic = u16::from_le_bytes([bytes[e_lfanew + 24], bytes[e_lfanew + 25]]);
+    if opt_magic != 0x020B {
+        return Err(format!(
+            "invalid executable: expected PE32+ magic 0x020B, got 0x{opt_magic:04x}"
+        ));
+    }
+    Ok(())
 }

@@ -850,6 +850,8 @@ pub async fn serve_authenticated_peer(
     let wake_ctrl = capture_wake.clone();
     let yuv444_ctrl = hw_yuv444_state.clone();
     let local_ips_ctrl = local_iface_ips.clone();
+    let audio_stream_muted = Arc::new(AtomicBool::new(false));
+    let audio_muted_ctrl = audio_stream_muted.clone();
     let mut ctrl_rx = session.ctrl_rx;
     let ctrl_task = tokio::spawn(async move {
         let mut abr = AbrController::new(15_000, 30);
@@ -1371,6 +1373,10 @@ pub async fn serve_authenticated_peer(
                             }
                         }
                     }
+                }
+                ControlMessage::SetAudioMuted { muted } => {
+                    audio_muted_ctrl.store(muted, Ordering::Relaxed);
+                    tracing::info!("viewer updated audio stream mute: muted={muted}");
                 }
                 ControlMessage::Disconnect { .. } => break,
                 _ => {}
@@ -3627,7 +3633,10 @@ pub async fn serve_authenticated_peer(
     let audio_handle = if (granted_caps & CAP_AUDIO_STREAM) != 0 {
         let conn_audio = conn.clone();
         let udp_fp_audio = udp_fastpath.clone();
-        Some(aether_audio::spawn_host_audio_sender(stop_flag.clone(), move |dgram| {
+        Some(aether_audio::spawn_host_audio_sender_with_mute(
+            stop_flag.clone(),
+            audio_stream_muted.clone(),
+            move |dgram| {
             if conn_audio.close_reason().is_some() {
                 return false;
             }

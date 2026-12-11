@@ -32,17 +32,26 @@ pub fn spawn_host_audio_sender(
     stop_flag: Arc<AtomicBool>,
     send_dgram: impl Fn(Bytes) -> bool + Send + 'static,
 ) -> JoinHandle<()> {
+    spawn_host_audio_sender_with_mute(stop_flag, Arc::new(AtomicBool::new(false)), send_dgram)
+}
+
+/// Spawns the Host desktop audio capture + Opus encoder thread with dynamic viewer-mute pause
+/// control (`stream_muted == true` drains WASAPI loopback silently without encoding/transmitting).
+pub fn spawn_host_audio_sender_with_mute(
+    stop_flag: Arc<AtomicBool>,
+    stream_muted: Arc<AtomicBool>,
+    send_dgram: impl Fn(Bytes) -> bool + Send + 'static,
+) -> JoinHandle<()> {
     thread::Builder::new()
         .name("aether-audio-host".into())
         .spawn(move || {
             #[cfg(target_os = "windows")]
             {
-                run_host_audio_loop_windows(stop_flag, send_dgram);
+                run_host_audio_loop_windows(stop_flag, stream_muted, send_dgram);
             }
             #[cfg(not(target_os = "windows"))]
             {
-                let _ = stop_flag;
-                let _ = send_dgram;
+                let _ = (stop_flag, stream_muted, send_dgram);
             }
         })
         .expect("spawn aether-audio-host")
@@ -51,6 +60,7 @@ pub fn spawn_host_audio_sender(
 #[cfg(target_os = "windows")]
 fn run_host_audio_loop_windows(
     stop_flag: Arc<AtomicBool>,
+    stream_muted: Arc<AtomicBool>,
     send_dgram: impl Fn(Bytes) -> bool + Send + 'static,
 ) {
     let _com = win_wasapi::ComScope::init_mta();
@@ -96,6 +106,13 @@ fn run_host_audio_loop_windows(
                 pcm_fifo.clear();
                 continue;
             }
+        }
+
+        if stream_muted.load(Ordering::Relaxed) {
+            pcm_fifo.clear();
+            silent_streak = DTX_SILENCE_HOLD_FRAMES.saturating_add(1);
+            thread::sleep(Duration::from_millis(10));
+            continue;
         }
 
         let mut offset = 0usize;
@@ -147,8 +164,12 @@ pub struct ViewerAudioHandle {
 
 impl ViewerAudioHandle {
     pub fn spawn() -> Self {
+        Self::spawn_with_mute(false)
+    }
+
+    pub fn spawn_with_mute(initial_muted: bool) -> Self {
         let jitter = Arc::new(Mutex::new(AudioJitterBuffer::new()));
-        let muted = Arc::new(AtomicBool::new(false));
+        let muted = Arc::new(AtomicBool::new(initial_muted));
         let stop = Arc::new(AtomicBool::new(false));
 
         let jitter_t = jitter.clone();
@@ -244,6 +265,7 @@ fn run_viewer_audio_loop_windows(
 
     let mut player: Option<win_wasapi::AudioPlayer> = None;
     let mut last_open_attempt = Instant::now() - Duration::from_secs(5);
+    let mut applied_mute = muted.load(Ordering::Relaxed);
     let mut pcm_out = vec![0.0f32; AUDIO_FRAME_FLOATS];
     let silence_frame = vec![0.0f32; AUDIO_FRAME_FLOATS];
 
@@ -255,7 +277,11 @@ fn run_viewer_audio_loop_windows(
             }
             last_open_attempt = Instant::now();
             match win_wasapi::AudioPlayer::open() {
-                Ok(p) => player = Some(p),
+                Ok(mut p) => {
+                    applied_mute = muted.load(Ordering::Relaxed);
+                    p.set_muted(applied_mute);
+                    player = Some(p);
+                }
                 Err(err) => {
                     tracing::debug!("WASAPI playback open deferred: {err:#}");
                     continue;
@@ -266,6 +292,16 @@ fn run_viewer_audio_loop_windows(
         let Some(ref mut p) = player else {
             continue;
         };
+
+        let now_muted = muted.load(Ordering::Relaxed);
+        if now_muted != applied_mute {
+            applied_mute = now_muted;
+            p.set_muted(now_muted);
+            jitter
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
 
         let padding = match p.current_padding_frames() {
             Ok(pad) => pad,
@@ -279,14 +315,18 @@ fn run_viewer_audio_loop_windows(
         let target_fill = (AUDIO_FRAME_SAMPLES as u32)
             .min(p.buffer_frames().saturating_sub(AUDIO_FRAME_SAMPLES as u32));
         if padding <= target_fill {
-            let action = if muted.load(Ordering::Relaxed) {
-                JitterAction::Silence
-            } else {
-                jitter
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .pop_next()
-            };
+            if applied_mute {
+                if p.write_silence(AUDIO_FRAME_SAMPLES as u32).is_err() {
+                    player = None;
+                    continue;
+                }
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            let action = jitter
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop_next();
 
             let samples_to_write: &[f32] = match action {
                 JitterAction::Play(pkt) => {
@@ -308,12 +348,35 @@ fn run_viewer_audio_loop_windows(
                 JitterAction::Silence => &silence_frame,
             };
 
-            if p.write_stereo_48k(samples_to_write).is_err() {
+            let write_res = if matches!(action, JitterAction::Silence) {
+                p.write_silence(AUDIO_FRAME_SAMPLES as u32)
+            } else {
+                p.write_stereo_48k(samples_to_write)
+            };
+            if write_res.is_err() {
                 player = None;
                 continue;
             }
         } else {
             thread::sleep(Duration::from_millis(5));
         }
+    }
+}
+
+#[cfg(test)]
+mod viewer_mute_tests {
+    use super::*;
+
+    #[test]
+    fn viewer_audio_handle_respects_initial_mute_and_toggles() {
+        let handle = ViewerAudioHandle::spawn_with_mute(true);
+        assert!(handle.is_muted());
+        assert!(!handle.toggle_muted());
+        assert!(!handle.is_muted());
+        assert!(handle.toggle_muted());
+        assert!(handle.is_muted());
+        handle.set_muted(false);
+        assert!(!handle.is_muted());
+        handle.stop_and_join();
     }
 }

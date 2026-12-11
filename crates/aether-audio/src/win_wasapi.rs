@@ -6,9 +6,10 @@ use anyhow::Context;
 use windows::{
     core::GUID,
     Win32::{
+        Foundation::BOOL,
         Media::Audio::{
             eConsole, eRender, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice,
-            IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
+            IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
             AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
             AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
             WAVEFORMATEXTENSIBLE,
@@ -242,8 +243,10 @@ impl AudioLoopbackCapturer {
 pub struct AudioPlayer {
     client: IAudioClient,
     render: IAudioRenderClient,
+    simple_volume: Option<ISimpleAudioVolume>,
     buffer_frames: u32,
     spec: MixSpec,
+    is_muted: bool,
     resample_buf: Vec<f32>,
 }
 
@@ -301,20 +304,63 @@ impl AudioPlayer {
             let render: IAudioRenderClient = client
                 .GetService()
                 .context("GetService(IAudioRenderClient) failed")?;
+            let simple_volume: Option<ISimpleAudioVolume> = client.GetService().ok();
             client.Start().context("IAudioClient::Start render failed")?;
             tracing::info!(
-                "WASAPI audio playback ready ({} Hz, {} ch, buf={} frames)",
+                "WASAPI audio playback ready ({} Hz, {} ch, buf={} frames, session_vol={})",
                 spec.sample_rate,
                 spec.channels,
-                buffer_frames
+                buffer_frames,
+                simple_volume.is_some()
             );
             Ok(Self {
                 client,
                 render,
+                simple_volume,
                 buffer_frames,
                 spec,
+                is_muted: false,
                 resample_buf: Vec::with_capacity(2048),
             })
+        }
+    }
+
+    /// Applies immediate 0-ms mute via Windows WASAPI `ISimpleAudioVolume` and flushes any
+    /// already-queued ring-buffer samples (`Stop -> Reset -> Start`) when muting.
+    pub fn set_muted(&mut self, muted: bool) {
+        self.is_muted = muted;
+        unsafe {
+            if let Some(ref vol) = self.simple_volume {
+                let _ = vol.SetMute(BOOL::from(muted), std::ptr::null());
+            }
+            if muted {
+                let _ = self.client.Stop();
+                let _ = self.client.Reset();
+                let _ = self.client.Start();
+            }
+        }
+    }
+
+    pub fn write_silence(&self, max_frames: u32) -> anyhow::Result<usize> {
+        if max_frames == 0 {
+            return Ok(0);
+        }
+        unsafe {
+            let padding = self.client.GetCurrentPadding()?;
+            let avail = self.buffer_frames.saturating_sub(padding);
+            let frames_to_write = avail.min(max_frames);
+            if frames_to_write == 0 {
+                return Ok(0);
+            }
+            let ptr = self.render.GetBuffer(frames_to_write)?;
+            if !ptr.is_null() {
+                let block_align = usize::from(self.spec.channels.max(1))
+                    * usize::from((self.spec.bits_per_sample / 8).max(1));
+                std::ptr::write_bytes(ptr, 0, (frames_to_write as usize) * block_align);
+            }
+            self.render
+                .ReleaseBuffer(frames_to_write, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+            Ok(frames_to_write as usize)
         }
     }
 
@@ -327,6 +373,9 @@ impl AudioPlayer {
     }
 
     pub fn write_stereo_48k(&mut self, pcm: &[f32]) -> anyhow::Result<usize> {
+        if self.is_muted {
+            return self.write_silence((pcm.len() / AUDIO_CHANNELS).max(1) as u32);
+        }
         let samples_f32: &[f32] = if self.spec.sample_rate == AUDIO_SAMPLE_RATE
             && usize::from(self.spec.channels) == AUDIO_CHANNELS
         {
@@ -355,20 +404,38 @@ impl AudioPlayer {
                 return Ok(0);
             }
             let ptr = self.render.GetBuffer(frames_to_write)?;
+            let mut release_flags = 0u32;
             if !ptr.is_null() {
                 if self.spec.is_float && self.spec.bits_per_sample == 32 {
-                    let dst =
-                        std::slice::from_raw_parts_mut(ptr as *mut f32, (frames_to_write as usize) * ch);
+                    let dst = std::slice::from_raw_parts_mut(
+                        ptr as *mut f32,
+                        (frames_to_write as usize) * ch,
+                    );
                     dst.copy_from_slice(&samples_f32[..dst.len()]);
                 } else if !self.spec.is_float && self.spec.bits_per_sample == 16 {
-                    let dst =
-                        std::slice::from_raw_parts_mut(ptr as *mut i16, (frames_to_write as usize) * ch);
+                    let dst = std::slice::from_raw_parts_mut(
+                        ptr as *mut i16,
+                        (frames_to_write as usize) * ch,
+                    );
                     for (d, &s) in dst.iter_mut().zip(samples_f32.iter()) {
                         *d = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
                     }
+                } else if !self.spec.is_float && self.spec.bits_per_sample == 32 {
+                    let dst = std::slice::from_raw_parts_mut(
+                        ptr as *mut i32,
+                        (frames_to_write as usize) * ch,
+                    );
+                    for (d, &s) in dst.iter_mut().zip(samples_f32.iter()) {
+                        *d = (s.clamp(-1.0, 1.0) * 2_147_483_647.0) as i32;
+                    }
+                } else {
+                    let block_align =
+                        ch * usize::from((self.spec.bits_per_sample / 8).max(1));
+                    std::ptr::write_bytes(ptr, 0, (frames_to_write as usize) * block_align);
+                    release_flags = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
                 }
             }
-            self.render.ReleaseBuffer(frames_to_write, 0)?;
+            self.render.ReleaseBuffer(frames_to_write, release_flags)?;
         }
         Ok(frames_to_write as usize)
     }

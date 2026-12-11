@@ -912,10 +912,10 @@ fn rasterize_scene(
     };
 
     // ========================================================================
-    // 1. Unified Single-Row Custom Window Titlebar & Control Bar (`y = 0 .. top_bar_h`)
+    // 1. Unified Single-Row Custom Window Titlebar & Control Bar (`y = 0 .. top_bar_h`) — Light UI
     // ========================================================================
     let top_bar_h = top_bar_height_px(s).min(h);
-    blend_rounded_rect(buf, w, h, 0, 0, w, top_bar_h, 0, [11, 17, 30, 255]);
+    blend_rounded_rect(buf, w, h, 0, 0, w, top_bar_h, 0, [248, 250, 252, 255]);
     if top_bar_h >= 2 {
         blend_rounded_rect(
             buf,
@@ -926,7 +926,7 @@ fn rasterize_scene(
             w,
             1,
             0,
-            [30, 41, 59, 255],
+            [203, 213, 225, 255],
         );
     }
     state.hits.push(HitTarget {
@@ -964,7 +964,7 @@ fn rasterize_scene(
         if close_hov {
             [255, 255, 255, 255]
         } else {
-            [203, 213, 225, 240]
+            [51, 65, 85, 245]
         },
     );
     state.hits.push(HitTarget {
@@ -979,12 +979,12 @@ fn rasterize_scene(
     let max_x = close_x.saturating_sub(cap_w);
     let max_hov = rect_hovered(hover, max_x, 0, cap_w, cap_h);
     if max_hov {
-        blend_rounded_rect(buf, w, h, max_x, 0, cap_w, cap_h, 0, [30, 41, 59, 235]);
+        blend_rounded_rect(buf, w, h, max_x, 0, cap_w, cap_h, 0, [226, 232, 240, 255]);
     }
     let max_col = if max_hov {
-        [248, 250, 252, 255]
+        [15, 23, 42, 255]
     } else {
-        [203, 213, 225, 240]
+        [51, 65, 85, 245]
     };
     if state.is_maximized || state.is_fullscreen {
         draw_icon_caption_restore(buf, w, h, max_x as f32 + cap_w as f32 * 0.5, cap_cy, s, max_col);
@@ -1003,7 +1003,7 @@ fn rasterize_scene(
     let min_x = max_x.saturating_sub(cap_w);
     let min_hov = rect_hovered(hover, min_x, 0, cap_w, cap_h);
     if min_hov {
-        blend_rounded_rect(buf, w, h, min_x, 0, cap_w, cap_h, 0, [30, 41, 59, 235]);
+        blend_rounded_rect(buf, w, h, min_x, 0, cap_w, cap_h, 0, [226, 232, 240, 255]);
     }
     draw_icon_caption_minimize(
         buf,
@@ -1013,9 +1013,9 @@ fn rasterize_scene(
         cap_cy,
         s,
         if min_hov {
-            [248, 250, 252, 255]
+            [15, 23, 42, 255]
         } else {
-            [203, 213, 225, 240]
+            [51, 65, 85, 245]
         },
     );
     state.hits.push(HitTarget {
@@ -1037,13 +1037,13 @@ fn rasterize_scene(
         1,
         btn_h.saturating_sub(sc(8, s)),
         0,
-        [51, 65, 85, 195],
+        [203, 213, 225, 255],
     );
 
     // ---- 1b. Right Session Controls (laid out right-to-left before the divider) ----
     let mut rx = div_x.saturating_sub(sc(8, s));
 
-    // (1) Standalone Disconnect Icon Button (crimson power symbol)
+    // (1) Standalone Disconnect Icon Button (exit-doorway `[→` symbol — unmistakable from PC power)
     let disc_x = rx.saturating_sub(icon_btn_w);
     let disc_hov = rect_hovered(hover, disc_x, btn_y, icon_btn_w, btn_h);
     blend_rounded_rect(
@@ -1056,9 +1056,9 @@ fn rasterize_scene(
         btn_h,
         btn_rad,
         if disc_hov {
-            [244, 63, 94, 248]
+            [255, 228, 230, 255]
         } else {
-            [225, 29, 72, 228]
+            [255, 241, 242, 255]
         },
     );
     stroke_rounded_rect(
@@ -1070,16 +1070,24 @@ fn rasterize_scene(
         icon_btn_w,
         btn_h,
         btn_rad,
-        [251, 113, 133, 195],
+        if disc_hov {
+            [251, 113, 133, 255]
+        } else {
+            [253, 164, 175, 255]
+        },
     );
-    draw_icon_power(
+    draw_icon_disconnect_exit(
         buf,
         w,
         h,
         disc_x as f32 + icon_btn_w as f32 * 0.5,
         btn_y as f32 + btn_h as f32 * 0.5,
         s,
-        [255, 255, 255, 255],
+        if disc_hov {
+            [190, 18, 60, 255]
+        } else {
+            [225, 29, 72, 255]
+        },
     );
     state.hits.push(HitTarget {
         x: disc_x,
@@ -1094,11 +1102,11 @@ fn rasterize_scene(
     let file_x = rx.saturating_sub(icon_btn_w);
     let file_hov = rect_hovered(hover, file_x, btn_y, icon_btn_w, btn_h);
     let (file_bg, file_bd, file_fg) = if state.show_files {
-        ([37, 99, 235, 235], [96, 165, 250, 225], [255, 255, 255, 255])
+        ([239, 246, 255, 255], [59, 130, 246, 255], [29, 78, 216, 255])
     } else if file_hov {
-        ([33, 47, 74, 242], [71, 85, 105, 215], [248, 250, 252, 255])
+        ([241, 245, 249, 255], [148, 163, 184, 255], [15, 23, 42, 255])
     } else {
-        ([22, 32, 51, 235], [51, 65, 85, 185], [226, 232, 240, 250])
+        ([255, 255, 255, 255], [203, 213, 225, 255], [51, 65, 85, 250])
     };
     blend_rounded_rect(buf, w, h, file_x, btn_y, icon_btn_w, btn_h, btn_rad, file_bg);
     stroke_rounded_rect(buf, w, h, file_x, btn_y, icon_btn_w, btn_h, btn_rad, file_bd);
@@ -1120,15 +1128,19 @@ fn rasterize_scene(
     });
     rx = file_x.saturating_sub(gap);
 
-    // (3) Standalone Audio Icon Button (speaker + waves / muted slash)
+    // (3) Standalone Audio Icon Button (speaker + waves / muted cross)
     let aud_x = rx.saturating_sub(icon_btn_w);
     let aud_hov = rect_hovered(hover, aud_x, btn_y, icon_btn_w, btn_h);
     let (aud_bg, aud_bd, aud_fg) = if state.audio_muted {
-        ([159, 18, 57, 225], [251, 113, 133, 200], [254, 205, 211, 255])
+        if aud_hov {
+            ([255, 228, 230, 255], [251, 113, 133, 255], [190, 18, 60, 255])
+        } else {
+            ([255, 241, 242, 255], [253, 164, 175, 255], [225, 29, 72, 255])
+        }
     } else if aud_hov {
-        ([33, 47, 74, 242], [71, 85, 105, 215], [248, 250, 252, 255])
+        ([241, 245, 249, 255], [148, 163, 184, 255], [15, 23, 42, 255])
     } else {
-        ([22, 32, 51, 235], [51, 65, 85, 185], [226, 232, 240, 250])
+        ([255, 255, 255, 255], [203, 213, 225, 255], [51, 65, 85, 250])
     };
     blend_rounded_rect(buf, w, h, aud_x, btn_y, icon_btn_w, btn_h, btn_rad, aud_bg);
     stroke_rounded_rect(buf, w, h, aud_x, btn_y, icon_btn_w, btn_h, btn_rad, aud_bd);
@@ -1162,11 +1174,11 @@ fn rasterize_scene(
     let ctrl_open = state.open_popover == Some(OverlayPopover::Control);
     let ctrl_hov = rect_hovered(hover, ctrl_x, btn_y, ctrl_w, btn_h);
     let (ctrl_bg, ctrl_bd, ctrl_fg) = if ctrl_open {
-        ([37, 99, 235, 235], [96, 165, 250, 230], [255, 255, 255, 255])
+        ([239, 246, 255, 255], [59, 130, 246, 255], [29, 78, 216, 255])
     } else if ctrl_hov {
-        ([33, 47, 74, 242], [71, 85, 105, 215], [255, 255, 255, 255])
+        ([241, 245, 249, 255], [148, 163, 184, 255], [15, 23, 42, 255])
     } else {
-        ([22, 32, 51, 235], [51, 65, 85, 185], [241, 245, 249, 255])
+        ([255, 255, 255, 255], [203, 213, 225, 255], [30, 41, 59, 250])
     };
     blend_rounded_rect(buf, w, h, ctrl_x, btn_y, ctrl_w, btn_h, btn_rad, ctrl_bg);
     stroke_rounded_rect(buf, w, h, ctrl_x, btn_y, ctrl_w, btn_h, btn_rad, ctrl_bd);
@@ -1225,14 +1237,14 @@ fn rasterize_scene(
     state.status_pill_x = st_x;
     let st_open = state.open_popover == Some(OverlayPopover::StatusDetails);
     let st_hov = rect_hovered(hover, st_x, btn_y, st_w, btn_h);
-    let (st_bg, st_bd) = if st_open {
-        ([30, 58, 138, 228], [96, 165, 250, 235])
+    let (st_bg, st_bd, st_fg) = if st_open {
+        ([239, 246, 255, 255], [59, 130, 246, 255], [29, 78, 216, 255])
     } else if state.hud_warn {
-        ([69, 26, 3, 220], [245, 158, 11, 200])
+        ([255, 251, 235, 255], [245, 158, 11, 255], [180, 83, 9, 255])
     } else if st_hov {
-        ([30, 44, 68, 242], [71, 85, 105, 215])
+        ([241, 245, 249, 255], [148, 163, 184, 255], [15, 23, 42, 255])
     } else {
-        ([18, 27, 45, 238], [51, 65, 85, 185])
+        ([255, 255, 255, 255], [203, 213, 225, 255], [15, 23, 42, 250])
     };
     blend_rounded_rect(buf, w, h, st_x, btn_y, st_w, btn_h, btn_rad, st_bg);
     stroke_rounded_rect(buf, w, h, st_x, btn_y, st_w, btn_h, btn_rad, st_bd);
@@ -1259,7 +1271,7 @@ fn rasterize_scene(
         &status_txt,
         f_md,
         true,
-        [241, 245, 249, 252],
+        st_fg,
     );
     draw_icon_chevron_down(
         buf,
@@ -1269,7 +1281,7 @@ fn rasterize_scene(
         btn_y as f32 + btn_h as f32 * 0.5,
         s,
         st_open,
-        [148, 163, 184, 240],
+        [100, 116, 139, 245],
     );
     state.hits.push(HitTarget {
         x: st_x,
@@ -1279,7 +1291,7 @@ fn rasterize_scene(
         action: OverlayClick::TogglePopover(OverlayPopover::StatusDetails),
     });
 
-    // ---- 1b. Left Section: Peer Identity + Controlled Screen Tabs ----
+    // ---- 1c. Left Section: Peer Identity + Controlled Screen Tabs ----
     let left_limit = st_x.saturating_sub(sc(10, s));
     let mut lx = sc(10, s);
 
@@ -1294,7 +1306,7 @@ fn rasterize_scene(
             lx as f32 + mon_icon_w as f32 * 0.5,
             btn_y as f32 + btn_h as f32 * 0.5,
             s,
-            [96, 165, 250, 245],
+            [37, 99, 235, 255],
         );
         lx += mon_icon_w + sc(6, s);
         draw_label(
@@ -1308,7 +1320,7 @@ fn rasterize_scene(
             &state.peer_label,
             f_md,
             true,
-            [226, 232, 240, 245],
+            [15, 23, 42, 250],
         );
         lx += max_peer_tw + sc(9, s);
         // Subtle vertical separator between peer identity and screen tabs
@@ -1321,7 +1333,7 @@ fn rasterize_scene(
             1,
             btn_h.saturating_sub(sc(8, s)),
             0,
-            [51, 65, 85, 190],
+            [203, 213, 225, 255],
         );
         lx += sc(9, s);
     }
@@ -1352,10 +1364,17 @@ fn rasterize_scene(
         if lx + tab_w > left_limit {
             break;
         }
+        let tab_hov = rect_hovered(hover, lx, btn_y, tab_w, btn_h);
         let (tab_bg, tab_bd, tab_fg) = if is_cur {
-            ([37, 99, 235, 232], [96, 165, 250, 230], [255, 255, 255, 255])
+            if is_vdd_tab {
+                ([79, 70, 229, 255], [67, 56, 202, 255], [255, 255, 255, 255])
+            } else {
+                ([37, 99, 235, 255], [29, 78, 216, 255], [255, 255, 255, 255])
+            }
+        } else if tab_hov {
+            ([241, 245, 249, 255], [148, 163, 184, 255], [15, 23, 42, 255])
         } else {
-            ([22, 32, 51, 228], [51, 65, 85, 180], [203, 213, 225, 245])
+            ([255, 255, 255, 255], [203, 213, 225, 255], [51, 65, 85, 250])
         };
         blend_rounded_rect(buf, w, h, lx, btn_y, tab_w, btn_h, btn_rad, tab_bg);
         stroke_rounded_rect(buf, w, h, lx, btn_y, tab_w, btn_h, btn_rad, tab_bd);
@@ -1389,9 +1408,9 @@ fn rasterize_scene(
                 btn_y as f32 + btn_h as f32 * 0.5,
                 s,
                 if is_cur {
-                    [219, 234, 254, 245]
+                    [224, 231, 255, 250]
                 } else {
-                    [148, 163, 184, 235]
+                    [100, 116, 139, 245]
                 },
             );
             state.hits.push(HitTarget {
@@ -1410,6 +1429,7 @@ fn rasterize_scene(
         let (aw, ah) = measure_text(te, add_lbl, f_sm, true);
         let add_w = aw + sc(16, s);
         if lx + add_w <= left_limit {
+            let add_hov = rect_hovered(hover, lx, btn_y, add_w, btn_h);
             blend_rounded_rect(
                 buf,
                 w,
@@ -1419,7 +1439,11 @@ fn rasterize_scene(
                 add_w,
                 btn_h,
                 btn_rad,
-                [18, 28, 46, 225],
+                if add_hov {
+                    [237, 233, 254, 255]
+                } else {
+                    [245, 243, 255, 255]
+                },
             );
             stroke_rounded_rect(
                 buf,
@@ -1430,7 +1454,7 @@ fn rasterize_scene(
                 add_w,
                 btn_h,
                 btn_rad,
-                [59, 130, 246, 150],
+                [196, 181, 253, 255],
             );
             draw_label(
                 buf,
@@ -1443,7 +1467,7 @@ fn rasterize_scene(
                 add_lbl,
                 f_sm,
                 true,
-                [147, 197, 253, 250],
+                [109, 40, 217, 255],
             );
             state.hits.push(HitTarget {
                 x: lx,
@@ -1456,7 +1480,7 @@ fn rasterize_scene(
     }
 
     // ========================================================================
-    // 2. Short-Lived Action Toast (100% Click-Through, Only Shown on Events)
+    // 2. Short-Lived Action Toast (100% Click-Through, Clean Light Pill)
     // ========================================================================
     let show_toast = !state.confirm_disconnect_open
         && match state.open_popover {
@@ -1480,9 +1504,9 @@ fn rasterize_scene(
                 let ty = top_bar_h + sc(8, s);
                 let is_alert = note.starts_with("告警:") || state.hud_warn;
                 let (bg, bd, fg) = if is_alert {
-                    ([120, 53, 15, 220], [245, 158, 11, 210], [254, 243, 199, 255])
+                    ([255, 251, 235, 250], [245, 158, 11, 245], [180, 83, 9, 255])
                 } else {
-                    ([15, 23, 42, 200], [59, 130, 246, 150], [226, 232, 240, 248])
+                    ([255, 255, 255, 250], [147, 197, 253, 255], [15, 23, 42, 250])
                 };
                 blend_rounded_rect(buf, w, h, tx, ty, box_w, box_h, sc(8, s), bg);
                 stroke_rounded_rect(buf, w, h, tx, ty, box_w, box_h, sc(8, s), bd);
@@ -1519,7 +1543,7 @@ fn rasterize_scene(
     }
 
     // ========================================================================
-    // 4. Reconnect / Network Status Banner (Bottom-Center)
+    // 4. Reconnect / Network Status Banner (Bottom-Center, Clean Light Amber)
     // ========================================================================
     if let Some(ref banner) = state.reconnect_banner {
         let bw = (w.saturating_sub(sc(40, s))).min(sc(640, s));
@@ -1527,8 +1551,8 @@ fn rasterize_scene(
         let bx = w.saturating_sub(bw) / 2;
         let by = h.saturating_sub(bh + sc(22, s));
         let rad = sc(10, s);
-        blend_rounded_rect(buf, w, h, bx, by, bw, bh, rad, [146, 64, 14, 236]);
-        stroke_rounded_rect(buf, w, h, bx, by, bw, bh, rad, [251, 191, 36, 220]);
+        blend_rounded_rect(buf, w, h, bx, by, bw, bh, rad, [255, 251, 235, 252]);
+        stroke_rounded_rect(buf, w, h, bx, by, bw, bh, rad, [245, 158, 11, 245]);
         let (_, th) = measure_text(te, banner, f_md, true);
         draw_label(
             buf,
@@ -1541,7 +1565,7 @@ fn rasterize_scene(
             banner,
             f_md,
             true,
-            [255, 255, 255, 255],
+            [180, 83, 9, 255],
         );
     }
 
@@ -1579,15 +1603,10 @@ fn draw_choice_btn(
     action: OverlayClick,
 ) {
     let rad = sc(7, s);
-    let bg = if active {
-        [37, 99, 235, 235]
+    let (bg, border, fg) = if active {
+        ([37, 99, 235, 255], [29, 78, 216, 255], [255, 255, 255, 255])
     } else {
-        [24, 34, 53, 215]
-    };
-    let border = if active {
-        [96, 165, 250, 225]
-    } else {
-        [51, 65, 85, 185]
+        ([248, 250, 252, 255], [203, 213, 225, 255], [30, 41, 59, 250])
     };
     blend_rounded_rect(buf, w, h, x, y, bw, bh, rad, bg);
     stroke_rounded_rect(buf, w, h, x, y, bw, bh, rad, border);
@@ -1605,7 +1624,7 @@ fn draw_choice_btn(
         label,
         font_px,
         active,
-        [248, 250, 252, 255],
+        fg,
     );
     hits.push(HitTarget {
         x,
@@ -1658,8 +1677,8 @@ fn draw_status_details_popover(
         .max(sc(8, s));
     let rad = sc(12, s);
 
-    blend_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [13, 20, 36, 245]);
-    stroke_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [71, 85, 105, 195]);
+    blend_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [255, 255, 255, 253]);
+    stroke_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [203, 213, 225, 255]);
     state.hits.push(HitTarget {
         x: px,
         y: pop_y,
@@ -1684,16 +1703,16 @@ fn draw_status_details_popover(
         "连接状态详情",
         f_lg,
         true,
-        [248, 250, 252, 255],
+        [15, 23, 42, 255],
     );
     let (badge_txt, badge_bg, badge_fg) = if d.signal_level <= 1 {
-        ("连接波动", [136, 19, 55, 220], [253, 164, 175, 255])
+        ("连接波动", [255, 228, 230, 255], [190, 18, 60, 255])
     } else if d.signal_level == 2 || state.hud_warn {
-        ("网络一般", [120, 53, 15, 220], [252, 211, 77, 255])
+        ("网络一般", [254, 243, 199, 255], [180, 83, 9, 255])
     } else if d.signal_level == 3 {
-        ("连接良好", [6, 78, 59, 220], [110, 231, 183, 255])
+        ("连接良好", [220, 252, 231, 255], [21, 128, 61, 255])
     } else {
-        ("极速稳定", [6, 78, 59, 235], [52, 211, 153, 255])
+        ("极速稳定", [209, 250, 229, 255], [4, 120, 87, 255])
     };
     let (btw, bth) = measure_text(te, badge_txt, f_sm, true);
     let bw = btw + sc(14, s);
@@ -1714,7 +1733,7 @@ fn draw_status_details_popover(
         badge_fg,
     );
     cy += sc(25, s);
-    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, [30, 41, 59, 235]);
+    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, [226, 232, 240, 255]);
     cy += sc(7, s);
 
     let key_w = sc(78, s);
@@ -1732,7 +1751,7 @@ fn draw_status_details_popover(
                 pw.saturating_sub(sc(16, s)),
                 row_h,
                 sc(5, s),
-                [20, 30, 50, 125],
+                [248, 250, 252, 255],
             );
         }
         let (_, kh) = measure_text(te, k, f_sm, false);
@@ -1748,14 +1767,14 @@ fn draw_status_details_popover(
             k,
             f_sm,
             false,
-            [148, 163, 184, 240],
+            [100, 116, 139, 250],
         );
         let v_col = if i == 0 || i == 1 || i == 2 {
-            [241, 245, 249, 255]
+            [15, 23, 42, 255]
         } else if i == 5 {
-            [147, 197, 253, 255]
+            [37, 99, 235, 255]
         } else {
-            [226, 232, 240, 248]
+            [51, 65, 85, 250]
         };
         draw_label(
             buf,
@@ -1785,7 +1804,7 @@ fn draw_status_details_popover(
                 inner_w,
                 sc(20, s),
                 sc(5, s),
-                [30, 41, 59, 190],
+                [239, 246, 255, 255],
             );
             let (_, nh) = measure_text(te, note, f_sm, false);
             draw_label(
@@ -1799,7 +1818,7 @@ fn draw_status_details_popover(
                 note,
                 f_sm,
                 false,
-                [147, 197, 253, 250],
+                [29, 78, 216, 255],
             );
         }
     }
@@ -1835,8 +1854,8 @@ fn draw_control_popover(
         w.saturating_sub(pw + sc(8, s)).max(sc(8, s))
     };
     let rad = sc(12, s);
-    blend_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [13, 20, 36, 246]);
-    stroke_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [71, 85, 105, 195]);
+    blend_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [255, 255, 255, 253]);
+    stroke_rounded_rect(buf, w, h, px, pop_y, pw, ph, rad, [203, 213, 225, 255]);
     state.hits.push(HitTarget {
         x: px,
         y: pop_y,
@@ -1861,7 +1880,7 @@ fn draw_control_popover(
         "远程控制设置",
         f_lg,
         true,
-        [248, 250, 252, 255],
+        [15, 23, 42, 255],
     );
     cy += sc(22, s);
 
@@ -1877,7 +1896,7 @@ fn draw_control_popover(
         "画质策略",
         f_sm,
         false,
-        [148, 163, 184, 240],
+        [100, 116, 139, 250],
     );
     cy += sc(16, s);
     let sw = (inner_w.saturating_sub(gap * 2)) / 3;
@@ -1890,8 +1909,8 @@ fn draw_control_popover(
         let bx = px + pad + (idx as u32) * (sw + gap);
         if mode == 2 && !state.yuv444_supported {
             let rad = sc(7, s);
-            blend_rounded_rect(buf, w, h, bx, cy, sw, bh, rad, [17, 24, 39, 165]);
-            stroke_rounded_rect(buf, w, h, bx, cy, sw, bh, rad, [51, 65, 85, 110]);
+            blend_rounded_rect(buf, w, h, bx, cy, sw, bh, rad, [241, 245, 249, 255]);
+            stroke_rounded_rect(buf, w, h, bx, cy, sw, bh, rad, [226, 232, 240, 255]);
             let dis_lbl = "4:4:4(不支持)";
             let (tw, th) = measure_text(te, dis_lbl, f_sm, false);
             let tx = bx + sw.saturating_sub(tw) / 2;
@@ -1907,7 +1926,7 @@ fn draw_control_popover(
                 dis_lbl,
                 f_sm,
                 false,
-                [100, 116, 139, 195],
+                [148, 163, 184, 245],
             );
             state.hits.push(HitTarget {
                 x: bx,
@@ -1949,7 +1968,7 @@ fn draw_control_popover(
         "编码分辨率上限 (Ctrl+Alt+R)",
         f_sm,
         false,
-        [148, 163, 184, 240],
+        [100, 116, 139, 250],
     );
     cy += sc(16, s);
     let res_items = [
@@ -1996,7 +2015,7 @@ fn draw_control_popover(
         "画面缩放与全屏 (Ctrl+Alt+S / Ctrl+Alt+F)",
         f_sm,
         false,
-        [148, 163, 184, 240],
+        [100, 116, 139, 250],
     );
     cy += sc(16, s);
     let fs_lbl = if state.is_fullscreen { "退出全屏" } else { "全屏" };
@@ -2058,7 +2077,7 @@ fn draw_control_popover(
         "最高帧率",
         f_sm,
         false,
-        [148, 163, 184, 240],
+        [100, 116, 139, 250],
     );
     let fw = sc(54, s);
     let fps_opts = [(0u8, "Auto"), (30, "30fps"), (60, "60fps"), (120, "120fps")];
@@ -2097,7 +2116,7 @@ fn draw_control_popover(
             "虚拟屏超分",
             f_sm,
             false,
-            [148, 163, 184, 240],
+            [100, 116, 139, 250],
         );
         let vbw = sc(54, s);
         let res_opts = [
@@ -2154,7 +2173,7 @@ fn draw_control_popover(
             "虚拟屏 DPI",
             f_sm,
             false,
-            [148, 163, 184, 240],
+            [100, 116, 139, 250],
         );
         let dpi_opts = [100u16, 150, 200, 250];
         let mut dx = px + pad + inner_w.saturating_sub(vbw * 4 + sc(5, s) * 3);
@@ -2191,7 +2210,7 @@ fn draw_control_popover(
             "MttVDD 虚拟第二屏 (Ctrl+Alt+V)",
             f_sm,
             false,
-            [148, 163, 184, 240],
+            [100, 116, 139, 250],
         );
         let on_w = sc(106, s);
         draw_choice_btn(
@@ -2214,7 +2233,7 @@ fn draw_control_popover(
     }
 
     // Divider
-    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, [30, 41, 59, 235]);
+    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, [226, 232, 240, 255]);
     cy += sc(8, s);
 
     // 6. System shortcuts + input control toggles
@@ -2229,7 +2248,7 @@ fn draw_control_popover(
         "系统快捷键与输入控制",
         f_sm,
         false,
-        [148, 163, 184, 240],
+        [100, 116, 139, 250],
     );
     cy += sc(16, s);
 
@@ -2320,8 +2339,8 @@ fn draw_disconnect_modal(
     f_lg: u16,
     state: &mut OverlayState,
 ) {
-    // Full-surface dimmed backdrop that blocks all clicks to video or top bar while open
-    blend_rounded_rect(buf, w, h, 0, 0, w, h, 0, [2, 6, 23, 172]);
+    // Subtle light-frosted scrim that blocks clicks to video or top bar while open
+    blend_rounded_rect(buf, w, h, 0, 0, w, h, 0, [15, 23, 42, 72]);
     state.hits.push(HitTarget {
         x: 0,
         y: 0,
@@ -2336,13 +2355,13 @@ fn draw_disconnect_modal(
     let my = h.saturating_sub(mh) / 2;
     let rad = sc(14, s);
 
-    blend_rounded_rect(buf, w, h, mx, my, mw, mh, rad, [15, 23, 42, 250]);
-    stroke_rounded_rect(buf, w, h, mx, my, mw, mh, rad, [71, 85, 105, 220]);
+    blend_rounded_rect(buf, w, h, mx, my, mw, mh, rad, [255, 255, 255, 255]);
+    stroke_rounded_rect(buf, w, h, mx, my, mw, mh, rad, [203, 213, 225, 255]);
 
     let pad = sc(20, s);
     let inner_w = mw.saturating_sub(pad * 2);
 
-    // Accent power badge + title
+    // Accent exit-doorway badge + title
     let badge_sz = sc(28, s);
     blend_rounded_rect(
         buf,
@@ -2353,16 +2372,27 @@ fn draw_disconnect_modal(
         badge_sz,
         badge_sz,
         sc(8, s),
-        [159, 18, 57, 215],
+        [255, 241, 242, 255],
     );
-    draw_icon_power(
+    stroke_rounded_rect(
+        buf,
+        w,
+        h,
+        mx + pad,
+        my + sc(18, s),
+        badge_sz,
+        badge_sz,
+        sc(8, s),
+        [253, 164, 175, 255],
+    );
+    draw_icon_disconnect_exit(
         buf,
         w,
         h,
         (mx + pad) as f32 + badge_sz as f32 * 0.5,
         (my + sc(18, s)) as f32 + badge_sz as f32 * 0.5,
         s,
-        [254, 205, 211, 255],
+        [225, 29, 72, 255],
     );
 
     let title = "确认断开远程连接？";
@@ -2378,7 +2408,7 @@ fn draw_disconnect_modal(
         title,
         f_lg,
         true,
-        [248, 250, 252, 255],
+        [15, 23, 42, 255],
     );
 
     draw_label(
@@ -2392,7 +2422,7 @@ fn draw_disconnect_modal(
         "断开后将立即结束本次远控会话，双方自动关闭远控窗口。",
         f_md,
         false,
-        [148, 163, 184, 245],
+        [71, 85, 105, 250],
     );
     draw_label(
         buf,
@@ -2405,7 +2435,7 @@ fn draw_disconnect_modal(
         "按 Esc 取消，按 Enter 确认断开",
         f_sm,
         false,
-        [100, 116, 139, 230],
+        [100, 116, 139, 245],
     );
 
     let btn_w = sc(96, s);
@@ -2416,8 +2446,8 @@ fn draw_disconnect_modal(
     let btn_rad = sc(8, s);
 
     // [取消]
-    blend_rounded_rect(buf, w, h, cancel_x, btn_y, btn_w, btn_h, btn_rad, [30, 41, 59, 235]);
-    stroke_rounded_rect(buf, w, h, cancel_x, btn_y, btn_w, btn_h, btn_rad, [71, 85, 105, 210]);
+    blend_rounded_rect(buf, w, h, cancel_x, btn_y, btn_w, btn_h, btn_rad, [241, 245, 249, 255]);
+    stroke_rounded_rect(buf, w, h, cancel_x, btn_y, btn_w, btn_h, btn_rad, [203, 213, 225, 255]);
     let (ctw, cth) = measure_text(te, "取消", f_md, false);
     draw_label(
         buf,
@@ -2430,7 +2460,7 @@ fn draw_disconnect_modal(
         "取消",
         f_md,
         false,
-        [226, 232, 240, 255],
+        [30, 41, 59, 255],
     );
     state.hits.push(HitTarget {
         x: cancel_x,
@@ -2450,7 +2480,7 @@ fn draw_disconnect_modal(
         btn_w,
         btn_h,
         btn_rad,
-        [225, 29, 72, 242],
+        [225, 29, 72, 255],
     );
     stroke_rounded_rect(
         buf,
@@ -2461,7 +2491,7 @@ fn draw_disconnect_modal(
         btn_w,
         btn_h,
         btn_rad,
-        [251, 113, 133, 215],
+        [190, 18, 60, 255],
     );
     let (okw, okh) = measure_text(te, "确认断开", f_md, true);
     draw_label(
@@ -2506,8 +2536,8 @@ fn draw_files_drawer(
     let px = w.saturating_sub(pw + sc(8, s));
     let rad = sc(12, s);
 
-    blend_rounded_rect(buf, w, h, px, py, pw, ph, rad, [13, 20, 36, 245]);
-    stroke_rounded_rect(buf, w, h, px, py, pw, ph, rad, [71, 85, 105, 195]);
+    blend_rounded_rect(buf, w, h, px, py, pw, ph, rad, [255, 255, 255, 253]);
+    stroke_rounded_rect(buf, w, h, px, py, pw, ph, rad, [203, 213, 225, 255]);
     state.hits.push(HitTarget {
         x: px,
         y: py,
@@ -2528,7 +2558,7 @@ fn draw_files_drawer(
         "远程文件快传",
         f_lg,
         true,
-        [248, 250, 252, 255],
+        [15, 23, 42, 255],
     );
 
     let nav_btns = [
@@ -2575,7 +2605,18 @@ fn draw_files_drawer(
         pw - pad * 2,
         sc(24, s),
         sc(6, s),
-        [9, 14, 24, 210],
+        [241, 245, 249, 255],
+    );
+    stroke_rounded_rect(
+        buf,
+        w,
+        h,
+        px + pad,
+        bar_y,
+        pw - pad * 2,
+        sc(24, s),
+        sc(6, s),
+        [203, 213, 225, 255],
     );
     draw_label(
         buf,
@@ -2588,7 +2629,7 @@ fn draw_files_drawer(
         &cwd_label,
         f_sm,
         false,
-        [148, 163, 184, 245],
+        [51, 65, 85, 250],
     );
 
     let mut row_y = bar_y + sc(30, s);
@@ -2604,7 +2645,7 @@ fn draw_files_drawer(
             err,
             f_sm,
             false,
-            [248, 113, 113, 255],
+            [220, 38, 38, 255],
         );
         row_y += sc(20, s);
     }
@@ -2617,10 +2658,10 @@ fn draw_files_drawer(
         if row_y + row_h > max_y {
             break;
         }
-        let bg = if entry.is_dir {
-            [30, 41, 59, 175]
+        let (bg, bd) = if entry.is_dir {
+            ([239, 246, 255, 255], [191, 219, 254, 255])
         } else {
-            [22, 30, 44, 155]
+            ([248, 250, 252, 255], [226, 232, 240, 255])
         };
         blend_rounded_rect(
             buf,
@@ -2633,11 +2674,22 @@ fn draw_files_drawer(
             sc(7, s),
             bg,
         );
+        stroke_rounded_rect(
+            buf,
+            w,
+            h,
+            px + pad,
+            row_y,
+            pw - pad * 2,
+            row_h,
+            sc(7, s),
+            bd,
+        );
         let prefix = if entry.is_dir { "[目录] " } else { "[下载] " };
         let color = if entry.is_dir {
-            [147, 197, 253, 255]
+            [29, 78, 216, 255]
         } else {
-            [226, 232, 240, 255]
+            [30, 41, 59, 255]
         };
         let size_str = if entry.is_dir {
             String::new()
@@ -2681,9 +2733,9 @@ fn draw_files_drawer(
         .as_deref()
         .unwrap_or("拖拽本地文件到窗口即可极速发送至被控端 (BLAKE3 校验)");
     let foot_col = if state.file_status.is_some() {
-        [52, 211, 153, 255]
+        [5, 150, 105, 255]
     } else {
-        [148, 163, 184, 230]
+        [100, 116, 139, 245]
     };
     draw_label(
         buf,
@@ -2928,7 +2980,7 @@ fn draw_icon_signal_bars(
     let bar_w = sc(2, s).max(2);
     let bar_gap = sc(2, s).max(1);
     let heights = [sc(4, s), sc(7, s), sc(10, s), max_h];
-    let dim_col = [71, 85, 105, 165];
+    let dim_col = [203, 213, 225, 230];
     for (i, &bh) in heights.iter().enumerate() {
         let bx = x + (i as u32) * (bar_w + bar_gap);
         let by = y + max_h.saturating_sub(bh);
@@ -3047,35 +3099,33 @@ fn draw_icon_folder(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c:
     stroke_rounded_rect(buf, w, h, fx, fy, fw, fh, sc(2, s), c);
 }
 
+/// Crisp anti-aliased Leave / Exit Session doorway-and-arrow icon (`[→`), replacing the legacy
+/// power/shutdown circle symbol so users never mistake disconnect for remote PC shutdown.
 #[inline(never)]
-fn draw_icon_power(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c: [u8; 4]) {
-    let rad = 5.0 * s;
+fn draw_icon_disconnect_exit(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    c: [u8; 4],
+) {
     let t = (0.85 * s).max(0.8);
-    let ring_cy = cy + 0.8 * s;
-    let min_x = (cx - rad - t - 1.5).floor().max(0.0) as u32;
-    let max_x = ((cx + rad + t + 1.5).ceil().max(0.0) as u32).min(w.saturating_sub(1));
-    let min_y = (ring_cy - rad - t - 1.5).floor().max(0.0) as u32;
-    let max_y = ((ring_cy + rad + t + 1.5).ceil().max(0.0) as u32).min(h.saturating_sub(1));
-    for py in min_y..=max_y {
-        let dy = (py as f32 + 0.5) - ring_cy;
-        let row = (py * w) as usize;
-        for px in min_x..=max_x {
-            let dx = (px as f32 + 0.5) - cx;
-            // Open gap at top of power circle around vertical stem
-            if dy < 0.0 && dx.abs() < 2.2 * s {
-                continue;
-            }
-            let dist = ((dx * dx + dy * dy).sqrt() - rad).abs();
-            let cov = (t + 0.45 - dist).clamp(0.0, 1.0);
-            if cov > 0.02 {
-                let idx = (row + px as usize) * 4;
-                let sa = ((c[3] as f32) * cov).round() as u8;
-                blend_pixel(&mut buf[idx..idx + 4], [c[0], c[1], c[2], sa]);
-            }
-        }
-    }
-    // Top vertical stem
-    draw_segment_aa(buf, w, h, cx, cy - 5.6 * s, cx, cy - 0.6 * s, t, c);
+    // Left open doorway bracket `[`
+    let xl = cx - 5.2 * s;
+    let xr = cx - 0.5 * s;
+    let yt = cy - 4.9 * s;
+    let yb = cy + 4.9 * s;
+    draw_segment_aa(buf, w, h, xl, yt, xr, yt, t, c);
+    draw_segment_aa(buf, w, h, xl, yt, xl, yb, t, c);
+    draw_segment_aa(buf, w, h, xl, yb, xr, yb, t, c);
+    // Outward right-pointing exit arrow `→`
+    let ax0 = cx - 1.6 * s;
+    let ax1 = cx + 5.2 * s;
+    draw_segment_aa(buf, w, h, ax0, cy, ax1, cy, t, c);
+    draw_segment_aa(buf, w, h, cx + 2.1 * s, cy - 2.9 * s, ax1, cy, t, c);
+    draw_segment_aa(buf, w, h, cx + 2.1 * s, cy + 2.9 * s, ax1, cy, t, c);
 }
 
 #[inline(never)]
