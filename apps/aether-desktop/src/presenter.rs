@@ -755,6 +755,7 @@ pub async fn serve_authenticated_peer(
         while let Some(item) = clip_out_rx.recv().await {
             match item {
                 ClipboardItem::Text(text) => {
+                    tracing::info!("host->viewer syncing clipboard text ({} bytes)", text.len());
                     let _ = active_gen.fetch_add(1, Ordering::Relaxed);
                     // Let any superseded transfer observe `active_gen != my_gen` and send `tx.reset(2)`
                     // cleanly rather than calling `prev.abort()` (which drops `SendStream` and sends a truncated `FIN`).
@@ -778,6 +779,10 @@ pub async fn serve_authenticated_peer(
                     if !clip_media_allowed {
                         continue;
                     }
+                    tracing::info!(
+                        "host->viewer syncing clipboard image ({width}x{height}, {} bytes)",
+                        png_bytes.len()
+                    );
                     let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     let _ = active_transfer.take();
                     let conn_img = conn_clip.clone();
@@ -796,6 +801,10 @@ pub async fn serve_authenticated_peer(
                     if !clip_files_allowed {
                         continue;
                     }
+                    tracing::info!(
+                        "host->viewer syncing clipboard files ({} top-level item(s))",
+                        paths.len()
+                    );
                     let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     let _ = active_transfer.take();
                     let conn_f = conn_clip.clone();
@@ -1724,8 +1733,10 @@ pub async fn serve_authenticated_peer(
                     if let Some(ref cb) = clipboard_for_input {
                         let cb_recheck = cb.clone();
                         rt_input.spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(45)).await;
-                            cb_recheck.recheck_now();
+                            for delay_ms in [45u64, 135u64] {
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                cb_recheck.recheck_now();
+                            }
                         });
                     }
                 }

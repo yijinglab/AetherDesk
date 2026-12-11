@@ -639,7 +639,9 @@ impl ClipboardBridge {
 
                 let mut last_fp: Option<ClipboardFingerprint> = None;
                 let mut last_seq: Option<u32> = None;
-                let mut shield = RecentClipboardShield::default();
+                let mut unsent_baseline = false;
+                let mut last_local_emit_at: Option<Instant> = None;
+                let mut remote_shield = RecentClipboardShield::default();
 
                 match engine.snapshot(
                     allow_files,
@@ -648,20 +650,19 @@ impl ClipboardBridge {
                     true,
                 ) {
                     WinClipboardRead::Captured(fp, maybe_item) => {
-                        if matches!(
-                            fp,
-                            ClipboardFingerprint::Files(_) | ClipboardFingerprint::Image(_)
-                        ) {
-                            shield.record(fp.clone());
-                        }
                         last_fp = Some(fp);
                         last_seq = clipboard_sequence_number();
                         if push_initial_clipboard {
                             if let Some(item) = maybe_item.and_then(filter_initial_connect_item) {
+                                last_local_emit_at = Some(Instant::now());
                                 if !on_local_change(item) {
                                     return;
                                 }
+                            } else {
+                                unsent_baseline = true;
                             }
+                        } else {
+                            unsent_baseline = true;
                         }
                     }
                     WinClipboardRead::Empty => {
@@ -687,8 +688,9 @@ impl ClipboardBridge {
                             );
                             match engine.set_text(&remote_text) {
                                 Ok(()) => {
-                                    shield.record(fp.clone());
+                                    remote_shield.record(fp.clone());
                                     last_fp = Some(fp);
+                                    unsent_baseline = false;
                                     last_seq = clipboard_sequence_number();
                                     let _ = engine.take_clipboard_update_event();
                                     last_snapshot_at = Instant::now();
@@ -714,8 +716,9 @@ impl ClipboardBridge {
                                             tracing::info!(
                                                 "applied remote clipboard image ({w}x{h}, PNG+CF_DIBV5+CF_DIB)"
                                             );
-                                            shield.record(fp.clone());
+                                            remote_shield.record(fp.clone());
                                             last_fp = Some(fp);
+                                            unsent_baseline = false;
                                             last_seq = clipboard_sequence_number();
                                             let _ = engine.take_clipboard_update_event();
                                             last_snapshot_at = Instant::now();
@@ -749,8 +752,9 @@ impl ClipboardBridge {
                                             "applied remote clipboard CF_HDROP ({} item(s))",
                                             valid.len()
                                         );
-                                        shield.record(fp.clone());
+                                        remote_shield.record(fp.clone());
                                         last_fp = Some(fp);
+                                        unsent_baseline = false;
                                         last_seq = clipboard_sequence_number();
                                         let _ = engine.take_clipboard_update_event();
                                         last_snapshot_at = Instant::now();
@@ -775,13 +779,13 @@ impl ClipboardBridge {
                     let desktop_rebound = engine.ensure_on_active_input_desktop();
                     let wm_updated = engine.take_clipboard_update_event();
                     let seq = clipboard_sequence_number();
+                    let seq_advanced = (seq.is_some() && seq != last_seq) || wm_updated;
                     let periodic_due = last_snapshot_at.elapsed() >= Duration::from_millis(750);
                     if !force_recheck
                         && !desktop_rebound
-                        && !wm_updated
+                        && !seq_advanced
                         && !periodic_due
                         && seq.is_some()
-                        && seq == last_seq
                     {
                         continue;
                     }
@@ -804,28 +808,32 @@ impl ClipboardBridge {
                         WinClipboardRead::Empty => {
                             last_seq = seq;
                             last_fp = None;
+                            unsent_baseline = false;
                         }
                         WinClipboardRead::Captured(fp, maybe_item) => {
                             last_seq = seq;
-                            if last_fp.as_ref() == Some(&fp) {
-                                continue;
-                            }
-                            if matches!(
-                                fp,
-                                ClipboardFingerprint::Files(_) | ClipboardFingerprint::Image(_)
-                            ) && shield.contains(&fp)
-                            {
+                            if remote_shield.contains(&fp) {
                                 last_fp = Some(fp);
+                                unsent_baseline = false;
                                 continue;
                             }
-                            shield.clear();
-                            if matches!(
-                                fp,
-                                ClipboardFingerprint::Files(_) | ClipboardFingerprint::Image(_)
-                            ) {
-                                shield.record(fp.clone());
+                            if last_fp.as_ref() == Some(&fp) {
+                                // Allow explicit user re-copies (`seq_advanced`) of pre-session
+                                // baseline items or items copied >= 650ms ago while deduplicating
+                                // multi-format double-commits from Chrome/Explorer/WeChat.
+                                let allow_recopy = seq_advanced
+                                    && (unsent_baseline
+                                        || last_local_emit_at.is_some_and(|t| {
+                                            t.elapsed() >= Duration::from_millis(650)
+                                        }));
+                                if !allow_recopy {
+                                    continue;
+                                }
                             }
+                            remote_shield.clear();
+                            unsent_baseline = false;
                             last_fp = Some(fp);
+                            last_local_emit_at = Some(Instant::now());
                             if let Some(item) = maybe_item {
                                 if !on_local_change(item) {
                                     break;
@@ -873,15 +881,7 @@ impl ClipboardBridge {
                 );
                 let mut last_fp: Option<ClipboardFingerprint> =
                     initial.as_ref().map(|(fp, _)| fp.clone());
-                let mut shield = RecentClipboardShield::default();
-                if let Some(ref fp) = last_fp {
-                    if matches!(
-                        fp,
-                        ClipboardFingerprint::Files(_) | ClipboardFingerprint::Image(_)
-                    ) {
-                        shield.record(fp.clone());
-                    }
-                }
+                let mut remote_shield = RecentClipboardShield::default();
                 if push_initial_clipboard {
                     if let Some((_, Some(item))) = initial {
                         if let Some(filtered) = filter_initial_connect_item(item) {
@@ -899,7 +899,7 @@ impl ClipboardBridge {
                                 *blake3::hash(remote_text.as_bytes()).as_bytes(),
                             );
                             if clipboard.set_text(remote_text).is_ok() {
-                                shield.record(fp.clone());
+                                remote_shield.record(fp.clone());
                                 last_fp = Some(fp);
                             }
                             if let Some(ack) = done {
@@ -915,7 +915,7 @@ impl ClipboardBridge {
                                     bytes: Cow::Owned(rgba),
                                 };
                                 if clipboard.set_image(img).is_ok() {
-                                    shield.record(fp.clone());
+                                    remote_shield.record(fp.clone());
                                     last_fp = Some(fp);
                                 }
                             }
@@ -929,7 +929,7 @@ impl ClipboardBridge {
                             if !valid.is_empty() {
                                 let fp = ClipboardFingerprint::Files(files_fingerprint(&valid));
                                 if clipboard.set().file_list(&valid).is_ok() {
-                                    shield.record(fp.clone());
+                                    remote_shield.record(fp.clone());
                                     last_fp = Some(fp);
                                 }
                             }
@@ -948,24 +948,14 @@ impl ClipboardBridge {
                                 last_fp = None;
                                 continue;
                             };
-                            if last_fp.as_ref() == Some(&fp) {
-                                continue;
-                            }
-                            if matches!(
-                                fp,
-                                ClipboardFingerprint::Files(_) | ClipboardFingerprint::Image(_)
-                            ) && shield.contains(&fp)
-                            {
+                            if remote_shield.contains(&fp) {
                                 last_fp = Some(fp);
                                 continue;
                             }
-                            shield.clear();
-                            if matches!(
-                                fp,
-                                ClipboardFingerprint::Files(_) | ClipboardFingerprint::Image(_)
-                            ) {
-                                shield.record(fp.clone());
+                            if last_fp.as_ref() == Some(&fp) {
+                                continue;
                             }
+                            remote_shield.clear();
                             last_fp = Some(fp);
                             if let Some(item) = maybe_item {
                                 if !on_local_change(item) {
@@ -1198,5 +1188,20 @@ mod tests {
             Instant::now() - (RECENT_FINGERPRINT_TTL + Duration::from_millis(50)),
         ));
         assert!(!shield.contains(&fp_a));
+    }
+
+    #[test]
+    fn test_recent_clipboard_shield_covers_text_image_and_files() {
+        let mut shield = RecentClipboardShield::default();
+        let fp_txt = ClipboardFingerprint::Text([0x11; 32]);
+        let fp_img = ClipboardFingerprint::Image([0x22; 32]);
+        let fp_file = ClipboardFingerprint::Files([0x33; 32]);
+
+        shield.record(fp_txt.clone());
+        shield.record(fp_img.clone());
+        shield.record(fp_file.clone());
+        assert!(shield.contains(&fp_txt));
+        assert!(shield.contains(&fp_img));
+        assert!(shield.contains(&fp_file));
     }
 }

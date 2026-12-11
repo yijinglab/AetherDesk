@@ -29,12 +29,10 @@ use aether_proto::{
     MAX_CLIPBOARD_IMAGE_PIXELS, MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_CLIPBOARD_TEXT_BYTES,
 };
 use std::{
+    cell::Cell,
     ffi::c_void,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Once,
-    },
+    sync::Once,
     thread,
     time::{Duration, Instant},
 };
@@ -78,8 +76,11 @@ use windows::{
 const OPEN_CLIPBOARD_ATTEMPTS: usize = 10;
 const OPEN_CLIPBOARD_BACKOFF: Duration = Duration::from_millis(10);
 const DESKTOP_REBIND_CHECK_INTERVAL: Duration = Duration::from_millis(350);
+const WIN32_HRESULT_ACCESS_DENIED: u32 = 0x8007_0005;
 
-static WM_CLIPBOARD_UPDATED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static WM_CLIPBOARD_UPDATED: Cell<bool> = const { Cell::new(false) };
+}
 
 #[link(name = "user32")]
 extern "system" {
@@ -195,13 +196,48 @@ pub(crate) enum WinClipboardRead {
 struct OpenClipboardGuard;
 
 impl OpenClipboardGuard {
-    fn open(owner_hwnd: HWND) -> Result<Self, windows::core::Error> {
+    /// Opens the Windows clipboard for writing (`EmptyClipboard` + `SetClipboardData`), passing
+    /// our concrete `HWND_MESSAGE` owner window so GDI `CF_DIB <-> CF_BITMAP` synthesis works.
+    fn open_for_write(owner_hwnd: HWND) -> Result<Self, windows::core::Error> {
         let mut last_err = None;
         for attempt in 0..OPEN_CLIPBOARD_ATTEMPTS {
             unsafe {
                 match OpenClipboard(owner_hwnd) {
                     Ok(()) => return Ok(Self),
                     Err(err) => {
+                        last_err = Some(err);
+                        if attempt + 1 < OPEN_CLIPBOARD_ATTEMPTS {
+                            pump_thread_messages();
+                            thread::sleep(OPEN_CLIPBOARD_BACKOFF);
+                        }
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(windows::core::Error::from_win32))
+    }
+
+    /// Opens the Windows clipboard strictly for read-only inspection (`EnumClipboardFormats` +
+    /// `GetClipboardData`; never calls `EmptyClipboard`). Falls back to `HWND(NULL)` if opening
+    /// with `owner_hwnd` ever returns `ERROR_ACCESS_DENIED` (e.g. across desktop/UIPI transitions).
+    fn open_for_read(owner_hwnd: HWND) -> Result<Self, windows::core::Error> {
+        let mut last_err = None;
+        for attempt in 0..OPEN_CLIPBOARD_ATTEMPTS {
+            unsafe {
+                let first_res = if !owner_hwnd.0.is_null() {
+                    OpenClipboard(owner_hwnd)
+                } else {
+                    OpenClipboard(HWND::default())
+                };
+                match first_res {
+                    Ok(()) => return Ok(Self),
+                    Err(err) => {
+                        if !owner_hwnd.0.is_null()
+                            && err.code().0 as u32 == WIN32_HRESULT_ACCESS_DENIED
+                            && OpenClipboard(HWND::default()).is_ok()
+                        {
+                            return Ok(Self);
+                        }
                         last_err = Some(err);
                         if attempt + 1 < OPEN_CLIPBOARD_ATTEMPTS {
                             pump_thread_messages();
@@ -230,7 +266,7 @@ unsafe extern "system" fn clip_owner_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_CLIPBOARDUPDATE {
-        WM_CLIPBOARD_UPDATED.store(true, Ordering::Release);
+        WM_CLIPBOARD_UPDATED.with(|flag| flag.set(true));
         return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -525,6 +561,7 @@ pub(crate) struct WinClipboardEngine {
     attached_hdesk: isize,
     attached_desktop_name: String,
     last_desktop_check: Instant,
+    last_open_warn: Instant,
     fmt_png: u32,
     fmt_image_png: u32,
     fmt_jfif: u32,
@@ -611,7 +648,7 @@ impl WinClipboardEngine {
             }
 
             let (hwnd, listener_registered) = Self::create_owner_hwnd()?;
-            WM_CLIPBOARD_UPDATED.store(false, Ordering::Release);
+            WM_CLIPBOARD_UPDATED.with(|flag| flag.set(false));
 
             Ok(Self {
                 hwnd,
@@ -619,6 +656,7 @@ impl WinClipboardEngine {
                 attached_hdesk,
                 attached_desktop_name,
                 last_desktop_check: Instant::now(),
+                last_open_warn: Instant::now() - Duration::from_secs(10),
                 fmt_png: register_format("PNG"),
                 fmt_image_png: register_format("image/png"),
                 fmt_jfif: register_format("JFIF"),
@@ -643,7 +681,7 @@ impl WinClipboardEngine {
 
     pub fn take_clipboard_update_event(&self) -> bool {
         self.pump_events();
-        WM_CLIPBOARD_UPDATED.swap(false, Ordering::AcqRel)
+        WM_CLIPBOARD_UPDATED.with(|flag| flag.replace(false))
     }
 
     /// Rebinds the clipboard worker thread and recreates its hidden `HWND_MESSAGE` owner window
@@ -733,7 +771,7 @@ impl WinClipboardEngine {
         let bytes: &[u8] =
             unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
 
-        let _guard = OpenClipboardGuard::open(self.hwnd)?;
+        let _guard = OpenClipboardGuard::open_for_write(self.hwnd)?;
         unsafe {
             EmptyClipboard()?;
             set_hglobal_bytes(CF_UNICODETEXT.0 as u32, bytes)?;
@@ -755,7 +793,7 @@ impl WinClipboardEngine {
         let dibv5 = build_cf_dibv5(width, height, rgba)?;
         let dib40 = build_cf_dib(width, height, rgba)?;
 
-        let _guard = OpenClipboardGuard::open(self.hwnd)?;
+        let _guard = OpenClipboardGuard::open_for_write(self.hwnd)?;
         unsafe {
             EmptyClipboard()?;
             if self.fmt_png != 0 {
@@ -792,7 +830,7 @@ impl WinClipboardEngine {
             None
         };
 
-        let _guard = OpenClipboardGuard::open(self.hwnd)?;
+        let _guard = OpenClipboardGuard::open_for_write(self.hwnd)?;
         unsafe {
             EmptyClipboard()?;
             set_hglobal_bytes(CF_HDROP.0 as u32, &hdrop_bytes)?;
@@ -818,6 +856,7 @@ impl WinClipboardEngine {
         canon_staging_root: Option<&Path>,
         ignore_self_owner: bool,
     ) -> WinClipboardRead {
+        let _ = self.ensure_on_active_input_desktop();
         self.pump_events();
         if !ignore_self_owner && !self.hwnd.0.is_null() {
             if let Ok(owner) = unsafe { GetClipboardOwner() } {
@@ -827,16 +866,33 @@ impl WinClipboardEngine {
             }
         }
 
-        // Impersonate the active interactive console user while running as `NT AUTHORITY\SYSTEM`
-        // (`AetherDeskSvc --headless-host`) so `CF_HDROP` metadata, BLAKE3 fingerprinting, and
-        // preflight checks succeed on per-user mapped drives, OneDrive Files-On-Demand, and SMB shares.
-        let _imp_guard = ConsoleUserImpersonationGuard::try_enter();
-
-        let Ok(_guard) = OpenClipboardGuard::open(self.hwnd) else {
-            return WinClipboardRead::Busy;
+        // CRITICAL: Never impersonate the interactive user's Medium-integrity UAC token across
+        // Win32k/GDI/COM calls! Under `AetherDeskSvc` (`--headless-host`, `NT AUTHORITY\SYSTEM`,
+        // `0x4000` + `uiAccess=1`), dropping the thread token to Medium (`0x2000`) before
+        // `OpenClipboard(self.hwnd)` triggers Win32k UIPI `ERROR_ACCESS_DENIED` on the SYSTEM-owned
+        // HWND and silently breaks all Host->Viewer text, image, and file reads. Read all in-memory
+        // clipboard handles under the native token, close the clipboard immediately, and only
+        // impersonate afterward as a filesystem fallback for per-user mapped/SMB network drives.
+        let guard = match OpenClipboardGuard::open_for_read(self.hwnd) {
+            Ok(g) => g,
+            Err(err) => {
+                self.last_desktop_check = Instant::now() - DESKTOP_REBIND_CHECK_INTERVAL;
+                if self.last_open_warn.elapsed() >= Duration::from_secs(5) {
+                    self.last_open_warn = Instant::now();
+                    tracing::warn!("WinClipboardEngine::snapshot OpenClipboard failed: {err}");
+                }
+                return WinClipboardRead::Busy;
+            }
         };
 
-        unsafe {
+        let (
+            has_office_tabular_or_rtf,
+            first_text_rank,
+            first_image_rank,
+            raw_hdrop_paths,
+            maybe_text,
+            raw_image,
+        ) = unsafe {
             let mut has_hdrop = false;
             let mut has_aether_remote_marker = false;
             let mut has_office_tabular_or_rtf = false;
@@ -906,16 +962,8 @@ impl WinClipboardEngine {
                 return WinClipboardRead::OwnedBySelf;
             }
 
-            let existing_files: Vec<PathBuf> = if allow_files && has_hdrop {
-                read_cf_hdrop_paths()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|p| {
-                        std::fs::symlink_metadata(p).is_ok_and(|m| {
-                            !m.file_type().is_symlink() && (m.is_file() || m.is_dir())
-                        })
-                    })
-                    .collect()
+            let raw_hdrop_paths = if allow_files && has_hdrop {
+                read_cf_hdrop_paths().unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -926,88 +974,137 @@ impl WinClipboardEngine {
                 None
             };
 
-            let choice = select_clipboard_kind(
-                !existing_files.is_empty(),
-                maybe_text.is_some(),
-                first_image_rank.is_some(),
-                has_office_tabular_or_rtf,
-                first_image_rank,
-                first_text_rank,
-            );
+            let want_image_if_no_files = first_image_rank.is_some()
+                && select_clipboard_kind(
+                    false,
+                    maybe_text.is_some(),
+                    true,
+                    has_office_tabular_or_rtf,
+                    first_image_rank,
+                    first_text_rank,
+                ) == Some(ClipboardFormatChoice::Image);
 
-            match choice {
-                None => WinClipboardRead::Empty,
-                Some(ClipboardFormatChoice::Files) => {
-                    let fp = ClipboardFingerprint::Files(files_fingerprint(&existing_files));
-                    if existing_files
-                        .iter()
-                        .any(|p| is_under_staging_root(p, staging_root, canon_staging_root))
-                    {
-                        return WinClipboardRead::Captured(fp, None);
-                    }
-                    let item = match preflight_file_selection(&existing_files) {
-                        Ok((0, _)) => None,
-                        Ok(_) => Some(ClipboardItem::Files(existing_files)),
-                        Err(notice) => Some(ClipboardItem::OversizedNotice(notice)),
-                    };
-                    WinClipboardRead::Captured(fp, item)
+            let raw_image = if want_image_if_no_files {
+                self.read_best_image_locked(
+                    has_png_fmt,
+                    has_image_png_fmt,
+                    has_dibv5,
+                    has_dib,
+                    has_jfif,
+                    has_gif,
+                    has_hbitmap,
+                )
+            } else {
+                None
+            };
+
+            (
+                has_office_tabular_or_rtf,
+                first_text_rank,
+                first_image_rank,
+                raw_hdrop_paths,
+                maybe_text,
+                raw_image,
+            )
+        };
+
+        // Release the global OS clipboard lock BEFORE any disk metadata, file hashing, PNG
+        // compression, or optional per-user filesystem impersonation.
+        drop(guard);
+
+        let filter_valid_paths = |paths: &[PathBuf]| -> Vec<PathBuf> {
+            paths
+                .iter()
+                .filter(|p| {
+                    std::fs::symlink_metadata(p).is_ok_and(|m| {
+                        !m.file_type().is_symlink() && (m.is_file() || m.is_dir())
+                    })
+                })
+                .cloned()
+                .collect()
+        };
+
+        let mut existing_files = filter_valid_paths(&raw_hdrop_paths);
+        let mut _imp_guard: Option<ConsoleUserImpersonationGuard> = None;
+        if !raw_hdrop_paths.is_empty() && existing_files.len() < raw_hdrop_paths.len() {
+            // Only enter console-user impersonation AFTER `CloseClipboard()` when SYSTEM could not
+            // stat one or more `CF_HDROP` paths (e.g. per-user mapped drives `Z:\` or SMB shares).
+            _imp_guard = ConsoleUserImpersonationGuard::try_enter();
+            if _imp_guard.is_some() {
+                existing_files = filter_valid_paths(&raw_hdrop_paths);
+            }
+        }
+
+        let choice = select_clipboard_kind(
+            !existing_files.is_empty(),
+            maybe_text.is_some(),
+            raw_image.is_some(),
+            has_office_tabular_or_rtf,
+            first_image_rank,
+            first_text_rank,
+        );
+
+        match choice {
+            None => WinClipboardRead::Empty,
+            Some(ClipboardFormatChoice::Files) => {
+                let fp = ClipboardFingerprint::Files(files_fingerprint(&existing_files));
+                if existing_files
+                    .iter()
+                    .any(|p| is_under_staging_root(p, staging_root, canon_staging_root))
+                {
+                    return WinClipboardRead::Captured(fp, None);
                 }
-                Some(ClipboardFormatChoice::Text) => {
-                    let Some(text) = maybe_text else {
-                        return WinClipboardRead::Empty;
-                    };
-                    let fp = ClipboardFingerprint::Text(*blake3::hash(text.as_bytes()).as_bytes());
-                    if text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
-                        WinClipboardRead::Captured(fp, Some(ClipboardItem::Text(text)))
-                    } else {
-                        WinClipboardRead::Captured(fp, None)
-                    }
+                let item = match preflight_file_selection(&existing_files) {
+                    Ok((0, _)) => None,
+                    Ok(_) => Some(ClipboardItem::Files(existing_files)),
+                    Err(notice) => Some(ClipboardItem::OversizedNotice(notice)),
+                };
+                WinClipboardRead::Captured(fp, item)
+            }
+            Some(ClipboardFormatChoice::Text) => {
+                let Some(text) = maybe_text else {
+                    return WinClipboardRead::Empty;
+                };
+                let fp = ClipboardFingerprint::Text(*blake3::hash(text.as_bytes()).as_bytes());
+                if text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
+                    WinClipboardRead::Captured(fp, Some(ClipboardItem::Text(text)))
+                } else {
+                    WinClipboardRead::Captured(fp, None)
                 }
-                Some(ClipboardFormatChoice::Image) => {
-                    if let Some((w, h, rgba, existing_png)) = self.read_best_image_locked(
-                        has_png_fmt,
-                        has_image_png_fmt,
-                        has_dibv5,
-                        has_dib,
-                        has_jfif,
-                        has_gif,
-                        has_hbitmap,
-                    ) {
-                        let fp = ClipboardFingerprint::Image(rgba_fingerprint(w, h, &rgba));
-                        // Drop clipboard lock BEFORE running PNG compression if re-encoding is needed!
-                        drop(_guard);
-                        let png_res = match existing_png {
-                            Some(raw_png) if raw_png.len() <= MAX_CLIPBOARD_IMAGE_PNG_BYTES => {
-                                Ok(raw_png)
-                            }
-                            _ => encode_rgba_to_png(w, h, &rgba),
-                        };
-                        return match png_res {
-                            Ok(png_bytes) => WinClipboardRead::Captured(
-                                fp,
-                                Some(ClipboardItem::ImagePng {
-                                    width: w,
-                                    height: h,
-                                    png_bytes,
-                                }),
-                            ),
-                            Err(err) => {
-                                tracing::warn!("clipboard image PNG encode skipped: {err}");
-                                WinClipboardRead::Captured(fp, None)
-                            }
-                        };
-                    }
-                    // Fallback to text if the declared image format failed to materialize
-                    if let Some(text) = maybe_text {
-                        let fp =
-                            ClipboardFingerprint::Text(*blake3::hash(text.as_bytes()).as_bytes());
-                        if text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
-                            return WinClipboardRead::Captured(fp, Some(ClipboardItem::Text(text)));
+            }
+            Some(ClipboardFormatChoice::Image) => {
+                if let Some((w, h, rgba, existing_png)) = raw_image {
+                    let fp = ClipboardFingerprint::Image(rgba_fingerprint(w, h, &rgba));
+                    let png_res = match existing_png {
+                        Some(raw_png) if raw_png.len() <= MAX_CLIPBOARD_IMAGE_PNG_BYTES => {
+                            Ok(raw_png)
                         }
-                        return WinClipboardRead::Captured(fp, None);
-                    }
-                    WinClipboardRead::Empty
+                        _ => encode_rgba_to_png(w, h, &rgba),
+                    };
+                    return match png_res {
+                        Ok(png_bytes) => WinClipboardRead::Captured(
+                            fp,
+                            Some(ClipboardItem::ImagePng {
+                                width: w,
+                                height: h,
+                                png_bytes,
+                            }),
+                        ),
+                        Err(err) => {
+                            tracing::warn!("clipboard image PNG encode skipped: {err}");
+                            WinClipboardRead::Captured(fp, None)
+                        }
+                    };
                 }
+                if let Some(text) = maybe_text {
+                    let fp =
+                        ClipboardFingerprint::Text(*blake3::hash(text.as_bytes()).as_bytes());
+                    if text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
+                        return WinClipboardRead::Captured(fp, Some(ClipboardItem::Text(text)));
+                    }
+                    return WinClipboardRead::Captured(fp, None);
+                }
+                WinClipboardRead::Empty
             }
         }
     }

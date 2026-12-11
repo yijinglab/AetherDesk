@@ -3523,6 +3523,7 @@ async fn run_viewer_streams(
                         let _ = proxy.send_event(ViewportEvent::SelectCursorShape { shape_hash });
                     }
                     ControlMessage::ClipboardText { text } => {
+                        tracing::info!("viewer<-host received clipboard text ({} bytes)", text.len());
                         if let Some(bridge) = &clipboard {
                             bridge.apply_remote(text);
                         }

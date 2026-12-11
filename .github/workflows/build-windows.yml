@@ -466,6 +466,10 @@ jobs:
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout release notes metadata
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/checkout@v4
+
       - name: Download all platform build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -479,6 +483,16 @@ jobs:
           mv SHA256SUMS.txt release-out/SHA256SUMS.txt
           ls -lh release-out/
           cat release-out/SHA256SUMS.txt
+
+      - name: Prepare versioned release notes body
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          NOTE_FILE="deploy/release-notes/${GITHUB_REF_NAME}.md"
+          if [ -f "$NOTE_FILE" ]; then
+            cp "$NOTE_FILE" release-notes-body.md
+          else
+            printf 'AetherDesk %s\n' "${GITHUB_REF_NAME}" > release-notes-body.md
+          fi
 
       - name: Publish rolling M1 pre-release binaries
         if: github.ref == 'refs/heads/main'
@@ -497,5 +511,5 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: "AetherDesk ${{ github.ref_name }}"
           prerelease: false
-          generate_release_notes: true
+          body_path: release-notes-body.md
           files: release-out/*
