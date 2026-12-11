@@ -26,6 +26,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Validate Linux server one-click deploy script
+        run: |
+          bash -n deploy/install-server.sh
+          grep -q "AETHER_RELAY_CONTROL_TOKEN" deploy/install-server.sh
+
       - name: Install Rust Stable toolchain with Windows MSVC & Linux musl targets
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -141,6 +146,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Validate Linux server one-click deploy script
+        run: |
+          bash -n deploy/install-server.sh
+          grep -q "AETHER_RELAY_CONTROL_TOKEN" deploy/install-server.sh
 
       - name: Install Rust Stable (musl) and Nightly (rust-src for bpfel)
         run: |

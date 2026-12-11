@@ -82,9 +82,42 @@
 .\dist-local\aether-cli.exe vdd set-res 2560 1440 --hz 60
 ```
 
-## 使用 Docker 自建信令与中继服务（`aether-signal` + `aether-relay`）
+## 自建信令与中继服务（`aether-signal` + `aether-relay`）
 
-### 1. 标准部署（信令 + 双平面中继）
+### 0. Linux 一键自动部署脚本（推荐：Debian / Ubuntu / CentOS）
+
+无需在服务器上配置 Rust 环境或手动拉取 Docker Hub 镜像，直接在 `x86_64` Linux 服务器（兼容 Debian / Ubuntu / CentOS / RHEL / Rocky / AlmaLinux / Fedora / Anolis）执行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/yijinglab/AetherDesk/main/deploy/install-server.sh -o install-server.sh
+sudo bash install-server.sh
+```
+
+脚本将自动完成全流程部署：
+- **自动拉取最新版**：查询并下载 GitHub 最新正式 Release 的静态 `musl` 二进制并校验 ELF 完整性（国内服务器可附加 `--gh-proxy https://ghfast.top` 加速）。
+- **强制提示必填 Token**：交互式提示输入必填的 `AETHER_RELAY_CONTROL_TOKEN`（支持自定义密钥或输入 `auto` 自动生成 32 位随机安全密钥，也可通过 `--token <密钥>` 非交互传入）。
+- **自动服务器内核优化**：自动写入 `/etc/sysctl.d/99-aether-desk.conf`（开启 `FQ` + `BBR`、32 MiB Socket 收发缓冲、50µs NAPI 轮询、高并发句柄上限）并优化默认出口网卡队列。
+- **自动检测 eBPF/XDP 并兜底**：自动检查内核版本（`>= 5.4`）、`/sys/kernel/btf/vmlinux` 与二层以太网卡；支持则自动部署 `aether-relay-xdp-linux-x64`（若运行时内核/云厂商网卡不支持挂载，自动平滑切换为标准 `aether-relay-linux-x64`）。
+- **Docker 优先，无 Docker 自动注册 Linux 服务**：检测到 Docker 引擎时使用零 Docker Hub 依赖的本地 `FROM scratch` 容器编排；未安装 Docker 时自动注册并启动 `aether-signal.service` 与 `aether-relay.service` 系统服务，同时安装快捷运维命令 `aetherdesk-server {status|logs|start|stop|restart}`。
+- **端口放行提示与本机防火墙辅助**：自动提醒需在**云服务器安全组**放行 `TCP 8440`、`TCP/UDP 3340`、`UDP 3478`，并支持自动放行本机已开启的 `ufw` / `firewalld`。
+
+常用参数示例：
+
+```bash
+# 指定 Token 与加速镜像，非交互一键部署（支持重复执行无缝升级最新版）
+sudo bash install-server.sh --token "your-strong-secret-token" --gh-proxy https://ghfast.top --open-firewall
+
+# 强制使用 Linux systemd 服务部署（不使用 Docker）或强制使用普通中继（禁用 XDP）
+sudo bash install-server.sh --systemd
+sudo bash install-server.sh --no-xdp
+
+# 查看运行状态与实时健康检查 / 卸载服务
+sudo aetherdesk-server status
+sudo aetherdesk-server logs
+sudo bash install-server.sh --uninstall
+```
+
+### 1. 手动 Docker Compose 部署（信令 + 双平面中继）
 
 仓库 `deploy/` 目录提供精简容器编排：
 
@@ -138,6 +171,46 @@ docker compose -f deploy/docker-compose.xdp.yml up -d --build
 | `crates/aether-signal` | 轻量无状态 9 位短码信令服务端（Axum + `redb`） |
 | `crates/aether-relay` | 双平面加密盲中继（HTTP/WS + `SO_REUSEPORT` UDP + XDP 加载器） |
 | `crates/aether-ebpf` / `aether-ebpf-common` | Aya eBPF/XDP 内核态零拷贝 UDP 转发程序与共享数据结构 |
+
+## 法律声明与免责条款 (Legal Disclaimer)
+
+**使用本软件前，请仔细阅读以下条款。下载、安装、编译或使用本软件即表示您已阅读、理解并同意受本声明的约束。**
+
+1. **合法用途声明**
+   本软件（[软件名称]）是一款纯粹的技术中立的开源远程协助与桌面管理工具，仅限用于合法的个人学习、技术研究、企业内部运维及经过明确授权的远程技术支持。**严禁将本软件用于任何未经授权的计算机系统访问、监控、数据窃取、网络攻击、电信诈骗或其他任何违反当地法律法规的活动。**
+
+2. **授权原则**
+   在建立任何远程连接之前，控制端用户必须确保已获得被控端设备所有者的明确、合法授权。任何因未经授权使用本软件而引发的法律纠纷及后果，均由使用者自行承担。
+
+3. **无担保声明（按“现状”提供）**
+   本软件按“现状”（AS IS）提供，不附带任何明示或暗示的担保，包括但不限于适销性、特定用途适用性及非侵权性的担保。开发者不对软件的安全性、稳定性、无错误或无漏洞作出任何承诺。
+
+4. **责任限制**
+   在适用法律允许的最大范围内，开发者及贡献者不对因使用或无法使用本软件而导致的任何直接、间接、偶然、特殊或后果性损害（包括但不限于数据丢失、业务中断、设备损坏或信息泄露）承担任何赔偿责任。
+
+5. **合规义务**
+   使用者在使用及二次开发、分发本软件时，必须严格遵守所在国家或地区的法律法规（包括但不限于网络安全法、数据安全法及隐私保护相关法律）。如发现任何利用本软件从事违法犯罪的行为，开发者保留配合执法机构调查的权利。
+
+---
+
+**Disclaimer (English Version)**
+
+**Please read the following terms carefully before using this software. By downloading, installing, compiling, or using this software, you acknowledge that you have read, understood, and agreed to be bound by this disclaimer.**
+
+1. **Intended Use**
+   [Software Name] is a strictly neutral, open-source remote assistance and desktop management tool intended solely for lawful personal learning, technical research, internal IT maintenance, and authorized remote support. **You are strictly prohibited from using this software for unauthorized access, surveillance, data theft, cyberattacks, fraud, or any other activities that violate applicable local laws and regulations.**
+
+2. **Authorization Requirement**
+   Before initiating any remote connection, the controlling user must obtain explicit and legal authorization from the owner of the controlled device. The user assumes full legal responsibility for any consequences arising from unauthorized use.
+
+3. **No Warranty ("AS IS")**
+   This software is provided "AS IS", without warranty of any kind, express or implied, including but not limited to the warranties of merchantability, fitness for a particular purpose, and non-infringement. The developers make no guarantees regarding the security, stability, or error-free operation of the software.
+
+4. **Limitation of Liability**
+   To the maximum extent permitted by applicable law, in no event shall the developers or contributors be liable for any direct, indirect, incidental, special, or consequential damages (including, without limitation, loss of data, business interruption, hardware damage, or privacy breaches) arising out of the use or inability to use this software.
+
+5. **Compliance**
+   Users and secondary developers must comply with all applicable laws and regulations in their respective jurisdictions when using, modifying, or distributing this software.
 
 ## 开源许可
 
