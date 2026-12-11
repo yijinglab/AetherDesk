@@ -3107,7 +3107,7 @@ pub async fn serve_authenticated_peer(
                         .iter()
                         .find(|&&(s, _, _)| s > state_snap.highest_acked_seq)
                         .map(|&(_, sent_at, _)| {
-                            (sent_at.elapsed().as_micros().min(u64::from(u32::MAX)) as u32)
+                            (sent_at.elapsed().as_micros().min(u128::from(u32::MAX)) as u32)
                                 .saturating_sub(ack_rtt_us)
                         })
                         .unwrap_or(0)
