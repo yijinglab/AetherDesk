@@ -1903,10 +1903,8 @@ impl AetherNode {
             // If a Signal Server is configured, merge the Host's latest lease (fresh ephemeral UDP
             // ports + home relay URL) while strictly pinning `ep_addr.id` so reconnecting after a
             // Host self-update/restart succeeds even when dialed via a saved `aether://` ticket.
-            if let (Some(sig_client), Ok(norm)) = (
-                self.signal_client.read().clone(),
-                normalize_short_code(&code),
-            ) {
+            let maybe_sig = { self.signal_client.read().clone() };
+            if let (Some(sig_client), Ok(norm)) = (maybe_sig, normalize_short_code(&code)) {
                 if let Ok(Ok(lease)) =
                     tokio::time::timeout(Duration::from_millis(1200), sig_client.resolve(&norm))
                         .await
