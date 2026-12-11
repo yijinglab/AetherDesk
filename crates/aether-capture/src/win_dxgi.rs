@@ -1569,7 +1569,7 @@ impl DxgiCapturer {
                     // pixel in DXGI `COLOR` mode while keeping transparency in Win32 `hbmMask`.
                     // Recover the exact alpha/mask via Win32 `HCURSOR` (or mark non-black RGB opaque)
                     // so custom cursor themes never turn 100% transparent on the Viewer.
-                    let (_, _, g_hcur) = query_global_win32_cursor_full();
+                    let (_, _, g_hcur, _) = query_global_win32_cursor_full();
                     if let Some(win32_shape) = extract_win32_hcursor_shape(g_hcur) {
                         self.last_hotspot = (
                             i32::from(win32_shape.hotspot_x),
@@ -1665,7 +1665,7 @@ impl DxgiCapturer {
         if !has_visible_rgba_pixels(&rgba) {
             return None;
         }
-        let (_, _, g_hcur) = query_global_win32_cursor_full();
+        let (_, _, g_hcur, _) = query_global_win32_cursor_full();
         let shape_hash = aether_proto::tag_cursor_shape_hash(
             compute_cursor_shape_hash(
                 w as u16,
