@@ -613,6 +613,21 @@ mod win_impl {
                 )?,
             };
             let start_res = StartServiceW(svc, None);
+            let started_ok = match &start_res {
+                Ok(()) => true,
+                Err(e) => e.code().0 as u32 == 0x8007_0420,
+            };
+            if started_ok {
+                for _ in 0..40 {
+                    let mut cur = SERVICE_STATUS::default();
+                    if QueryServiceStatus(svc, &mut cur).is_ok()
+                        && cur.dwCurrentState == SERVICE_RUNNING
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
             let _ = CloseServiceHandle(svc);
             let _ = CloseServiceHandle(scm);
             if let Err(e) = start_res {
@@ -661,7 +676,7 @@ mod win_impl {
             if QueryServiceStatus(svc, &mut st).is_ok() && st.dwCurrentState != SERVICE_STOPPED {
                 let mut stop_st = SERVICE_STATUS::default();
                 let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut stop_st);
-                for _ in 0..25 {
+                for _ in 0..35 {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     let mut cur = SERVICE_STATUS::default();
                     if QueryServiceStatus(svc, &mut cur).is_ok()
@@ -672,6 +687,21 @@ mod win_impl {
                 }
             }
             let start_res = StartServiceW(svc, None);
+            let started_ok = match &start_res {
+                Ok(()) => true,
+                Err(e) => e.code().0 as u32 == 0x8007_0420,
+            };
+            if started_ok {
+                for _ in 0..40 {
+                    let mut cur = SERVICE_STATUS::default();
+                    if QueryServiceStatus(svc, &mut cur).is_ok()
+                        && cur.dwCurrentState == SERVICE_RUNNING
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
             let _ = CloseServiceHandle(svc);
             let _ = CloseServiceHandle(scm);
             if let Err(e) = start_res {
@@ -699,7 +729,7 @@ mod win_impl {
                 {
                     let mut stop_st = SERVICE_STATUS::default();
                     let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut stop_st);
-                    for _ in 0..25 {
+                    for _ in 0..35 {
                         std::thread::sleep(std::time::Duration::from_millis(100));
                         let mut cur = SERVICE_STATUS::default();
                         if QueryServiceStatus(svc, &mut cur).is_ok()
@@ -765,8 +795,12 @@ mod win_impl {
             let running = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_STATUS)
                 .map(|h| {
                     let mut st = SERVICE_STATUS::default();
+                    // Treat `SERVICE_START_PENDING` as active so the interactive GUI NEVER
+                    // races an asynchronous `StartServiceW` call by double-binding the same
+                    // `EndpointId` (which evicts `AetherDeskSvc` from the Relay & Signal Server).
                     let ok = QueryServiceStatus(h, &mut st).is_ok()
-                        && st.dwCurrentState == SERVICE_RUNNING;
+                        && (st.dwCurrentState == SERVICE_RUNNING
+                            || st.dwCurrentState == SERVICE_START_PENDING);
                     let _ = CloseServiceHandle(h);
                     ok
                 })
@@ -817,6 +851,7 @@ mod win_impl {
             if active_sid != 0xFFFF_FFFF && (!child_alive || active_sid != last_session_id) {
                 if let Some(h) = child_handle.take() {
                     let _ = TerminateProcess(h, 0);
+                    let _ = WaitForSingleObject(h, 1500);
                     let _ = CloseHandle(h);
                 }
                 if let Some(h) = spawn_system_host_in_session(active_sid) {
@@ -829,6 +864,7 @@ mod win_impl {
 
         if let Some(h) = child_handle.take() {
             let _ = TerminateProcess(h, 0);
+            let _ = WaitForSingleObject(h, 1500);
             let _ = CloseHandle(h);
         }
         report_service_status(SERVICE_STOPPED, 0, 0);

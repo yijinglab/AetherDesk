@@ -1899,7 +1899,39 @@ impl AetherNode {
             .as_secs();
 
         let (endpoint_addr, short_code, cache_candidate) = if trimmed.starts_with("aether://") {
-            let (ep_addr, code) = Self::parse_direct_ticket(trimmed)?;
+            let (mut ep_addr, code) = Self::parse_direct_ticket(trimmed)?;
+            // If a Signal Server is configured, merge the Host's latest lease (fresh ephemeral UDP
+            // ports + home relay URL) while strictly pinning `ep_addr.id` so reconnecting after a
+            // Host self-update/restart succeeds even when dialed via a saved `aether://` ticket.
+            if let (Some(sig_client), Ok(norm)) = (
+                self.signal_client.read().clone(),
+                normalize_short_code(&code),
+            ) {
+                if let Ok(Ok(lease)) =
+                    tokio::time::timeout(Duration::from_millis(1200), sig_client.resolve(&norm))
+                        .await
+                {
+                    let expected_hex = hex::encode(ep_addr.id.as_bytes());
+                    if lease.node_id_hex.eq_ignore_ascii_case(&expected_hex) {
+                        let mut refreshed = EndpointAddr::new(ep_addr.id);
+                        if let Some(u) = lease
+                            .home_relay_url
+                            .as_deref()
+                            .and_then(|s| RelayUrl::from_str(s).ok())
+                            .or_else(|| ep_addr.relay_urls().next().cloned())
+                        {
+                            refreshed = refreshed.with_relay_url(u);
+                        }
+                        for sock in filter_advertisable_addrs(lease.direct_addrs) {
+                            refreshed = refreshed.with_ip_addr(sock);
+                        }
+                        for sock in ep_addr.ip_addrs().copied() {
+                            refreshed = refreshed.with_ip_addr(sock);
+                        }
+                        ep_addr = refreshed;
+                    }
+                }
+            }
             let candidate = normalize_short_code(&code).ok().map(|norm| KnownPeerRecord {
                 short_code: norm,
                 node_id_hex: hex::encode(ep_addr.id.as_bytes()),
@@ -5121,6 +5153,50 @@ async fn create_unique_file(
     anyhow::bail!("no free file name for {file_name} in {}", dir.display())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuicCloseClass {
+    StillOpen,
+    HostUpdatingRestart,
+    ExplicitUserDisconnect,
+    UnexpectedNetworkDrop,
+}
+
+pub fn classify_quic_close_text(dbg: &str, disp: &str) -> QuicCloseClass {
+    if dbg.contains(aether_proto::DISCONNECT_REASON_HOST_UPDATING)
+        || disp.contains(aether_proto::DISCONNECT_REASON_HOST_UPDATING)
+    {
+        return QuicCloseClass::HostUpdatingRestart;
+    }
+    if dbg.contains(aether_proto::DISCONNECT_REASON_TRANSPORT_INTERRUPTED)
+        || disp.contains(aether_proto::DISCONNECT_REASON_TRANSPORT_INTERRUPTED)
+    {
+        return QuicCloseClass::UnexpectedNetworkDrop;
+    }
+    if dbg.contains("LocallyClosed")
+        || dbg.contains("host disconnected")
+        || disp.contains("host disconnected")
+        || dbg.contains("viewer disconnected")
+        || disp.contains("viewer disconnected")
+        || dbg.contains("mismatch")
+        || disp.contains("mismatch")
+    {
+        return QuicCloseClass::ExplicitUserDisconnect;
+    }
+    QuicCloseClass::UnexpectedNetworkDrop
+}
+
+/// Inspects `conn.close_reason()` and classifies whether the disconnect was an explicit user
+/// disconnect, a Host self-update restart, or an unexpected transient network/relay drop.
+pub fn classify_quic_close(conn: &QuicConnection) -> (String, QuicCloseClass) {
+    let Some(reason) = conn.close_reason() else {
+        return ("open".to_string(), QuicCloseClass::StillOpen);
+    };
+    let dbg = format!("{reason:?}");
+    let disp = format!("{reason}");
+    let class = classify_quic_close_text(&dbg, &disp);
+    (dbg, class)
+}
+
 pub async fn write_control_msg(tx: &mut SendStream, msg: &ControlMessage) -> anyhow::Result<()> {
     let framed = msg.encode_framed()?;
     tx.write_all(&framed).await?;
@@ -5145,6 +5221,43 @@ pub async fn read_control_msg(rx: &mut RecvStream) -> anyhow::Result<ControlMess
 mod tests {
     use super::*;
     use aether_proto::derive_short_code_from_pubkey;
+
+    #[test]
+    fn test_classify_quic_close_text() {
+        assert_eq!(
+            classify_quic_close_text(
+                "ApplicationClosed(ApplicationClose { error_code: 1, reason: b\"aether_host_self_updating_reconnect\" })",
+                "connection closed by peer: aether_host_self_updating_reconnect"
+            ),
+            QuicCloseClass::HostUpdatingRestart
+        );
+        assert_eq!(
+            classify_quic_close_text(
+                "ApplicationClosed(ApplicationClose { error_code: 1, reason: b\"aether_transport_interrupted_reconnect\" })",
+                "connection closed by peer: aether_transport_interrupted_reconnect"
+            ),
+            QuicCloseClass::UnexpectedNetworkDrop
+        );
+        assert_eq!(
+            classify_quic_close_text(
+                "ApplicationClosed(ApplicationClose { error_code: 1, reason: b\"host disconnected\" })",
+                "connection closed by peer: host disconnected"
+            ),
+            QuicCloseClass::ExplicitUserDisconnect
+        );
+        assert_eq!(
+            classify_quic_close_text("LocallyClosed", "closed"),
+            QuicCloseClass::ExplicitUserDisconnect
+        );
+        assert_eq!(
+            classify_quic_close_text("TimedOut", "timed out"),
+            QuicCloseClass::UnexpectedNetworkDrop
+        );
+        assert_eq!(
+            classify_quic_close_text("Reset", "connection reset"),
+            QuicCloseClass::UnexpectedNetworkDrop
+        );
+    }
 
     #[test]
     fn test_filter_advertisable_addrs_strips_clash_fake_ip_and_link_local() {

@@ -2165,6 +2165,10 @@ mod tests {
 /// verified self-update binary so the Viewer keeps its window open and auto-reconnects seamlessly.
 pub const DISCONNECT_REASON_HOST_UPDATING: &str = "aether_host_self_updating_reconnect";
 
+/// Sent when the Host's control stream or transport drops unexpectedly (not initiated by user)
+/// so the Viewer keeps its remote window open and auto-reconnects immediately.
+pub const DISCONNECT_REASON_TRANSPORT_INTERRUPTED: &str = "aether_transport_interrupted_reconnect";
+
 /// Parses a semantic version tag such as `"0.2.109"`, `"v0.2.109"`, or `"v1.0.2-beta"` into `(major, minor, patch)`.
 pub fn parse_semver_tag(tag: &str) -> Option<(u32, u32, u32)> {
     let trimmed = tag.trim();

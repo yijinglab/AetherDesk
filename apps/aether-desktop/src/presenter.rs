@@ -874,6 +874,24 @@ pub async fn serve_authenticated_peer(
     let audio_stream_muted = Arc::new(AtomicBool::new(false));
     let audio_muted_ctrl = audio_stream_muted.clone();
     let mut ctrl_rx = session.ctrl_rx;
+    let unexpected_transport_drop = Arc::new(AtomicBool::new(false));
+    let unexpected_drop_ctrl = unexpected_transport_drop.clone();
+    // Dedicated sequential reader for BiStream #0: `HostSession::recv_control` (`read_exact`
+    // length prefix + payload) is NOT cancellation-safe and MUST NEVER sit directly inside a
+    // 60 FPS `tokio::select!` alongside `fb_dgram_rx.recv()`, or a feedback datagram arriving
+    // mid-frame silently drops the 4-byte length prefix and corrupts the control stream framing!
+    let (ctrl_msg_tx, mut ctrl_msg_rx) =
+        tokio::sync::mpsc::channel::<anyhow::Result<ControlMessage>>(64);
+    let stop_ctrl_reader = stop_flag.clone();
+    let ctrl_reader_task = tokio::spawn(async move {
+        while !stop_ctrl_reader.load(Ordering::Relaxed) {
+            let res = HostSession::recv_control(&mut ctrl_rx).await;
+            let is_err = res.is_err();
+            if ctrl_msg_tx.send(res).await.is_err() || is_err {
+                break;
+            }
+        }
+    });
     let ctrl_task = tokio::spawn(async move {
         let mut abr = AbrController::new(15_000, 30);
         let mut prev_tier = NetworkTier::Tier5PublicRelay;
@@ -886,10 +904,29 @@ pub async fn serve_authenticated_peer(
         let mut fb_dgram_open = true;
         while !stop_ctrl.load(Ordering::Relaxed) {
             let msg = tokio::select! {
-                res = HostSession::recv_control(&mut ctrl_rx) => {
-                    match res {
-                        Ok(m) => m,
-                        Err(_) => break,
+                maybe_res = ctrl_msg_rx.recv() => {
+                    match maybe_res {
+                        Some(Ok(m)) => m,
+                        Some(Err(err)) => {
+                            if !stop_ctrl.load(Ordering::Relaxed) {
+                                tracing::warn!(
+                                    "host control stream interrupted: {err:#} (quic_close={:?})",
+                                    conn_ctrl.close_reason()
+                                );
+                                unexpected_drop_ctrl.store(true, Ordering::Relaxed);
+                            }
+                            break;
+                        }
+                        None => {
+                            if !stop_ctrl.load(Ordering::Relaxed) {
+                                tracing::warn!(
+                                    "host control reader ended unexpectedly (quic_close={:?})",
+                                    conn_ctrl.close_reason()
+                                );
+                                unexpected_drop_ctrl.store(true, Ordering::Relaxed);
+                            }
+                            break;
+                        }
                     }
                 }
                 maybe_fb = fb_dgram_rx.recv(), if fb_dgram_open => {
@@ -3728,6 +3765,9 @@ pub async fn serve_authenticated_peer(
 
     if let Ok(Err(err)) = done_rx.await {
         tracing::error!("encoder pipeline error: {err:#}");
+        if !updating_restart.load(Ordering::Relaxed) {
+            unexpected_transport_drop.store(true, Ordering::Relaxed);
+        }
     }
 
     stop_flag.store(true, Ordering::Relaxed);
@@ -3746,6 +3786,7 @@ pub async fn serve_authenticated_peer(
             .await;
         });
     }
+    ctrl_reader_task.abort();
     ctrl_task.abort();
     clip_fwd_task.abort();
     input_stream_task.abort();
@@ -3755,6 +3796,8 @@ pub async fn serve_authenticated_peer(
     let is_update_restart = updating_restart.load(Ordering::Relaxed);
     let disconnect_reason = if is_update_restart {
         aether_proto::DISCONNECT_REASON_HOST_UPDATING
+    } else if unexpected_transport_drop.load(Ordering::Relaxed) {
+        aether_proto::DISCONNECT_REASON_TRANSPORT_INTERRUPTED
     } else {
         "host disconnected"
     };

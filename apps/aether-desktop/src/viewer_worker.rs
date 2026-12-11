@@ -144,9 +144,38 @@ pub fn spawn_remote_viewer_process(
             }
         }
 
+        let preserve_session_log = |src: &std::path::Path, dir: &std::path::Path| {
+            let has_content = std::fs::metadata(src).is_ok_and(|m| m.len() > 0);
+            if has_content {
+                let latest = dir.join("viewer_last_session.log");
+                let _ = std::fs::copy(src, &latest);
+            } else {
+                let _ = std::fs::remove_file(src);
+            }
+            // Retain only the 5 newest timestamped `viewer_err_*.log` files so diagnostics stay
+            // inspectable after sudden non-crash disconnects without accumulating unbounded files.
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                let mut logs: Vec<std::path::PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|s| s.starts_with("viewer_err_") && s.ends_with(".log"))
+                    })
+                    .collect();
+                logs.sort();
+                if logs.len() > 5 {
+                    for old in &logs[..logs.len() - 5] {
+                        let _ = std::fs::remove_file(old);
+                    }
+                }
+            }
+        };
+
         match child.wait() {
             Ok(status) if status.success() => {
-                let _ = std::fs::remove_file(&err_log_path);
+                preserve_session_log(&err_log_path, &err_log_dir);
                 on_event(ViewerProcessEvent::SessionEnded {
                     target_label: short_label,
                 });
@@ -156,7 +185,7 @@ pub fn spawn_remote_viewer_process(
                     .unwrap_or_default()
                     .trim()
                     .to_string();
-                let _ = std::fs::remove_file(&err_log_path);
+                preserve_session_log(&err_log_path, &err_log_dir);
                 let lines: Vec<&str> = err_txt.lines().collect();
                 // A panic prints `thread '..' panicked at <file>:<line>:<col>:` and the message on the
                 // next line. Keep both: the message alone does not say where to look.

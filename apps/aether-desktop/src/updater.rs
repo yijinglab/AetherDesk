@@ -697,8 +697,16 @@ pub async fn download_and_apply_update(
     let nonce_hex = hex::encode(&aether_crypto::generate_auth_nonce()[..8]);
     let primary_staged = exe_dir.join(format!("{exe_name}.new.{}.{nonce_hex}", std::process::id()));
 
-    match write_exclusive_new(&primary_staged, &bytes) {
-        Ok(()) => {
+    let must_elevate_for_service =
+        crate::service_tray::is_service_installed() && !is_process_elevated();
+    let direct_write = if must_elevate_for_service {
+        None
+    } else {
+        Some(write_exclusive_new(&primary_staged, &bytes))
+    };
+
+    match direct_write {
+        Some(Ok(())) => {
             on_progress(99, "正在保存会话密码并通知对端自动重连...".to_string());
             on_before_restart(&info.latest_version);
             on_progress(100, "更新就绪，正在平滑重启至最新版...".to_string());
@@ -710,42 +718,45 @@ pub async fn download_and_apply_update(
                 let _ = fs::remove_file(&primary_staged);
                 return Err(err);
             }
-            Ok(())
+            return Ok(());
         }
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && !is_process_elevated() => {
-            // Non-elevated user under a protected install directory (e.g. Program Files):
-            // stage exclusively in %LOCALAPPDATA% and hand off SHA-256-pinned swap to elevated self.
-            let fallback_dir = std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir)
-                .join("AetherDesk")
-                .join("update");
-            let _ = fs::create_dir_all(&fallback_dir);
-            let staged =
-                fallback_dir.join(format!("{exe_name}.new.{}.{nonce_hex}", std::process::id()));
-            write_exclusive_new(&staged, &bytes)
-                .with_context(|| format!("failed to write staged binary {}", staged.display()))?;
-            let staged_quoted = format!("\"{}\"", staged.to_string_lossy());
-            let sha_hex = hex::encode(info.expected_sha256);
-
-            on_progress(99, "正在保存会话密码并请求管理员权限完成替换...".to_string());
-            on_before_restart(&info.latest_version);
-            crate::service_tray::shutdown_system_tray();
-            if relaunch_as_admin_with_args(&[
-                "--apply-staged-update",
-                &staged_quoted,
-                "--expected-sha256",
-                &sha_hex,
-                "--target-version",
-                &info.latest_version,
-            ])? {
-                std::process::exit(0);
-            }
-            let _ = fs::remove_file(&staged);
-            anyhow::bail!("需要管理员权限才能替换受保护目录中的程序")
+        Some(Err(err))
+            if err.kind() != std::io::ErrorKind::PermissionDenied || is_process_elevated() =>
+        {
+            return Err(err).context("failed to stage downloaded executable");
         }
-        Err(err) => Err(err).context("failed to stage downloaded executable"),
+        None | Some(Err(_)) => {}
     }
+
+    // Non-elevated GUI under a protected directory or with `AetherDeskSvc` installed:
+    // stage exclusively in %LOCALAPPDATA% and hand off SHA-256-pinned swap to elevated self.
+    let fallback_dir = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("AetherDesk")
+        .join("update");
+    let _ = fs::create_dir_all(&fallback_dir);
+    let staged = fallback_dir.join(format!("{exe_name}.new.{}.{nonce_hex}", std::process::id()));
+    write_exclusive_new(&staged, &bytes)
+        .with_context(|| format!("failed to write staged binary {}", staged.display()))?;
+    let staged_quoted = format!("\"{}\"", staged.to_string_lossy());
+    let sha_hex = hex::encode(info.expected_sha256);
+
+    on_progress(99, "正在保存会话密码并请求管理员权限完成替换...".to_string());
+    on_before_restart(&info.latest_version);
+    crate::service_tray::shutdown_system_tray();
+    if relaunch_as_admin_with_args(&[
+        "--apply-staged-update",
+        &staged_quoted,
+        "--expected-sha256",
+        &sha_hex,
+        "--target-version",
+        &info.latest_version,
+    ])? {
+        std::process::exit(0);
+    }
+    let _ = fs::remove_file(&staged);
+    anyhow::bail!("需要管理员权限才能停止系统服务并替换程序")
 }
 
 /// TOCTOU-proof atomic swap:

@@ -592,36 +592,84 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         let mut cur_monitor = first_monitor;
         let mut cur_audio_muted = !config.audio_enabled;
         let mut first_bundle = Some((first_session, first_plan));
+        let mut reconnect_kind = ReconnectReason::HostUpdating;
         let mut attempt: u32 = 0;
 
         while !shutdown_net.load(Ordering::Relaxed) {
-            let (session, initial_plan) = if let Some((s, p)) = first_bundle.take() {
+            let (session, initial_plan, was_reconnected) = if let Some((s, p)) = first_bundle.take() {
                 attempt = 0;
-                (s, p)
+                (s, p, false)
             } else {
                 attempt += 1;
-                const MAX_UPDATE_RECONNECT_ATTEMPTS: u32 = 15;
-                if attempt > MAX_UPDATE_RECONNECT_ATTEMPTS {
-                    let _ = proxy_net.send_event(ViewportEvent::SetOverlayStatus(Some(
-                        "被控端更新重启重连超时，请重新发起连接".into(),
-                    )));
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                let max_attempts: u32 = match reconnect_kind {
+                    ReconnectReason::HostUpdating => 18,
+                    ReconnectReason::NetworkInterrupted => 12,
+                    ReconnectReason::None => 0,
+                };
+                if attempt > max_attempts {
+                    let msg = match reconnect_kind {
+                        ReconnectReason::HostUpdating => {
+                            "被控端更新重启重连超时，请关闭窗口后重新发起连接"
+                        }
+                        _ => "网络持续中断，自动重连超时，请重新发起连接",
+                    };
+                    let _ = proxy_net.send_event(ViewportEvent::SetOverlayStatus(Some(msg.into())));
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        _ = action_rx.recv() => {}
+                    }
                     let _ = proxy_net.send_event(ViewportEvent::CloseSession);
                     break;
                 }
                 let backoff = if attempt <= 8 {
-                    Duration::from_millis(1200)
+                    Duration::from_millis(1000)
                 } else {
-                    Duration::from_millis(2000)
+                    Duration::from_millis(1600)
                 };
-                let _ = proxy_net.send_event(ViewportEvent::SetOverlayStatus(Some(format!(
-                    "被控端正在应用更新并重启，正在自动恢复连接 ({attempt}/{MAX_UPDATE_RECONNECT_ATTEMPTS})..."
-                ))));
-                tokio::time::sleep(backoff).await;
-                if shutdown_net.load(Ordering::Relaxed) {
+                let banner = match reconnect_kind {
+                    ReconnectReason::HostUpdating => format!(
+                        "被控端正在应用更新并重启，正在自动恢复连接 ({attempt}/{max_attempts})..."
+                    ),
+                    _ => format!(
+                        "网络连接波动，正在自动恢复远控会话 ({attempt}/{max_attempts})..."
+                    ),
+                };
+                let _ = proxy_net.send_event(ViewportEvent::SetOverlayStatus(Some(banner)));
+
+                // Interruptible backoff: clicking Close/Disconnect cancels reconnect in 0 ms!
+                let mut user_cancelled = false;
+                let sleep_until = tokio::time::sleep(backoff);
+                tokio::pin!(sleep_until);
+                loop {
+                    tokio::select! {
+                        _ = &mut sleep_until => break,
+                        maybe_act = action_rx.recv() => {
+                            match maybe_act {
+                                None | Some(ViewportAction::Disconnect) => {
+                                    user_cancelled = true;
+                                    break;
+                                }
+                                Some(ViewportAction::SetResolution(r)) => cur_res = r,
+                                Some(ViewportAction::ScaleChanged(sc)) => cur_scale = sc,
+                                Some(ViewportAction::ToggleAudioMute) => {
+                                    cur_audio_muted = !cur_audio_muted;
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                }
+                if user_cancelled || shutdown_net.load(Ordering::Relaxed) {
+                    shutdown_net.store(true, Ordering::Relaxed);
+                    let _ = proxy_net.send_event(ViewportEvent::CloseSession);
                     break;
                 }
-                let dial = async {
+
+                // Interruptible dial bounded to 4.5s per attempt so the control window never feels stuck.
+                let dial_res = cur_res;
+                let dial_mon = cur_monitor;
+                let dial_muted = cur_audio_muted;
+                let dial_fut = async {
                     let node = AetherNode::bind_viewer(
                         config.identity.clone(),
                         config.signal_url.clone(),
@@ -633,7 +681,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                         .await?;
                     let cur_tier = neg_net.lock().active_tier();
                     let plan = plan_for_tier(
-                        cur_res,
+                        dial_res,
                         (s.desktop_width, s.desktop_height),
                         None,
                         plan_fps,
@@ -664,31 +712,84 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                         s.send_control(&msg).await?;
                     }
                     let mon_total = s.monitor_count.max(1);
-                    cur_monitor = cur_monitor % mon_total;
-                    if cur_monitor > 0 {
+                    let eff_mon = dial_mon % mon_total;
+                    if eff_mon > 0 {
                         s.send_control(&ControlMessage::SwitchMonitor {
-                            monitor_index: cur_monitor,
+                            monitor_index: eff_mon,
                         })
                         .await?;
                     }
-                    if cur_audio_muted && (s.granted_caps & CAP_AUDIO_CONTROL) != 0 {
+                    if dial_muted && (s.granted_caps & CAP_AUDIO_CONTROL) != 0 {
                         let _ = s
                             .send_control(&ControlMessage::SetAudioMuted { muted: true })
                             .await;
                     }
-                    Ok::<(ViewerSession, StreamPlan), anyhow::Error>((s, plan))
+                    Ok::<(ViewerSession, StreamPlan, u8), anyhow::Error>((s, plan, eff_mon))
+                };
+                let dial_timed = tokio::time::timeout(Duration::from_millis(4500), dial_fut);
+                tokio::pin!(dial_timed);
+                let dial_outcome = loop {
+                    tokio::select! {
+                        res = &mut dial_timed => break Some(res),
+                        maybe_act = action_rx.recv() => {
+                            match maybe_act {
+                                None | Some(ViewportAction::Disconnect) => {
+                                    user_cancelled = true;
+                                    break None;
+                                }
+                                Some(ViewportAction::SetResolution(r)) => cur_res = r,
+                                Some(ViewportAction::ScaleChanged(sc)) => cur_scale = sc,
+                                Some(ViewportAction::ToggleAudioMute) => {
+                                    cur_audio_muted = !cur_audio_muted;
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                };
+                if user_cancelled || shutdown_net.load(Ordering::Relaxed) {
+                    shutdown_net.store(true, Ordering::Relaxed);
+                    let _ = proxy_net.send_event(ViewportEvent::CloseSession);
+                    break;
                 }
-                .await;
-                match dial {
-                    Ok((s, p)) => {
+                match dial_outcome {
+                    Some(Ok(Ok((s, p, eff_mon)))) => {
+                        cur_monitor = eff_mon;
                         attempt = 0;
                         let _ = proxy_net.send_event(ViewportEvent::SetOverlayStatus(None));
-                        (s, p)
+                        (s, p, true)
                     }
-                    Err(err) => {
-                        tracing::warn!("auto-reconnect attempt {attempt} failed: {err:#}");
+                    Some(Ok(Err(err))) => {
+                        let err_str = format!("{err:#}");
+                        tracing::warn!(
+                            "auto-reconnect attempt {attempt}/{max_attempts} failed: {err_str}"
+                        );
+                        let fatal_auth =
+                            err_str.contains(aether_proto::AUTH_REJECT_INVALID_PASSCODE)
+                                || err_str.contains(aether_proto::AUTH_REJECT_INVALID_DUAL_PASSCODE)
+                                || err_str.contains(aether_proto::AUTH_REJECT_MANUAL_DECLINED)
+                                || err_str.contains(aether_proto::AUTH_REJECT_MANUAL_TIMEOUT);
+                        if fatal_auth {
+                            let _ = proxy_net.send_event(ViewportEvent::SetOverlayStatus(Some(
+                                "重连失败：对方连接密码已变更或拒绝本次连接，请重新发起连接"
+                                    .into(),
+                            )));
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                _ = action_rx.recv() => {}
+                            }
+                            let _ = proxy_net.send_event(ViewportEvent::CloseSession);
+                            break;
+                        }
                         continue;
                     }
+                    Some(Err(_)) => {
+                        tracing::warn!(
+                            "auto-reconnect attempt {attempt}/{max_attempts} timed out after 4.5s"
+                        );
+                        continue;
+                    }
+                    None => break,
                 }
             };
 
@@ -707,10 +808,12 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                     negotiator: neg_net.clone(),
                     initial_audio_muted: cur_audio_muted,
                     start_monitor: cur_monitor,
-                    initial_note: if attempt == 0 {
+                    initial_note: if !was_reconnected {
                         initial_note.clone()
-                    } else {
+                    } else if reconnect_kind == ReconnectReason::HostUpdating {
                         Some("被控端已完成更新，连接已自动恢复".into())
+                    } else {
+                        Some("网络波动已恢复，远控连接已自动重连".into())
                     },
                     fps,
                     bitrate_mbps,
@@ -726,7 +829,8 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
             cur_scale = exit_state.scale;
             cur_monitor = exit_state.monitor;
             cur_audio_muted = exit_state.audio_muted;
-            if !exit_state.should_reconnect || shutdown_net.load(Ordering::Relaxed) {
+            reconnect_kind = exit_state.reconnect_reason;
+            if reconnect_kind == ReconnectReason::None || shutdown_net.load(Ordering::Relaxed) {
                 let _ = proxy_net.send_event(ViewportEvent::CloseSession);
                 break;
             }
@@ -853,12 +957,19 @@ struct ViewerStreamConfig {
     fast_move: FastMoveSlot,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconnectReason {
+    None,
+    HostUpdating,
+    NetworkInterrupted,
+}
+
 struct SessionExitState {
     resolution: StreamResolution,
     scale: DisplayScaleMode,
     monitor: u8,
     audio_muted: bool,
-    should_reconnect: bool,
+    reconnect_reason: ReconnectReason,
 }
 
 fn handle_file_overlay_action(
@@ -1484,6 +1595,7 @@ async fn drive_viewport_controls(
     decode_queue: BoundedDecodeQueue,
     need_pli_keyframe: Arc<AtomicBool>,
     ack_notify: Arc<Notify>,
+    user_disconnected: Arc<AtomicBool>,
 ) {
     let mut last_window: Option<(u32, u32)> = None;
     let mut pending_resize: Option<tokio::time::Instant> = None;
@@ -1547,6 +1659,7 @@ async fn drive_viewport_controls(
             }
             maybe_size = size_rx.recv() => {
                 let Some(size) = maybe_size else {
+                    user_disconnected.store(true, Ordering::Relaxed);
                     break;
                 };
                 let delay_ms = if last_window.is_none() { 120 } else { 350 };
@@ -1632,6 +1745,7 @@ async fn drive_viewport_controls(
             }
             maybe_action = action_rx.recv() => {
                 let Some(action) = maybe_action else {
+                    user_disconnected.store(true, Ordering::Relaxed);
                     break;
                 };
                 if matches!(action, ViewportAction::WindowFocused) {
@@ -1655,6 +1769,7 @@ async fn drive_viewport_controls(
                     continue;
                 }
                 if matches!(action, ViewportAction::Disconnect) {
+                    user_disconnected.store(true, Ordering::Relaxed);
                     let _ = out.send(ControlMessage::Disconnect {
                         reason: "viewer disconnected".into(),
                     });
@@ -3164,6 +3279,7 @@ async fn run_viewer_streams(
     // 5. Reliable control stream receiver + in-session file/viewport control multiplexing
     let mut ctrl_rx = session.ctrl_rx;
     let conn_close_watch = session.conn.clone();
+    let local_user_disconnected = Arc::new(AtomicBool::new(false));
     let mut host_disconnect_reason: Option<String> = None;
     let mut active_udp_fp_task: Option<tokio::task::JoinHandle<()>> = None;
     let neg_ctrl_rx = setup.negotiator.clone();
@@ -3192,6 +3308,7 @@ async fn run_viewer_streams(
         decode_queue.clone(),
         need_pli_keyframe.clone(),
         ack_notify.clone(),
+        local_user_disconnected.clone(),
     ));
     let mut upload_fut = Box::pin(async {
         let mut pending_next: Option<DroppedFileBatch> = None;
@@ -3367,17 +3484,33 @@ async fn run_viewer_streams(
         }
     });
 
+    let exit_branch: String;
     loop {
         tokio::select! {
-            _ = &mut ctrl_fut => break,
-            _ = &mut upload_fut => break,
-            _ = conn_close_watch.closed() => break,
+            _ = &mut ctrl_fut => {
+                exit_branch = "ctrl_fut".to_string();
+                break;
+            }
+            _ = &mut upload_fut => {
+                exit_branch = "upload_fut".to_string();
+                local_user_disconnected.store(true, Ordering::Relaxed);
+                break;
+            }
+            _ = conn_close_watch.closed() => {
+                exit_branch = "conn_closed".to_string();
+                break;
+            }
             msg_res = aether_net::read_control_msg(&mut ctrl_rx) => {
-                let Ok(msg) = msg_res else {
-                    break;
+                let msg = match msg_res {
+                    Ok(m) => m,
+                    Err(err) => {
+                        exit_branch = format!("ctrl_rx_err({err:#})");
+                        break;
+                    }
                 };
                 match msg {
                     ControlMessage::Disconnect { reason } => {
+                        exit_branch = format!("host_disconnect({reason})");
                         host_disconnect_reason = Some(reason);
                         break;
                     }
@@ -3652,18 +3785,46 @@ async fn run_viewer_streams(
         }
     }
 
-    let host_updating = host_disconnect_reason.as_deref()
-        == Some(aether_proto::DISCONNECT_REASON_HOST_UPDATING);
-    if let Some(ref reason) = host_disconnect_reason {
-        tracing::info!("remote session closed by host: {reason}");
-    }
-    if host_updating {
-        let _ = proxy.send_event(ViewportEvent::SetOverlayStatus(Some(
-            "被控端正在应用更新并重启，正在保持窗口并自动重连...".into(),
-        )));
+    let user_disc = local_user_disconnected.load(Ordering::Relaxed);
+    let (close_summary, close_class) = aether_net::classify_quic_close(&conn_close_watch);
+    tracing::info!(
+        "viewer stream loop ended ({exit_branch}): host_reason={:?}, user_disc={user_disc}, quic_close={close_summary} ({close_class:?})",
+        host_disconnect_reason
+    );
+
+    let reconnect_reason = if user_disc {
+        ReconnectReason::None
+    } else if host_disconnect_reason.as_deref() == Some(aether_proto::DISCONNECT_REASON_HOST_UPDATING)
+        || close_class == aether_net::QuicCloseClass::HostUpdatingRestart
+    {
+        ReconnectReason::HostUpdating
+    } else if host_disconnect_reason.as_deref()
+        == Some(aether_proto::DISCONNECT_REASON_TRANSPORT_INTERRUPTED)
+    {
+        ReconnectReason::NetworkInterrupted
+    } else if host_disconnect_reason.is_some()
+        || close_class == aether_net::QuicCloseClass::ExplicitUserDisconnect
+    {
+        ReconnectReason::None
     } else {
-        // Close the remote control window immediately on normal user/peer disconnect.
-        let _ = proxy.send_event(ViewportEvent::CloseSession);
+        ReconnectReason::NetworkInterrupted
+    };
+
+    match reconnect_reason {
+        ReconnectReason::HostUpdating => {
+            let _ = proxy.send_event(ViewportEvent::SetOverlayStatus(Some(
+                "被控端正在应用更新并重启，正在保持窗口并自动重连...".into(),
+            )));
+        }
+        ReconnectReason::NetworkInterrupted => {
+            let _ = proxy.send_event(ViewportEvent::SetOverlayStatus(Some(
+                "网络连接波动，正在保持窗口并自动恢复远控会话...".into(),
+            )));
+        }
+        ReconnectReason::None => {
+            // Close the remote control window immediately on explicit user/peer disconnect.
+            let _ = proxy.send_event(ViewportEvent::CloseSession);
+        }
     }
 
     if let Some(prev) = active_udp_fp_task.take() {
@@ -3695,7 +3856,6 @@ async fn run_viewer_streams(
     })
     .await;
 
-    let should_reconnect = host_updating;
     let res_out = *resolution_state.lock();
     let scale_out = *scale_state.lock();
     let mon_out = active_monitor.load(Ordering::Relaxed);
@@ -3705,7 +3865,7 @@ async fn run_viewer_streams(
         scale: scale_out,
         monitor: mon_out,
         audio_muted: muted_out,
-        should_reconnect,
+        reconnect_reason,
     }
 }
 

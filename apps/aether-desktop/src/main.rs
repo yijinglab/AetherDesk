@@ -236,6 +236,8 @@ struct ServiceHostCommand {
     pub approval_response_id: u64,
     #[serde(default)]
     pub approval_accepted: bool,
+    #[serde(default)]
+    pub republish_lease_seq: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -951,7 +953,7 @@ fn run_headless_service_host() -> anyhow::Result<()> {
     // start with a brand-new temporary passcode.
     let init_passcode = init_cmd
         .as_ref()
-        .filter(|c| c.issued_at_unix_ms > 0 && now_unix_ms().saturating_sub(c.issued_at_unix_ms) <= 30_000)
+        .filter(|c| c.issued_at_unix_ms > 0 && now_unix_ms().saturating_sub(c.issued_at_unix_ms) <= 90_000)
         .map(|c| c.active_passcode.trim().to_string())
         .filter(|p| p.len() == 6 && p.chars().all(|ch| ch.is_ascii_digit()))
         .unwrap_or_else(generate_6digit_passcode);
@@ -982,12 +984,14 @@ fn run_headless_service_host() -> anyhow::Result<()> {
     rt.block_on(async move {
         let short_code = identity.short_code().to_string();
         let node = AetherNode::bind(identity, sig_url.clone(), relay_url.clone()).await?;
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = tokio::time::timeout(Duration::from_millis(1500), node.endpoint().online()).await;
         let _ = node.publish_lease_once().await;
         let node_repub = node.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-            let _ = node_repub.publish_lease_once().await;
+            for delay_ms in [1200u64, 2300u64] {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let _ = node_repub.publish_lease_once().await;
+            }
         });
 
         let active_session: Arc<Mutex<Option<ActiveHostSession>>> = Arc::new(Mutex::new(None));
@@ -1038,6 +1042,10 @@ fn run_headless_service_host() -> anyhow::Result<()> {
         let mut last_approval_resp_id = init_cmd
             .as_ref()
             .map(|c| c.approval_response_id)
+            .unwrap_or(0);
+        let mut last_republish_seq = init_cmd
+            .as_ref()
+            .map(|c| c.republish_lease_seq)
             .unwrap_or(0);
         let mut last_sig = sig_url.unwrap_or_default();
         let mut last_rel = relay_url.unwrap_or_default();
@@ -1097,6 +1105,22 @@ fn run_headless_service_host() -> anyhow::Result<()> {
                                 sess.stop_flag.store(true, Ordering::Relaxed);
                             }
                             status_ipc.lock().active_sharing_banner.clear();
+                            status_dirty = true;
+                        }
+                        if cmd.republish_lease_seq != last_republish_seq {
+                            last_republish_seq = cmd.republish_lease_seq;
+                            node_ipc.refresh_transport_after_session().await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(1500),
+                                node_ipc.endpoint().online(),
+                            )
+                            .await;
+                            let _ = node_ipc.publish_lease_once().await;
+                            let node_follow = node_ipc.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(1000)).await;
+                                let _ = node_follow.publish_lease_once().await;
+                            });
                             status_dirty = true;
                         }
                         let new_sig = cmd.signal_url.trim().to_string();
@@ -1778,6 +1802,7 @@ fn main() -> anyhow::Result<()> {
         require_manual_approval: require_manual_approval_initial,
         approval_response_id: prev_cmd.approval_response_id,
         approval_accepted: prev_cmd.approval_accepted,
+        republish_lease_seq: prev_cmd.republish_lease_seq,
     }));
     let approval_controller = GuiApprovalPromptController::new(ui.as_weak(), ipc_cmd.clone());
 
@@ -2254,6 +2279,7 @@ fn main() -> anyhow::Result<()> {
         let auto_rot_boot = auto_rotate_passcode.clone();
         let req_appr_boot = require_manual_approval.clone();
         let appr_ctrl_boot = approval_controller.clone();
+        let ipc_boot = ipc_cmd.clone();
         let node_holder = shared_node.clone();
         let ui_weak = ui.as_weak();
         let default_sig = ui.get_signal_url_input().to_string();
@@ -2389,9 +2415,10 @@ fn main() -> anyhow::Result<()> {
                     }
                 };
 
-                // Give iroh 250ms to bind local sockets & publish immediately so post-update
-                // auto-reconnect finds the restarted Host within ~1s, then refresh again at +1s.
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                // Wait up to 1.5s for iroh home-relay & QAD discovery so the very first lease
+                // already carries the active relay URL + public UDP addresses.
+                let _ = tokio::time::timeout(Duration::from_millis(1500), node.endpoint().online())
+                    .await;
                 let mut last_ticket = node.export_direct_ticket();
                 let _ = node.publish_lease_once().await;
                 *node_holder.write() = Some(node.clone());
@@ -2403,33 +2430,6 @@ fn main() -> anyhow::Result<()> {
                     if let Some(w) = ui_ready.upgrade() {
                         w.set_direct_ticket(initial_ticket.into());
                         w.set_status_text(format!("QUIC 就绪 ({relay_summary})").into());
-                    }
-                });
-
-                // Background watcher that cleanly hands host ownership to `AetherDeskSvc` the
-                // moment the user installs/starts the Windows SYSTEM service (never cancels an
-                // in-flight handshake via `tokio::select!`).
-                let node_watch = node.clone();
-                let sess_watch = sess_holder.clone();
-                let holder_watch = node_holder.clone();
-                let svc_watcher = tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(Duration::from_millis(450));
-                    loop {
-                        tick.tick().await;
-                        if node_watch.endpoint().is_closed() {
-                            break;
-                        }
-                        if service_tray::is_service_running() {
-                            tracing::info!(
-                                "AetherDeskSvc detected running; handing host listener ownership to SYSTEM service"
-                            );
-                            if let Some(prev) = sess_watch.lock().clone() {
-                                prev.stop_flag.store(true, Ordering::Relaxed);
-                            }
-                            *holder_watch.write() = None;
-                            node_watch.shutdown().await;
-                            break;
-                        }
                     }
                 });
 
@@ -2471,6 +2471,42 @@ fn main() -> anyhow::Result<()> {
                                     w.set_direct_ticket(next_ticket.into());
                                 }
                             });
+                        }
+                    }
+                });
+
+                // Background watcher that cleanly hands host ownership to `AetherDeskSvc` the
+                // moment the user installs/starts the Windows SYSTEM service, aborting GUI lease
+                // publishes FIRST and instructing `AetherDeskSvc` to re-claim the Relay & Signal
+                // lease right after GUI's duplicate Endpoint shuts down.
+                let node_watch = node.clone();
+                let sess_watch = sess_holder.clone();
+                let holder_watch = node_holder.clone();
+                let ticket_abort = ticket_task.abort_handle();
+                let ipc_watch = ipc_boot.clone();
+                let svc_watcher = tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_millis(450));
+                    loop {
+                        tick.tick().await;
+                        if node_watch.endpoint().is_closed() {
+                            break;
+                        }
+                        if service_tray::is_service_running() {
+                            tracing::info!(
+                                "AetherDeskSvc detected running; handing host listener ownership to SYSTEM service"
+                            );
+                            ticket_abort.abort();
+                            if let Some(prev) = sess_watch.lock().clone() {
+                                prev.stop_flag.store(true, Ordering::Relaxed);
+                            }
+                            *holder_watch.write() = None;
+                            node_watch.shutdown().await;
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            ipc_watch.update(|c| {
+                                c.republish_lease_seq =
+                                    c.republish_lease_seq.wrapping_add(1).max(1);
+                            });
+                            break;
                         }
                     }
                 });
@@ -2716,8 +2752,17 @@ fn main() -> anyhow::Result<()> {
                     },
                     move |target_ver| {
                         // Triggered ONLY at 99% after cryptographic SHA-256 + PE64 verification passes:
-                        // 1. Seal the current 6-digit temporary passcode in a one-time DPAPI lease.
-                        let cur_pass = pass_handoff.read().clone();
+                        // 1. Seal the exact active 6-digit temporary passcode (preferring `AetherDeskSvc`'s
+                        //    live passcode when the service is active) in a one-time DPAPI lease.
+                        let svc_active = service_tray::is_service_running();
+                        let cur_pass = if svc_active {
+                            read_json_file::<ServiceHostStatus>(&service_status_path())
+                                .map(|st| st.active_passcode.trim().to_string())
+                                .filter(|p| p.len() == 6 && p.chars().all(|ch| ch.is_ascii_digit()))
+                                .unwrap_or_else(|| pass_handoff.read().clone())
+                        } else {
+                            pass_handoff.read().clone()
+                        };
                         save_one_time_update_passcode_lease(&cur_pass, target_ver);
 
                         // 2. Gracefully notify any active remote Viewer with `DISCONNECT_REASON_HOST_UPDATING`
@@ -2732,13 +2777,24 @@ fn main() -> anyhow::Result<()> {
                                 std::thread::sleep(Duration::from_millis(20));
                             }
                         }
-                        if service_tray::is_service_running() {
+                        if svc_active {
                             ipc_handoff.update(|c| {
                                 c.prepare_update_restart_seq =
                                     c.prepare_update_restart_seq.wrapping_add(1).max(1);
                                 c.active_passcode = cur_pass.clone();
                             });
-                            std::thread::sleep(Duration::from_millis(350));
+                            // Give `AetherDeskSvc` time to poll `service_cmd.json` (100ms) and flush
+                            // `DISCONNECT_REASON_HOST_UPDATING` (up to 265ms) before `stop_service_if_running`.
+                            std::thread::sleep(Duration::from_millis(250));
+                            for _ in 0..10 {
+                                let banner_cleared =
+                                    read_json_file::<ServiceHostStatus>(&service_status_path())
+                                        .is_some_and(|st| st.active_sharing_banner.trim().is_empty());
+                                if banner_cleared {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
                         }
                     },
                 )
