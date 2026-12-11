@@ -1320,11 +1320,7 @@ pub async fn serve_authenticated_peer(
                     } else {
                         max_fps
                     };
-                    guard.decision.target_bitrate_kbps = if auto_bitrate {
-                        15_000u32.clamp(min_bitrate_kbps, max_bitrate_kbps)
-                    } else {
-                        max_bitrate_kbps
-                    };
+                    guard.decision.target_bitrate_kbps = abr.current_bitrate_kbps();
                     guard.auto_fps = auto_fps;
                     guard.auto_bitrate = auto_bitrate;
                     guard.force_keyframe = true;
@@ -1357,7 +1353,10 @@ pub async fn serve_authenticated_peer(
                         "viewer requested stream size up to {max_width}x{max_height} (clamped {eff_w}x{eff_h}, tier={:?})",
                         g.min_locked_tier
                     );
-                    g.max_output = (eff_w, eff_h);
+                    if g.max_output != (eff_w, eff_h) {
+                        g.max_output = (eff_w, eff_h);
+                        g.force_keyframe = true;
+                    }
                     drop(g);
                     wake_ctrl.notify();
                 }
@@ -2939,7 +2938,7 @@ pub async fn serve_authenticated_peer(
                 }
                 let local_drop_count = pacer_drop_count.load(Ordering::Relaxed);
                 let state_snap = *shared_cfg.lock();
-                let (active_enc_w, active_enc_h) = {
+                let (active_enc_w, _active_enc_h) = {
                     let (ew, eh) = encoder.encoded_dims();
                     if ew > 0 && eh > 0 {
                         (ew, eh)
@@ -2950,26 +2949,16 @@ pub async fn serve_authenticated_peer(
                         )
                     }
                 };
-                // Single-pipe Intel UHD / Iris Xe PAK CABAC throughput scales inversely with output
-                // bitstream bitrate (`100 Mbps` at 2880x1920 stalled PAK at 33-53 ms/frame, whereas
-                // `<= 28-36 Mbps` finishes in ~9-14 ms with visually lossless screen text!). Apply a
-                // resolution-aware Auto-Bitrate sweet-spot ceiling only when `auto_bitrate` is active
-                // on Intel oneVPL, leaving manual bitrates and discrete NVIDIA/AMD GPUs uncapped.
+                // Single-pipe Intel UHD / Iris Xe PAK CABAC throughput stalls near 100 Mbps, whereas
+                // 36-40 Mbps finishes cleanly in <14 ms with visually lossless screen text across all
+                // resolutions. Keep this safety ceiling resolution-independent so 720p/1080p/2K/4K
+                // all receive the exact same optimal bitrate.
                 let effective_target_kbps = if state_snap.auto_bitrate
                     && !state_snap.yuv444
                     && encoder.is_intel_vpl()
                 {
-                    let px = u64::from(active_enc_w) * u64::from(active_enc_h);
                     let want_hevc_now = state_snap.hevc && !state_snap.force_openh264;
-                    let vpl_cap = if px <= 1920 * 1200 {
-                        if want_hevc_now { 18_000 } else { 24_000 }
-                    } else if px <= 2880 * 1920 {
-                        if want_hevc_now { 24_000 } else { 32_000 }
-                    } else if want_hevc_now {
-                        32_000
-                    } else {
-                        40_000
-                    };
+                    let vpl_cap = if want_hevc_now { 36_000 } else { 40_000 };
                     state_snap.decision.target_bitrate_kbps.min(vpl_cap)
                 } else {
                     state_snap.decision.target_bitrate_kbps

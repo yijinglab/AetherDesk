@@ -198,6 +198,9 @@ pub struct AbrController {
     /// `true` = FluidMotion (`极致跟手流畅`): lock native resolution AND keep full target FPS on
     /// weak networks, adapting strictly by lowering bitrate (and relaxing MaxQP at low bitrates).
     fluid_motion: bool,
+    /// Preserves the live converged auto-bitrate across mid-session `ConfigureStream` +
+    /// `NegotiateStream` pairs (e.g., FPS cap or degrade-policy changes) once RTT is measured.
+    prev_auto_bitrate_kbps: Option<u32>,
 }
 
 impl AbrController {
@@ -233,7 +236,13 @@ impl AbrController {
             recent_sent_kbps: None,
             congested_qp_released: false,
             fluid_motion: false,
+            prev_auto_bitrate_kbps: None,
         }
+    }
+
+    /// Returns the controller's active target bitrate in kbps.
+    pub fn current_bitrate_kbps(&self) -> u32 {
+        self.current_bitrate_kbps
     }
 
     /// Configures weak-network degradation policy:
@@ -247,6 +256,12 @@ impl AbrController {
     }
 
     pub fn set_user_limits(&mut self, target_bitrate_kbps: u32, max_fps: u8) {
+        // Preserve live auto-bitrate before switching off auto mode so a paired `NegotiateStream`
+        // (e.g. FPS/policy update mid-session) restores the converged link bitrate seamlessly.
+        let had_live_rtt = self.baseline_rtt_us.is_some();
+        if self.auto_bitrate && had_live_rtt {
+            self.prev_auto_bitrate_kbps = Some(self.current_bitrate_kbps);
+        }
         // Respect the user's explicit bitrate ceiling (1..=1000 Mbps) so ABR never overshoots into
         // uplink saturation, while keeping a readable floor before stepping down FPS.
         self.auto_bitrate = false;
@@ -261,18 +276,20 @@ impl AbrController {
         self.min_fps = 24.min(fps);
         self.max_fps = fps;
         self.current_fps = fps;
-        self.baseline_rtt_us = None;
-        self.rtt_floor.clear();
-        self.delivery = None;
-        self.path_class_seen = false;
-        self.last_backoff_at = None;
-        self.last_ramp_at = None;
-        self.last_fps_up_at = None;
-        self.last_fps_down_at = None;
-        self.congested_streak = 0;
-        self.smoothed_qdelay_us = 0;
-        self.recent_sent_kbps = None;
-        self.congested_qp_released = false;
+        if !had_live_rtt {
+            self.baseline_rtt_us = None;
+            self.rtt_floor.clear();
+            self.delivery = None;
+            self.path_class_seen = false;
+            self.last_backoff_at = None;
+            self.last_ramp_at = None;
+            self.last_fps_up_at = None;
+            self.last_fps_down_at = None;
+            self.congested_streak = 0;
+            self.smoothed_qdelay_us = 0;
+            self.recent_sent_kbps = None;
+            self.congested_qp_released = false;
+        }
     }
 
     /// Enables automatic bandwidth and/or frame-rate negotiation while keeping optional manual caps.
@@ -285,6 +302,12 @@ impl AbrController {
         min_bitrate_kbps: u32,
         max_bitrate_kbps: u32,
     ) {
+        let had_live_rtt = self.baseline_rtt_us.is_some();
+        let preserved_auto = if self.auto_bitrate && had_live_rtt {
+            Some(self.current_bitrate_kbps)
+        } else {
+            self.prev_auto_bitrate_kbps.take()
+        };
         self.auto_fps = auto_fps;
         self.auto_bitrate = auto_bitrate;
         let clamped_min_fps = min_fps.clamp(15, if auto_fps { 60 } else { 120 });
@@ -303,23 +326,30 @@ impl AbrController {
         self.min_bitrate_kbps = clamped_min_br;
         self.max_bitrate_kbps = clamped_max_br;
         if auto_bitrate {
-            // Start at 15 Mbps so 2K/4K opening keyframes are crisp; VBR spends minimal bits while static.
-            self.current_bitrate_kbps = 15_000u32.clamp(clamped_min_br, clamped_max_br);
+            if let Some(live_kbps) = preserved_auto {
+                self.current_bitrate_kbps = live_kbps.clamp(clamped_min_br, clamped_max_br);
+            } else {
+                // Start at 15 Mbps so opening keyframes are crisp; VBR spends minimal bits while static.
+                self.current_bitrate_kbps = 15_000u32.clamp(clamped_min_br, clamped_max_br);
+            }
         } else {
+            self.prev_auto_bitrate_kbps = None;
             self.current_bitrate_kbps = clamped_max_br;
         }
-        self.baseline_rtt_us = None;
-        self.rtt_floor.clear();
-        self.delivery = None;
-        self.path_class_seen = false;
-        self.last_backoff_at = None;
-        self.last_ramp_at = None;
-        self.last_fps_up_at = None;
-        self.last_fps_down_at = None;
-        self.congested_streak = 0;
-        self.smoothed_qdelay_us = 0;
-        self.recent_sent_kbps = None;
-        self.congested_qp_released = false;
+        if !had_live_rtt {
+            self.baseline_rtt_us = None;
+            self.rtt_floor.clear();
+            self.delivery = None;
+            self.path_class_seen = false;
+            self.last_backoff_at = None;
+            self.last_ramp_at = None;
+            self.last_fps_up_at = None;
+            self.last_fps_down_at = None;
+            self.congested_streak = 0;
+            self.smoothed_qdelay_us = 0;
+            self.recent_sent_kbps = None;
+            self.congested_qp_released = false;
+        }
     }
 
     /// Updates the active 5-tier network path classification so ABR clamps its ceiling to the
@@ -598,7 +628,7 @@ impl AbrController {
                 if is_low_rtt_direct {
                     sent < 3_500 && sent.saturating_mul(4) < self.current_bitrate_kbps
                 } else {
-                    sent.saturating_mul(4) < self.current_bitrate_kbps
+                    sent < 2_500 && sent.saturating_mul(4) < self.current_bitrate_kbps
                 }
             });
 
@@ -1600,6 +1630,44 @@ mod tests {
             d_resume.target_bitrate_kbps <= 12_000,
             "WAN idle resume must soft-start <=12 Mbps, got {}",
             d_resume.target_bitrate_kbps
+        );
+    }
+
+    #[test]
+    fn test_mid_session_renegotiation_preserves_bitrate_and_low_res_motion_ramps() {
+        // 1. Clean LAN session ramped to >= 40 Mbps must NOT reset back to 15 Mbps when a
+        //    mid-session ConfigureStream + NegotiateStream pair arrives (e.g. FPS/policy change).
+        let mut lan = AbrController::new(15_000, 60);
+        lan.set_auto_negotiation(true, true, 15, 60, 2_000, 1_000_000);
+        lan.set_network_tier(NetworkTier::Tier1Lan);
+        let t0 = Instant::now();
+        let d0 = lan.on_path_sample_at(t0, 0, 1_000, 3_000, true);
+        assert_eq!(d0.target_bitrate_kbps, 40_000);
+
+        lan.set_user_limits(40_000, 30);
+        lan.set_auto_negotiation(false, true, 30, 30, 2_000, 1_000_000);
+        assert_eq!(
+            lan.current_bitrate_kbps(),
+            40_000,
+            "mid-session renegotiation dropped clean LAN bitrate"
+        );
+
+        // 2. Active 720p/1080p motion (~3 Mbps) on a clean Tier3 P2P link must ramp above 15 Mbps
+        //    to optimal bitrate rather than freezing at the 15 Mbps startup value.
+        let mut p2p = AbrController::new(15_000, 60);
+        p2p.set_auto_negotiation(true, true, 15, 60, 2_000, 1_000_000);
+        p2p.set_network_tier(NetworkTier::Tier3Ipv4P2p);
+        let mut t = Instant::now();
+        let mut d = p2p.on_path_sample_at(t, 0, 1_000, 22_000, true);
+        for _ in 0..8 {
+            t += Duration::from_secs(1);
+            p2p.note_sent_rate_at(t, 3_000);
+            d = p2p.on_path_sample_at(t, 0, 1_000, 22_000, true);
+        }
+        assert!(
+            d.target_bitrate_kbps > 30_000,
+            "active 720p/1080p motion on clean P2P stayed stuck at {} kbps",
+            d.target_bitrate_kbps
         );
     }
 }

@@ -173,7 +173,6 @@ fn plan_for_tier(
     if tier.clamps_to_1080p() {
         plan.max_output = clamp_max_dims_for_tier(plan.max_output.0, plan.max_output.1, tier);
         plan.output = clamp_max_dims_for_tier(plan.output.0, plan.output.1, tier);
-        plan.bitrate_kbps = plan.bitrate_kbps.min(18_000);
     }
     plan
 }
@@ -295,21 +294,12 @@ pub fn stream_control_messages_with_policy(
     let auto_fps = fps == 0;
     let auto_bitrate = bitrate_mbps == 0;
     let init_fps = if auto_fps { 60 } else { fps };
-    let base_kbps = if auto_bitrate {
-        let max_init_kbps = if plan.output.0 >= 3840 { 40_000 } else { 25_000 };
-        let h264_target = plan.bitrate_kbps.clamp(12_000, max_init_kbps);
-        if hevc {
-            aether_codec::rate_plan::hevc_target_bitrate_kbps(h264_target).max(12_000)
-        } else {
-            h264_target
-        }
+    // Always encode at optimal VBR bitrate regardless of resolution preset (720p/1080p/2K/4K/Auto/Native);
+    // only weak-network congestion detected by Host ABR lowers bitrate.
+    let init_kbps = if auto_bitrate {
+        aether_codec::OPTIMAL_STREAM_BITRATE_KBPS
     } else {
         bitrate_mbps.clamp(1, 1000).saturating_mul(1_000)
-    };
-    let init_kbps = if yuv444 && auto_bitrate {
-        base_kbps.max(12_000)
-    } else {
-        base_kbps
     };
     let auto_min_fps = if fluid_motion { 30 } else { 15 };
     let mut msgs = vec![
@@ -347,6 +337,29 @@ pub fn stream_control_messages_with_policy(
     ]);
     if fluid_motion {
         msgs.push(ControlMessage::SetDegradePolicy { fluid_motion: true });
+    }
+    msgs
+}
+
+/// Pure resolution-only control messages emitted when switching resolution presets or resizing the
+/// window in `Auto` mode. Updates only `StreamViewport` (and optional `SetVirtualDisplayMode`) so
+/// the Host's active optimal bitrate and ABR network estimator are never reset or reduced.
+pub fn resolution_only_control_messages(
+    plan: StreamPlan,
+    fps: u8,
+    emit_vdd_mode: bool,
+) -> Vec<ControlMessage> {
+    let init_fps = if fps == 0 { 60 } else { fps };
+    let mut msgs = vec![ControlMessage::StreamViewport {
+        max_width: plan.max_output.0,
+        max_height: plan.max_output.1,
+    }];
+    if emit_vdd_mode && plan.max_output.0 < 65_535 && plan.max_output.1 < 65_535 {
+        msgs.push(ControlMessage::SetVirtualDisplayMode {
+            width: plan.max_output.0,
+            height: plan.max_output.1,
+            refresh_hz: u16::from(init_fps.max(60)),
+        });
     }
     msgs
 }
@@ -1153,8 +1166,6 @@ async fn handle_viewport_action(
         let is_owned_vdd = topology.active_is_owned_vdd.load(Ordering::Relaxed);
         let cur_fps = prefs.fps.load(Ordering::Relaxed);
         let cur_plan_fps = if cur_fps == 0 { 60 } else { cur_fps };
-        let cur_yuv = prefs.yuv444.load(Ordering::Relaxed);
-        let cur_fluid = prefs.fluid_motion.load(Ordering::Relaxed);
         let tier_now = prefs.active_tier();
         let unclamped_plan = next_res.plan(host, last_window, cur_plan_fps);
         let plan = plan_for_tier(next_res, host, last_window, cur_plan_fps, tier_now);
@@ -1176,19 +1187,8 @@ async fn handle_viewport_action(
                 return false;
             }
         }
-        for msg in stream_control_messages_with_policy(
-            plan,
-            cur_fps,
-            bitrate_mbps,
-            cur_yuv,
-            tier_now.uses_hevc(),
-            cur_fluid,
-        ) {
-            if (!is_owned_vdd || tier_now.clamps_to_1080p())
-                && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. })
-            {
-                continue;
-            }
+        let emit_vdd = is_owned_vdd && !tier_now.clamps_to_1080p();
+        for msg in resolution_only_control_messages(plan, cur_fps, emit_vdd) {
             if out.send(msg).is_err() {
                 return false;
             }
@@ -1636,30 +1636,15 @@ async fn drive_viewport_controls(
                 emit_toolbar();
                 let cur_res = *resolution.lock();
                 let host = *topology.effective_host_dims.lock();
-                let is_owned_vdd = topology.active_is_owned_vdd.load(Ordering::Relaxed);
                 let fps = prefs.fps.load(Ordering::Relaxed);
                 let plan_fps = if fps == 0 { 60 } else { fps };
-                let yuv444 = prefs.yuv444.load(Ordering::Relaxed);
-                let fluid_motion = prefs.fluid_motion.load(Ordering::Relaxed);
                 let tier_now = prefs.active_tier();
                 let plan = plan_for_tier(cur_res, host, last_window, plan_fps, tier_now);
                 if plan.output != last.output || plan.max_output != last.max_output {
                     last = plan;
-                    for msg in stream_control_messages_with_policy(
-                        plan,
-                        fps,
-                        bitrate_mbps,
-                        yuv444,
-                        tier_now.uses_hevc(),
-                        fluid_motion,
-                    ) {
-                        // Do not re-emit `SetVirtualDisplayMode` in response to `DisplayTopologyChanged`:
-                        // the virtual display just reported its newly applied mode, so only update
-                        // encoder `StreamViewport` + `ConfigureStream` bitrate/FPS!
-                        if matches!(msg, ControlMessage::SetVirtualDisplayMode { .. }) {
-                            continue;
-                        }
-                        let _ = is_owned_vdd;
+                    // Do not re-emit `SetVirtualDisplayMode` in response to `DisplayTopologyChanged`,
+                    // and only send `StreamViewport` so active bitrate / ABR stays intact.
+                    for msg in resolution_only_control_messages(plan, fps, false) {
                         if out.send(msg).is_err() {
                             return;
                         }
@@ -1686,25 +1671,12 @@ async fn drive_viewport_controls(
                     let is_owned_vdd = topology.active_is_owned_vdd.load(Ordering::Relaxed);
                     let fps = prefs.fps.load(Ordering::Relaxed);
                     let plan_fps = if fps == 0 { 60 } else { fps };
-                    let yuv444 = prefs.yuv444.load(Ordering::Relaxed);
-                    let fluid_motion = prefs.fluid_motion.load(Ordering::Relaxed);
                     let tier_now = prefs.active_tier();
                     let plan = plan_for_tier(cur_res, host, last_window, plan_fps, tier_now);
                     if plan.output != last.output {
                         last = plan;
-                        for msg in stream_control_messages_with_policy(
-                            plan,
-                            fps,
-                            bitrate_mbps,
-                            yuv444,
-                            tier_now.uses_hevc(),
-                            fluid_motion,
-                        ) {
-                            if (!is_owned_vdd || tier_now.clamps_to_1080p())
-                                && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. })
-                            {
-                                continue;
-                            }
+                        let emit_vdd = is_owned_vdd && !tier_now.clamps_to_1080p();
+                        for msg in resolution_only_control_messages(plan, fps, emit_vdd) {
                             if out.send(msg).is_err() {
                                 return;
                             }
@@ -3927,7 +3899,7 @@ mod tests {
             msgs[3],
             ControlMessage::ConfigureStream {
                 max_fps: 60,
-                target_bitrate_kbps: 12_000,
+                target_bitrate_kbps: aether_codec::OPTIMAL_STREAM_BITRATE_KBPS,
                 yuv444: true
             }
         ));
@@ -3941,6 +3913,38 @@ mod tests {
                 ..
             }
         ));
+
+        // All resolution presets (720p/1080p/2K/4K) must request the same optimal bitrate.
+        for r in [
+            StreamResolution::Fixed720p,
+            StreamResolution::Fixed1080p,
+            StreamResolution::Fixed1440p,
+            StreamResolution::Fixed2160p,
+        ] {
+            let p = r.plan((3840, 2160), None, 60);
+            let m = stream_control_messages(p, 0, 0, false, true);
+            assert!(matches!(
+                m[3],
+                ControlMessage::ConfigureStream {
+                    target_bitrate_kbps: aether_codec::OPTIMAL_STREAM_BITRATE_KBPS,
+                    ..
+                }
+            ));
+        }
+
+        // Pure resolution switching emits only StreamViewport (+ optional SetVirtualDisplayMode).
+        let res_only = resolution_only_control_messages(plan, 0, false);
+        assert_eq!(res_only.len(), 1);
+        assert!(matches!(
+            res_only[0],
+            ControlMessage::StreamViewport {
+                max_width: 1920,
+                max_height: 1080
+            }
+        ));
+        let res_with_vdd = resolution_only_control_messages(plan, 0, true);
+        assert_eq!(res_with_vdd.len(), 2);
+        assert!(matches!(res_with_vdd[1], ControlMessage::SetVirtualDisplayMode { .. }));
 
         let fluid_msgs = stream_control_messages_with_policy(plan, 0, 0, false, true, true);
         assert_eq!(fluid_msgs.len(), 6);
@@ -3974,9 +3978,10 @@ mod tests {
         // once DisplayTopologyChanged flips active_is_owned_vdd=true, MAX_STREAM_DIMS unlocks 4K.
         let phy_plan = StreamResolution::Fixed2160p.plan((1920, 1080), None, 60);
         assert_eq!(phy_plan.output, (1920, 1080));
+        assert_eq!(phy_plan.bitrate_kbps, aether_codec::OPTIMAL_STREAM_BITRATE_KBPS);
         let vdd_plan = StreamResolution::Fixed2160p.plan(MAX_STREAM_DIMS, None, 60);
         assert_eq!(vdd_plan.output, (3840, 2160));
-        assert!(vdd_plan.bitrate_kbps > phy_plan.bitrate_kbps);
+        assert_eq!(vdd_plan.bitrate_kbps, phy_plan.bitrate_kbps);
     }
 
     #[test]

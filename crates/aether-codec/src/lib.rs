@@ -725,8 +725,9 @@ impl StreamResolution {
         }
     }
 
-    /// Works out the stream limit, the resulting stream size for a `host` desktop, and a starting
-    /// bitrate. `window` is the Viewer surface size if already known (`Auto` uses 1080p until then).
+    /// Works out the stream limit, the resulting stream size for a `host` desktop, and the optimal
+    /// starting bitrate (independent of resolution; only weak networks lower bitrate via ABR).
+    /// `window` is the Viewer surface size if already known (`Auto` uses 1080p until then).
     pub fn plan(self, host: (u32, u32), window: Option<(u32, u32)>, fps: u8) -> StreamPlan {
         const AUTO_INITIAL_MAX: (u32, u32) = (1920, 1080);
         let max_output = match (self, window) {
@@ -736,13 +737,19 @@ impl StreamResolution {
             (_, None) => self.max_output(AUTO_INITIAL_MAX),
         };
         let output = fit_within(host.0, host.1, max_output.0, max_output.1);
+        let _ = fps;
         StreamPlan {
             max_output,
             output,
-            bitrate_kbps: recommended_bitrate_kbps(output.0, output.1, fps),
+            bitrate_kbps: OPTIMAL_STREAM_BITRATE_KBPS,
         }
     }
 }
+
+/// Optimal resolution-independent VBR target bitrate (kbps) used across all resolution presets
+/// (`Native` / `Auto` / `4K` / `2K` / `1080p` / `720p`). Hardware VBR with `MinQP` naturally spends
+/// ~0 kbps on static frames and only what pixels need; only weak networks back off via ABR.
+pub const OPTIMAL_STREAM_BITRATE_KBPS: u32 = 40_000;
 
 /// Stream settings a Viewer asks the Host for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4116,12 +4123,25 @@ mod tests {
 
         let native = StreamResolution::Native.plan((3840, 2160), Some((1280, 720)), 60);
         assert_eq!(native.output, (3840, 2160));
+        assert_eq!(native.bitrate_kbps, OPTIMAL_STREAM_BITRATE_KBPS);
         let auto = StreamResolution::Auto.plan((3840, 2160), Some((1632, 918)), 60);
         assert_eq!(auto.output, (1632, 896));
+        assert_eq!(auto.bitrate_kbps, OPTIMAL_STREAM_BITRATE_KBPS);
         let before_window = StreamResolution::Auto.plan((3840, 2160), None, 60);
         assert_eq!(before_window.output, (1920, 1080));
+        assert_eq!(before_window.bitrate_kbps, OPTIMAL_STREAM_BITRATE_KBPS);
         let small_host = StreamResolution::Fixed2160p.plan((1366, 768), None, 60);
         assert_eq!(small_host.output, (1366, 768));
+        assert_eq!(small_host.bitrate_kbps, OPTIMAL_STREAM_BITRATE_KBPS);
+        for res in [
+            StreamResolution::Fixed2160p,
+            StreamResolution::Fixed1440p,
+            StreamResolution::Fixed1080p,
+            StreamResolution::Fixed720p,
+        ] {
+            let p = res.plan((3840, 2160), None, 60);
+            assert_eq!(p.bitrate_kbps, OPTIMAL_STREAM_BITRATE_KBPS);
+        }
     }
 
     #[test]
