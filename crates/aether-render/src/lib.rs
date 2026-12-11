@@ -73,8 +73,10 @@ mod win32_viewport {
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_DONOTROUND: u32 = 1;
     const DWMWCP_ROUND: u32 = 2;
-    // Slate-800 (`#1E293B`) in Win32 COLORREF `0x00BBGGRR`
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+    // Slate-300 (`#CBD5E1`) in Win32 COLORREF `0x00BBGGRR`
     const BORDER_COLOR_LIGHT: u32 = 0x00E1_D5CB;
 
     const CURSOR_MODE_NATIVE: u8 = 0;
@@ -825,6 +827,30 @@ mod win32_viewport {
             {
                 st.fullscreen.store(fullscreen, Ordering::Release);
             }
+            unsafe {
+                let corner_pref: u32 = if fullscreen {
+                    DWMWCP_DONOTROUND
+                } else {
+                    DWMWCP_ROUND
+                };
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&corner_pref as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let border_col: u32 = if fullscreen {
+                    DWMWA_COLOR_NONE
+                } else {
+                    BORDER_COLOR_LIGHT
+                };
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    (&border_col as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
         }
     }
 
@@ -1409,6 +1435,9 @@ struct GpuVideoState {
     chroma: ChromaMode,
     bt709: bool,
     scale_mode: DisplayScaleMode,
+    /// Manual scale override selected while already in fullscreen; reset to `None` when
+    /// entering or leaving fullscreen so smart fullscreen rules apply automatically.
+    fullscreen_scale_override: Option<DisplayScaleMode>,
     pan_x: f64,
     pan_y: f64,
     has_first_frame: bool,
@@ -1647,9 +1676,11 @@ impl GpuVideoState {
 
         let vw = initial_w.max(2) & !1;
         let vh = initial_h.max(2) & !1;
-        let ui_scale = window.scale_factor().clamp(1.0, 2.25) as f32;
-        let top_px = overlay::top_bar_height_px(ui_scale);
-        let (uniforms, rect) = compute_present_uniforms(
+        let dpi_scale = window.scale_factor().max(1.0);
+        let ui_scale = dpi_scale.clamp(1.0, 2.25) as f32;
+        let initial_fs = window.fullscreen().is_some();
+        let top_px = overlay::effective_top_bar_height_px(ui_scale, initial_fs);
+        let (uniforms, rect) = compute_present_uniforms_for_viewport(
             surface_config.width,
             surface_config.height,
             top_px,
@@ -1658,6 +1689,9 @@ impl GpuVideoState {
             ChromaMode::Nv12,
             true,
             scale_mode,
+            initial_fs,
+            None,
+            dpi_scale,
             0.0,
             0.0,
         );
@@ -1683,7 +1717,7 @@ impl GpuVideoState {
         overlay_state.peer_label = peer_label;
         overlay_state.scale_mode = scale_mode;
         overlay_state.scale_label = scale_mode.zh_label().to_string();
-        overlay_state.is_fullscreen = window.fullscreen().is_some();
+        overlay_state.is_fullscreen = initial_fs;
         overlay_state.is_maximized = window.is_maximized();
         #[cfg(target_os = "windows")]
         {
@@ -1712,6 +1746,7 @@ impl GpuVideoState {
             chroma: ChromaMode::Nv12,
             bt709: true,
             scale_mode,
+            fullscreen_scale_override: None,
             pan_x: 0.0,
             pan_y: 0.0,
             has_first_frame: false,
@@ -1830,18 +1865,33 @@ impl GpuVideoState {
         self.window.scale_factor().clamp(1.0, 2.25) as f32
     }
 
+    fn is_fullscreen_now(&self) -> bool {
+        self.overlay_state.is_fullscreen || self.window.fullscreen().is_some()
+    }
+
+    fn effective_scale_mode(&self) -> Option<DisplayScaleMode> {
+        if self.is_fullscreen_now() {
+            self.fullscreen_scale_override
+        } else {
+            Some(self.scale_mode)
+        }
+    }
+
     fn top_bar_px(&self) -> u32 {
-        overlay::top_bar_height_px(self.ui_scale())
+        overlay::effective_top_bar_height_px(self.ui_scale(), self.is_fullscreen_now())
     }
 
     fn present_rect(&self) -> PresentRect {
-        compute_present_rect_with_scale(
+        compute_present_rect_for_viewport(
             self.surface_config.width,
             self.surface_config.height,
             self.top_bar_px(),
             self.video_width,
             self.video_height,
             self.scale_mode,
+            self.is_fullscreen_now(),
+            self.fullscreen_scale_override,
+            self.window.scale_factor().max(1.0),
             self.pan_x,
             self.pan_y,
         )
@@ -1865,7 +1915,7 @@ impl GpuVideoState {
     }
 
     fn refresh_uniforms(&mut self) {
-        let (uniforms, rect) = compute_present_uniforms(
+        let (uniforms, rect) = compute_present_uniforms_for_viewport(
             self.surface_config.width,
             self.surface_config.height,
             self.top_bar_px(),
@@ -1874,6 +1924,9 @@ impl GpuVideoState {
             self.chroma,
             self.bt709,
             self.scale_mode,
+            self.is_fullscreen_now(),
+            self.fullscreen_scale_override,
+            self.window.scale_factor().max(1.0),
             self.pan_x,
             self.pan_y,
         );
@@ -1986,11 +2039,42 @@ impl GpuVideoState {
 
         let tex_w = output.texture.width().max(1);
         let tex_h = output.texture.height().max(1);
-        if tex_w != self.surface_config.width || tex_h != self.surface_config.height {
+        let now_fs = self.window.fullscreen().is_some();
+        let now_max = self.window.is_maximized();
+        let fs_changed = self.overlay_state.is_fullscreen != now_fs;
+        if fs_changed || self.overlay_state.is_maximized != now_max {
+            self.overlay_state.is_fullscreen = now_fs;
+            self.overlay_state.is_maximized = now_max;
+            if fs_changed {
+                self.fullscreen_scale_override = None;
+                self.pan_x = 0.0;
+                self.pan_y = 0.0;
+                #[cfg(target_os = "windows")]
+                win32_viewport::set_window_fullscreen_state(&self.window, now_fs);
+            }
+            self.overlay_state.dirty = true;
+        }
+        if tex_w != self.surface_config.width || tex_h != self.surface_config.height || fs_changed {
             self.surface_config.width = tex_w;
             self.surface_config.height = tex_h;
             self.refresh_uniforms();
         }
+
+        let clear_color = if now_fs {
+            wgpu::Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            }
+        } else {
+            wgpu::Color {
+                r: 0.945,
+                g: 0.961,
+                b: 0.976,
+                a: 1.0,
+            }
+        };
 
         let view = output
             .texture
@@ -2008,12 +2092,7 @@ impl GpuVideoState {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.945,
-                            g: 0.961,
-                            b: 0.976,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -2023,7 +2102,8 @@ impl GpuVideoState {
             });
             rpass.set_viewport(0.0, 0.0, tex_w as f32, tex_h as f32, 0.0, 1.0);
             let ui_scale = self.ui_scale();
-            let top_px = overlay::top_bar_height_px(ui_scale).min(tex_h.saturating_sub(1));
+            let top_px = overlay::effective_top_bar_height_px(ui_scale, now_fs)
+                .min(tex_h.saturating_sub(1));
             if self.has_first_frame {
                 rpass.set_scissor_rect(0, top_px, tex_w, tex_h.saturating_sub(top_px).max(1));
                 rpass.set_pipeline(&self.pipeline);
@@ -2036,15 +2116,6 @@ impl GpuVideoState {
                 rpass.draw(0..3, 0..1);
             }
             rpass.set_scissor_rect(0, 0, tex_w, tex_h);
-            let now_fs = self.window.fullscreen().is_some();
-            let now_max = self.window.is_maximized();
-            if self.overlay_state.is_fullscreen != now_fs
-                || self.overlay_state.is_maximized != now_max
-            {
-                self.overlay_state.is_fullscreen = now_fs;
-                self.overlay_state.is_maximized = now_max;
-                self.overlay_state.dirty = true;
-            }
             self.overlay_renderer.prepare_and_draw(
                 &self.device,
                 &self.queue,
@@ -2271,8 +2342,146 @@ fn resample_params(rect: &PresentRect, texels_per_px: f32) -> (f32, f32) {
     (CAS_STRENGTH, if magnified { 1.0 } else { 0.0 })
 }
 
+/// Returns `(matched, exact_integer_upscale)` where `matched` is `true` when `(a_w, a_h)` and
+/// `(b_w, b_h)` are equal or exact integer multiples of each other in either direction (allowing
+/// up to `16px * k` codec macroblock alignment tolerance with `<= 1.2%` aspect-ratio deviation).
+/// `exact_integer_upscale` is `true` only when `a == k * b` (`k >= 1`) with zero rounding error,
+/// allowing pixel-exact nearest-neighbor sampling.
+pub fn is_matching_or_integer_multiple_dims(
+    a_w: u32,
+    a_h: u32,
+    b_w: u32,
+    b_h: u32,
+) -> (bool, bool) {
+    if a_w == 0 || a_h == 0 || b_w == 0 || b_h == 0 {
+        return (false, false);
+    }
+    if a_w >= b_w && a_h >= b_h && a_w % b_w == 0 && a_h % b_h == 0 && a_w / b_w == a_h / b_h {
+        return (true, true);
+    }
+    if b_w >= a_w && b_h >= a_h && b_w % a_w == 0 && b_h % a_h == 0 && b_w / a_w == b_h / a_h {
+        return (true, false);
+    }
+    let aw = f64::from(a_w);
+    let ah = f64::from(a_h);
+    let bw = f64::from(b_w);
+    let bh = f64::from(b_h);
+    let aspect_a = aw / ah;
+    let aspect_b = bw / bh;
+    let aspect_rel_diff = (aspect_a - aspect_b).abs() / aspect_a.max(aspect_b);
+    if aspect_rel_diff > 0.012 {
+        return (false, false);
+    }
+    if aw >= bw * 0.98 && ah >= bh * 0.98 {
+        let k = ((aw / bw + ah / bh) * 0.5).round();
+        if k >= 1.0 {
+            let tol = 16.0 * k;
+            if (aw - bw * k).abs() <= tol && (ah - bh * k).abs() <= tol {
+                return (true, false);
+            }
+        }
+    }
+    if bw >= aw * 0.98 && bh >= ah * 0.98 {
+        let k = ((bw / aw + bh / ah) * 0.5).round();
+        if k >= 1.0 {
+            let tol = 16.0 * k;
+            if (bw - aw * k).abs() <= tol && (bh - ah * k).abs() <= tol {
+                return (true, false);
+            }
+        }
+    }
+    (false, false)
+}
+
+/// Decides whether fullscreen mode should fill the entire monitor `(0, 0, surf_w, surf_h)`
+/// (`should_fill = true`) or preserve the remote aspect ratio (`should_fill = false`).
+///
+/// Returns `(should_fill, exact_integer_upscale)`.
+pub fn fullscreen_should_fill_screen(
+    surf_w: u32,
+    surf_h: u32,
+    vid_w: u32,
+    vid_h: u32,
+    dpi_scale: f64,
+) -> (bool, bool) {
+    let (phys_match, exact_up) = is_matching_or_integer_multiple_dims(surf_w, surf_h, vid_w, vid_h);
+    if phys_match {
+        return (true, exact_up);
+    }
+    if dpi_scale.is_finite() && dpi_scale > 1.01 {
+        let log_w = (f64::from(surf_w) / dpi_scale).round().max(1.0) as u32;
+        let log_h = (f64::from(surf_h) / dpi_scale).round().max(1.0) as u32;
+        if is_matching_or_integer_multiple_dims(log_w, log_h, vid_w, vid_h).0 {
+            return (true, false);
+        }
+        let scaled_vw = (f64::from(vid_w) * dpi_scale).round().max(1.0) as u32;
+        let scaled_vh = (f64::from(vid_h) * dpi_scale).round().max(1.0) as u32;
+        if is_matching_or_integer_multiple_dims(surf_w, surf_h, scaled_vw, scaled_vh).0 {
+            return (true, false);
+        }
+    }
+    (false, false)
+}
+
+/// Computes the destination rectangle for either windowed or fullscreen presentation.
+///
+/// In fullscreen (when `fullscreen_scale_override` is `None`), if the remote resolution equals the
+/// local monitor resolution or is an integer multiple (physically or under local DPI scaling), the
+/// remote desktop fills the entire screen `(0, 0, surf_w, surf_h)`; otherwise the remote aspect
+/// ratio is strictly preserved with centered black letterbox/pillarbox bars.
 #[allow(clippy::too_many_arguments)]
-fn compute_present_uniforms(
+fn compute_present_rect_for_viewport(
+    surf_w: u32,
+    surf_h: u32,
+    top_inset: u32,
+    vid_w: u32,
+    vid_h: u32,
+    scale_mode: DisplayScaleMode,
+    is_fullscreen: bool,
+    fullscreen_scale_override: Option<DisplayScaleMode>,
+    dpi_scale: f64,
+    pan_x: f64,
+    pan_y: f64,
+) -> PresentRect {
+    if is_fullscreen {
+        if let Some(override_mode) = fullscreen_scale_override {
+            return compute_present_rect_with_scale(
+                surf_w,
+                surf_h,
+                0,
+                vid_w,
+                vid_h,
+                override_mode,
+                pan_x,
+                pan_y,
+            );
+        }
+        let (should_fill, exact_integer_upscale) =
+            fullscreen_should_fill_screen(surf_w, surf_h, vid_w, vid_h, dpi_scale);
+        if should_fill {
+            let sw = f64::from(surf_w.max(1));
+            let sh = f64::from(surf_h.max(1));
+            let vw = f64::from(vid_w.max(1));
+            let vh = f64::from(vid_h.max(1));
+            let downscaled = sw < vw * 0.99 || sh < vh * 0.99;
+            return PresentRect {
+                x: 0.0,
+                y: 0.0,
+                w: sw,
+                h: sh,
+                integer_scale: exact_integer_upscale,
+                sharpen: if downscaled { 0.22 } else { 0.0 },
+            };
+        }
+        return fit_present_rect(surf_w, surf_h, vid_w, vid_h);
+    }
+    compute_present_rect_with_scale(
+        surf_w, surf_h, top_inset, vid_w, vid_h, scale_mode, pan_x, pan_y,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_present_uniforms_for_viewport(
     surf_w: u32,
     surf_h: u32,
     top_inset: u32,
@@ -2281,11 +2490,24 @@ fn compute_present_uniforms(
     chroma: ChromaMode,
     bt709: bool,
     scale_mode: DisplayScaleMode,
+    is_fullscreen: bool,
+    fullscreen_scale_override: Option<DisplayScaleMode>,
+    dpi_scale: f64,
     pan_x: f64,
     pan_y: f64,
 ) -> (PresentUniforms, PresentRect) {
-    let rect = compute_present_rect_with_scale(
-        surf_w, surf_h, top_inset, vid_w, vid_h, scale_mode, pan_x, pan_y,
+    let rect = compute_present_rect_for_viewport(
+        surf_w,
+        surf_h,
+        top_inset,
+        vid_w,
+        vid_h,
+        scale_mode,
+        is_fullscreen,
+        fullscreen_scale_override,
+        dpi_scale,
+        pan_x,
+        pan_y,
     );
     let sw = f64::from(surf_w.max(1));
     let sh = f64::from(surf_h.max(1));
@@ -2751,6 +2973,7 @@ impl ViewportApp {
     }
 
     fn toggle_fullscreen(&mut self) {
+        let mut live_sz = None;
         if let Some(gpu) = &mut self.gpu {
             let next_fs = gpu.window.fullscreen().is_none();
             #[cfg(target_os = "windows")]
@@ -2763,8 +2986,17 @@ impl ViewportApp {
             gpu.overlay_state.is_fullscreen = next_fs;
             gpu.overlay_state.is_maximized = gpu.window.is_maximized();
             gpu.overlay_state.open_popover = None;
+            gpu.overlay_state.hover_pos = None;
             gpu.overlay_state.dirty = true;
+            gpu.fullscreen_scale_override = None;
+            gpu.pan_x = 0.0;
+            gpu.pan_y = 0.0;
+            gpu.refresh_uniforms();
             gpu.render_current();
+            live_sz = Some(gpu.live_client_size());
+        }
+        if let Some(sz) = live_sz {
+            self.report_surface_size(sz);
         }
     }
 
@@ -3108,6 +3340,7 @@ impl ViewportApp {
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
                 }
+                self.refresh_cursor_over_ui(event_loop);
             }
             C::SelectMonitor(idx) => {
                 if let Some(gpu) = &mut self.gpu {
@@ -3166,6 +3399,13 @@ impl ViewportApp {
             C::SetScale(mode) => {
                 self.scale_mode = mode;
                 if let Some(gpu) = &mut self.gpu {
+                    if gpu.is_fullscreen_now() {
+                        gpu.fullscreen_scale_override = if mode == DisplayScaleMode::Fit {
+                            None
+                        } else {
+                            Some(mode)
+                        };
+                    }
                     gpu.set_scale_mode(self.scale_mode);
                     gpu.overlay_state.scale_mode = self.scale_mode;
                     gpu.overlay_state.scale_label = self.scale_mode.zh_label().to_string();
@@ -3179,6 +3419,7 @@ impl ViewportApp {
             }
             C::ToggleFullscreen => {
                 self.toggle_fullscreen();
+                self.refresh_cursor_over_ui(event_loop);
             }
             C::SetFpsCap(fps) => {
                 if let Some(tx) = &self.action_tx {
@@ -3252,6 +3493,7 @@ impl ViewportApp {
                 } else {
                     false
                 };
+                self.refresh_cursor_over_ui(event_loop);
                 if fetch_initial {
                     if let Some(tx) = &self.action_tx {
                         let _ = tx.send(ViewportAction::ListRemoteDir(None));
@@ -3304,6 +3546,7 @@ impl ViewportApp {
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
                 }
+                self.refresh_cursor_over_ui(event_loop);
             }
             C::FileOpenDir(path) => {
                 if let Some(tx) = &self.action_tx {
@@ -3344,8 +3587,14 @@ impl ViewportApp {
                 if let Some(p) = pos {
                     let s = gpu.ui_scale();
                     let w = gpu.surface_config.width;
-                    let top_y = gpu.top_bar_px();
-                    let pw = ((356.0 * s).round() as u32)
+                    let top_y = if gpu.is_fullscreen_now() {
+                        (10.0 * s).round() as u32
+                            + (32.0 * s).round() as u32
+                            + (4.0 * s).round() as u32
+                    } else {
+                        gpu.top_bar_px()
+                    };
+                    let pw = ((372.0 * s).round() as u32)
                         .min(w.saturating_sub((20.0 * s).round() as u32));
                     let py = top_y + (6.0 * s).round() as u32;
                     let px = w.saturating_sub(pw + (8.0 * s).round() as u32);
@@ -3925,6 +4174,25 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     .as_ref()
                     .is_some_and(|g| g.overlay_state.confirm_disconnect_open)
                 {
+                    if let Some(gpu) = &mut self.gpu {
+                        let new_hover = Some((
+                            position.x.max(0.0).round() as u32,
+                            position.y.max(0.0).round() as u32,
+                        ));
+                        let prev_idx = gpu.overlay_state.hover_pos.and_then(|(hx, hy)| {
+                            gpu.overlay_state
+                                .hovered_hit_index(f64::from(hx), f64::from(hy))
+                        });
+                        let next_idx = new_hover.and_then(|(hx, hy)| {
+                            gpu.overlay_state
+                                .hovered_hit_index(f64::from(hx), f64::from(hy))
+                        });
+                        gpu.overlay_state.hover_pos = new_hover;
+                        if prev_idx != next_idx {
+                            gpu.overlay_state.dirty = true;
+                            gpu.window.request_redraw();
+                        }
+                    }
                     self.cursor_over_ui = true;
                     self.show_local_default_cursor();
                     return;
@@ -3961,7 +4229,11 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
                 if let Some(gpu) = &mut self.gpu {
                     let top_px = gpu.top_bar_px();
-                    let new_hover = if position.y <= f64::from(top_px) {
+                    let track_hover = position.y <= f64::from(top_px)
+                        || gpu.overlay_state.is_fullscreen
+                        || gpu.overlay_state.open_popover.is_some()
+                        || gpu.overlay_state.show_files;
+                    let new_hover = if track_hover {
                         Some((
                             position.x.max(0.0).round() as u32,
                             position.y.max(0.0).round() as u32,
@@ -3985,8 +4257,8 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
                 if let Some(gpu) = &mut self.gpu {
                     if matches!(
-                        gpu.scale_mode,
-                        DisplayScaleMode::Original100 | DisplayScaleMode::Zoom150
+                        gpu.effective_scale_mode(),
+                        Some(DisplayScaleMode::Original100 | DisplayScaleMode::Zoom150)
                     ) {
                         let top_px = gpu.top_bar_px();
                         let top_f = f64::from(top_px);
@@ -4006,12 +4278,16 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         gpu.set_pan_deferred(pan_x, pan_y);
                     }
                 }
+                let over_ui = self
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|g| g.overlay_state.point_over_ui(position.x, position.y));
                 // Transmit mouse coordinates immediately at 0.00 ms BEFORE any GPU render or UI work.
                 if let Some(((nx, ny), inside)) =
                     self.gpu.as_ref().map(|g| g.map_window_pos_to_norm(position))
                 {
                     let was_inside = self.cursor_in_video;
-                    if (inside || was_inside || self.forwarded_buttons != 0)
+                    if (((inside || was_inside) && !over_ui) || self.forwarded_buttons != 0)
                         && (nx, ny) != self.last_norm_pos
                     {
                         self.last_norm_pos = (nx, ny);
@@ -4089,17 +4365,32 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                                 self.handle_overlay_click(event_loop, act);
                                 return;
                             }
+                            let mut closed_popover = false;
                             if let Some(gpu) = &mut self.gpu {
                                 if gpu.overlay_state.open_popover.is_some() {
                                     gpu.overlay_state.open_popover = None;
                                     gpu.overlay_state.dirty = true;
                                     gpu.render_current();
-                                    return;
+                                    closed_popover = true;
                                 }
+                            }
+                            if closed_popover {
+                                self.refresh_cursor_over_ui(event_loop);
+                                return;
                             }
                         }
                     }
                     if modal_open {
+                        return;
+                    }
+                    if pressed
+                        && !self.relative_mouse
+                        && self.last_cursor_pos.is_some_and(|pos| {
+                            self.gpu
+                                .as_ref()
+                                .is_some_and(|g| g.overlay_state.point_over_ui(pos.x, pos.y))
+                        })
+                    {
                         return;
                     }
                     let bit = button_bit(kind);
@@ -4133,6 +4424,15 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     .gpu
                     .as_ref()
                     .is_some_and(|g| g.overlay_state.confirm_disconnect_open)
+                {
+                    return;
+                }
+                if !self.relative_mouse
+                    && self.last_cursor_pos.is_some_and(|pos| {
+                        self.gpu
+                            .as_ref()
+                            .is_some_and(|g| g.overlay_state.point_over_ui(pos.x, pos.y))
+                    })
                 {
                     return;
                 }
@@ -4210,6 +4510,14 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             self.release_forwarded_input();
                             self.scale_mode = self.scale_mode.next();
                             if let Some(gpu) = &mut self.gpu {
+                                if gpu.is_fullscreen_now() {
+                                    gpu.fullscreen_scale_override =
+                                        if self.scale_mode == DisplayScaleMode::Fit {
+                                            None
+                                        } else {
+                                            Some(self.scale_mode)
+                                        };
+                                }
                                 gpu.set_scale_mode(self.scale_mode);
                                 gpu.overlay_state.scale_mode = self.scale_mode;
                                 gpu.overlay_state.scale_label = self.scale_mode.zh_label().to_string();
@@ -4755,6 +5063,178 @@ mod tests {
         // Interior of top bar buttons (y = 18) and video canvas (y = 300) must NOT trigger resize
         assert_eq!(compute_resize_direction(1260.0, 18.0, 1280.0, 756.0, 1.0), None);
         assert_eq!(compute_resize_direction(640.0, 300.0, 1280.0, 756.0, 1.0), None);
+    }
+
+    #[test]
+    fn test_fullscreen_scaling_fills_equal_or_integer_multiple_else_preserves_aspect_ratio() {
+        use super::{
+            compute_present_rect_for_viewport, fullscreen_should_fill_screen, DisplayScaleMode,
+        };
+
+        // 1. Exact 1:1 resolution -> full screen, pixel-exact nearest
+        let eq = compute_present_rect_for_viewport(
+            1920,
+            1080,
+            0,
+            1920,
+            1080,
+            DisplayScaleMode::Fit,
+            true,
+            None,
+            1.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!((eq.x, eq.y, eq.w, eq.h), (0.0, 0.0, 1920.0, 1080.0));
+        assert!(eq.integer_scale);
+
+        // 2. Exact 2x integer upscale (1080p remote on 4K local) -> full screen, pixel-exact nearest
+        let up2 = compute_present_rect_for_viewport(
+            3840,
+            2160,
+            0,
+            1920,
+            1080,
+            DisplayScaleMode::Fit,
+            true,
+            None,
+            1.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!((up2.x, up2.y, up2.w, up2.h), (0.0, 0.0, 3840.0, 2160.0));
+        assert!(up2.integer_scale);
+
+        // 3. Exact 3x integer upscale (720p remote on 4K local) -> full screen, pixel-exact nearest
+        let up3 = compute_present_rect_for_viewport(
+            3840,
+            2160,
+            0,
+            1280,
+            720,
+            DisplayScaleMode::Fit,
+            true,
+            None,
+            1.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!((up3.x, up3.y, up3.w, up3.h), (0.0, 0.0, 3840.0, 2160.0));
+        assert!(up3.integer_scale);
+
+        // 4. Exact 2x integer downscale (4K remote on 1080p local) -> full screen with sharpening
+        let dn2 = compute_present_rect_for_viewport(
+            1920,
+            1080,
+            0,
+            3840,
+            2160,
+            DisplayScaleMode::Fit,
+            true,
+            None,
+            1.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!((dn2.x, dn2.y, dn2.w, dn2.h), (0.0, 0.0, 1920.0, 1080.0));
+        assert!(!dn2.integer_scale);
+        assert!(dn2.sharpen > 0.0);
+
+        // 5. Local 150% DPI scaling (2880x1620 @ 1.5x -> logical 1920x1080 vs remote 1920x1080) -> fills screen
+        assert_eq!(
+            fullscreen_should_fill_screen(2880, 1620, 1920, 1080, 1.5),
+            (true, false)
+        );
+        let dpi_fill = compute_present_rect_for_viewport(
+            2880,
+            1620,
+            0,
+            1920,
+            1080,
+            DisplayScaleMode::Fit,
+            true,
+            None,
+            1.5,
+            0.0,
+            0.0,
+        );
+        assert_eq!((dpi_fill.x, dpi_fill.y, dpi_fill.w, dpi_fill.h), (0.0, 0.0, 2880.0, 1620.0));
+        assert!(!dpi_fill.integer_scale);
+
+        // 6. Macroblock-aligned near-match (1360x768 remote on 1366x768 local) -> fills screen cleanly
+        assert_eq!(
+            fullscreen_should_fill_screen(1366, 768, 1360, 768, 1.0),
+            (true, false)
+        );
+        let mb_fill = compute_present_rect_for_viewport(
+            1366,
+            768,
+            0,
+            1360,
+            768,
+            DisplayScaleMode::Fit,
+            true,
+            None,
+            1.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!((mb_fill.x, mb_fill.y, mb_fill.w, mb_fill.h), (0.0, 0.0, 1366.0, 768.0));
+
+        // 7. Mismatched aspect ratio (16:9 remote on 16:10 or 21:9 local) MUST preserve aspect ratio
+        //    even when windowed `scale_mode` was `Stretch`!
+        assert_eq!(
+            fullscreen_should_fill_screen(2560, 1600, 1920, 1080, 1.0),
+            (false, false)
+        );
+        let ar1610 = compute_present_rect_for_viewport(
+            2560,
+            1600,
+            0,
+            1920,
+            1080,
+            DisplayScaleMode::Stretch,
+            true,
+            None,
+            1.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!((ar1610.x, ar1610.y, ar1610.w, ar1610.h), (0.0, 80.0, 2560.0, 1440.0));
+
+        let ar219 = compute_present_rect_for_viewport(
+            3440,
+            1440,
+            0,
+            1920,
+            1080,
+            DisplayScaleMode::Stretch,
+            true,
+            None,
+            1.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!((ar219.x, ar219.y, ar219.w, ar219.h), (440.0, 0.0, 2560.0, 1440.0));
+
+        // 8. Explicit user override while in fullscreen is still respected
+        let manual_stretch = compute_present_rect_for_viewport(
+            2560,
+            1600,
+            0,
+            1920,
+            1080,
+            DisplayScaleMode::Stretch,
+            true,
+            Some(DisplayScaleMode::Stretch),
+            1.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!(
+            (manual_stretch.x, manual_stretch.y, manual_stretch.w, manual_stretch.h),
+            (0.0, 0.0, 2560.0, 1600.0)
+        );
     }
 }
 
