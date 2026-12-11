@@ -680,11 +680,14 @@ fn start_sc_stream_for_display(
             }
         }
 
+        let disp_name = &display.name;
+        let disp_w = display.pixel_w;
+        let disp_h = display.pixel_h;
         tracing::info!(
             "macOS ScreenCaptureKit active on {} ({}x{} px, audio={})",
-            display.name,
-            display.pixel_w,
-            display.pixel_h,
+            disp_name,
+            disp_w,
+            disp_h,
             has_audio_capture == YES
         );
 

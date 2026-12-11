@@ -4550,6 +4550,16 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             }
                             return;
                         }
+                        #[cfg(target_os = "macos")]
+                        PhysicalKey::Code(KeyCode::KeyM) if self.modifiers.shift_key() => {
+                            self.release_forwarded_input();
+                            self.mac_swap_cmd_ctrl = !self.mac_swap_cmd_ctrl;
+                            tracing::info!(
+                                "macOS Command <-> Control swap {}",
+                                if self.mac_swap_cmd_ctrl { "ENABLED" } else { "DISABLED" }
+                            );
+                            return;
+                        }
                         PhysicalKey::Code(KeyCode::KeyM) => {
                             self.release_forwarded_input();
                             if let Some(tx) = &self.action_tx {
@@ -4637,16 +4647,6 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                                     if enabled { "ENABLED" } else { "PAUSED (local desktop unlocked)" }
                                 );
                             }
-                            return;
-                        }
-                        #[cfg(target_os = "macos")]
-                        PhysicalKey::Code(KeyCode::KeyM) => {
-                            self.release_forwarded_input();
-                            self.mac_swap_cmd_ctrl = !self.mac_swap_cmd_ctrl;
-                            tracing::info!(
-                                "macOS Command <-> Control swap {}",
-                                if self.mac_swap_cmd_ctrl { "ENABLED" } else { "DISABLED" }
-                            );
                             return;
                         }
                         _ => {}
