@@ -75,6 +75,9 @@ pub const CAP_VIEWER_HW_YUV444_DEC: u32 = 1 << 13;
 pub const CAP_P2P_UDP_PUNCH: u32 = 1 << 14;
 /// Indicates peer support for `ControlMessage::SetAudioMuted` dynamic audio stream pause/resume.
 pub const CAP_AUDIO_CONTROL: u32 = 1 << 15;
+/// Indicates peer support for `FileTransferFrame::DropFilesOffer` recursive drag-and-drop
+/// file/folder transfer with direct target-window copy/paste on the remote Host.
+pub const CAP_DRAG_DROP_FILES: u32 = 1 << 16;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
@@ -1129,10 +1132,24 @@ pub enum FileTransferFrame {
         entries: Vec<ClipboardFileEntry>,
         total_bytes: u64,
     },
+    /// Offers one or more user-dragged files/directories (`<= MAX_FILE_TRANSFER_BYTES`, 8 GiB)
+    /// together with the remote drop point `(norm_x, norm_y)` (or an explicit target directory
+    /// when dropped onto the File Transfer Drawer) so the Host materializes and copies/pastes
+    /// directly into the remote File Explorer or any file-accepting window. Sent only when
+    /// `CAP_DRAG_DROP_FILES` is granted; appended last for wire compatibility.
+    DropFilesOffer {
+        entries: Vec<ClipboardFileEntry>,
+        total_bytes: u64,
+        remote_norm_pos: Option<(u16, u16)>,
+        target_dir: Option<String>,
+    },
 }
 
+/// Maximum number of files & subdirectories allowed in a single drag-and-drop folder batch.
+pub const MAX_DROP_FILE_BATCH_ITEMS: usize = 2048;
+
 impl FileTransferFrame {
-    pub const MAX_FRAME_LEN: usize = 256 * 1024;
+    pub const MAX_FRAME_LEN: usize = 1024 * 1024;
 
     pub fn encode_framed(&self) -> Result<Bytes, ProtoError> {
         let payload = bincode::serialize(self)?;
@@ -2025,6 +2042,39 @@ mod tests {
         match ControlMessage::decode_payload(&framed[4..]).unwrap() {
             ControlMessage::SetAudioMuted { muted } => assert!(muted),
             other => panic!("unexpected control message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drop_files_offer_roundtrips_and_cap_bit_is_distinct() {
+        assert_eq!(CAP_DRAG_DROP_FILES, 1 << 16);
+        assert_eq!(CAP_DRAG_DROP_FILES & CAP_AUDIO_CONTROL, 0);
+        let offer = FileTransferFrame::DropFilesOffer {
+            entries: vec![ClipboardFileEntry {
+                rel_path: "Report/summary.pdf".into(),
+                is_dir: false,
+                file_size: 4096,
+                blake3_hash: [0x5C; 32],
+            }],
+            total_bytes: 4096,
+            remote_norm_pos: Some((32768, 16384)),
+            target_dir: None,
+        };
+        let framed = offer.encode_framed().unwrap();
+        match FileTransferFrame::decode_payload(&framed[4..]).unwrap() {
+            FileTransferFrame::DropFilesOffer {
+                entries,
+                total_bytes,
+                remote_norm_pos,
+                target_dir,
+            } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].rel_path, "Report/summary.pdf");
+                assert_eq!(total_bytes, 4096);
+                assert_eq!(remote_norm_pos, Some((32768, 16384)));
+                assert_eq!(target_dir, None);
+            }
+            other => panic!("unexpected file transfer frame: {other:?}"),
         }
     }
 

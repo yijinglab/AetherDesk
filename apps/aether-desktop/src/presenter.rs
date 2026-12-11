@@ -747,13 +747,17 @@ pub async fn serve_authenticated_peer(
     let clip_fwd_task = tokio::spawn(async move {
         let active_gen = Arc::new(AtomicU64::new(0));
         let mut active_transfer: Option<tokio::task::JoinHandle<()>> = None;
+        let mut last_sent_files_fp: Option<[u8; 32]> = None;
+        let mut last_sent_img_fp: Option<[u8; 32]> = None;
         while let Some(item) = clip_out_rx.recv().await {
-            let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
-            // Let any superseded transfer observe `active_gen != my_gen` and send `tx.reset(2)`
-            // cleanly rather than calling `prev.abort()` (which drops `SendStream` and sends a truncated `FIN`).
-            let _ = active_transfer.take();
             match item {
                 ClipboardItem::Text(text) => {
+                    last_sent_files_fp = None;
+                    last_sent_img_fp = None;
+                    let _ = active_gen.fetch_add(1, Ordering::Relaxed);
+                    // Let any superseded transfer observe `active_gen != my_gen` and send `tx.reset(2)`
+                    // cleanly rather than calling `prev.abort()` (which drops `SendStream` and sends a truncated `FIN`).
+                    let _ = active_transfer.take();
                     let msg = ControlMessage::ClipboardText { text };
                     let mut guard = ctrl_tx_clip.lock().await;
                     if aether_net::write_control_msg(&mut guard, &msg).await.is_err() {
@@ -773,6 +777,14 @@ pub async fn serve_authenticated_peer(
                     if !clip_media_allowed {
                         continue;
                     }
+                    let img_fp = aether_input::clipboard::rgba_fingerprint(width, height, &png_bytes);
+                    if last_sent_img_fp == Some(img_fp) {
+                        continue;
+                    }
+                    last_sent_img_fp = Some(img_fp);
+                    last_sent_files_fp = None;
+                    let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = active_transfer.take();
                     let conn_img = conn_clip.clone();
                     let gen_ref = active_gen.clone();
                     active_transfer = Some(tokio::spawn(async move {
@@ -789,6 +801,14 @@ pub async fn serve_authenticated_peer(
                     if !clip_files_allowed {
                         continue;
                     }
+                    let files_fp = aether_input::clipboard::files_fingerprint(&paths);
+                    if last_sent_files_fp == Some(files_fp) {
+                        continue;
+                    }
+                    last_sent_files_fp = Some(files_fp);
+                    last_sent_img_fp = None;
+                    let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = active_transfer.take();
                     let conn_f = conn_clip.clone();
                     let gen_ref = active_gen.clone();
                     let ctrl_notice = ctrl_tx_clip.clone();
@@ -1753,6 +1773,8 @@ pub async fn serve_authenticated_peer(
     //     remote file browser/pull requests, and Viewer->Host rich clipboard images & files.
     let conn_files = conn.clone();
     let notice_files = on_notice.clone();
+    let mon_files = active_monitor.clone();
+    let rect_files = active_monitor_rect.clone();
     let files_allowed = (granted_caps & CAP_FILE_TRANSFER) != 0;
     let file_accept_task = tokio::spawn(async move {
         let dest_dir = received_files_dir();
@@ -1761,6 +1783,8 @@ pub async fn serve_authenticated_peer(
             let cache_dir = host_clip_cache.clone();
             let notice = notice_files.clone();
             let cb = clipboard_for_bi.clone();
+            let mon = mon_files.clone();
+            let rect = rect_files.clone();
             tokio::spawn(async move {
                 match aether_net::handle_peer_bistream(
                     tx,
@@ -1816,6 +1840,54 @@ pub async fn serve_authenticated_peer(
                                 bridge.apply_remote_files(top_level_paths);
                             })
                             .await;
+                        }
+                    }
+                    Ok(aether_net::IncomingTransferOutcome::DroppedFiles {
+                        top_level_paths,
+                        total_bytes,
+                        remote_norm_pos,
+                        saved_to_target_dir,
+                    }) => {
+                        let count = top_level_paths.len();
+                        if let Some(target_dir) = saved_to_target_dir {
+                            tracing::info!(
+                                "received {count} dropped item(s) ({total_bytes} bytes) directly into {}",
+                                target_dir.display()
+                            );
+                            let _ = notice.send(format!(
+                                "已接收拖拽文件 ({count} 项) 至 {}",
+                                target_dir.display()
+                            ));
+                        } else if input_enabled {
+                            let mon_idx = mon.load(Ordering::Relaxed);
+                            let mon_rect = *rect.lock();
+                            let target_lbl = tokio::task::spawn_blocking(move || {
+                                aether_input::deliver_dropped_files_to_remote_window(
+                                    &top_level_paths,
+                                    remote_norm_pos,
+                                    mon_idx,
+                                    mon_rect,
+                                    cb.as_ref(),
+                                )
+                            })
+                            .await
+                            .unwrap_or_else(|_| "目标窗口".to_string());
+                            tracing::info!(
+                                "delivered {count} dropped item(s) ({total_bytes} bytes) to {target_lbl}"
+                            );
+                            let _ = notice.send(format!(
+                                "已接收拖拽文件 ({count} 项) 并复制到{target_lbl}"
+                            ));
+                        } else {
+                            if let Some(bridge) = cb {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    bridge.apply_remote_files(top_level_paths);
+                                })
+                                .await;
+                            }
+                            let _ = notice.send(
+                                "已接收拖拽文件至剪贴板 (当前为仅观看模式)".to_string(),
+                            );
                         }
                     }
                     Ok(aether_net::IncomingTransferOutcome::ServedBrowseOrPull) => {}

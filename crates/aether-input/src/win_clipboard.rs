@@ -418,6 +418,10 @@ pub(crate) struct WinClipboardEngine {
     fmt_jfif: u32,
     fmt_gif: u32,
     fmt_preferred_dropeffect: u32,
+    fmt_exclude_monitor: u32,
+    fmt_can_include_history: u32,
+    fmt_can_upload_cloud: u32,
+    fmt_aether_remote: u32,
     fmt_biff12: u32,
     fmt_biff8: u32,
     fmt_xml_spreadsheet: u32,
@@ -467,6 +471,10 @@ impl WinClipboardEngine {
                 fmt_jfif: register_format("JFIF"),
                 fmt_gif: register_format("GIF"),
                 fmt_preferred_dropeffect: register_format("Preferred DropEffect"),
+                fmt_exclude_monitor: register_format("ExcludeClipboardContentFromMonitorProcessing"),
+                fmt_can_include_history: register_format("CanIncludeInClipboardHistory"),
+                fmt_can_upload_cloud: register_format("CanUploadToCloudClipboard"),
+                fmt_aether_remote: register_format("AetherDeskRemoteClipboard"),
                 fmt_biff12: register_format("Biff12"),
                 fmt_biff8: register_format("Biff8"),
                 fmt_xml_spreadsheet: register_format("XML Spreadsheet"),
@@ -480,6 +488,26 @@ impl WinClipboardEngine {
         pump_thread_messages();
     }
 
+    /// Tags remote-injected clipboard writes with Microsoft's standard monitor/cloud exclusion
+    /// formats plus AetherDesk's own marker so Windows Cloud Clipboard (`cbdhsvc`) and third-party
+    /// cross-device clipboard sync tools (e.g. Oink, Ditto) do not re-upload or echo the item back.
+    unsafe fn write_remote_exclusion_markers(&self) {
+        let one = 1u32.to_le_bytes();
+        let zero = 0u32.to_le_bytes();
+        if self.fmt_exclude_monitor != 0 {
+            let _ = set_hglobal_bytes(self.fmt_exclude_monitor, &one);
+        }
+        if self.fmt_can_include_history != 0 {
+            let _ = set_hglobal_bytes(self.fmt_can_include_history, &zero);
+        }
+        if self.fmt_can_upload_cloud != 0 {
+            let _ = set_hglobal_bytes(self.fmt_can_upload_cloud, &zero);
+        }
+        if self.fmt_aether_remote != 0 {
+            let _ = set_hglobal_bytes(self.fmt_aether_remote, &one);
+        }
+    }
+
     pub fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
         self.pump_events();
         let mut wide: Vec<u16> = text.encode_utf16().collect();
@@ -491,6 +519,7 @@ impl WinClipboardEngine {
         unsafe {
             EmptyClipboard()?;
             set_hglobal_bytes(CF_UNICODETEXT.0 as u32, bytes)?;
+            self.write_remote_exclusion_markers();
         }
         Ok(())
     }
@@ -518,6 +547,7 @@ impl WinClipboardEngine {
             }
             set_hglobal_bytes(CF_DIBV5.0 as u32, &dibv5)?;
             set_hglobal_bytes(CF_DIB.0 as u32, &dib40)?;
+            self.write_remote_exclusion_markers();
         }
         Ok(())
     }
@@ -556,6 +586,7 @@ impl WinClipboardEngine {
                 let _ = set_hglobal_bytes(CF_DIBV5.0 as u32, &dibv5);
                 let _ = set_hglobal_bytes(CF_DIB.0 as u32, &dib40);
             }
+            self.write_remote_exclusion_markers();
         }
         Ok(())
     }
@@ -582,6 +613,7 @@ impl WinClipboardEngine {
 
         unsafe {
             let mut has_hdrop = false;
+            let mut has_aether_remote_marker = false;
             let mut has_office_tabular_or_rtf = false;
             let mut first_text_rank: Option<usize> = None;
             let mut first_image_rank: Option<usize> = None;
@@ -602,6 +634,8 @@ impl WinClipboardEngine {
                 }
                 if fmt == CF_HDROP.0 as u32 {
                     has_hdrop = true;
+                } else if self.fmt_aether_remote != 0 && fmt == self.fmt_aether_remote {
+                    has_aether_remote_marker = true;
                 } else if fmt == CF_UNICODETEXT.0 as u32 {
                     if first_text_rank.is_none() {
                         first_text_rank = Some(rank);
@@ -641,6 +675,10 @@ impl WinClipboardEngine {
                     has_office_tabular_or_rtf = true;
                 }
                 rank += 1;
+            }
+
+            if !ignore_self_owner && has_aether_remote_marker {
+                return WinClipboardRead::OwnedBySelf;
             }
 
             let existing_files: Vec<PathBuf> = if allow_files && has_hdrop {

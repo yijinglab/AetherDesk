@@ -40,11 +40,15 @@ mod win32_viewport {
     };
 
     const WM_SETCURSOR: u32 = 0x0020;
+    const WM_COPYGLOBALDATA: u32 = 0x0049;
+    const WM_COPYDATA: u32 = 0x004A;
     const WM_SETICON: u32 = 0x0080;
     const WM_NCDESTROY: u32 = 0x0082;
     const WM_NCCALCSIZE: u32 = 0x0083;
     const WM_NCACTIVATE: u32 = 0x0086;
     const WM_SYSCOMMAND: u32 = 0x0112;
+    const WM_DROPFILES: u32 = 0x0233;
+    const MSGFLT_ALLOW: u32 = 1;
     const HTCLIENT: i16 = 1;
     const SC_KEYMENU: usize = 0xF100;
     const ICON_SMALL: usize = 0;
@@ -197,6 +201,7 @@ mod win32_viewport {
         mode: AtomicU8,
         hcursor: AtomicIsize,
         fullscreen: AtomicBool,
+        proxy: Option<super::ViewportProxy>,
     }
 
     static WINDOW_CURSORS: OnceLock<Mutex<HashMap<isize, Arc<Win32WindowCursorState>>>> =
@@ -259,6 +264,25 @@ mod win32_viewport {
             cy: i32,
             u_flags: u32,
         ) -> i32;
+        fn ChangeWindowMessageFilterEx(
+            hwnd: isize,
+            message: u32,
+            action: u32,
+            p_change_filter_struct: *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn RevokeDragDrop(hwnd: isize) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn DragAcceptFiles(h_wnd: isize, f_accept: i32);
+        fn DragQueryFileW(h_drop: isize, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
+        fn DragQueryPoint(h_drop: isize, ppt: *mut WinPoint) -> i32;
+        fn DragFinish(h_drop: isize);
     }
 
     #[link(name = "dwmapi")]
@@ -376,6 +400,38 @@ mod win32_viewport {
             // Keep DWM active/inactive shadow updates without letting DefWindowProcW repaint a
             // classic non-client caption over our custom top bar.
             return DefSubclassProc(hwnd, u_msg, w_param, -1);
+        }
+        if u_msg == WM_DROPFILES && w_param != 0 {
+            use std::os::windows::ffi::OsStringExt;
+            let hdrop = w_param as isize;
+            let mut pt = WinPoint::default();
+            let _ = DragQueryPoint(hdrop, &mut pt);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+            let mut paths = Vec::with_capacity((count as usize).min(256));
+            let mut wide_buf: Vec<u16> = Vec::new();
+            for idx in 0..count {
+                let chars = DragQueryFileW(hdrop, idx, std::ptr::null_mut(), 0);
+                if chars == 0 {
+                    continue;
+                }
+                wide_buf.resize((chars + 1) as usize, 0);
+                let written = DragQueryFileW(hdrop, idx, wide_buf.as_mut_ptr(), chars + 1);
+                if written > 0 {
+                    let os = std::ffi::OsString::from_wide(&wide_buf[..written as usize]);
+                    paths.push(std::path::PathBuf::from(os));
+                }
+            }
+            DragFinish(hdrop);
+            if !paths.is_empty() && dw_ref_data != 0 {
+                let state = &*(dw_ref_data as *const Win32WindowCursorState);
+                if let Some(ref proxy) = state.proxy {
+                    let _ = proxy.send_event(super::ViewportEvent::NativeFilesDropped {
+                        paths,
+                        client_pos: (f64::from(pt.x), f64::from(pt.y)),
+                    });
+                }
+            }
+            return 0;
         }
         if u_msg == WM_SYSCOMMAND && (w_param & 0xFFF0) == SC_KEYMENU {
             // Suppress bare Alt / F10 system-menu activation so Win32 never enters its modal
@@ -781,14 +837,25 @@ mod win32_viewport {
         window: &Window,
         target_size: PhysicalSize<u32>,
         target_pos: Option<PhysicalPosition<i32>>,
+        proxy: Option<super::ViewportProxy>,
     ) {
         if let Some(hwnd) = window_hwnd(window) {
             unsafe {
                 let _ = ImmAssociateContext(hwnd, 0);
+                // Replace `winit`'s OLE `IDropTarget` (which Windows UIPI blocks from medium-IL
+                // File Explorer whenever `aether-desktop.exe` runs elevated as Administrator) with
+                // UIPI-whitelisted Win32 `WM_DROPFILES` carrying exact drop coordinates & full batches.
+                let _ = RevokeDragDrop(hwnd);
+                DragAcceptFiles(hwnd, 1);
+                for msg in [WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA] {
+                    let _ =
+                        ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, std::ptr::null_mut());
+                }
                 let state = Arc::new(Win32WindowCursorState {
                     mode: AtomicU8::new(CURSOR_MODE_NATIVE),
                     hcursor: AtomicIsize::new(0),
                     fullscreen: AtomicBool::new(false),
+                    proxy,
                 });
                 let raw_ref = Arc::into_raw(state.clone()) as usize;
                 if SetWindowSubclass(hwnd, viewport_subclass_proc, VIEWPORT_SUBCLASS_ID, raw_ref)
@@ -1203,10 +1270,25 @@ pub enum ViewportAction {
     Disconnect,
 }
 
+/// Atomic batch of files/folders dragged onto the Viewer window along with drop-point routing.
+#[derive(Debug, Clone)]
+pub struct DroppedFileBatch {
+    pub paths: Vec<PathBuf>,
+    /// Normalized `(0..=65535, 0..=65535)` position on the remote desktop where the files were
+    /// dropped, used by the Host to focus & paste directly into the remote window under the drop point.
+    pub remote_norm_pos: Option<(u16, u16)>,
+    /// Non-empty when the user dropped files directly onto the open right-side File Transfer Drawer.
+    pub target_drawer_dir: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum ViewportEvent {
     FrameAvailable,
     PresentFrame(DecodedYuvPlanes),
+    NativeFilesDropped {
+        paths: Vec<PathBuf>,
+        client_pos: (f64, f64),
+    },
     UpdateCursorShape {
         shape_hash: [u8; 32],
         rgba: Vec<u8>,
@@ -2405,7 +2487,7 @@ struct ViewportApp {
     gpu: Option<GpuVideoState>,
     latest_frame: Option<LatestFrameQueue>,
     input_tx: UnboundedSender<InputEvent>,
-    file_drop_tx: Option<UnboundedSender<PathBuf>>,
+    file_drop_tx: Option<UnboundedSender<DroppedFileBatch>>,
     surface_size_tx: Option<UnboundedSender<(u32, u32)>>,
     action_tx: Option<UnboundedSender<ViewportAction>>,
     last_norm_pos: (u16, u16),
@@ -3241,6 +3323,64 @@ impl ViewportApp {
         }
     }
 
+    fn forward_dropped_files(
+        &self,
+        paths: Vec<PathBuf>,
+        pos_opt: Option<PhysicalPosition<f64>>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(tx) = &self.file_drop_tx else {
+            return;
+        };
+        let mut remote_norm_pos: Option<(u16, u16)> = None;
+        let mut target_drawer_dir: Option<String> = None;
+
+        if let Some(gpu) = &self.gpu {
+            let pos = pos_opt.or(self.last_cursor_pos);
+            let mut dropped_on_drawer = false;
+            if gpu.overlay_state.show_files {
+                if let Some(p) = pos {
+                    let s = gpu.ui_scale();
+                    let w = gpu.surface_config.width;
+                    let top_y = gpu.top_bar_px();
+                    let pw = ((356.0 * s).round() as u32)
+                        .min(w.saturating_sub((20.0 * s).round() as u32));
+                    let py = top_y + (6.0 * s).round() as u32;
+                    let px = w.saturating_sub(pw + (8.0 * s).round() as u32);
+                    if p.x >= f64::from(px) && p.y >= f64::from(py) {
+                        dropped_on_drawer = true;
+                        let cwd = gpu.overlay_state.file_cwd.trim();
+                        if !cwd.is_empty() && cwd != "This PC" {
+                            target_drawer_dir = Some(cwd.to_string());
+                        }
+                    }
+                }
+            }
+            if !dropped_on_drawer {
+                if let Some(p) = pos {
+                    let ((nx, ny), inside) = gpu.map_window_pos_to_norm(p);
+                    if inside {
+                        remote_norm_pos = Some((nx, ny));
+                    } else {
+                        remote_norm_pos = Some(self.last_norm_pos);
+                    }
+                } else {
+                    remote_norm_pos = Some(self.last_norm_pos);
+                }
+            }
+        } else {
+            remote_norm_pos = Some(self.last_norm_pos);
+        }
+
+        let _ = tx.send(DroppedFileBatch {
+            paths,
+            remote_norm_pos,
+            target_drawer_dir,
+        });
+    }
+
     fn sync_cursor_inside_video(&mut self, event_loop: &ActiveEventLoop) {
         let live_pos = self.gpu.as_ref().and_then(|gpu| {
             #[cfg(target_os = "windows")]
@@ -3342,7 +3482,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 win.set_ime_allowed(false);
                 #[cfg(target_os = "windows")]
                 {
-                    win32_viewport::harden_window_input(&win, win_size, win_pos);
+                    win32_viewport::harden_window_input(&win, win_size, win_pos, self.proxy.clone());
                     win_ll_hook::start_for_window(&win, &self.input_tx);
                 }
                 let win_arc = Arc::new(win);
@@ -3397,6 +3537,12 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             }
             ViewportEvent::PresentFrame(planes) => {
                 self.present_decoded_frame(event_loop, planes);
+            }
+            ViewportEvent::NativeFilesDropped { paths, client_pos } => {
+                self.forward_dropped_files(
+                    paths,
+                    Some(PhysicalPosition::new(client_pos.0, client_pos.1)),
+                );
             }
             ViewportEvent::UpdateCursorShape {
                 shape_hash,
@@ -3746,9 +3892,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
             }
             WindowEvent::DroppedFile(path) => {
-                if let Some(tx) = &self.file_drop_tx {
-                    let _ = tx.send(path);
-                }
+                self.forward_dropped_files(vec![path], self.last_cursor_pos);
             }
             WindowEvent::RedrawRequested => {
                 if self.sync_minimized_state(event_loop, None) {
@@ -4281,8 +4425,8 @@ pub fn build_viewport_loop() -> anyhow::Result<(EventLoop<ViewportEvent>, Viewpo
 pub struct ViewportSinks {
     /// Keyboard and mouse input for the Host.
     pub input: UnboundedSender<InputEvent>,
-    /// Files dropped onto the viewport window.
-    pub dropped_files: Option<UnboundedSender<PathBuf>>,
+    /// Files/folders dropped onto the viewport window with exact remote drop coordinates.
+    pub dropped_files: Option<UnboundedSender<DroppedFileBatch>>,
     /// Window surface size in physical pixels, sent when the window opens and after every resize.
     pub surface_size: Option<UnboundedSender<(u32, u32)>>,
     /// Live hotkey actions triggered from the viewport (`Ctrl+Alt+R`, `Ctrl+Alt+S`).

@@ -1502,7 +1502,7 @@ fn rasterize_scene(
                 let box_h = nh + pad_y * 2;
                 let tx = sc(12, s);
                 let ty = top_bar_h + sc(8, s);
-                let is_alert = note.starts_with("告警:") || state.hud_warn;
+                let is_alert = note.starts_with("告警:") || note.contains("失败");
                 let (bg, bd, fg) = if is_alert {
                     ([255, 251, 235, 250], [245, 158, 11, 245], [180, 83, 9, 255])
                 } else {

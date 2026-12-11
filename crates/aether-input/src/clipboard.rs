@@ -7,20 +7,21 @@ use aether_proto::{
     MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_CLIPBOARD_TEXT_BYTES,
 };
 use std::{
-    io::Cursor,
+    collections::VecDeque,
+    io::{Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(80);
 const STALE_BATCH_TTL: Duration = Duration::from_secs(2 * 3600);
 const APPLY_SYNC_TIMEOUT: Duration = Duration::from_millis(1500);
-/// Cap for pre-existing `CF_HDROP` selections pushed automatically upon Viewer session connect
-/// so a huge archive copied hours earlier does not saturate the link unsolicited, while fresh
-/// in-session `Ctrl+C` copies use the full `MAX_CLIPBOARD_FILE_BATCH_BYTES` (512 MiB).
-const INITIAL_CONNECT_FILE_SYNC_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const RECENT_FINGERPRINT_TTL: Duration = Duration::from_secs(180);
+const RECENT_FINGERPRINT_CAP: usize = 16;
+const CONTENT_HASH_FULL_LIMIT: u64 = 16 * 1024 * 1024;
+const CONTENT_HASH_WINDOW_BYTES: usize = 1024 * 1024;
 
 /// Local clipboard change captured by [`ClipboardBridge`].
 #[derive(Debug, Clone)]
@@ -92,7 +93,7 @@ pub fn clipboard_staging_root() -> PathBuf {
     }
 }
 
-/// Removes staged `batch_*` directories under `root` older than `max_age` so disk usage stays bounded.
+/// Removes staged `batch_*` and `drop_*` directories under `root` older than `max_age`.
 pub fn cleanup_stale_clipboard_batches(root: &Path, max_age: Duration) {
     let Ok(rd) = std::fs::read_dir(root) else {
         return;
@@ -103,7 +104,7 @@ pub fn cleanup_stale_clipboard_batches(root: &Path, max_age: Duration) {
         let Some(s) = name.to_str() else {
             continue;
         };
-        if !s.starts_with("batch_") {
+        if !s.starts_with("batch_") && !s.starts_with("drop_") {
             continue;
         }
         let expired = entry
@@ -128,25 +129,148 @@ pub fn rgba_fingerprint(width: u32, height: u32, rgba: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-/// Computes a metadata fingerprint over a `CF_HDROP` path list `(path, is_dir, size, mtime_ns)`.
-pub fn files_fingerprint(paths: &[PathBuf]) -> [u8; 32] {
+fn sampled_file_content_blake3(path: &Path, byte_len: u64) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    for p in paths {
-        hasher.update(p.to_string_lossy().as_bytes());
-        hasher.update(&[0xFF]);
-        if let Ok(meta) = std::fs::symlink_metadata(p) {
-            hasher.update(&[u8::from(meta.is_dir())]);
-            hasher.update(&meta.len().to_le_bytes());
-            let mtime_ns = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0);
-            hasher.update(&mtime_ns.to_le_bytes());
+    hasher.update(&byte_len.to_le_bytes());
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return *hasher.finalize().as_bytes();
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+    if byte_len <= CONTENT_HASH_FULL_LIMIT {
+        while let Ok(n) = file.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+    } else {
+        let offsets = [
+            0u64,
+            byte_len / 2,
+            byte_len.saturating_sub(CONTENT_HASH_WINDOW_BYTES as u64),
+        ];
+        for off in offsets {
+            if file.seek(SeekFrom::Start(off)).is_err() {
+                continue;
+            }
+            let mut left = CONTENT_HASH_WINDOW_BYTES;
+            while left > 0 {
+                let want = left.min(buf.len());
+                match file.read(&mut buf[..want]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        hasher.update(&buf[..n]);
+                        left -= n;
+                    }
+                }
+            }
         }
     }
     *hasher.finalize().as_bytes()
+}
+
+fn hash_canonical_file_node(
+    hasher: &mut blake3::Hasher,
+    path: &Path,
+    rel_name: &str,
+    depth: usize,
+    budget: &mut usize,
+) {
+    if depth > 16 || *budget == 0 {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return;
+    }
+    *budget = budget.saturating_sub(1);
+    hasher.update(rel_name.as_bytes());
+    hasher.update(&[0xFF, u8::from(ft.is_dir())]);
+    if ft.is_file() {
+        let len = meta.len();
+        hasher.update(&len.to_le_bytes());
+        hasher.update(&sampled_file_content_blake3(path, len));
+    } else if ft.is_dir() {
+        let Ok(rd) = std::fs::read_dir(path) else {
+            return;
+        };
+        let mut children: Vec<(String, PathBuf)> = rd
+            .flatten()
+            .map(|e| {
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                (name, e.path())
+            })
+            .collect();
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        for (child_name, child_path) in children {
+            if *budget == 0 {
+                break;
+            }
+            let child_rel = format!("{rel_name}/{child_name}");
+            hash_canonical_file_node(hasher, &child_path, &child_rel, depth + 1, budget);
+        }
+    }
+}
+
+/// Computes a **path-independent and mtime-independent** content fingerprint over a `CF_HDROP`
+/// selection `(sorted_rel_name, is_dir, byte_len, sampled_blake3)`. Because parent cache paths and
+/// filesystem timestamps are excluded, identical files re-staged by AetherDesk (`ClipboardCache`)
+/// or third-party cloud-clipboard tools (e.g. Oink `CloudFiles`, Windows Cloud Clipboard) always
+/// produce the exact same 32-byte digest and never trigger clipboard echo loops.
+pub fn files_fingerprint(paths: &[PathBuf]) -> [u8; 32] {
+    let mut roots: Vec<(String, PathBuf)> = paths
+        .iter()
+        .map(|p| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_else(|| p.to_string_lossy().to_ascii_lowercase());
+            (name, p.clone())
+        })
+        .collect();
+    roots.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = blake3::Hasher::new();
+    let mut budget = MAX_CLIPBOARD_FILE_BATCH_ITEMS.max(256);
+    for (name, path) in roots {
+        hash_canonical_file_node(&mut hasher, &path, &name, 0, &mut budget);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+#[derive(Default)]
+struct RecentClipboardShield {
+    entries: VecDeque<(ClipboardFingerprint, Instant)>,
+}
+
+impl RecentClipboardShield {
+    fn prune(&mut self) {
+        let now = Instant::now();
+        while let Some((_, at)) = self.entries.front() {
+            if now.saturating_duration_since(*at) >= RECENT_FINGERPRINT_TTL {
+                self.entries.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record(&mut self, fp: ClipboardFingerprint) {
+        self.prune();
+        self.entries.retain(|(existing, _)| existing != &fp);
+        if self.entries.len() >= RECENT_FINGERPRINT_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((fp, Instant::now()));
+    }
+
+    fn contains(&mut self, fp: &ClipboardFingerprint) -> bool {
+        self.prune();
+        self.entries.iter().any(|(existing, _)| existing == fp)
+    }
 }
 
 /// Compresses raw `RGBA8` (`width * height * 4` bytes) into a fast lossless PNG buffer.
@@ -269,7 +393,8 @@ pub(crate) fn is_under_staging_root(
         }
     }
     // Fallback component check in case `\\?\` prefix differs on Windows
-    path.components().any(|c| c.as_os_str() == "ClipboardCache")
+    path.components()
+        .any(|c| c.as_os_str() == "ClipboardCache" || c.as_os_str() == "DropCache")
         && path.components().any(|c| c.as_os_str() == "AetherDesk")
 }
 
@@ -389,15 +514,14 @@ fn snapshot_clipboard_state_non_win(
 }
 
 fn filter_initial_connect_item(item: ClipboardItem) -> Option<ClipboardItem> {
+    // Only auto-push lightweight text on initial session connect; pre-existing files/images from
+    // before the session started are baseline-indexed in `last_fp`/`shield` without unsolicited
+    // multi-MB uploads or surprise progress toasts on connect/reconnect.
     match item {
-        ClipboardItem::Text(_) | ClipboardItem::ImagePng { .. } => Some(item),
-        ClipboardItem::Files(paths) => match preflight_file_selection(&paths) {
-            Ok((count, bytes)) if count > 0 && bytes <= INITIAL_CONNECT_FILE_SYNC_MAX_BYTES => {
-                Some(ClipboardItem::Files(paths))
-            }
-            _ => None,
-        },
-        ClipboardItem::OversizedNotice(_) => None,
+        ClipboardItem::Text(_) => Some(item),
+        ClipboardItem::ImagePng { .. }
+        | ClipboardItem::Files(_)
+        | ClipboardItem::OversizedNotice(_) => None,
     }
 }
 
@@ -511,6 +635,7 @@ impl ClipboardBridge {
 
                 let mut last_fp: Option<ClipboardFingerprint> = None;
                 let mut last_seq: Option<u32> = None;
+                let mut shield = RecentClipboardShield::default();
 
                 match engine.snapshot(
                     allow_files,
@@ -519,6 +644,12 @@ impl ClipboardBridge {
                     true,
                 ) {
                     WinClipboardRead::Captured(fp, maybe_item) => {
+                        if matches!(
+                            fp,
+                            ClipboardFingerprint::Files(_) | ClipboardFingerprint::Image(_)
+                        ) {
+                            shield.record(fp.clone());
+                        }
                         last_fp = Some(fp);
                         last_seq = clipboard_sequence_number();
                         if push_initial_clipboard {
@@ -544,9 +675,10 @@ impl ClipboardBridge {
                             let fp = ClipboardFingerprint::Text(
                                 *blake3::hash(remote_text.as_bytes()).as_bytes(),
                             );
-                            if last_fp.as_ref() != Some(&fp) {
+                            if last_fp.as_ref() != Some(&fp) || done.is_some() {
                                 match engine.set_text(&remote_text) {
                                     Ok(()) => {
+                                        shield.record(fp.clone());
                                         last_fp = Some(fp);
                                         last_seq = clipboard_sequence_number();
                                     }
@@ -574,6 +706,7 @@ impl ClipboardBridge {
                                                 tracing::info!(
                                                     "applied remote clipboard image ({w}x{h}, PNG+CF_DIBV5+CF_DIB)"
                                                 );
+                                                shield.record(fp.clone());
                                                 last_fp = Some(fp);
                                                 last_seq = clipboard_sequence_number();
                                             }
@@ -607,6 +740,7 @@ impl ClipboardBridge {
                                             "applied remote clipboard CF_HDROP ({} item(s))",
                                             valid.len()
                                         );
+                                        shield.record(fp.clone());
                                         last_fp = Some(fp);
                                         last_seq = clipboard_sequence_number();
                                     }
@@ -650,6 +784,20 @@ impl ClipboardBridge {
                             last_seq = seq;
                             if last_fp.as_ref() == Some(&fp) {
                                 continue;
+                            }
+                            if matches!(
+                                fp,
+                                ClipboardFingerprint::Files(_) | ClipboardFingerprint::Image(_)
+                            ) && shield.contains(&fp)
+                            {
+                                last_fp = Some(fp);
+                                continue;
+                            }
+                            if matches!(
+                                fp,
+                                ClipboardFingerprint::Files(_) | ClipboardFingerprint::Image(_)
+                            ) {
+                                shield.record(fp.clone());
                             }
                             last_fp = Some(fp);
                             if let Some(item) = maybe_item {
@@ -699,6 +847,15 @@ impl ClipboardBridge {
                 );
                 let mut last_fp: Option<ClipboardFingerprint> =
                     initial.as_ref().map(|(fp, _)| fp.clone());
+                let mut shield = RecentClipboardShield::default();
+                if let Some(ref fp) = last_fp {
+                    if matches!(
+                        fp,
+                        ClipboardFingerprint::Files(_) | ClipboardFingerprint::Image(_)
+                    ) {
+                        shield.record(fp.clone());
+                    }
+                }
                 if push_initial_clipboard {
                     if let Some((_, Some(item))) = initial {
                         if let Some(filtered) = filter_initial_connect_item(item) {
@@ -715,9 +872,10 @@ impl ClipboardBridge {
                             let fp = ClipboardFingerprint::Text(
                                 *blake3::hash(remote_text.as_bytes()).as_bytes(),
                             );
-                            if last_fp.as_ref() != Some(&fp)
+                            if (last_fp.as_ref() != Some(&fp) || done.is_some())
                                 && clipboard.set_text(remote_text).is_ok()
                             {
+                                shield.record(fp.clone());
                                 last_fp = Some(fp);
                             }
                             if let Some(ack) = done {
@@ -734,6 +892,7 @@ impl ClipboardBridge {
                                         bytes: Cow::Owned(rgba),
                                     };
                                     if clipboard.set_image(img).is_ok() {
+                                        shield.record(fp.clone());
                                         last_fp = Some(fp);
                                     }
                                 }
@@ -748,6 +907,7 @@ impl ClipboardBridge {
                             if !valid.is_empty() {
                                 let fp = ClipboardFingerprint::Files(files_fingerprint(&valid));
                                 if clipboard.set().file_list(&valid).is_ok() {
+                                    shield.record(fp.clone());
                                     last_fp = Some(fp);
                                 }
                             }
@@ -767,6 +927,20 @@ impl ClipboardBridge {
                             };
                             if last_fp.as_ref() == Some(&fp) {
                                 continue;
+                            }
+                            if matches!(
+                                fp,
+                                ClipboardFingerprint::Files(_) | ClipboardFingerprint::Image(_)
+                            ) && shield.contains(&fp)
+                            {
+                                last_fp = Some(fp);
+                                continue;
+                            }
+                            if matches!(
+                                fp,
+                                ClipboardFingerprint::Files(_) | ClipboardFingerprint::Image(_)
+                            ) {
+                                shield.record(fp.clone());
                             }
                             last_fp = Some(fp);
                             if let Some(item) = maybe_item {
@@ -791,6 +965,21 @@ impl ClipboardBridge {
     pub fn apply_remote(&self, text: String) {
         if !text.is_empty() && text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
             let _ = self.cmd_tx.send(ClipboardWorkerCmd::ApplyText(text, None));
+        }
+    }
+
+    /// Synchronously writes UTF-8 text onto the OS clipboard, waiting up to 1.5s for completion
+    /// before injecting `Ctrl+V` (used when dropping files onto a remote terminal or file-name edit box).
+    pub fn apply_remote_text_sync(&self, text: String) {
+        if !text.is_empty() && text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if self
+                .cmd_tx
+                .send(ClipboardWorkerCmd::ApplyText(text, Some(ack_tx)))
+                .is_ok()
+            {
+                let _ = ack_rx.recv_timeout(APPLY_SYNC_TIMEOUT);
+            }
         }
     }
 
@@ -929,6 +1118,35 @@ mod tests {
         let (count, bytes) = preflight_file_selection(std::slice::from_ref(&user_dir)).unwrap();
         assert_eq!(count, 2); // dir + 1 file
         assert_eq!(bytes, 5);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_content_files_fingerprint_ignores_restaged_directory_and_mtime() {
+        let tmp = std::env::temp_dir().join(format!("aether_cb_fp_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir_a = tmp.join("AetherDesk").join("ClipboardCache").join("batch_100");
+        let dir_b = tmp
+            .join("Oink")
+            .join("Cache")
+            .join("CloudFiles")
+            .join("20261211-063547");
+        std::fs::create_dir_all(dir_a.join("pkg")).unwrap();
+        std::fs::create_dir_all(dir_b.join("pkg")).unwrap();
+        std::fs::write(dir_a.join("pkg").join("demo.bin"), b"payload-v1-content").unwrap();
+        std::fs::write(dir_b.join("pkg").join("demo.bin"), b"payload-v1-content").unwrap();
+
+        let fp_a = files_fingerprint(&[dir_a.join("pkg")]);
+        let fp_b = files_fingerprint(&[dir_b.join("pkg")]);
+        assert_eq!(
+            fp_a, fp_b,
+            "identical files re-staged into another cache path must keep the exact same fingerprint"
+        );
+
+        std::fs::write(dir_b.join("pkg").join("demo.bin"), b"payload-v2-changed").unwrap();
+        let fp_b_mod = files_fingerprint(&[dir_b.join("pkg")]);
+        assert_ne!(fp_a, fp_b_mod, "content change must change fingerprint");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -14,12 +14,13 @@ use aether_net::{
 use aether_proto::{
     summarize_target_label, ControlMessage, InputEvent, ReceiverFeedbackDatagram,
     CAP_AUDIO_CONTROL, CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC,
-    CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_FILE_TRANSFER,
-    CAP_P2P_UDP_PUNCH, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION,
+    CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_DRAG_DROP_FILES,
+    CAP_FILE_TRANSFER, CAP_P2P_UDP_PUNCH, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION,
 };
 use aether_render::{
     build_viewport_loop, estimate_initial_viewport_size, run_viewport_blocking, DisplayScaleMode,
-    FastMoveSlot, LatestFrameQueue, ViewportAction, ViewportEvent, ViewportProxy, ViewportSinks,
+    DroppedFileBatch, FastMoveSlot, LatestFrameQueue, ViewportAction, ViewportEvent, ViewportProxy,
+    ViewportSinks,
 };
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
@@ -496,8 +497,11 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let mut requested_caps =
-        CAP_DEFAULT_INTERACTIVE | CAP_YUV444_NEGOTIATION | CAP_P2P_UDP_PUNCH | CAP_AUDIO_CONTROL;
+    let mut requested_caps = CAP_DEFAULT_INTERACTIVE
+        | CAP_YUV444_NEGOTIATION
+        | CAP_P2P_UDP_PUNCH
+        | CAP_AUDIO_CONTROL
+        | CAP_DRAG_DROP_FILES;
     if local_hw_yuv444 {
         requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
     }
@@ -566,7 +570,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
 
     let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
     let input_rx_shared = Arc::new(tokio::sync::Mutex::new(input_rx));
-    let (file_tx, mut file_rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let (file_tx, mut file_rx) = tokio::sync::mpsc::unbounded_channel::<DroppedFileBatch>();
     let (size_tx, mut size_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
     let (action_tx, mut action_rx) = tokio::sync::mpsc::unbounded_channel::<ViewportAction>();
     let latest_frame = LatestFrameQueue::default();
@@ -1690,7 +1694,7 @@ async fn run_viewer_streams(
     session: ViewerSession,
     proxy: ViewportProxy,
     input_rx: Arc<tokio::sync::Mutex<UnboundedReceiver<InputEvent>>>,
-    file_rx: &mut UnboundedReceiver<PathBuf>,
+    file_rx: &mut UnboundedReceiver<DroppedFileBatch>,
     size_rx: &mut UnboundedReceiver<(u32, u32)>,
     action_rx: &mut UnboundedReceiver<ViewportAction>,
     setup: ViewerStreamConfig,
@@ -1769,11 +1773,15 @@ async fn run_viewer_streams(
     let clip_send_task = tokio::spawn(async move {
         let active_gen = Arc::new(AtomicU64::new(0));
         let mut active_transfer: Option<tokio::task::JoinHandle<()>> = None;
+        let mut last_sent_files_fp: Option<[u8; 32]> = None;
+        let mut last_sent_img_fp: Option<[u8; 32]> = None;
         while let Some(item) = clip_local_rx.recv().await {
-            let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
-            let _ = active_transfer.take();
             match item {
                 ClipboardItem::Text(text) => {
+                    last_sent_files_fp = None;
+                    last_sent_img_fp = None;
+                    let _ = active_gen.fetch_add(1, Ordering::Relaxed);
+                    let _ = active_transfer.take();
                     if ctrl_out_clip
                         .send(ControlMessage::ClipboardText { text })
                         .is_err()
@@ -1793,6 +1801,14 @@ async fn run_viewer_streams(
                     if !clip_media_allowed {
                         continue;
                     }
+                    let img_fp = aether_input::clipboard::rgba_fingerprint(width, height, &png_bytes);
+                    if last_sent_img_fp == Some(img_fp) {
+                        continue;
+                    }
+                    last_sent_img_fp = Some(img_fp);
+                    last_sent_files_fp = None;
+                    let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = active_transfer.take();
                     let conn = conn_clip_out.clone();
                     let gen_ref = active_gen.clone();
                     let note = note_clip_out.clone();
@@ -1834,6 +1850,14 @@ async fn run_viewer_streams(
                     if !clip_files_allowed {
                         continue;
                     }
+                    let files_fp = aether_input::clipboard::files_fingerprint(&paths);
+                    if last_sent_files_fp == Some(files_fp) {
+                        continue;
+                    }
+                    last_sent_files_fp = Some(files_fp);
+                    last_sent_img_fp = None;
+                    let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    let _ = active_transfer.take();
                     let conn = conn_clip_out.clone();
                     let gen_ref = active_gen.clone();
                     let note = note_clip_out.clone();
@@ -2002,7 +2026,10 @@ async fn run_viewer_streams(
     let topology_hud = topology.clone();
 
     let note_files = transfer_note.clone();
+    let hud_files = hud_notify.clone();
+    let proxy_files = proxy.clone();
     let file_allowed = (granted_caps & CAP_FILE_TRANSFER) != 0;
+    let drag_drop_supported = (granted_caps & CAP_DRAG_DROP_FILES) != 0;
 
     let decode_queue = BoundedDecodeQueue::new();
     let _decode_guard = DecodeQueueGuard(decode_queue.clone());
@@ -3163,28 +3190,175 @@ async fn run_viewer_streams(
         ack_notify.clone(),
     ));
     let mut upload_fut = Box::pin(async {
-        while let Some(path) = file_rx.recv().await {
-            let label = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-            if !file_allowed {
-                *note_files.lock() = Some((format!("File transfer not permitted ({label})"), Instant::now()));
+        let mut pending_next: Option<DroppedFileBatch> = None;
+        loop {
+            let mut batch = match pending_next.take() {
+                Some(b) => b,
+                None => match file_rx.recv().await {
+                    Some(b) => b,
+                    None => break,
+                },
+            };
+
+            // Coalesce multi-file bursts emitted one-by-one by winit on non-Windows or legacy paths
+            // within a 25ms window when they share the same destination routing.
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(25);
+            loop {
+                match tokio::time::timeout_at(deadline, file_rx.recv()).await {
+                    Ok(Some(next)) => {
+                        if next.target_drawer_dir == batch.target_drawer_dir {
+                            batch.paths.extend(next.paths);
+                            if batch.remote_norm_pos.is_none() {
+                                batch.remote_norm_pos = next.remote_norm_pos;
+                            }
+                        } else {
+                            pending_next = Some(next);
+                            break;
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+
+            let mut deduped: Vec<PathBuf> = Vec::with_capacity(batch.paths.len());
+            for p in batch.paths {
+                if !deduped.contains(&p) {
+                    deduped.push(p);
+                }
+            }
+            if deduped.is_empty() {
                 continue;
             }
-            let note_up = note_files.clone();
-            let mut last_pct = u64::MAX;
-            let res = aether_net::send_file(&conn_files, &path, |sent, total| {
-                let pct = if total == 0 { 100 } else { sent * 100 / total };
-                if pct != last_pct {
-                    last_pct = pct;
-                    *note_up.lock() = Some((format!("Uploading {label} {pct}%"), Instant::now()));
+
+            let count = deduped.len();
+            let first_label = deduped[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| deduped[0].display().to_string());
+            let batch_label = if count == 1 {
+                first_label.clone()
+            } else {
+                format!("{first_label} 等 {count} 项")
+            };
+
+            if !file_allowed {
+                *note_files.lock() = Some((
+                    format!("告警: 当前会话未允许文件传输 ({batch_label})"),
+                    Instant::now(),
+                ));
+                hud_files.notify_one();
+                continue;
+            }
+
+            if drag_drop_supported {
+                *note_files.lock() = Some((
+                    format!("正在拖拽复制 {batch_label}..."),
+                    Instant::now(),
+                ));
+                hud_files.notify_one();
+                let note_up = note_files.clone();
+                let hud_up = hud_files.clone();
+                let prog_label = batch_label.clone();
+                let mut last_pct = u64::MAX;
+                let res = aether_net::send_dropped_files(
+                    &conn_files,
+                    &deduped,
+                    batch.remote_norm_pos,
+                    batch.target_drawer_dir.clone(),
+                    |sent, total| {
+                        let pct = if total == 0 { 100 } else { sent * 100 / total };
+                        if pct != last_pct && (pct == 100 || last_pct == u64::MAX || pct >= last_pct + 2) {
+                            last_pct = pct;
+                            *note_up.lock() = Some((
+                                format!("正在拖拽复制 {prog_label} {pct}%"),
+                                Instant::now(),
+                            ));
+                            hud_up.notify_one();
+                        }
+                    },
+                )
+                .await;
+                match res {
+                    Ok(Some((top_count, _saved))) => {
+                        if let Some(dir) = batch.target_drawer_dir {
+                            *note_files.lock() = Some((
+                                format!("已上传 {top_count} 项至远端目录: {dir}"),
+                                Instant::now(),
+                            ));
+                            hud_files.notify_one();
+                            handle_file_overlay_action(
+                                ViewportAction::ListRemoteDir(Some(dir)),
+                                &conn_files,
+                                &proxy_files,
+                            );
+                        } else {
+                            *note_files.lock() = Some((
+                                format!("已拖拽复制 {top_count} 项到远端目标窗口"),
+                                Instant::now(),
+                            ));
+                            hud_files.notify_one();
+                        }
+                    }
+                    Ok(None) => {
+                        *note_files.lock() =
+                            Some(("拖拽项目中无有效文件可复制".into(), Instant::now()));
+                        hud_files.notify_one();
+                    }
+                    Err(err) => {
+                        *note_files.lock() = Some((
+                            format!("拖拽复制失败: {err}"),
+                            Instant::now(),
+                        ));
+                        hud_files.notify_one();
+                    }
                 }
-            })
-            .await;
-            match res {
-                Ok(saved) => *note_files.lock() = Some((format!("Sent {label} ({saved})"), Instant::now())),
-                Err(err) => *note_files.lock() = Some((format!("Upload failed: {err}"), Instant::now())),
+            } else {
+                // Backward-compatible fallback for older Host builds without `CAP_DRAG_DROP_FILES`.
+                for path in deduped {
+                    let label = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    if path.is_dir() {
+                        *note_files.lock() = Some((
+                            format!("对端版本较旧，不支持文件夹拖拽 ({label})，请升级被控端"),
+                            Instant::now(),
+                        ));
+                        hud_files.notify_one();
+                        continue;
+                    }
+                    let note_up = note_files.clone();
+                    let hud_up = hud_files.clone();
+                    let mut last_pct = u64::MAX;
+                    let res = aether_net::send_file(&conn_files, &path, |sent, total| {
+                        let pct = if total == 0 { 100 } else { sent * 100 / total };
+                        if pct != last_pct {
+                            last_pct = pct;
+                            *note_up.lock() = Some((
+                                format!("正在上传 {label} {pct}%"),
+                                Instant::now(),
+                            ));
+                            hud_up.notify_one();
+                        }
+                    })
+                    .await;
+                    match res {
+                        Ok(saved) => {
+                            *note_files.lock() = Some((
+                                format!("已发送 {label} ({saved})"),
+                                Instant::now(),
+                            ));
+                            hud_files.notify_one();
+                        }
+                        Err(err) => {
+                            *note_files.lock() = Some((
+                                format!("上传失败: {err}"),
+                                Instant::now(),
+                            ));
+                            hud_files.notify_one();
+                        }
+                    }
+                }
             }
         }
     });

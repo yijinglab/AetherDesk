@@ -11,13 +11,13 @@ use aether_proto::{
     ClipboardFileEntry, ControlMessage, CursorPosDatagram, FileTransferFrame, InputEvent,
     RemoteDirEntry, SequencedInputFrame, SignedNodeLease, AETHER_ALPN, CAP_AUDIO_CONTROL,
     CAP_CLIPBOARD_MEDIA, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE,
-    CAP_P2P_UDP_PUNCH, CAP_TRUSTED_AUTH, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION,
-    FILE_CHUNK_BYTES,
+    CAP_DRAG_DROP_FILES, CAP_P2P_UDP_PUNCH, CAP_TRUSTED_AUTH, CAP_VIEWER_HW_YUV444_DEC,
+    CAP_YUV444_NEGOTIATION, FILE_CHUNK_BYTES,
     MAX_CLIPBOARD_FILE_BATCH_BYTES, MAX_CLIPBOARD_FILE_BATCH_ITEMS, MAX_CLIPBOARD_IMAGE_PIXELS,
-    MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_FILE_TRANSFER_BYTES, PACKET_TYPE_AUDIO,
-    PACKET_TYPE_CURSOR_POS, PACKET_TYPE_RECEIVER_FEEDBACK, PACKET_TYPE_URGENT_INPUT,
-    PACKET_TYPE_VIDEO, PACKET_TYPE_VIDEO_NACK, PROTOCOL_VERSION, ReceiverFeedbackDatagram,
-    SEQUENCED_INPUT_STREAM_MAGIC, VideoNackDatagram,
+    MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_DROP_FILE_BATCH_ITEMS, MAX_FILE_TRANSFER_BYTES,
+    PACKET_TYPE_AUDIO, PACKET_TYPE_CURSOR_POS, PACKET_TYPE_RECEIVER_FEEDBACK,
+    PACKET_TYPE_URGENT_INPUT, PACKET_TYPE_VIDEO, PACKET_TYPE_VIDEO_NACK, PROTOCOL_VERSION,
+    ReceiverFeedbackDatagram, SEQUENCED_INPUT_STREAM_MAGIC, VideoNackDatagram,
 };
 use aether_signal::SignalClient;
 use anyhow::Context;
@@ -2105,7 +2105,8 @@ impl AetherNode {
                     | CAP_CURSOR_SHAPE_RESYNC
                     | CAP_YUV444_NEGOTIATION
                     | CAP_P2P_UDP_PUNCH
-                    | CAP_AUDIO_CONTROL,
+                    | CAP_AUDIO_CONTROL
+                    | CAP_DRAG_DROP_FILES,
             },
         )
         .await?;
@@ -2414,7 +2415,7 @@ impl AetherNode {
 
         match host_pake.verify_viewer_response(&pake_msg_a, &client_confirm_mac) {
             Ok((server_confirm_mac, _audit_key)) => {
-                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH | CAP_AUDIO_CONTROL);
+                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH | CAP_AUDIO_CONTROL | CAP_DRAG_DROP_FILES);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -2486,7 +2487,7 @@ impl AetherNode {
             &signature,
         ) {
             Ok(()) => {
-                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH | CAP_AUDIO_CONTROL);
+                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH | CAP_AUDIO_CONTROL | CAP_DRAG_DROP_FILES);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -2584,7 +2585,7 @@ impl AetherNode {
             _ => None,
         };
         if let Some(server_confirm_mac) = server_confirm_mac {
-            let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH | CAP_AUDIO_CONTROL);
+            let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH | CAP_AUDIO_CONTROL | CAP_DRAG_DROP_FILES);
             write_control_msg(
                 &mut ctrl_tx,
                 &ControlMessage::AuthResult {
@@ -3284,6 +3285,15 @@ pub enum IncomingTransferOutcome {
         top_level_paths: Vec<PathBuf>,
         total_bytes: u64,
     },
+    /// Drag-and-drop files/folders received from the Viewer. If `saved_to_target_dir` is `Some(dir)`,
+    /// files were materialized straight into that remote folder; otherwise they were staged under
+    /// `clipboard_cache_dir/drop_<id>/` for direct injection into the remote window at `remote_norm_pos`.
+    DroppedFiles {
+        top_level_paths: Vec<PathBuf>,
+        total_bytes: u64,
+        remote_norm_pos: Option<(u16, u16)>,
+        saved_to_target_dir: Option<PathBuf>,
+    },
 }
 
 static CLIPBOARD_BATCH_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -3375,13 +3385,21 @@ struct PreparedClipboardManifest {
     top_level_count: usize,
 }
 
-fn build_clipboard_files_manifest_blocking(
+fn build_file_batch_manifest_blocking(
     roots: Vec<PathBuf>,
-    active_gen: Arc<AtomicU64>,
-    my_gen: u64,
+    max_items: usize,
+    max_bytes: u64,
+    max_depth: usize,
+    active_gen: Option<(Arc<AtomicU64>, u64)>,
 ) -> anyhow::Result<Option<PreparedClipboardManifest>> {
     use std::collections::HashSet;
     use std::io::Read;
+
+    let is_cancelled = || -> bool {
+        active_gen
+            .as_ref()
+            .is_some_and(|(g, my)| g.load(Ordering::Relaxed) != *my)
+    };
 
     let mut used_top_names: HashSet<String> = HashSet::new();
     let mut entries: Vec<(ClipboardFileEntry, Option<PathBuf>)> = Vec::new();
@@ -3412,7 +3430,7 @@ fn build_clipboard_files_manifest_blocking(
     };
 
     for root in roots {
-        if active_gen.load(Ordering::Relaxed) != my_gen {
+        if is_cancelled() {
             return Ok(None);
         }
         let Ok(meta) = std::fs::symlink_metadata(&root) else {
@@ -3431,11 +3449,11 @@ fn build_clipboard_files_manifest_blocking(
 
         let mut stack: Vec<(PathBuf, String, usize)> = vec![(root, top_name, 0)];
         while let Some((cur_path, rel_path, depth)) = stack.pop() {
-            if active_gen.load(Ordering::Relaxed) != my_gen {
+            if is_cancelled() {
                 return Ok(None);
             }
-            if depth > 16 {
-                anyhow::bail!("copied directory hierarchy exceeds 16 levels");
+            if depth > max_depth {
+                anyhow::bail!("directory hierarchy exceeds {max_depth} levels");
             }
             let Ok(cur_meta) = std::fs::symlink_metadata(&cur_path) else {
                 continue;
@@ -3444,22 +3462,19 @@ fn build_clipboard_files_manifest_blocking(
             if ft.is_symlink() {
                 continue;
             }
-            if entries.len() >= MAX_CLIPBOARD_FILE_BATCH_ITEMS {
-                anyhow::bail!(
-                    "clipboard selection exceeds {} items limit",
-                    MAX_CLIPBOARD_FILE_BATCH_ITEMS
-                );
+            if entries.len() >= max_items {
+                anyhow::bail!("file batch exceeds {max_items} items limit");
             }
 
             if ft.is_file() {
                 let fsize = cur_meta.len();
                 total_bytes = total_bytes
                     .checked_add(fsize)
-                    .context("clipboard batch byte size overflow")?;
-                if total_bytes > MAX_CLIPBOARD_FILE_BATCH_BYTES {
+                    .context("file batch byte size overflow")?;
+                if total_bytes > max_bytes {
                     anyhow::bail!(
-                        "clipboard selection exceeds {} MiB limit",
-                        MAX_CLIPBOARD_FILE_BATCH_BYTES >> 20
+                        "file batch exceeds {} MiB limit",
+                        max_bytes >> 20
                     );
                 }
                 let mut hasher = blake3::Hasher::new();
@@ -3467,7 +3482,7 @@ fn build_clipboard_files_manifest_blocking(
                     .with_context(|| format!("cannot open {}", cur_path.display()))?;
                 let mut hashed = 0u64;
                 while hashed < fsize {
-                    if active_gen.load(Ordering::Relaxed) != my_gen {
+                    if is_cancelled() {
                         return Ok(None);
                     }
                     let n = f.read(&mut hash_buf)?;
@@ -3528,6 +3543,20 @@ fn build_clipboard_files_manifest_blocking(
         total_bytes,
         top_level_count,
     }))
+}
+
+fn build_clipboard_files_manifest_blocking(
+    roots: Vec<PathBuf>,
+    active_gen: Arc<AtomicU64>,
+    my_gen: u64,
+) -> anyhow::Result<Option<PreparedClipboardManifest>> {
+    build_file_batch_manifest_blocking(
+        roots,
+        MAX_CLIPBOARD_FILE_BATCH_ITEMS,
+        MAX_CLIPBOARD_FILE_BATCH_BYTES,
+        16,
+        Some((active_gen, my_gen)),
+    )
 }
 
 /// Streams a batch of copied files and/or directories (`CF_HDROP`) over a dedicated low-priority
@@ -3636,6 +3665,151 @@ pub async fn send_clipboard_files(
             error.unwrap_or_else(|| "unknown error".into())
         ),
         _ => anyhow::bail!("unexpected completion frame for clipboard files"),
+    }
+}
+
+/// Streams a drag-and-drop batch of local files and/or folders over a dedicated low-priority (`-8`)
+/// QUIC BiStream with per-file BLAKE3 verification so the Host either materializes them into
+/// `target_dir` (File Transfer Drawer drop) or pastes them directly into the remote window under
+/// `remote_norm_pos`.
+pub async fn send_dropped_files(
+    conn: &Connection,
+    roots: &[PathBuf],
+    remote_norm_pos: Option<(u16, u16)>,
+    target_dir: Option<String>,
+    mut on_progress: impl FnMut(u64, u64) + Send,
+) -> anyhow::Result<Option<(usize, String)>> {
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    let roots_vec = roots.to_vec();
+    let Some(manifest) = tokio::task::spawn_blocking(move || {
+        build_file_batch_manifest_blocking(
+            roots_vec,
+            MAX_DROP_FILE_BATCH_ITEMS,
+            MAX_FILE_TRANSFER_BYTES,
+            24,
+            None,
+        )
+    })
+    .await??
+    else {
+        return Ok(None);
+    };
+
+    let wire_entries: Vec<ClipboardFileEntry> =
+        manifest.entries.iter().map(|(e, _)| e.clone()).collect();
+    let total_bytes = manifest.total_bytes;
+    let top_level_count = manifest.top_level_count;
+
+    let (mut tx, mut rx) = conn
+        .open_bi()
+        .await
+        .context("failed to open drag-drop files stream")?;
+    let _ = tx.set_priority(-8);
+
+    write_file_frame(
+        &mut tx,
+        &FileTransferFrame::DropFilesOffer {
+            entries: wire_entries,
+            total_bytes,
+            remote_norm_pos,
+            target_dir,
+        },
+    )
+    .await?;
+
+    match read_file_frame(&mut rx).await? {
+        FileTransferFrame::Accept { accepted: true, .. } => {}
+        FileTransferFrame::Accept {
+            accepted: false,
+            reason,
+        } => {
+            anyhow::bail!(
+                "peer declined dropped files: {}",
+                reason.unwrap_or_else(|| "not permitted".into())
+            );
+        }
+        _ => anyhow::bail!("unexpected reply to DropFilesOffer"),
+    }
+
+    let mut buf = vec![0u8; FILE_CHUNK_BYTES];
+    let mut sent_total = 0u64;
+    on_progress(0, total_bytes);
+
+    for (entry, maybe_src) in manifest.entries {
+        if entry.is_dir || entry.file_size == 0 {
+            continue;
+        }
+        let Some(src_path) = maybe_src else {
+            continue;
+        };
+        let mut file = tokio::fs::File::open(&src_path).await?;
+        let mut sent_file = 0u64;
+        while sent_file < entry.file_size {
+            let want = (entry.file_size - sent_file).min(FILE_CHUNK_BYTES as u64) as usize;
+            let n = file.read(&mut buf[..want]).await?;
+            if n == 0 {
+                let _ = tx.reset(3u32.into());
+                anyhow::bail!("dropped file {} shrank during transfer", entry.rel_path);
+            }
+            write_file_frame(
+                &mut tx,
+                &FileTransferFrame::Chunk {
+                    data: buf[..n].to_vec(),
+                },
+            )
+            .await?;
+            sent_file += n as u64;
+            sent_total += n as u64;
+            on_progress(sent_total, total_bytes);
+        }
+    }
+    let _ = tx.finish();
+
+    match read_file_frame(&mut rx).await? {
+        FileTransferFrame::Complete {
+            ok: true,
+            saved_name,
+            ..
+        } => Ok(Some((top_level_count, saved_name))),
+        FileTransferFrame::Complete { error, .. } => anyhow::bail!(
+            "peer failed to receive dropped files: {}",
+            error.unwrap_or_else(|| "unknown error".into())
+        ),
+        _ => anyhow::bail!("unexpected completion frame for dropped files"),
+    }
+}
+
+fn prune_stale_drop_batches(clipboard_cache_dir: &Path, max_age: Duration, keep_recent: usize) {
+    let Ok(rd) = std::fs::read_dir(clipboard_cache_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut batches: Vec<(SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let s = name.to_str()?;
+            if !s.starts_with("drop_") {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(UNIX_EPOCH);
+            Some((mtime, e.path()))
+        })
+        .collect();
+    batches.sort_by_key(|(mtime, _)| *mtime);
+    let total = batches.len();
+    for (idx, (mtime, old_dir)) in batches.into_iter().enumerate() {
+        let too_many = total.saturating_sub(idx) > keep_recent;
+        let expired = now.duration_since(mtime).unwrap_or_default() >= max_age;
+        if too_many || expired {
+            let _ = std::fs::remove_dir_all(old_dir);
+        }
     }
 }
 
@@ -3910,6 +4084,242 @@ async fn receive_clipboard_files_offer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn receive_drop_files_offer(
+    mut tx: SendStream,
+    mut rx: RecvStream,
+    clipboard_cache_dir: &Path,
+    files_allowed: bool,
+    allow_browse_pull: bool,
+    entries: Vec<ClipboardFileEntry>,
+    total_bytes: u64,
+    remote_norm_pos: Option<(u16, u16)>,
+    target_dir: Option<String>,
+) -> anyhow::Result<IncomingTransferOutcome> {
+    use std::collections::{HashMap, HashSet};
+    use tokio::io::AsyncWriteExt;
+
+    if !allow_browse_pull || !files_allowed {
+        decline_file(&mut tx, "drag-and-drop file transfer is not permitted").await;
+        anyhow::bail!("declined dropped files: capability not granted");
+    }
+    if entries.is_empty()
+        || entries.len() > MAX_DROP_FILE_BATCH_ITEMS
+        || total_bytes > MAX_FILE_TRANSFER_BYTES
+    {
+        decline_file(&mut tx, "dropped file batch exceeds size or item limits").await;
+        anyhow::bail!(
+            "declined dropped file batch ({} entries, {total_bytes} bytes)",
+            entries.len()
+        );
+    }
+
+    let mut sanitized_entries: Vec<(String, ClipboardFileEntry)> = Vec::with_capacity(entries.len());
+    let mut sum_bytes = 0u64;
+    for entry in entries {
+        let Some(clean_rel) = sanitize_relative_clipboard_path(&entry.rel_path) else {
+            decline_file(&mut tx, "invalid relative path in dropped file batch").await;
+            anyhow::bail!("rejected unsafe dropped relative path {:?}", entry.rel_path);
+        };
+        if !entry.is_dir {
+            let Some(next_sum) = sum_bytes.checked_add(entry.file_size) else {
+                decline_file(&mut tx, "dropped batch byte sum overflow").await;
+                anyhow::bail!("dropped batch byte sum overflow");
+            };
+            sum_bytes = next_sum;
+        }
+        sanitized_entries.push((clean_rel, entry));
+    }
+    if sum_bytes != total_bytes {
+        decline_file(&mut tx, "dropped batch total_bytes mismatch").await;
+        anyhow::bail!("dropped batch total_bytes ({total_bytes}) != sum ({sum_bytes})");
+    }
+
+    let explicit_dir = target_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+
+    let (base_dir, is_staged) = if let Some(ref dir) = explicit_dir {
+        (dir.clone(), false)
+    } else {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let seq = CLIPBOARD_BATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let stage_dir = clipboard_cache_dir.join(format!("drop_{now_ms}_{seq}"));
+        if let Err(err) = tokio::fs::create_dir_all(&stage_dir).await {
+            decline_file(&mut tx, "receiver cannot create drag-drop staging folder").await;
+            return Err(err).context("failed to create drag-drop staging directory");
+        }
+        (stage_dir, true)
+    };
+
+    write_file_frame(
+        &mut tx,
+        &FileTransferFrame::Accept {
+            accepted: true,
+            reason: None,
+        },
+    )
+    .await?;
+
+    let mut top_rename: HashMap<String, String> = HashMap::new();
+    let mut used_top: HashSet<String> = HashSet::new();
+    let mut created_top_paths: Vec<PathBuf> = Vec::new();
+
+    let stage_res: anyhow::Result<Vec<PathBuf>> = async {
+        for (clean_rel, entry) in &sanitized_entries {
+            let mut segs = clean_rel.split('/');
+            let Some(orig_top) = segs.next() else {
+                continue;
+            };
+            let mapped_top = if let Some(existing) = top_rename.get(orig_top) {
+                existing.clone()
+            } else {
+                let resolved = if is_staged {
+                    orig_top.to_string()
+                } else {
+                    let mut chosen = orig_top.to_string();
+                    if base_dir.join(&chosen).exists() || !used_top.insert(chosen.clone()) {
+                        let (stem, ext) = match orig_top.rfind('.') {
+                            Some(idx) if idx > 0 => (&orig_top[..idx], &orig_top[idx + 1..]),
+                            _ => (orig_top, ""),
+                        };
+                        let mut found = None;
+                        for n in 1..10_000u32 {
+                            let cand = if ext.is_empty() {
+                                format!("{stem} ({n})")
+                            } else {
+                                format!("{stem} ({n}).{ext}")
+                            };
+                            if !base_dir.join(&cand).exists() && used_top.insert(cand.clone()) {
+                                found = Some(cand);
+                                break;
+                            }
+                        }
+                        chosen = found.context("unable to allocate unique destination name")?;
+                    }
+                    chosen
+                };
+                if is_staged {
+                    used_top.insert(resolved.clone());
+                }
+                created_top_paths.push(base_dir.join(&resolved));
+                top_rename.insert(orig_top.to_string(), resolved.clone());
+                resolved
+            };
+
+            let mut dest_path = base_dir.join(&mapped_top);
+            for seg in segs {
+                dest_path.push(seg);
+            }
+            if entry.is_dir {
+                tokio::fs::create_dir_all(&dest_path).await?;
+                continue;
+            }
+            if let Some(parent) = dest_path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let mut out_file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest_path)
+                .await?;
+            let mut hasher = blake3::Hasher::new();
+            let mut received = 0u64;
+            while received < entry.file_size {
+                match read_file_frame(&mut rx).await? {
+                    FileTransferFrame::Chunk { data } => {
+                        let len = data.len() as u64;
+                        if len == 0 || received + len > entry.file_size {
+                            anyhow::bail!(
+                                "chunk exceeds announced file size for {}",
+                                clean_rel
+                            );
+                        }
+                        hasher.update(&data);
+                        out_file.write_all(&data).await?;
+                        received += len;
+                    }
+                    _ => anyhow::bail!("unexpected frame during dropped file batch"),
+                }
+            }
+            out_file.flush().await?;
+            drop(out_file);
+            if *hasher.finalize().as_bytes() != entry.blake3_hash {
+                anyhow::bail!("BLAKE3 hash mismatch on dropped file {}", clean_rel);
+            }
+        }
+        Ok(created_top_paths.clone())
+    }
+    .await;
+
+    match stage_res {
+        Ok(top_level_paths) => {
+            if is_staged {
+                let cache_root_owned = clipboard_cache_dir.to_path_buf();
+                let _ = tokio::task::spawn_blocking(move || {
+                    prune_stale_drop_batches(
+                        &cache_root_owned,
+                        Duration::from_secs(6 * 3600),
+                        12,
+                    );
+                })
+                .await;
+            }
+            let summary = if let Some(ref dir) = explicit_dir {
+                dir.display().to_string()
+            } else {
+                format!("{} 项", top_level_paths.len())
+            };
+            let _ = write_file_frame(
+                &mut tx,
+                &FileTransferFrame::Complete {
+                    ok: true,
+                    saved_name: summary,
+                    error: None,
+                },
+            )
+            .await;
+            let _ = tx.finish();
+            Ok(IncomingTransferOutcome::DroppedFiles {
+                top_level_paths,
+                total_bytes,
+                remote_norm_pos,
+                saved_to_target_dir: explicit_dir,
+            })
+        }
+        Err(err) => {
+            if is_staged {
+                let _ = tokio::fs::remove_dir_all(&base_dir).await;
+            } else {
+                for p in created_top_paths {
+                    if p.is_dir() {
+                        let _ = tokio::fs::remove_dir_all(&p).await;
+                    } else {
+                        let _ = tokio::fs::remove_file(&p).await;
+                    }
+                }
+            }
+            let _ = write_file_frame(
+                &mut tx,
+                &FileTransferFrame::Complete {
+                    ok: false,
+                    saved_name: String::new(),
+                    error: Some(format!("{err:#}")),
+                },
+            )
+            .await;
+            let _ = tx.finish();
+            Err(err)
+        }
+    }
+}
+
 /// Unified incoming BiStream handler used by both Host (`allow_browse_pull = true`) and Viewer
 /// (`allow_browse_pull = false`, ensuring a remote Host can never browse or pull arbitrary files
 /// from the Viewer's filesystem while still supporting full two-way clipboard image & file sync!).
@@ -4002,6 +4412,25 @@ pub async fn handle_peer_bistream(
                 files_allowed,
                 entries,
                 total_bytes,
+            )
+            .await
+        }
+        FileTransferFrame::DropFilesOffer {
+            entries,
+            total_bytes,
+            remote_norm_pos,
+            target_dir,
+        } => {
+            receive_drop_files_offer(
+                tx,
+                rx,
+                clipboard_cache_dir,
+                files_allowed,
+                allow_browse_pull,
+                entries,
+                total_bytes,
+                remote_norm_pos,
+                target_dir,
             )
             .await
         }

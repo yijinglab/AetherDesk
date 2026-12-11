@@ -76,6 +76,44 @@ pub fn is_process_elevated() -> bool {
         }
     }
 
+    /// Delivers a staged drag-and-drop file/folder batch directly into the remote OS window under
+    /// `remote_norm_pos` on the active monitor (`monitor_index` / `monitor_rect`):
+    /// - File Explorer (`CabinetWClass` / `ExploreWClass`) & Desktop (`Progman` / `WorkerW`):
+    ///   stages `CF_HDROP` (`DROPEFFECT_COPY`) with monitor-exclusion markers, activates the
+    ///   window, focuses the active visible `SHELLDLL_DefView -> DirectUIHWND / SysListView32`,
+    ///   and injects atomic `Ctrl+V`.
+    /// - Terminals & `#32770` Open/Save file-name `Edit`: pastes clean path text via `Ctrl+V`.
+    /// - All other file-accepting windows (WeChat, QQ, browsers, Word/WPS, VS Code, Velo-MD, etc.):
+    ///   stages `CF_HDROP` (+ companion PNG/DIB bitmap for single image files), activates the
+    ///   window under the drop point, and injects `Ctrl+V`.
+    /// Returns a concise target description for logging / UI notifications.
+    pub fn deliver_dropped_files_to_remote_window(
+        staged_paths: &[std::path::PathBuf],
+        remote_norm_pos: Option<(u16, u16)>,
+        monitor_index: u32,
+        monitor_rect: Option<(i32, i32, i32, i32)>,
+        clipboard: Option<&ClipboardBridge>,
+    ) -> String {
+        #[cfg(target_os = "windows")]
+        {
+            win_imp::deliver_dropped_files_win32(
+                staged_paths,
+                remote_norm_pos,
+                monitor_index,
+                monitor_rect,
+                clipboard,
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (remote_norm_pos, monitor_index, monitor_rect);
+            if let Some(cb) = clipboard {
+                cb.apply_remote_files(staged_paths.to_vec());
+            }
+            "目标窗口".to_string()
+        }
+    }
+
     /// Relaunches the current executable with the Windows UAC elevation prompt (`runas`) so `SendInput`
 /// can interact with Administrator windows (Task Manager, elevated terminals, installers).
 pub fn relaunch_as_admin() -> anyhow::Result<bool> {
@@ -365,12 +403,12 @@ mod win_imp {
         }
     }
 
-    fn map_monitor_norm_to_virtual_desk(
+    fn resolve_monitor_pixel_and_vdesk(
         monitor_index: u32,
         monitor_rect: Option<(i32, i32, i32, i32)>,
         norm_x: u16,
         norm_y: u16,
-    ) -> (i32, i32) {
+    ) -> ((i32, i32), (i32, i32)) {
         ensure_thread_per_monitor_dpi_v2();
         let explicit_rect = monitor_rect.and_then(|(left, top, right, bottom)| {
             if right > left && bottom > top {
@@ -423,7 +461,16 @@ mod win_imp {
 
         let v_dx = (((target_px_x - v_left) * 65536 + 32768) / v_w).clamp(0, 65535) as i32;
         let v_dy = (((target_px_y - v_top) * 65536 + 32768) / v_h).clamp(0, 65535) as i32;
-        (v_dx, v_dy)
+        ((target_px_x as i32, target_px_y as i32), (v_dx, v_dy))
+    }
+
+    fn map_monitor_norm_to_virtual_desk(
+        monitor_index: u32,
+        monitor_rect: Option<(i32, i32, i32, i32)>,
+        norm_x: u16,
+        norm_y: u16,
+    ) -> (i32, i32) {
+        resolve_monitor_pixel_and_vdesk(monitor_index, monitor_rect, norm_x, norm_y).1
     }
 
     pub fn inject_win32(
@@ -947,5 +994,366 @@ mod win_imp {
             send_sas_fn(BOOL(0));
             true
         }
+    }
+
+    pub fn deliver_dropped_files_win32(
+        staged_paths: &[std::path::PathBuf],
+        remote_norm_pos: Option<(u16, u16)>,
+        monitor_index: u32,
+        monitor_rect: Option<(i32, i32, i32, i32)>,
+        clipboard: Option<&crate::ClipboardBridge>,
+    ) -> String {
+        #[repr(C)]
+        struct RawPt {
+            x: i32,
+            y: i32,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetCursorPos(lp_point: *mut RawPt) -> i32;
+            fn SetCursorPos(x: i32, y: i32) -> i32;
+            fn GetAncestor(hwnd: isize, ga_flags: u32) -> isize;
+            fn GetClassNameW(hwnd: isize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+            fn IsWindowVisible(hwnd: isize) -> i32;
+            fn IsIconic(hwnd: isize) -> i32;
+            fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+            fn GetForegroundWindow() -> isize;
+            fn SetForegroundWindow(hwnd: isize) -> i32;
+            fn BringWindowToTop(hwnd: isize) -> i32;
+            fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+            fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+            fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
+            fn SetFocus(hwnd: isize) -> isize;
+            fn EnumChildWindows(
+                hwnd_parent: isize,
+                lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
+                lparam: isize,
+            ) -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+
+        const GA_ROOT: u32 = 2;
+        const SW_RESTORE: i32 = 9;
+        const ASFW_ANY: u32 = 0xFFFF_FFFF;
+
+        unsafe fn class_name_of(hwnd: isize) -> String {
+            if hwnd == 0 {
+                return String::new();
+            }
+            let mut buf = [0u16; 128];
+            let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if len > 0 {
+                String::from_utf16_lossy(&buf[..len as usize])
+            } else {
+                String::new()
+            }
+        }
+
+        unsafe extern "system" fn enum_find_visible_defview(hwnd: isize, lparam: isize) -> i32 {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let cls = class_name_of(hwnd);
+            if cls == "SHELLDLL_DefView" {
+                *(lparam as *mut isize) = hwnd;
+                return 0;
+            }
+            1
+        }
+
+        unsafe extern "system" fn enum_find_visible_view_list(hwnd: isize, lparam: isize) -> i32 {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let cls = class_name_of(hwnd);
+            if cls == "DirectUIHWND" || cls == "SysListView32" {
+                *(lparam as *mut isize) = hwnd;
+                return 0;
+            }
+            1
+        }
+
+        unsafe fn find_visible_explorer_view(root_hwnd: isize) -> isize {
+            let mut def_view: isize = 0;
+            let _ = EnumChildWindows(
+                root_hwnd,
+                enum_find_visible_defview,
+                (&mut def_view as *mut isize) as isize,
+            );
+            if def_view == 0 {
+                return 0;
+            }
+            let mut list_hwnd: isize = 0;
+            let _ = EnumChildWindows(
+                def_view,
+                enum_find_visible_view_list,
+                (&mut list_hwnd as *mut isize) as isize,
+            );
+            if list_hwnd != 0 {
+                list_hwnd
+            } else {
+                def_view
+            }
+        }
+
+        fn format_paths_for_terminal(paths: &[std::path::PathBuf]) -> String {
+            paths
+                .iter()
+                .map(|p| {
+                    let s = p.to_string_lossy();
+                    if s.contains(' ') || s.contains('\t') {
+                        format!("\"{s}\"")
+                    } else {
+                        s.into_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+
+        fn format_paths_for_dialog_edit(paths: &[std::path::PathBuf]) -> String {
+            if paths.len() == 1 {
+                paths[0].to_string_lossy().into_owned()
+            } else {
+                paths
+                    .iter()
+                    .map(|p| format!("\"{}\"", p.to_string_lossy()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+        }
+
+        if staged_paths.is_empty() {
+            return "目标窗口".to_string();
+        }
+
+        ensure_thread_per_monitor_dpi_v2();
+        let _ = ensure_thread_on_input_desktop(true, false);
+
+        // 1. Resolve exact drop screen coordinates and move pointer onto the drop spot.
+        let (px_x, px_y) = if let Some((nx, ny)) = remote_norm_pos {
+            let ((x, y), (v_dx, v_dy)) =
+                resolve_monitor_pixel_and_vdesk(monitor_index, monitor_rect, nx, ny);
+            let move_in = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: v_dx,
+                        dy: v_dy,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            if send_inputs(std::slice::from_ref(&move_in), false).is_err() {
+                unsafe {
+                    let _ = SetCursorPos(x, y);
+                }
+            }
+            (x, y)
+        } else {
+            let mut cur = RawPt { x: 0, y: 0 };
+            unsafe {
+                let _ = GetCursorPos(&mut cur);
+            }
+            (cur.x, cur.y)
+        };
+
+        // 2. Hit-test target window under the drop coordinates.
+        let (hwnd_at_pt, root_hwnd, child_class, root_class) = unsafe {
+            let pt = windows::Win32::Foundation::POINT { x: px_x, y: px_y };
+            let child = windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(pt).0 as isize;
+            let root = if child != 0 {
+                let anc = GetAncestor(child, GA_ROOT);
+                if anc != 0 {
+                    anc
+                } else {
+                    child
+                }
+            } else {
+                GetForegroundWindow()
+            };
+            (child, root, class_name_of(child), class_name_of(root))
+        };
+
+        let is_taskbar = matches!(
+            root_class.as_str(),
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        );
+        let is_terminal = matches!(
+            root_class.as_str(),
+            "CASCADIA_HOSTING_WINDOW_CLASS"
+                | "ConsoleWindowClass"
+                | "mintty"
+                | "VirtualConsoleClass"
+        ) || child_class == "TermControl";
+        let is_dialog_edit =
+            root_class == "#32770" && matches!(child_class.as_str(), "Edit" | "RichEdit20W");
+        let is_explorer = matches!(root_class.as_str(), "CabinetWClass" | "ExploreWClass");
+        let explorer_view = if is_explorer || matches!(root_class.as_str(), "Progman" | "WorkerW")
+        {
+            unsafe { find_visible_explorer_view(root_hwnd) }
+        } else {
+            0
+        };
+        let is_desktop =
+            matches!(root_class.as_str(), "Progman" | "WorkerW") && explorer_view != 0;
+
+        let target_label = if is_explorer {
+            "文件资源管理器"
+        } else if is_desktop {
+            "桌面"
+        } else if is_terminal {
+            "终端窗口"
+        } else if is_dialog_edit {
+            "文件选择对话框"
+        } else if is_taskbar {
+            "剪贴板(任务栏区域)"
+        } else {
+            "目标窗口"
+        };
+
+        tracing::info!(
+            "drag-drop delivering {} item(s) at ({px_x}, {px_y}) -> root={root_class:?} child={child_class:?} ({target_label})",
+            staged_paths.len()
+        );
+
+        // 3. Synchronously stage clipboard payload (with monitor-exclusion markers & shield so
+        //    neither AetherDesk nor external clipboard managers echo the dropped batch back).
+        if is_terminal {
+            let text = format_paths_for_terminal(staged_paths);
+            if let Some(cb) = clipboard {
+                cb.apply_remote_text_sync(text);
+            } else if let Ok(mut eng) = crate::win_clipboard::WinClipboardEngine::new() {
+                let _ = eng.set_text(&text);
+            }
+        } else if is_dialog_edit {
+            let text = format_paths_for_dialog_edit(staged_paths);
+            if let Some(cb) = clipboard {
+                cb.apply_remote_text_sync(text);
+            } else if let Ok(mut eng) = crate::win_clipboard::WinClipboardEngine::new() {
+                let _ = eng.set_text(&text);
+            }
+        } else if let Some(cb) = clipboard {
+            cb.apply_remote_files(staged_paths.to_vec());
+        } else if let Ok(mut eng) = crate::win_clipboard::WinClipboardEngine::new() {
+            let _ = eng.set_file_list(staged_paths);
+        }
+
+        if root_hwnd == 0 || is_taskbar {
+            return target_label.to_string();
+        }
+
+        // 4. Activate target window and focus the exact file-list / drop pane before Ctrl+V.
+        let mut focus_switched = false;
+        unsafe {
+            let prev_fg = GetForegroundWindow();
+            if prev_fg != root_hwnd {
+                focus_switched = true;
+            }
+            if IsIconic(root_hwnd) != 0 {
+                let _ = ShowWindow(root_hwnd, SW_RESTORE);
+            }
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if prev_fg != 0 {
+                GetWindowThreadProcessId(prev_fg, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let target_tid = GetWindowThreadProcessId(root_hwnd, std::ptr::null_mut());
+
+            let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = BringWindowToTop(root_hwnd);
+            let _ = SetForegroundWindow(root_hwnd);
+
+            if (is_explorer || is_desktop) && explorer_view != 0 {
+                let _ = SetFocus(explorer_view);
+            } else if hwnd_at_pt != 0 && hwnd_at_pt != root_hwnd && is_dialog_edit {
+                let _ = SetFocus(hwnd_at_pt);
+            }
+
+            if attached_target {
+                let _ = AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attached_fg {
+                let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(if focus_switched { 60 } else { 35 }));
+
+        // 5. Inject clean atomic `Ctrl+V` (scan codes: Left Ctrl = 0x1D, V = 0x2F).
+        let press_ctrl_v = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: 0x1D,
+                        dwFlags: KEYEVENTF_SCANCODE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: 0x2F,
+                        dwFlags: KEYEVENTF_SCANCODE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        let release_ctrl_v = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: 0x2F,
+                        dwFlags: KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: 0x1D,
+                        dwFlags: KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+
+        if let Err(err) = send_inputs(&press_ctrl_v, true) {
+            tracing::warn!("drag-drop Ctrl+V down failed: {err:#}");
+        } else {
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = send_inputs(&release_ctrl_v, true);
+        }
+
+        target_label.to_string()
     }
 }
