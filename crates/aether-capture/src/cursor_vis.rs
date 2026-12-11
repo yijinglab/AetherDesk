@@ -18,6 +18,16 @@ const TIMEOUT_POLL_INTERVAL: Duration = Duration::from_millis(16);
 /// `CursorPosDatagram` loss over WAN/Relay never leaves a duplicate local cursor stuck visible.
 const HIDDEN_CURSOR_KEEPALIVE: Duration = Duration::from_millis(250);
 
+/// Diagnostic reason explaining why `CursorVisibilityTracker` currently reports visible or hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorVisReason {
+    HardwareCursorPlane,
+    PhysicalOutputClean,
+    GlobalCursorNotShowingClean,
+    DwmSoftwareBaked,
+    OutsideCapturedOutput,
+}
+
 /// Per-output state machine discriminating **Hardware Cursor Plane** monitors (where DWM leaves
 /// desktop pixels clean and the Viewer renders a 0 ms local hardware cursor) from **DWM
 /// Software-Composited Cursor** virtual displays (such as third-party IddCx drivers without
@@ -26,10 +36,12 @@ const HIDDEN_CURSOR_KEEPALIVE: Duration = Duration::from_millis(250);
 /// the Viewer must hide Cursor #2).
 #[derive(Debug, Clone)]
 pub(crate) struct CursorVisibilityTracker {
+    can_software_bake_cursor: bool,
     dxgi_hw_visible: bool,
     has_seen_hw_cursor: bool,
     software_cursor_baked: bool,
     effective_visible: bool,
+    last_reason: CursorVisReason,
     last_global_pos: Option<(i32, i32)>,
     last_present_pos: Option<(i32, i32)>,
     unacked_inside_move_since: Option<Instant>,
@@ -42,11 +54,21 @@ pub(crate) struct CursorVisibilityTracker {
 
 impl CursorVisibilityTracker {
     pub(crate) fn new(init_global_pos: (i32, i32), now: Instant) -> Self {
+        Self::with_bake_capability(init_global_pos, now, true)
+    }
+
+    pub(crate) fn with_bake_capability(
+        init_global_pos: (i32, i32),
+        now: Instant,
+        can_software_bake_cursor: bool,
+    ) -> Self {
         Self {
+            can_software_bake_cursor,
             dxgi_hw_visible: false,
             has_seen_hw_cursor: false,
             software_cursor_baked: false,
             effective_visible: true,
+            last_reason: CursorVisReason::PhysicalOutputClean,
             last_global_pos: Some(init_global_pos),
             last_present_pos: Some(init_global_pos),
             unacked_inside_move_since: None,
@@ -63,14 +85,43 @@ impl CursorVisibilityTracker {
     /// Resets hardware/software cursor discrimination when switching monitors or after a real
     /// display geometry change (deliberately NOT called on periodic same-resolution IddCx
     /// `DXGI_ERROR_ACCESS_LOST` fast-refreshes so virtual displays never blink every 5 seconds).
+    #[allow(dead_code)]
     pub(crate) fn reset_for_output_change(&mut self, init_global_pos: (i32, i32), now: Instant) {
-        *self = Self::new(init_global_pos, now);
+        self.reset_for_output_change_with_capability(
+            init_global_pos,
+            now,
+            self.can_software_bake_cursor,
+        );
+    }
+
+    pub(crate) fn reset_for_output_change_with_capability(
+        &mut self,
+        init_global_pos: (i32, i32),
+        now: Instant,
+        can_software_bake_cursor: bool,
+    ) {
+        *self = Self::with_bake_capability(init_global_pos, now, can_software_bake_cursor);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_software_bake_capability(&mut self, can_bake: bool) {
+        self.can_software_bake_cursor = can_bake;
+        if !can_bake {
+            self.software_cursor_baked = false;
+            self.unacked_inside_move_since = None;
+            self.unacked_present_moves = 0;
+            self.hw_hide_inside_since = None;
+        }
+    }
+
+    pub(crate) fn reason(&self) -> CursorVisReason {
+        self.last_reason
     }
 
     /// Returns `true` once DWM software-composited cursor baking has been confirmed on this output
     /// (and no WDDM hardware cursor plane is currently active).
     pub(crate) fn is_software_cursor_baked(&self) -> bool {
-        self.software_cursor_baked && !self.dxgi_hw_visible
+        self.can_software_bake_cursor && self.software_cursor_baked && !self.dxgi_hw_visible
     }
 
     /// Records an explicit Host-side `SetCursorPos` warp onto this output (after switching
@@ -79,7 +130,7 @@ impl CursorVisibilityTracker {
     pub(crate) fn notify_warped_inside(&mut self, warped_pos: (i32, i32), now: Instant) {
         self.last_global_pos = Some(warped_pos);
         self.last_present_pos = Some(warped_pos);
-        if !self.has_seen_hw_cursor && !self.dxgi_hw_visible {
+        if self.can_software_bake_cursor && !self.has_seen_hw_cursor && !self.dxgi_hw_visible {
             self.unacked_inside_move_since = Some(now);
         }
     }
@@ -183,17 +234,53 @@ impl CursorVisibilityTracker {
         self.last_global_pos = Some(global_pos);
 
         if !global_showing {
+            // When Windows reports `(CURSORINFO.flags & CURSOR_SHOWING) == 0` (e.g., headless /
+            // mouseless PC, virtual HID stub without physical mouse, post-RDP console detach,
+            // Winlogon Lock Screen / UAC, or `CURSOR_SUPPRESSED` touch mode), DWM draws ZERO
+            // cursor into the desktop texture (even on a 4K virtual display). Keep the Viewer's
+            // local cursor visible in Absolute Mouse mode; FPS games use Relative Mouse Mode
+            // (`Ctrl+Alt+Shift+Z`) on the Viewer to grab & hide the local pointer independently.
             if mouse_updated {
                 self.dxgi_hw_visible = dxgi_pointer_visible;
             }
             if desktop_presented || mouse_updated {
                 self.last_present_pos = Some(global_pos);
             }
+            self.software_cursor_baked = false;
             self.unacked_inside_move_since = None;
             self.unacked_present_moves = 0;
             self.hw_hide_inside_since = None;
-            self.effective_visible = false;
-            return false;
+            self.effective_visible = true;
+            self.last_reason = CursorVisReason::GlobalCursorNotShowingClean;
+            return true;
+        }
+
+        if !self.can_software_bake_cursor {
+            // Real physical PCI GPU outputs (Nvidia / AMD / Intel) without Windows Pointer Trails
+            // NEVER software-bake the standard mouse cursor into `IDXGIOutputDuplication`. Even
+            // when the physical monitor is powered off, in DPMS standby, KVM-switched, at 30 Hz,
+            // or under MPO/G-SYNC skipping `LastMouseUpdateTime`, keep the Viewer's local cursor
+            // visible instead of falsely assuming a software-baked virtual display!
+            if mouse_updated {
+                self.dxgi_hw_visible = dxgi_pointer_visible;
+                if dxgi_pointer_visible {
+                    self.has_seen_hw_cursor = true;
+                }
+            }
+            if desktop_presented || mouse_updated {
+                self.last_present_pos = Some(global_pos);
+            }
+            self.software_cursor_baked = false;
+            self.unacked_inside_move_since = None;
+            self.unacked_present_moves = 0;
+            self.hw_hide_inside_since = None;
+            self.effective_visible = true;
+            self.last_reason = if self.dxgi_hw_visible {
+                CursorVisReason::HardwareCursorPlane
+            } else {
+                CursorVisReason::PhysicalOutputClean
+            };
+            return true;
         }
 
         // Note: per Microsoft's DXGIDesktopDuplication specification, `PointerPosition` is ONLY
@@ -291,14 +378,17 @@ impl CursorVisibilityTracker {
             }
         }
 
-        let vis = if self.dxgi_hw_visible {
-            true
+        let (vis, reason) = if self.dxgi_hw_visible {
+            (true, CursorVisReason::HardwareCursorPlane)
         } else if inside && self.software_cursor_baked {
-            false
+            (false, CursorVisReason::DwmSoftwareBaked)
+        } else if !inside {
+            (true, CursorVisReason::OutsideCapturedOutput)
         } else {
-            true
+            (true, CursorVisReason::PhysicalOutputClean)
         };
         self.effective_visible = vis;
+        self.last_reason = reason;
         vis
     }
 
@@ -657,5 +747,127 @@ mod tests {
             assert!(vis, "hardware cursor falsely hid after stationary present frame {step}");
             assert!(!tr.is_software_cursor_baked());
         }
+    }
+
+    #[test]
+    fn physical_nvidia_output_with_sleeping_monitor_never_hides_viewer_cursor() {
+        let t0 = Instant::now();
+        let mut tr = CursorVisibilityTracker::with_bake_capability((960, 540), t0, false);
+        tr.notify_warped_inside((960, 540), t0);
+
+        // Physical Nvidia GPU with monitor powered off / DPMS standby / 30Hz HDMI dummy plug:
+        // `LastMouseUpdateTime == 0` and `PointerPosition.Visible == FALSE` across continuous
+        // remote mouse moves, yet DWM does NOT software-bake any cursor into DXGI pixels.
+        for step in 1..=20u64 {
+            let t = t0 + Duration::from_millis(step * 20);
+            let pos = (960 + (step as i32) * 10, 540 + (step as i32) * 5);
+            let (vis, _) = tr.on_acquired_frame(
+                t,
+                PRIMARY_1080P,
+                true,
+                false,
+                false,
+                false,
+                true,
+                pos,
+            );
+            assert!(vis, "physical GPU output falsely hid cursor at step {step}");
+            assert!(!tr.is_software_cursor_baked());
+            assert_eq!(tr.reason(), CursorVisReason::PhysicalOutputClean);
+        }
+
+        // Even an explicit WDDM hardware plane hide (`mouse_updated=true, Visible=false`) on a
+        // physical monitor without pointer trails must not suppress the Viewer's local cursor.
+        let (vis_after_hide, _) = tr.on_acquired_frame(
+            t0 + Duration::from_millis(500),
+            PRIMARY_1080P,
+            true,
+            true,
+            false,
+            false,
+            true,
+            (1200, 650),
+        );
+        assert!(vis_after_hide);
+        assert!(!tr.is_software_cursor_baked());
+    }
+
+    #[test]
+    fn headless_or_post_rdp_host_with_cursor_not_showing_keeps_viewer_cursor_visible() {
+        let t0 = Instant::now();
+        // Test BOTH physical output and 4K virtual display when `(ci.flags & CURSOR_SHOWING) == 0`
+        // (mouseless Host, HID stub, post-RDP detach, Winlogon Lock Screen, or touch-suppressed).
+        for can_bake in [false, true] {
+            let mut tr = CursorVisibilityTracker::with_bake_capability((500, 400), t0, can_bake);
+            let rect = if can_bake { SECOND_VDD_4K } else { PRIMARY_1080P };
+            let pos = if can_bake { (3840, 1080) } else { (960, 540) };
+            for step in 1..=10u64 {
+                let t = t0 + Duration::from_millis(step * 25);
+                let (vis, _) = tr.on_acquired_frame(
+                    t,
+                    rect,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false, // global_showing == false -> DWM draws ZERO cursor!
+                    (pos.0 + step as i32, pos.1),
+                );
+                assert!(
+                    vis,
+                    "headless/not-showing cursor must stay visible on Viewer (can_bake={can_bake})"
+                );
+                assert!(!tr.is_software_cursor_baked());
+                assert_eq!(tr.reason(), CursorVisReason::GlobalCursorNotShowingClean);
+            }
+        }
+    }
+
+    #[test]
+    fn switching_between_physical_screen1_and_4k_vdd_screen2_updates_bake_capability() {
+        let t0 = Instant::now();
+        let mut tr = CursorVisibilityTracker::with_bake_capability((960, 540), t0, false);
+
+        // Screen 1 (Physical Nvidia 1080P): stays visible even with `LastMouseUpdateTime == 0`.
+        let (vis1, _) = tr.on_acquired_frame(
+            t0 + Duration::from_millis(40),
+            PRIMARY_1080P,
+            true,
+            false,
+            false,
+            false,
+            true,
+            (980, 540),
+        );
+        assert!(vis1);
+
+        // Switch to Screen 2 (4K MttVDD virtual display, `can_bake = true`):
+        let t1 = t0 + Duration::from_millis(100);
+        tr.reset_for_output_change_with_capability((3840, 1080), t1, true);
+        tr.notify_warped_inside((3840, 1080), t1);
+        let _ = tr.on_acquired_frame(
+            t1 + Duration::from_millis(4),
+            SECOND_VDD_4K,
+            true,
+            false,
+            false,
+            false,
+            true,
+            (3840, 1080),
+        );
+        let (vis2, emit2) = tr.on_acquired_frame(
+            t1 + Duration::from_millis(28),
+            SECOND_VDD_4K,
+            true,
+            false,
+            false,
+            false,
+            true,
+            (3840, 1080),
+        );
+        assert!(!vis2, "4K virtual display must still suppress duplicate local cursor");
+        assert!(emit2);
+        assert!(tr.is_software_cursor_baked());
+        assert_eq!(tr.reason(), CursorVisReason::DwmSoftwareBaked);
     }
 }

@@ -2422,6 +2422,8 @@ struct ViewportApp {
     last_applied_cursor_key: Option<([u8; 32], u16, u16)>,
     last_applied_native_icon: Option<CursorIcon>,
     prefer_native_system_cursor: bool,
+    force_cursor_visible: bool,
+    logged_raw_remote_vis: Option<bool>,
     last_cursor_refresh_req_at: Option<Instant>,
     /// Whether the local pointer is over the remote picture (not the letterbox bars or outside).
     cursor_in_video: bool,
@@ -3444,10 +3446,31 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 // cursor (0ms, zero drift). The Host's pointer position is deliberately NOT applied
                 // back to the local cursor: a stale or hotspot-offset remote coordinate arriving
                 // after the user stops moving used to yank the local pointer by several pixels.
-                // Only show/hide is synced so a hidden remote cursor (e.g. games) hides locally too.
-                let vis_changed = visible != self.remote_cursor_visible;
-                self.remote_cursor_visible = visible;
-                if vis_changed || (!visible && !self.local_cursor_hidden) {
+                // Only show/hide is synced so a software-baked 4K virtual display hides Cursor #2.
+                let effective_visible = visible || self.force_cursor_visible;
+                if self.logged_raw_remote_vis != Some(visible) {
+                    self.logged_raw_remote_vis = Some(visible);
+                    let active_is_vdd = self
+                        .gpu
+                        .as_ref()
+                        .is_some_and(|g| g.overlay_state.active_is_vdd);
+                    let active_mon = self
+                        .gpu
+                        .as_ref()
+                        .map_or(0, |g| g.overlay_state.active_monitor);
+                    tracing::info!(
+                        "Viewer remote cursor visibility update: host_visible={} -> effective_visible={} (force_visible={}, active_monitor={}, active_is_vdd={}, prefer_native={})",
+                        visible,
+                        effective_visible,
+                        self.force_cursor_visible,
+                        active_mon,
+                        active_is_vdd,
+                        self.prefer_native_system_cursor
+                    );
+                }
+                let vis_changed = effective_visible != self.remote_cursor_visible;
+                self.remote_cursor_visible = effective_visible;
+                if vis_changed || (!effective_visible && !self.local_cursor_hidden) {
                     self.apply_scaled_cursor(event_loop);
                 }
             }
@@ -4294,6 +4317,15 @@ pub fn run_viewport_blocking(
                 false
             }
         },
+        force_cursor_visible: matches!(
+            std::env::var("AETHER_FORCE_CURSOR_VISIBLE")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        logged_raw_remote_vis: None,
         last_cursor_refresh_req_at: None,
         cursor_in_video: false,
         cursor_over_ui: false,
@@ -4310,6 +4342,11 @@ pub fn run_viewport_blocking(
         proxy: sinks.proxy,
         fast_move: sinks.fast_move,
     };
+    tracing::info!(
+        "Viewer cursor config: prefer_native_system_cursor={}, force_cursor_visible={}",
+        app.prefer_native_system_cursor,
+        app.force_cursor_visible
+    );
     event_loop.run_app(&mut app)?;
     Ok(())
 }

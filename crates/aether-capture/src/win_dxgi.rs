@@ -249,6 +249,7 @@ pub struct DxgiCapturer {
     last_hotspot: (i32, i32),
     last_cursor_pos: (i32, i32),
     last_cursor_visible: bool,
+    logged_emitted_vis: Option<bool>,
     cursor_vis: CursorVisibilityTracker,
     last_win32_hcursor: isize,
     pending_hcursor_change: Option<(isize, Instant)>,
@@ -353,14 +354,27 @@ impl DxgiCapturer {
                             self.has_captured_initial = false;
                             self.consecutive_reacquires = 0;
                             self.install_reacquired_dupl(output1, dupl, false);
-                            let (_, init_pos) = query_global_win32_cursor_info();
-                            self.cursor_vis
-                                .reset_for_output_change(init_pos, Instant::now());
+                            let (_, init_pos, _, init_flags) = query_global_win32_cursor_full();
+                            let (can_bake, is_virtual, trails, gdi_name, adapter_id) =
+                                classify_output_software_bake(&self.output);
+                            self.cursor_vis.reset_for_output_change_with_capability(
+                                init_pos,
+                                Instant::now(),
+                                can_bake,
+                            );
+                            self.logged_emitted_vis = None;
                             self.force_hcursor_refresh = true;
                             tracing::info!(
-                                "DXGI switched output in-place on existing D3D11Device ({}x{}, zero encoder teardown)",
+                                "DXGI switched output in-place on existing D3D11Device ({}x{}, zero encoder teardown); cursor policy on '{}': adapter='{}', virtual_output={}, pointer_trails={}, can_software_bake={}, mouse_present={}, cursor_flags=0x{:x}",
                                 self.width,
-                                self.height
+                                self.height,
+                                gdi_name,
+                                adapter_id,
+                                is_virtual,
+                                trails,
+                                can_bake,
+                                is_physical_mouse_present(),
+                                init_flags
                             );
                             return Ok(());
                         }
@@ -379,7 +393,19 @@ impl DxgiCapturer {
             Self::init_pipeline(target_monitor_index)?;
         let device_generation = NEXT_DEVICE_GEN.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
-        let (_, init_global_pos) = query_global_win32_cursor_info();
+        let (_, init_global_pos, _, init_flags) = query_global_win32_cursor_full();
+        let (can_bake, is_virtual, trails, gdi_name, adapter_id) =
+            classify_output_software_bake(&output);
+        tracing::info!(
+            "DXGI cursor policy on '{}': adapter='{}', virtual_output={}, pointer_trails={}, can_software_bake={}, mouse_present={}, cursor_flags=0x{:x}",
+            gdi_name,
+            adapter_id,
+            is_virtual,
+            trails,
+            can_bake,
+            is_physical_mouse_present(),
+            init_flags
+        );
         Ok(Self {
             monitor_index: target_monitor_index,
             device,
@@ -403,7 +429,12 @@ impl DxgiCapturer {
             last_hotspot: (0, 0),
             last_cursor_pos: (0, 0),
             last_cursor_visible: true,
-            cursor_vis: CursorVisibilityTracker::new(init_global_pos, now),
+            logged_emitted_vis: None,
+            cursor_vis: CursorVisibilityTracker::with_bake_capability(
+                init_global_pos,
+                now,
+                can_bake,
+            ),
             last_win32_hcursor: 0,
             pending_hcursor_change: None,
             force_hcursor_refresh: true,
@@ -696,8 +727,22 @@ impl DxgiCapturer {
         self.height = h;
         self.desktop_rect = desktop_rect;
         if geometry_changed || desktop_switched {
-            let (_, init_pos) = query_global_win32_cursor_info();
-            self.cursor_vis.reset_for_output_change(init_pos, Instant::now());
+            let (_, init_pos, _, init_flags) = query_global_win32_cursor_full();
+            let (can_bake, is_virtual, trails, gdi_name, adapter_id) =
+                classify_output_software_bake(&output1);
+            self.cursor_vis
+                .reset_for_output_change_with_capability(init_pos, Instant::now(), can_bake);
+            self.logged_emitted_vis = None;
+            tracing::info!(
+                "DXGI cursor policy refreshed on '{}': adapter='{}', virtual_output={}, pointer_trails={}, can_software_bake={}, mouse_present={}, cursor_flags=0x{:x}",
+                gdi_name,
+                adapter_id,
+                is_virtual,
+                trails,
+                can_bake,
+                is_physical_mouse_present(),
+                init_flags
+            );
         }
         self.output = output1;
         self.dupl = Some(dupl);
@@ -888,8 +933,25 @@ impl DxgiCapturer {
                 self.width = width;
                 self.height = height;
                 self.desktop_rect = desktop_rect;
-                let (_, init_pos) = query_global_win32_cursor_info();
-                self.cursor_vis.reset_for_output_change(init_pos, Instant::now());
+                let (_, init_pos, _, init_flags) = query_global_win32_cursor_full();
+                let (can_bake, is_virtual, trails, gdi_name, adapter_id) =
+                    classify_output_software_bake(&self.output);
+                self.cursor_vis.reset_for_output_change_with_capability(
+                    init_pos,
+                    Instant::now(),
+                    can_bake,
+                );
+                self.logged_emitted_vis = None;
+                tracing::info!(
+                    "DXGI cursor policy after TDR rebuild on '{}': adapter='{}', virtual_output={}, pointer_trails={}, can_software_bake={}, mouse_present={}, cursor_flags=0x{:x}",
+                    gdi_name,
+                    adapter_id,
+                    is_virtual,
+                    trails,
+                    can_bake,
+                    is_physical_mouse_present(),
+                    init_flags
+                );
                 self.force_hcursor_refresh = true;
                 self.reacquire_generation = self.reacquire_generation.saturating_add(1);
                 Ok(())
@@ -946,19 +1008,31 @@ impl DxgiCapturer {
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     self.consecutive_reacquires = 0;
                     let now = Instant::now();
-                    let mut polled_full: Option<(bool, (i32, i32), isize)> = None;
+                    let mut polled_full: Option<(bool, (i32, i32), isize, u32)> = None;
                     let vis_tick = self.cursor_vis.on_wait_timeout(now, self.desktop_rect, || {
                         let full = query_global_win32_cursor_full();
                         polled_full = Some(full);
                         (full.0, full.1)
                     });
-                    if let Some((vis, _)) = vis_tick {
+                    if let Some((vis, gpos)) = vis_tick {
                         self.last_cursor_visible = vis;
+                        if self.logged_emitted_vis != Some(vis) {
+                            self.logged_emitted_vis = Some(vis);
+                            let raw_flags = polled_full.map_or(0, |f| f.3);
+                            tracing::info!(
+                                "Host cursor visibility -> visible={} (reason={:?}, cursor_flags=0x{:x}, pos={:?}, rect={:?})",
+                                vis,
+                                self.cursor_vis.reason(),
+                                raw_flags,
+                                gpos,
+                                self.desktop_rect
+                            );
+                        }
                     }
                     let mut fb_shape = None;
-                    let mut latest_gpos = polled_full.map(|(_, pos, _)| pos);
+                    let mut latest_gpos = polled_full.map(|(_, pos, _, _)| pos);
                     if self.cursor_vis.is_software_cursor_baked() {
-                        if let Some((_, _, g_hcur)) = polled_full {
+                        if let Some((_, _, g_hcur, _)) = polled_full {
                             if g_hcur != 0 {
                                 self.last_win32_hcursor = g_hcur;
                             }
@@ -971,10 +1045,10 @@ impl DxgiCapturer {
                                 >= Duration::from_millis(16))
                     {
                         self.last_win32_shape_poll_at = now;
-                        let (g_show, g_pos, g_hcur) =
+                        let (_g_show, g_pos, g_hcur, _g_flags) =
                             polled_full.unwrap_or_else(query_global_win32_cursor_full);
                         latest_gpos = Some(g_pos);
-                        if g_show {
+                        if g_hcur != 0 {
                             fb_shape = self.resolve_fallback_win32_shape(now, g_hcur, false);
                         }
                     }
@@ -1084,7 +1158,8 @@ impl DxgiCapturer {
             }
             let desktop_presented =
                 frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames > 0;
-            let (global_showing, global_pos, global_hcursor) = query_global_win32_cursor_full();
+            let (global_showing, global_pos, global_hcursor, global_flags) =
+                query_global_win32_cursor_full();
             self.last_win32_shape_poll_at = captured_at;
             let (vis, should_emit_vis) = self.cursor_vis.on_acquired_frame(
                 captured_at,
@@ -1097,6 +1172,19 @@ impl DxgiCapturer {
                 global_pos,
             );
             self.last_cursor_visible = vis;
+            if should_emit_vis && self.logged_emitted_vis != Some(vis) {
+                self.logged_emitted_vis = Some(vis);
+                tracing::info!(
+                    "Host cursor visibility -> visible={} (reason={:?}, cursor_flags=0x{:x}, mouse_updated={}, dxgi_ptr_vis={}, pos={:?}, rect={:?})",
+                    vis,
+                    self.cursor_vis.reason(),
+                    global_flags,
+                    mouse_updated,
+                    frame_info.PointerPosition.Visible.as_bool(),
+                    global_pos,
+                    self.desktop_rect
+                );
+            }
 
             if dxgi_has_hw_shape {
                 let _ = self.resolve_fallback_win32_shape(captured_at, global_hcursor, true);
@@ -1106,7 +1194,7 @@ impl DxgiCapturer {
                 }
                 self.pending_hcursor_change = None;
                 self.force_hcursor_refresh = false;
-            } else if global_showing && vis {
+            } else if vis && global_hcursor != 0 {
                 shape = self.resolve_fallback_win32_shape(captured_at, global_hcursor, false);
             }
 
@@ -1762,8 +1850,124 @@ fn classify_win32_system_cursor(h_cursor: isize) -> Option<aether_proto::SystemC
     None
 }
 
-fn query_global_win32_cursor_full() -> (bool, (i32, i32), isize) {
+fn utf16_slice_to_string(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+fn is_virtual_display_adapter(adapter_device_id: &str, device_string: &str) -> bool {
+    let id = adapter_device_id.to_ascii_lowercase();
+    let desc = device_string.to_ascii_lowercase();
+    const VIRTUAL_KEYWORDS: &[&str] = &[
+        "mttvdd",
+        "vdd by mtt",
+        "virtual display",
+        "gameviewer",
+        "oray",
+        "sunlogin",
+        "todesk",
+        "parsec",
+        "sudovda",
+        "sudomaker",
+        "usbmmidd",
+        "amyuni",
+        "usbmobilemonitor",
+        "usb mobile monitor",
+        "spacedesk",
+        "iddsample",
+        "indirect display",
+    ];
+    if VIRTUAL_KEYWORDS
+        .iter()
+        .any(|k| id.contains(k) || desc.contains(k))
+    {
+        return true;
+    }
+    id.starts_with(r"root\") && !id.starts_with(r"root\basicdisplay")
+}
+
+/// Determines whether Windows DWM can software-bake the mouse cursor directly into
+/// `IDXGIOutputDuplication` textures on `output1` (true ONLY for virtual display drivers such as
+/// `MttVDD` / `IddCx` / `GameViewerIddDriver` / `usbmmidd` or when Windows Pointer Trails are
+/// enabled; false for real physical PCI GPU outputs such as Nvidia / AMD / Intel).
+fn classify_output_software_bake(output1: &IDXGIOutput1) -> (bool, bool, bool, String, String) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(
+            ui_action: u32,
+            ui_param: u32,
+            pv_param: *mut std::ffi::c_void,
+            f_win_ini: u32,
+        ) -> i32;
+    }
+    const SPI_GETMOUSETRAILS: u32 = 0x005E;
+
+    let gdi_name = unsafe { output1.GetDesc() }
+        .map(|d| output_desc_device_name(&d))
+        .unwrap_or_default();
+
+    let mut is_virtual = false;
+    let mut matched_adapter_id = String::new();
+    let mut dev_idx = 0u32;
+    loop {
+        let mut dd = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        let ok = unsafe { EnumDisplayDevicesW(PCWSTR::null(), dev_idx, &mut dd, 0) }.as_bool();
+        if !ok {
+            break;
+        }
+        dev_idx += 1;
+        let name = utf16_slice_to_string(&dd.DeviceName);
+        if name.eq_ignore_ascii_case(&gdi_name) {
+            let adapter_id = utf16_slice_to_string(&dd.DeviceID);
+            let dev_string = utf16_slice_to_string(&dd.DeviceString);
+            is_virtual = is_virtual_display_adapter(&adapter_id, &dev_string);
+            matched_adapter_id = if adapter_id.is_empty() {
+                dev_string
+            } else {
+                adapter_id
+            };
+            break;
+        }
+    }
+
+    let mut trails: u32 = 0;
+    let pointer_trails = unsafe {
+        SystemParametersInfoW(
+            SPI_GETMOUSETRAILS,
+            0,
+            (&mut trails as *mut u32).cast::<std::ffi::c_void>(),
+            0,
+        ) != 0
+            && trails > 1
+    };
+
+    (
+        is_virtual || pointer_trails,
+        is_virtual,
+        pointer_trails,
+        gdi_name,
+        matched_adapter_id,
+    )
+}
+
+fn is_physical_mouse_present() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMetrics(n_index: i32) -> i32;
+    }
+    const SM_MOUSEPRESENT: i32 = 19;
+    unsafe { GetSystemMetrics(SM_MOUSEPRESENT) != 0 }
+}
+
+fn query_global_win32_cursor_full() -> (bool, (i32, i32), isize, u32) {
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct RawPoint {
         x: i32,
         y: i32,
@@ -1778,8 +1982,12 @@ fn query_global_win32_cursor_full() -> (bool, (i32, i32), isize) {
     #[link(name = "user32")]
     extern "system" {
         fn GetCursorInfo(pci: *mut RawCursorInfo) -> i32;
+        fn LoadCursorW(h_instance: isize, lp_cursor_name: usize) -> isize;
+        fn GetClassLongPtrW(hwnd: isize, n_index: i32) -> isize;
     }
     const CURSOR_SHOWING: u32 = 0x0000_0001;
+    const GCLP_HCURSOR: i32 = -12;
+    const IDC_ARROW: usize = 32512;
     unsafe {
         let mut ci = RawCursorInfo {
             cb_size: std::mem::size_of::<RawCursorInfo>() as u32,
@@ -1788,19 +1996,38 @@ fn query_global_win32_cursor_full() -> (bool, (i32, i32), isize) {
             pt_screen_pos: RawPoint { x: 0, y: 0 },
         };
         if GetCursorInfo(&mut ci) != 0 {
+            let mut hcur = ci.h_cursor;
+            if hcur == 0 {
+                // On headless / mouseless / post-RDP / touch-suppressed hosts, `GetCursorInfo`
+                // leaves `h_cursor == 0`; synthesize a non-blocking class cursor or `IDC_ARROW`
+                // so the Viewer still receives crisp system cursor shapes!
+                let hwnd = windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(
+                    windows::Win32::Foundation::POINT {
+                        x: ci.pt_screen_pos.x,
+                        y: ci.pt_screen_pos.y,
+                    },
+                );
+                if !hwnd.0.is_null() {
+                    hcur = GetClassLongPtrW(hwnd.0 as isize, GCLP_HCURSOR);
+                }
+                if hcur == 0 {
+                    hcur = LoadCursorW(0, IDC_ARROW);
+                }
+            }
             (
                 (ci.flags & CURSOR_SHOWING) != 0,
                 (ci.pt_screen_pos.x, ci.pt_screen_pos.y),
-                ci.h_cursor,
+                hcur,
+                ci.flags,
             )
         } else {
-            (true, (0, 0), 0)
+            (false, (0, 0), LoadCursorW(0, IDC_ARROW), 0)
         }
     }
 }
 
 fn query_global_win32_cursor_info() -> (bool, (i32, i32)) {
-    let (showing, pos, _) = query_global_win32_cursor_full();
+    let (showing, pos, _, _) = query_global_win32_cursor_full();
     (showing, pos)
 }
 
