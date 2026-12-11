@@ -912,7 +912,7 @@ impl PortalPipewireCapturer {
 
     async fn negotiate_portal_screencast() -> anyhow::Result<(OwnedFd, u32, (u32, u32))> {
         use futures_util_shim::call_portal_request;
-        use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath, OwnedValue, Value};
+        use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath, Value};
 
         let conn = zbus::Connection::session()
             .await
@@ -940,7 +940,11 @@ impl PortalPipewireCapturer {
         }
         let session_handle_str: String = res1
             .get("session_handle")
-            .and_then(|v| String::try_from(v.clone()).ok())
+            .and_then(|v| match &**v {
+                Value::Str(s) => Some(s.to_string()),
+                Value::ObjectPath(p) => Some(p.to_string()),
+                _ => None,
+            })
             .context("missing session_handle from CreateSession")?;
         let session_path = OwnedObjectPath::try_from(session_handle_str)?;
 
@@ -978,7 +982,10 @@ impl PortalPipewireCapturer {
 
         if let Some(tok) = res3
             .get("restore_token")
-            .and_then(|v| String::try_from(v.clone()).ok())
+            .and_then(|v| match &**v {
+                Value::Str(s) => Some(s.to_string()),
+                _ => None,
+            })
             .filter(|s| !s.is_empty())
         {
             let p = portal_restore_token_path();
@@ -991,17 +998,38 @@ impl PortalPipewireCapturer {
         let streams_val = res3
             .get("streams")
             .context("ScreenCast Start returned no streams")?;
-        let streams: Vec<(u32, HashMap<String, OwnedValue>)> =
-            Vec::try_from(streams_val.clone()).context("parse ScreenCast streams")?;
-        let (node_id, props) = streams
-            .into_iter()
-            .next()
-            .context("ScreenCast returned empty stream list")?;
-        let dims = props
-            .get("size")
-            .and_then(|v| <(i32, i32)>::try_from(v.clone()).ok())
-            .map(|(w, h)| ((w.max(2) as u32) & !1, (h.max(2) as u32) & !1))
-            .unwrap_or((1920, 1080));
+        let mut parsed_stream: Option<(u32, (u32, u32))> = None;
+        if let Value::Array(arr) = &**streams_val {
+            for item in arr.inner() {
+                if let Value::Structure(st) = item {
+                    let fields = st.fields();
+                    if let Some(Value::U32(node_id)) = fields.first() {
+                        let mut dims = (1920u32, 1080u32);
+                        if let Some(Value::Dict(dict)) = fields.get(1) {
+                            for (k, v) in dict.iter() {
+                                if matches!(k, Value::Str(ks) if ks.as_str() == "size") {
+                                    let inner_v = match v {
+                                        Value::Value(b) => &**b,
+                                        other => other,
+                                    };
+                                    if let Value::Structure(sz) = inner_v {
+                                        let sf = sz.fields();
+                                        if let (Some(Value::I32(w)), Some(Value::I32(h))) =
+                                            (sf.first(), sf.get(1))
+                                        {
+                                            dims = ((*w).max(2) as u32 & !1, (*h).max(2) as u32 & !1);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        parsed_stream = Some((*node_id, dims));
+                        break;
+                    }
+                }
+            }
+        }
+        let (node_id, dims) = parsed_stream.context("ScreenCast returned empty or unparseable stream list")?;
 
         // 4. OpenPipeWireRemote
         let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();

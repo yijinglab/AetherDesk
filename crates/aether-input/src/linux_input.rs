@@ -629,7 +629,11 @@ impl PortalRemoteDesktopInjector {
         }
         let s_str = r1
             .get("session_handle")
-            .and_then(|v| String::try_from(v.clone()).ok())
+            .and_then(|v| match &**v {
+                Value::Str(s) => Some(s.to_string()),
+                Value::ObjectPath(p) => Some(p.to_string()),
+                _ => None,
+            })
             .context("missing RemoteDesktop session_handle")?;
         let session_path = OwnedObjectPath::try_from(s_str)?;
 
@@ -661,7 +665,10 @@ impl PortalRemoteDesktopInjector {
         }
         if let Some(tok) = r3
             .get("restore_token")
-            .and_then(|v| String::try_from(v.clone()).ok())
+            .and_then(|v| match &**v {
+                Value::Str(s) => Some(s.to_string()),
+                _ => None,
+            })
             .filter(|s| !s.is_empty())
         {
             let p = rd_restore_token_path();
