@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=AetherDesk
+GenericName=Remote Desktop
+Comment=Zero-Trust Low-Latency P2P Remote Desktop (HEVC / H.264)
+Exec=/usr/bin/aether-desktop
+Icon=aetherdesk
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=remote;desktop;wayland;niri;hevc;p2p;
+StartupWMClass=aether-desktop
+StartupNotify=true

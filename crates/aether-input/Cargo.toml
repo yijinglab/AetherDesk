@@ -7,10 +7,27 @@ license.workspace = true
 [dependencies]
 aether-proto = { path = "../aether-proto" }
 anyhow.workspace = true
-arboard.workspace = true
 blake3.workspace = true
 png.workspace = true
 tracing.workspace = true
 
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+arboard.workspace = true
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.4", default-features = false, features = ["image-data", "wayland-data-control"] }
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+zbus.workspace = true
+futures-util.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true

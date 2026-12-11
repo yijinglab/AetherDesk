@@ -558,57 +558,355 @@ mod win_text {
 #[cfg(not(target_os = "windows"))]
 mod fallback_text {
     use super::GlyphRun;
+    use ab_glyph::{point, Font, FontRef, FontVec, PxScale, ScaleFont};
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
 
     const FONT_W: u32 = 5;
     const FONT_H: u32 = 7;
+
+    struct LoadedFonts {
+        primary: Option<FontVec>,
+        fallback: Option<FontVec>,
+    }
+
+    static SYSTEM_FONTS: OnceLock<LoadedFonts> = OnceLock::new();
+
+    fn load_font_from_path(path: &Path, require_cjk: bool) -> Option<FontVec> {
+        let bytes = std::fs::read(path).ok()?;
+        let mut chosen_idx: Option<u32> = None;
+        for idx in 0..8u32 {
+            let Ok(fref) = FontRef::try_from_slice_and_index(&bytes, idx) else {
+                if idx == 0 {
+                    return None;
+                }
+                break;
+            };
+            if require_cjk {
+                if fref.glyph_id('控').0 != 0 && fref.glyph_id('屏').0 != 0 {
+                    chosen_idx = Some(idx);
+                    break;
+                }
+            } else if fref.glyph_id('A').0 != 0 {
+                chosen_idx = Some(idx);
+                break;
+            }
+        }
+        let idx = chosen_idx?;
+        FontVec::try_from_vec_and_index(bytes, idx).ok()
+    }
+
+    fn scan_font_dir_for_cjk(root: &Path, max_depth: usize, budget: &mut usize) -> Option<FontVec> {
+        if *budget == 0 || max_depth == 0 {
+            return None;
+        }
+        let rd = std::fs::read_dir(root).ok()?;
+        let mut dirs = Vec::new();
+        let mut priority_files: Vec<PathBuf> = Vec::new();
+        let mut other_files: Vec<PathBuf> = Vec::new();
+
+        for entry in rd.flatten() {
+            if *budget == 0 {
+                break;
+            }
+            let p = entry.path();
+            if p.is_dir() {
+                dirs.push(p);
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(ext.as_str(), "ttf" | "ttc" | "otf") {
+                continue;
+            }
+            *budget = budget.saturating_sub(1);
+            let name_l = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if name_l.contains("cjk")
+                || name_l.contains("noto")
+                || name_l.contains("wqy")
+                || name_l.contains("sourcehan")
+                || name_l.contains("pingfang")
+                || name_l.contains("hei")
+                || name_l.contains("sc")
+            {
+                priority_files.push(p);
+            } else {
+                other_files.push(p);
+            }
+        }
+        for p in priority_files.into_iter().chain(other_files) {
+            if let Some(f) = load_font_from_path(&p, true) {
+                return Some(f);
+            }
+        }
+        for d in dirs {
+            if let Some(f) = scan_font_dir_for_cjk(&d, max_depth - 1, budget) {
+                return Some(f);
+            }
+        }
+        None
+    }
+
+    fn init_system_fonts() -> &'static LoadedFonts {
+        SYSTEM_FONTS.get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            let cjk_candidates: &[&str] = &[
+                "/System/Library/Fonts/PingFang.ttc",
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+                "/System/Library/Fonts/STHeiti Light.ttc",
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                "/Library/Fonts/Arial Unicode.ttf",
+            ];
+            #[cfg(not(target_os = "macos"))]
+            let cjk_candidates: &[&str] = &[
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                "/usr/share/fonts/truetype/arphic/uming.ttc",
+                "/usr/share/fonts/droid/DroidSansFallbackFull.ttf",
+            ];
+
+            #[cfg(target_os = "macos")]
+            let latin_candidates: &[&str] = &[
+                "/System/Library/Fonts/SFNS.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+            ];
+            #[cfg(not(target_os = "macos"))]
+            let latin_candidates: &[&str] = &[
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+                "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            ];
+
+            let mut primary = cjk_candidates
+                .iter()
+                .find_map(|p| load_font_from_path(Path::new(p), true));
+
+            if primary.is_none() {
+                let mut scan_roots: Vec<PathBuf> = vec![
+                    PathBuf::from("/usr/share/fonts"),
+                    PathBuf::from("/usr/local/share/fonts"),
+                    PathBuf::from("/Library/Fonts"),
+                ];
+                if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                    scan_roots.push(home.join(".local/share/fonts"));
+                    scan_roots.push(home.join(".fonts"));
+                    scan_roots.push(home.join("Library/Fonts"));
+                }
+                let mut budget = 400usize;
+                for root in scan_roots {
+                    if let Some(f) = scan_font_dir_for_cjk(&root, 4, &mut budget) {
+                        primary = Some(f);
+                        break;
+                    }
+                }
+            }
+
+            let fallback = latin_candidates
+                .iter()
+                .find_map(|p| load_font_from_path(Path::new(p), false));
+
+            if primary.is_none() {
+                primary = fallback.as_ref().and_then(|_| {
+                    latin_candidates
+                        .iter()
+                        .find_map(|p| load_font_from_path(Path::new(p), false))
+                });
+            }
+
+            LoadedFonts { primary, fallback }
+        })
+    }
 
     #[derive(Default)]
     pub struct TextEngine;
 
     impl TextEngine {
         #[inline(never)]
-pub fn shape_and_rasterize(&mut self, text: &str, px_height: u16, _bold: bool) -> GlyphRun {
-            let scale = ((px_height as u32) / 7).max(1);
-            let chars: Vec<char> = text.chars().collect();
-            if chars.is_empty() {
-                return GlyphRun {
-                    width: 0,
-                    height: FONT_H * scale,
-                    alpha: Vec::new(),
-                };
+        pub fn shape_and_rasterize(&mut self, text: &str, px_height: u16, bold: bool) -> GlyphRun {
+            let fonts = init_system_fonts();
+            if let Some(ref primary) = fonts.primary {
+                return rasterize_truetype(primary, fonts.fallback.as_ref(), text, px_height, bold);
             }
-            let tw = (chars.len() as u32) * (FONT_W + 1) * scale;
-            let th = FONT_H * scale;
-            let mut alpha = vec![0u8; (tw * th) as usize];
-            let mut cx = 0u32;
-            for ch in chars {
-                let g = glyph_5x7(if ch.is_ascii() {
-                    ch.to_ascii_uppercase()
+            rasterize_ascii_fallback(text, px_height)
+        }
+    }
+
+    fn rasterize_truetype(
+        primary: &FontVec,
+        fallback: Option<&FontVec>,
+        text: &str,
+        px_height: u16,
+        bold: bool,
+    ) -> GlyphRun {
+        let out_h = (px_height as u32).max(10);
+        if text.is_empty() {
+            return GlyphRun {
+                width: 0,
+                height: out_h,
+                alpha: Vec::new(),
+            };
+        }
+        let scale = PxScale::from((px_height as f32 * 1.06).max(10.0));
+        let p_scaled = primary.as_scaled(scale);
+        let ascent = p_scaled.ascent();
+        let descent = p_scaled.descent();
+        let line_span = (ascent - descent).max(1.0);
+        let baseline_y = ((out_h as f32 - line_span) * 0.5 + ascent).clamp(ascent * 0.72, out_h as f32 - 1.0);
+
+        struct Positioned {
+            use_fallback: bool,
+            glyph: ab_glyph::Glyph,
+        }
+
+        let mut positioned = Vec::with_capacity(text.chars().count());
+        let mut pen_x: f32 = 1.0;
+        let mut prev_primary_gid: Option<ab_glyph::GlyphId> = None;
+
+        for ch in text.chars() {
+            let p_gid = primary.glyph_id(ch);
+            let (use_fb, gid) = if p_gid.0 != 0 || ch.is_whitespace() {
+                (false, p_gid)
+            } else if let Some(fb) = fallback {
+                let f_gid = fb.glyph_id(ch);
+                if f_gid.0 != 0 {
+                    (true, f_gid)
                 } else {
-                    '*'
+                    (false, p_gid)
+                }
+            } else {
+                (false, p_gid)
+            };
+
+            if !use_fb {
+                if let Some(prev) = prev_primary_gid {
+                    pen_x += p_scaled.kern(prev, gid);
+                }
+                let advance = p_scaled.h_advance(gid) + if bold { 0.45 } else { 0.0 };
+                positioned.push(Positioned {
+                    use_fallback: false,
+                    glyph: gid.with_scale_and_position(scale, point(pen_x, baseline_y)),
                 });
-                for (ry, bits) in g.iter().enumerate() {
-                    for col in 0..FONT_W {
-                        if (bits >> (4 - col)) & 1 == 1 {
-                            for sy in 0..scale {
-                                for sx in 0..scale {
-                                    let px = cx + col * scale + sx;
-                                    let py = (ry as u32) * scale + sy;
-                                    if px < tw && py < th {
-                                        alpha[(py * tw + px) as usize] = 255;
-                                    }
+                pen_x += advance;
+                prev_primary_gid = Some(gid);
+            } else if let Some(fb) = fallback {
+                let fb_scaled = fb.as_scaled(scale);
+                let advance = fb_scaled.h_advance(gid) + if bold { 0.45 } else { 0.0 };
+                positioned.push(Positioned {
+                    use_fallback: true,
+                    glyph: gid.with_scale_and_position(scale, point(pen_x, baseline_y)),
+                });
+                pen_x += advance;
+                prev_primary_gid = None;
+            }
+        }
+
+        let out_w = (pen_x.ceil() as u32 + 2).max(1);
+        let mut alpha = vec![0u8; (out_w * out_h) as usize];
+
+        for item in positioned {
+            let font_ref = if item.use_fallback {
+                fallback.unwrap_or(primary)
+            } else {
+                primary
+            };
+            if let Some(outlined) = font_ref.outline_glyph(item.glyph) {
+                let bb = outlined.px_bounds();
+                outlined.draw(|gx, gy, cov| {
+                    let px = bb.min.x.floor() as i32 + gx as i32;
+                    let py = bb.min.y.floor() as i32 + gy as i32;
+                    if px >= 0 && py >= 0 && (px as u32) < out_w && (py as u32) < out_h {
+                        let c = cov.clamp(0.0, 1.0);
+                        let boosted = if bold { c.powf(0.76) } else { c.powf(0.88) };
+                        let a = (boosted * 255.0).round().clamp(0.0, 255.0) as u8;
+                        let idx = (py as u32 * out_w + px as u32) as usize;
+                        if a > alpha[idx] {
+                            alpha[idx] = a;
+                        }
+                    }
+                });
+            }
+        }
+
+        if bold && out_w >= 2 {
+            // Subtle horizontal stem-darkening matching Windows GDI bold clarity on HiDPI/Retina.
+            for y in 0..out_h {
+                let row = (y * out_w) as usize;
+                for x in (1..out_w as usize).rev() {
+                    let left = ((alpha[row + x - 1] as u16) * 165 / 255) as u8;
+                    if left > alpha[row + x] {
+                        alpha[row + x] = left;
+                    }
+                }
+            }
+        }
+
+        GlyphRun {
+            width: out_w,
+            height: out_h,
+            alpha,
+        }
+    }
+
+    fn rasterize_ascii_fallback(text: &str, px_height: u16) -> GlyphRun {
+        let scale = ((px_height as u32) / 7).max(1);
+        let chars: Vec<char> = text.chars().collect();
+        if chars.is_empty() {
+            return GlyphRun {
+                width: 0,
+                height: FONT_H * scale,
+                alpha: Vec::new(),
+            };
+        }
+        let tw = (chars.len() as u32) * (FONT_W + 1) * scale;
+        let th = FONT_H * scale;
+        let mut alpha = vec![0u8; (tw * th) as usize];
+        let mut cx = 0u32;
+        for ch in chars {
+            let g = glyph_5x7(if ch.is_ascii() {
+                ch.to_ascii_uppercase()
+            } else {
+                '*'
+            });
+            for (ry, bits) in g.iter().enumerate() {
+                for col in 0..FONT_W {
+                    if (bits >> (4 - col)) & 1 == 1 {
+                        for sy in 0..scale {
+                            for sx in 0..scale {
+                                let px = cx + col * scale + sx;
+                                let py = (ry as u32) * scale + sy;
+                                if px < tw && py < th {
+                                    alpha[(py * tw + px) as usize] = 255;
                                 }
                             }
                         }
                     }
                 }
-                cx += (FONT_W + 1) * scale;
             }
-            GlyphRun {
-                width: tw,
-                height: th,
-                alpha,
-            }
+            cx += (FONT_W + 1) * scale;
+        }
+        GlyphRun {
+            width: tw,
+            height: th,
+            alpha,
         }
     }
 

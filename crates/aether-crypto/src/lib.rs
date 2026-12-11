@@ -710,18 +710,359 @@ pub fn unseal_secret_bytes(sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoEr
 }
 
 #[cfg(not(target_os = "windows"))]
+mod posix_seal {
+    use super::CryptoError;
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+    use rand::{rngs::OsRng, Rng};
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    use zeroize::Zeroizing;
+
+    const SEAL_MAGIC: &[u8; 8] = b"AESEAL01";
+    const SEAL_AAD: &[u8] = b"aetherdesk-posix-seal-v1";
+
+    static MASTER_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+
+    #[cfg(target_os = "macos")]
+    fn try_macos_keychain_key() -> Option<[u8; 32]> {
+        use std::ffi::c_void;
+        use std::ptr;
+
+        type CFTypeRef = *const c_void;
+        type CFStringRef = *const c_void;
+        type CFDataRef = *const c_void;
+        type CFDictionaryRef = *const c_void;
+        type CFMutableDictionaryRef = *mut c_void;
+        type CFAllocatorRef = *const c_void;
+        type OSStatus = i32;
+
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            static kCFAllocatorDefault: CFAllocatorRef;
+            static kCFBooleanTrue: CFTypeRef;
+            static kCFTypeDictionaryKeyCallBacks: c_void;
+            static kCFTypeDictionaryValueCallBacks: c_void;
+            fn CFDictionaryCreateMutable(
+                allocator: CFAllocatorRef,
+                capacity: isize,
+                key_cb: *const c_void,
+                val_cb: *const c_void,
+            ) -> CFMutableDictionaryRef;
+            fn CFDictionarySetValue(
+                dict: CFMutableDictionaryRef,
+                key: CFTypeRef,
+                val: CFTypeRef,
+            );
+            fn CFStringCreateWithBytes(
+                alloc: CFAllocatorRef,
+                bytes: *const u8,
+                num_bytes: isize,
+                encoding: u32,
+                is_external: u8,
+            ) -> CFStringRef;
+            fn CFDataCreate(
+                allocator: CFAllocatorRef,
+                bytes: *const u8,
+                length: isize,
+            ) -> CFDataRef;
+            fn CFDataGetLength(the_data: CFDataRef) -> isize;
+            fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
+            fn CFRelease(cf: CFTypeRef);
+        }
+
+        #[link(name = "Security", kind = "framework")]
+        extern "C" {
+            static kSecClass: CFStringRef;
+            static kSecClassGenericPassword: CFStringRef;
+            static kSecAttrService: CFStringRef;
+            static kSecAttrAccount: CFStringRef;
+            static kSecValueData: CFStringRef;
+            static kSecReturnData: CFStringRef;
+            static kSecMatchLimit: CFStringRef;
+            static kSecMatchLimitOne: CFStringRef;
+            static kSecUseAuthenticationUI: CFStringRef;
+            static kSecUseAuthenticationUISkip: CFStringRef;
+            fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+            fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        }
+
+        const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+        const SERVICE: &[u8] = b"com.yijinglab.AetherDesk";
+        const ACCOUNT: &[u8] = b"master-seal-key-v1";
+
+        unsafe {
+            let service_cf = CFStringCreateWithBytes(
+                kCFAllocatorDefault,
+                SERVICE.as_ptr(),
+                SERVICE.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            );
+            let account_cf = CFStringCreateWithBytes(
+                kCFAllocatorDefault,
+                ACCOUNT.as_ptr(),
+                ACCOUNT.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            );
+            if service_cf.is_null() || account_cf.is_null() {
+                if !service_cf.is_null() {
+                    CFRelease(service_cf);
+                }
+                if !account_cf.is_null() {
+                    CFRelease(account_cf);
+                }
+                return None;
+            }
+
+            let query = CFDictionaryCreateMutable(
+                kCFAllocatorDefault,
+                0,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            );
+            if query.is_null() {
+                CFRelease(service_cf);
+                CFRelease(account_cf);
+                return None;
+            }
+            CFDictionarySetValue(query, kSecClass, kSecClassGenericPassword);
+            CFDictionarySetValue(query, kSecAttrService, service_cf);
+            CFDictionarySetValue(query, kSecAttrAccount, account_cf);
+            CFDictionarySetValue(query, kSecReturnData, kCFBooleanTrue);
+            CFDictionarySetValue(query, kSecMatchLimit, kSecMatchLimitOne);
+            CFDictionarySetValue(query, kSecUseAuthenticationUI, kSecUseAuthenticationUISkip);
+
+            let mut out_item: CFTypeRef = ptr::null();
+            let status = SecItemCopyMatching(query as CFDictionaryRef, &mut out_item);
+            CFRelease(query as CFTypeRef);
+
+            if status == 0 && !out_item.is_null() {
+                let len = CFDataGetLength(out_item as CFDataRef);
+                let ptr_bytes = CFDataGetBytePtr(out_item as CFDataRef);
+                let res = if len == 32 && !ptr_bytes.is_null() {
+                    let mut key = [0u8; 32];
+                    ptr::copy_nonoverlapping(ptr_bytes, key.as_mut_ptr(), 32);
+                    Some(key)
+                } else {
+                    None
+                };
+                CFRelease(out_item);
+                CFRelease(service_cf);
+                CFRelease(account_cf);
+                return res;
+            }
+
+            // Item not found (-25300): try creating a fresh random 256-bit key in login Keychain.
+            if status == -25300 {
+                let mut key = [0u8; 32];
+                OsRng.fill(&mut key);
+                let data_cf = CFDataCreate(kCFAllocatorDefault, key.as_ptr(), 32);
+                let add_dict = CFDictionaryCreateMutable(
+                    kCFAllocatorDefault,
+                    0,
+                    &kCFTypeDictionaryKeyCallBacks,
+                    &kCFTypeDictionaryValueCallBacks,
+                );
+                let stored = if !data_cf.is_null() && !add_dict.is_null() {
+                    CFDictionarySetValue(add_dict, kSecClass, kSecClassGenericPassword);
+                    CFDictionarySetValue(add_dict, kSecAttrService, service_cf);
+                    CFDictionarySetValue(add_dict, kSecAttrAccount, account_cf);
+                    CFDictionarySetValue(add_dict, kSecValueData, data_cf);
+                    SecItemAdd(add_dict as CFDictionaryRef, ptr::null_mut()) == 0
+                } else {
+                    false
+                };
+                if !data_cf.is_null() {
+                    CFRelease(data_cf);
+                }
+                if !add_dict.is_null() {
+                    CFRelease(add_dict as CFTypeRef);
+                }
+                CFRelease(service_cf);
+                CFRelease(account_cf);
+                if stored {
+                    return Some(key);
+                }
+                return None;
+            }
+
+            CFRelease(service_cf);
+            CFRelease(account_cf);
+            None
+        }
+    }
+
+    fn key_file_candidates() -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+                out.push(
+                    PathBuf::from(home)
+                        .join("Library")
+                        .join("Application Support")
+                        .join("AetherDesk")
+                        .join(".master_seal.key"),
+                );
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|x| !x.is_empty()) {
+                out.push(PathBuf::from(xdg).join("aetherdesk").join(".master_seal.key"));
+            }
+            if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+                out.push(
+                    PathBuf::from(home)
+                        .join(".local")
+                        .join("share")
+                        .join("aetherdesk")
+                        .join(".master_seal.key"),
+                );
+            }
+        }
+        let uid = unsafe { libc::geteuid() };
+        out.push(std::env::temp_dir().join(format!("aetherdesk_seal_{uid}.key")));
+        out
+    }
+
+    fn load_or_create_file_key() -> [u8; 32] {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        for path in key_file_candidates() {
+            if let Ok(raw) = std::fs::read(&path) {
+                if raw.len() == 32 {
+                    let mut k = [0u8; 32];
+                    k.copy_from_slice(&raw);
+                    return k;
+                }
+            }
+        }
+
+        let mut fresh = [0u8; 32];
+        OsRng.fill(&mut fresh);
+        for path in key_file_candidates() {
+            if let Some(parent) = path.parent() {
+                if std::fs::create_dir_all(parent).is_ok() {
+                    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                if f.write_all(&fresh).is_ok() {
+                    let _ = f.sync_all();
+                    return fresh;
+                }
+            }
+        }
+        fresh
+    }
+
+    fn mix_machine_binding(raw_key: [u8; 32]) -> [u8; 32] {
+        let mut material = Vec::with_capacity(96);
+        material.extend_from_slice(&raw_key);
+        for id_path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+            if let Ok(mid) = std::fs::read_to_string(id_path) {
+                let trimmed = mid.trim();
+                if !trimmed.is_empty() {
+                    material.extend_from_slice(trimmed.as_bytes());
+                    break;
+                }
+            }
+        }
+        blake3::derive_key("aetherdesk-posix-seal-key-v1", &material)
+    }
+
+    fn master_key() -> [u8; 32] {
+        *MASTER_KEY.get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            if let Some(k) = try_macos_keychain_key() {
+                return mix_machine_binding(k);
+            }
+            mix_machine_binding(load_or_create_file_key())
+        })
+    }
+
+    pub fn seal(secret: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let key = master_key();
+        let cipher = ChaCha20Poly1305::new_from_slice(&key)
+            .map_err(|_| CryptoError::UnsealFailed("invalid ChaCha20Poly1305 key".into()))?;
+        let mut nonce_bytes = [0u8; 12];
+        OsRng.fill(&mut nonce_bytes);
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: secret,
+                    aad: SEAL_AAD,
+                },
+            )
+            .map_err(|_| CryptoError::UnsealFailed("ChaCha20Poly1305 seal failed".into()))?;
+        let mut out = Vec::with_capacity(SEAL_MAGIC.len() + nonce_bytes.len() + ct.len());
+        out.extend_from_slice(SEAL_MAGIC);
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    pub fn unseal(sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+        if sealed.starts_with(SEAL_MAGIC) {
+            if sealed.len() < SEAL_MAGIC.len() + 12 + 16 {
+                return Err(CryptoError::UnsealFailed(
+                    "truncated sealed secret payload".into(),
+                ));
+            }
+            let nonce_bytes = &sealed[SEAL_MAGIC.len()..SEAL_MAGIC.len() + 12];
+            let ct = &sealed[SEAL_MAGIC.len() + 12..];
+            let key = master_key();
+            let cipher = ChaCha20Poly1305::new_from_slice(&key)
+                .map_err(|_| CryptoError::UnsealFailed("invalid ChaCha20Poly1305 key".into()))?;
+            let pt = cipher
+                .decrypt(
+                    Nonce::from_slice(nonce_bytes),
+                    Payload {
+                        msg: ct,
+                        aad: SEAL_AAD,
+                    },
+                )
+                .map_err(|_| {
+                    CryptoError::UnsealFailed(
+                        "sealed secret authentication failed (wrong host or tampered data)".into(),
+                    )
+                })?;
+            return Ok(Zeroizing::new(pt));
+        }
+        // Preserve seamless migration for legacy 32-byte raw POSIX identity keys created prior to v0.2.115.
+        if sealed.len() == 32 {
+            return Ok(Zeroizing::new(sealed.to_vec()));
+        }
+        Err(CryptoError::UnsealFailed(
+            "unrecognized sealed secret header".into(),
+        ))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
 pub fn seal_secret_bytes(secret: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    Ok(secret.to_vec())
+    posix_seal::seal(secret)
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn seal_secret_bytes_scoped(secret: &[u8], _machine_scope: bool) -> Result<Vec<u8>, CryptoError> {
-    Ok(secret.to_vec())
+    posix_seal::seal(secret)
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn unseal_secret_bytes(sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    Ok(Zeroizing::new(sealed.to_vec()))
+    posix_seal::unseal(sealed)
 }
 
 /// Constant-time comparison for 32-byte cryptographic digests / MACs.

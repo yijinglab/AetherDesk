@@ -4,6 +4,8 @@ pub mod display;
 pub mod dpi;
 pub mod gpu;
 pub mod host;
+#[cfg(target_os = "linux")]
+pub mod niri;
 pub mod pipe;
 pub mod pnp;
 pub mod xml;
@@ -200,6 +202,11 @@ impl SessionDisplay {
     /// and applies it via `ChangeDisplaySettingsExW` (no XML edit, no driver reload).
     pub fn set_mode(&self, requested: VddResolution) -> Result<VddResolution, VddError> {
         let dev = self.owned_device()?;
+        #[cfg(target_os = "linux")]
+        if niri::is_niri_active() {
+            niri::apply_output_mode(dev, requested)?;
+            return Ok(requested);
+        }
         let mode = display::snap_to_supported_mode(dev, requested).ok_or_else(|| {
             VddError::DisplayModeFailed(format!("{dev} advertises no display modes"))
         })?;
@@ -249,10 +256,25 @@ impl SessionDisplay {
             ));
         }
 
-        let vdd = self.controller.provision_owned_vdd_locked(
-            initial_mode,
-            host::has_active_non_mtt_display(&snap),
-        )?;
+        let vdd = {
+            #[cfg(target_os = "linux")]
+            if niri::supports_virtual_output() {
+                let _ = host::write_owner_marker();
+                niri::create_virtual_output(initial_mode)?
+            } else {
+                self.controller.provision_owned_vdd_locked(
+                    initial_mode,
+                    host::has_active_non_mtt_display(&snap),
+                )?
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                self.controller.provision_owned_vdd_locked(
+                    initial_mode,
+                    host::has_active_non_mtt_display(&snap),
+                )?
+            }
+        };
         self.owned = true;
         self.owned_vdd_device = Some(vdd.device_name.clone());
         self.device_name = Some(vdd.device_name.clone());
@@ -275,8 +297,21 @@ impl SessionDisplay {
             "unplugging on-demand AetherDesk second virtual display {:?}",
             self.owned_vdd_device
         );
-        self.controller.set_display_count(0)?;
-        host::clear_owner_marker();
+        #[cfg(target_os = "linux")]
+        if niri::supports_virtual_output() {
+            if let Some(ref dev) = self.owned_vdd_device {
+                let _ = niri::remove_virtual_output(dev);
+            }
+            host::clear_owner_marker();
+        } else {
+            self.controller.set_display_count(0)?;
+            host::clear_owner_marker();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.controller.set_display_count(0)?;
+            host::clear_owner_marker();
+        }
         self.owned = false;
         self.owned_vdd_device = None;
         let fallback = self.primary_borrowed_device.clone().or_else(|| {
@@ -300,6 +335,14 @@ impl Drop for SessionDisplay {
             "unplugging AetherDesk-owned virtual display {:?}",
             self.owned_vdd_device.as_ref().or(self.device_name.as_ref())
         );
+        #[cfg(target_os = "linux")]
+        if niri::supports_virtual_output() {
+            if let Some(ref dev) = self.owned_vdd_device {
+                let _ = niri::remove_virtual_output(dev);
+            }
+            host::clear_owner_marker();
+            return;
+        }
         match self.controller.set_display_count(0) {
             Ok(()) => host::clear_owner_marker(),
             Err(err) => tracing::warn!("failed to unplug owned virtual display: {err}"),

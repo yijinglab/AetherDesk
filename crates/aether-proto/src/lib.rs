@@ -2159,6 +2159,50 @@ mod tests {
         unrelated[512..522].copy_from_slice(b"MalwareExe");
         assert!(validate_aetherdesk_pe64_update(&unrelated, 256, 1024, "v0.2.111").is_err());
     }
+
+    #[test]
+    fn test_validate_aetherdesk_macho64_and_elf64_updates() {
+        // Mach-O 64-bit executable test
+        let mut macho = vec![0u8; 512];
+        macho[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+        #[cfg(target_arch = "aarch64")]
+        let macho_cpu = 0x0100_000Cu32;
+        #[cfg(not(target_arch = "aarch64"))]
+        let macho_cpu = 0x0100_0007u32;
+        macho[4..8].copy_from_slice(&macho_cpu.to_le_bytes());
+        macho[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        macho[16..20].copy_from_slice(&4u32.to_le_bytes()); // ncmds
+        macho[20..24].copy_from_slice(&128u32.to_le_bytes()); // sizeofcmds
+        macho[256..266].copy_from_slice(b"AetherDesk");
+        macho[280..288].copy_from_slice(b"v0.2.115");
+
+        assert!(validate_aetherdesk_macho64_update(&macho, 256, 512, "v0.2.115").is_ok());
+        assert!(validate_aetherdesk_macho64_update(&macho, 256, 512, "v0.2.116").is_err());
+        let mut dylib = macho.clone();
+        dylib[12..16].copy_from_slice(&6u32.to_le_bytes()); // MH_DYLIB
+        assert!(validate_aetherdesk_macho64_update(&dylib, 256, 512, "v0.2.115").is_err());
+
+        // ELF64 PIE executable test
+        let mut elf = vec![0u8; 512];
+        elf[0..4].copy_from_slice(b"\x7FELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN (PIE)
+        #[cfg(target_arch = "aarch64")]
+        let elf_mach = 183u16;
+        #[cfg(not(target_arch = "aarch64"))]
+        let elf_mach = 62u16;
+        elf[18..20].copy_from_slice(&elf_mach.to_le_bytes());
+        elf[56..58].copy_from_slice(&4u16.to_le_bytes()); // e_phnum
+        elf[256..266].copy_from_slice(b"AetherDesk");
+        elf[280..288].copy_from_slice(b"v0.2.115");
+
+        assert!(validate_aetherdesk_elf64_update(&elf, 256, 512, "v0.2.115").is_ok());
+        assert!(validate_aetherdesk_elf64_update(&elf, 256, 512, "v0.2.116").is_err());
+        let mut bad_elf = elf.clone();
+        bad_elf[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        assert!(validate_aetherdesk_elf64_update(&bad_elf, 256, 512, "v0.2.115").is_err());
+    }
 }
 
 /// Special `ControlMessage::Disconnect.reason` sent strictly when the Host is restarting into a
@@ -2335,6 +2379,10 @@ pub fn validate_aetherdesk_pe64_update(
         }
     }
 
+    validate_update_watermarks(bytes, expected_version_tag)
+}
+
+fn validate_update_watermarks(bytes: &[u8], expected_version_tag: &str) -> Result<(), String> {
     fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
         !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
     }
@@ -2354,6 +2402,107 @@ pub fn validate_aetherdesk_pe64_update(
             "binary version watermark mismatch: downloaded executable does not contain {version_marker}"
         ));
     }
-
     Ok(())
+}
+
+/// Strict anti-hijack / anti-downgrade structural validation for downloaded macOS Mach-O 64-bit
+/// `aether-desktop-macos-*` executables (Intel `x86_64` and Apple Silicon `aarch64`).
+pub fn validate_aetherdesk_macho64_update(
+    bytes: &[u8],
+    min_size: usize,
+    expected_size: u64,
+    expected_version_tag: &str,
+) -> Result<(), String> {
+    if expected_size < min_size as u64 {
+        return Err(format!(
+            "expected update size ({expected_size} bytes) is below minimum {min_size} bytes"
+        ));
+    }
+    if bytes.len() < min_size.max(32) || bytes.len() as u64 != expected_size {
+        return Err(format!(
+            "unexpected Mach-O byte length: got {}, expected {expected_size}",
+            bytes.len()
+        ));
+    }
+    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if magic != 0xFEED_FACF {
+        return Err(format!(
+            "invalid Mach-O 64-bit magic: 0x{magic:08x} (expected 0xFEEDFACF)"
+        ));
+    }
+    let cputype = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    #[cfg(target_arch = "x86_64")]
+    if cputype != 0x0100_0007 {
+        return Err(format!(
+            "Mach-O CPU mismatch: expected x86_64 (0x01000007), got 0x{cputype:08x}"
+        ));
+    }
+    #[cfg(target_arch = "aarch64")]
+    if cputype != 0x0100_000C {
+        return Err(format!(
+            "Mach-O CPU mismatch: expected arm64 (0x0100000C), got 0x{cputype:08x}"
+        ));
+    }
+    let filetype = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    if filetype != 2 {
+        return Err(format!(
+            "rejected non-executable Mach-O filetype={filetype} (expected MH_EXECUTE=2)"
+        ));
+    }
+    let ncmds = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let sizeofcmds = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
+    if !(1..=512).contains(&ncmds) || 32usize.saturating_add(sizeofcmds) > bytes.len() {
+        return Err(format!(
+            "corrupt Mach-O load commands (ncmds={ncmds}, sizeofcmds={sizeofcmds})"
+        ));
+    }
+    validate_update_watermarks(bytes, expected_version_tag)
+}
+
+/// Strict anti-hijack / anti-downgrade structural validation for downloaded Linux ELF64
+/// `aether-desktop-linux-*` executables (`ET_EXEC` or PIE `ET_DYN`).
+pub fn validate_aetherdesk_elf64_update(
+    bytes: &[u8],
+    min_size: usize,
+    expected_size: u64,
+    expected_version_tag: &str,
+) -> Result<(), String> {
+    if expected_size < min_size as u64 {
+        return Err(format!(
+            "expected update size ({expected_size} bytes) is below minimum {min_size} bytes"
+        ));
+    }
+    if bytes.len() < min_size.max(64) || bytes.len() as u64 != expected_size {
+        return Err(format!(
+            "unexpected ELF64 byte length: got {}, expected {expected_size}",
+            bytes.len()
+        ));
+    }
+    if &bytes[0..4] != b"\x7FELF" || bytes[4] != 2 || bytes[5] != 1 {
+        return Err("invalid ELF64 little-endian header".to_string());
+    }
+    let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
+    if e_type != 2 && e_type != 3 {
+        return Err(format!(
+            "rejected non-executable ELF e_type={e_type} (expected ET_EXEC=2 or PIE ET_DYN=3)"
+        ));
+    }
+    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    #[cfg(target_arch = "x86_64")]
+    if e_machine != 62 {
+        return Err(format!(
+            "ELF64 machine mismatch: expected EM_X86_64 (62), got {e_machine}"
+        ));
+    }
+    #[cfg(target_arch = "aarch64")]
+    if e_machine != 183 {
+        return Err(format!(
+            "ELF64 machine mismatch: expected EM_AARCH64 (183), got {e_machine}"
+        ));
+    }
+    let e_phnum = u16::from_le_bytes([bytes[56], bytes[57]]);
+    if e_phnum == 0 {
+        return Err("ELF64 executable has zero program headers".to_string());
+    }
+    validate_update_watermarks(bytes, expected_version_tag)
 }

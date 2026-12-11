@@ -456,12 +456,32 @@ pub struct KnownPeerStore {
 
 impl Default for KnownPeerStore {
     fn default() -> Self {
-        let base = std::env::var_os("LOCALAPPDATA")
+        #[cfg(target_os = "windows")]
+        let file_path = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        Self {
-            file_path: base.join("AetherDesk").join("known_peers.json"),
-        }
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("AetherDesk")
+            .join("known_peers.json");
+        #[cfg(target_os = "macos")]
+        let file_path = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .map(|h| h.join("Library").join("Application Support").join("AetherDesk"))
+            .unwrap_or_else(|| PathBuf::from("/Library/Application Support/AetherDesk"))
+            .join("known_peers.json");
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let file_path = std::env::var_os("XDG_DATA_HOME")
+            .filter(|x| !x.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|h| !h.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local").join("share"))
+            })
+            .unwrap_or_else(std::env::temp_dir)
+            .join("aetherdesk")
+            .join("known_peers.json");
+        Self { file_path }
     }
 }
 
@@ -4860,10 +4880,14 @@ async fn build_dir_listing_response(requested: Option<&str>) -> FileTransferFram
     let req_owned = requested.map(str::to_string);
     tokio::task::spawn_blocking(move || {
         let default_home = || -> PathBuf {
+            #[cfg(target_os = "windows")]
+            let fallback = PathBuf::from("C:\\");
+            #[cfg(not(target_os = "windows"))]
+            let fallback = PathBuf::from("/");
             std::env::var_os("USERPROFILE")
                 .or_else(|| std::env::var_os("HOME"))
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("C:\\"))
+                .unwrap_or(fallback)
         };
 
         if matches!(req_owned.as_deref(), Some("")) {

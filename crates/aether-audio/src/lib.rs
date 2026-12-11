@@ -4,6 +4,13 @@ mod jitter;
 
 #[cfg(target_os = "windows")]
 mod win_wasapi;
+#[cfg(target_os = "macos")]
+mod mac_audio;
+#[cfg(target_os = "linux")]
+mod linux_pulse;
+
+#[cfg(target_os = "macos")]
+pub use mac_audio::push_macos_loopback_f32;
 
 pub use codec::{AudioDecoder, AudioEncoder};
 pub use dsp::{
@@ -49,7 +56,15 @@ pub fn spawn_host_audio_sender_with_mute(
             {
                 run_host_audio_loop_windows(stop_flag, stream_muted, send_dgram);
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
+            {
+                mac_audio::run_host_audio_loop_macos(stop_flag, stream_muted, send_dgram);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                linux_pulse::run_host_audio_loop_linux(stop_flag, stream_muted, send_dgram);
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
             {
                 let _ = (stop_flag, stream_muted, send_dgram);
             }
@@ -181,7 +196,11 @@ impl ViewerAudioHandle {
             .spawn(move || {
                 #[cfg(target_os = "windows")]
                 run_viewer_audio_loop_windows(jitter_t, muted_t, stop_t);
-                #[cfg(not(target_os = "windows"))]
+                #[cfg(target_os = "macos")]
+                mac_audio::run_viewer_audio_loop_macos(jitter_t, muted_t, stop_t);
+                #[cfg(target_os = "linux")]
+                linux_pulse::run_viewer_audio_loop_linux(jitter_t, muted_t, stop_t);
+                #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
                 {
                     let _ = (jitter_t, muted_t);
                     while !stop_t.load(Ordering::Relaxed) {

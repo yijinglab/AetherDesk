@@ -323,7 +323,7 @@ export component MainWindow inherits Window {
     property <color> emerald-soft: root.dark-mode ? #064e3b : #ecfdf5;
 
     // Application data properties (100% compatible with main.rs)
-    in property <string> app-version: "v0.2.114";
+    in property <string> app-version: "v0.2.115";
     in property <string> local-short-code: "--- --- ---";
     in property <string> local-endpoint-id: "";
     in property <string> local-passcode: "------";
@@ -334,6 +334,9 @@ export component MainWindow inherits Window {
     in-out property <bool> pending-quit-after-disconnect: false;
     in property <bool> is-elevated: false;
     in property <bool> service-installed: false;
+    in property <string> service-badge-text: "";
+    in property <string> service-desc-text: "安装 Windows 服务后可在锁屏界面与 UAC 弹窗下保持完整键鼠控制。";
+    in property <string> service-action-text: "";
     in property <bool> unattended-enabled: false;
     in-out property <bool> minimize-to-tray: true;
     in-out property <string> unattended-passcode-input: "";
@@ -1612,7 +1615,7 @@ export component MainWindow inherits Window {
                                                 padding-left: 8px;
                                                 padding-right: 8px;
                                                 Text {
-                                                    text: root.service-installed ? "SYSTEM 服务" : "未安装";
+                                                    text: root.service-badge-text != "" ? root.service-badge-text : (root.service-installed ? "SYSTEM 服务" : "未安装");
                                                     font-size: 11px;
                                                     font-weight: 600;
                                                     color: root.accent;
@@ -1623,7 +1626,7 @@ export component MainWindow inherits Window {
                                     }
 
                                     Text {
-                                        text: "安装 Windows 服务后可在锁屏界面与 UAC 弹窗下保持完整键鼠控制。";
+                                        text: root.service-desc-text;
                                         font-size: 12px;
                                         color: root.text-muted;
                                         wrap: word-wrap;
@@ -1631,7 +1634,7 @@ export component MainWindow inherits Window {
 
                                     GhostButton {
                                         height: 34px;
-                                        text: root.service-installed ? "卸载 SYSTEM 服务" : "安装 SYSTEM 服务";
+                                        text: root.service-action-text != "" ? root.service-action-text : (root.service-installed ? "卸载 SYSTEM 服务" : "安装 SYSTEM 服务");
                                         dark-mode: root.dark-mode;
                                         clicked => { root.toggle-service-install(); }
                                     }

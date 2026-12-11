@@ -69,12 +69,29 @@ pub fn owner_marker_path() -> PathBuf {
     if let Some(p) = std::env::var_os("AETHER_VDD_OWNER_MARKER").filter(|s| !s.is_empty()) {
         return PathBuf::from(p);
     }
-    std::env::var_os("ProgramData")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-        .join("AetherDesk")
-        .join("vdd_owner.txt")
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("ProgramData")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("AetherDesk")
+            .join("vdd_owner.txt")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|s| !s.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local").join("share"))
+            })
+            .unwrap_or_else(std::env::temp_dir)
+            .join("aetherdesk")
+            .join("vdd_owner.txt")
+    }
 }
 
 pub fn write_owner_marker() -> std::io::Result<()> {

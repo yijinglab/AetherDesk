@@ -39,12 +39,16 @@ mod nvenc_ffi;
 mod vpl;
 #[cfg(target_os = "windows")]
 mod vpl_ffi;
+#[cfg(target_os = "macos")]
+mod videotoolbox;
+#[cfg(target_os = "linux")]
+mod linux_hw;
 
 #[cfg(target_os = "windows")]
 pub use d3d11_csc::D3d11FrameInput;
 
 /// Hardware decoding is used when available unless `AETHER_HW_DECODER` is `0`, `off` or `false`.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn hardware_decoding_allowed() -> bool {
     !matches!(
         std::env::var("AETHER_HW_DECODER")
@@ -57,7 +61,7 @@ fn hardware_decoding_allowed() -> bool {
 }
 
 /// Hardware encoding is used when available unless `AETHER_HW_ENCODER` is `0`, `off` or `false`.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn hardware_encoding_allowed() -> bool {
     !matches!(
         std::env::var("AETHER_HW_ENCODER")
@@ -520,7 +524,18 @@ pub fn is_hardware_decoding_allowed() -> bool {
     {
         hardware_decoding_allowed()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        hardware_decoding_allowed()
+            && (videotoolbox::VtDecoder::hevc_available()
+                || videotoolbox::VtDecoder::h264_available())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        hardware_decoding_allowed()
+            && (linux_hw::GstHwDecoder::hevc_available() || linux_hw::GstHwDecoder::h264_available())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         false
     }
@@ -797,7 +812,7 @@ pub struct ScreenEncoder {
     /// fresh IDR keyframe actually emerges.
     discard_until_idr: bool,
     idr_submitted_since_drop: bool,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     hevc_failed: bool,
     /// GPU `BGRA -> NV12` scaler and color-space converter (`ID3D11VideoProcessor`).
     #[cfg(target_os = "windows")]
@@ -807,6 +822,10 @@ pub struct ScreenEncoder {
     /// Hardware encoder (Direct NVENC or Media Foundation MFT), preferred over OpenH264.
     #[cfg(target_os = "windows")]
     hw: Option<HwEncoder>,
+    #[cfg(target_os = "macos")]
+    vt_hw: Option<videotoolbox::VtEncoder>,
+    #[cfg(target_os = "linux")]
+    gst_hw: Option<linux_hw::GstHwEncoder>,
     /// Raw pointer key and monotonic generation of the `ID3D11Device` `hw` was opened with.
     #[cfg(target_os = "windows")]
     hw_device_key: usize,
@@ -831,9 +850,9 @@ pub struct ScreenEncoder {
     nvenc_direct_bgra_failed: bool,
     /// Cooldown deadline before retrying hardware encoding after transient failures (never locks
     /// the session permanently onto CPU OpenH264).
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     hw_retry_after: Option<std::time::Instant>,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     nv12: Vec<u8>,
     // YUV444 tile state
     tile_w: u32,
@@ -877,7 +896,7 @@ impl ScreenEncoder {
             sharpness_boost: false,
             discard_until_idr: true,
             idr_submitted_since_drop: false,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             hevc_failed: false,
             #[cfg(target_os = "windows")]
             gpu_csc: None,
@@ -885,6 +904,10 @@ impl ScreenEncoder {
             gpu_csc_failed: false,
             #[cfg(target_os = "windows")]
             hw: None,
+            #[cfg(target_os = "macos")]
+            vt_hw: None,
+            #[cfg(target_os = "linux")]
+            gst_hw: None,
             #[cfg(target_os = "windows")]
             hw_device_key: 0,
             #[cfg(target_os = "windows")]
@@ -905,9 +928,9 @@ impl ScreenEncoder {
             last_d3d11_surface: None,
             #[cfg(target_os = "windows")]
             nvenc_direct_bgra_failed: false,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             hw_retry_after: None,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             nv12: Vec::new(),
             tile_w: 0,
             tile_h: 0,
@@ -1095,6 +1118,20 @@ impl ScreenEncoder {
                 self.hevc_failed = false;
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            self.vt_hw = None;
+            if hevc {
+                self.hevc_failed = false;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.gst_hw = None;
+            if hevc {
+                self.hevc_failed = false;
+            }
+        }
     }
 
     /// Forces (or releases) Tier-2 `OpenH264` Constrained-Baseline software encoding clamped to
@@ -1118,6 +1155,14 @@ impl ScreenEncoder {
             self.hw_yuv444_active = false;
             self.last_d3d11_surface = None;
             self.consecutive_empty_hw_submits = 0;
+        }
+        #[cfg(target_os = "macos")]
+        if force {
+            self.vt_hw = None;
+        }
+        #[cfg(target_os = "linux")]
+        if force {
+            self.gst_hw = None;
         }
     }
 
@@ -1150,7 +1195,27 @@ impl ScreenEncoder {
                 Some(CodecTier::AvcHardware)
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            if self.force_openh264 || self.vt_hw.is_none() {
+                Some(CodecTier::OpenH264Software)
+            } else if self.active_codec == VideoCodec::Hevc {
+                Some(CodecTier::HevcHardware)
+            } else {
+                Some(CodecTier::AvcHardware)
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.force_openh264 || self.gst_hw.is_none() {
+                Some(CodecTier::OpenH264Software)
+            } else if self.active_codec == VideoCodec::Hevc {
+                Some(CodecTier::HevcHardware)
+            } else {
+                Some(CodecTier::AvcHardware)
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             Some(CodecTier::OpenH264Software)
         }
@@ -2306,6 +2371,238 @@ impl ScreenEncoder {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        {
+            let (hw_w, hw_h) = fit_within(width, height, self.max_output.0, self.max_output.1);
+            let hw_allowed = !self.force_openh264
+                && hardware_encoding_allowed()
+                && self
+                    .hw_retry_after
+                    .is_none_or(|until| std::time::Instant::now() >= until);
+            if hw_allowed {
+                self.hw_retry_after = None;
+                let want_codec = if self.hevc_requested && !self.hevc_failed {
+                    VideoCodec::Hevc
+                } else {
+                    VideoCodec::H264
+                };
+                if self.vt_hw.is_none()
+                    || self.h264_dims != (hw_w, hw_h)
+                    || self.active_codec != want_codec
+                {
+                    self.vt_hw = None;
+                    let mut chosen_codec = want_codec;
+                    let mut open_res = videotoolbox::VtEncoder::new(
+                        hw_w,
+                        hw_h,
+                        self.target_bitrate_kbps,
+                        u32::from(self.target_fps),
+                        chosen_codec,
+                    );
+                    if open_res.is_err() && chosen_codec == VideoCodec::Hevc {
+                        self.hevc_failed = true;
+                        chosen_codec = VideoCodec::H264;
+                        open_res = videotoolbox::VtEncoder::new(
+                            hw_w,
+                            hw_h,
+                            self.target_bitrate_kbps,
+                            u32::from(self.target_fps),
+                            chosen_codec,
+                        );
+                    }
+                    match open_res {
+                        Ok(enc) => {
+                            self.backend = enc.name().to_string();
+                            self.active_codec = chosen_codec;
+                            self.h264_dims = (hw_w, hw_h);
+                            self.h264_fps = self.target_fps;
+                            self.h264_bitrate_kbps = self.target_bitrate_kbps;
+                            self.frames_since_reconfig = 0;
+                            self.vt_hw = Some(enc);
+                            force_idr = true;
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                "macOS VideoToolbox hardware encoder unavailable ({err}); using OpenH264"
+                            );
+                            self.hw_retry_after =
+                                Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
+                        }
+                    }
+                } else if self.significant_bitrate_shift() || self.h264_fps != self.target_fps {
+                    if let Some(vt) = self.vt_hw.as_mut() {
+                        vt.set_rate(self.target_bitrate_kbps, u32::from(self.target_fps));
+                    }
+                    self.h264_bitrate_kbps = self.target_bitrate_kbps;
+                    self.h264_fps = self.target_fps;
+                    self.frames_since_reconfig = 0;
+                } else {
+                    self.frames_since_reconfig = self.frames_since_reconfig.saturating_add(1);
+                }
+
+                if self.vt_hw.is_some() {
+                    let (ew, eh) = (hw_w as usize, hw_h as usize);
+                    self.i420_y.resize(ew * eh, 0);
+                    self.i420_u.resize((ew / 2) * (eh / 2), 0);
+                    self.i420_v.resize((ew / 2) * (eh / 2), 0);
+                    bgra_to_i420_area_scaled(
+                        bgra,
+                        width as usize,
+                        even_h as usize,
+                        ew,
+                        eh,
+                        &mut self.i420_y,
+                        &mut self.i420_u,
+                        &mut self.i420_v,
+                    );
+                    self.fill_nv12(ew, eh);
+                    let enc_res = self
+                        .vt_hw
+                        .as_mut()
+                        .unwrap()
+                        .encode_nv12(&self.nv12, force_idr);
+                    match enc_res {
+                        Ok(Some((bitstream, is_keyframe))) => {
+                            self.idr_submitted_since_drop |= force_idr;
+                            return Ok(self.filter_hw_output(
+                                bitstream,
+                                is_keyframe,
+                                hw_w,
+                                hw_h,
+                                true,
+                            ));
+                        }
+                        Ok(None) => {
+                            self.force_next_idr |= force_idr;
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "macOS VideoToolbox encode failed ({err}); falling back to OpenH264"
+                            );
+                            self.vt_hw = None;
+                            self.hw_retry_after =
+                                Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                            force_idr = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let (hw_w, hw_h) = fit_within(width, height, self.max_output.0, self.max_output.1);
+            let hw_allowed = !self.force_openh264
+                && hardware_encoding_allowed()
+                && self
+                    .hw_retry_after
+                    .is_none_or(|until| std::time::Instant::now() >= until);
+            if hw_allowed {
+                self.hw_retry_after = None;
+                let want_codec = if self.hevc_requested && !self.hevc_failed {
+                    VideoCodec::Hevc
+                } else {
+                    VideoCodec::H264
+                };
+                if self.gst_hw.is_none()
+                    || self.h264_dims != (hw_w, hw_h)
+                    || self.active_codec != want_codec
+                    || self.significant_bitrate_shift()
+                {
+                    self.gst_hw = None;
+                    let mut chosen_codec = want_codec;
+                    let mut open_res = linux_hw::GstHwEncoder::open(
+                        hw_w,
+                        hw_h,
+                        self.target_bitrate_kbps,
+                        u32::from(self.target_fps),
+                        chosen_codec,
+                    );
+                    if open_res.is_err() && chosen_codec == VideoCodec::Hevc {
+                        self.hevc_failed = true;
+                        chosen_codec = VideoCodec::H264;
+                        open_res = linux_hw::GstHwEncoder::open(
+                            hw_w,
+                            hw_h,
+                            self.target_bitrate_kbps,
+                            u32::from(self.target_fps),
+                            chosen_codec,
+                        );
+                    }
+                    match open_res {
+                        Ok(enc) => {
+                            self.backend = enc.name().to_string();
+                            self.active_codec = chosen_codec;
+                            self.h264_dims = (hw_w, hw_h);
+                            self.h264_fps = self.target_fps;
+                            self.h264_bitrate_kbps = self.target_bitrate_kbps;
+                            self.frames_since_reconfig = 0;
+                            self.gst_hw = Some(enc);
+                            force_idr = true;
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                "Linux VAAPI/NVENC hardware encoder unavailable ({err}); using OpenH264"
+                            );
+                            self.hw_retry_after =
+                                Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
+                        }
+                    }
+                } else {
+                    self.frames_since_reconfig = self.frames_since_reconfig.saturating_add(1);
+                }
+
+                if self.gst_hw.is_some() {
+                    let (ew, eh) = (hw_w as usize, hw_h as usize);
+                    self.i420_y.resize(ew * eh, 0);
+                    self.i420_u.resize((ew / 2) * (eh / 2), 0);
+                    self.i420_v.resize((ew / 2) * (eh / 2), 0);
+                    bgra_to_i420_area_scaled(
+                        bgra,
+                        width as usize,
+                        even_h as usize,
+                        ew,
+                        eh,
+                        &mut self.i420_y,
+                        &mut self.i420_u,
+                        &mut self.i420_v,
+                    );
+                    self.fill_nv12(ew, eh);
+                    let enc_res = self
+                        .gst_hw
+                        .as_mut()
+                        .unwrap()
+                        .encode_nv12(&self.nv12, force_idr);
+                    match enc_res {
+                        Ok(Some((bitstream, is_keyframe))) => {
+                            self.idr_submitted_since_drop |= force_idr;
+                            return Ok(self.filter_hw_output(
+                                bitstream,
+                                is_keyframe,
+                                hw_w,
+                                hw_h,
+                                false,
+                            ));
+                        }
+                        Ok(None) => {
+                            self.force_next_idr |= force_idr;
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Linux VAAPI/NVENC encode failed ({err}); falling back to OpenH264"
+                            );
+                            self.gst_hw = None;
+                            self.hw_retry_after =
+                                Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                            force_idr = true;
+                        }
+                    }
+                }
+            }
+        }
+
         // OpenH264 CPU fallback tier: always clamp output dimensions to <= 1920x1080 (preserving
         // aspect ratio without altering the Host's real desktop resolution) so 2K/4K desktops run
         // smoothly at 30-60 FPS and never trip OpenH264's 36,864-macroblock ceiling (`dsInvalidArgument`).
@@ -2456,6 +2753,26 @@ impl ScreenEncoder {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        if let Some(vt) = self.vt_hw.as_mut() {
+            if !self.nv12.is_empty() && self.h264_dims.0 >= 2 && self.h264_dims.1 >= 2 {
+                let force_idr = std::mem::take(&mut self.force_next_idr);
+                if let Ok(Some((bitstream, is_kf))) = vt.encode_nv12(&self.nv12, force_idr) {
+                    let (w, h) = self.h264_dims;
+                    return Ok(self.filter_hw_output(bitstream, is_kf, w, h, true));
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(gst) = self.gst_hw.as_mut() {
+            if !self.nv12.is_empty() && self.h264_dims.0 >= 2 && self.h264_dims.1 >= 2 {
+                let force_idr = std::mem::take(&mut self.force_next_idr);
+                if let Ok(Some((bitstream, is_kf))) = gst.encode_nv12(&self.nv12, force_idr) {
+                    let (w, h) = self.h264_dims;
+                    return Ok(self.filter_hw_output(bitstream, is_kf, w, h, false));
+                }
+            }
+        }
         if self.h264.is_some() && self.h264_dims.0 >= 2 && self.h264_dims.1 >= 2 {
             let (ew, eh) = (self.h264_dims.0 as usize, self.h264_dims.1 as usize);
             if self.i420_y.len() >= ew * eh
@@ -2517,7 +2834,7 @@ impl ScreenEncoder {
     }
 
     /// Interleaves the converted I420 chroma planes into the NV12 layout hardware encoders expect.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     fn fill_nv12(&mut self, w: usize, h: usize) {
         let y_len = w * h;
         let c_len = (w / 2) * (h / 2);
@@ -2660,6 +2977,22 @@ pub struct ScreenDecoder {
     h264_tracker: HwDecodeSlotTracker,
     #[cfg(target_os = "windows")]
     hevc_tracker: HwDecodeSlotTracker,
+    #[cfg(target_os = "macos")]
+    vt_h264: Option<videotoolbox::VtDecoder>,
+    #[cfg(target_os = "macos")]
+    vt_hevc: Option<videotoolbox::VtDecoder>,
+    #[cfg(target_os = "macos")]
+    vt_h264_failed: bool,
+    #[cfg(target_os = "macos")]
+    vt_hevc_failed: bool,
+    #[cfg(target_os = "linux")]
+    gst_h264: Option<linux_hw::GstHwDecoder>,
+    #[cfg(target_os = "linux")]
+    gst_hevc: Option<linux_hw::GstHwDecoder>,
+    #[cfg(target_os = "linux")]
+    gst_h264_failed: bool,
+    #[cfg(target_os = "linux")]
+    gst_hevc_failed: bool,
     /// Set after switching decoders mid-stream: P-frames are refused until the next keyframe.
     awaiting_keyframe: bool,
     active_stream: Option<(u8, u32, u32)>,
@@ -2696,6 +3029,22 @@ impl ScreenDecoder {
             h264_tracker: HwDecodeSlotTracker::default(),
             #[cfg(target_os = "windows")]
             hevc_tracker: HwDecodeSlotTracker::default(),
+            #[cfg(target_os = "macos")]
+            vt_h264: None,
+            #[cfg(target_os = "macos")]
+            vt_hevc: None,
+            #[cfg(target_os = "macos")]
+            vt_h264_failed: false,
+            #[cfg(target_os = "macos")]
+            vt_hevc_failed: false,
+            #[cfg(target_os = "linux")]
+            gst_h264: None,
+            #[cfg(target_os = "linux")]
+            gst_hevc: None,
+            #[cfg(target_os = "linux")]
+            gst_h264_failed: false,
+            #[cfg(target_os = "linux")]
+            gst_hevc_failed: false,
             awaiting_keyframe: true,
             active_stream: None,
             backend: String::new(),
@@ -2721,6 +3070,20 @@ impl ScreenDecoder {
                 self.hw_hevc = None;
                 self.hw_failed = true;
                 self.hevc_failed = true;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                self.vt_h264 = None;
+                self.vt_hevc = None;
+                self.vt_h264_failed = true;
+                self.vt_hevc_failed = true;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                self.gst_h264 = None;
+                self.gst_hevc = None;
+                self.gst_h264_failed = true;
+                self.gst_hevc_failed = true;
             }
         }
     }
@@ -2790,7 +3153,94 @@ impl ScreenDecoder {
                 }
                 #[cfg(target_os = "windows")]
                 let mut recycle_slot = None;
-                #[cfg(not(target_os = "windows"))]
+                #[cfg(target_os = "macos")]
+                let mut recycle_slot = {
+                    if !self.force_openh264 && hardware_decoding_allowed() && !self.vt_h264_failed {
+                        if self.vt_h264.is_none() {
+                            match videotoolbox::VtDecoder::new(VideoCodec::H264) {
+                                Ok(d) => {
+                                    self.backend = d.name().to_string();
+                                    self.vt_h264 = Some(d);
+                                }
+                                Err(err) => {
+                                    tracing::debug!("macOS VideoToolbox H.264 unavailable: {err}");
+                                    self.vt_h264_failed = true;
+                                }
+                            }
+                        }
+                        if let Some(vt) = self.vt_h264.as_mut() {
+                            match vt.decode_into(packet, width, height, bt709, recycle) {
+                                Ok(Some(planes)) => {
+                                    self.awaiting_keyframe = false;
+                                    self.active_stream = Some(stream_sig);
+                                    return Ok(Some(planes));
+                                }
+                                Ok(None) => {
+                                    if is_keyframe {
+                                        self.active_stream = Some(stream_sig);
+                                    }
+                                    return Ok(None);
+                                }
+                                Err(err) => {
+                                    tracing::warn!("macOS VideoToolbox H.264 decode error ({err}); falling back to OpenH264");
+                                    self.vt_h264 = None;
+                                    self.vt_h264_failed = true;
+                                    self.h264_hw_degrade_reason = Some(err);
+                                }
+                            }
+                        }
+                        None
+                    } else {
+                        recycle
+                    }
+                };
+                #[cfg(target_os = "linux")]
+                let mut recycle_slot = {
+                    if !self.force_openh264 && hardware_decoding_allowed() && !self.gst_h264_failed {
+                        let needs_reopen = self
+                            .gst_h264
+                            .as_ref()
+                            .is_none_or(|d| !d.matches_dims(width, height));
+                        if needs_reopen {
+                            self.gst_h264 = None;
+                            match linux_hw::GstHwDecoder::open(VideoCodec::H264, width, height) {
+                                Ok(d) => {
+                                    self.backend = d.name().to_string();
+                                    self.gst_h264 = Some(d);
+                                }
+                                Err(err) => {
+                                    tracing::debug!("Linux GStreamer H.264 HW decoder unavailable: {err}");
+                                    self.gst_h264_failed = true;
+                                }
+                            }
+                        }
+                        if let Some(gst) = self.gst_h264.as_mut() {
+                            match gst.decode_into(packet, width, height, bt709, recycle) {
+                                Ok(Some(planes)) => {
+                                    self.awaiting_keyframe = false;
+                                    self.active_stream = Some(stream_sig);
+                                    return Ok(Some(planes));
+                                }
+                                Ok(None) => {
+                                    if is_keyframe {
+                                        self.active_stream = Some(stream_sig);
+                                    }
+                                    return Ok(None);
+                                }
+                                Err(err) => {
+                                    tracing::warn!("Linux GStreamer H.264 HW decode error ({err}); falling back to OpenH264");
+                                    self.gst_h264 = None;
+                                    self.gst_h264_failed = true;
+                                    self.h264_hw_degrade_reason = Some(err);
+                                }
+                            }
+                        }
+                        None
+                    } else {
+                        recycle
+                    }
+                };
+                #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
                 let mut recycle_slot = recycle;
 
                 if self.h264.is_none() {
@@ -2870,6 +3320,87 @@ impl ScreenDecoder {
                             self.active_stream = Some(stream_sig);
                         }
                         return result;
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if !self.force_openh264 && hardware_decoding_allowed() && !self.vt_hevc_failed {
+                    if self.vt_hevc.is_none() {
+                        match videotoolbox::VtDecoder::new(VideoCodec::Hevc) {
+                            Ok(d) => {
+                                tracing::info!("HEVC decoder: {}", d.name());
+                                self.backend = d.name().to_string();
+                                self.vt_hevc = Some(d);
+                            }
+                            Err(err) => {
+                                self.vt_hevc_failed = true;
+                                self.hevc_degrade_reason = Some(err.clone());
+                                return Err(CodecError::CodecDegradeRequired(VideoCodec::Hevc, err));
+                            }
+                        }
+                    }
+                    if let Some(vt) = self.vt_hevc.as_mut() {
+                        match vt.decode_into(packet, width, height, bt709, recycle) {
+                            Ok(Some(planes)) => {
+                                self.awaiting_keyframe = false;
+                                self.active_stream = Some(stream_sig);
+                                return Ok(Some(planes));
+                            }
+                            Ok(None) => {
+                                if is_keyframe {
+                                    self.active_stream = Some(stream_sig);
+                                }
+                                return Ok(None);
+                            }
+                            Err(err) => {
+                                self.vt_hevc = None;
+                                self.vt_hevc_failed = true;
+                                self.hevc_degrade_reason = Some(err.clone());
+                                return Err(CodecError::CodecDegradeRequired(VideoCodec::Hevc, err));
+                            }
+                        }
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if !self.force_openh264 && hardware_decoding_allowed() && !self.gst_hevc_failed {
+                    let needs_reopen = self
+                        .gst_hevc
+                        .as_ref()
+                        .is_none_or(|d| !d.matches_dims(width, height));
+                    if needs_reopen {
+                        self.gst_hevc = None;
+                        match linux_hw::GstHwDecoder::open(VideoCodec::Hevc, width, height) {
+                            Ok(d) => {
+                                tracing::info!("HEVC decoder: {}", d.name());
+                                self.backend = d.name().to_string();
+                                self.gst_hevc = Some(d);
+                            }
+                            Err(err) => {
+                                self.gst_hevc_failed = true;
+                                self.hevc_degrade_reason = Some(err.clone());
+                                return Err(CodecError::CodecDegradeRequired(VideoCodec::Hevc, err));
+                            }
+                        }
+                    }
+                    if let Some(gst) = self.gst_hevc.as_mut() {
+                        match gst.decode_into(packet, width, height, bt709, recycle) {
+                            Ok(Some(planes)) => {
+                                self.awaiting_keyframe = false;
+                                self.active_stream = Some(stream_sig);
+                                return Ok(Some(planes));
+                            }
+                            Ok(None) => {
+                                if is_keyframe {
+                                    self.active_stream = Some(stream_sig);
+                                }
+                                return Ok(None);
+                            }
+                            Err(err) => {
+                                self.gst_hevc = None;
+                                self.gst_hevc_failed = true;
+                                self.hevc_degrade_reason = Some(err.clone());
+                                return Err(CodecError::CodecDegradeRequired(VideoCodec::Hevc, err));
+                            }
+                        }
                     }
                 }
                 let reason = self
@@ -2952,7 +3483,15 @@ impl ScreenDecoder {
                 || (vpl_allowed() && vpl::VplDecoder::hevc_available())
                 || mf_h264_dec::MfH264Decoder::hevc_available()
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            hardware_decoding_allowed() && videotoolbox::VtDecoder::hevc_available()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            hardware_decoding_allowed() && linux_hw::GstHwDecoder::hevc_available()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             false
         }

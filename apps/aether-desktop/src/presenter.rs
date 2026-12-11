@@ -202,9 +202,13 @@ impl LatestFrameSlot {
     }
 }
 
-/// Folder where files uploaded by a connected Viewer are saved: %USERPROFILE%\Downloads\AetherDesk.
+/// Folder where files uploaded by a connected Viewer are saved: %USERPROFILE%\Downloads\AetherDesk
+/// (or ~/Downloads/AetherDesk on macOS/Linux).
 fn received_files_dir() -> PathBuf {
-    if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+    if let Some(profile) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+    {
         if !profile.as_os_str().is_empty() && !is_windows_system_profile_path(&profile) {
             return profile.join("Downloads").join("AetherDesk");
         }
@@ -214,11 +218,7 @@ fn received_files_dir() -> PathBuf {
             return public_dir.join("Downloads").join("AetherDesk");
         }
     }
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("AetherDesk")
-        .join("Received")
+    crate::app_data_dir(false).join("Received")
 }
 
 /// Channel used to surface short host-side notices (e.g. received files) in the launcher UI.
@@ -3546,10 +3546,12 @@ pub async fn serve_authenticated_peer(
                     #[cfg(target_os = "windows")]
                     let enc_elapsed_us = enc_start.elapsed().as_micros() as u32;
                     #[cfg(not(target_os = "windows"))]
-                    let enc_elapsed_us = 0u32;
+                    let enc_start = Instant::now();
                     #[cfg(not(target_os = "windows"))]
                     let encoded =
                         encoder.encode_bgra(desktop.width, desktop.height, &desktop.bgra_bytes)?;
+                    #[cfg(not(target_os = "windows"))]
+                    let enc_elapsed_us = enc_start.elapsed().as_micros() as u32;
                     if let Some(reject_reason) = encoder.take_yuv444_rejection() {
                         shared_cfg.lock().yuv444 = false;
                         *hw_yuv444_enc.lock() = (false, reject_reason.clone());

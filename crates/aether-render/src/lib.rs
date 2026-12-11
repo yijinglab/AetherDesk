@@ -2745,6 +2745,9 @@ struct ViewportApp {
     modifiers: ModifiersState,
     /// Pointer-lock game mode toggled by `Ctrl+Alt+Shift+Z`.
     relative_mouse: bool,
+    /// On macOS, maps `Command (Super) <-> Control` when controlling Windows/Linux hosts (`Ctrl+Alt+M` toggles).
+    #[cfg(not(target_os = "windows"))]
+    mac_swap_cmd_ctrl: bool,
     /// Set once the user confirms disconnect so a follow-up close exits immediately.
     disconnecting: bool,
     /// Tracks recent empty-titlebar click `(time, client_pos, window_outer_pos)` for double-click maximize.
@@ -4636,6 +4639,16 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             }
                             return;
                         }
+                        #[cfg(target_os = "macos")]
+                        PhysicalKey::Code(KeyCode::KeyM) => {
+                            self.release_forwarded_input();
+                            self.mac_swap_cmd_ctrl = !self.mac_swap_cmd_ctrl;
+                            tracing::info!(
+                                "macOS Command <-> Control swap {}",
+                                if self.mac_swap_cmd_ctrl { "ENABLED" } else { "DISABLED" }
+                            );
+                            return;
+                        }
                         _ => {}
                     }
                 }
@@ -4656,10 +4669,10 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     // WH_KEYBOARD_LL hook thread; skip duplicate winit event.
                     return;
                 }
-                #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-                {
+                #[cfg(target_os = "windows")]
+                let resolved_sc: Option<(u16, bool)> = {
                     use winit::platform::scancode::PhysicalKeyExtScancode;
-                    if let Some(raw_sc) = event.physical_key.to_scancode() {
+                    event.physical_key.to_scancode().map(|raw_sc| {
                         let force_ext = matches!(
                             event.physical_key,
                             PhysicalKey::Code(
@@ -4683,27 +4696,33 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             )
                         );
                         let extended = force_ext || (raw_sc & 0xE000) != 0 || raw_sc > 0x7F;
-                        let scan_code = (raw_sc & 0xFF) as u16;
-                        let pressed = event.state == ElementState::Pressed;
-                        let key = (scan_code, extended);
-                        let was_held = self.held_keys.contains(&key);
-                        if pressed {
-                            if !was_held {
-                                self.held_keys.push(key);
-                            }
-                        } else if was_held {
-                            self.held_keys.retain(|&k| k != key);
-                        } else {
-                            // Release of a key whose press never reached the Host
-                            // (e.g. already released on focus loss): nothing to undo.
-                            return;
+                        ((raw_sc & 0xFF) as u16, extended)
+                    })
+                };
+                #[cfg(not(target_os = "windows"))]
+                let resolved_sc: Option<(u16, bool)> =
+                    physical_key_to_ps2_set1(event.physical_key, self.mac_swap_cmd_ctrl);
+
+                if let Some((scan_code, extended)) = resolved_sc {
+                    let pressed = event.state == ElementState::Pressed;
+                    let key = (scan_code, extended);
+                    let was_held = self.held_keys.contains(&key);
+                    if pressed {
+                        if !was_held {
+                            self.held_keys.push(key);
                         }
-                        let _ = self.input_tx.send(InputEvent::KeyScanCode {
-                            scan_code,
-                            extended,
-                            pressed,
-                        });
+                    } else if was_held {
+                        self.held_keys.retain(|&k| k != key);
+                    } else {
+                        // Release of a key whose press never reached the Host
+                        // (e.g. already released on focus loss): nothing to undo.
+                        return;
                     }
+                    let _ = self.input_tx.send(InputEvent::KeyScanCode {
+                        scan_code,
+                        extended,
+                        pressed,
+                    });
                 }
             }
             _ => {}
@@ -4822,6 +4841,24 @@ pub fn run_viewport_blocking(
         held_keys: Vec::new(),
         modifiers: ModifiersState::empty(),
         relative_mouse: false,
+        #[cfg(not(target_os = "windows"))]
+        mac_swap_cmd_ctrl: {
+            #[cfg(target_os = "macos")]
+            {
+                !matches!(
+                    std::env::var("AETHER_MAC_SWAP_CMD_CTRL")
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "0" | "false" | "no" | "off"
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        },
         disconnecting: false,
         last_titlebar_click: None,
         proxy: sinks.proxy,
@@ -5540,4 +5577,160 @@ mod win_ll_hook {
             }
         }
     }
+}
+
+/// Deterministic `winit::keyboard::PhysicalKey -> (PS/2 Set-1 scancode, extended)` translation
+/// for macOS and Linux (Wayland/Niri/X11) Viewers so remote Hosts receive exact IBM PC Set-1
+/// scan codes instead of platform-native Apple `kVK_*` or Linux XKB `evdev + 8` codes.
+#[cfg(not(target_os = "windows"))]
+fn physical_key_to_ps2_set1(key: PhysicalKey, mac_swap_cmd_ctrl: bool) -> Option<(u16, bool)> {
+    match key {
+        PhysicalKey::Code(code) => keycode_to_ps2_set1(code, mac_swap_cmd_ctrl),
+        PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Xkb(xkb)) => {
+            let evdev = xkb.checked_sub(8)?;
+            if (1..=88).contains(&evdev) {
+                Some((evdev as u16, false))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn keycode_to_ps2_set1(code: KeyCode, mac_swap_cmd_ctrl: bool) -> Option<(u16, bool)> {
+    let effective = if mac_swap_cmd_ctrl {
+        match code {
+            KeyCode::SuperLeft => KeyCode::ControlLeft,
+            KeyCode::SuperRight => KeyCode::ControlRight,
+            KeyCode::ControlLeft => KeyCode::SuperLeft,
+            KeyCode::ControlRight => KeyCode::SuperRight,
+            other => other,
+        }
+    } else {
+        code
+    };
+    let res = match effective {
+        KeyCode::Escape => (0x01, false),
+        KeyCode::Digit1 => (0x02, false),
+        KeyCode::Digit2 => (0x03, false),
+        KeyCode::Digit3 => (0x04, false),
+        KeyCode::Digit4 => (0x05, false),
+        KeyCode::Digit5 => (0x06, false),
+        KeyCode::Digit6 => (0x07, false),
+        KeyCode::Digit7 => (0x08, false),
+        KeyCode::Digit8 => (0x09, false),
+        KeyCode::Digit9 => (0x0A, false),
+        KeyCode::Digit0 => (0x0B, false),
+        KeyCode::Minus => (0x0C, false),
+        KeyCode::Equal => (0x0D, false),
+        KeyCode::Backspace => (0x0E, false),
+        KeyCode::Tab => (0x0F, false),
+        KeyCode::KeyQ => (0x10, false),
+        KeyCode::KeyW => (0x11, false),
+        KeyCode::KeyE => (0x12, false),
+        KeyCode::KeyR => (0x13, false),
+        KeyCode::KeyT => (0x14, false),
+        KeyCode::KeyY => (0x15, false),
+        KeyCode::KeyU => (0x16, false),
+        KeyCode::KeyI => (0x17, false),
+        KeyCode::KeyO => (0x18, false),
+        KeyCode::KeyP => (0x19, false),
+        KeyCode::BracketLeft => (0x1A, false),
+        KeyCode::BracketRight => (0x1B, false),
+        KeyCode::Enter => (0x1C, false),
+        KeyCode::ControlLeft => (0x1D, false),
+        KeyCode::KeyA => (0x1E, false),
+        KeyCode::KeyS => (0x1F, false),
+        KeyCode::KeyD => (0x20, false),
+        KeyCode::KeyF => (0x21, false),
+        KeyCode::KeyG => (0x22, false),
+        KeyCode::KeyH => (0x23, false),
+        KeyCode::KeyJ => (0x24, false),
+        KeyCode::KeyK => (0x25, false),
+        KeyCode::KeyL => (0x26, false),
+        KeyCode::Semicolon => (0x27, false),
+        KeyCode::Quote => (0x28, false),
+        KeyCode::Backquote => (0x29, false),
+        KeyCode::ShiftLeft => (0x2A, false),
+        KeyCode::Backslash => (0x2B, false),
+        KeyCode::KeyZ => (0x2C, false),
+        KeyCode::KeyX => (0x2D, false),
+        KeyCode::KeyC => (0x2E, false),
+        KeyCode::KeyV => (0x2F, false),
+        KeyCode::KeyB => (0x30, false),
+        KeyCode::KeyN => (0x31, false),
+        KeyCode::KeyM => (0x32, false),
+        KeyCode::Comma => (0x33, false),
+        KeyCode::Period => (0x34, false),
+        KeyCode::Slash => (0x35, false),
+        KeyCode::ShiftRight => (0x36, false),
+        KeyCode::NumpadMultiply => (0x37, false),
+        KeyCode::AltLeft => (0x38, false),
+        KeyCode::Space => (0x39, false),
+        KeyCode::CapsLock => (0x3A, false),
+        KeyCode::F1 => (0x3B, false),
+        KeyCode::F2 => (0x3C, false),
+        KeyCode::F3 => (0x3D, false),
+        KeyCode::F4 => (0x3E, false),
+        KeyCode::F5 => (0x3F, false),
+        KeyCode::F6 => (0x40, false),
+        KeyCode::F7 => (0x41, false),
+        KeyCode::F8 => (0x42, false),
+        KeyCode::F9 => (0x43, false),
+        KeyCode::F10 => (0x44, false),
+        KeyCode::NumLock => (0x45, true),
+        KeyCode::ScrollLock => (0x46, false),
+        KeyCode::Numpad7 => (0x47, false),
+        KeyCode::Numpad8 => (0x48, false),
+        KeyCode::Numpad9 => (0x49, false),
+        KeyCode::NumpadSubtract => (0x4A, false),
+        KeyCode::Numpad4 => (0x4B, false),
+        KeyCode::Numpad5 => (0x4C, false),
+        KeyCode::Numpad6 => (0x4D, false),
+        KeyCode::NumpadAdd => (0x4E, false),
+        KeyCode::Numpad1 => (0x4F, false),
+        KeyCode::Numpad2 => (0x50, false),
+        KeyCode::Numpad3 => (0x51, false),
+        KeyCode::Numpad0 => (0x52, false),
+        KeyCode::NumpadDecimal => (0x53, false),
+        KeyCode::IntlBackslash => (0x56, false),
+        KeyCode::F11 => (0x57, false),
+        KeyCode::F12 => (0x58, false),
+        KeyCode::NumpadEqual => (0x59, false),
+        KeyCode::F13 => (0x64, false),
+        KeyCode::F14 => (0x65, false),
+        KeyCode::F15 => (0x66, false),
+        KeyCode::F16 => (0x67, false),
+        KeyCode::F17 => (0x68, false),
+        KeyCode::F18 => (0x69, false),
+        KeyCode::F19 => (0x6A, false),
+        KeyCode::F20 => (0x6B, false),
+        KeyCode::F21 => (0x6C, false),
+        KeyCode::F22 => (0x6D, false),
+        KeyCode::F23 => (0x6E, false),
+        KeyCode::F24 => (0x76, false),
+        KeyCode::NumpadEnter => (0x1C, true),
+        KeyCode::ControlRight => (0x1D, true),
+        KeyCode::NumpadDivide => (0x35, true),
+        KeyCode::PrintScreen => (0x37, true),
+        KeyCode::AltRight => (0x38, true),
+        KeyCode::Pause => (0x45, false),
+        KeyCode::Home => (0x47, true),
+        KeyCode::ArrowUp => (0x48, true),
+        KeyCode::PageUp => (0x49, true),
+        KeyCode::ArrowLeft => (0x4B, true),
+        KeyCode::ArrowRight => (0x4D, true),
+        KeyCode::End => (0x4F, true),
+        KeyCode::ArrowDown => (0x50, true),
+        KeyCode::PageDown => (0x51, true),
+        KeyCode::Insert => (0x52, true),
+        KeyCode::Delete => (0x53, true),
+        KeyCode::SuperLeft => (0x5B, true),
+        KeyCode::SuperRight => (0x5C, true),
+        KeyCode::ContextMenu => (0x5D, true),
+        _ => return None,
+    };
+    Some(res)
 }

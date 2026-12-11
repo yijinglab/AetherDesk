@@ -7,6 +7,10 @@ mod cursor_vis;
 
 #[cfg(target_os = "windows")]
 mod win_dxgi;
+#[cfg(target_os = "macos")]
+mod mac_capture;
+#[cfg(target_os = "linux")]
+mod linux_capture;
 
 #[cfg(target_os = "windows")]
 pub use win_dxgi::GpuDesktopTexture;
@@ -65,7 +69,11 @@ pub struct CaptureTick {
 pub struct DesktopCapturer {
     #[cfg(target_os = "windows")]
     inner: win_dxgi::DxgiCapturer,
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    inner: mac_capture::MacCapturer,
+    #[cfg(target_os = "linux")]
+    inner: linux_capture::LinuxCapturer,
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     synthetic_dims: (u32, u32),
 }
 
@@ -76,7 +84,17 @@ impl DesktopCapturer {
             let inner = win_dxgi::DxgiCapturer::new(monitor_index)?;
             Ok(Self { inner })
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            let inner = mac_capture::MacCapturer::open_monitor(monitor_index)?;
+            Ok(Self { inner })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let inner = linux_capture::LinuxCapturer::open_monitor(monitor_index)?;
+            Ok(Self { inner })
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let _ = monitor_index;
             Ok(Self {
@@ -86,11 +104,11 @@ impl DesktopCapturer {
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         {
             self.inner.dimensions()
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             self.synthetic_dims
         }
@@ -104,7 +122,17 @@ impl DesktopCapturer {
             let inner = win_dxgi::DxgiCapturer::open_device(device_name)?;
             Ok(Self { inner })
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            let inner = mac_capture::MacCapturer::open_device(device_name)?;
+            Ok(Self { inner })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let inner = linux_capture::LinuxCapturer::open_device(device_name)?;
+            Ok(Self { inner })
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let _ = device_name;
             Self::open_monitor(0)
@@ -113,44 +141,44 @@ impl DesktopCapturer {
 
     /// GDI name of the output currently being captured, if known.
     pub fn device_name(&self) -> Option<&str> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         {
             self.inner.device_name()
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             None
         }
     }
 
     pub fn monitor_index(&self) -> u32 {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         {
             self.inner.monitor_index()
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             0
         }
     }
 
     pub fn desktop_rect(&self) -> (i32, i32, i32, i32) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         {
             self.inner.desktop_rect()
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             (0, 0, self.synthetic_dims.0 as i32, self.synthetic_dims.1 as i32)
         }
     }
 
     pub fn reacquire_generation(&self) -> u64 {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         {
             self.inner.reacquire_generation()
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             0
         }
@@ -173,7 +201,15 @@ impl DesktopCapturer {
         {
             win_dxgi::enumerate_physical_monitor_count()
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            mac_capture::monitor_count()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_capture::monitor_count()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             1
         }
@@ -184,7 +220,15 @@ impl DesktopCapturer {
         {
             win_dxgi::enumerate_monitor_count().max(1)
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            mac_capture::monitor_count()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_capture::monitor_count()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             1
         }
@@ -196,7 +240,15 @@ impl DesktopCapturer {
         {
             win_dxgi::find_monitor_index_by_device_name(device_name)
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            mac_capture::find_monitor_index_by_name(device_name)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_capture::find_monitor_index_by_name(device_name)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let _ = device_name;
             None
@@ -218,18 +270,26 @@ impl DesktopCapturer {
             }
             win_dxgi::primary_output_dimensions().unwrap_or((1920, 1080))
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            mac_capture::primary_dimensions()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_capture::primary_dimensions()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             (1920, 1080)
         }
     }
 
     pub fn poll_next(&mut self, timeout_ms: u32) -> anyhow::Result<CaptureTick> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         {
             self.inner.poll_next(timeout_ms)
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms.min(16))));
             Ok(CaptureTick {
@@ -240,11 +300,11 @@ impl DesktopCapturer {
     }
 
     pub fn switch_monitor(&mut self, monitor_index: u32) -> anyhow::Result<()> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         {
             self.inner.switch_monitor_in_place(monitor_index)?;
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let _ = monitor_index;
         }
@@ -254,11 +314,11 @@ impl DesktopCapturer {
     /// Switches DXGI capture directly to `device_name` (`\.\DISPLAYn`) and pins future
     /// re-acquires by name so third-party virtual display hot-plugs never shift our target screen.
     pub fn switch_device(&mut self, device_name: &str) -> anyhow::Result<()> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         {
             self.inner.switch_device_in_place(device_name)?;
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let _ = device_name;
         }

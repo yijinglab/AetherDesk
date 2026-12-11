@@ -22,7 +22,6 @@ aether-input = { path = "../../crates/aether-input" }
 aether-audio = { path = "../../crates/aether-audio" }
 aether-viewer = { path = "../../crates/aether-viewer" }
 hex.workspace = true
-arboard.workspace = true
 slint.workspace = true
 axum.workspace = true
 tokio.workspace = true
@@ -34,7 +33,21 @@ reqwest.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+arboard.workspace = true
 windows.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+arboard.workspace = true
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.4", default-features = false, features = ["image-data", "wayland-data-control"] }
+libc.workspace = true
+
+[target.'cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))'.dependencies]
+arboard.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true

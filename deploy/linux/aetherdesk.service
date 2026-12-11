@@ -1,0 +1,12 @@
+[Unit]
+Description=AetherDesk Remote Desktop Host
+After=graphical-session.target pipewire.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/aether-desktop
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

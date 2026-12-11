@@ -983,16 +983,288 @@ mod win_impl {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub fn platform_service_ui_strings() -> (bool, String, String, String) {
+    (
+        win_impl::is_service_installed(),
+        String::new(),
+        "安装 Windows 服务后可在锁屏界面与 UAC 弹窗下保持完整键鼠控制。".to_string(),
+        String::new(),
+    )
+}
+
 #[cfg(not(target_os = "windows"))]
 mod win_impl {
-    use std::path::Path;
-    pub fn spawn_system_tray(_on_show: impl Fn() + Send + Sync + 'static, _on_quit: impl Fn() + Send + Sync + 'static) {}
-    pub fn install_and_start_service() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
-    pub fn ensure_service_updated_and_running() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
-    pub fn uninstall_service() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
-    pub fn is_service_installed() -> bool { false }
-    pub fn is_service_running() -> bool { false }
-    pub fn is_gui_instance_running() -> bool { false }
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    static LISTENER_STOP: AtomicBool = AtomicBool::new(false);
+
+    fn single_instance_sock_path() -> PathBuf {
+        crate::app_data_dir(false).join("gui_instance.sock")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn launch_agent_plist_path() -> Option<PathBuf> {
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| {
+                PathBuf::from(h)
+                    .join("Library")
+                    .join("LaunchAgents")
+                    .join("com.yijinglab.aetherdesk.plist")
+            })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn systemd_user_unit_path() -> Option<PathBuf> {
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| {
+                PathBuf::from(h)
+                    .join(".config")
+                    .join("systemd")
+                    .join("user")
+                    .join("aetherdesk.service")
+            })
+    }
+
+    pub fn platform_service_ui_strings() -> (bool, String, String, String) {
+        #[cfg(target_os = "macos")]
+        {
+            let screen_ok = aether_input::is_macos_screen_recording_trusted(false);
+            let ax_ok = aether_input::is_macos_accessibility_trusted(false);
+            let agent_ok = launch_agent_plist_path().is_some_and(|p| p.exists());
+            let ready = screen_ok && ax_ok;
+            let badge = if ready && agent_ok {
+                "权限+自启就绪".to_string()
+            } else if ready {
+                "权限已就绪".to_string()
+            } else if !screen_ok && !ax_ok {
+                "需屏幕录制+辅助功能".to_string()
+            } else if !screen_ok {
+                "需屏幕录制权限".to_string()
+            } else {
+                "需辅助功能权限".to_string()
+            };
+            let desc = "macOS 作为被控端需授权「屏幕录制」与「辅助功能」权限（主控端无需额外权限）；点击下方可引导授权并配置登录自启。".to_string();
+            let action = if ready && agent_ok {
+                "移除 macOS 登录自启".to_string()
+            } else if ready {
+                "启用 macOS 登录自启".to_string()
+            } else {
+                "授权 macOS 远控权限并开启自启".to_string()
+            };
+            return (ready && agent_ok, badge, desc, action);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (input_ok, input_label) = aether_input::check_linux_input_readiness();
+            let unit_ok = systemd_user_unit_path().is_some_and(|p| p.exists());
+            let badge = if unit_ok && input_ok {
+                format!("{input_label} · 自启")
+            } else {
+                input_label
+            };
+            let desc = "配置 /dev/uinput 权限规则与 systemd 用户服务后，可在 Ubuntu 及 Arch Linux (Wayland + Niri) 下实现免弹窗无人值守远控。".to_string();
+            let action = if unit_ok && input_ok {
+                "卸载 systemd 用户服务".to_string()
+            } else {
+                "一键配置 uinput 权限与后台服务".to_string()
+            };
+            return (unit_ok && input_ok, badge, desc, action);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            (false, "未配置".into(), "当前平台运行在前台模式。".into(), "配置后台服务".into())
+        }
+    }
+
+    pub fn spawn_system_tray(
+        on_show: impl Fn() + Send + Sync + 'static,
+        _on_quit: impl Fn() + Send + Sync + 'static,
+    ) {
+        LISTENER_STOP.store(false, Ordering::Release);
+        let sock_path = single_instance_sock_path();
+        if let Some(parent) = sock_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::remove_file(&sock_path);
+        let Ok(listener) = UnixListener::bind(&sock_path) else {
+            return;
+        };
+        let _ = listener.set_nonblocking(true);
+        std::thread::Builder::new()
+            .name("aether-single-instance".into())
+            .spawn(move || {
+                while !LISTENER_STOP.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut buf = [0u8; 32];
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+                            if let Ok(n) = stream.read(&mut buf) {
+                                if buf[..n].starts_with(b"SHOW") {
+                                    on_show();
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(120));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = std::fs::remove_file(&sock_path);
+            })
+            .ok();
+    }
+
+    pub fn install_and_start_service() -> anyhow::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = aether_input::is_macos_screen_recording_trusted(true);
+            let _ = aether_input::is_macos_accessibility_trusted(true);
+            let exe = std::env::current_exe()?;
+            if let Some(plist_path) = launch_agent_plist_path() {
+                if let Some(parent) = plist_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let plist = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.yijinglab.aetherdesk</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+"#,
+                    exe.display()
+                );
+                std::fs::write(&plist_path, plist)?;
+            }
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let exe = std::env::current_exe()?;
+            if let Some(unit_path) = systemd_user_unit_path() {
+                if let Some(parent) = unit_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let unit = format!(
+                    "[Unit]\nDescription=AetherDesk Remote Desktop Host\nAfter=graphical-session.target pipewire.service\n\n[Service]\nType=simple\nExecStart={}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
+                    exe.display()
+                );
+                std::fs::write(&unit_path, unit)?;
+                let _ = Command::new("systemctl")
+                    .args(["--user", "daemon-reload"])
+                    .status();
+                let _ = Command::new("systemctl")
+                    .args(["--user", "enable", "aetherdesk.service"])
+                    .status();
+            }
+            if std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/uinput")
+                .is_err()
+            {
+                let user = std::env::var("USER").unwrap_or_default();
+                let script = concat!(
+                    "printf 'KERNEL==\"uinput\", SUBSYSTEM==\"misc\", MODE=\"0660\", GROUP=\"input\", OPTIONS+=\"static_node=uinput\"\\n' > /etc/udev/rules.d/99-aetherdesk-uinput.rules",
+                    " && groupadd -f input",
+                    " && ([ -z \"$1\" ] || usermod -aG input \"$1\")",
+                    " && (modprobe uinput || true)",
+                    " && udevadm control --reload-rules",
+                    " && udevadm trigger /dev/uinput || true",
+                    " && ([ -e /dev/uinput ] && chgrp input /dev/uinput && chmod 0660 /dev/uinput || true)"
+                );
+                let st = Command::new("pkexec")
+                    .args(["sh", "-c", script, "_", &user])
+                    .status();
+                if !st.is_ok_and(|s| s.success()) {
+                    anyhow::bail!(
+                        "未能通过 pkexec 写入 /etc/udev/rules.d/99-aetherdesk-uinput.rules（请手动执行 sudo install-linux.sh）"
+                    );
+                }
+            }
+            return Ok(());
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            anyhow::bail!("unsupported platform")
+        }
+    }
+
+    pub fn ensure_service_updated_and_running() -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    pub fn uninstall_service() -> anyhow::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(plist_path) = launch_agent_plist_path() {
+                let _ = std::fs::remove_file(plist_path);
+            }
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = Command::new("systemctl")
+                .args(["--user", "disable", "--now", "aetherdesk.service"])
+                .status();
+            if let Some(unit_path) = systemd_user_unit_path() {
+                let _ = std::fs::remove_file(unit_path);
+            }
+            let _ = Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .status();
+            return Ok(());
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            anyhow::bail!("unsupported platform")
+        }
+    }
+
+    pub fn is_service_installed() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let screen_ok = aether_input::is_macos_screen_recording_trusted(false);
+            let ax_ok = aether_input::is_macos_accessibility_trusted(false);
+            let agent_ok = launch_agent_plist_path().is_some_and(|p| p.exists());
+            screen_ok && ax_ok && agent_ok
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (input_ok, _) = aether_input::check_linux_input_readiness();
+            let unit_ok = systemd_user_unit_path().is_some_and(|p| p.exists());
+            input_ok && unit_ok
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
+    pub fn is_service_running() -> bool {
+        false
+    }
+    pub fn is_gui_instance_running() -> bool {
+        UnixStream::connect(single_instance_sock_path()).is_ok()
+    }
     pub fn prompt_console_manual_approval(
         _caller_code_pretty: &str,
         _auth_method_zh: &str,
@@ -1002,13 +1274,27 @@ mod win_impl {
     }
     pub fn ensure_shared_programdata_acl(_dir: &Path) {}
     pub fn ensure_software_sas_policy() {}
-    pub fn run_windows_service_dispatcher() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
-    pub fn notify_existing_instance_to_show() -> bool { false }
-    pub fn shutdown_system_tray() {}
+    pub fn run_windows_service_dispatcher() -> anyhow::Result<()> {
+        anyhow::bail!("Windows only")
+    }
+    pub fn notify_existing_instance_to_show() -> bool {
+        if let Ok(mut stream) = UnixStream::connect(single_instance_sock_path()) {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+            return stream.write_all(b"SHOW\n").is_ok();
+        }
+        false
+    }
+    pub fn shutdown_system_tray() {
+        LISTENER_STOP.store(true, Ordering::Release);
+        let _ = std::fs::remove_file(single_instance_sock_path());
+    }
     pub fn wait_for_previous_tray_exit(_max_wait: std::time::Duration) {}
     pub fn stop_service_if_running() {}
     pub fn bring_main_window_to_front() {}
 }
+
+#[cfg(not(target_os = "windows"))]
+pub use win_impl::platform_service_ui_strings;
 
 pub use win_impl::{
     bring_main_window_to_front, ensure_service_updated_and_running, ensure_shared_programdata_acl,

@@ -1,0 +1,698 @@
+//! Linux hardware video decode & low-latency encode via runtime-`dlopen`ed GStreamer 1.0
+//! (`libgstreamer-1.0.so.0` + `libgstapp-1.0.so.0`), driving Intel/AMD VAAPI (`vah265*` /
+//! `vaapih265*` / `vah264*` / `vaapih264*`) and NVIDIA NVDEC/NVENC (`nvh265*` / `nvh264*`)
+//! across Ubuntu 22.04/24.04 and Arch Linux (Wayland + Niri) with zero compile-time C headers
+//! and zero SONAME breakage.
+
+#![allow(non_camel_case_types, dead_code)]
+
+use crate::{ChromaMode, DecodedYuvPlanes, VideoCodec};
+use std::ffi::{c_char, c_int, c_uint, c_void, CString};
+use std::path::Path;
+use std::ptr;
+use std::sync::OnceLock;
+
+const GST_STATE_NULL: c_int = 1;
+const GST_STATE_PLAYING: c_int = 4;
+const GST_BUFFER_FLAG_DELTA_UNIT: c_uint = 1 << 13; // GST_BUFFER_FLAG_DELTA_UNIT (8192)
+const GST_EVENT_CUSTOM_DOWNSTREAM: c_int = (290 << 8) | 1 | 2; // downstream + serialized
+
+type GstInitCheckFn =
+    unsafe extern "C" fn(argc: *mut c_int, argv: *mut *mut *mut c_char, err: *mut *mut c_void) -> c_int;
+type GstParseLaunchFn =
+    unsafe extern "C" fn(pipeline_desc: *const c_char, err: *mut *mut c_void) -> *mut c_void;
+type GstElementFactoryFindFn = unsafe extern "C" fn(name: *const c_char) -> *mut c_void;
+type GstBinGetByNameFn =
+    unsafe extern "C" fn(bin: *mut c_void, name: *const c_char) -> *mut c_void;
+type GstElementSetStateFn = unsafe extern "C" fn(element: *mut c_void, state: c_int) -> c_int;
+type GstElementGetStateFn = unsafe extern "C" fn(
+    element: *mut c_void,
+    state: *mut c_int,
+    pending: *mut c_int,
+    timeout: u64,
+) -> c_int;
+type GstElementSendEventFn = unsafe extern "C" fn(element: *mut c_void, event: *mut c_void) -> c_int;
+type GstStructureNewEmptyFn = unsafe extern "C" fn(name: *const c_char) -> *mut c_void;
+type GstEventNewCustomFn = unsafe extern "C" fn(ev_type: c_int, structure: *mut c_void) -> *mut c_void;
+type GstBufferNewAllocateFn =
+    unsafe extern "C" fn(allocator: *mut c_void, size: usize, params: *mut c_void) -> *mut c_void;
+type GstBufferFillFn = unsafe extern "C" fn(
+    buffer: *mut c_void,
+    offset: usize,
+    src: *const c_void,
+    size: usize,
+) -> usize;
+type GstBufferGetSizeFn = unsafe extern "C" fn(buffer: *mut c_void) -> usize;
+type GstBufferExtractFn = unsafe extern "C" fn(
+    buffer: *mut c_void,
+    offset: usize,
+    dest: *mut c_void,
+    size: usize,
+) -> usize;
+type GstSampleGetBufferFn = unsafe extern "C" fn(sample: *mut c_void) -> *mut c_void;
+type GstAppSrcPushBufferFn =
+    unsafe extern "C" fn(appsrc: *mut c_void, buffer: *mut c_void) -> c_int;
+type GstAppSinkTryPullSampleFn =
+    unsafe extern "C" fn(appsink: *mut c_void, timeout_ns: u64) -> *mut c_void;
+type GstObjectUnrefFn = unsafe extern "C" fn(obj: *mut c_void);
+type GstMiniObjectUnrefFn = unsafe extern "C" fn(mini_obj: *mut c_void);
+type GErrorFreeFn = unsafe extern "C" fn(err: *mut c_void);
+
+struct GstApi {
+    _gst_lib: *mut c_void,
+    _app_lib: *mut c_void,
+    gst_init_check: GstInitCheckFn,
+    gst_parse_launch: GstParseLaunchFn,
+    gst_element_factory_find: GstElementFactoryFindFn,
+    gst_bin_get_by_name: GstBinGetByNameFn,
+    gst_element_set_state: GstElementSetStateFn,
+    gst_element_get_state: GstElementGetStateFn,
+    gst_element_send_event: GstElementSendEventFn,
+    gst_structure_new_empty: GstStructureNewEmptyFn,
+    gst_event_new_custom: GstEventNewCustomFn,
+    gst_buffer_new_allocate: GstBufferNewAllocateFn,
+    gst_buffer_fill: GstBufferFillFn,
+    gst_buffer_get_size: GstBufferGetSizeFn,
+    gst_buffer_extract: GstBufferExtractFn,
+    gst_sample_get_buffer: GstSampleGetBufferFn,
+    gst_app_src_push_buffer: GstAppSrcPushBufferFn,
+    gst_app_sink_try_pull_sample: GstAppSinkTryPullSampleFn,
+    gst_object_unref: GstObjectUnrefFn,
+    gst_mini_object_unref: GstMiniObjectUnrefFn,
+    g_error_free: Option<GErrorFreeFn>,
+}
+
+unsafe impl Send for GstApi {}
+unsafe impl Sync for GstApi {}
+
+impl GstApi {
+    fn load() -> Option<&'static Self> {
+        static API: OnceLock<Option<GstApi>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let gst_lib = libc::dlopen(
+                b"libgstreamer-1.0.so.0\0".as_ptr() as *const c_char,
+                libc::RTLD_NOW | libc::RTLD_GLOBAL,
+            );
+            if gst_lib.is_null() {
+                return None;
+            }
+            let app_lib = libc::dlopen(
+                b"libgstapp-1.0.so.0\0".as_ptr() as *const c_char,
+                libc::RTLD_NOW | libc::RTLD_LOCAL,
+            );
+            if app_lib.is_null() {
+                return None;
+            }
+
+            macro_rules! sym {
+                ($lib:expr, $name:literal, $ty:ty) => {{
+                    let p = libc::dlsym($lib, concat!($name, "\0").as_ptr() as *const c_char);
+                    if p.is_null() {
+                        return None;
+                    }
+                    std::mem::transmute::<*mut c_void, $ty>(p)
+                }};
+            }
+
+            let gst_init_check = sym!(gst_lib, "gst_init_check", GstInitCheckFn);
+            let mut err: *mut c_void = ptr::null_mut();
+            let ok = gst_init_check(ptr::null_mut(), ptr::null_mut(), &mut err);
+            let g_error_free_ptr =
+                libc::dlsym(gst_lib, b"g_error_free\0".as_ptr() as *const c_char);
+            let g_error_free = if g_error_free_ptr.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, GErrorFreeFn>(g_error_free_ptr))
+            };
+            if !err.is_null() {
+                if let Some(free_fn) = g_error_free {
+                    free_fn(err);
+                }
+            }
+            if ok == 0 {
+                return None;
+            }
+
+            Some(GstApi {
+                _gst_lib: gst_lib,
+                _app_lib: app_lib,
+                gst_init_check,
+                gst_parse_launch: sym!(gst_lib, "gst_parse_launch", GstParseLaunchFn),
+                gst_element_factory_find: sym!(
+                    gst_lib,
+                    "gst_element_factory_find",
+                    GstElementFactoryFindFn
+                ),
+                gst_bin_get_by_name: sym!(gst_lib, "gst_bin_get_by_name", GstBinGetByNameFn),
+                gst_element_set_state: sym!(gst_lib, "gst_element_set_state", GstElementSetStateFn),
+                gst_element_get_state: sym!(gst_lib, "gst_element_get_state", GstElementGetStateFn),
+                gst_element_send_event: sym!(
+                    gst_lib,
+                    "gst_element_send_event",
+                    GstElementSendEventFn
+                ),
+                gst_structure_new_empty: sym!(
+                    gst_lib,
+                    "gst_structure_new_empty",
+                    GstStructureNewEmptyFn
+                ),
+                gst_event_new_custom: sym!(gst_lib, "gst_event_new_custom", GstEventNewCustomFn),
+                gst_buffer_new_allocate: sym!(
+                    gst_lib,
+                    "gst_buffer_new_allocate",
+                    GstBufferNewAllocateFn
+                ),
+                gst_buffer_fill: sym!(gst_lib, "gst_buffer_fill", GstBufferFillFn),
+                gst_buffer_get_size: sym!(gst_lib, "gst_buffer_get_size", GstBufferGetSizeFn),
+                gst_buffer_extract: sym!(gst_lib, "gst_buffer_extract", GstBufferExtractFn),
+                gst_sample_get_buffer: sym!(gst_lib, "gst_sample_get_buffer", GstSampleGetBufferFn),
+                gst_app_src_push_buffer: sym!(
+                    app_lib,
+                    "gst_app_src_push_buffer",
+                    GstAppSrcPushBufferFn
+                ),
+                gst_app_sink_try_pull_sample: sym!(
+                    app_lib,
+                    "gst_app_sink_try_pull_sample",
+                    GstAppSinkTryPullSampleFn
+                ),
+                gst_object_unref: sym!(gst_lib, "gst_object_unref", GstObjectUnrefFn),
+                gst_mini_object_unref: sym!(
+                    gst_lib,
+                    "gst_mini_object_unref",
+                    GstMiniObjectUnrefFn
+                ),
+                g_error_free,
+            })
+        })
+        .as_ref()
+    }
+
+    fn has_factory(&self, name: &str) -> bool {
+        let Ok(c_name) = CString::new(name) else {
+            return false;
+        };
+        unsafe {
+            let f = (self.gst_element_factory_find)(c_name.as_ptr());
+            if f.is_null() {
+                false
+            } else {
+                (self.gst_object_unref)(f);
+                true
+            }
+        }
+    }
+}
+
+fn has_dri_render_node() -> bool {
+    Path::new("/dev/dri/renderD128").exists() || Path::new("/dev/dri/renderD129").exists()
+}
+
+fn select_hw_decoder_element(api: &GstApi, codec: VideoCodec) -> Option<(&'static str, &'static str)> {
+    let candidates: &[(&'static str, &'static str)] = match codec {
+        VideoCodec::Hevc => &[
+            ("nvh265dec", "NVDEC GStreamer (HEVC)"),
+            ("vah265dec", "VAAPI Hardware (HEVC)"),
+            ("vaapih265dec", "VAAPI Hardware (HEVC)"),
+            ("v4l2slh265dec", "V4L2 Hardware (HEVC)"),
+        ],
+        VideoCodec::H264 => &[
+            ("nvh264dec", "NVDEC GStreamer (H.264)"),
+            ("vah264dec", "VAAPI Hardware (H.264)"),
+            ("vaapih264dec", "VAAPI Hardware (H.264)"),
+            ("v4l2slh264dec", "V4L2 Hardware (H.264)"),
+        ],
+    };
+    let dri_ok = has_dri_render_node();
+    for &(elem, label) in candidates {
+        if elem.starts_with("va") && !dri_ok {
+            continue;
+        }
+        if api.has_factory(elem) {
+            return Some((elem, label));
+        }
+    }
+    None
+}
+
+fn select_hw_encoder_element(
+    api: &GstApi,
+    codec: VideoCodec,
+    bitrate_kbps: u32,
+) -> Option<(String, &'static str)> {
+    let br = bitrate_kbps.clamp(500, 120_000);
+    let dri_ok = has_dri_render_node();
+    match codec {
+        VideoCodec::Hevc => {
+            if api.has_factory("nvh265enc") {
+                return Some((
+                    format!(
+                        "nvh265enc preset=low-latency-hq rc-mode=cbr bitrate={br} bframes=0 zerolatency=true gop-size=-1"
+                    ),
+                    "NVENC GStreamer (HEVC Low-Latency)",
+                ));
+            }
+            if dri_ok && api.has_factory("vah265lpenc") {
+                return Some((
+                    format!(
+                        "vah265lpenc target-usage=6 rate-control=cbr bitrate={br} b-frames=0 key-int-max=3600"
+                    ),
+                    "VAAPI Low-Power (HEVC)",
+                ));
+            }
+            if dri_ok && api.has_factory("vah265enc") {
+                return Some((
+                    format!(
+                        "vah265enc target-usage=6 rate-control=cbr bitrate={br} b-frames=0 key-int-max=3600"
+                    ),
+                    "VAAPI Hardware (HEVC)",
+                ));
+            }
+            if dri_ok && api.has_factory("vaapih265enc") {
+                return Some((
+                    format!(
+                        "vaapih265enc rate-control=cbr bitrate={br} max-bframes=0 keyframe-period=3600"
+                    ),
+                    "VAAPI Hardware (HEVC)",
+                ));
+            }
+        }
+        VideoCodec::H264 => {
+            if api.has_factory("nvh264enc") {
+                return Some((
+                    format!(
+                        "nvh264enc preset=low-latency-hq rc-mode=cbr bitrate={br} bframes=0 zerolatency=true gop-size=-1"
+                    ),
+                    "NVENC GStreamer (H.264 Low-Latency)",
+                ));
+            }
+            if dri_ok && api.has_factory("vah264lpenc") {
+                return Some((
+                    format!(
+                        "vah264lpenc target-usage=6 rate-control=cbr bitrate={br} b-frames=0 key-int-max=3600"
+                    ),
+                    "VAAPI Low-Power (H.264)",
+                ));
+            }
+            if dri_ok && api.has_factory("vah264enc") {
+                return Some((
+                    format!(
+                        "vah264enc target-usage=6 rate-control=cbr bitrate={br} b-frames=0 key-int-max=3600"
+                    ),
+                    "VAAPI Hardware (H.264)",
+                ));
+            }
+            if dri_ok && api.has_factory("vaapih264enc") {
+                return Some((
+                    format!(
+                        "vaapih264enc rate-control=cbr bitrate={br} max-bframes=0 keyframe-period=3600"
+                    ),
+                    "VAAPI Hardware (H.264)",
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn launch_pipeline(
+    api: &'static GstApi,
+    desc: &str,
+) -> Result<(*mut c_void, *mut c_void, *mut c_void), String> {
+    let c_desc = CString::new(desc).map_err(|_| "invalid GStreamer pipeline string".to_string())?;
+    unsafe {
+        let mut err: *mut c_void = ptr::null_mut();
+        let pipeline = (api.gst_parse_launch)(c_desc.as_ptr(), &mut err);
+        if !err.is_null() {
+            if let Some(free_fn) = api.g_error_free {
+                free_fn(err);
+            }
+        }
+        if pipeline.is_null() {
+            return Err(format!("gst_parse_launch failed for: {desc}"));
+        }
+        let src = (api.gst_bin_get_by_name)(pipeline, b"src\0".as_ptr() as *const c_char);
+        let sink = (api.gst_bin_get_by_name)(pipeline, b"sink\0".as_ptr() as *const c_char);
+        if src.is_null() || sink.is_null() {
+            if !src.is_null() {
+                (api.gst_object_unref)(src);
+            }
+            if !sink.is_null() {
+                (api.gst_object_unref)(sink);
+            }
+            (api.gst_object_unref)(pipeline);
+            return Err("failed to resolve GStreamer appsrc/appsink".into());
+        }
+        let rc = (api.gst_element_set_state)(pipeline, GST_STATE_PLAYING);
+        if rc == 0 {
+            (api.gst_object_unref)(src);
+            (api.gst_object_unref)(sink);
+            (api.gst_object_unref)(pipeline);
+            return Err(format!("GStreamer pipeline rejected PLAYING state ({desc})"));
+        }
+        let mut cur_st: c_int = 0;
+        let mut pend_st: c_int = 0;
+        let _ = (api.gst_element_get_state)(pipeline, &mut cur_st, &mut pend_st, 500_000_000);
+        Ok((pipeline, src, sink))
+    }
+}
+
+pub struct GstHwDecoder {
+    api: &'static GstApi,
+    codec: VideoCodec,
+    label: &'static str,
+    width: u32,
+    height: u32,
+    pipeline: *mut c_void,
+    appsrc: *mut c_void,
+    appsink: *mut c_void,
+    scratch: Vec<u8>,
+}
+
+unsafe impl Send for GstHwDecoder {}
+
+impl GstHwDecoder {
+    pub fn hevc_available() -> bool {
+        GstApi::load().is_some_and(|api| select_hw_decoder_element(api, VideoCodec::Hevc).is_some())
+    }
+
+    pub fn h264_available() -> bool {
+        GstApi::load().is_some_and(|api| select_hw_decoder_element(api, VideoCodec::H264).is_some())
+    }
+
+    pub fn open(codec: VideoCodec, width: u32, height: u32) -> Result<Self, String> {
+        let api = GstApi::load().ok_or_else(|| "libgstreamer-1.0.so.0 not installed".to_string())?;
+        let (dec_elem, label) = select_hw_decoder_element(api, codec).ok_or_else(|| {
+            format!(
+                "no Linux hardware {} GStreamer decoder (vah265dec/vaapih265dec/nvh265dec) found",
+                codec.label()
+            )
+        })?;
+        let (caps_in, parser) = match codec {
+            VideoCodec::Hevc => ("video/x-h265,stream-format=byte-stream,alignment=au", "h265parse"),
+            VideoCodec::H264 => ("video/x-h264,stream-format=byte-stream,alignment=au", "h264parse"),
+        };
+        let desc = format!(
+            "appsrc name=src is-live=true format=time caps={caps_in} ! {parser} ! {dec_elem} ! videoconvert ! video/x-raw,format=I420,width={width},height={height} ! appsink name=sink max-buffers=2 drop=true sync=false"
+        );
+        let (pipeline, appsrc, appsink) = launch_pipeline(api, &desc)?;
+        Ok(Self {
+            api,
+            codec,
+            label,
+            width,
+            height,
+            pipeline,
+            appsrc,
+            appsink,
+            scratch: Vec::new(),
+        })
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.label
+    }
+
+    pub fn matches_dims(&self, w: u32, h: u32) -> bool {
+        self.width == w && self.height == h
+    }
+
+    pub fn decode_into(
+        &mut self,
+        annexb: &[u8],
+        width: u32,
+        height: u32,
+        bt709: bool,
+        recycle: Option<DecodedYuvPlanes>,
+    ) -> Result<Option<DecodedYuvPlanes>, String> {
+        if width != self.width || height != self.height {
+            return Err(format!(
+                "resolution changed {}x{} -> {width}x{height}",
+                self.width, self.height
+            ));
+        }
+        unsafe {
+            let buf = (self.api.gst_buffer_new_allocate)(ptr::null_mut(), annexb.len(), ptr::null_mut());
+            if buf.is_null() {
+                return Err("gst_buffer_new_allocate failed".into());
+            }
+            (self.api.gst_buffer_fill)(buf, 0, annexb.as_ptr() as *const c_void, annexb.len());
+            let push_rc = (self.api.gst_app_src_push_buffer)(self.appsrc, buf);
+            if push_rc != 0 {
+                return Err(format!("gst_app_src_push_buffer failed (GstFlowReturn={push_rc})"));
+            }
+
+            // Wait up to 35ms for decoded frame from hardware pipeline.
+            let sample = (self.api.gst_app_sink_try_pull_sample)(self.appsink, 35_000_000);
+            if sample.is_null() {
+                return Ok(None);
+            }
+            let out_buf = (self.api.gst_sample_get_buffer)(sample);
+            if out_buf.is_null() {
+                (self.api.gst_mini_object_unref)(sample);
+                return Ok(None);
+            }
+            let size = (self.api.gst_buffer_get_size)(out_buf);
+            let w = width as usize;
+            let h = height as usize;
+            let y_tight = w * h;
+            let cw = w / 2;
+            let ch = h / 2;
+            let uv_tight = cw * ch;
+            if size < y_tight + uv_tight * 2 {
+                (self.api.gst_mini_object_unref)(sample);
+                return Ok(None);
+            }
+            self.scratch.resize(size, 0);
+            (self.api.gst_buffer_extract)(
+                out_buf,
+                0,
+                self.scratch.as_mut_ptr() as *mut c_void,
+                size,
+            );
+            (self.api.gst_mini_object_unref)(sample);
+
+            let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
+                width: 0,
+                height: 0,
+                chroma: ChromaMode::I420,
+                bt709,
+                y_plane: Vec::new(),
+                u_plane: Vec::new(),
+                v_plane: Vec::new(),
+            });
+            out.y_plane.resize(y_tight, 0);
+            out.u_plane.resize(uv_tight, 0);
+            out.v_plane.resize(uv_tight, 0);
+
+            if size == y_tight + uv_tight * 2 {
+                out.y_plane.copy_from_slice(&self.scratch[..y_tight]);
+                out.u_plane
+                    .copy_from_slice(&self.scratch[y_tight..y_tight + uv_tight]);
+                out.v_plane
+                    .copy_from_slice(&self.scratch[y_tight + uv_tight..y_tight + uv_tight * 2]);
+            } else {
+                // Standard GStreamer 4-byte aligned I420 row strides.
+                let ys = (w + 3) & !3;
+                let uvs = (cw + 3) & !3;
+                let y_block = ys * h;
+                let uv_block = uvs * ch;
+                if y_block + uv_block * 2 <= size {
+                    for r in 0..h {
+                        out.y_plane[r * w..(r + 1) * w]
+                            .copy_from_slice(&self.scratch[r * ys..r * ys + w]);
+                    }
+                    for r in 0..ch {
+                        let u_off = y_block + r * uvs;
+                        let v_off = y_block + uv_block + r * uvs;
+                        out.u_plane[r * cw..(r + 1) * cw]
+                            .copy_from_slice(&self.scratch[u_off..u_off + cw]);
+                        out.v_plane[r * cw..(r + 1) * cw]
+                            .copy_from_slice(&self.scratch[v_off..v_off + cw]);
+                    }
+                } else {
+                    out.y_plane.copy_from_slice(&self.scratch[..y_tight]);
+                    out.u_plane
+                        .copy_from_slice(&self.scratch[y_tight..y_tight + uv_tight]);
+                    out.v_plane
+                        .copy_from_slice(&self.scratch[y_tight + uv_tight..y_tight + uv_tight * 2]);
+                }
+            }
+            out.width = width;
+            out.height = height;
+            out.chroma = ChromaMode::I420;
+            out.bt709 = bt709;
+            Ok(Some(out))
+        }
+    }
+}
+
+impl Drop for GstHwDecoder {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.api.gst_element_set_state)(self.pipeline, GST_STATE_NULL);
+            (self.api.gst_object_unref)(self.appsrc);
+            (self.api.gst_object_unref)(self.appsink);
+            (self.api.gst_object_unref)(self.pipeline);
+        }
+    }
+}
+
+pub struct GstHwEncoder {
+    api: &'static GstApi,
+    codec: VideoCodec,
+    label: &'static str,
+    width: u32,
+    height: u32,
+    pipeline: *mut c_void,
+    appsrc: *mut c_void,
+    appsink: *mut c_void,
+}
+
+unsafe impl Send for GstHwEncoder {}
+
+impl GstHwEncoder {
+    pub fn open(
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        fps: u32,
+        codec: VideoCodec,
+    ) -> Result<Self, String> {
+        let api = GstApi::load().ok_or_else(|| "libgstreamer-1.0.so.0 not installed".to_string())?;
+        let (enc_stage, label) = select_hw_encoder_element(api, codec, bitrate_kbps)
+            .ok_or_else(|| format!("no Linux hardware {} GStreamer encoder found", codec.label()))?;
+        let (parser, out_caps) = match codec {
+            VideoCodec::Hevc => (
+                "h265parse config-interval=-1",
+                "video/x-h265,stream-format=byte-stream,alignment=au",
+            ),
+            VideoCodec::H264 => (
+                "h264parse config-interval=-1",
+                "video/x-h264,stream-format=byte-stream,alignment=au",
+            ),
+        };
+        let safe_fps = fps.clamp(15, 120);
+        let desc = format!(
+            "appsrc name=src is-live=true format=time caps=video/x-raw,format=NV12,width={width},height={height},framerate={safe_fps}/1 ! {enc_stage} ! {parser} ! {out_caps} ! appsink name=sink max-buffers=2 drop=false sync=false"
+        );
+        let (pipeline, appsrc, appsink) = launch_pipeline(api, &desc)?;
+        Ok(Self {
+            api,
+            codec,
+            label,
+            width,
+            height,
+            pipeline,
+            appsrc,
+            appsink,
+        })
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.label
+    }
+
+    pub fn encode_nv12(
+        &mut self,
+        nv12: &[u8],
+        force_keyframe: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        unsafe {
+            if force_keyframe {
+                let s = (self.api.gst_structure_new_empty)(
+                    b"GstForceKeyUnit\0".as_ptr() as *const c_char,
+                );
+                if !s.is_null() {
+                    let ev = (self.api.gst_event_new_custom)(GST_EVENT_CUSTOM_DOWNSTREAM, s);
+                    if !ev.is_null() {
+                        let _ = (self.api.gst_element_send_event)(self.appsrc, ev);
+                    }
+                }
+            }
+            let buf = (self.api.gst_buffer_new_allocate)(ptr::null_mut(), nv12.len(), ptr::null_mut());
+            if buf.is_null() {
+                return Err("gst_buffer_new_allocate failed".into());
+            }
+            (self.api.gst_buffer_fill)(buf, 0, nv12.as_ptr() as *const c_void, nv12.len());
+            let rc = (self.api.gst_app_src_push_buffer)(self.appsrc, buf);
+            if rc != 0 {
+                return Err(format!("gst_app_src_push_buffer failed ({rc})"));
+            }
+
+            let sample = (self.api.gst_app_sink_try_pull_sample)(self.appsink, 40_000_000);
+            if sample.is_null() {
+                return Ok(None);
+            }
+            let out_buf = (self.api.gst_sample_get_buffer)(sample);
+            if out_buf.is_null() {
+                (self.api.gst_mini_object_unref)(sample);
+                return Ok(None);
+            }
+            let size = (self.api.gst_buffer_get_size)(out_buf);
+            let mut packet = vec![0u8; size];
+            (self.api.gst_buffer_extract)(
+                out_buf,
+                0,
+                packet.as_mut_ptr() as *mut c_void,
+                size,
+            );
+            (self.api.gst_mini_object_unref)(sample);
+
+            let is_keyframe = detect_annexb_keyframe(&packet, self.codec) || force_keyframe;
+            Ok(Some((packet, is_keyframe)))
+        }
+    }
+}
+
+impl Drop for GstHwEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.api.gst_element_set_state)(self.pipeline, GST_STATE_NULL);
+            (self.api.gst_object_unref)(self.appsrc);
+            (self.api.gst_object_unref)(self.appsink);
+            (self.api.gst_object_unref)(self.pipeline);
+        }
+    }
+}
+
+fn detect_annexb_keyframe(bitstream: &[u8], codec: VideoCodec) -> bool {
+    let mut i = 0usize;
+    while i + 4 <= bitstream.len() {
+        let hdr_off = if bitstream[i] == 0 && bitstream[i + 1] == 0 && bitstream[i + 2] == 1 {
+            Some(i + 3)
+        } else if i + 5 <= bitstream.len()
+            && bitstream[i] == 0
+            && bitstream[i + 1] == 0
+            && bitstream[i + 2] == 0
+            && bitstream[i + 3] == 1
+        {
+            Some(i + 4)
+        } else {
+            None
+        };
+        if let Some(off) = hdr_off {
+            if off < bitstream.len() {
+                let b = bitstream[off];
+                match codec {
+                    VideoCodec::H264 => {
+                        let t = b & 0x1F;
+                        if t == 5 {
+                            return true;
+                        }
+                    }
+                    VideoCodec::Hevc => {
+                        let t = (b >> 1) & 0x3F;
+                        if (16..=21).contains(&t) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            i = off;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}

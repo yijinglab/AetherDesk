@@ -1,0 +1,30 @@
+# Maintainer: yijinglab <https://github.com/yijinglab/AetherDesk>
+pkgname=aetherdesk-bin
+pkgver=0.2.115
+pkgrel=1
+pkgdesc="Zero-Trust Low-Latency P2P Remote Desktop (HEVC/H.264, Wayland/Niri/X11)"
+arch=('x86_64')
+url="https://github.com/yijinglab/AetherDesk"
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'fontconfig')
+optdepends=(
+    'gstreamer: runtime VAAPI/NVDEC hardware video decode & encode'
+    'gst-plugin-va: Intel/AMD VAAPI HEVC & H.264 hardware acceleration'
+    'gst-plugins-bad: NVIDIA NVENC/NVDEC & Wayland GStreamer plugins'
+    'gst-plugin-pipewire: xdg-desktop-portal PipeWire ScreenCast capture'
+    'pipewire-pulse: desktop audio playback & loopback streaming'
+    'xdg-desktop-portal-gnome: GNOME & Niri ScreenCast portal backend'
+    'noto-fonts-cjk: crisp Chinese/CJK UI typography in remote viewport'
+)
+source=("https://github.com/yijinglab/AetherDesk/releases/download/v${pkgver}/aetherdesk-linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+    cd "$srcdir/aetherdesk-linux-x86_64"
+    install -Dm755 aether-desktop "$pkgdir/usr/bin/aether-desktop"
+    install -Dm755 aether-cli "$pkgdir/usr/bin/aether-cli"
+    install -Dm644 aetherdesk.desktop "$pkgdir/usr/share/applications/aetherdesk.desktop"
+    install -Dm644 aetherdesk-256.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/aetherdesk.png"
+    install -Dm644 99-aetherdesk-uinput.rules "$pkgdir/usr/lib/udev/rules.d/99-aetherdesk-uinput.rules"
+    install -Dm644 aetherdesk.service "$pkgdir/usr/lib/systemd/user/aetherdesk.service"
+}

@@ -197,7 +197,12 @@ pub fn list_displays() -> Vec<DisplayEntry> {
     out
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+pub fn list_displays() -> Vec<DisplayEntry> {
+    crate::niri::list_niri_displays()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn list_displays() -> Vec<DisplayEntry> {
     Vec::new()
 }

@@ -2,6 +2,31 @@ pub mod clipboard;
 pub mod dib_codec;
 #[cfg(target_os = "windows")]
 mod win_clipboard;
+#[cfg(target_os = "macos")]
+mod mac_input;
+#[cfg(target_os = "linux")]
+mod linux_input;
+
+#[cfg(target_os = "macos")]
+pub use mac_input::{is_macos_accessibility_trusted, is_macos_screen_recording_trusted};
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_macos_accessibility_trusted(_prompt: bool) -> bool {
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_macos_screen_recording_trusted(_prompt: bool) -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_input::check_linux_input_readiness;
+
+#[cfg(not(target_os = "linux"))]
+pub fn check_linux_input_readiness() -> (bool, String) {
+    (true, String::new())
+}
 
 pub use clipboard::{
     cleanup_stale_clipboard_batches, clipboard_staging_root, is_windows_system_profile_path,
@@ -43,7 +68,11 @@ pub fn is_process_elevated() -> bool {
         {
             win_imp::warp_cursor_center(rect);
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            mac_input::warp_cursor_center_macos(rect);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             let _ = rect;
         }
@@ -70,7 +99,15 @@ pub fn is_process_elevated() -> bool {
         {
             win_imp::lock_workstation_win32()
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            mac_input::lock_workstation_macos()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_input::lock_workstation_linux()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             false
         }
@@ -104,7 +141,27 @@ pub fn is_process_elevated() -> bool {
                 clipboard,
             )
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            mac_input::deliver_dropped_files_macos(
+                staged_paths,
+                remote_norm_pos,
+                monitor_index,
+                monitor_rect,
+                clipboard,
+            )
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_input::deliver_dropped_files_linux(
+                staged_paths,
+                remote_norm_pos,
+                monitor_index,
+                monitor_rect,
+                clipboard,
+            )
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let _ = (remote_norm_pos, monitor_index, monitor_rect);
             if let Some(cb) = clipboard {
@@ -177,6 +234,10 @@ pub struct InputInjector {
     held_keys: Vec<(u16, bool)>,
     /// Last injected pointer position, used when releasing held buttons.
     last_pos: (u16, u16),
+    #[cfg(target_os = "macos")]
+    mac: mac_input::MacInjector,
+    #[cfg(target_os = "linux")]
+    linux: linux_input::LinuxInjector,
 }
 
 impl InputInjector {
@@ -188,6 +249,10 @@ impl InputInjector {
             held_buttons: Vec::new(),
             held_keys: Vec::new(),
             last_pos: (32768, 32768),
+            #[cfg(target_os = "macos")]
+            mac: mac_input::MacInjector::new(),
+            #[cfg(target_os = "linux")]
+            linux: linux_input::LinuxInjector::new(),
         })
     }
 
@@ -284,7 +349,21 @@ impl InputInjector {
         {
             win_imp::inject_win32(self.active_monitor_index, self.active_monitor_rect, event)
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            self.mac.inject(
+                self.active_monitor_index,
+                self.active_monitor_rect,
+                event,
+                &self.held_buttons,
+            )
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.linux
+                .inject(self.active_monitor_index, self.active_monitor_rect, event)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let _ = event;
             Ok(())

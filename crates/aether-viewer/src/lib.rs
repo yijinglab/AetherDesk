@@ -183,6 +183,10 @@ fn summarize_codec_short(enc_raw: &str, dec_raw: &str, yuv444: bool, hevc: bool)
         "NVENC"
     } else if enc_u.contains("AMF") || enc_u.contains("AMD") {
         "AMF"
+    } else if enc_u.contains("VIDEOTOOLBOX") {
+        "VideoToolbox"
+    } else if enc_u.contains("VAAPI") || enc_u.contains("VAH26") {
+        "VAAPI"
     } else if enc_u.contains("VPL") || enc_u.contains("QSV") || enc_u.contains("INTEL") {
         "oneVPL"
     } else if enc_u.contains("MF") || enc_u.contains("D3D11") {
@@ -211,6 +215,9 @@ fn summarize_codec_short(enc_raw: &str, dec_raw: &str, yuv444: bool, hevc: bool)
         || dec_u.contains("UVD")
         || dec_u.contains("VCN")
         || dec_u.contains("QSV")
+        || dec_u.contains("VIDEOTOOLBOX")
+        || dec_u.contains("VAAPI")
+        || dec_u.contains("V4L2")
     {
         "硬解"
     } else if !dec_raw.is_empty() {
@@ -1015,8 +1022,9 @@ fn handle_file_overlay_action(
             let conn = conn_files.clone();
             let px = proxy.clone();
             let dl_dir = std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."))
+                .unwrap_or_else(std::env::temp_dir)
                 .join("Downloads")
                 .join("AetherDesk");
             tokio::spawn(async move {

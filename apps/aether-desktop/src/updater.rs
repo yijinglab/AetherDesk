@@ -9,7 +9,13 @@
 
 use aether_crypto::{constant_time_eq_32, parse_sha256_digest, sha256_digest, sha256_hex};
 use aether_input::{is_process_elevated, relaunch_as_admin_with_args};
-use aether_proto::{is_newer_semver, parse_semver_tag, validate_aetherdesk_pe64_update};
+#[cfg(target_os = "windows")]
+use aether_proto::validate_aetherdesk_pe64_update;
+#[cfg(target_os = "macos")]
+use aether_proto::validate_aetherdesk_macho64_update;
+#[cfg(target_os = "linux")]
+use aether_proto::validate_aetherdesk_elf64_update;
+use aether_proto::{is_newer_semver, parse_semver_tag};
 use anyhow::Context;
 use serde::Deserialize;
 use std::{
@@ -25,9 +31,27 @@ const GITHUB_API_LATEST_URL: &str =
 const GITHUB_WEB_LATEST_URL: &str = "https://github.com/yijinglab/AetherDesk/releases/latest";
 const CANONICAL_DOWNLOAD_PREFIX: &str =
     "https://github.com/yijinglab/AetherDesk/releases/download/";
+#[cfg(target_os = "windows")]
 const GITHUB_RELEASE_ASSET_NAME: &str = "aether-desktop.exe";
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const GITHUB_RELEASE_ASSET_NAME: &str = "aether-desktop-macos-arm64";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const GITHUB_RELEASE_ASSET_NAME: &str = "aether-desktop-macos-x64";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const GITHUB_RELEASE_ASSET_NAME: &str = "aether-desktop-linux-x64";
+#[cfg(not(any(
+    target_os = "windows",
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+)))]
+const GITHUB_RELEASE_ASSET_NAME: &str = "aether-desktop";
+
 const GITHUB_SHA256SUMS_NAME: &str = "SHA256SUMS.txt";
+#[cfg(target_os = "windows")]
 const MIN_VALID_EXE_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(not(target_os = "windows"))]
+const MIN_VALID_EXE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_VALID_EXE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -208,7 +232,11 @@ async fn fetch_official_sha256_and_size(
     }
     let sums_text = sums_resp.text().await?;
     let digest = parse_sha256sums_for_asset(&sums_text, GITHUB_RELEASE_ASSET_NAME)
-        .context("安全校验拦截：官方 SHA256SUMS.txt 中未包含 aether-desktop.exe 的 SHA-256 指纹")?;
+        .with_context(|| {
+            format!(
+                "安全校验拦截：官方 SHA256SUMS.txt 中未包含 {GITHUB_RELEASE_ASSET_NAME} 的 SHA-256 指纹"
+            )
+        })?;
 
     let asset_url = canonical_asset_url(tag, GITHUB_RELEASE_ASSET_NAME);
     let head_resp = client
@@ -291,7 +319,9 @@ pub async fn check_latest_release() -> anyhow::Result<Option<ReleaseUpdateInfo>>
                         .assets
                         .iter()
                         .find(|a| a.name.eq_ignore_ascii_case(GITHUB_RELEASE_ASSET_NAME))
-                        .context("最新 Release 中尚未发布 aether-desktop.exe 资产")?;
+                        .with_context(|| {
+                            format!("最新 Release 中尚未发布 {GITHUB_RELEASE_ASSET_NAME} 资产")
+                        })?;
 
                     if asset.browser_download_url != expected_url {
                         anyhow::bail!(
@@ -387,15 +417,23 @@ fn write_exclusive_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 #[cfg(not(target_os = "windows"))]
 fn write_exclusive_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
+    #[cfg(unix)]
+    let mut f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
 fn has_pe_authenticode_directory(bytes: &[u8]) -> bool {
     if bytes.len() < 0x44 {
         return false;
@@ -547,8 +585,15 @@ fn verify_bytes_strictly(
             hex::encode(expected_sha256)
         );
     }
+    #[cfg(target_os = "windows")]
     validate_aetherdesk_pe64_update(bytes, MIN_VALID_EXE_BYTES, expected_size, target_version)
         .map_err(|e| anyhow::anyhow!("PE64 结构与版本水印校验失败: {e}"))?;
+    #[cfg(target_os = "macos")]
+    validate_aetherdesk_macho64_update(bytes, MIN_VALID_EXE_BYTES, expected_size, target_version)
+        .map_err(|e| anyhow::anyhow!("Mach-O 64 结构与版本水印校验失败: {e}"))?;
+    #[cfg(target_os = "linux")]
+    validate_aetherdesk_elf64_update(bytes, MIN_VALID_EXE_BYTES, expected_size, target_version)
+        .map_err(|e| anyhow::anyhow!("ELF64 结构与版本水印校验失败: {e}"))?;
     Ok(())
 }
 
@@ -730,11 +775,7 @@ pub async fn download_and_apply_update(
 
     // Non-elevated GUI under a protected directory or with `AetherDeskSvc` installed:
     // stage exclusively in %LOCALAPPDATA% and hand off SHA-256-pinned swap to elevated self.
-    let fallback_dir = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("AetherDesk")
-        .join("update");
+    let fallback_dir = crate::app_data_dir(false).join("update");
     let _ = fs::create_dir_all(&fallback_dir);
     let staged = fallback_dir.join(format!("{exe_name}.new.{}.{nonce_hex}", std::process::id()));
     write_exclusive_new(&staged, &bytes)
@@ -846,6 +887,16 @@ pub fn apply_staged_binary_and_relaunch(
 
     drop(locked_staged);
     let _ = fs::remove_file(staged_path);
+
+    // On Apple Silicon (aarch64-apple-darwin), ad-hoc codesign the newly created executable inode
+    // right after SHA-256 verification so AMFI never SIGKILLs the relaunched binary.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&current_exe)
+            .status();
+    }
 
     crate::service_tray::shutdown_system_tray();
 

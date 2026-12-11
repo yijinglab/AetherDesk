@@ -72,17 +72,40 @@ mod win_timer {
 
 slint::include_modules!();
 
-fn app_data_dir(machine_scope: bool) -> PathBuf {
-    if machine_scope {
-        let base = std::env::var_os("ProgramData")
+pub(crate) fn app_data_dir(machine_scope: bool) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if machine_scope {
+            let base = std::env::var_os("ProgramData")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("C:\\ProgramData"));
+            return base.join("AetherDesk");
+        }
+        let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("C:\\ProgramData"));
-        return base.join("AetherDesk");
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("AetherDesk")
     }
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("AetherDesk")
+    #[cfg(target_os = "macos")]
+    {
+        let _ = machine_scope;
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .map(|h| h.join("Library").join("Application Support").join("AetherDesk"))
+            .unwrap_or_else(|| PathBuf::from("/Library/Application Support/AetherDesk"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = machine_scope;
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|x| !x.is_empty()) {
+            return PathBuf::from(xdg).join("aetherdesk");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            return PathBuf::from(home).join(".local").join("share").join("aetherdesk");
+        }
+        PathBuf::from("/var/lib/aetherdesk")
+    }
 }
 
 fn identity_key_path() -> PathBuf {
@@ -623,7 +646,7 @@ fn load_saved_minimize_to_tray() -> bool {
     std::fs::read_to_string(minimize_tray_settings_path())
         .ok()
         .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-        .unwrap_or(true)
+        .unwrap_or(cfg!(target_os = "windows"))
 }
 
 fn save_minimize_to_tray(enabled: bool) {
@@ -1540,21 +1563,40 @@ fn setup_peer_and_service_callbacks(
             service_tray::install_and_start_service()
         };
         if let Some(w) = ui_svc.upgrade() {
+            let (now_inst, badge, desc, action) = service_tray::platform_service_ui_strings();
+            w.set_service_installed(now_inst);
+            w.set_service_badge_text(badge.into());
+            w.set_service_desc_text(desc.into());
+            w.set_service_action_text(action.into());
             match res {
                 Ok(()) => {
-                    let now_inst = service_tray::is_service_installed();
-                    w.set_service_installed(now_inst);
-                    w.set_status_text(
-                        if now_inst {
-                            "已安装并启动 SYSTEM 服务 (AetherDeskSvc)，锁屏与 UAC 就绪"
-                        } else {
-                            "已卸载 SYSTEM 服务（切换回前台托管模式）"
-                        }
-                        .into(),
-                    );
+                    #[cfg(target_os = "windows")]
+                    let msg = if now_inst {
+                        "已安装并启动 SYSTEM 服务 (AetherDeskSvc)，锁屏与 UAC 就绪"
+                    } else {
+                        "已卸载 SYSTEM 服务（切换回前台托管模式）"
+                    };
+                    #[cfg(target_os = "macos")]
+                    let msg = if now_inst {
+                        "macOS 屏幕录制/辅助功能权限与登录自启已就绪"
+                    } else {
+                        "已触发 macOS 权限引导，请在「系统设置 → 隐私与安全性」勾选 AetherDesk"
+                    };
+                    #[cfg(target_os = "linux")]
+                    let msg = if now_inst {
+                        "已配置 /dev/uinput 权限与 systemd 用户服务（Arch/Niri/Ubuntu 就绪）"
+                    } else {
+                        "已更新 Linux 服务状态（如刚加入 input 组，请重新登录会话生效）"
+                    };
+                    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+                    let msg = "已更新后台服务配置";
+                    w.set_status_text(msg.into());
                 }
                 Err(err) => {
+                    #[cfg(target_os = "windows")]
                     w.set_status_text(format!("服务操作失败（请以管理员运行）: {err}").into());
+                    #[cfg(not(target_os = "windows"))]
+                    w.set_status_text(format!("系统权限/服务配置失败: {err}").into());
                 }
             }
         }
@@ -1759,7 +1801,11 @@ fn main() -> anyhow::Result<()> {
         );
     }
     ui.set_is_elevated(is_process_elevated());
-    ui.set_service_installed(service_tray::is_service_installed());
+    let (svc_inst, svc_badge, svc_desc, svc_action) = service_tray::platform_service_ui_strings();
+    ui.set_service_installed(svc_inst);
+    ui.set_service_badge_text(svc_badge.into());
+    ui.set_service_desc_text(svc_desc.into());
+    ui.set_service_action_text(svc_action.into());
     ui.set_unattended_enabled(unattended_passcode.read().is_some());
     ui.set_minimize_to_tray(minimize_to_tray.load(Ordering::Relaxed));
     ui.set_local_short_code(format_short_code_pretty(identity.short_code()).into());

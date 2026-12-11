@@ -1,0 +1,847 @@
+//! Native macOS 12.3+ screen, cursor, and system audio loopback capture via `ScreenCaptureKit`
+//! (`SCStream`), `CoreGraphics`, and `AppKit` (`NSCursor`). Supports both Intel (`x86_64`) and
+//! Apple Silicon (`aarch64`) Macs with Retina physical pixel capture and independent cursor streaming.
+
+#![allow(non_camel_case_types, non_snake_case, dead_code, unexpected_cfgs)]
+
+use crate::{CaptureTick, CapturedDesktopFrame, CursorShapeData, CursorUpdate};
+use anyhow::Context;
+use block::ConcreteBlock;
+use bytes::Bytes;
+use objc::declare::ClassDecl;
+use objc::runtime::{Class, Object, Sel, BOOL, NO, YES};
+use objc::{class, msg_send, sel, sel_impl};
+use std::ffi::{c_char, c_void};
+use std::ptr;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+type CGDirectDisplayID = u32;
+type CGError = i32;
+type CFTypeRef = *const c_void;
+type CVPixelBufferRef = *mut c_void;
+type CMSampleBufferRef = *mut c_void;
+type CMFormatDescriptionRef = *const c_void;
+type CMBlockBufferRef = *mut c_void;
+type CGDisplayModeRef = *mut c_void;
+type CGEventRef = *mut c_void;
+type DispatchQueueRef = *mut c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct CMTime {
+    value: i64,
+    timescale: i32,
+    flags: u32,
+    epoch: i64,
+}
+
+unsafe impl objc::Encode for CMTime {
+    fn encode() -> objc::Encoding {
+        unsafe { objc::Encoding::from_str("{?=qiIq}") }
+    }
+}
+
+unsafe impl objc::Encode for CGPoint {
+    fn encode() -> objc::Encoding {
+        unsafe { objc::Encoding::from_str("{CGPoint=dd}") }
+    }
+}
+
+unsafe impl objc::Encode for CGSize {
+    fn encode() -> objc::Encoding {
+        unsafe { objc::Encoding::from_str("{CGSize=dd}") }
+    }
+}
+
+unsafe impl objc::Encode for CGRect {
+    fn encode() -> objc::Encoding {
+        unsafe { objc::Encoding::from_str("{CGRect={CGPoint=dd}{CGSize=dd}}") }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AudioStreamBasicDescription {
+    m_sample_rate: f64,
+    m_format_id: u32,
+    m_format_flags: u32,
+    m_bytes_per_packet: u32,
+    m_frames_per_packet: u32,
+    m_bytes_per_frame: u32,
+    m_channels_per_frame: u32,
+    m_bits_per_channel: u32,
+    m_reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AudioBuffer {
+    m_number_channels: u32,
+    m_data_byte_size: u32,
+    m_data: *mut c_void,
+}
+
+#[repr(C)]
+struct AudioBufferList2 {
+    m_number_buffers: u32,
+    m_buffers: [AudioBuffer; 2],
+}
+
+#[link(name = "Foundation", kind = "framework")]
+extern "C" {}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFRelease(cf: CFTypeRef);
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+    fn CGMainDisplayID() -> CGDirectDisplayID;
+    fn CGGetActiveDisplayList(
+        max_displays: u32,
+        active_displays: *mut CGDirectDisplayID,
+        display_count: *mut u32,
+    ) -> CGError;
+    fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
+    fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
+    fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
+    fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> CGDisplayModeRef;
+    fn CGDisplayModeGetPixelWidth(mode: CGDisplayModeRef) -> usize;
+    fn CGDisplayModeGetPixelHeight(mode: CGDisplayModeRef) -> usize;
+    fn CGDisplayModeRelease(mode: CGDisplayModeRef);
+    fn CGEventCreate(source: *const c_void) -> CGEventRef;
+    fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+}
+
+#[link(name = "CoreVideo", kind = "framework")]
+extern "C" {
+    fn CVPixelBufferLockBaseAddress(pb: CVPixelBufferRef, lock_flags: u64) -> i32;
+    fn CVPixelBufferUnlockBaseAddress(pb: CVPixelBufferRef, unlock_flags: u64) -> i32;
+    fn CVPixelBufferGetWidth(pb: CVPixelBufferRef) -> usize;
+    fn CVPixelBufferGetHeight(pb: CVPixelBufferRef) -> usize;
+    fn CVPixelBufferGetBytesPerRow(pb: CVPixelBufferRef) -> usize;
+    fn CVPixelBufferGetBaseAddress(pb: CVPixelBufferRef) -> *mut c_void;
+}
+
+#[link(name = "CoreMedia", kind = "framework")]
+extern "C" {
+    fn CMSampleBufferGetImageBuffer(sbuf: CMSampleBufferRef) -> CVPixelBufferRef;
+    fn CMSampleBufferGetFormatDescription(sbuf: CMSampleBufferRef) -> CMFormatDescriptionRef;
+    fn CMAudioFormatDescriptionGetStreamBasicDescription(
+        desc: CMFormatDescriptionRef,
+    ) -> *const AudioStreamBasicDescription;
+    fn CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sbuf: CMSampleBufferRef,
+        buffer_list_size_needed_out: *mut usize,
+        buffer_list_out: *mut c_void,
+        buffer_list_size: usize,
+        block_buffer_structure_allocator: CFTypeRef,
+        block_buffer_memory_allocator: CFTypeRef,
+        flags: u32,
+        block_buffer_out: *mut CMBlockBufferRef,
+    ) -> i32;
+}
+
+#[link(name = "System")]
+extern "C" {
+    fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> DispatchQueueRef;
+    fn dispatch_release(obj: DispatchQueueRef);
+}
+
+fn ensure_screencapturekit_loaded() -> bool {
+    static LOADED: OnceLock<bool> = OnceLock::new();
+    *LOADED.get_or_init(|| unsafe {
+        let h = libc::dlopen(
+            b"/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit\0".as_ptr()
+                as *const c_char,
+            libc::RTLD_LAZY | libc::RTLD_GLOBAL,
+        );
+        !h.is_null() && Class::get("SCShareableContent").is_some()
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct MacDisplayInfo {
+    pub id: CGDirectDisplayID,
+    pub index: u32,
+    pub name: String,
+    pub pixel_w: u32,
+    pub pixel_h: u32,
+    pub bounds: CGRect,
+}
+
+pub fn list_displays() -> Vec<MacDisplayInfo> {
+    unsafe {
+        let mut ids = [0u32; 16];
+        let mut count: u32 = 0;
+        let rc = CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count);
+        if rc != 0 || count == 0 {
+            let main = CGMainDisplayID();
+            ids[0] = main;
+            count = 1;
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        for (i, &id) in ids[..count as usize].iter().enumerate() {
+            let bounds = CGDisplayBounds(id);
+            let mode = CGDisplayCopyDisplayMode(id);
+            let (pw, ph) = if !mode.is_null() {
+                let w = CGDisplayModeGetPixelWidth(mode) as u32;
+                let h = CGDisplayModeGetPixelHeight(mode) as u32;
+                CGDisplayModeRelease(mode);
+                (w, h)
+            } else {
+                (
+                    CGDisplayPixelsWide(id) as u32,
+                    CGDisplayPixelsHigh(id) as u32,
+                )
+            };
+            let pixel_w = pw.max(bounds.size.width.round().max(640.0) as u32) & !1;
+            let pixel_h = ph.max(bounds.size.height.round().max(480.0) as u32) & !1;
+            out.push(MacDisplayInfo {
+                id,
+                index: i as u32,
+                name: format!("DISPLAY-{id}"),
+                pixel_w,
+                pixel_h,
+                bounds,
+            });
+        }
+        out
+    }
+}
+
+pub fn monitor_count() -> u8 {
+    list_displays().len().clamp(1, u8::MAX as usize) as u8
+}
+
+pub fn primary_dimensions() -> (u32, u32) {
+    list_displays()
+        .first()
+        .map(|d| (d.pixel_w, d.pixel_h))
+        .unwrap_or((1920, 1080))
+}
+
+pub fn find_monitor_index_by_name(name: &str) -> Option<u32> {
+    list_displays()
+        .into_iter()
+        .find(|d| d.name.eq_ignore_ascii_case(name))
+        .map(|d| d.index)
+}
+
+struct SharedFrameSlot {
+    mutex: Mutex<Option<CapturedDesktopFrame>>,
+    cv: Condvar,
+}
+
+impl SharedFrameSlot {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            mutex: Mutex::new(None),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn push(&self, frame: CapturedDesktopFrame) {
+        let mut g = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
+        *g = Some(frame);
+        self.cv.notify_one();
+    }
+
+    fn take_wait(&self, timeout: Duration) -> Option<CapturedDesktopFrame> {
+        let mut g = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(f) = g.take() {
+            return Some(f);
+        }
+        let (mut g2, _) = self
+            .cv
+            .wait_timeout(g, timeout)
+            .unwrap_or_else(|p| p.into_inner());
+        g2.take()
+    }
+}
+
+fn sc_output_delegate_class() -> &'static Class {
+    static CLS: OnceLock<&'static Class> = OnceLock::new();
+    CLS.get_or_init(|| {
+        if let Some(existing) = Class::get("AetherScStreamOutput") {
+            return existing;
+        }
+        let mut decl = ClassDecl::new("AetherScStreamOutput", class!(NSObject))
+            .expect("register AetherScStreamOutput");
+        decl.add_ivar::<*mut c_void>("_slot");
+        unsafe {
+            decl.add_method(
+                sel!(stream:didOutputSampleBuffer:ofType:),
+                handle_sc_sample_buffer
+                    as extern "C" fn(&Object, Sel, *mut Object, CMSampleBufferRef, isize),
+            );
+        }
+        decl.register()
+    })
+}
+
+extern "C" fn handle_sc_sample_buffer(
+    this: &Object,
+    _cmd: Sel,
+    _stream: *mut Object,
+    sample_buf: CMSampleBufferRef,
+    output_type: isize,
+) {
+    if sample_buf.is_null() {
+        return;
+    }
+    unsafe {
+        if output_type == 1 {
+            // SCStreamOutputTypeAudio (macOS 13+): extract planar or interleaved 48kHz stereo f32.
+            handle_sc_audio_sample(sample_buf);
+            return;
+        }
+        if output_type != 0 {
+            return;
+        }
+        let slot_ptr: *mut c_void = *this.get_ivar("_slot");
+        if slot_ptr.is_null() {
+            return;
+        }
+        let pb = CMSampleBufferGetImageBuffer(sample_buf);
+        if pb.is_null() {
+            // Idle status tick (SCFrameStatusIdle) with no pixel buffer -> emit nothing (0 kbps static!).
+            return;
+        }
+        if CVPixelBufferLockBaseAddress(pb, 1) != 0 {
+            return;
+        }
+        let w = CVPixelBufferGetWidth(pb);
+        let h = CVPixelBufferGetHeight(pb);
+        let stride = CVPixelBufferGetBytesPerRow(pb);
+        let base = CVPixelBufferGetBaseAddress(pb) as *const u8;
+        let frame_opt = if !base.is_null() && w >= 2 && h >= 2 && stride >= w * 4 {
+            let row_bytes = w * 4;
+            let mut tight = vec![0u8; row_bytes * h];
+            for row in 0..h {
+                ptr::copy_nonoverlapping(
+                    base.add(row * stride),
+                    tight.as_mut_ptr().add(row * row_bytes),
+                    row_bytes,
+                );
+            }
+            let now = Instant::now();
+            Some(CapturedDesktopFrame {
+                width: w as u32,
+                height: h as u32,
+                stride: row_bytes,
+                bgra_bytes: Bytes::from(tight),
+                captured_at: now,
+                timestamp_us: 0,
+            })
+        } else {
+            None
+        };
+        let _ = CVPixelBufferUnlockBaseAddress(pb, 1);
+
+        if let Some(frame) = frame_opt {
+            let slot = &*(slot_ptr as *const SharedFrameSlot);
+            slot.push(frame);
+        }
+    }
+}
+
+unsafe fn handle_sc_audio_sample(sample_buf: CMSampleBufferRef) {
+    let fdesc = CMSampleBufferGetFormatDescription(sample_buf);
+    if fdesc.is_null() {
+        return;
+    }
+    let asbd_ptr = CMAudioFormatDescriptionGetStreamBasicDescription(fdesc);
+    if asbd_ptr.is_null() {
+        return;
+    }
+    let asbd = *asbd_ptr;
+    const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
+    const K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED: u32 = 1 << 5;
+    if (asbd.m_format_flags & K_AUDIO_FORMAT_FLAG_IS_FLOAT) == 0 || asbd.m_bits_per_channel != 32 {
+        return;
+    }
+
+    let mut abl = AudioBufferList2 {
+        m_number_buffers: 2,
+        m_buffers: [
+            AudioBuffer {
+                m_number_channels: 0,
+                m_data_byte_size: 0,
+                m_data: ptr::null_mut(),
+            };
+            2
+        ],
+    };
+    let mut block_buf: CMBlockBufferRef = ptr::null_mut();
+    let st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sample_buf,
+        ptr::null_mut(),
+        (&mut abl as *mut AudioBufferList2) as *mut c_void,
+        std::mem::size_of::<AudioBufferList2>(),
+        ptr::null(),
+        ptr::null(),
+        0,
+        &mut block_buf,
+    );
+    if st != 0 {
+        if !block_buf.is_null() {
+            CFRelease(block_buf as CFTypeRef);
+        }
+        return;
+    }
+
+    let non_interleaved = (asbd.m_format_flags & K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED) != 0;
+    if non_interleaved && abl.m_number_buffers >= 2 {
+        let b0 = abl.m_buffers[0];
+        let b1 = abl.m_buffers[1];
+        if !b0.m_data.is_null() && !b1.m_data.is_null() {
+            let n0 = (b0.m_data_byte_size as usize) / 4;
+            let n1 = (b1.m_data_byte_size as usize) / 4;
+            let frames = n0.min(n1);
+            if frames > 0 {
+                let left = std::slice::from_raw_parts(b0.m_data as *const f32, frames);
+                let right = std::slice::from_raw_parts(b1.m_data as *const f32, frames);
+                let mut interleaved = Vec::with_capacity(frames * 2);
+                for i in 0..frames {
+                    interleaved.push(left[i]);
+                    interleaved.push(right[i]);
+                }
+                aether_audio::push_macos_loopback_f32(&interleaved);
+            }
+        }
+    } else if abl.m_number_buffers >= 1 {
+        let b0 = abl.m_buffers[0];
+        if !b0.m_data.is_null() && b0.m_data_byte_size >= 8 {
+            let n = (b0.m_data_byte_size as usize) / 4;
+            let samples = std::slice::from_raw_parts(b0.m_data as *const f32, n);
+            if asbd.m_channels_per_frame == 2 {
+                aether_audio::push_macos_loopback_f32(samples);
+            } else if asbd.m_channels_per_frame == 1 {
+                let mut stereo = Vec::with_capacity(n * 2);
+                for &s in samples {
+                    stereo.push(s);
+                    stereo.push(s);
+                }
+                aether_audio::push_macos_loopback_f32(&stereo);
+            }
+        }
+    }
+
+    if !block_buf.is_null() {
+        CFRelease(block_buf as CFTypeRef);
+    }
+}
+
+struct ActiveScStream {
+    stream: *mut Object,
+    delegate: *mut Object,
+    queue: DispatchQueueRef,
+    slot_raw: *const SharedFrameSlot,
+    _slot_arc: Arc<SharedFrameSlot>,
+}
+
+unsafe impl Send for ActiveScStream {}
+
+impl Drop for ActiveScStream {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.stream.is_null() {
+                let stop_block = ConcreteBlock::new(|_err: *mut Object| {}).copy();
+                let _: () = msg_send![self.stream, stopCaptureWithCompletionHandler: &*stop_block];
+                let _: () = msg_send![self.stream, release];
+                self.stream = ptr::null_mut();
+            }
+            if !self.delegate.is_null() {
+                (*self.delegate).set_ivar::<*mut c_void>("_slot", ptr::null_mut());
+                let _: () = msg_send![self.delegate, release];
+                self.delegate = ptr::null_mut();
+            }
+            if !self.queue.is_null() {
+                dispatch_release(self.queue);
+                self.queue = ptr::null_mut();
+            }
+            let _ = self.slot_raw;
+        }
+    }
+}
+
+fn start_sc_stream_for_display(
+    display: &MacDisplayInfo,
+    slot: Arc<SharedFrameSlot>,
+) -> anyhow::Result<ActiveScStream> {
+    if !ensure_screencapturekit_loaded() {
+        anyhow::bail!("ScreenCaptureKit.framework unavailable (requires macOS 12.3+)");
+    }
+    unsafe {
+        if !CGPreflightScreenCaptureAccess() {
+            let _ = CGRequestScreenCaptureAccess();
+            anyhow::bail!("macOS Screen Recording permission not granted yet");
+        }
+
+        // Fetch SCShareableContent asynchronously and synchronize via Condvar.
+        let sync_state = Arc::new((Mutex::new(None::<Result<usize, String>>), Condvar::new()));
+        let sync_cb = sync_state.clone();
+        let target_id = display.id;
+        let handler = ConcreteBlock::new(move |content: *mut Object, err: *mut Object| {
+            let res = if !err.is_null() || content.is_null() {
+                Err("SCShareableContent query failed (check Screen Recording permission)".into())
+            } else {
+                let displays_arr: *mut Object = msg_send![content, displays];
+                let count: usize = if displays_arr.is_null() {
+                    0
+                } else {
+                    msg_send![displays_arr, count]
+                };
+                let mut matched: *mut Object = ptr::null_mut();
+                for i in 0..count {
+                    let d: *mut Object = msg_send![displays_arr, objectAtIndex: i];
+                    if !d.is_null() {
+                        let did: u32 = msg_send![d, displayID];
+                        if did == target_id {
+                            matched = d;
+                            break;
+                        }
+                        if matched.is_null() {
+                            matched = d;
+                        }
+                    }
+                }
+                if matched.is_null() {
+                    Err("no SCDisplay returned by ScreenCaptureKit".into())
+                } else {
+                    let _: *mut Object = msg_send![matched, retain];
+                    Ok(matched as usize)
+                }
+            };
+            let (ref lock, ref cv) = *sync_cb;
+            let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+            *g = Some(res);
+            cv.notify_one();
+        })
+        .copy();
+
+        let cls = Class::get("SCShareableContent")
+            .context("SCShareableContent class missing")?;
+        let _: () = msg_send![cls, getShareableContentWithCompletionHandler: &*handler];
+
+        let sc_display_ptr = {
+            let (ref lock, ref cv) = *sync_state;
+            let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while g.is_none() {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    anyhow::bail!("timed out waiting for SCShareableContent");
+                }
+                let (g2, _) = cv.wait_timeout(g, rem).unwrap_or_else(|p| p.into_inner());
+                g = g2;
+            }
+            match g.take().unwrap() {
+                Ok(p) => p as *mut Object,
+                Err(e) => anyhow::bail!("{e}"),
+            }
+        };
+
+        let empty_arr: *mut Object = msg_send![class!(NSArray), array];
+        let filter_cls = Class::get("SCContentFilter").context("SCContentFilter missing")?;
+        let filter_alloc: *mut Object = msg_send![filter_cls, alloc];
+        let filter: *mut Object =
+            msg_send![filter_alloc, initWithDisplay: sc_display_ptr excludingWindows: empty_arr];
+        let _: () = msg_send![sc_display_ptr, release];
+        if filter.is_null() {
+            anyhow::bail!("SCContentFilter initWithDisplay failed");
+        }
+
+        let cfg_cls =
+            Class::get("SCStreamConfiguration").context("SCStreamConfiguration missing")?;
+        let cfg_alloc: *mut Object = msg_send![cfg_cls, alloc];
+        let cfg: *mut Object = msg_send![cfg_alloc, init];
+        let _: () = msg_send![cfg, setWidth: display.pixel_w as usize];
+        let _: () = msg_send![cfg, setHeight: display.pixel_h as usize];
+        let _: () = msg_send![cfg, setPixelFormat: 0x4247_5241u32]; // 'BGRA'
+        let _: () = msg_send![cfg, setShowsCursor: NO];
+        let _: () = msg_send![cfg, setQueueDepth: 3isize];
+        let min_interval = CMTime {
+            value: 1,
+            timescale: 60,
+            flags: 1,
+            epoch: 0,
+        };
+        let _: () = msg_send![cfg, setMinimumFrameInterval: min_interval];
+
+        let has_audio_capture: BOOL = msg_send![cfg, respondsToSelector: sel!(setCapturesAudio:)];
+        if has_audio_capture == YES {
+            let _: () = msg_send![cfg, setCapturesAudio: YES];
+            let _: () = msg_send![cfg, setSampleRate: 48_000isize];
+            let _: () = msg_send![cfg, setChannelCount: 2isize];
+        }
+
+        let stream_cls = Class::get("SCStream").context("SCStream missing")?;
+        let stream_alloc: *mut Object = msg_send![stream_cls, alloc];
+        let stream: *mut Object = msg_send![
+            stream_alloc,
+            initWithFilter: filter
+            configuration: cfg
+            delegate: ptr::null_mut::<Object>()
+        ];
+        let _: () = msg_send![filter, release];
+        let _: () = msg_send![cfg, release];
+        if stream.is_null() {
+            anyhow::bail!("SCStream initWithFilter failed");
+        }
+
+        let del_cls = sc_output_delegate_class();
+        let del_alloc: *mut Object = msg_send![del_cls, alloc];
+        let delegate: *mut Object = msg_send![del_alloc, init];
+        let slot_raw = Arc::as_ptr(&slot);
+        (*delegate).set_ivar::<*mut c_void>("_slot", slot_raw as *mut c_void);
+
+        let queue = dispatch_queue_create(b"com.yijinglab.aetherdesk.scstream\0".as_ptr() as *const c_char, ptr::null());
+        let mut add_err: *mut Object = ptr::null_mut();
+        let added_screen: BOOL = msg_send![
+            stream,
+            addStreamOutput: delegate
+            type: 0isize
+            sampleHandlerQueue: queue
+            error: &mut add_err
+        ];
+        if added_screen != YES {
+            let _: () = msg_send![stream, release];
+            (*delegate).set_ivar::<*mut c_void>("_slot", ptr::null_mut());
+            let _: () = msg_send![delegate, release];
+            dispatch_release(queue);
+            anyhow::bail!("SCStream addStreamOutput(screen) failed");
+        }
+        if has_audio_capture == YES {
+            let mut aud_err: *mut Object = ptr::null_mut();
+            let _: BOOL = msg_send![
+                stream,
+                addStreamOutput: delegate
+                type: 1isize
+                sampleHandlerQueue: queue
+                error: &mut aud_err
+            ];
+        }
+
+        let start_sync = Arc::new((Mutex::new(None::<bool>), Condvar::new()));
+        let start_cb = start_sync.clone();
+        let start_block = ConcreteBlock::new(move |err: *mut Object| {
+            let (ref lock, ref cv) = *start_cb;
+            let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+            *g = Some(err.is_null());
+            cv.notify_one();
+        })
+        .copy();
+        let _: () = msg_send![stream, startCaptureWithCompletionHandler: &*start_block];
+        {
+            let (ref lock, ref cv) = *start_sync;
+            let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while g.is_none() {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (g2, _) = cv.wait_timeout(g, rem).unwrap_or_else(|p| p.into_inner());
+                g = g2;
+            }
+            if !g.unwrap_or(false) {
+                let _: () = msg_send![stream, release];
+                (*delegate).set_ivar::<*mut c_void>("_slot", ptr::null_mut());
+                let _: () = msg_send![delegate, release];
+                dispatch_release(queue);
+                anyhow::bail!("SCStream startCaptureWithCompletionHandler failed");
+            }
+        }
+
+        tracing::info!(
+            "macOS ScreenCaptureKit active on {} ({}x{} px, audio={})",
+            display.name,
+            display.pixel_w,
+            display.pixel_h,
+            has_audio_capture == YES
+        );
+
+        Ok(ActiveScStream {
+            stream,
+            delegate,
+            queue,
+            slot_raw,
+            _slot_arc: slot,
+        })
+    }
+}
+
+pub struct MacCapturer {
+    display: MacDisplayInfo,
+    slot: Arc<SharedFrameSlot>,
+    stream: ActiveScStream,
+    reacquire_gen: u64,
+    started_at: Instant,
+    last_cursor_pos: Option<(i32, i32)>,
+}
+
+impl MacCapturer {
+    pub fn open_monitor(monitor_index: u32) -> anyhow::Result<Self> {
+        let displays = list_displays();
+        let idx = (monitor_index as usize).min(displays.len().saturating_sub(1));
+        let display = displays
+            .into_iter()
+            .nth(idx)
+            .context("no active macOS display found")?;
+        Self::open_display(display)
+    }
+
+    pub fn open_device(device_name: &str) -> anyhow::Result<Self> {
+        let displays = list_displays();
+        let display = displays
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case(device_name))
+            .cloned()
+            .or_else(|| displays.into_iter().next())
+            .context("no active macOS display found")?;
+        Self::open_display(display)
+    }
+
+    fn open_display(display: MacDisplayInfo) -> anyhow::Result<Self> {
+        let slot = SharedFrameSlot::new();
+        let stream = start_sc_stream_for_display(&display, slot.clone())?;
+        Ok(Self {
+            display,
+            slot,
+            stream,
+            reacquire_gen: 1,
+            started_at: Instant::now(),
+            last_cursor_pos: None,
+        })
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.display.pixel_w, self.display.pixel_h)
+    }
+
+    pub fn device_name(&self) -> Option<&str> {
+        Some(self.display.name.as_str())
+    }
+
+    pub fn monitor_index(&self) -> u32 {
+        self.display.index
+    }
+
+    pub fn desktop_rect(&self) -> (i32, i32, i32, i32) {
+        let b = self.display.bounds;
+        (
+            b.origin.x.round() as i32,
+            b.origin.y.round() as i32,
+            (b.origin.x + b.size.width).round() as i32,
+            (b.origin.y + b.size.height).round() as i32,
+        )
+    }
+
+    pub fn reacquire_generation(&self) -> u64 {
+        self.reacquire_gen
+    }
+
+    pub fn switch_monitor_in_place(&mut self, monitor_index: u32) -> anyhow::Result<()> {
+        let displays = list_displays();
+        let idx = (monitor_index as usize).min(displays.len().saturating_sub(1));
+        let next = displays
+            .into_iter()
+            .nth(idx)
+            .context("target macOS display missing")?;
+        if next.id == self.display.id {
+            return Ok(());
+        }
+        let slot = SharedFrameSlot::new();
+        let stream = start_sc_stream_for_display(&next, slot.clone())?;
+        self.stream = stream;
+        self.slot = slot;
+        self.display = next;
+        self.reacquire_gen = self.reacquire_gen.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn switch_device_in_place(&mut self, device_name: &str) -> anyhow::Result<()> {
+        if let Some(idx) = find_monitor_index_by_name(device_name) {
+            return self.switch_monitor_in_place(idx);
+        }
+        Ok(())
+    }
+
+    pub fn poll_next(&mut self, timeout_ms: u32) -> anyhow::Result<CaptureTick> {
+        let mut frame = self
+            .slot
+            .take_wait(Duration::from_millis(u64::from(timeout_ms.clamp(1, 50))));
+        if let Some(ref mut f) = frame {
+            f.timestamp_us = self.started_at.elapsed().as_micros() as u64;
+            if f.width != self.display.pixel_w || f.height != self.display.pixel_h {
+                self.display.pixel_w = f.width;
+                self.display.pixel_h = f.height;
+            }
+        }
+        let cursor = self.sample_cursor();
+        Ok(CaptureTick { frame, cursor })
+    }
+
+    fn sample_cursor(&mut self) -> Option<CursorUpdate> {
+        unsafe {
+            let ev = CGEventCreate(ptr::null());
+            if ev.is_null() {
+                return None;
+            }
+            let pt = CGEventGetLocation(ev);
+            CFRelease(ev as CFTypeRef);
+
+            let b = self.display.bounds;
+            if b.size.width <= 1.0 || b.size.height <= 1.0 {
+                return None;
+            }
+            let inside = pt.x >= b.origin.x
+                && pt.x < b.origin.x + b.size.width
+                && pt.y >= b.origin.y
+                && pt.y < b.origin.y + b.size.height;
+            let rel_x = ((pt.x - b.origin.x) / b.size.width).clamp(0.0, 1.0);
+            let rel_y = ((pt.y - b.origin.y) / b.size.height).clamp(0.0, 1.0);
+            let px_x = (rel_x * f64::from(self.display.pixel_w.saturating_sub(1))).round() as i32;
+            let px_y = (rel_y * f64::from(self.display.pixel_h.saturating_sub(1))).round() as i32;
+
+            if self.last_cursor_pos == Some((px_x, px_y)) {
+                return None;
+            }
+            self.last_cursor_pos = Some((px_x, px_y));
+            let shape: Option<CursorShapeData> = None;
+            Some(CursorUpdate {
+                x: px_x,
+                y: px_y,
+                visible: inside,
+                shape,
+            })
+        }
+    }
+}

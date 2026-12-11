@@ -105,11 +105,7 @@ pub fn spawn_remote_viewer_process(
 
         // Redirect child stderr to a dedicated file instead of a parent-owned anonymous pipe so
         // self-updating & restarting the parent Launcher NEVER breaks an open remote control session!
-        let err_log_dir = std::env::var_os("LOCALAPPDATA")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("AetherDesk")
-            .join("logs");
+        let err_log_dir = crate::app_data_dir(false).join("logs");
         let _ = std::fs::create_dir_all(&err_log_dir);
         let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
