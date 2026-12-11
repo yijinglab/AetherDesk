@@ -78,11 +78,22 @@ pub const CAP_AUDIO_CONTROL: u32 = 1 << 15;
 /// Indicates peer support for `FileTransferFrame::DropFilesOffer` recursive drag-and-drop
 /// file/folder transfer with direct target-window copy/paste on the remote Host.
 pub const CAP_DRAG_DROP_FILES: u32 = 1 << 16;
+/// Indicates Viewer support for receiving pre-`AuthResult` `ControlMessage::HostNotice` frames
+/// (such as `"waiting_host_manual_approval"`) while the Host prompts for secondary confirmation.
+pub const CAP_MANUAL_APPROVAL_NOTICE: u32 = 1 << 17;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
     | CAP_FILE_TRANSFER
     | CAP_AUDIO_STREAM;
+
+/// Wire-stable `ControlMessage::AuthResult { accepted: false, reason }` strings shared between
+/// Host authentication and Viewer localized error classification.
+pub const AUTH_REJECT_INVALID_PASSCODE: &str = "invalid 6-digit verification code";
+pub const AUTH_REJECT_INVALID_DUAL_PASSCODE: &str =
+    "invalid verification code or unattended password";
+pub const AUTH_REJECT_MANUAL_DECLINED: &str = "host_manual_approval_declined";
+pub const AUTH_REJECT_MANUAL_TIMEOUT: &str = "host_manual_approval_timeout";
 
 #[derive(Debug, Error)]
 pub enum ProtoError {

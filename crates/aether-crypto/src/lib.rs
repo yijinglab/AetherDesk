@@ -1,4 +1,6 @@
-use aether_proto::{derive_short_code_from_pubkey, normalize_short_code};
+use aether_proto::{
+    derive_short_code_from_pubkey, format_short_code_pretty, normalize_short_code,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use rand::Rng;
@@ -322,6 +324,168 @@ impl UnattendedPasscodeStore {
     pub fn clear(&self) -> Result<(), CryptoError> {
         if self.file_path.exists() {
             std::fs::remove_file(&self.file_path)?;
+        }
+        Ok(())
+    }
+}
+
+/// Normalizes either a 9-digit Luhn short code (e.g. `"712-904-331"`, `"712 904 331"`,
+/// `"712904331@signal"`) or an `aether://<64-hex-pubkey>?...` direct-connect ticket into the
+/// canonical 9-digit peer key so saved credentials unify across both formats.
+pub fn canonical_peer_key(target: &str) -> Option<String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("aether://") {
+        let host_hex = rest.split(['?', '/', '#']).next()?.trim();
+        let raw = hex::decode(host_hex).ok()?;
+        let pk: [u8; 32] = raw.try_into().ok()?;
+        return Some(derive_short_code_from_pubkey(&pk, 0));
+    }
+    let code_part = trimmed.split('@').next().unwrap_or(trimmed);
+    normalize_short_code(code_part).ok()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SavedPeerAuthPayload {
+    #[serde(default)]
+    last_target: String,
+    #[serde(default)]
+    passcodes_by_peer: BTreeMap<String, String>,
+}
+
+/// DPAPI-sealed persistent store for the last connected remote target and per-peer connection
+/// passcodes, keyed by [`canonical_peer_key`] so 9-digit codes and `aether://` tickets share one entry.
+#[derive(Debug, Clone)]
+pub struct SavedPeerAuthStore {
+    file_path: PathBuf,
+    machine_scope: bool,
+}
+
+impl SavedPeerAuthStore {
+    pub fn with_path(file_path: PathBuf, machine_scope: bool) -> Self {
+        Self {
+            file_path,
+            machine_scope,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.file_path
+    }
+
+    pub fn last_target(&self) -> Option<String> {
+        let data = self.load_payload();
+        let trimmed = data.last_target.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    pub fn get_passcode(&self, target: &str) -> Option<String> {
+        let key = canonical_peer_key(target)?;
+        let data = self.load_payload();
+        let pwd = data.passcodes_by_peer.get(&key)?.trim();
+        if pwd.is_empty() {
+            None
+        } else {
+            Some(pwd.to_string())
+        }
+    }
+
+    pub fn record_connect_attempt(&self, target: &str, passcode: &str) -> Result<(), CryptoError> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let mut data = self.load_payload();
+        data.last_target = if !trimmed.starts_with("aether://") && !trimmed.contains('@') {
+            if let Ok(norm) = normalize_short_code(trimmed) {
+                format_short_code_pretty(&norm)
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            trimmed.to_string()
+        };
+        if let Some(key) = canonical_peer_key(trimmed) {
+            let clean_pwd = passcode.trim();
+            if !clean_pwd.is_empty() {
+                data.passcodes_by_peer.insert(key, clean_pwd.to_string());
+            }
+        }
+        self.save_payload(&data)
+    }
+
+    pub fn clear_passcode(&self, target: &str) -> Result<(), CryptoError> {
+        let Some(key) = canonical_peer_key(target) else {
+            return Ok(());
+        };
+        let mut data = self.load_payload();
+        if data.passcodes_by_peer.remove(&key).is_some() {
+            self.save_payload(&data)?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_peer(&self, target: &str) -> Result<(), CryptoError> {
+        let key = canonical_peer_key(target);
+        let mut data = self.load_payload();
+        let mut changed = false;
+        if let Some(ref k) = key {
+            if data.passcodes_by_peer.remove(k).is_some() {
+                changed = true;
+            }
+        }
+        let last_matches = !data.last_target.is_empty()
+            && ((key.is_some() && canonical_peer_key(&data.last_target) == key)
+                || data.last_target.trim() == target.trim());
+        if last_matches {
+            data.last_target.clear();
+            changed = true;
+        }
+        if changed {
+            self.save_payload(&data)?;
+        }
+        Ok(())
+    }
+
+    fn load_payload(&self) -> SavedPeerAuthPayload {
+        std::fs::read(&self.file_path)
+            .ok()
+            .and_then(|sealed| unseal_secret_bytes(&sealed).ok())
+            .and_then(|raw| serde_json::from_slice::<SavedPeerAuthPayload>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_payload(&self, payload: &SavedPeerAuthPayload) -> Result<(), CryptoError> {
+        if let Some(parent) = self.file_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let json = serde_json::to_vec(payload)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let sealed = seal_secret_bytes_scoped(&json, self.machine_scope)?;
+        let tmp_name = format!(
+            "{}.{}.tmp",
+            self.file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("peer_credentials"),
+            std::process::id()
+        );
+        let tmp_path = self.file_path.with_file_name(tmp_name);
+        if std::fs::write(&tmp_path, &sealed).is_ok() {
+            if std::fs::rename(&tmp_path, &self.file_path).is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+                std::fs::write(&self.file_path, &sealed)?;
+            }
+        } else {
+            std::fs::write(&self.file_path, &sealed)?;
         }
         Ok(())
     }
@@ -973,5 +1137,62 @@ mod tests {
             unseal_update_passcode_lease(&tampered, "0.2.111", t0 + 1_000, 120_000),
             None
         );
+    }
+
+    #[test]
+    fn test_saved_peer_auth_store_roundtrip_ticket_unification_and_clear() {
+        let host_id = DeviceIdentity::generate_ephemeral();
+        let raw_code = host_id.short_code().to_string();
+        let pretty_code = format_short_code_pretty(&raw_code);
+        let ticket = format!(
+            "aether://{}?relay=http://47.107.85.52:3340/&code={}",
+            hex::encode(host_id.public_bytes()),
+            raw_code
+        );
+
+        assert_eq!(canonical_peer_key(&raw_code).as_deref(), Some(raw_code.as_str()));
+        assert_eq!(
+            canonical_peer_key(&pretty_code).as_deref(),
+            Some(raw_code.as_str())
+        );
+        assert_eq!(
+            canonical_peer_key(&ticket).as_deref(),
+            Some(raw_code.as_str())
+        );
+        assert_eq!(canonical_peer_key(""), None);
+
+        let base = std::env::temp_dir().join(format!("aether_peer_auth_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let store_path = base.join("peer_credentials.dpapi");
+
+        let store = SavedPeerAuthStore::with_path(store_path.clone(), false);
+        assert_eq!(store.last_target(), None);
+        assert_eq!(store.get_passcode(&pretty_code), None);
+
+        // Save via raw 9-digit code -> last_target stored pretty, retrievable via both code and aether:// ticket.
+        store.record_connect_attempt(&raw_code, "482910").unwrap();
+        let reloaded = SavedPeerAuthStore::with_path(store_path.clone(), false);
+        assert_eq!(reloaded.last_target().as_deref(), Some(pretty_code.as_str()));
+        assert_eq!(reloaded.get_passcode(&pretty_code).as_deref(), Some("482910"));
+        assert_eq!(reloaded.get_passcode(&ticket).as_deref(), Some("482910"));
+
+        // Empty passcode attempt (e.g. whitelist retry) preserves existing saved password while updating last_target.
+        reloaded.record_connect_attempt(&ticket, "").unwrap();
+        assert_eq!(reloaded.last_target().as_deref(), Some(ticket.as_str()));
+        assert_eq!(reloaded.get_passcode(&pretty_code).as_deref(), Some("482910"));
+
+        // Clearing password on auth error removes only the password, keeping last_target.
+        reloaded.clear_passcode(&pretty_code).unwrap();
+        assert_eq!(reloaded.get_passcode(&pretty_code), None);
+        assert_eq!(reloaded.get_passcode(&ticket), None);
+        assert_eq!(reloaded.last_target().as_deref(), Some(ticket.as_str()));
+
+        // Re-save and then remove_peer clears both password and matching last_target.
+        reloaded.record_connect_attempt(&pretty_code, "991122").unwrap();
+        reloaded.remove_peer(&ticket).unwrap();
+        assert_eq!(reloaded.get_passcode(&pretty_code), None);
+        assert_eq!(reloaded.last_target(), None);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

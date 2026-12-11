@@ -8,7 +8,7 @@
 #   3. 自动检测内核/BTF/网卡是否支持 eBPF/XDP，不支持或运行时挂载失败自动降级普通 Relay
 #   4. 强制提示输入必填的 AETHER_RELAY_CONTROL_TOKEN（支持自定义或输入 auto 自动生成）
 #   5. 清晰提示并可选自动放行所需防火墙端口（TCP 8440 / TCP+UDP 3340 / UDP 3478）
-#   6. 优先使用 Docker（零 Docker Hub 依赖 FROM scratch 镜像），无 Docker 自动注册 systemd 服务
+#   6. 优先使用 Docker / Podman（零镜像仓库依赖 FROM scratch），无容器引擎自动注册 systemd 服务
 # ==============================================================================
 set -euo pipefail
 
@@ -24,7 +24,7 @@ CONTROL_TOKEN="${AETHER_RELAY_CONTROL_TOKEN:-}"
 TARGET_VERSION="${AETHER_VERSION:-}"
 GH_PROXY="${GITHUB_PROXY:-}"
 
-FORCE_SYSTEMD=0
+FORCE_RUNTIME="auto" # auto | docker | podman | systemd
 FORCE_NO_XDP=0
 FIREWALL_MODE="ask" # ask | open | skip
 ACTION="install"    # install | status | uninstall
@@ -95,7 +95,9 @@ AetherDesk 信令 + 中继服务一键部署脚本
   --version <TAG>          指定部署版本 Tag（例如 v0.2.110，默认自动拉取最新正式版）
   --gh-proxy <URL>         GitHub 下载加速前缀（例如 https://ghfast.top）
   --install-dir <DIR>      安装目录（默认: /opt/aetherdesk）
-  --systemd                强制注册为 Linux systemd 服务（忽略已安装的 Docker）
+  --docker                 强制使用 Docker 部署
+  --podman                 强制使用 Podman 部署（自动配置开机自启与 SELinux/XDP 权限）
+  --systemd                强制注册为 Linux systemd 服务（忽略已安装的 Docker / Podman）
   --no-xdp                 禁用 eBPF/XDP，直接部署普通高性能中继
   --open-firewall          自动放行本机 ufw / firewalld 防火墙端口（不再交互询问）
   --skip-firewall          跳过本机防火墙自动放行
@@ -156,8 +158,16 @@ parse_args() {
                 INSTALL_DIR="$2"
                 shift 2
                 ;;
+            --docker)
+                FORCE_RUNTIME="docker"
+                shift
+                ;;
+            --podman)
+                FORCE_RUNTIME="podman"
+                shift
+                ;;
             --systemd)
-                FORCE_SYSTEMD=1
+                FORCE_RUNTIME="systemd"
                 shift
                 ;;
             --no-xdp)
@@ -813,42 +823,96 @@ download_release_binaries() {
     fi
 }
 
-# ----------------------- Docker / Systemd 双模式部署 ---------------------------
+# -------------------- Docker / Podman / Systemd 三模式部署 ---------------------
+is_real_docker() {
+    command -v docker >/dev/null 2>&1 || return 1
+    if docker --version 2>/dev/null | grep -qi 'podman'; then
+        return 1
+    fi
+    if docker info 2>/dev/null | grep -qi 'podman'; then
+        return 1
+    fi
+    return 0
+}
+
+try_start_docker_daemon() {
+    if ! docker info >/dev/null 2>&1; then
+        log_warn "检测到已安装 Docker 但服务未启动，正在尝试启动 dockerd..."
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl enable --now docker >/dev/null 2>&1 || true
+        elif command -v service >/dev/null 2>&1; then
+            service docker start >/dev/null 2>&1 || true
+        fi
+        sleep 2
+    fi
+    docker info >/dev/null 2>&1
+}
+
 detect_deploy_mode() {
-    if [ "${FORCE_SYSTEMD}" -eq 1 ]; then
-        DEPLOY_MODE="systemd"
-        log_info "已按 --systemd 参数选择: Linux systemd 原生服务部署"
+    case "${FORCE_RUNTIME}" in
+        systemd)
+            command -v systemctl >/dev/null 2>&1 || die "已指定 --systemd，但未检测到 systemctl"
+            DEPLOY_MODE="systemd"
+            log_info "已按 --systemd 参数选择: Linux systemd 原生服务部署"
+            return 0
+            ;;
+        podman)
+            command -v podman >/dev/null 2>&1 || die "已指定 --podman，但未检测到 podman 命令"
+            podman info >/dev/null 2>&1 || die "podman 运行环境异常（请检查 rootful podman 配置）"
+            DEPLOY_MODE="podman"
+            log_ok "已按 --podman 参数选择: Podman 容器部署（零镜像仓库拉取）"
+            return 0
+            ;;
+        docker)
+            command -v docker >/dev/null 2>&1 || die "已指定 --docker，但未检测到 docker 命令"
+            if is_real_docker; then
+                try_start_docker_daemon || die "Docker 守护进程启动失败"
+                DEPLOY_MODE="docker"
+                if docker compose version >/dev/null 2>&1; then
+                    DOCKER_COMPOSE_CMD="docker compose"
+                elif command -v docker-compose >/dev/null 2>&1; then
+                    DOCKER_COMPOSE_CMD="docker-compose"
+                else
+                    DOCKER_COMPOSE_CMD=""
+                fi
+                log_ok "已按 --docker 参数选择: Docker 容器部署（零 Docker Hub 拉取）"
+                return 0
+            elif command -v podman >/dev/null 2>&1 && podman info >/dev/null 2>&1; then
+                DEPLOY_MODE="podman"
+                log_warn "检测到当前 docker 命令实际为 podman-docker 兼容层，自动使用原生 Podman 模式部署"
+                return 0
+            fi
+            die "未检测到可用的 Docker 引擎"
+            ;;
+    esac
+
+    # auto 模式优先级: Docker -> Podman -> Linux systemd 服务
+    if is_real_docker && try_start_docker_daemon; then
+        DEPLOY_MODE="docker"
+        if docker compose version >/dev/null 2>&1; then
+            DOCKER_COMPOSE_CMD="docker compose"
+        elif command -v docker-compose >/dev/null 2>&1; then
+            DOCKER_COMPOSE_CMD="docker-compose"
+        else
+            DOCKER_COMPOSE_CMD=""
+        fi
+        log_ok "检测到可用 Docker 引擎，将使用 Docker 容器方式部署（零 Docker Hub 拉取）"
+        return 0
+    fi
+
+    if command -v podman >/dev/null 2>&1 && podman info >/dev/null 2>&1; then
+        DEPLOY_MODE="podman"
+        log_ok "检测到可用 Podman 引擎，将使用 Podman 容器方式部署（零镜像仓库拉取 + 开机自启）"
         return 0
     fi
 
     if command -v docker >/dev/null 2>&1; then
-        if ! docker info >/dev/null 2>&1; then
-            log_warn "检测到已安装 Docker 但服务未启动，正在尝试启动 dockerd..."
-            if command -v systemctl >/dev/null 2>&1; then
-                systemctl enable --now docker >/dev/null 2>&1 || true
-            elif command -v service >/dev/null 2>&1; then
-                service docker start >/dev/null 2>&1 || true
-            fi
-            sleep 2
-        fi
-        if docker info >/dev/null 2>&1; then
-            DEPLOY_MODE="docker"
-            if docker compose version >/dev/null 2>&1; then
-                DOCKER_COMPOSE_CMD="docker compose"
-            elif command -v docker-compose >/dev/null 2>&1; then
-                DOCKER_COMPOSE_CMD="docker-compose"
-            else
-                DOCKER_COMPOSE_CMD=""
-            fi
-            log_ok "检测到可用 Docker 引擎，将使用 Docker 容器方式部署（零 Docker Hub 拉取）"
-            return 0
-        fi
         log_warn "Docker 守护进程不可用，自动切换为 Linux systemd 服务部署"
     else
-        log_info "未检测到 Docker，将自动注册为 Linux systemd 系统服务"
+        log_info "未检测到 Docker 或 Podman，将自动注册为 Linux systemd 系统服务"
     fi
 
-    command -v systemctl >/dev/null 2>&1 || die "既无可用 Docker，也未检测到 systemctl，无法注册后台服务"
+    command -v systemctl >/dev/null 2>&1 || die "既无可用 Docker/Podman，也未检测到 systemctl，无法注册后台服务"
     DEPLOY_MODE="systemd"
 }
 
@@ -903,9 +967,17 @@ stop_conflicting_systemd_units() {
     fi
 }
 
-stop_conflicting_docker_containers() {
-    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+stop_conflicting_containers() {
+    local skip_engine="${1:-none}"
+    if [ "${skip_engine}" != "docker" ] && is_real_docker && docker info >/dev/null 2>&1; then
         docker rm -f aether-signal aether-relay >/dev/null 2>&1 || true
+    fi
+    if [ "${skip_engine}" != "podman" ] && command -v podman >/dev/null 2>&1; then
+        podman rm -f aether-signal aether-relay >/dev/null 2>&1 || true
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl stop aether-podman-containers.service 2>/dev/null || true
+            systemctl disable aether-podman-containers.service 2>/dev/null || true
+        fi
     fi
 }
 
@@ -1084,6 +1156,7 @@ start_docker_stack() {
 
 deploy_via_docker() {
     stop_conflicting_systemd_units
+    stop_conflicting_containers "docker"
     write_env_file "${INSTALL_DIR}/.env"
     build_local_scratch_docker_images
     write_docker_compose_file
@@ -1092,8 +1165,137 @@ deploy_via_docker() {
     log_ok "Docker 容器 aether-signal 与 aether-relay 已启动"
 }
 
+build_local_scratch_podman_images() {
+    local build_ctx="${INSTALL_DIR}/.podman-build"
+    rm -rf "${build_ctx}"
+    mkdir -p "${build_ctx}"
+    cp -f "${INSTALL_DIR}/bin/aether-signal" "${build_ctx}/aether-signal"
+    cp -f "${INSTALL_DIR}/bin/aether-relay" "${build_ctx}/aether-relay"
+
+    cat > "${build_ctx}/Dockerfile.signal" <<'EOF'
+FROM scratch
+COPY aether-signal /aether-signal
+VOLUME ["/data"]
+ENTRYPOINT ["/aether-signal"]
+EOF
+
+    cat > "${build_ctx}/Dockerfile.relay" <<'EOF'
+FROM scratch
+COPY aether-relay /aether-relay
+ENTRYPOINT ["/aether-relay"]
+EOF
+
+    log_info "使用 Podman 构建零依赖本地镜像 localhost/aether-signal:${RELEASE_TAG} (FROM scratch)..."
+    podman build -q -f "${build_ctx}/Dockerfile.signal" \
+        -t "localhost/aether-signal:${RELEASE_TAG}" \
+        -t "localhost/aether-signal:latest" \
+        "${build_ctx}" >/dev/null
+
+    local relay_tag_suffix="std"
+    [ "${USE_XDP}" -eq 1 ] && relay_tag_suffix="xdp"
+    log_info "使用 Podman 构建零依赖本地镜像 localhost/aether-relay:${RELEASE_TAG}-${relay_tag_suffix} (FROM scratch)..."
+    podman build -q -f "${build_ctx}/Dockerfile.relay" \
+        -t "localhost/aether-relay:${RELEASE_TAG}-${relay_tag_suffix}" \
+        -t "localhost/aether-relay:latest" \
+        "${build_ctx}" >/dev/null
+
+    rm -rf "${build_ctx}"
+}
+
+enable_podman_reboot_autostart() {
+    if ! command -v systemctl >/dev/null 2>&1; then
+        return 0
+    fi
+    if systemctl list-unit-files podman-restart.service 2>/dev/null | grep -q 'podman-restart.service'; then
+        systemctl enable --now podman-restart.service >/dev/null 2>&1 || true
+        log_ok "已启用 podman-restart.service（服务器重启后自动拉起容器）"
+    else
+        cat > /etc/systemd/system/aether-podman-containers.service <<'EOF'
+[Unit]
+Description=AetherDesk Podman Signal & Relay Containers
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/env podman start aether-signal aether-relay
+ExecStop=/usr/bin/env podman stop -t 5 aether-signal aether-relay
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload
+        systemctl enable aether-podman-containers.service >/dev/null 2>&1 || true
+        log_ok "已注册 aether-podman-containers.service 实现 Podman 开机自动启动"
+    fi
+}
+
+start_podman_stack() {
+    if command -v chcon >/dev/null 2>&1; then
+        chcon -Rt svirt_sandbox_file_t "${INSTALL_DIR}/data" 2>/dev/null || true
+    fi
+
+    podman rm -f aether-signal aether-relay >/dev/null 2>&1 || true
+    podman run -d \
+        --name aether-signal \
+        --restart=always \
+        --network host \
+        --ulimit nofile=65536:65536 \
+        -v "${INSTALL_DIR}/data:/data" \
+        -e "RUST_LOG=info" \
+        -e "AETHER_SIGNAL_BIND=0.0.0.0:${SIGNAL_PORT}" \
+        -e "AETHER_SIGNAL_DB_PATH=/data/leases.redb" \
+        localhost/aether-signal:latest >/dev/null
+
+    local relay_args=(
+        -d
+        --name aether-relay
+        --restart=always
+        --network host
+        --ulimit nofile=65536:65536
+        -e "RUST_LOG=info"
+        -e "AETHER_RELAY_HTTP_BIND=0.0.0.0:${RELAY_PORT}"
+        -e "AETHER_RELAY_UDP_BIND=0.0.0.0:${RELAY_UDP_PORT}"
+        -e "AETHER_RELAY_UDP_WORKERS=${RELAY_UDP_WORKERS}"
+        -e "AETHER_RELAY_UDP_SOCK_BUF_MB=${RELAY_UDP_SOCK_BUF_MB}"
+        -e "AETHER_RELAY_UDP_SESSION_MBPS=${RELAY_UDP_SESSION_MBPS}"
+        -e "AETHER_RELAY_CONTROL_TOKEN=${CONTROL_TOKEN}"
+    )
+    if [ "${USE_XDP}" -eq 1 ]; then
+        # CentOS/RHEL/Rocky SELinux Enforcing 下必须关闭容器标签限制，否则 container_t 会阻断 bpf() 与 BTF 读取
+        relay_args+=(
+            --security-opt label=disable
+            --cap-add=NET_ADMIN
+            --cap-add=SYS_ADMIN
+            --cap-add=SYS_RESOURCE
+            --cap-add=SYS_NICE
+            --ulimit memlock=-1:-1
+            -v /sys/kernel/btf/vmlinux:/sys/kernel/btf/vmlinux:ro
+            -e "AETHER_RELAY_XDP_IFACE=${DEFAULT_IFACE}"
+        )
+        if [ "${HAS_CAP_BPF}" -eq 1 ]; then
+            relay_args+=(--cap-add=BPF --cap-add=PERFMON)
+        fi
+    fi
+
+    podman run "${relay_args[@]}" localhost/aether-relay:latest >/dev/null
+}
+
+deploy_via_podman() {
+    stop_conflicting_systemd_units
+    stop_conflicting_containers "podman"
+    write_env_file "${INSTALL_DIR}/.env"
+    build_local_scratch_podman_images
+    write_docker_compose_file
+    start_podman_stack
+    enable_podman_reboot_autostart
+    write_deploy_meta
+    log_ok "Podman 容器 aether-signal 与 aether-relay 已启动"
+}
+
 deploy_via_systemd() {
-    stop_conflicting_docker_containers
+    stop_conflicting_containers "none"
     write_env_file "${INSTALL_DIR}/aetherdesk.env"
 
     cat > /etc/systemd/system/aether-signal.service <<EOF
@@ -1154,6 +1356,15 @@ deploy_services() {
                 die "Docker 容器部署失败，请执行 docker logs aether-relay 排查原因"
             fi
         fi
+    elif [ "${DEPLOY_MODE}" = "podman" ]; then
+        if ! deploy_via_podman; then
+            if [ "${USE_XDP}" -eq 1 ]; then
+                log_warn "Podman XDP 模式启动受限（可能宿主机策略/版本不支持 BPF 权限），将自动回退为普通 Relay..."
+                fallback_to_standard_relay
+            else
+                die "Podman 容器部署失败，请执行 podman logs aether-relay 排查原因"
+            fi
+        fi
     else
         deploy_via_systemd
     fi
@@ -1165,6 +1376,8 @@ fallback_to_standard_relay() {
     download_elf_binary "aether-relay-linux-x64" "${INSTALL_DIR}/bin/aether-relay"
     if [ "${DEPLOY_MODE}" = "docker" ]; then
         deploy_via_docker
+    elif [ "${DEPLOY_MODE}" = "podman" ]; then
+        deploy_via_podman
     else
         deploy_via_systemd
     fi
@@ -1253,6 +1466,8 @@ case "${cmd}" in
         echo ""
         if [ "${DEPLOY_MODE}" = "docker" ]; then
             docker ps -a --filter "name=^aether-(signal|relay)$" --format "table {{.Names}}\t{{.Image}}\t{{.Status}}"
+        elif [ "${DEPLOY_MODE}" = "podman" ]; then
+            podman ps -a --filter "name=^aether-(signal|relay)$" --format "table {{.Names}}\t{{.Image}}\t{{.Status}}"
         else
             systemctl --no-pager -l status aether-signal.service aether-relay.service || true
         fi
@@ -1278,6 +1493,11 @@ case "${cmd}" in
                     fi
                     ;;
             esac
+        elif [ "${DEPLOY_MODE}" = "podman" ]; then
+            case "${target}" in
+                signal) podman logs -f --tail 100 aether-signal ;;
+                *)      podman logs -f --tail 100 aether-relay ;;
+            esac
         else
             case "${target}" in
                 signal) journalctl -u aether-signal.service -f -n 100 ;;
@@ -1289,6 +1509,8 @@ case "${cmd}" in
     restart)
         if [ "${DEPLOY_MODE}" = "docker" ]; then
             docker restart aether-signal aether-relay
+        elif [ "${DEPLOY_MODE}" = "podman" ]; then
+            podman restart aether-signal aether-relay
         else
             systemctl restart aether-signal.service aether-relay.service
         fi
@@ -1297,6 +1519,8 @@ case "${cmd}" in
     stop)
         if [ "${DEPLOY_MODE}" = "docker" ]; then
             docker stop aether-signal aether-relay || true
+        elif [ "${DEPLOY_MODE}" = "podman" ]; then
+            podman stop aether-signal aether-relay || true
         else
             systemctl stop aether-signal.service aether-relay.service || true
         fi
@@ -1305,6 +1529,8 @@ case "${cmd}" in
     start)
         if [ "${DEPLOY_MODE}" = "docker" ]; then
             docker start aether-signal aether-relay
+        elif [ "${DEPLOY_MODE}" = "podman" ]; then
+            podman start aether-signal aether-relay
         else
             systemctl start aether-signal.service aether-relay.service
         fi
@@ -1330,9 +1556,9 @@ run_status_action() {
 
 run_uninstall_action() {
     log_step "卸载 AetherDesk 信令与中继服务"
-    stop_conflicting_docker_containers
+    stop_conflicting_containers "none"
     stop_conflicting_systemd_units
-    rm -f /etc/systemd/system/aether-signal.service /etc/systemd/system/aether-relay.service
+    rm -f /etc/systemd/system/aether-signal.service /etc/systemd/system/aether-relay.service /etc/systemd/system/aether-podman-containers.service
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload 2>/dev/null || true
     fi
@@ -1355,6 +1581,8 @@ print_final_summary() {
     local deploy_desc
     if [ "${DEPLOY_MODE}" = "docker" ]; then
         deploy_desc="Docker 容器 (${INSTALL_DIR}/docker-compose.yml)"
+    elif [ "${DEPLOY_MODE}" = "podman" ]; then
+        deploy_desc="Podman 容器 (rootful · 已配置重启自启)"
     else
         deploy_desc="Linux systemd 系统服务 (aether-signal.service + aether-relay.service)"
     fi

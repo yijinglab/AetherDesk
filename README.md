@@ -98,7 +98,7 @@ sudo bash install-server.sh
 - **强制提示必填 Token**：交互式提示输入必填的 `AETHER_RELAY_CONTROL_TOKEN`（支持自定义密钥或输入 `auto` 自动生成 32 位随机安全密钥，也可通过 `--token <密钥>` 非交互传入）。
 - **自动服务器内核优化**：自动写入 `/etc/sysctl.d/99-aether-desk.conf`（开启 `FQ` + `BBR`、32 MiB Socket 收发缓冲、50µs NAPI 轮询、高并发句柄上限）并优化默认出口网卡队列。
 - **自动检测 eBPF/XDP 并兜底**：自动检查内核版本（`>= 5.4`）、`/sys/kernel/btf/vmlinux` 与二层以太网卡；支持则自动部署 `aether-relay-xdp-linux-x64`（若运行时内核/云厂商网卡不支持挂载，自动平滑切换为标准 `aether-relay-linux-x64`）。
-- **Docker 优先，无 Docker 自动注册 Linux 服务**：检测到 Docker 引擎时使用零 Docker Hub 依赖的本地 `FROM scratch` 容器编排；未安装 Docker 时自动注册并启动 `aether-signal.service` 与 `aether-relay.service` 系统服务，同时安装快捷运维命令 `aetherdesk-server {status|logs|start|stop|restart}`。
+- **Docker / Podman 优先，无容器引擎自动注册 Linux 服务**：按 `Docker -> Podman -> systemd` 自动探测（自动识别 RHEL/CentOS 的 `podman-docker` 兼容层，构建零镜像仓库依赖的本地 `FROM scratch` 容器，Podman 模式自动启用 `podman-restart.service` 与 SELinux/XDP 兼容参数）；未安装容器引擎时自动注册并启动 `aether-signal.service` 与 `aether-relay.service`，同时安装快捷运维命令 `aetherdesk-server {status|logs|start|stop|restart}`。
 - **端口放行提示与本机防火墙辅助**：自动提醒需在**云服务器安全组**放行 `TCP 8440`、`TCP/UDP 3340`、`UDP 3478`，并支持自动放行本机已开启的 `ufw` / `firewalld`。
 
 常用参数示例：
@@ -107,7 +107,9 @@ sudo bash install-server.sh
 # 指定 Token 与加速镜像，非交互一键部署（支持重复执行无缝升级最新版）
 sudo bash install-server.sh --token "your-strong-secret-token" --gh-proxy https://ghfast.top --open-firewall
 
-# 强制使用 Linux systemd 服务部署（不使用 Docker）或强制使用普通中继（禁用 XDP）
+# 显式指定使用 Podman / Docker / Linux systemd 服务部署，或强制禁用 XDP
+sudo bash install-server.sh --podman
+sudo bash install-server.sh --docker
 sudo bash install-server.sh --systemd
 sudo bash install-server.sh --no-xdp
 

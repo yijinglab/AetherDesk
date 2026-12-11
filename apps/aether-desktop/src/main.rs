@@ -7,12 +7,16 @@ mod viewer_worker;
 
 use aether_capture::DesktopCapturer;
 use aether_crypto::{
-    generate_6digit_passcode, DeviceIdentity, TrustedPeerStore, UnattendedPasscodeStore,
+    generate_6digit_passcode, DeviceIdentity, SavedPeerAuthStore, TrustedPeerStore,
+    UnattendedPasscodeStore,
 };
 use aether_input::{
     enable_per_monitor_dpi_awareness, is_process_elevated, relaunch_as_admin_with_args,
 };
-use aether_net::{AetherNode, KnownPeerStore};
+use aether_net::{
+    AetherNode, IncomingApprovalRequest, KnownPeerStore, ManualApprovalDecision,
+    ManualApprovalHandler,
+};
 use aether_proto::format_short_code_pretty;
 use aether_signal::{build_signal_router, SignalServerState};
 use parking_lot::{Mutex, RwLock};
@@ -101,6 +105,61 @@ fn unattended_passcode_path(machine_scope: bool) -> PathBuf {
     app_data_dir(machine_scope).join("unattended_passcode.dpapi")
 }
 
+fn saved_peer_auth_path(machine_scope: bool) -> PathBuf {
+    app_data_dir(machine_scope).join("peer_credentials.dpapi")
+}
+
+/// Dual-scope DPAPI peer credential store: writes to both user (`%LOCALAPPDATA%`) and machine
+/// (`C:\ProgramData`) scopes and reads primary-first with fallback so elevated and non-elevated
+/// sessions always share saved peer targets and passwords seamlessly.
+#[derive(Clone)]
+struct DualScopeSavedPeerAuth {
+    primary: SavedPeerAuthStore,
+    secondary: SavedPeerAuthStore,
+}
+
+impl DualScopeSavedPeerAuth {
+    fn new(use_machine_primary: bool) -> Self {
+        Self {
+            primary: SavedPeerAuthStore::with_path(
+                saved_peer_auth_path(use_machine_primary),
+                use_machine_primary,
+            ),
+            secondary: SavedPeerAuthStore::with_path(
+                saved_peer_auth_path(!use_machine_primary),
+                !use_machine_primary,
+            ),
+        }
+    }
+
+    fn last_target(&self) -> Option<String> {
+        self.primary
+            .last_target()
+            .or_else(|| self.secondary.last_target())
+    }
+
+    fn get_passcode(&self, target: &str) -> Option<String> {
+        self.primary
+            .get_passcode(target)
+            .or_else(|| self.secondary.get_passcode(target))
+    }
+
+    fn record_connect_attempt(&self, target: &str, passcode: &str) {
+        let _ = self.primary.record_connect_attempt(target, passcode);
+        let _ = self.secondary.record_connect_attempt(target, passcode);
+    }
+
+    fn clear_passcode(&self, target: &str) {
+        let _ = self.primary.clear_passcode(target);
+        let _ = self.secondary.clear_passcode(target);
+    }
+
+    fn remove_peer(&self, target: &str) {
+        let _ = self.primary.remove_peer(target);
+        let _ = self.secondary.remove_peer(target);
+    }
+}
+
 fn machine_identity_key_path() -> PathBuf {
     app_data_dir(true).join("device_identity.dpapi")
 }
@@ -149,6 +208,15 @@ fn read_json_file<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     serde_json::from_slice(&bytes).ok()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PendingApprovalIpc {
+    pub request_id: u64,
+    pub viewer_short_code: String,
+    pub viewer_endpoint_hex: String,
+    pub auth_method: String,
+    pub expires_at_unix_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct ServiceHostCommand {
     pub cmd_seq: u64,
@@ -162,6 +230,12 @@ struct ServiceHostCommand {
     pub issued_at_unix_ms: u64,
     #[serde(default)]
     pub prepare_update_restart_seq: u64,
+    #[serde(default)]
+    pub require_manual_approval: bool,
+    #[serde(default)]
+    pub approval_response_id: u64,
+    #[serde(default)]
+    pub approval_accepted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -175,6 +249,235 @@ struct ServiceHostStatus {
     pub active_sharing_banner: String,
     pub active_passcode: String,
     pub passcode_rotate_seq: u64,
+    #[serde(default)]
+    pub pending_approval: Option<PendingApprovalIpc>,
+}
+
+fn format_hex_fingerprint(hex_str: &str) -> String {
+    let clean: String = hex_str.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if clean.len() > 24 {
+        format!("{}...{}", &clean[..12], &clean[clean.len() - 8..])
+    } else {
+        clean
+    }
+}
+
+enum ActiveApprovalTarget {
+    Local(tokio::sync::oneshot::Sender<bool>),
+    Service { request_id: u64 },
+}
+
+struct ActiveGuiApproval {
+    token: u64,
+    target: ActiveApprovalTarget,
+}
+
+/// Coordinates Host-side secondary confirmation modals inside the Launcher GUI for both
+/// in-process interactive Host sessions and `AetherDeskSvc` (`--headless-host`) IPC requests.
+struct GuiApprovalPromptController {
+    active: Mutex<Option<ActiveGuiApproval>>,
+    token_seq: AtomicU64,
+    last_answered_service_req_id: AtomicU64,
+    ui_weak: slint::Weak<MainWindow>,
+    ipc_cmd: Arc<GuiServiceCmdSync>,
+}
+
+impl GuiApprovalPromptController {
+    fn new(ui_weak: slint::Weak<MainWindow>, ipc_cmd: Arc<GuiServiceCmdSync>) -> Arc<Self> {
+        Arc::new(Self {
+            active: Mutex::new(None),
+            token_seq: AtomicU64::new(0),
+            last_answered_service_req_id: AtomicU64::new(0),
+            ui_weak,
+            ipc_cmd,
+        })
+    }
+
+    fn present_local(
+        self: &Arc<Self>,
+        req: IncomingApprovalRequest,
+    ) -> tokio::sync::oneshot::Receiver<bool> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let token = self.token_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.active.lock() = Some(ActiveGuiApproval {
+            token,
+            target: ActiveApprovalTarget::Local(tx),
+        });
+        let caller_code = format_short_code_pretty(&req.viewer_short_code);
+        let caller_pubkey = format_hex_fingerprint(&hex::encode(req.viewer_endpoint_id));
+        let auth_method = if req.via_trusted_whitelist {
+            "公钥白名单已验证".to_string()
+        } else {
+            "连接密码已验证".to_string()
+        };
+        self.open_modal_with_countdown(token, caller_code, caller_pubkey, auth_method, 30);
+        rx
+    }
+
+    fn present_service_ipc(self: &Arc<Self>, pending: &PendingApprovalIpc) {
+        if self.last_answered_service_req_id.load(Ordering::Acquire) == pending.request_id {
+            return;
+        }
+        {
+            let guard = self.active.lock();
+            if let Some(ActiveGuiApproval {
+                target: ActiveApprovalTarget::Service { request_id },
+                ..
+            }) = guard.as_ref()
+            {
+                if *request_id == pending.request_id {
+                    return;
+                }
+            }
+        }
+        let remaining_ms = pending.expires_at_unix_ms.saturating_sub(now_unix_ms());
+        if remaining_ms == 0 {
+            return;
+        }
+        let initial_secs = remaining_ms.div_ceil(1000).clamp(1, 30) as i32;
+        let token = self.token_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.active.lock() = Some(ActiveGuiApproval {
+            token,
+            target: ActiveApprovalTarget::Service {
+                request_id: pending.request_id,
+            },
+        });
+        let caller_code = format_short_code_pretty(&pending.viewer_short_code);
+        let caller_pubkey = format_hex_fingerprint(&pending.viewer_endpoint_hex);
+        self.open_modal_with_countdown(
+            token,
+            caller_code,
+            caller_pubkey,
+            pending.auth_method.clone(),
+            initial_secs,
+        );
+    }
+
+    fn dismiss_service_if_cleared(&self, active_service_req_id: Option<u64>) {
+        let should_close = {
+            let mut guard = self.active.lock();
+            match guard.as_ref() {
+                Some(ActiveGuiApproval {
+                    target: ActiveApprovalTarget::Service { request_id },
+                    ..
+                }) if active_service_req_id != Some(*request_id) => {
+                    *guard = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if should_close {
+            let ui_cb = self.ui_weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = ui_cb.upgrade() {
+                    w.set_approval_modal_open(false);
+                }
+            });
+        }
+    }
+
+    fn respond(&self, accepted: bool) {
+        let active = self.active.lock().take();
+        let ui_cb = self.ui_weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = ui_cb.upgrade() {
+                w.set_approval_modal_open(false);
+                w.set_status_text(
+                    if accepted {
+                        "已接受远程控制请求"
+                    } else {
+                        "已拒绝远程控制请求"
+                    }
+                    .into(),
+                );
+            }
+        });
+        if let Some(item) = active {
+            match item.target {
+                ActiveApprovalTarget::Local(tx) => {
+                    let _ = tx.send(accepted);
+                }
+                ActiveApprovalTarget::Service { request_id } => {
+                    self.last_answered_service_req_id
+                        .store(request_id, Ordering::Release);
+                    self.ipc_cmd.update(|c| {
+                        c.approval_response_id = request_id;
+                        c.approval_accepted = accepted;
+                    });
+                }
+            }
+        }
+    }
+
+    fn open_modal_with_countdown(
+        self: &Arc<Self>,
+        token: u64,
+        caller_code: String,
+        caller_pubkey: String,
+        auth_method: String,
+        initial_secs: i32,
+    ) {
+        let ui_open = self.ui_weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(w) = ui_open.upgrade() {
+                w.set_approval_caller_code(caller_code.into());
+                w.set_approval_caller_pubkey(caller_pubkey.into());
+                w.set_approval_auth_method(auth_method.into());
+                w.set_approval_remaining_secs(initial_secs);
+                w.set_approval_modal_open(true);
+                let _ = w.show();
+                service_tray::bring_main_window_to_front();
+            }
+        });
+
+        let ctrl = Arc::clone(self);
+        std::thread::spawn(move || {
+            for rem in (0..initial_secs).rev() {
+                std::thread::sleep(Duration::from_secs(1));
+                let still_active = {
+                    let guard = ctrl.active.lock();
+                    guard.as_ref().is_some_and(|a| a.token == token)
+                };
+                if !still_active {
+                    break;
+                }
+                if rem == 0 {
+                    let expired = {
+                        let mut guard = ctrl.active.lock();
+                        if guard.as_ref().is_some_and(|a| a.token == token) {
+                            guard.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(ActiveGuiApproval {
+                        target: ActiveApprovalTarget::Service { request_id },
+                        ..
+                    }) = expired
+                    {
+                        ctrl.last_answered_service_req_id
+                            .store(request_id, Ordering::Release);
+                    }
+                    let ui_exp = ctrl.ui_weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = ui_exp.upgrade() {
+                            w.set_approval_remaining_secs(0);
+                            w.set_approval_modal_open(false);
+                            w.set_status_text("远程控制二次验证超时，已自动拒绝".into());
+                        }
+                    });
+                    break;
+                }
+                let ui_tick = ctrl.ui_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = ui_tick.upgrade() {
+                        w.set_approval_remaining_secs(rem);
+                    }
+                });
+            }
+        });
+    }
 }
 
 struct GuiServiceCmdSync {
@@ -253,10 +556,10 @@ fn consume_one_time_update_passcode_lease() -> Option<String> {
 }
 
 /// Unifies `%LOCALAPPDATA%\AetherDesk` and `C:\ProgramData\AetherDesk` into a single canonical
-/// machine-scoped identity & config directory so the interactive GUI and `AetherDeskSvc`
-/// (`NT AUTHORITY\SYSTEM`) always serve the exact same 9-digit Short Code, trusted device
-/// whitelist, unattended password, and Signal/Relay endpoints.
-fn unify_machine_identity_and_settings() -> anyhow::Result<DeviceIdentity> {
+/// machine-scoped identity & config directory so the interactive GUI, `--internal-viewer`, and
+/// `AetherDeskSvc` (`NT AUTHORITY\SYSTEM`) always share the exact same 9-digit Short Code,
+/// Ed25519 public key, trusted device whitelist, unattended password, and Signal/Relay endpoints.
+pub(crate) fn unify_machine_identity_and_settings() -> anyhow::Result<DeviceIdentity> {
     service_tray::ensure_shared_programdata_acl(&app_data_dir(true));
     let marker = identity_unified_marker_path();
     let user_key = identity_key_path();
@@ -289,6 +592,7 @@ fn unify_machine_identity_and_settings() -> anyhow::Result<DeviceIdentity> {
                 "relay_url.txt",
                 "relay_control_token.txt",
                 "auto_rotate_passcode.txt",
+                "require_manual_approval.txt",
                 "degrade_policy.txt",
             ] {
                 let src = app_data_dir(false).join(fname);
@@ -428,6 +732,31 @@ fn save_auto_rotate_passcode(enabled: bool) {
     }
 }
 
+fn manual_approval_settings_path(machine_scope: bool) -> PathBuf {
+    app_data_dir(machine_scope).join("require_manual_approval.txt")
+}
+
+fn load_saved_manual_approval() -> bool {
+    std::fs::read_to_string(manual_approval_settings_path(true))
+        .or_else(|_| std::fs::read_to_string(manual_approval_settings_path(false)))
+        .ok()
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+fn save_manual_approval(enabled: bool) {
+    let val = if enabled { "1" } else { "0" };
+    for path in [
+        manual_approval_settings_path(false),
+        manual_approval_settings_path(true),
+    ] {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, val);
+    }
+}
+
 fn degrade_policy_settings_path() -> PathBuf {
     app_data_dir(false).join("degrade_policy.txt")
 }
@@ -509,7 +838,7 @@ async fn apply_signal_and_relay_live(
     let _ = std::fs::write(app_data_dir(true).join("signal_url.txt"), url_str.trim());
     let _ = std::fs::write(app_data_dir(true).join("relay_url.txt"), relay_str.trim());
     if let Err(err) = node.set_custom_relay(Some(relay_str.clone())).await {
-        let msg = format!("Invalid relay URL: {err}");
+        let msg = format!("中继地址无效: {err}");
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(w) = ui_inner.upgrade() {
                 w.set_status_text(msg.into());
@@ -525,9 +854,9 @@ async fn apply_signal_and_relay_live(
             let ticket = node.export_direct_ticket();
             let relay_desc = node.active_relay_summary();
             let msg = match res {
-                Ok(()) => format!("Active: Signal={url_str} | Relay={relay_desc}"),
+                Ok(()) => format!("已生效: 信令={url_str} | 中继={relay_desc}"),
                 Err(err) => {
-                    format!("Relay active ({relay_desc}), Signal publish failed: {err}")
+                    format!("中继已就绪 ({relay_desc})，信令注册失败: {err}")
                 }
             };
             let _ = slint::invoke_from_event_loop(move || {
@@ -538,7 +867,7 @@ async fn apply_signal_and_relay_live(
             });
         }
         Err(err) => {
-            let msg = format!("Invalid signal URL: {err}");
+            let msg = format!("信令地址无效: {err}");
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(w) = ui_inner.upgrade() {
                     w.set_status_text(msg.into());
@@ -630,8 +959,13 @@ fn run_headless_service_host() -> anyhow::Result<()> {
         .as_ref()
         .map(|c| c.auto_rotate_passcode)
         .unwrap_or_else(load_saved_auto_rotate_passcode);
+    let init_require_approval = init_cmd
+        .as_ref()
+        .map(|c| c.require_manual_approval)
+        .unwrap_or_else(load_saved_manual_approval);
     let active_passcode = Arc::new(RwLock::new(init_passcode));
     let auto_rotate_passcode = Arc::new(AtomicBool::new(init_auto_rotate));
+    let require_manual_approval = Arc::new(AtomicBool::new(init_require_approval));
     let unattended_passcode = Arc::new(RwLock::new(unattended_store.load()));
 
     let sig_url = init_cmd
@@ -658,26 +992,38 @@ fn run_headless_service_host() -> anyhow::Result<()> {
 
         let active_session: Arc<Mutex<Option<ActiveHostSession>>> = Arc::new(Mutex::new(None));
         let session_seq = Arc::new(AtomicU64::new(0));
+        let svc_approval_seq = Arc::new(AtomicU64::new(
+            init_cmd
+                .as_ref()
+                .map(|c| c.approval_response_id)
+                .unwrap_or(0)
+                .max(now_unix_ms()),
+        ));
+        let svc_pending_approval: Arc<Mutex<Option<(u64, tokio::sync::oneshot::Sender<bool>)>>> =
+            Arc::new(Mutex::new(None));
         let ipc_status = Arc::new(Mutex::new(ServiceHostStatus {
             version: env!("CARGO_PKG_VERSION").to_string(),
             pid: std::process::id(),
             updated_at_unix_ms: now_unix_ms(),
             short_code,
             direct_ticket: node.export_direct_ticket(),
-            status_text: format!("QUIC Ready (SYSTEM Service · {})", node.active_relay_summary()),
+            status_text: format!("QUIC 就绪 (SYSTEM 服务 · {})", node.active_relay_summary()),
             active_sharing_banner: String::new(),
             active_passcode: active_passcode.read().clone(),
             passcode_rotate_seq: 0,
+            pending_approval: None,
         }));
         {
             let snap = ipc_status.lock().clone();
             write_json_atomic(&service_status_path(), &snap);
         }
 
-        // Background IPC coordinator: consumes GUI commands every 250ms & publishes fresh status every 1s
+        // Background IPC coordinator: consumes GUI commands every 100ms & publishes fresh status every 1s
         let node_ipc = node.clone();
         let pass_ipc = active_passcode.clone();
         let auto_rot_ipc = auto_rotate_passcode.clone();
+        let req_appr_ipc = require_manual_approval.clone();
+        let pending_appr_ipc = svc_pending_approval.clone();
         let unatt_ipc = unattended_passcode.clone();
         let unatt_store_ipc = unattended_store.clone();
         let sess_ipc = active_session.clone();
@@ -688,6 +1034,10 @@ fn run_headless_service_host() -> anyhow::Result<()> {
         let mut last_update_restart_seq = init_cmd
             .as_ref()
             .map(|c| c.prepare_update_restart_seq)
+            .unwrap_or(0);
+        let mut last_approval_resp_id = init_cmd
+            .as_ref()
+            .map(|c| c.approval_response_id)
             .unwrap_or(0);
         let mut last_sig = sig_url.unwrap_or_default();
         let mut last_rel = relay_url.unwrap_or_default();
@@ -708,6 +1058,27 @@ fn run_headless_service_host() -> anyhow::Result<()> {
                             status_ipc.lock().active_passcode = p.to_string();
                         }
                         auto_rot_ipc.store(cmd.auto_rotate_passcode, Ordering::Relaxed);
+                        req_appr_ipc.store(cmd.require_manual_approval, Ordering::Relaxed);
+                        if cmd.approval_response_id != 0
+                            && cmd.approval_response_id != last_approval_resp_id
+                        {
+                            last_approval_resp_id = cmd.approval_response_id;
+                            let matched = {
+                                let mut g = pending_appr_ipc.lock();
+                                if g.as_ref()
+                                    .is_some_and(|(id, _)| *id == cmd.approval_response_id)
+                                {
+                                    g.take()
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some((_, tx)) = matched {
+                                let _ = tx.send(cmd.approval_accepted);
+                                status_ipc.lock().pending_approval = None;
+                                status_dirty = true;
+                            }
+                        }
                         if cmd.unattended_seq != last_unatt_seq {
                             last_unatt_seq = cmd.unattended_seq;
                             *unatt_ipc.write() = unatt_store_ipc.load();
@@ -751,17 +1122,17 @@ fn run_headless_service_host() -> anyhow::Result<()> {
                                 let relay_desc = node_ipc.active_relay_summary();
                                 let msg = match pub_res {
                                     Ok(()) => format!(
-                                        "Active (SYSTEM Service): Signal={new_sig} | Relay={relay_desc}"
+                                        "已生效 (SYSTEM 服务): 信令={new_sig} | 中继={relay_desc}"
                                     ),
                                     Err(err) => format!(
-                                        "SYSTEM Service Relay active ({relay_desc}), Signal publish failed: {err}"
+                                        "SYSTEM 服务中继已就绪 ({relay_desc})，信令注册失败: {err}"
                                     ),
                                 };
                                 status_ipc.lock().status_text = msg;
                             } else if let Err(err) = rel_res {
-                                status_ipc.lock().status_text = format!("Invalid relay URL: {err}");
+                                status_ipc.lock().status_text = format!("中继地址无效: {err}");
                             } else if let Err(err) = sig_res {
-                                status_ipc.lock().status_text = format!("Invalid signal URL: {err}");
+                                status_ipc.lock().status_text = format!("信令地址无效: {err}");
                             }
                             status_dirty = true;
                         }
@@ -781,14 +1152,98 @@ fn run_headless_service_host() -> anyhow::Result<()> {
             }
         });
 
+        let svc_approval_handler: ManualApprovalHandler = {
+            let req_flag = require_manual_approval.clone();
+            let seq = svc_approval_seq.clone();
+            let pending_slot = svc_pending_approval.clone();
+            let status_slot = ipc_status.clone();
+            Arc::new(move |req: IncomingApprovalRequest| {
+                let req_flag = req_flag.clone();
+                let seq = seq.clone();
+                let pending_slot = pending_slot.clone();
+                let status_slot = status_slot.clone();
+                Box::pin(async move {
+                    if !req_flag.load(Ordering::Relaxed) {
+                        return ManualApprovalDecision::Approved;
+                    }
+                    let auth_method = if req.via_trusted_whitelist {
+                        "公钥白名单已验证"
+                    } else {
+                        "连接密码已验证"
+                    };
+                    if service_tray::is_gui_instance_running() {
+                        let req_id = seq.fetch_add(1, Ordering::AcqRel) + 1;
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        *pending_slot.lock() = Some((req_id, tx));
+                        let expires_at_unix_ms = now_unix_ms().saturating_add(30_000);
+                        {
+                            let mut g = status_slot.lock();
+                            g.pending_approval = Some(PendingApprovalIpc {
+                                request_id: req_id,
+                                viewer_short_code: req.viewer_short_code.clone(),
+                                viewer_endpoint_hex: hex::encode(req.viewer_endpoint_id),
+                                auth_method: auth_method.to_string(),
+                                expires_at_unix_ms,
+                            });
+                            g.updated_at_unix_ms = now_unix_ms();
+                            write_json_atomic(&service_status_path(), &*g);
+                        }
+                        let decision = match tokio::time::timeout(Duration::from_secs(30), rx).await
+                        {
+                            Ok(Ok(true)) => ManualApprovalDecision::Approved,
+                            Ok(Ok(false)) => ManualApprovalDecision::Declined,
+                            Ok(Err(_)) | Err(_) => ManualApprovalDecision::TimedOut,
+                        };
+                        {
+                            let mut p = pending_slot.lock();
+                            if p.as_ref().is_some_and(|(id, _)| *id == req_id) {
+                                *p = None;
+                            }
+                        }
+                        {
+                            let mut g = status_slot.lock();
+                            if g.pending_approval
+                                .as_ref()
+                                .is_some_and(|p| p.request_id == req_id)
+                            {
+                                g.pending_approval = None;
+                                g.updated_at_unix_ms = now_unix_ms();
+                                write_json_atomic(&service_status_path(), &*g);
+                            }
+                        }
+                        decision
+                    } else {
+                        let caller_pretty = format_short_code_pretty(&req.viewer_short_code);
+                        let auth_str = auth_method.to_string();
+                        let res = tokio::task::spawn_blocking(move || {
+                            service_tray::prompt_console_manual_approval(
+                                &caller_pretty,
+                                &auth_str,
+                                30,
+                            )
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        match res {
+                            Some(true) => ManualApprovalDecision::Approved,
+                            Some(false) => ManualApprovalDecision::Declined,
+                            None => ManualApprovalDecision::TimedOut,
+                        }
+                    }
+                })
+            })
+        };
+
         loop {
             let (dw, dh) = DesktopCapturer::primary_screen_dimensions();
             let mon_cnt = DesktopCapturer::monitor_count();
             match node
-                .accept_host_session_with_auth(
+                .accept_host_session_with_policy(
                     active_passcode.clone(),
                     Some(unattended_passcode.clone()),
                     Some(trusted_store.clone()),
+                    Some(svc_approval_handler.clone()),
                     dw,
                     dh,
                     mon_cnt,
@@ -887,12 +1342,14 @@ fn run_headless_service_host() -> anyhow::Result<()> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn setup_tray_and_m2_callbacks(
     ui: &MainWindow,
     unattended_store: Arc<UnattendedPasscodeStore>,
     unattended_passcode: Arc<RwLock<Option<String>>>,
     trusted_store: Arc<TrustedPeerStore>,
     known_peers_store: Arc<KnownPeerStore>,
+    peer_auth_store: Arc<DualScopeSavedPeerAuth>,
     minimize_to_tray: Arc<AtomicBool>,
     ipc_cmd: Arc<GuiServiceCmdSync>,
 ) {
@@ -964,12 +1421,12 @@ fn setup_tray_and_m2_callbacks(
                 if let Some(w) = ui_save.upgrade() {
                     w.set_unattended_enabled(true);
                     w.set_unattended_passcode_input("".into());
-                    w.set_status_text("Unattended password saved (DPAPI sealed)".into());
+                    w.set_status_text("已保存无人值守加密密码 (DPAPI)".into());
                 }
             }
             Err(err) => {
                 if let Some(w) = ui_save.upgrade() {
-                    w.set_status_text(format!("Failed to save unattended password: {err}").into());
+                    w.set_status_text(format!("保存无人值守密码失败: {err}").into());
                 }
             }
         }
@@ -987,17 +1444,24 @@ fn setup_tray_and_m2_callbacks(
         });
         if let Some(w) = ui_clr.upgrade() {
             w.set_unattended_enabled(false);
-            w.set_status_text("Unattended password cleared".into());
+            w.set_status_text("已清除无人值守固定密码".into());
         }
     });
 
-    setup_peer_and_service_callbacks(ui, trusted_store, known_peers_store, ipc_cmd);
+    setup_peer_and_service_callbacks(
+        ui,
+        trusted_store,
+        known_peers_store,
+        peer_auth_store,
+        ipc_cmd,
+    );
 }
 
 fn setup_peer_and_service_callbacks(
     ui: &MainWindow,
     trusted_store: Arc<TrustedPeerStore>,
     known_peers_store: Arc<KnownPeerStore>,
+    peer_auth_store: Arc<DualScopeSavedPeerAuth>,
     ipc_cmd: Arc<GuiServiceCmdSync>,
 ) {
     let ts_add = trusted_store.clone();
@@ -1015,7 +1479,7 @@ fn setup_peer_and_service_callbacks(
                     w.set_trust_alias_input("".into());
                     w.set_status_text(
                         format!(
-                            "Trusted controller added ({})",
+                            "已加入免密白名单 ({})",
                             format_short_code_pretty(&entry.short_code)
                         )
                         .into(),
@@ -1024,7 +1488,7 @@ fn setup_peer_and_service_callbacks(
             }
             Err(err) => {
                 if let Some(w) = ui_add.upgrade() {
-                    w.set_status_text(format!("Invalid EndpointId hex: {err}").into());
+                    w.set_status_text(format!("公钥格式无效: {err}").into());
                 }
             }
         }
@@ -1037,7 +1501,7 @@ fn setup_peer_and_service_callbacks(
         let _ = TrustedPeerStore::with_path(trusted_peers_path(true)).revoke(&hex_id.to_string());
         if let Some(w) = ui_rev.upgrade() {
             refresh_trusted_peers_ui(&w, &trusted_store);
-            w.set_status_text("Revoked trusted controller".into());
+            w.set_status_text("已从白名单移除该控制端".into());
         }
     });
 
@@ -1058,26 +1522,38 @@ fn setup_peer_and_service_callbacks(
                     w.set_service_installed(now_inst);
                     w.set_status_text(
                         if now_inst {
-                            "SYSTEM Service (AetherDeskSvc) installed & running (Lock Screen / UAC ready)"
+                            "已安装并启动 SYSTEM 服务 (AetherDeskSvc)，锁屏与 UAC 就绪"
                         } else {
-                            "SYSTEM Service uninstalled (switched to interactive host mode)"
+                            "已卸载 SYSTEM 服务（切换回前台托管模式）"
                         }
                         .into(),
                     );
                 }
                 Err(err) => {
-                    w.set_status_text(
-                        format!("Service operation failed (run as Admin): {err}").into(),
-                    );
+                    w.set_status_text(format!("服务操作失败（请以管理员运行）: {err}").into());
                 }
             }
         }
     });
 
     let ui_sel = ui.as_weak();
+    let pa_sel = peer_auth_store.clone();
     ui.on_select_known_peer(move |code| {
+        let code_str = code.to_string();
+        let saved_pwd = pa_sel.get_passcode(&code_str).unwrap_or_default();
         if let Some(w) = ui_sel.upgrade() {
             w.set_remote_target_input(code);
+            w.set_remote_passcode_input(saved_pwd.into());
+        }
+    });
+
+    let ui_edt = ui.as_weak();
+    let pa_edt = peer_auth_store.clone();
+    ui.on_remote_target_edited(move |val| {
+        if let Some(saved_pwd) = pa_edt.get_passcode(&val.to_string()) {
+            if let Some(w) = ui_edt.upgrade() {
+                w.set_remote_passcode_input(saved_pwd.into());
+            }
         }
     });
 
@@ -1108,8 +1584,11 @@ fn setup_peer_and_service_callbacks(
     });
 
     let ui_rm = ui.as_weak();
+    let pa_rm = peer_auth_store;
     ui.on_remove_known_peer(move |code| {
-        known_peers_store.remove(&code.to_string());
+        let code_str = code.to_string();
+        known_peers_store.remove(&code_str);
+        pa_rm.remove_peer(&code_str);
         if let Some(w) = ui_rm.upgrade() {
             refresh_known_peers_ui(&w, &known_peers_store);
         }
@@ -1227,6 +1706,7 @@ fn main() -> anyhow::Result<()> {
         }),
     ));
     let known_peers_store = Arc::new(KnownPeerStore::default());
+    let peer_auth_store = Arc::new(DualScopeSavedPeerAuth::new(use_machine_stores));
     let existing_svc_status = read_json_file::<ServiceHostStatus>(&service_status_path());
     // Preserve the pre-update 6-digit temporary passcode STRICTLY when relaunched from a verified
     // self-update (`--after-update` + valid one-time DPAPI version-bound lease). Every normal
@@ -1240,6 +1720,8 @@ fn main() -> anyhow::Result<()> {
     let active_passcode = Arc::new(RwLock::new(init_passcode.clone()));
     let auto_rotate_initial = load_saved_auto_rotate_passcode();
     let auto_rotate_passcode = Arc::new(AtomicBool::new(auto_rotate_initial));
+    let require_manual_approval_initial = load_saved_manual_approval();
+    let require_manual_approval = Arc::new(AtomicBool::new(require_manual_approval_initial));
     let minimize_to_tray = Arc::new(AtomicBool::new(load_saved_minimize_to_tray()));
     let active_session: Arc<Mutex<Option<ActiveHostSession>>> = Arc::new(Mutex::new(None));
     let session_seq = Arc::new(AtomicU64::new(0));
@@ -1260,12 +1742,19 @@ fn main() -> anyhow::Result<()> {
     ui.set_local_endpoint_id(hex::encode(identity.public_bytes()).into());
     ui.set_local_passcode(active_passcode.read().as_str().into());
     ui.set_auto_rotate_passcode(auto_rotate_initial);
+    ui.set_require_manual_approval(require_manual_approval_initial);
     ui.set_degrade_policy_index(if load_saved_fluid_motion() { 1 } else { 0 });
     ui.on_save_degrade_policy(move |idx| {
         save_fluid_motion_locally(idx == 1);
     });
     refresh_known_peers_ui(&ui, &known_peers_store);
     refresh_trusted_peers_ui(&ui, &trusted_store);
+    if let Some(last_target) = peer_auth_store.last_target() {
+        ui.set_remote_target_input(last_target.clone().into());
+        if let Some(saved_pwd) = peer_auth_store.get_passcode(&last_target) {
+            ui.set_remote_passcode_input(saved_pwd.into());
+        }
+    }
     if let Some(saved_url) = load_saved_signal_url() {
         ui.set_signal_url_input(saved_url.into());
     }
@@ -1286,7 +1775,11 @@ fn main() -> anyhow::Result<()> {
         unattended_seq: prev_cmd.unattended_seq,
         issued_at_unix_ms: now_unix_ms(),
         prepare_update_restart_seq: prev_cmd.prepare_update_restart_seq,
+        require_manual_approval: require_manual_approval_initial,
+        approval_response_id: prev_cmd.approval_response_id,
+        approval_accepted: prev_cmd.approval_accepted,
     }));
+    let approval_controller = GuiApprovalPromptController::new(ui.as_weak(), ipc_cmd.clone());
 
     // Auto-upgrade an already-installed `AetherDeskSvc` in place whenever the executable version
     // or unified Short Code changed (e.g. upgrading from v0.2.102 -> v0.2.103), so Lock Screen /
@@ -1331,6 +1824,7 @@ fn main() -> anyhow::Result<()> {
         unattended_passcode.clone(),
         trusted_store.clone(),
         known_peers_store.clone(),
+        peer_auth_store.clone(),
         minimize_to_tray.clone(),
         ipc_cmd.clone(),
     );
@@ -1363,6 +1857,32 @@ fn main() -> anyhow::Result<()> {
             auto_rot_ref.store(enabled, Ordering::Relaxed);
             save_auto_rotate_passcode(enabled);
             ipc_rot.update(|c| c.auto_rotate_passcode = enabled);
+        });
+    }
+    {
+        let req_appr_ref = require_manual_approval.clone();
+        let ipc_appr = ipc_cmd.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_manual_approval(move |enabled| {
+            req_appr_ref.store(enabled, Ordering::Relaxed);
+            save_manual_approval(enabled);
+            ipc_appr.update(|c| c.require_manual_approval = enabled);
+            if let Some(w) = ui_weak.upgrade() {
+                w.set_status_text(
+                    if enabled {
+                        "已开启连接二次验证：远程控制需本机手动点击接受"
+                    } else {
+                        "已关闭连接二次验证"
+                    }
+                    .into(),
+                );
+            }
+        });
+    }
+    {
+        let ctrl = approval_controller.clone();
+        ui.on_respond_manual_approval(move |accepted| {
+            ctrl.respond(accepted);
         });
     }
 
@@ -1418,8 +1938,7 @@ fn main() -> anyhow::Result<()> {
                                 if let Some(w) = ui_inner.upgrade() {
                                     w.set_local_signal_running(true);
                                     w.set_status_text(
-                                        "Embedded Signal Server running on http://127.0.0.1:8440"
-                                            .into(),
+                                        "本机内嵌信令服务已启动 (http://127.0.0.1:8440)".into(),
                                     );
                                 }
                             }
@@ -1436,7 +1955,7 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                     Err(err) => {
-                        let msg = format!("Port 8440 bind failed (already running?): {err}");
+                        let msg = format!("端口 8440 绑定失败（可能已在运行）: {err}");
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(w) = ui_inner.upgrade() {
                                 w.set_status_text(msg.into());
@@ -1482,7 +2001,7 @@ fn main() -> anyhow::Result<()> {
                     let msg = if service_tray::is_service_running() {
                         "已同步信令与中继配置至 SYSTEM 服务..."
                     } else {
-                        "P2P node is still initializing..."
+                        "P2P 节点正在初始化中..."
                     };
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = ui_inner.upgrade() {
@@ -1537,11 +2056,54 @@ fn main() -> anyhow::Result<()> {
     // 5. Connect to remote peer and open isolated DX12/GPU wgpu viewport process
     {
         let ui_weak = ui.as_weak();
+        let kp_conn = known_peers_store.clone();
+        let pa_conn = peer_auth_store.clone();
         ui.on_connect_remote(
             move |target, passcode, yuv444, resolution_index, scale_index, fps_index, bitrate_str| {
+                let raw_target = target.to_string().trim().to_string();
+                let effective_target = if raw_target.is_empty() {
+                    if let Some(last) = pa_conn.last_target() {
+                        if let Some(w) = ui_weak.upgrade() {
+                            w.set_remote_target_input(last.clone().into());
+                        }
+                        last
+                    } else {
+                        if let Some(w) = ui_weak.upgrade() {
+                            w.set_connect_error_title("请输入连接代码".into());
+                            w.set_connect_error_detail(
+                                "请先输入对方 9 位设备代码或粘贴 aether:// 直连票据。".into(),
+                            );
+                            w.set_connect_error_open(true);
+                            w.set_status_text("请输入对方设备代码后再连接".into());
+                        }
+                        return;
+                    }
+                } else {
+                    raw_target
+                };
+
+                let raw_passcode = passcode.to_string().trim().to_string();
+                let effective_passcode = if raw_passcode.is_empty() {
+                    if let Some(saved_pwd) = pa_conn.get_passcode(&effective_target) {
+                        if let Some(w) = ui_weak.upgrade() {
+                            w.set_remote_passcode_input(saved_pwd.clone().into());
+                        }
+                        saved_pwd
+                    } else {
+                        // Leave empty so public-key whitelisted controllers connect passwordlessly!
+                        String::new()
+                    }
+                } else {
+                    raw_passcode
+                };
+
+                // Persist last target and entered peer passcode (DPAPI-sealed) across restarts.
+                pa_conn.record_connect_attempt(&effective_target, &effective_passcode);
+
                 let (sig_url, relay_url, codec_index, audio_enabled, fluid_motion) = ui_weak
                     .upgrade()
                     .map(|w| {
+                        w.set_connect_error_open(false);
                         let sig = w.get_signal_url_input().to_string();
                         let rel = w.get_relay_url_input().to_string().trim().to_string();
                         let fluid = w.get_degrade_policy_index() == 1;
@@ -1557,11 +2119,14 @@ fn main() -> anyhow::Result<()> {
                     })
                     .unwrap_or_else(|| ("http://127.0.0.1:8440".into(), None, 0, true, false));
 
-                let ui_status = ui_weak.clone();
+                let ui_evt = ui_weak.clone();
+                let kp_evt = kp_conn.clone();
+                let pa_evt = pa_conn.clone();
+                let target_for_evt = effective_target.clone();
                 viewer_worker::spawn_remote_viewer_process(
                     viewer_worker::ViewerLaunchSpec {
-                        target: target.to_string(),
-                        passcode: passcode.to_string(),
+                        target: effective_target,
+                        passcode: effective_passcode,
                         signal_url: sig_url,
                         relay_url,
                         yuv444,
@@ -1579,28 +2144,96 @@ fn main() -> anyhow::Result<()> {
                         audio_enabled,
                         fluid_motion,
                     },
-                    move |status_msg| {
-                        let ui_cb = ui_status.clone();
+                    move |event| {
+                        let ui_cb = ui_evt.clone();
+                        let kp_cb = kp_evt.clone();
+                        let pa_cb = pa_evt.clone();
+                        let target_cb = target_for_evt.clone();
                         let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = ui_cb.upgrade() {
-                                w.set_status_text(status_msg.into());
+                            let Some(w) = ui_cb.upgrade() else {
+                                return;
+                            };
+                            match event {
+                                viewer_worker::ViewerProcessEvent::Connecting { target_label } => {
+                                    w.set_status_text(
+                                        format!("正在连接 {target_label}...").into(),
+                                    );
+                                }
+                                viewer_worker::ViewerProcessEvent::SessionEnded { target_label } => {
+                                    kp_cb.update_status(&target_cb, "已连接");
+                                    refresh_known_peers_ui(&w, &kp_cb);
+                                    w.set_status_text(
+                                        format!("远控会话已结束 ({target_label})").into(),
+                                    );
+                                }
+                                viewer_worker::ViewerProcessEvent::WrongPasscode {
+                                    target_label,
+                                    was_empty,
+                                } => {
+                                    pa_cb.clear_passcode(&target_cb);
+                                    kp_cb.update_status(&target_cb, "密码错误");
+                                    refresh_known_peers_ui(&w, &kp_cb);
+                                    w.set_remote_passcode_input("".into());
+                                    w.set_status_text(
+                                        format!("连接密码错误 ({target_label})").into(),
+                                    );
+                                    w.set_connect_error_title("连接密码错误".into());
+                                    let detail = if was_empty {
+                                        format!(
+                                            "无法连接设备 {target_label}：未输入连接密码，且本机公钥尚未加入对方「受信任控制端白名单」。请输入对方连接密码后重试。"
+                                        )
+                                    } else {
+                                        format!(
+                                            "无法连接设备 {target_label}：连接密码错误或对方临时连接密码已刷新，请核对并重新输入对方最新连接密码。"
+                                        )
+                                    };
+                                    w.set_connect_error_detail(detail.into());
+                                    w.set_connect_error_open(true);
+                                }
+                                viewer_worker::ViewerProcessEvent::ManualApprovalRejected {
+                                    target_label,
+                                    timed_out,
+                                } => {
+                                    kp_cb.update_status(
+                                        &target_cb,
+                                        if timed_out { "确认超时" } else { "对方拒绝" },
+                                    );
+                                    refresh_known_peers_ui(&w, &kp_cb);
+                                    let (title, detail, status) = if timed_out {
+                                        (
+                                            "等待对方确认超时",
+                                            format!(
+                                                "设备 {target_label} 开启了连接二次验证，30 秒内未确认接受，连接已自动取消。"
+                                            ),
+                                            format!("等待设备 {target_label} 二次确认超时"),
+                                        )
+                                    } else {
+                                        (
+                                            "对方拒绝了远程控制",
+                                            format!(
+                                                "设备 {target_label} 已手动拒绝本次远程控制请求。"
+                                            ),
+                                            format!("设备 {target_label} 拒绝了本次远程控制"),
+                                        )
+                                    };
+                                    w.set_status_text(status.into());
+                                    w.set_connect_error_title(title.into());
+                                    w.set_connect_error_detail(detail.into());
+                                    w.set_connect_error_open(true);
+                                }
+                                viewer_worker::ViewerProcessEvent::ConnectionFailed {
+                                    target_label: _,
+                                    zh_message,
+                                } => {
+                                    w.set_status_text(zh_message.clone().into());
+                                    w.set_connect_error_title("连接失败".into());
+                                    w.set_connect_error_detail(zh_message.into());
+                                    w.set_connect_error_open(true);
+                                }
                             }
                         });
                     },
                 );
-                // Refresh address book after spawn in case target was newly added/updated
-                let kp_refresh = known_peers_store.clone();
-                let ui_kp = ui_weak.clone();
-                let target_clone = target.to_string();
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_secs(3));
-                    kp_refresh.update_status(&target_clone, "Connected");
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(w) = ui_kp.upgrade() {
-                            refresh_known_peers_ui(&w, &kp_refresh);
-                        }
-                    });
-                });
             },
         );
     }
@@ -1608,7 +2241,7 @@ fn main() -> anyhow::Result<()> {
     // 6. Smart Host-Ownership Supervisor:
     //    - When `AetherDeskSvc` (`NT AUTHORITY\SYSTEM`) is running, it exclusively owns the
     //      Short Code `AetherNode` (for Lock Screen / Winlogon / UAC Secure Desktop access) while
-    //      this GUI mirrors its live ticket, status, sharing banner, and passcode over IPC.
+    //      this GUI mirrors its live ticket, status, sharing banner, passcode, and approval prompts.
     //    - When `AetherDeskSvc` is not running (uninstalled / stopped), this GUI seamlessly binds
     //      and runs an in-process `AetherNode` host listener.
     {
@@ -1619,12 +2252,34 @@ fn main() -> anyhow::Result<()> {
         let sess_holder = active_session.clone();
         let sess_seq_boot = session_seq.clone();
         let auto_rot_boot = auto_rotate_passcode.clone();
+        let req_appr_boot = require_manual_approval.clone();
+        let appr_ctrl_boot = approval_controller.clone();
         let node_holder = shared_node.clone();
         let ui_weak = ui.as_weak();
         let default_sig = ui.get_signal_url_input().to_string();
         let default_relay = {
             let r = ui.get_relay_url_input().to_string().trim().to_string();
             if r.is_empty() { None } else { Some(r) }
+        };
+
+        let local_approval_handler: ManualApprovalHandler = {
+            let req_flag = req_appr_boot.clone();
+            let ctrl = appr_ctrl_boot.clone();
+            Arc::new(move |req: IncomingApprovalRequest| {
+                let req_flag = req_flag.clone();
+                let ctrl = ctrl.clone();
+                Box::pin(async move {
+                    if !req_flag.load(Ordering::Relaxed) {
+                        return ManualApprovalDecision::Approved;
+                    }
+                    let rx = ctrl.present_local(req);
+                    match tokio::time::timeout(Duration::from_secs(30), rx).await {
+                        Ok(Ok(true)) => ManualApprovalDecision::Approved,
+                        Ok(Ok(false)) => ManualApprovalDecision::Declined,
+                        Ok(Err(_)) | Err(_) => ManualApprovalDecision::TimedOut,
+                    }
+                })
+            })
         };
 
         rt.spawn(async move {
@@ -1642,6 +2297,16 @@ fn main() -> anyhow::Result<()> {
                         prev_node.shutdown().await;
                     }
                     if let Some(st) = read_json_file::<ServiceHostStatus>(&service_status_path()) {
+                        if let Some(ref pending) = st.pending_approval {
+                            if pending.expires_at_unix_ms > now_unix_ms() {
+                                appr_ctrl_boot.present_service_ipc(pending);
+                            } else {
+                                appr_ctrl_boot.dismiss_service_if_cleared(None);
+                            }
+                        } else {
+                            appr_ctrl_boot.dismiss_service_if_cleared(None);
+                        }
+
                         let ticket_changed =
                             !st.direct_ticket.is_empty() && st.direct_ticket != last_svc_ticket;
                         let status_changed =
@@ -1697,11 +2362,12 @@ fn main() -> anyhow::Result<()> {
                             });
                         }
                     }
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
                     continue;
                 }
 
-                // Service is not running: clear cached service-mirror strings and host in-process.
+                // Service is not running: clear cached service-mirror strings & stale IPC prompts.
+                appr_ctrl_boot.dismiss_service_if_cleared(None);
                 last_svc_ticket.clear();
                 last_svc_status.clear();
                 last_svc_banner.clear();
@@ -1711,7 +2377,7 @@ fn main() -> anyhow::Result<()> {
                 let node = match AetherNode::bind(id_boot.clone(), Some(live_sig), live_relay).await {
                     Ok(n) => n,
                     Err(err) => {
-                        let msg = format!("Failed to bind QUIC P2P endpoint: {err}");
+                        let msg = format!("绑定 QUIC P2P 节点失败: {err}");
                         let ui_err = ui_weak.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(w) = ui_err.upgrade() {
@@ -1736,7 +2402,7 @@ fn main() -> anyhow::Result<()> {
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = ui_ready.upgrade() {
                         w.set_direct_ticket(initial_ticket.into());
-                        w.set_status_text(format!("QUIC Ready ({relay_summary})").into());
+                        w.set_status_text(format!("QUIC 就绪 ({relay_summary})").into());
                     }
                 });
 
@@ -1815,10 +2481,11 @@ fn main() -> anyhow::Result<()> {
                     let mon_cnt = DesktopCapturer::monitor_count();
 
                     match node
-                        .accept_host_session_with_auth(
+                        .accept_host_session_with_policy(
                             pass_boot.clone(),
                             Some(unatt_boot.clone()),
                             Some(trust_boot.clone()),
+                            Some(local_approval_handler.clone()),
                             dw,
                             dh,
                             mon_cnt,

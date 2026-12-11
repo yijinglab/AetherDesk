@@ -141,6 +141,83 @@ mod win_impl {
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
     }
 
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSSendMessageW(
+            h_server: *mut c_void,
+            session_id: u32,
+            p_title: *const u16,
+            title_length: u32,
+            p_message: *const u16,
+            message_length: u32,
+            style: u32,
+            timeout: u32,
+            p_response: *mut u32,
+            b_wait: i32,
+        ) -> i32;
+    }
+
+    /// Returns `true` when an interactive AetherDesk GUI instance (hidden tray window) is active
+    /// in the current desktop session so `--headless-host` can route manual approval requests to it.
+    pub fn is_gui_instance_running() -> bool {
+        unsafe {
+            FindWindowW(w!("AetherDeskTrayWindow"), PCWSTR::null())
+                .map(|h| !h.0.is_null())
+                .unwrap_or(false)
+        }
+    }
+
+    /// Displays a native Windows desktop confirmation modal via `WTSSendMessageW` in the active
+    /// console session when `AetherDeskSvc` receives a connection while the GUI Launcher is closed.
+    /// Returns `Some(true)` on Yes (`IDYES = 6`), `Some(false)` on No (`IDNO = 7`), or `None` on timeout/error.
+    pub fn prompt_console_manual_approval(
+        caller_code_pretty: &str,
+        auth_method_zh: &str,
+        timeout_secs: u32,
+    ) -> Option<bool> {
+        unsafe {
+            let active_sid = WTSGetActiveConsoleSessionId();
+            if active_sid == 0xFFFF_FFFF {
+                return None;
+            }
+            let title = "AetherDesk 远程控制二次验证";
+            let body = format!(
+                "远程设备 {caller_code_pretty}（{auth_method_zh}）请求远程控制本机桌面。\n\n是否接受本次远程控制？（{timeout_secs} 秒未确认将自动拒绝）"
+            );
+            let mut title_w: Vec<u16> = title.encode_utf16().collect();
+            let title_bytes = (title_w.len() * 2) as u32;
+            title_w.push(0);
+
+            let mut body_w: Vec<u16> = body.encode_utf16().collect();
+            let body_bytes = (body_w.len() * 2) as u32;
+            body_w.push(0);
+
+            // MB_YESNO (0x04) | MB_ICONQUESTION (0x20) | MB_SETFOREGROUND (0x10000) | MB_TOPMOST (0x40000)
+            const STYLE: u32 = 0x0005_0024;
+            let mut response: u32 = 0;
+            let ok = WTSSendMessageW(
+                std::ptr::null_mut(),
+                active_sid,
+                title_w.as_ptr(),
+                title_bytes,
+                body_w.as_ptr(),
+                body_bytes,
+                STYLE,
+                timeout_secs,
+                &mut response,
+                1,
+            );
+            if ok == 0 {
+                return None;
+            }
+            match response {
+                6 => Some(true),  // IDYES
+                7 => Some(false), // IDNO
+                _ => None,        // IDTIMEOUT (32000) or IDASYNC / error
+            }
+        }
+    }
+
     static SERVICE_STOPPED_FLAG: AtomicBool = AtomicBool::new(false);
     static mut STATUS_HANDLE: SERVICE_STATUS_HANDLE = SERVICE_STATUS_HANDLE(std::ptr::null_mut());
     static mut TRAY_SHOW_CB: Option<Box<dyn Fn() + Send + Sync>> = None;
@@ -876,41 +953,17 @@ mod win_impl {
     pub fn spawn_system_tray(_on_show: impl Fn() + Send + Sync + 'static, _on_quit: impl Fn() + Send + Sync + 'static) {}
     pub fn install_and_start_service() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
     pub fn ensure_service_updated_and_running() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
-    /// Stops `AetherDeskSvc` (and its `--headless-host` child) if currently running so in-place
-    /// self-update binary replacement never hits a locked `.old` image. The newly launched version's
-    /// startup hook (`ensure_service_updated_and_running`) restarts the service automatically.
-    pub fn stop_service_if_running() {
-        unsafe {
-            let name_w = wide_null(SERVICE_NAME_STR);
-            let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)
-            else {
-                return;
-            };
-            if let Ok(svc) = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_ALL_ACCESS) {
-                let mut st = SERVICE_STATUS::default();
-                if QueryServiceStatus(svc, &mut st).is_ok() && st.dwCurrentState != SERVICE_STOPPED
-                {
-                    let mut stop_st = SERVICE_STATUS::default();
-                    let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut stop_st);
-                    for _ in 0..25 {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                        let mut cur = SERVICE_STATUS::default();
-                        if QueryServiceStatus(svc, &mut cur).is_ok()
-                            && cur.dwCurrentState == SERVICE_STOPPED
-                        {
-                            break;
-                        }
-                    }
-                }
-                let _ = CloseServiceHandle(svc);
-            }
-            let _ = CloseServiceHandle(scm);
-        }
-    }
-
     pub fn uninstall_service() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
     pub fn is_service_installed() -> bool { false }
     pub fn is_service_running() -> bool { false }
+    pub fn is_gui_instance_running() -> bool { false }
+    pub fn prompt_console_manual_approval(
+        _caller_code_pretty: &str,
+        _auth_method_zh: &str,
+        _timeout_secs: u32,
+    ) -> Option<bool> {
+        None
+    }
     pub fn ensure_shared_programdata_acl(_dir: &Path) {}
     pub fn ensure_software_sas_policy() {}
     pub fn run_windows_service_dispatcher() -> anyhow::Result<()> { anyhow::bail!("Windows only") }
@@ -923,9 +976,9 @@ mod win_impl {
 
 pub use win_impl::{
     bring_main_window_to_front, ensure_service_updated_and_running, ensure_shared_programdata_acl,
-    ensure_software_sas_policy, install_and_start_service, is_service_installed,
-    is_service_running, notify_existing_instance_to_show, run_windows_service_dispatcher,
-    shutdown_system_tray, spawn_system_tray, stop_service_if_running, uninstall_service,
-    wait_for_previous_tray_exit,
+    ensure_software_sas_policy, install_and_start_service, is_gui_instance_running,
+    is_service_installed, is_service_running, notify_existing_instance_to_show,
+    prompt_console_manual_approval, run_windows_service_dispatcher, shutdown_system_tray,
+    spawn_system_tray, stop_service_if_running, uninstall_service, wait_for_previous_tray_exit,
 };
 

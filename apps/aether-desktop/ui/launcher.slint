@@ -323,7 +323,7 @@ export component MainWindow inherits Window {
     property <color> emerald-soft: root.dark-mode ? #064e3b : #ecfdf5;
 
     // Application data properties (100% compatible with main.rs)
-    in property <string> app-version: "v0.2.111";
+    in property <string> app-version: "v0.2.112";
     in property <string> local-short-code: "--- --- ---";
     in property <string> local-endpoint-id: "";
     in property <string> local-passcode: "------";
@@ -362,6 +362,19 @@ export component MainWindow inherits Window {
     callback save-degrade-policy(int);
     in property <bool> local-signal-running: false;
     in-out property <bool> auto-rotate-passcode: false;
+    in-out property <bool> require-manual-approval: false;
+
+    // Host-side secondary confirmation modal state (Light UI)
+    in-out property <bool> approval-modal-open: false;
+    in-out property <string> approval-caller-code: "";
+    in-out property <string> approval-caller-pubkey: "";
+    in-out property <string> approval-auth-method: "";
+    in-out property <int> approval-remaining-secs: 30;
+
+    // Localized Chinese connection / auth error alert modal state (Light UI)
+    in-out property <bool> connect-error-open: false;
+    in-out property <string> connect-error-title: "";
+    in-out property <string> connect-error-detail: "";
 
     // Self-update state (auto-check GitHub Releases + one-click download/replace/restart)
     in-out property <bool> update-checking: false;
@@ -378,6 +391,9 @@ export component MainWindow inherits Window {
     callback confirm-self-update();
     callback refresh-passcode();
     callback toggle-auto-rotate-passcode(bool);
+    callback toggle-manual-approval(bool);
+    callback remote-target-edited(string);
+    callback respond-manual-approval(bool);
     callback connect-remote(string, string, bool, int, int, int, string);
     callback apply-signal-url(string, string);
     callback settings-edited(string, string);
@@ -955,6 +971,7 @@ export component MainWindow inherits Window {
                                         height: 38px;
                                         placeholder-text: "输入设备代码，如 712 904 331";
                                         text <=> root.remote-target-input;
+                                        edited(val) => { root.remote-target-edited(val); }
                                         accepted => {
                                             root.connect-remote(
                                                 root.remote-target-input,
@@ -1618,6 +1635,66 @@ export component MainWindow inherits Window {
                                         dark-mode: root.dark-mode;
                                         clicked => { root.toggle-service-install(); }
                                     }
+                                }
+                            }
+                        }
+
+                        // Secondary Confirmation Gate (Manual Host Approval)
+                        Rectangle {
+                            background: root.bg-card;
+                            border-color: root.border-col;
+                            border-width: 1px;
+                            border-radius: 14px;
+
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 10px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 12px;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "连接二次验证（手动确认接受远控）";
+                                            font-size: 13.5px;
+                                            font-weight: 700;
+                                            color: root.text-primary;
+                                            vertical-alignment: center;
+                                        }
+                                        Rectangle {
+                                            background: root.require-manual-approval ? root.emerald-soft : root.bg-subtle;
+                                            border-radius: 10px;
+                                            height: 22px;
+                                            y: (parent.height - self.height) / 2;
+                                            HorizontalLayout {
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                Text {
+                                                    text: root.require-manual-approval ? "已开启" : "未开启";
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    color: root.require-manual-approval ? root.emerald : root.text-muted;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    ToggleSwitch {
+                                        checked <=> root.require-manual-approval;
+                                        dark-mode: root.dark-mode;
+                                        y: (parent.height - self.height) / 2;
+                                        toggled(v) => { root.toggle-manual-approval(v); }
+                                    }
+                                }
+
+                                Text {
+                                    text: "开启后，任何远程设备通过连接密码或公钥白名单验证后，仍需在本机手动点击「接受远程控制」方可建立画面与键鼠控制（30 秒未确认自动拒绝）。";
+                                    font-size: 12px;
+                                    color: root.text-muted;
+                                    wrap: word-wrap;
                                 }
                             }
                         }
@@ -2299,6 +2376,237 @@ export component MainWindow inherits Window {
                         height: 34px;
                         clicked => {
                             root.confirm-self-update();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Incoming Secondary Confirmation Modal (Clean Light UI — requires manual Host approval)
+    if root.approval-modal-open : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: #0f172a45;
+
+        TouchArea {}
+
+        Rectangle {
+            width: 428px;
+            height: appr-col.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 14px;
+            background: #ffffff;
+            border-width: 1px;
+            border-color: #cbd5e1;
+
+            appr-col := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    Text {
+                        text: "远程控制连接请求（二次验证）";
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: #0f172a;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        height: 22px;
+                        border-radius: 6px;
+                        background: #fffbeb;
+                        border-width: 1px;
+                        border-color: #fde68a;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: root.approval-remaining-secs + " 秒后自动拒绝";
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: #b45309;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    border-radius: 10px;
+                    background: #f8fafc;
+                    border-width: 1px;
+                    border-color: #e2e8f0;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            spacing: 8px;
+
+                            VerticalLayout {
+                                spacing: 2px;
+                                Text {
+                                    text: "请求方设备代码";
+                                    font-size: 11px;
+                                    color: #64748b;
+                                }
+                                Text {
+                                    text: root.approval-caller-code;
+                                    font-size: 18px;
+                                    font-weight: 700;
+                                    color: #2563eb;
+                                }
+                            }
+
+                            Rectangle {
+                                height: 22px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 6px;
+                                background: #ecfdf5;
+                                border-width: 1px;
+                                border-color: #a7f3d0;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    Text {
+                                        text: root.approval-auth-method != "" ? root.approval-auth-method : "身份已验证";
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        color: #059669;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.approval-caller-pubkey != "" : Text {
+                            text: "控制端公钥指纹: " + root.approval-caller-pubkey;
+                            font-size: 11px;
+                            color: #64748b;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                Text {
+                    text: "请确认是否允许该设备接管本机屏幕与键鼠操作。点击「接受远程控制」前，对方无法看到任何桌面画面。";
+                    font-size: 12px;
+                    color: #475569;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+
+                    GhostButton {
+                        text: "拒绝连接";
+                        dark-mode: false;
+                        text-color-override: #dc2626;
+                        width: 96px;
+                        height: 34px;
+                        clicked => {
+                            root.respond-manual-approval(false);
+                        }
+                    }
+
+                    PrimaryButton {
+                        text: "接受远程控制";
+                        width: 124px;
+                        height: 34px;
+                        clicked => {
+                            root.respond-manual-approval(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Chinese Connection / Authentication Error Alert Modal (Clean Light UI)
+    if root.connect-error-open : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: #0f172a38;
+
+        TouchArea {}
+
+        Rectangle {
+            width: 404px;
+            height: err-col.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 14px;
+            background: #ffffff;
+            border-width: 1px;
+            border-color: #cbd5e1;
+
+            err-col := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 24px;
+                        height: 24px;
+                        border-radius: 12px;
+                        background: #fef2f2;
+                        border-width: 1px;
+                        border-color: #fecaca;
+                        y: (parent.height - self.height) / 2;
+
+                        Text {
+                            width: 100%;
+                            height: 100%;
+                            text: "!";
+                            font-size: 13px;
+                            font-weight: 700;
+                            color: #dc2626;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    Text {
+                        text: root.connect-error-title != "" ? root.connect-error-title : "连接失败";
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: #0f172a;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    text: root.connect-error-detail;
+                    font-size: 12.5px;
+                    color: #475569;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+
+                    PrimaryButton {
+                        text: "知道了";
+                        width: 96px;
+                        height: 34px;
+                        clicked => {
+                            root.connect-error-open = false;
                         }
                     }
                 }

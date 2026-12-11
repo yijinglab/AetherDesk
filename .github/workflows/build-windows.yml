@@ -30,6 +30,7 @@ jobs:
         run: |
           bash -n deploy/install-server.sh
           grep -q "AETHER_RELAY_CONTROL_TOKEN" deploy/install-server.sh
+          grep -q "deploy_via_podman" deploy/install-server.sh
 
       - name: Install Rust Stable toolchain with Windows MSVC & Linux musl targets
         uses: dtolnay/rust-toolchain@stable
@@ -157,6 +158,7 @@ jobs:
         run: |
           bash -n deploy/install-server.sh
           grep -q "AETHER_RELAY_CONTROL_TOKEN" deploy/install-server.sh
+          grep -q "deploy_via_podman" deploy/install-server.sh
 
       - name: Install Rust Stable (musl) and Nightly (rust-src for bpfel)
         run: |

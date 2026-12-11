@@ -1,6 +1,9 @@
 use aether_codec::{CodecPreference, StreamResolution};
 use aether_crypto::DeviceIdentity;
-use aether_proto::summarize_target_label;
+use aether_proto::{
+    summarize_target_label, AUTH_REJECT_INVALID_DUAL_PASSCODE, AUTH_REJECT_INVALID_PASSCODE,
+    AUTH_REJECT_MANUAL_DECLINED, AUTH_REJECT_MANUAL_TIMEOUT,
+};
 use aether_render::DisplayScaleMode;
 use aether_viewer::{run_viewer_session, ViewerSessionConfig};
 use serde::{Deserialize, Serialize};
@@ -54,18 +57,48 @@ pub struct ViewerLaunchSpec {
     pub fluid_motion: bool,
 }
 
+/// Structured lifecycle & localized error events reported by an isolated `--internal-viewer`
+/// child process back to the main Launcher GUI.
+#[derive(Debug, Clone)]
+pub enum ViewerProcessEvent {
+    Connecting {
+        target_label: String,
+    },
+    SessionEnded {
+        target_label: String,
+    },
+    WrongPasscode {
+        target_label: String,
+        was_empty: bool,
+    },
+    ManualApprovalRejected {
+        target_label: String,
+        timed_out: bool,
+    },
+    ConnectionFailed {
+        target_label: String,
+        zh_message: String,
+    },
+}
+
 pub fn spawn_remote_viewer_process(
     spec: ViewerLaunchSpec,
-    on_status: impl Fn(String) + Send + Sync + 'static,
+    on_event: impl Fn(ViewerProcessEvent) + Send + Sync + 'static,
 ) {
     std::thread::spawn(move || {
         let short_label = summarize_target_label(&spec.target);
-        on_status(format!("Connecting to {short_label}..."));
+        let passcode_was_empty = spec.passcode.trim().is_empty();
+        on_event(ViewerProcessEvent::Connecting {
+            target_label: short_label.clone(),
+        });
 
         let exe_path = match std::env::current_exe() {
             Ok(p) => p,
             Err(err) => {
-                on_status(format!("Failed to locate executable: {err}"));
+                on_event(ViewerProcessEvent::ConnectionFailed {
+                    target_label: short_label,
+                    zh_message: format!("无法定位客户端程序路径：{err}"),
+                });
                 return;
             }
         };
@@ -97,7 +130,10 @@ pub fn spawn_remote_viewer_process(
             Ok(c) => c,
             Err(err) => {
                 let _ = std::fs::remove_file(&err_log_path);
-                on_status(format!("Failed to launch viewer process: {err}"));
+                on_event(ViewerProcessEvent::ConnectionFailed {
+                    target_label: short_label,
+                    zh_message: format!("启动远控窗口进程失败：{err}"),
+                });
                 return;
             }
         };
@@ -108,12 +144,12 @@ pub fn spawn_remote_viewer_process(
             }
         }
 
-        on_status(format!("Session active: {short_label}"));
-
         match child.wait() {
             Ok(status) if status.success() => {
                 let _ = std::fs::remove_file(&err_log_path);
-                on_status(format!("Session ended ({short_label})"));
+                on_event(ViewerProcessEvent::SessionEnded {
+                    target_label: short_label,
+                });
             }
             Ok(status) => {
                 let err_txt = std::fs::read_to_string(&err_log_path)
@@ -151,16 +187,76 @@ pub fn spawn_remote_viewer_process(
                     })
                     .unwrap_or_else(|| match status.code() {
                         Some(code) => {
-                            format!("viewer exited with code {code} (0x{:08X})", code as u32)
+                            format!("退出码 {code} (0x{:08X})", code as u32)
                         }
-                        None => "viewer exited with error".to_string(),
+                        None => "远控进程异常退出".to_string(),
                     });
                 let summary: String = summary_line.trim().chars().take(220).collect();
-                on_status(format!("Session error: {summary}"));
+                let err_lower = err_txt.to_ascii_lowercase();
+
+                if err_txt.contains(AUTH_REJECT_MANUAL_DECLINED) {
+                    on_event(ViewerProcessEvent::ManualApprovalRejected {
+                        target_label: short_label,
+                        timed_out: false,
+                    });
+                } else if err_txt.contains(AUTH_REJECT_MANUAL_TIMEOUT) {
+                    on_event(ViewerProcessEvent::ManualApprovalRejected {
+                        target_label: short_label,
+                        timed_out: true,
+                    });
+                } else if err_txt.contains(AUTH_REJECT_INVALID_PASSCODE)
+                    || err_txt.contains(AUTH_REJECT_INVALID_DUAL_PASSCODE)
+                    || err_lower.contains("invalid passcode")
+                    || err_txt.contains("ConfirmationMacMismatch")
+                    || err_lower.contains("confirmation mac")
+                    || err_lower.contains("incorrect passcode")
+                {
+                    on_event(ViewerProcessEvent::WrongPasscode {
+                        target_label: short_label,
+                        was_empty: passcode_was_empty,
+                    });
+                } else if err_lower.contains("not found")
+                    || err_txt.contains("404")
+                    || err_lower.contains("signal resolution failed")
+                    || err_txt.contains("InvalidShortCode")
+                    || err_lower.contains("invalid short code")
+                {
+                    on_event(ViewerProcessEvent::ConnectionFailed {
+                        target_label: short_label.clone(),
+                        zh_message: format!(
+                            "未找到设备 {short_label} 或对方当前不在线，请检查 9 位设备代码与信令服务配置。"
+                        ),
+                    });
+                } else if err_lower.contains("timed out") {
+                    on_event(ViewerProcessEvent::ConnectionFailed {
+                        target_label: short_label.clone(),
+                        zh_message: format!(
+                            "连接设备 {short_label} 超时，请检查双方网络连接或中继服务器端口放行状态。"
+                        ),
+                    });
+                } else if err_lower.contains("protocol version")
+                    || err_lower.contains("identity mismatch")
+                    || err_lower.contains("pubkey mismatch")
+                {
+                    on_event(ViewerProcessEvent::ConnectionFailed {
+                        target_label: short_label.clone(),
+                        zh_message: format!(
+                            "设备 {short_label} 版本或身份校验不匹配，请将双方客户端升级至最新版。"
+                        ),
+                    });
+                } else {
+                    on_event(ViewerProcessEvent::ConnectionFailed {
+                        target_label: short_label.clone(),
+                        zh_message: format!("连接设备 {short_label} 失败：{summary}"),
+                    });
+                }
             }
             Err(err) => {
                 let _ = std::fs::remove_file(&err_log_path);
-                on_status(format!("Viewer wait error: {err}"));
+                on_event(ViewerProcessEvent::ConnectionFailed {
+                    target_label: short_label,
+                    zh_message: format!("等待远控窗口进程失败：{err}"),
+                });
             }
         }
     });
@@ -171,7 +267,9 @@ pub fn run_isolated_viewer_from_stdin() -> anyhow::Result<()> {
     std::io::stdin().read_to_end(&mut raw_stdin)?;
     let spec: ViewerLaunchSpec = serde_json::from_slice(&raw_stdin)?;
 
-    let identity = Arc::new(DeviceIdentity::load_or_create(&identity_key_path())?);
+    // Always load the exact unified machine/user Ed25519 identity displayed in Launcher's
+    // "复制公钥" so Host public-key whitelist (`TrustedPeerStore`) verifies passwordless connections.
+    let identity = Arc::new(crate::unify_machine_identity_and_settings()?);
     run_isolated_viewer_inner(spec, identity)
 }
 
@@ -180,13 +278,6 @@ pub fn run_isolated_viewer_from_stdin_with_identity(identity: Arc<DeviceIdentity
     std::io::stdin().read_to_end(&mut raw_stdin)?;
     let spec: ViewerLaunchSpec = serde_json::from_slice(&raw_stdin)?;
     run_isolated_viewer_inner(spec, identity)
-}
-
-fn identity_key_path() -> std::path::PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    base.join("AetherDesk").join("device_identity.dpapi")
 }
 
 fn run_isolated_viewer_inner(spec: ViewerLaunchSpec, identity: Arc<DeviceIdentity>) -> anyhow::Result<()> {

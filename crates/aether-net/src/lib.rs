@@ -7,12 +7,14 @@ use aether_crypto::{
     HostPakeHandshake, TrustedPeerStore, ViewerPakeHandshake,
 };
 use aether_proto::{
-    normalize_short_code, sanitize_filename, sanitize_relative_clipboard_path, AudioDatagram,
-    ClipboardFileEntry, ControlMessage, CursorPosDatagram, FileTransferFrame, InputEvent,
-    RemoteDirEntry, SequencedInputFrame, SignedNodeLease, AETHER_ALPN, CAP_AUDIO_CONTROL,
+    derive_short_code_from_pubkey, normalize_short_code, sanitize_filename,
+    sanitize_relative_clipboard_path, AudioDatagram, ClipboardFileEntry, ControlMessage,
+    CursorPosDatagram, FileTransferFrame, InputEvent, RemoteDirEntry, SequencedInputFrame,
+    SignedNodeLease, AETHER_ALPN, AUTH_REJECT_INVALID_DUAL_PASSCODE, AUTH_REJECT_INVALID_PASSCODE,
+    AUTH_REJECT_MANUAL_DECLINED, AUTH_REJECT_MANUAL_TIMEOUT, CAP_AUDIO_CONTROL,
     CAP_CLIPBOARD_MEDIA, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE,
-    CAP_DRAG_DROP_FILES, CAP_P2P_UDP_PUNCH, CAP_TRUSTED_AUTH, CAP_VIEWER_HW_YUV444_DEC,
-    CAP_YUV444_NEGOTIATION, FILE_CHUNK_BYTES,
+    CAP_DRAG_DROP_FILES, CAP_MANUAL_APPROVAL_NOTICE, CAP_P2P_UDP_PUNCH, CAP_TRUSTED_AUTH,
+    CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FILE_CHUNK_BYTES,
     MAX_CLIPBOARD_FILE_BATCH_BYTES, MAX_CLIPBOARD_FILE_BATCH_ITEMS, MAX_CLIPBOARD_IMAGE_PIXELS,
     MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_DROP_FILE_BATCH_ITEMS, MAX_FILE_TRANSFER_BYTES,
     PACKET_TYPE_AUDIO, PACKET_TYPE_CURSOR_POS, PACKET_TYPE_RECEIVER_FEEDBACK,
@@ -44,8 +46,10 @@ use rustls::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
+    future::Future,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    pin::Pin,
     str::FromStr,
     sync::{
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -2106,7 +2110,8 @@ impl AetherNode {
                     | CAP_YUV444_NEGOTIATION
                     | CAP_P2P_UDP_PUNCH
                     | CAP_AUDIO_CONTROL
-                    | CAP_DRAG_DROP_FILES,
+                    | CAP_DRAG_DROP_FILES
+                    | CAP_MANUAL_APPROVAL_NOTICE,
             },
         )
         .await?;
@@ -2214,8 +2219,17 @@ impl AetherNode {
             other => anyhow::bail!("unexpected handshake message: {other:?}"),
         }
 
-        // 4. Read AuthResult & verify host confirmation MAC
-        let auth_res = read_control_msg(&mut ctrl_rx).await?;
+        // 4. Read AuthResult (absorbing optional pre-AuthResult HostNotice frames such as
+        //    "waiting_host_manual_approval") & verify host confirmation MAC
+        let mut auth_res = read_control_msg(&mut ctrl_rx).await?;
+        for _ in 0..4 {
+            if let ControlMessage::HostNotice { text } = &auth_res {
+                tracing::info!("host auth status: {text}");
+                auth_res = read_control_msg(&mut ctrl_rx).await?;
+            } else {
+                break;
+            }
+        }
         match auth_res {
             ControlMessage::AuthResult {
                 accepted: true,
@@ -2309,6 +2323,32 @@ impl AetherNode {
         desktop_height: u32,
         monitor_count: u8,
     ) -> anyhow::Result<Option<HostSession>> {
+        self.accept_host_session_with_policy(
+            active_passcode,
+            unattended_passcode,
+            trusted_peers,
+            None,
+            desktop_width,
+            desktop_height,
+            monitor_count,
+        )
+        .await
+    }
+
+    /// Accepts and authenticates an incoming Viewer using trusted Ed25519 whitelist, dual SPAKE2+,
+    /// or legacy single-SPAKE2+, optionally gating session acceptance on an explicit Host-side
+    /// secondary manual confirmation prompt (`manual_approval`) after cryptographic verification.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_host_session_with_policy(
+        &self,
+        active_passcode: Arc<RwLock<String>>,
+        unattended_passcode: Option<Arc<RwLock<Option<String>>>>,
+        trusted_peers: Option<Arc<TrustedPeerStore>>,
+        manual_approval: Option<ManualApprovalHandler>,
+        desktop_width: u32,
+        desktop_height: u32,
+        monitor_count: u8,
+    ) -> anyhow::Result<Option<HostSession>> {
         let Some(incoming) = self.endpoint.accept().await else {
             return Ok(None);
         };
@@ -2355,6 +2395,7 @@ impl AetherNode {
                     viewer_endpoint_id,
                     short_code,
                     requested_caps,
+                    manual_approval,
                     desktop_width,
                     desktop_height,
                     monitor_count,
@@ -2380,6 +2421,7 @@ impl AetherNode {
                     requested_caps,
                     &pass_snapshot,
                     unatt_snapshot.as_deref().unwrap_or_default(),
+                    manual_approval,
                     desktop_width,
                     desktop_height,
                     monitor_count,
@@ -2415,7 +2457,27 @@ impl AetherNode {
 
         match host_pake.verify_viewer_response(&pake_msg_a, &client_confirm_mac) {
             Ok((server_confirm_mac, _audit_key)) => {
-                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH | CAP_AUDIO_CONTROL | CAP_DRAG_DROP_FILES);
+                await_manual_host_approval(
+                    &conn,
+                    &mut ctrl_tx,
+                    &manual_approval,
+                    viewer_endpoint_id,
+                    requested_caps,
+                    false,
+                )
+                .await?;
+                let granted_caps = requested_caps
+                    & (CAP_DEFAULT_INTERACTIVE
+                        | CAP_TRUSTED_AUTH
+                        | CAP_CODEC_NEGOTIATION
+                        | CAP_CLIPBOARD_MEDIA
+                        | CAP_CURSOR_SHAPE_RESYNC
+                        | CAP_YUV444_NEGOTIATION
+                        | CAP_VIEWER_HW_YUV444_DEC
+                        | CAP_P2P_UDP_PUNCH
+                        | CAP_AUDIO_CONTROL
+                        | CAP_DRAG_DROP_FILES
+                        | CAP_MANUAL_APPROVAL_NOTICE);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -2445,7 +2507,7 @@ impl AetherNode {
                 send_auth_rejection_and_flush(
                     &conn,
                     &mut ctrl_tx,
-                    "invalid 6-digit verification code",
+                    AUTH_REJECT_INVALID_PASSCODE,
                 )
                 .await;
                 Err(err.into())
@@ -2461,6 +2523,7 @@ impl AetherNode {
         viewer_endpoint_id: [u8; 32],
         short_code: String,
         requested_caps: u32,
+        manual_approval: Option<ManualApprovalHandler>,
         desktop_width: u32,
         desktop_height: u32,
         monitor_count: u8,
@@ -2487,7 +2550,27 @@ impl AetherNode {
             &signature,
         ) {
             Ok(()) => {
-                let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH | CAP_AUDIO_CONTROL | CAP_DRAG_DROP_FILES);
+                await_manual_host_approval(
+                    &conn,
+                    &mut ctrl_tx,
+                    &manual_approval,
+                    viewer_endpoint_id,
+                    requested_caps,
+                    true,
+                )
+                .await?;
+                let granted_caps = requested_caps
+                    & (CAP_DEFAULT_INTERACTIVE
+                        | CAP_TRUSTED_AUTH
+                        | CAP_CODEC_NEGOTIATION
+                        | CAP_CLIPBOARD_MEDIA
+                        | CAP_CURSOR_SHAPE_RESYNC
+                        | CAP_YUV444_NEGOTIATION
+                        | CAP_VIEWER_HW_YUV444_DEC
+                        | CAP_P2P_UDP_PUNCH
+                        | CAP_AUDIO_CONTROL
+                        | CAP_DRAG_DROP_FILES
+                        | CAP_MANUAL_APPROVAL_NOTICE);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -2535,6 +2618,7 @@ impl AetherNode {
         requested_caps: u32,
         temp_pass: &str,
         unatt_pass: &str,
+        manual_approval: Option<ManualApprovalHandler>,
         desktop_width: u32,
         desktop_height: u32,
         monitor_count: u8,
@@ -2585,7 +2669,27 @@ impl AetherNode {
             _ => None,
         };
         if let Some(server_confirm_mac) = server_confirm_mac {
-            let granted_caps = requested_caps & (CAP_DEFAULT_INTERACTIVE | CAP_TRUSTED_AUTH | CAP_CODEC_NEGOTIATION | CAP_CLIPBOARD_MEDIA | CAP_CURSOR_SHAPE_RESYNC | CAP_YUV444_NEGOTIATION | CAP_VIEWER_HW_YUV444_DEC | CAP_P2P_UDP_PUNCH | CAP_AUDIO_CONTROL | CAP_DRAG_DROP_FILES);
+            await_manual_host_approval(
+                &conn,
+                &mut ctrl_tx,
+                &manual_approval,
+                viewer_endpoint_id,
+                requested_caps,
+                false,
+            )
+            .await?;
+            let granted_caps = requested_caps
+                & (CAP_DEFAULT_INTERACTIVE
+                    | CAP_TRUSTED_AUTH
+                    | CAP_CODEC_NEGOTIATION
+                    | CAP_CLIPBOARD_MEDIA
+                    | CAP_CURSOR_SHAPE_RESYNC
+                    | CAP_YUV444_NEGOTIATION
+                    | CAP_VIEWER_HW_YUV444_DEC
+                    | CAP_P2P_UDP_PUNCH
+                    | CAP_AUDIO_CONTROL
+                    | CAP_DRAG_DROP_FILES
+                    | CAP_MANUAL_APPROVAL_NOTICE);
             write_control_msg(
                 &mut ctrl_tx,
                 &ControlMessage::AuthResult {
@@ -2613,10 +2717,82 @@ impl AetherNode {
             send_auth_rejection_and_flush(
                 &conn,
                 &mut ctrl_tx,
-                "invalid verification code or unattended password",
+                AUTH_REJECT_INVALID_DUAL_PASSCODE,
             )
             .await;
             anyhow::bail!("dual SPAKE2+ verification failed");
+        }
+    }
+}
+
+/// Metadata passed to a Host-side manual secondary-confirmation prompt after cryptographic
+/// authentication (public-key whitelist or SPAKE2+ password) has already succeeded.
+#[derive(Debug, Clone)]
+pub struct IncomingApprovalRequest {
+    pub viewer_endpoint_id: [u8; 32],
+    pub viewer_short_code: String,
+    pub via_trusted_whitelist: bool,
+}
+
+/// Outcome of Host-side manual secondary confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualApprovalDecision {
+    Approved,
+    Declined,
+    TimedOut,
+}
+
+pub type ManualApprovalFuture =
+    Pin<Box<dyn Future<Output = ManualApprovalDecision> + Send + 'static>>;
+pub type ManualApprovalHandler =
+    Arc<dyn Fn(IncomingApprovalRequest) -> ManualApprovalFuture + Send + Sync + 'static>;
+
+async fn await_manual_host_approval(
+    conn: &Connection,
+    ctrl_tx: &mut SendStream,
+    handler: &Option<ManualApprovalHandler>,
+    viewer_endpoint_id: [u8; 32],
+    requested_caps: u32,
+    via_trusted_whitelist: bool,
+) -> anyhow::Result<()> {
+    let Some(ref h) = handler else {
+        return Ok(());
+    };
+    let viewer_short_code = derive_short_code_from_pubkey(&viewer_endpoint_id, 0);
+    let mut fut = h(IncomingApprovalRequest {
+        viewer_endpoint_id,
+        viewer_short_code,
+        via_trusted_whitelist,
+    });
+    // Fast-path: if the handler resolves immediately (e.g. secondary confirmation currently off),
+    // skip sending `waiting_host_manual_approval` completely.
+    let decision = match tokio::time::timeout(Duration::from_millis(15), &mut fut).await {
+        Ok(d) => d,
+        Err(_) => {
+            if (requested_caps & CAP_MANUAL_APPROVAL_NOTICE) != 0 {
+                let _ = write_control_msg(
+                    ctrl_tx,
+                    &ControlMessage::HostNotice {
+                        text: "waiting_host_manual_approval".into(),
+                    },
+                )
+                .await;
+            }
+            tokio::time::timeout(Duration::from_secs(32), fut)
+                .await
+                .unwrap_or(ManualApprovalDecision::TimedOut)
+        }
+    };
+
+    match decision {
+        ManualApprovalDecision::Approved => Ok(()),
+        ManualApprovalDecision::Declined => {
+            send_auth_rejection_and_flush(conn, ctrl_tx, AUTH_REJECT_MANUAL_DECLINED).await;
+            anyhow::bail!("manual approval declined by host");
+        }
+        ManualApprovalDecision::TimedOut => {
+            send_auth_rejection_and_flush(conn, ctrl_tx, AUTH_REJECT_MANUAL_TIMEOUT).await;
+            anyhow::bail!("manual approval timed out on host");
         }
     }
 }
@@ -5812,6 +5988,110 @@ mod tests {
 
         vs.conn.close(0u32.into(), b"done");
         hs.conn.close(0u32.into(), b"done");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_trusted_whitelist_empty_passcode_and_manual_approval_gate() {
+        let host_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let viewer_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let expected_viewer_code = viewer_id.short_code().to_string();
+        let host = AetherNode::bind_direct_only_for_test(host_id).await.unwrap();
+        let viewer = AetherNode::bind_direct_only_for_test(viewer_id.clone())
+            .await
+            .unwrap();
+        wait_for_bound_addrs(&host).await;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "aether_net_whitelist_approval_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let trust_store = Arc::new(TrustedPeerStore::with_path(tmp.join("trusted_peers.json")));
+        trust_store
+            .trust_pubkey(&viewer_id.public_bytes(), "Whitelisted PC".into())
+            .unwrap();
+
+        let ticket = host.export_direct_ticket();
+        let pass = Arc::new(RwLock::new("918273".to_string()));
+
+        // 1. Whitelisted Viewer connects directly with empty passcode when manual approval approves.
+        let expected_code_clone = expected_viewer_code.clone();
+        let approve_handler: ManualApprovalHandler = Arc::new(move |req| {
+            let expected = expected_code_clone.clone();
+            Box::pin(async move {
+                assert!(req.via_trusted_whitelist);
+                assert_eq!(req.viewer_short_code, expected);
+                ManualApprovalDecision::Approved
+            })
+        });
+        let host_accept_ok = {
+            let host = host.clone();
+            let pass = pass.clone();
+            let trust = trust_store.clone();
+            tokio::spawn(async move {
+                host.accept_host_session_with_policy(
+                    pass,
+                    None,
+                    Some(trust),
+                    Some(approve_handler),
+                    1920,
+                    1080,
+                    1,
+                )
+                .await
+                .unwrap()
+                .unwrap()
+            })
+        };
+        let vs = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&ticket, ""),
+        )
+        .await
+        .unwrap()
+        .expect("whitelisted viewer with empty passcode should succeed when approved");
+        let hs = host_accept_ok.await.unwrap();
+        assert_ne!(vs.granted_caps & CAP_MANUAL_APPROVAL_NOTICE, 0);
+        vs.conn.close(0u32.into(), b"done");
+        hs.conn.close(0u32.into(), b"done");
+
+        // 2. When Host manual approval declines, Viewer receives AUTH_REJECT_MANUAL_DECLINED.
+        let decline_handler: ManualApprovalHandler = Arc::new(|_req| {
+            Box::pin(async move { ManualApprovalDecision::Declined })
+        });
+        let host_accept_deny = {
+            let host = host.clone();
+            let pass = pass.clone();
+            let trust = trust_store.clone();
+            tokio::spawn(async move {
+                host.accept_host_session_with_policy(
+                    pass,
+                    None,
+                    Some(trust),
+                    Some(decline_handler),
+                    1920,
+                    1080,
+                    1,
+                )
+                .await
+            })
+        };
+        let denied_err = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&ticket, ""),
+        )
+        .await
+        .unwrap()
+        .expect_err("declined manual approval must reject viewer");
+        assert!(
+            denied_err.to_string().contains(AUTH_REJECT_MANUAL_DECLINED),
+            "expected {AUTH_REJECT_MANUAL_DECLINED}, got: {denied_err}"
+        );
+        assert!(host_accept_deny.await.unwrap().is_err());
+
+        host.endpoint.close().await;
+        viewer.endpoint.close().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
