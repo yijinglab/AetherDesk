@@ -6077,13 +6077,16 @@ mod tests {
                 .await
             })
         };
-        let denied_err = tokio::time::timeout(
+        let denied_err = match tokio::time::timeout(
             Duration::from_secs(10),
             viewer.connect_viewer(&ticket, ""),
         )
         .await
         .unwrap()
-        .expect_err("declined manual approval must reject viewer");
+        {
+            Ok(_) => panic!("declined manual approval must reject viewer"),
+            Err(err) => err,
+        };
         assert!(
             denied_err.to_string().contains(AUTH_REJECT_MANUAL_DECLINED),
             "expected {AUTH_REJECT_MANUAL_DECLINED}, got: {denied_err}"
