@@ -12,7 +12,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     println!("cargo:rerun-if-env-changed=GITHUB_REF_NAME");
 
-    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.116".to_string());
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.117".to_string());
     let app_ver = env::var("GITHUB_REF_NAME")
         .ok()
         .filter(|r| {

@@ -24,15 +24,17 @@ use windows::{
             Direct3D11::{
                 D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
                 ID3D11Resource, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
-                D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+                D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-                D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+                D3D11_MAP_WRITE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                D3D11_USAGE_STAGING,
             },
             Dxgi::{
                 Common::{
-                    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-                    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+                    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
                 },
                 CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
                 IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
@@ -52,9 +54,191 @@ use windows::{
 const GPU_RING_SLOTS: usize = 4;
 
 const DXGI_ERROR_INVALID_CALL_HR: HRESULT = HRESULT(0x887A0001u32 as i32);
+const DXGI_ERROR_UNSUPPORTED_HR: HRESULT = HRESULT(0x887A0004u32 as i32);
 const DXGI_ERROR_NOT_CURRENTLY_AVAILABLE_HR: HRESULT = HRESULT(0x887A0022u32 as i32);
 const DXGI_ERROR_SESSION_DISCONNECTED_HR: HRESULT = HRESULT(0x887A0028u32 as i32);
 const E_ACCESSDENIED_HR: HRESULT = HRESULT(0x80070005u32 as i32);
+
+const GDI_FALLBACK_MIN_INTERVAL: Duration = Duration::from_millis(16);
+const GDI_DXGI_RECOVERY_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+const GDI_DESKTOP_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
+const GDI_SRCCOPY_CAPTUREBLT: u32 = 0x00CC_0020 | 0x4000_0000;
+
+/// Persistent zero-allocation GDI `BitBlt` -> `D3D11_USAGE_STAGING` fallback surface used
+/// seamlessly whenever Windows DWM's 4-process `IDXGIOutputDuplication` cap or a third-party
+/// remote desktop app (`UU远程` / `ToDesk` / `RustDesk` / `Parsec` / `Sunshine` / `OBS`) makes
+/// `DuplicateOutput` temporarily unavailable (`0x887A0022` / `0x887A0004` / `E_ACCESSDENIED`).
+struct GdiFallbackResources {
+    mem_dc: isize,
+    dib_bitmap: isize,
+    old_obj: isize,
+    bits_ptr: *mut u8,
+    dims: (u32, u32),
+    upload_staging: Option<ID3D11Texture2D>,
+    last_digest: Option<[u8; 32]>,
+    last_capture_at: Instant,
+    last_dupl_probe_at: Instant,
+    last_desktop_check_at: Instant,
+    active_logged: bool,
+}
+
+// `DxgiCapturer` is exclusively owned by a single capture thread (`bits_ptr` is never shared).
+unsafe impl Send for GdiFallbackResources {}
+
+impl GdiFallbackResources {
+    fn new(now: Instant) -> Self {
+        Self {
+            mem_dc: 0,
+            dib_bitmap: 0,
+            old_obj: 0,
+            bits_ptr: std::ptr::null_mut(),
+            dims: (0, 0),
+            upload_staging: None,
+            last_digest: None,
+            last_capture_at: now
+                .checked_sub(GDI_FALLBACK_MIN_INTERVAL)
+                .unwrap_or(now),
+            last_dupl_probe_at: now,
+            last_desktop_check_at: now,
+            active_logged: false,
+        }
+    }
+
+    fn release_gdi_surface(&mut self) {
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn SelectObject(hdc: isize, h: isize) -> isize;
+            fn DeleteObject(ho: isize) -> i32;
+            fn DeleteDC(hdc: isize) -> i32;
+        }
+        unsafe {
+            if self.mem_dc != 0 && self.old_obj != 0 {
+                let _ = SelectObject(self.mem_dc, self.old_obj);
+                self.old_obj = 0;
+            }
+            if self.dib_bitmap != 0 {
+                let _ = DeleteObject(self.dib_bitmap);
+                self.dib_bitmap = 0;
+            }
+            if self.mem_dc != 0 {
+                let _ = DeleteDC(self.mem_dc);
+                self.mem_dc = 0;
+            }
+        }
+        self.bits_ptr = std::ptr::null_mut();
+        self.dims = (0, 0);
+    }
+
+    fn reset_device_resources(&mut self) {
+        self.upload_staging = None;
+        self.last_digest = None;
+        self.active_logged = false;
+    }
+
+    fn ensure_dib(&mut self, w: u32, h: u32) -> bool {
+        if w == 0 || h == 0 {
+            return false;
+        }
+        if self.dims == (w, h)
+            && self.mem_dc != 0
+            && self.dib_bitmap != 0
+            && !self.bits_ptr.is_null()
+        {
+            return true;
+        }
+        self.release_gdi_surface();
+
+        #[repr(C)]
+        struct RawBmiHeader {
+            bi_size: u32,
+            bi_width: i32,
+            bi_height: i32,
+            bi_planes: u16,
+            bi_bit_count: u16,
+            bi_compression: u32,
+            bi_size_image: u32,
+            bi_x_pels_per_meter: i32,
+            bi_y_pels_per_meter: i32,
+            bi_clr_used: u32,
+            bi_clr_important: u32,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetDC(h_wnd: isize) -> isize;
+            fn ReleaseDC(h_wnd: isize, h_dc: isize) -> i32;
+        }
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn CreateCompatibleDC(hdc: isize) -> isize;
+            fn DeleteDC(hdc: isize) -> i32;
+            fn CreateDIBSection(
+                hdc: isize,
+                pbmi: *const std::ffi::c_void,
+                usage: u32,
+                ppv_bits: *mut *mut u8,
+                h_section: isize,
+                offset: u32,
+            ) -> isize;
+            fn SelectObject(hdc: isize, h: isize) -> isize;
+            fn DeleteObject(ho: isize) -> i32;
+        }
+
+        unsafe {
+            let screen_dc = GetDC(0);
+            if screen_dc == 0 {
+                return false;
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let _ = ReleaseDC(0, screen_dc);
+            if mem_dc == 0 {
+                return false;
+            }
+            let bmi = RawBmiHeader {
+                bi_size: std::mem::size_of::<RawBmiHeader>() as u32,
+                bi_width: w as i32,
+                bi_height: -(h as i32), // top-down BGRA
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: 0, // BI_RGB
+                bi_size_image: (w.saturating_mul(h).saturating_mul(4)),
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            };
+            let mut bits_ptr: *mut u8 = std::ptr::null_mut();
+            let dib = CreateDIBSection(
+                mem_dc,
+                (&bmi as *const RawBmiHeader).cast::<std::ffi::c_void>(),
+                0, // DIB_RGB_COLORS
+                &mut bits_ptr,
+                0,
+                0,
+            );
+            if dib == 0 || bits_ptr.is_null() {
+                if dib != 0 {
+                    let _ = DeleteObject(dib);
+                }
+                let _ = DeleteDC(mem_dc);
+                return false;
+            }
+            let old_obj = SelectObject(mem_dc, dib);
+            self.mem_dc = mem_dc;
+            self.dib_bitmap = dib;
+            self.old_obj = old_obj;
+            self.bits_ptr = bits_ptr;
+            self.dims = (w, h);
+            self.last_digest = None;
+            true
+        }
+    }
+}
+
+impl Drop for GdiFallbackResources {
+    fn drop(&mut self) {
+        self.release_gdi_surface();
+    }
+}
 
 static NEXT_DEVICE_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -224,7 +408,7 @@ fn find_output_by(pred: impl Fn(u32, &str) -> bool) -> Option<(u32, String)> {
 
 /// How long a name-bound capture tolerates its output being absent (IddCx mode switch, monitor
 /// re-arrival) before falling back to index-based selection.
-const BOUND_OUTPUT_GRACE: Duration = Duration::from_secs(3);
+const BOUND_OUTPUT_GRACE: Duration = Duration::from_millis(450);
 
 pub struct DxgiCapturer {
     monitor_index: u32,
@@ -237,6 +421,8 @@ pub struct DxgiCapturer {
     gpu_ring: [Option<Arc<ID3D11Texture2D>>; GPU_RING_SLOTS],
     ring_cursor: usize,
     ring_dims: (u32, u32),
+    ring_format: DXGI_FORMAT,
+    gdi_fallback: GdiFallbackResources,
     staging_cache: Arc<Mutex<Option<ID3D11Texture2D>>>,
     has_captured_initial: bool,
     needs_static_refresh: bool,
@@ -347,36 +533,63 @@ impl DxgiCapturer {
                             let _lock = D3d11LockGuard::acquire(&self.device);
                             output1.DuplicateOutput(&self.device)
                         };
-                        if let Ok(dupl) = new_dupl {
-                            self.monitor_index = target_monitor_index;
-                            self.bound_name = new_bound_name;
-                            self.bound_missing_since = None;
-                            self.has_captured_initial = false;
-                            self.consecutive_reacquires = 0;
-                            self.install_reacquired_dupl(output1, dupl, false);
-                            let (_, init_pos, _, init_flags) = query_global_win32_cursor_full();
-                            let (can_bake, is_virtual, trails, gdi_name, adapter_id) =
-                                classify_output_software_bake(&self.output);
-                            self.cursor_vis.reset_for_output_change_with_capability(
-                                init_pos,
-                                Instant::now(),
-                                can_bake,
-                            );
-                            self.logged_emitted_vis = None;
-                            self.force_hcursor_refresh = true;
-                            tracing::info!(
-                                "DXGI switched output in-place on existing D3D11Device ({}x{}, zero encoder teardown); cursor policy on '{}': adapter='{}', virtual_output={}, pointer_trails={}, can_software_bake={}, mouse_present={}, cursor_flags=0x{:x}",
-                                self.width,
-                                self.height,
-                                gdi_name,
-                                adapter_id,
-                                is_virtual,
-                                trails,
-                                can_bake,
-                                is_physical_mouse_present(),
-                                init_flags
-                            );
-                            return Ok(());
+                        match new_dupl {
+                            Ok(dupl) => {
+                                self.monitor_index = target_monitor_index;
+                                self.bound_name = new_bound_name;
+                                self.bound_missing_since = None;
+                                self.has_captured_initial = false;
+                                self.consecutive_reacquires = 0;
+                                self.gdi_fallback.last_digest = None;
+                                self.gdi_fallback.active_logged = false;
+                                self.install_reacquired_dupl(output1, dupl, false);
+                                let (_, init_pos, _, init_flags) = query_global_win32_cursor_full();
+                                let (can_bake, is_virtual, trails, gdi_name, adapter_id) =
+                                    classify_output_software_bake(&self.output);
+                                self.cursor_vis.reset_for_output_change_with_capability(
+                                    init_pos,
+                                    Instant::now(),
+                                    can_bake,
+                                );
+                                self.logged_emitted_vis = None;
+                                self.force_hcursor_refresh = true;
+                                tracing::info!(
+                                    "DXGI switched output in-place on existing D3D11Device ({}x{}, zero encoder teardown); cursor policy on '{}': adapter='{}', virtual_output={}, pointer_trails={}, can_software_bake={}, mouse_present={}, cursor_flags=0x{:x}",
+                                    self.width,
+                                    self.height,
+                                    gdi_name,
+                                    adapter_id,
+                                    is_virtual,
+                                    trails,
+                                    can_bake,
+                                    is_physical_mouse_present(),
+                                    init_flags
+                                );
+                                return Ok(());
+                            }
+                            Err(e) if Self::is_transient_dupl_error(e.code()) => {
+                                let (w, h, rect) = Self::query_output_desc_geometry(&output1);
+                                self.monitor_index = target_monitor_index;
+                                self.bound_name = new_bound_name;
+                                self.bound_missing_since = None;
+                                self.output = output1;
+                                self.dupl = None;
+                                self.width = w;
+                                self.height = h;
+                                self.desktop_rect = rect;
+                                self.has_captured_initial = false;
+                                self.needs_static_refresh = true;
+                                self.force_hcursor_refresh = true;
+                                self.gdi_fallback.last_digest = None;
+                                self.gdi_fallback.last_dupl_probe_at = Instant::now();
+                                self.reacquire_generation =
+                                    self.reacquire_generation.saturating_add(1);
+                                tracing::warn!(
+                                    "DXGI switch output hit transient contention ({e}); switched in-place via GDI BitBlt fallback ({w}x{h})"
+                                );
+                                return Ok(());
+                            }
+                            Err(_) => {}
                         }
                     }
                 }
@@ -412,11 +625,13 @@ impl DxgiCapturer {
             context,
             device_generation,
             output,
-            dupl: Some(dupl),
+            dupl,
             adapter_luid,
             gpu_ring: Default::default(),
             ring_cursor: 0,
             ring_dims: (0, 0),
+            ring_format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            gdi_fallback: GdiFallbackResources::new(now),
             staging_cache: Arc::new(Mutex::new(None)),
             has_captured_initial: false,
             needs_static_refresh: true,
@@ -558,13 +773,34 @@ impl DxgiCapturer {
         }
     }
 
+    fn query_output_desc_geometry(output1: &IDXGIOutput1) -> (u32, u32, (i32, i32, i32, i32)) {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetSystemMetrics(n_index: i32) -> i32;
+        }
+        unsafe {
+            if let Ok(d) = output1.GetDesc() {
+                let l = d.DesktopCoordinates.left;
+                let t = d.DesktopCoordinates.top;
+                let r = d.DesktopCoordinates.right;
+                let b = d.DesktopCoordinates.bottom;
+                if r > l && b > t {
+                    return ((r - l) as u32, (b - t) as u32, (l, t, r, b));
+                }
+            }
+            let sw = GetSystemMetrics(0).max(64) as u32;
+            let sh = GetSystemMetrics(1).max(64) as u32;
+            (sw, sh, (0, 0, sw as i32, sh as i32))
+        }
+    }
+
     fn init_pipeline(
         target_monitor_index: u32,
     ) -> anyhow::Result<(
         ID3D11Device,
         ID3D11DeviceContext,
         IDXGIOutput1,
-        IDXGIOutputDuplication,
+        Option<IDXGIOutputDuplication>,
         LUID,
         u32,
         u32,
@@ -626,16 +862,26 @@ impl DxgiCapturer {
                 let _ = dxgi_device.SetGPUThreadPriority(7);
             }
 
-            let dupl = output1
-                .DuplicateOutput(&device)
-                .context("IDXGIOutput1::DuplicateOutput failed")?;
-            let (w, h, desktop_rect) = Self::query_output_geometry(&output1, &dupl);
+            let (dupl_opt, w, h, desktop_rect) = match output1.DuplicateOutput(&device) {
+                Ok(dupl) => {
+                    let (w, h, rect) = Self::query_output_geometry(&output1, &dupl);
+                    (Some(dupl), w, h, rect)
+                }
+                Err(e) if Self::is_transient_dupl_error(e.code()) => {
+                    let (w, h, rect) = Self::query_output_desc_geometry(&output1);
+                    tracing::warn!(
+                        "DXGI DuplicateOutput unavailable ({e}); activating GDI BitBlt -> D3D11 GPU fallback ({w}x{h}) so session connects seamlessly"
+                    );
+                    (None, w, h, rect)
+                }
+                Err(e) => return Err(e).context("IDXGIOutput1::DuplicateOutput failed"),
+            };
 
             Ok((
                 device,
                 context,
                 output1,
-                dupl,
+                dupl_opt,
                 adapter_luid,
                 w,
                 h,
@@ -701,8 +947,10 @@ impl DxgiCapturer {
     fn is_transient_dupl_error(code: HRESULT) -> bool {
         code == E_ACCESSDENIED_HR
             || code == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE_HR
+            || code == DXGI_ERROR_UNSUPPORTED_HR
             || code == DXGI_ERROR_SESSION_DISCONNECTED_HR
             || code == DXGI_ERROR_ACCESS_LOST
+            || code == DXGI_ERROR_INVALID_CALL_HR
     }
 
     /// Re-acquires `IDXGIOutputDuplication` on the *existing* `ID3D11Device` (`ACCESS_LOST` /
@@ -887,13 +1135,370 @@ impl DxgiCapturer {
                 }
                 Err(e) if Self::is_transient_dupl_error(e.code()) => {
                     tracing::debug!(
-                        "DuplicateOutput transiently unavailable ({e}); retrying on next tick"
+                        "DuplicateOutput transiently unavailable ({e}); switching to GDI BitBlt fallback"
                     );
-                    std::thread::sleep(Duration::from_millis(25));
                     Ok(())
                 }
                 Err(e) => Err(e).context("IDXGIOutput1::DuplicateOutput on existing device failed"),
             }
+        }
+    }
+
+    /// Single non-blocking probe (0 ms sleep) to recover native `IDXGIOutputDuplication` from GDI
+    /// fallback as soon as another remote desktop app releases its DXGI duplication slot.
+    fn try_probe_dxgi_duplication_nonblocking(&mut self) {
+        self.gdi_fallback.last_dupl_probe_at = Instant::now();
+        unsafe {
+            if self.device.GetDeviceRemovedReason().is_err() {
+                let _ = self.rebuild_device_pipeline();
+                return;
+            }
+            let live_desk = Self::rebind_thread_to_input_desktop();
+            let desktop_switched = live_desk
+                .as_ref()
+                .is_some_and(|d| !d.is_empty() && *d != self.attached_desktop_name);
+            if let Some(d) = live_desk {
+                if !d.is_empty() {
+                    self.attached_desktop_name = d;
+                }
+            }
+
+            let Some(target_idx) = self.resolve_target_index() else {
+                return;
+            };
+            let Ok((adapter1, output1)) = Self::find_monitor_output(target_idx) else {
+                return;
+            };
+            let new_luid = adapter1
+                .GetDesc1()
+                .map(|d| d.AdapterLuid)
+                .unwrap_or_default();
+            if new_luid.LowPart != self.adapter_luid.LowPart
+                || new_luid.HighPart != self.adapter_luid.HighPart
+            {
+                let _ = self.rebuild_device_pipeline();
+                return;
+            }
+            let new_dupl = {
+                let _lock = D3d11LockGuard::acquire(&self.device);
+                output1.DuplicateOutput(&self.device)
+            };
+            if let Ok(dupl) = new_dupl {
+                let was_gdi = self.gdi_fallback.active_logged;
+                self.gdi_fallback.last_digest = None;
+                self.gdi_fallback.active_logged = false;
+                self.consecutive_reacquires = 0;
+                self.install_reacquired_dupl(output1, dupl, desktop_switched);
+                if was_gdi {
+                    tracing::info!(
+                        "DXGI output duplication recovered from GDI fallback ({}x{})",
+                        self.width,
+                        self.height
+                    );
+                }
+            }
+        }
+    }
+
+    /// Captures the active monitor via GDI `BitBlt(SRCCOPY | CAPTUREBLT)` into a persistent
+    /// 32-bpp DIBSection and uploads changed frames into `self.gpu_ring` (`B8G8R8A8_UNORM`) so
+    /// downstream NVENC / AMF / oneVPL hardware encoders keep running at up to 60 FPS with near-0
+    /// stationary bandwidth and responsive out-of-band Win32 cursor streaming.
+    fn poll_next_gdi_fallback(&mut self) -> anyhow::Result<CaptureTick> {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetDC(h_wnd: isize) -> isize;
+            fn ReleaseDC(h_wnd: isize, h_dc: isize) -> i32;
+        }
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn BitBlt(
+                hdc: isize,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                hdc_src: isize,
+                x1: i32,
+                y1: i32,
+                rop: u32,
+            ) -> i32;
+        }
+
+        let now = Instant::now();
+        if !self.gdi_fallback.active_logged {
+            self.gdi_fallback.active_logged = true;
+            tracing::warn!(
+                "Capture active in GDI BitBlt -> D3D11 GPU fallback ({}x{}) while DXGI slot is busy; auto-probing DXGI every 2s",
+                self.width,
+                self.height
+            );
+        }
+
+        if self.gdi_fallback.last_desktop_check_at.elapsed() >= GDI_DESKTOP_RECHECK_INTERVAL {
+            self.gdi_fallback.last_desktop_check_at = now;
+            if let Some(d) = Self::rebind_thread_to_input_desktop() {
+                if !d.is_empty() && d != self.attached_desktop_name {
+                    self.attached_desktop_name = d;
+                    self.desktop_switch_generation =
+                        self.desktop_switch_generation.saturating_add(1);
+                    self.needs_static_refresh = true;
+                    self.gdi_fallback.last_digest = None;
+                    self.force_hcursor_refresh = true;
+                }
+            }
+            if let Some(target_idx) = self.resolve_target_index() {
+                if let Ok((_, fresh_out)) = unsafe { Self::find_monitor_output(target_idx) } {
+                    let (nw, nh, nrect) = Self::query_output_desc_geometry(&fresh_out);
+                    self.output = fresh_out;
+                    if (nw, nh) != (self.width, self.height) || nrect != self.desktop_rect {
+                        self.width = nw;
+                        self.height = nh;
+                        self.desktop_rect = nrect;
+                        self.reacquire_generation = self.reacquire_generation.saturating_add(1);
+                        self.needs_static_refresh = true;
+                        self.gdi_fallback.last_digest = None;
+                        self.force_hcursor_refresh = true;
+                    }
+                }
+            } else {
+                let (nw, nh, nrect) = Self::query_output_desc_geometry(&self.output);
+                if (nw, nh) != (self.width, self.height) || nrect != self.desktop_rect {
+                    self.width = nw;
+                    self.height = nh;
+                    self.desktop_rect = nrect;
+                    self.reacquire_generation = self.reacquire_generation.saturating_add(1);
+                    self.needs_static_refresh = true;
+                    self.gdi_fallback.last_digest = None;
+                }
+            }
+        }
+
+        // GDI `BitBlt(screen_dc)` never bakes the mouse pointer into the screen bitmap, so always
+        // emit live out-of-band Win32 cursor position + `HCURSOR` shape updates.
+        let (g_show, g_pos, g_hcur, _g_flags) = query_global_win32_cursor_full();
+        let in_rect = g_pos.0 >= self.desktop_rect.0
+            && g_pos.0 < self.desktop_rect.2
+            && g_pos.1 >= self.desktop_rect.1
+            && g_pos.1 < self.desktop_rect.3;
+        let vis = g_show && in_rect;
+        let rel_x = g_pos.0.saturating_sub(self.desktop_rect.0);
+        let rel_y = g_pos.1.saturating_sub(self.desktop_rect.1);
+        let shape = if vis
+            && g_hcur != 0
+            && (self.force_hcursor_refresh
+                || now.saturating_duration_since(self.last_win32_shape_poll_at)
+                    >= Duration::from_millis(16))
+        {
+            self.last_win32_shape_poll_at = now;
+            self.resolve_fallback_win32_shape(now, g_hcur, false)
+        } else {
+            None
+        };
+        let cursor = if (rel_x, rel_y) != self.last_cursor_pos
+            || vis != self.last_cursor_visible
+            || shape.is_some()
+        {
+            self.last_cursor_pos = (rel_x, rel_y);
+            self.last_cursor_visible = vis;
+            Some(CursorUpdate {
+                x: rel_x,
+                y: rel_y,
+                visible: vis,
+                shape: if vis { shape } else { None },
+            })
+        } else {
+            None
+        };
+
+        if self.has_captured_initial
+            && !self.needs_static_refresh
+            && self.gdi_fallback.last_capture_at.elapsed() < GDI_FALLBACK_MIN_INTERVAL
+        {
+            return Ok(CaptureTick {
+                frame: None,
+                cursor,
+            });
+        }
+        self.gdi_fallback.last_capture_at = now;
+
+        let w = self.width;
+        let h = self.height;
+        if w == 0 || h == 0 || !self.gdi_fallback.ensure_dib(w, h) {
+            return Ok(CaptureTick {
+                frame: None,
+                cursor,
+            });
+        }
+
+        let blt_ok = unsafe {
+            let screen_dc = GetDC(0);
+            if screen_dc == 0 {
+                false
+            } else {
+                let ok = BitBlt(
+                    self.gdi_fallback.mem_dc,
+                    0,
+                    0,
+                    w as i32,
+                    h as i32,
+                    screen_dc,
+                    self.desktop_rect.0,
+                    self.desktop_rect.1,
+                    GDI_SRCCOPY_CAPTUREBLT,
+                ) != 0;
+                let _ = ReleaseDC(0, screen_dc);
+                ok
+            }
+        };
+        if !blt_ok {
+            return Ok(CaptureTick {
+                frame: None,
+                cursor,
+            });
+        }
+
+        let stride = (w as usize) * 4;
+        let byte_len = stride * (h as usize);
+        let digest = {
+            let dib_slice =
+                unsafe { std::slice::from_raw_parts(self.gdi_fallback.bits_ptr, byte_len) };
+            *blake3::hash(dib_slice).as_bytes()
+        };
+        if self.has_captured_initial
+            && !self.needs_static_refresh
+            && self.gdi_fallback.last_digest == Some(digest)
+        {
+            return Ok(CaptureTick {
+                frame: None,
+                cursor,
+            });
+        }
+        self.gdi_fallback.last_digest = Some(digest);
+
+        let captured_at = Instant::now();
+        let timestamp_us = captured_at.duration_since(self.epoch).as_micros() as u64;
+
+        let frame = unsafe { self.upload_gdi_dib_to_gpu_frame(w, h, captured_at, timestamp_us) };
+        self.has_captured_initial = true;
+        self.needs_static_refresh = false;
+        Ok(CaptureTick {
+            frame: Some(frame),
+            cursor,
+        })
+    }
+
+    unsafe fn upload_gdi_dib_to_gpu_frame(
+        &mut self,
+        w: u32,
+        h: u32,
+        captured_at: Instant,
+        timestamp_us: u64,
+    ) -> CapturedDesktopFrame {
+        let stride = (w as usize) * 4;
+        let byte_len = stride * (h as usize);
+        let src_ptr = self.gdi_fallback.bits_ptr;
+        let ring_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+
+        let recreate_staging = match self.gdi_fallback.upload_staging.as_ref() {
+            Some(existing) => {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                existing.GetDesc(&mut desc);
+                desc.Width != w || desc.Height != h || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+            }
+            None => true,
+        };
+        if recreate_staging {
+            let mut st_desc = ring_desc;
+            st_desc.Usage = D3D11_USAGE_STAGING;
+            st_desc.BindFlags = 0;
+            st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE.0 as u32;
+            let mut new_st: Option<ID3D11Texture2D> = None;
+            let _lock = D3d11LockGuard::acquire(&self.device);
+            if self
+                .device
+                .CreateTexture2D(&st_desc, None, Some(&mut new_st))
+                .is_ok()
+            {
+                self.gdi_fallback.upload_staging = new_st;
+            } else {
+                self.gdi_fallback.upload_staging = None;
+            }
+        }
+
+        if let (Some(staging), Some(ring_tex)) = (
+            self.gdi_fallback.upload_staging.clone(),
+            self.ensure_gpu_ring_slot(&ring_desc),
+        ) {
+            let uploaded = (|| -> anyhow::Result<()> {
+                let _lock = D3d11LockGuard::acquire(&self.device);
+                let staging_res: ID3D11Resource = staging.cast()?;
+                let dst_res: ID3D11Resource = ring_tex.as_ref().cast()?;
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.context
+                    .Map(&staging_res, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))?;
+                let dst_base = mapped.pData as *mut u8;
+                let dst_pitch = mapped.RowPitch as usize;
+                let src_base = src_ptr as *const u8;
+                if dst_pitch == stride {
+                    std::ptr::copy_nonoverlapping(src_base, dst_base, stride * (h as usize));
+                } else {
+                    for row in 0..(h as usize) {
+                        std::ptr::copy_nonoverlapping(
+                            src_base.add(row * stride),
+                            dst_base.add(row * dst_pitch),
+                            stride,
+                        );
+                    }
+                }
+                self.context.Unmap(&staging_res, 0);
+                self.context.CopyResource(&dst_res, &staging_res);
+                Ok(())
+            })();
+
+            if uploaded.is_ok() {
+                let gpu_handle = GpuDesktopTexture {
+                    device: self.device.clone(),
+                    context: self.context.clone(),
+                    texture: ring_tex,
+                    adapter_luid: self.adapter_luid,
+                    device_generation: self.device_generation,
+                    staging_cache: self.staging_cache.clone(),
+                };
+                return CapturedDesktopFrame {
+                    width: w,
+                    height: h,
+                    stride,
+                    bgra_bytes: Bytes::new(),
+                    gpu_texture: Some(gpu_handle),
+                    captured_at,
+                    timestamp_us,
+                };
+            }
+        }
+
+        CapturedDesktopFrame {
+            width: w,
+            height: h,
+            stride,
+            bgra_bytes: Bytes::copy_from_slice(std::slice::from_raw_parts(src_ptr, byte_len)),
+            gpu_texture: None,
+            captured_at,
+            timestamp_us,
         }
     }
 
@@ -906,6 +1511,8 @@ impl DxgiCapturer {
         self.gpu_ring = Default::default();
         self.ring_cursor = 0;
         self.ring_dims = (0, 0);
+        self.ring_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        self.gdi_fallback.reset_device_resources();
         self.staging_cache = Arc::new(Mutex::new(None));
         self.has_captured_initial = false;
 
@@ -926,9 +1533,10 @@ impl DxgiCapturer {
                 self.context = context;
                 self.device_generation = NEXT_DEVICE_GEN.fetch_add(1, Ordering::Relaxed);
                 self.output = output;
-                self.dupl = Some(dupl);
+                self.dupl = dupl;
                 self.needs_static_refresh = true;
                 self.dupl_opened_at = Instant::now();
+                self.gdi_fallback.last_dupl_probe_at = Instant::now();
                 self.adapter_luid = adapter_luid;
                 self.width = width;
                 self.height = height;
@@ -966,19 +1574,13 @@ impl DxgiCapturer {
 
     pub fn poll_next(&mut self, timeout_ms: u32) -> anyhow::Result<CaptureTick> {
         if self.dupl.is_none() {
-            self.consecutive_reacquires = self.consecutive_reacquires.saturating_add(1);
-            if self.consecutive_reacquires <= 8 {
-                self.reacquire_duplication_same_device()?;
-            } else {
-                let backoff_ms = ((self.consecutive_reacquires - 7).min(10) as u64) * 80;
-                std::thread::sleep(Duration::from_millis(backoff_ms));
-                self.rebuild_device_pipeline()?;
+            if !self.gdi_fallback.active_logged
+                || self.gdi_fallback.last_dupl_probe_at.elapsed() >= GDI_DXGI_RECOVERY_PROBE_INTERVAL
+            {
+                self.try_probe_dxgi_duplication_nonblocking();
             }
             if self.dupl.is_none() {
-                return Ok(CaptureTick {
-                    frame: None,
-                    cursor: None,
-                });
+                return self.poll_next_gdi_fallback();
             }
         }
 
@@ -1078,7 +1680,8 @@ impl DxgiCapturer {
                 }
                 Err(e)
                     if e.code() == DXGI_ERROR_ACCESS_LOST
-                        || e.code() == DXGI_ERROR_INVALID_CALL_HR =>
+                        || e.code() == DXGI_ERROR_INVALID_CALL_HR
+                        || e.code() == DXGI_ERROR_UNSUPPORTED_HR =>
                 {
                     self.consecutive_reacquires = self.consecutive_reacquires.saturating_add(1);
                     let attempt = self.consecutive_reacquires;
@@ -1093,19 +1696,12 @@ impl DxgiCapturer {
                             e.code()
                         );
                     }
-                    // Drop the stale duplication handle BEFORE re-acquiring or rebuilding.
+                    // Drop the stale duplication handle BEFORE re-acquiring or falling back.
                     drop(dupl);
-                    if attempt == 1 {
-                        self.reacquire_duplication_same_device()?;
-                    } else if attempt <= 8 {
-                        std::thread::sleep(Duration::from_millis(25));
-                        self.reacquire_duplication_same_device()?;
-                    } else {
-                        // Escalate to a full D3D11Device + IDXGIFactory1 rebuild so IddCx virtual
-                        // display mode switches never get stuck in a same-device reacquire loop.
-                        let backoff_ms = ((attempt - 7).min(10) as u64) * 80;
-                        std::thread::sleep(Duration::from_millis(backoff_ms));
-                        self.rebuild_device_pipeline()?;
+                    self.reacquire_duplication_same_device()?;
+                    if self.dupl.is_none() {
+                        self.gdi_fallback.last_dupl_probe_at = Instant::now();
+                        return self.poll_next_gdi_fallback();
                     }
                     return Ok(CaptureTick {
                         frame: None,
@@ -1337,10 +1933,13 @@ impl DxgiCapturer {
         &mut self,
         src_desc: &D3D11_TEXTURE2D_DESC,
     ) -> Option<Arc<ID3D11Texture2D>> {
-        if self.ring_dims != (src_desc.Width, src_desc.Height) {
+        if self.ring_dims != (src_desc.Width, src_desc.Height)
+            || self.ring_format != src_desc.Format
+        {
             self.gpu_ring = Default::default();
             self.ring_cursor = 0;
             self.ring_dims = (src_desc.Width, src_desc.Height);
+            self.ring_format = src_desc.Format;
         }
 
         // Scan the ring for a slot not currently held by `LatestFrameSlot` or the encoder thread

@@ -968,7 +968,7 @@ fn run_headless_service_host() -> anyhow::Result<()> {
     service_tray::ensure_software_sas_policy();
     let _ = aether_vdd::VddController::new().cleanup_stale_owned_display();
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(4)
         .enable_all()
         .build()?;
     let identity = Arc::new(DeviceIdentity::load_or_create_with_scope(
@@ -1293,108 +1293,130 @@ fn run_headless_service_host() -> anyhow::Result<()> {
             })
         };
 
-        loop {
+        let handshake_sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let handoff_lock = Arc::new(tokio::sync::Mutex::new(()));
+        while let Some(incoming) = node.accept_incoming_conn().await {
+            let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
+                tracing::warn!("service host busy with concurrent handshakes; dropping excess connection");
+                continue;
+            };
             let (dw, dh) = DesktopCapturer::primary_screen_dimensions();
             let mon_cnt = DesktopCapturer::monitor_count();
-            match node
-                .accept_host_session_with_policy(
-                    active_passcode.clone(),
-                    Some(unattended_passcode.clone()),
-                    Some(trusted_store.clone()),
-                    Some(svc_approval_handler.clone()),
-                    dw,
-                    dh,
-                    mon_cnt,
-                )
-                .await
-            {
-                Ok(Some(host_session)) => {
-                    let prev_sess = { active_session.lock().clone() };
-                    if let Some(prev) = prev_sess {
-                        prev.stop_flag.store(true, Ordering::Relaxed);
-                        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                        while !prev.finished.load(Ordering::Acquire) {
-                            let notified = prev.done_notify.notified();
-                            if prev.finished.load(Ordering::Acquire)
-                                || tokio::time::timeout_at(deadline, notified).await.is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                    let my_id = session_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                    let peer_short = format!("{:.10}", host_session.viewer_id.to_string());
-                    let stop_flag = Arc::new(AtomicBool::new(false));
-                    let updating_restart = Arc::new(AtomicBool::new(false));
-                    let finished = Arc::new(AtomicBool::new(false));
-                    let done_notify = Arc::new(tokio::sync::Notify::new());
-                    *active_session.lock() = Some(ActiveHostSession {
-                        id: my_id,
-                        stop_flag: stop_flag.clone(),
-                        updating_restart: updating_restart.clone(),
-                        finished: finished.clone(),
-                        done_notify: done_notify.clone(),
-                    });
-                    {
-                        let mut g = ipc_status.lock();
-                        g.active_sharing_banner =
-                            format!("正在共享本机桌面给控制端 ({peer_short}...) [SYSTEM]");
-                        g.updated_at_unix_ms = now_unix_ms();
-                        write_json_atomic(&service_status_path(), &*g);
-                    }
-                    let (tx, mut notice_rx) = tokio::sync::mpsc::unbounded_channel();
-                    let status_notice = ipc_status.clone();
-                    tokio::spawn(async move {
-                        while let Some(msg) = notice_rx.recv().await {
-                            let mut g = status_notice.lock();
-                            g.status_text = msg;
-                            g.updated_at_unix_ms = now_unix_ms();
-                            write_json_atomic(&service_status_path(), &*g);
-                        }
-                    });
-                    let active_done = active_session.clone();
-                    let seq_done = session_seq.clone();
-                    let node_done = node.clone();
-                    let pass_done = active_passcode.clone();
-                    let auto_rot_done = auto_rotate_passcode.clone();
-                    let status_done = ipc_status.clone();
-                    let upd_done = updating_restart.clone();
-                    tokio::spawn(async move {
-                        let _ = presenter::serve_authenticated_peer(
-                            host_session,
-                            stop_flag,
-                            updating_restart,
-                            tx,
-                        )
-                        .await;
-                        finished.store(true, Ordering::Release);
-                        done_notify.notify_waiters();
-                        if seq_done.load(Ordering::Acquire) == my_id {
-                            {
-                                let mut g = active_done.lock();
-                                if g.as_ref().is_some_and(|s| s.id == my_id) {
-                                    *g = None;
+            let node_auth = node.clone();
+            let pass_auth = active_passcode.clone();
+            let unatt_auth = unattended_passcode.clone();
+            let trust_auth = trusted_store.clone();
+            let appr_auth = svc_approval_handler.clone();
+            let handoff_guard_lock = handoff_lock.clone();
+            let active_sess_task = active_session.clone();
+            let seq_task = session_seq.clone();
+            let status_task = ipc_status.clone();
+            let auto_rot_task = auto_rotate_passcode.clone();
+            tokio::spawn(async move {
+                let auth_res = node_auth
+                    .authenticate_incoming_host_session(
+                        incoming,
+                        pass_auth.clone(),
+                        Some(unatt_auth),
+                        Some(trust_auth),
+                        Some(appr_auth),
+                        dw,
+                        dh,
+                        mon_cnt,
+                    )
+                    .await;
+                drop(permit);
+                match auth_res {
+                    Ok(host_session) => {
+                        let _handoff = handoff_guard_lock.lock().await;
+                        let prev_sess = { active_sess_task.lock().clone() };
+                        if let Some(prev) = prev_sess {
+                            prev.stop_flag.store(true, Ordering::Relaxed);
+                            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                            while !prev.finished.load(Ordering::Acquire) {
+                                let notified = prev.done_notify.notified();
+                                if prev.finished.load(Ordering::Acquire)
+                                    || tokio::time::timeout_at(deadline, notified).await.is_err()
+                                {
+                                    break;
                                 }
                             }
-                            node_done.refresh_transport_after_session().await;
-                            let mut g = status_done.lock();
-                            g.active_sharing_banner.clear();
-                            if auto_rot_done.load(Ordering::Relaxed)
-                                && !upd_done.load(Ordering::Relaxed)
-                            {
-                                let next = generate_6digit_passcode();
-                                *pass_done.write() = next.clone();
-                                g.active_passcode = next;
-                                g.passcode_rotate_seq = g.passcode_rotate_seq.wrapping_add(1);
-                            }
+                        }
+                        let my_id = seq_task.fetch_add(1, Ordering::AcqRel) + 1;
+                        let peer_short = format!("{:.10}", host_session.viewer_id.to_string());
+                        let stop_flag = Arc::new(AtomicBool::new(false));
+                        let updating_restart = Arc::new(AtomicBool::new(false));
+                        let finished = Arc::new(AtomicBool::new(false));
+                        let done_notify = Arc::new(tokio::sync::Notify::new());
+                        *active_sess_task.lock() = Some(ActiveHostSession {
+                            id: my_id,
+                            stop_flag: stop_flag.clone(),
+                            updating_restart: updating_restart.clone(),
+                            finished: finished.clone(),
+                            done_notify: done_notify.clone(),
+                        });
+                        {
+                            let mut g = status_task.lock();
+                            g.active_sharing_banner =
+                                format!("正在共享本机桌面给控制端 ({peer_short}...) [SYSTEM]");
                             g.updated_at_unix_ms = now_unix_ms();
                             write_json_atomic(&service_status_path(), &*g);
                         }
-                    });
+                        drop(_handoff);
+
+                        let (tx, mut notice_rx) = tokio::sync::mpsc::unbounded_channel();
+                        let status_notice = status_task.clone();
+                        tokio::spawn(async move {
+                            while let Some(msg) = notice_rx.recv().await {
+                                let mut g = status_notice.lock();
+                                g.status_text = msg;
+                                g.updated_at_unix_ms = now_unix_ms();
+                                write_json_atomic(&service_status_path(), &*g);
+                            }
+                        });
+                        let active_done = active_sess_task.clone();
+                        let seq_done = seq_task.clone();
+                        let node_done = node_auth.clone();
+                        let pass_done = pass_auth.clone();
+                        let auto_rot_done = auto_rot_task.clone();
+                        let status_done = status_task.clone();
+                        let upd_done = updating_restart.clone();
+                        tokio::spawn(async move {
+                            let _ = presenter::serve_authenticated_peer(
+                                host_session,
+                                stop_flag,
+                                updating_restart,
+                                tx,
+                            )
+                            .await;
+                            finished.store(true, Ordering::Release);
+                            done_notify.notify_waiters();
+                            if seq_done.load(Ordering::Acquire) == my_id {
+                                {
+                                    let mut g = active_done.lock();
+                                    if g.as_ref().is_some_and(|s| s.id == my_id) {
+                                        *g = None;
+                                    }
+                                }
+                                node_done.refresh_transport_after_session().await;
+                                let mut g = status_done.lock();
+                                g.active_sharing_banner.clear();
+                                if auto_rot_done.load(Ordering::Relaxed)
+                                    && !upd_done.load(Ordering::Relaxed)
+                                {
+                                    let next = generate_6digit_passcode();
+                                    *pass_done.write() = next.clone();
+                                    g.active_passcode = next;
+                                    g.passcode_rotate_seq = g.passcode_rotate_seq.wrapping_add(1);
+                                }
+                                g.updated_at_unix_ms = now_unix_ms();
+                                write_json_atomic(&service_status_path(), &*g);
+                            }
+                        });
+                    }
+                    Err(err) => tracing::warn!("service host rejected session: {err:#}"),
                 }
-                Ok(None) => break,
-                Err(err) => tracing::warn!("service host rejected session: {err:#}"),
-            }
+            });
         }
         Ok::<(), anyhow::Error>(())
     })
@@ -1766,7 +1788,7 @@ fn main() -> anyhow::Result<()> {
     });
 
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(4)
         .enable_all()
         .build()?;
 
@@ -2568,128 +2590,154 @@ fn main() -> anyhow::Result<()> {
                     }
                 });
 
-                // Accept incoming remote assistance sessions in-process while service is off
-                loop {
+                // Accept incoming remote assistance sessions concurrently in-process while service is off
+                let handshake_sem = Arc::new(tokio::sync::Semaphore::new(8));
+                let handoff_lock = Arc::new(tokio::sync::Mutex::new(()));
+                while let Some(incoming) = node.accept_incoming_conn().await {
+                    let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
+                        tracing::warn!("host busy with concurrent handshakes; dropping excess connection");
+                        continue;
+                    };
                     let (dw, dh) = DesktopCapturer::primary_screen_dimensions();
                     let mon_cnt = DesktopCapturer::monitor_count();
-
-                    match node
-                        .accept_host_session_with_policy(
-                            pass_boot.clone(),
-                            Some(unatt_boot.clone()),
-                            Some(trust_boot.clone()),
-                            Some(local_approval_handler.clone()),
-                            dw,
-                            dh,
-                            mon_cnt,
-                        )
-                        .await
-                    {
-                        Ok(Some(host_session)) => {
-                            let prev_sess = { sess_holder.lock().clone() };
-                            if let Some(prev) = prev_sess {
-                                prev.stop_flag.store(true, Ordering::Relaxed);
-                                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                                while !prev.finished.load(Ordering::Acquire) {
-                                    let notified = prev.done_notify.notified();
-                                    if prev.finished.load(Ordering::Acquire) {
-                                        break;
-                                    }
-                                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-
-                            let my_id = sess_seq_boot.fetch_add(1, Ordering::AcqRel) + 1;
-                            let peer_short = format!("{:.10}", host_session.viewer_id.to_string());
-                            let stop_flag = Arc::new(AtomicBool::new(false));
-                            let updating_restart = Arc::new(AtomicBool::new(false));
-                            let finished = Arc::new(AtomicBool::new(false));
-                            let done_notify = Arc::new(tokio::sync::Notify::new());
-                            *sess_holder.lock() = Some(ActiveHostSession {
-                                id: my_id,
-                                stop_flag: stop_flag.clone(),
-                                updating_restart: updating_restart.clone(),
-                                finished: finished.clone(),
-                                done_notify: done_notify.clone(),
-                            });
-
-                            let ui_on = ui_weak.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(w) = ui_on.upgrade() {
-                                    w.set_active_sharing_banner(
-                                        format!("正在共享本机桌面给控制端 ({peer_short}...)").into(),
-                                    );
-                                }
-                            });
-
-                            let ui_off = ui_weak.clone();
-                            let ui_notice = ui_weak.clone();
-                            let (on_notice, mut notice_rx) =
-                                tokio::sync::mpsc::unbounded_channel::<String>();
-                            tokio::spawn(async move {
-                                while let Some(msg) = notice_rx.recv().await {
-                                    let ui_cb = ui_notice.clone();
-                                    let _ = slint::invoke_from_event_loop(move || {
-                                        if let Some(w) = ui_cb.upgrade() {
-                                            w.set_status_text(msg.into());
+                    let node_auth = node.clone();
+                    let pass_auth = pass_boot.clone();
+                    let unatt_auth = unatt_boot.clone();
+                    let trust_auth = trust_boot.clone();
+                    let appr_auth = local_approval_handler.clone();
+                    let handoff_guard_lock = handoff_lock.clone();
+                    let sess_holder_task = sess_holder.clone();
+                    let sess_seq_task = sess_seq_boot.clone();
+                    let auto_rot_task = auto_rot_boot.clone();
+                    let ui_task = ui_weak.clone();
+                    tokio::spawn(async move {
+                        let auth_res = node_auth
+                            .authenticate_incoming_host_session(
+                                incoming,
+                                pass_auth.clone(),
+                                Some(unatt_auth),
+                                Some(trust_auth),
+                                Some(appr_auth),
+                                dw,
+                                dh,
+                                mon_cnt,
+                            )
+                            .await;
+                        drop(permit);
+                        match auth_res {
+                            Ok(host_session) => {
+                                let _handoff = handoff_guard_lock.lock().await;
+                                let prev_sess = { sess_holder_task.lock().clone() };
+                                if let Some(prev) = prev_sess {
+                                    prev.stop_flag.store(true, Ordering::Relaxed);
+                                    let deadline =
+                                        tokio::time::Instant::now() + Duration::from_secs(2);
+                                    while !prev.finished.load(Ordering::Acquire) {
+                                        let notified = prev.done_notify.notified();
+                                        if prev.finished.load(Ordering::Acquire) {
+                                            break;
                                         }
-                                    });
-                                }
-                            });
-                            let pass_rotate = pass_boot.clone();
-                            let sess_holder_done = sess_holder.clone();
-                            let sess_seq_done = sess_seq_boot.clone();
-                            let auto_rotate_done = auto_rot_boot.clone();
-                            let node_done = node.clone();
-                            let upd_done = updating_restart.clone();
-                            tokio::spawn(async move {
-                                let _ = presenter::serve_authenticated_peer(
-                                    host_session,
-                                    stop_flag,
-                                    updating_restart,
-                                    on_notice,
-                                )
-                                .await;
-                                finished.store(true, Ordering::Release);
-                                done_notify.notify_waiters();
-
-                                if sess_seq_done.load(Ordering::Acquire) == my_id {
-                                    {
-                                        let mut guard = sess_holder_done.lock();
-                                        if guard.as_ref().is_some_and(|s| s.id == my_id) {
-                                            *guard = None;
+                                        if tokio::time::timeout_at(deadline, notified)
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
                                         }
                                     }
-                                    node_done.refresh_transport_after_session().await;
-                                    let next_pass = if auto_rotate_done.load(Ordering::Relaxed)
-                                        && !upd_done.load(Ordering::Relaxed)
-                                    {
-                                        let next = generate_6digit_passcode();
-                                        *pass_rotate.write() = next.clone();
-                                        Some(next)
-                                    } else {
-                                        None
-                                    };
-                                    let _ = slint::invoke_from_event_loop(move || {
-                                        if let Some(w) = ui_off.upgrade() {
-                                            w.set_active_sharing_banner("".into());
-                                            w.set_confirm_disconnect_open(false);
-                                            w.set_pending_quit_after_disconnect(false);
-                                            if let Some(next) = next_pass {
-                                                w.set_local_passcode(next.into());
+                                }
+
+                                let my_id = sess_seq_task.fetch_add(1, Ordering::AcqRel) + 1;
+                                let peer_short =
+                                    format!("{:.10}", host_session.viewer_id.to_string());
+                                let stop_flag = Arc::new(AtomicBool::new(false));
+                                let updating_restart = Arc::new(AtomicBool::new(false));
+                                let finished = Arc::new(AtomicBool::new(false));
+                                let done_notify = Arc::new(tokio::sync::Notify::new());
+                                *sess_holder_task.lock() = Some(ActiveHostSession {
+                                    id: my_id,
+                                    stop_flag: stop_flag.clone(),
+                                    updating_restart: updating_restart.clone(),
+                                    finished: finished.clone(),
+                                    done_notify: done_notify.clone(),
+                                });
+                                drop(_handoff);
+
+                                let ui_on = ui_task.clone();
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(w) = ui_on.upgrade() {
+                                        w.set_active_sharing_banner(
+                                            format!("正在共享本机桌面给控制端 ({peer_short}...)")
+                                                .into(),
+                                        );
+                                    }
+                                });
+
+                                let ui_off = ui_task.clone();
+                                let ui_notice = ui_task.clone();
+                                let (on_notice, mut notice_rx) =
+                                    tokio::sync::mpsc::unbounded_channel::<String>();
+                                tokio::spawn(async move {
+                                    while let Some(msg) = notice_rx.recv().await {
+                                        let ui_cb = ui_notice.clone();
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            if let Some(w) = ui_cb.upgrade() {
+                                                w.set_status_text(msg.into());
+                                            }
+                                        });
+                                    }
+                                });
+                                let pass_rotate = pass_auth.clone();
+                                let sess_holder_done = sess_holder_task.clone();
+                                let sess_seq_done = sess_seq_task.clone();
+                                let auto_rotate_done = auto_rot_task.clone();
+                                let node_done = node_auth.clone();
+                                let upd_done = updating_restart.clone();
+                                tokio::spawn(async move {
+                                    let _ = presenter::serve_authenticated_peer(
+                                        host_session,
+                                        stop_flag,
+                                        updating_restart,
+                                        on_notice,
+                                    )
+                                    .await;
+                                    finished.store(true, Ordering::Release);
+                                    done_notify.notify_waiters();
+
+                                    if sess_seq_done.load(Ordering::Acquire) == my_id {
+                                        {
+                                            let mut guard = sess_holder_done.lock();
+                                            if guard.as_ref().is_some_and(|s| s.id == my_id) {
+                                                *guard = None;
                                             }
                                         }
-                                    });
-                                }
-                            });
+                                        node_done.refresh_transport_after_session().await;
+                                        let next_pass = if auto_rotate_done.load(Ordering::Relaxed)
+                                            && !upd_done.load(Ordering::Relaxed)
+                                        {
+                                            let next = generate_6digit_passcode();
+                                            *pass_rotate.write() = next.clone();
+                                            Some(next)
+                                        } else {
+                                            None
+                                        };
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            if let Some(w) = ui_off.upgrade() {
+                                                w.set_active_sharing_banner("".into());
+                                                w.set_confirm_disconnect_open(false);
+                                                w.set_pending_quit_after_disconnect(false);
+                                                if let Some(next) = next_pass {
+                                                    w.set_local_passcode(next.into());
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                tracing::warn!("rejected incoming connection: {err:#}");
+                            }
                         }
-                        Ok(None) => break,
-                        Err(err) => {
-                            tracing::warn!("rejected incoming connection: {err:#}");
-                        }
-                    }
+                    });
                 }
                 svc_watcher.abort();
                 ticket_task.abort();

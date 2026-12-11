@@ -1873,13 +1873,9 @@ async fn run_viewer_streams(
     let clip_send_task = tokio::spawn(async move {
         let active_gen = Arc::new(AtomicU64::new(0));
         let mut active_transfer: Option<tokio::task::JoinHandle<()>> = None;
-        let mut last_sent_files_fp: Option<[u8; 32]> = None;
-        let mut last_sent_img_fp: Option<[u8; 32]> = None;
         while let Some(item) = clip_local_rx.recv().await {
             match item {
                 ClipboardItem::Text(text) => {
-                    last_sent_files_fp = None;
-                    last_sent_img_fp = None;
                     let _ = active_gen.fetch_add(1, Ordering::Relaxed);
                     let _ = active_transfer.take();
                     if ctrl_out_clip
@@ -1901,12 +1897,6 @@ async fn run_viewer_streams(
                     if !clip_media_allowed {
                         continue;
                     }
-                    let img_fp = aether_input::clipboard::rgba_fingerprint(width, height, &png_bytes);
-                    if last_sent_img_fp == Some(img_fp) {
-                        continue;
-                    }
-                    last_sent_img_fp = Some(img_fp);
-                    last_sent_files_fp = None;
                     let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     let _ = active_transfer.take();
                     let conn = conn_clip_out.clone();
@@ -1950,12 +1940,6 @@ async fn run_viewer_streams(
                     if !clip_files_allowed {
                         continue;
                     }
-                    let files_fp = aether_input::clipboard::files_fingerprint(&paths);
-                    if last_sent_files_fp == Some(files_fp) {
-                        continue;
-                    }
-                    last_sent_files_fp = Some(files_fp);
-                    last_sent_img_fp = None;
                     let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     let _ = active_transfer.take();
                     let conn = conn_clip_out.clone();

@@ -5365,7 +5365,10 @@ mod win_ll_hook {
     #[inline]
     fn send_key(scan_code: u16, extended: bool, pressed: bool) {
         if let Some(cell) = INPUT_TX.get() {
-            if let Ok(guard) = cell.lock() {
+            // Never block inside a Win32 `WH_KEYBOARD_LL` callback (`LowLevelHooksTimeout`):
+            // when another remote desktop app chains its own keyboard hook, a contended `lock()`
+            // can stall keyboard delivery across the whole desktop.
+            if let Ok(guard) = cell.try_lock() {
                 if let Some(tx) = guard.as_ref() {
                     let _ = tx.send(InputEvent::KeyScanCode {
                         scan_code,
@@ -5418,6 +5421,45 @@ mod win_ll_hook {
             || ((GetAsyncKeyState(VK_RCONTROL) as u16) & 0x8000) != 0
     }
 
+    #[inline]
+    unsafe fn is_vk_physically_down(vk: u32) -> bool {
+        ((GetAsyncKeyState(vk as i32) as u16) & 0x8000) != 0
+    }
+
+    /// Self-heals stale Win/Alt modifier latches if another remote desktop app's `WH_KEYBOARD_LL`
+    /// hook swallowed a physical `KeyUp` before it reached AetherDesk's hook.
+    #[inline]
+    unsafe fn heal_stale_modifier_latches(event_vk: u32, released: bool) {
+        if LWIN_HELD.load(Ordering::Relaxed)
+            && !(released && event_vk == VK_LWIN)
+            && !is_vk_physically_down(VK_LWIN)
+            && LWIN_HELD.swap(false, Ordering::Relaxed)
+        {
+            send_key(0x5B, true, false);
+        }
+        if RWIN_HELD.load(Ordering::Relaxed)
+            && !(released && event_vk == VK_RWIN)
+            && !is_vk_physically_down(VK_RWIN)
+            && RWIN_HELD.swap(false, Ordering::Relaxed)
+        {
+            send_key(0x5C, true, false);
+        }
+        if LALT_HELD.load(Ordering::Relaxed)
+            && !(released && (event_vk == VK_LMENU || event_vk == VK_MENU))
+            && !is_vk_physically_down(VK_LMENU)
+            && LALT_HELD.swap(false, Ordering::Relaxed)
+        {
+            send_key(0x38, false, false);
+        }
+        if RALT_HELD.load(Ordering::Relaxed)
+            && !(released && event_vk == VK_RMENU)
+            && !is_vk_physically_down(VK_RMENU)
+            && RALT_HELD.swap(false, Ordering::Relaxed)
+        {
+            send_key(0x38, true, false);
+        }
+    }
+
     unsafe extern "system" fn ll_kbd_proc(code: i32, w_param: usize, l_param: isize) -> isize {
         if code == HC_ACTION && l_param != 0 {
             let kb = &*(l_param as *const KbdLlHookStruct);
@@ -5426,7 +5468,22 @@ mod win_ll_hook {
                 let pressed = matches!(w_param, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let released = matches!(w_param, WM_KEYUP | WM_SYSKEYUP);
                 if pressed || released {
+                    let any_latched = LWIN_HELD.load(Ordering::Relaxed)
+                        || RWIN_HELD.load(Ordering::Relaxed)
+                        || LALT_HELD.load(Ordering::Relaxed)
+                        || RALT_HELD.load(Ordering::Relaxed);
+                    let fg = is_viewer_foreground();
+                    // Fast-path: zero `GetAsyncKeyState` syscalls and zero interference when the
+                    // Viewer is unfocused (e.g. while interacting with another remote desktop app).
+                    if !fg && !any_latched {
+                        return CallNextHookEx(0, code, w_param, l_param);
+                    }
+
                     let vk = kb.vk_code;
+                    if any_latched {
+                        heal_stale_modifier_latches(vk, released);
+                    }
+
                     let is_lwin = vk == VK_LWIN;
                     let is_rwin = vk == VK_RWIN;
                     let is_win = is_lwin || is_rwin;
@@ -5434,21 +5491,10 @@ mod win_ll_hook {
                     let is_ralt = vk == VK_RMENU;
                     let is_alt = is_lalt || is_ralt || vk == VK_MENU;
 
-                    let ctrl_down = is_ctrl_down();
                     let win_held =
                         LWIN_HELD.load(Ordering::Relaxed) || RWIN_HELD.load(Ordering::Relaxed);
                     let alt_held =
                         LALT_HELD.load(Ordering::Relaxed) || RALT_HELD.load(Ordering::Relaxed);
-
-                    // Intercept:
-                    // 1. LWin/RWin + any key pressed while Win is held (Win+D/E/R/Tab/Arrows) in strict order.
-                    // 2. Pure Alt + Alt+Tab/Esc/Space when Ctrl is NOT held (keeps Ctrl+Alt+* local hotkeys working).
-                    let grab_when_focused = is_win
-                        || win_held
-                        || (!ctrl_down
-                            && (is_alt
-                                || (alt_held
-                                    && matches!(vk, VK_TAB | VK_ESCAPE | VK_SPACE))));
 
                     // Always deliver KeyUp for keys we intercepted on KeyDown even if focus dropped mid-press.
                     let must_release = released
@@ -5457,7 +5503,18 @@ mod win_ll_hook {
                             || (is_lalt && LALT_HELD.load(Ordering::Relaxed))
                             || (is_ralt && RALT_HELD.load(Ordering::Relaxed)));
 
-                    if (is_viewer_foreground() && grab_when_focused) || must_release {
+                    // Intercept only when Viewer is foreground:
+                    // 1. LWin/RWin + any key pressed while Win is held (Win+D/E/R/Tab/Arrows) in strict order.
+                    // 2. Pure Alt + Alt+Tab/Esc/Space when Ctrl is NOT held (keeps Ctrl+Alt+* local hotkeys working).
+                    let grab_when_focused = fg
+                        && (is_win
+                            || win_held
+                            || ((is_alt
+                                || (alt_held
+                                    && matches!(vk, VK_TAB | VK_ESCAPE | VK_SPACE)))
+                                && !is_ctrl_down()));
+
+                    if grab_when_focused || must_release {
                         if is_lwin {
                             if pressed && LWIN_HELD.swap(true, Ordering::Relaxed) {
                                 return 1;

@@ -31,9 +31,12 @@ use aether_proto::{
 use std::{
     ffi::c_void,
     path::{Path, PathBuf},
-    sync::Once,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Once,
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     core::{w, PCWSTR},
@@ -74,6 +77,108 @@ use windows::{
 
 const OPEN_CLIPBOARD_ATTEMPTS: usize = 10;
 const OPEN_CLIPBOARD_BACKOFF: Duration = Duration::from_millis(10);
+const DESKTOP_REBIND_CHECK_INTERVAL: Duration = Duration::from_millis(350);
+
+static WM_CLIPBOARD_UPDATED: AtomicBool = AtomicBool::new(false);
+
+#[link(name = "user32")]
+extern "system" {
+    fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
+    fn SetThreadDesktop(h_desktop: isize) -> i32;
+    fn CloseDesktop(h_desktop: isize) -> i32;
+    fn GetUserObjectInformationW(
+        h_obj: isize,
+        n_index: i32,
+        pv_info: *mut c_void,
+        n_length: u32,
+        lpn_length_needed: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn WTSGetActiveConsoleSessionId() -> u32;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
+}
+
+#[link(name = "wtsapi32")]
+extern "system" {
+    fn WTSQueryUserToken(session_id: u32, ph_token: *mut *mut c_void) -> i32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn ImpersonateLoggedOnUser(h_token: *mut c_void) -> i32;
+    fn RevertToSelf() -> i32;
+}
+
+const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
+const DESKTOP_SWITCH_AND_IO: u32 = 0x01FF;
+const UOI_NAME: i32 = 2;
+
+unsafe fn query_desktop_name(hdesk: isize) -> String {
+    let mut buf = [0u16; 128];
+    let mut needed: u32 = 0;
+    if GetUserObjectInformationW(
+        hdesk,
+        UOI_NAME,
+        buf.as_mut_ptr().cast::<c_void>(),
+        (buf.len() * 2) as u32,
+        &mut needed,
+    ) != 0
+    {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    } else {
+        String::new()
+    }
+}
+
+unsafe fn open_live_input_desktop() -> isize {
+    let mut hdesk = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
+    if hdesk == 0 {
+        hdesk = OpenInputDesktop(0, 0, DESKTOP_SWITCH_AND_IO);
+    }
+    hdesk
+}
+
+/// Scoped RAII guard that temporarily impersonates the active console user on the calling thread
+/// when running under `NT AUTHORITY\SYSTEM` (`AetherDeskSvc --headless-host`). No-op for normal
+/// interactive user processes (`WTSQueryUserToken` fails cleanly with `ERROR_PRIVILEGE_NOT_HELD`).
+pub(crate) struct ConsoleUserImpersonationGuard {
+    token: *mut c_void,
+}
+
+impl ConsoleUserImpersonationGuard {
+    pub fn try_enter() -> Option<Self> {
+        unsafe {
+            let active_sid = WTSGetActiveConsoleSessionId();
+            if active_sid == 0xFFFF_FFFF {
+                return None;
+            }
+            let mut raw_token: *mut c_void = std::ptr::null_mut();
+            if WTSQueryUserToken(active_sid, &mut raw_token) == 0 || raw_token.is_null() {
+                return None;
+            }
+            if ImpersonateLoggedOnUser(raw_token) == 0 {
+                let _ = CloseHandle(raw_token);
+                return None;
+            }
+            Some(Self { token: raw_token })
+        }
+    }
+}
+
+impl Drop for ConsoleUserImpersonationGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RevertToSelf();
+            if !self.token.is_null() {
+                let _ = CloseHandle(self.token);
+            }
+        }
+    }
+}
 
 pub(crate) enum WinClipboardRead {
     /// Another application currently holds `OpenClipboard`; caller MUST NOT advance `last_seq`
@@ -124,6 +229,10 @@ unsafe extern "system" fn clip_owner_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_CLIPBOARDUPDATE {
+        WM_CLIPBOARD_UPDATED.store(true, Ordering::Release);
+        return LRESULT(0);
+    }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
@@ -413,6 +522,9 @@ unsafe fn decode_image_file_for_companion_clipboard(
 pub(crate) struct WinClipboardEngine {
     hwnd: HWND,
     listener_registered: bool,
+    attached_hdesk: isize,
+    attached_desktop_name: String,
+    last_desktop_check: Instant,
     fmt_png: u32,
     fmt_image_png: u32,
     fmt_jfif: u32,
@@ -430,42 +542,83 @@ pub(crate) struct WinClipboardEngine {
 }
 
 impl WinClipboardEngine {
-    pub fn new() -> anyhow::Result<Self> {
+    unsafe fn create_owner_hwnd() -> anyhow::Result<(HWND, bool)> {
         static REGISTER_CLASS: Once = Once::new();
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let class_name = w!("AetherDeskClipboardOwnerWindow");
+        REGISTER_CLASS.call_once(|| {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(clip_owner_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        });
+
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            class_name,
+            w!("AetherDesk Clipboard Owner"),
+            Default::default(),
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            None,
+            hinst,
+            None,
+        )?;
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_CLIPBOARDUPDATE, MSGFLT_ALLOW, None);
+        let listener_registered = AddClipboardFormatListener(hwnd).is_ok();
+        Ok((hwnd, listener_registered))
+    }
+
+    unsafe fn destroy_owner_hwnd(&mut self) {
+        if !self.hwnd.0.is_null() {
+            if self.listener_registered {
+                let _ = RemoveClipboardFormatListener(self.hwnd);
+            }
+            let _ = DestroyWindow(self.hwnd);
+            self.hwnd = HWND::default();
+            self.listener_registered = false;
+        }
+    }
+
+    pub fn new() -> anyhow::Result<Self> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-            let class_name = w!("AetherDeskClipboardOwnerWindow");
-            REGISTER_CLASS.call_once(|| {
-                let wc = WNDCLASSW {
-                    lpfnWndProc: Some(clip_owner_wnd_proc),
-                    hInstance: hinst,
-                    lpszClassName: class_name,
-                    ..Default::default()
-                };
-                let _ = RegisterClassW(&wc);
-            });
 
-            let hwnd = CreateWindowExW(
-                Default::default(),
-                class_name,
-                w!("AetherDesk Clipboard Owner"),
-                Default::default(),
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                None,
-                hinst,
-                None,
-            )?;
-            let _ = ChangeWindowMessageFilterEx(hwnd, WM_CLIPBOARDUPDATE, MSGFLT_ALLOW, None);
-            let listener_registered = AddClipboardFormatListener(hwnd).is_ok();
+            // Bind the clipboard worker thread to the live Windows input desktop (`WinSta0\Default`
+            // or `WinSta0\Winlogon`) BEFORE creating any `HWND`, because Win32 forbids
+            // `SetThreadDesktop` while the calling thread owns any window.
+            let mut attached_hdesk: isize = 0;
+            let mut attached_desktop_name = String::new();
+            let hdesk = open_live_input_desktop();
+            if hdesk != 0 {
+                let name = query_desktop_name(hdesk);
+                if SetThreadDesktop(hdesk) != 0 {
+                    attached_hdesk = hdesk;
+                    attached_desktop_name = name;
+                    tracing::info!(
+                        "WinClipboardEngine bound to active Windows desktop '{}'",
+                        attached_desktop_name
+                    );
+                } else {
+                    let _ = CloseDesktop(hdesk);
+                }
+            }
+
+            let (hwnd, listener_registered) = Self::create_owner_hwnd()?;
+            WM_CLIPBOARD_UPDATED.store(false, Ordering::Release);
 
             Ok(Self {
                 hwnd,
                 listener_registered,
+                attached_hdesk,
+                attached_desktop_name,
+                last_desktop_check: Instant::now(),
                 fmt_png: register_format("PNG"),
                 fmt_image_png: register_format("image/png"),
                 fmt_jfif: register_format("JFIF"),
@@ -486,6 +639,70 @@ impl WinClipboardEngine {
 
     pub fn pump_events(&self) {
         pump_thread_messages();
+    }
+
+    pub fn take_clipboard_update_event(&self) -> bool {
+        self.pump_events();
+        WM_CLIPBOARD_UPDATED.swap(false, Ordering::AcqRel)
+    }
+
+    /// Rebinds the clipboard worker thread and recreates its hidden `HWND_MESSAGE` owner window
+    /// whenever Windows switches active input desktop (`Winlogon <-> Default` across Lock Screen
+    /// / UAC / SYSTEM service boot). Returns `true` when rebound so the caller re-snapshots.
+    pub fn ensure_on_active_input_desktop(&mut self) -> bool {
+        if self.attached_hdesk != 0
+            && self.last_desktop_check.elapsed() < DESKTOP_REBIND_CHECK_INTERVAL
+        {
+            return false;
+        }
+        self.last_desktop_check = Instant::now();
+        unsafe {
+            let hdesk = open_live_input_desktop();
+            if hdesk == 0 {
+                return false;
+            }
+            let live_name = query_desktop_name(hdesk);
+            let need_switch = self.attached_hdesk == 0
+                || (!live_name.is_empty() && live_name != self.attached_desktop_name);
+            if !need_switch {
+                let _ = CloseDesktop(hdesk);
+                return false;
+            }
+
+            // Win32 forbids `SetThreadDesktop` while this thread owns any HWND.
+            self.destroy_owner_hwnd();
+            let switched = if SetThreadDesktop(hdesk) != 0 {
+                let prev = self.attached_hdesk;
+                self.attached_hdesk = hdesk;
+                if !live_name.is_empty() {
+                    self.attached_desktop_name = live_name.clone();
+                }
+                if prev != 0 && prev != hdesk {
+                    let _ = CloseDesktop(prev);
+                }
+                tracing::info!(
+                    "WinClipboardEngine rebound to active Windows desktop '{}'",
+                    self.attached_desktop_name
+                );
+                true
+            } else {
+                let _ = CloseDesktop(hdesk);
+                false
+            };
+
+            match Self::create_owner_hwnd() {
+                Ok((hwnd, listener_registered)) => {
+                    self.hwnd = hwnd;
+                    self.listener_registered = listener_registered;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "WinClipboardEngine failed to recreate owner HWND after desktop switch: {err:#}"
+                    );
+                }
+            }
+            switched
+        }
     }
 
     /// Tags remote-injected clipboard writes with Microsoft's standard monitor/cloud exclusion
@@ -509,6 +726,7 @@ impl WinClipboardEngine {
     }
 
     pub fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
+        let _ = self.ensure_on_active_input_desktop();
         self.pump_events();
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         wide.push(0);
@@ -531,6 +749,7 @@ impl WinClipboardEngine {
         rgba: &[u8],
         png_bytes: &[u8],
     ) -> anyhow::Result<()> {
+        let _ = self.ensure_on_active_input_desktop();
         self.pump_events();
         // Pre-build DIB payloads outside `OpenClipboard` so the OS clipboard lock is held < 1 ms.
         let dibv5 = build_cf_dibv5(width, height, rgba)?;
@@ -553,6 +772,7 @@ impl WinClipboardEngine {
     }
 
     pub fn set_file_list(&mut self, valid_paths: &[PathBuf]) -> anyhow::Result<()> {
+        let _ = self.ensure_on_active_input_desktop();
         self.pump_events();
         let hdrop_bytes = build_cf_hdrop_payload(valid_paths)?;
         let drop_effect_copy = (DROPEFFECT_COPY.0).to_le_bytes();
@@ -606,6 +826,11 @@ impl WinClipboardEngine {
                 }
             }
         }
+
+        // Impersonate the active interactive console user while running as `NT AUTHORITY\SYSTEM`
+        // (`AetherDeskSvc --headless-host`) so `CF_HDROP` metadata, BLAKE3 fingerprinting, and
+        // preflight checks succeed on per-user mapped drives, OneDrive Files-On-Demand, and SMB shares.
+        let _imp_guard = ConsoleUserImpersonationGuard::try_enter();
 
         let Ok(_guard) = OpenClipboardGuard::open(self.hwnd) else {
             return WinClipboardRead::Busy;
@@ -855,12 +1080,7 @@ impl WinClipboardEngine {
 impl Drop for WinClipboardEngine {
     fn drop(&mut self) {
         unsafe {
-            if !self.hwnd.0.is_null() {
-                if self.listener_registered {
-                    let _ = RemoveClipboardFormatListener(self.hwnd);
-                }
-                let _ = DestroyWindow(self.hwnd);
-            }
+            self.destroy_owner_hwnd();
         }
     }
 }

@@ -27,7 +27,7 @@ use bytes::Bytes;
 use iroh::{
     endpoint::{
         presets, AckFrequencyConfig, Connection, Controller, ControllerFactory, ControllerMetrics,
-        QuicTransportConfig, RecvStream, RttEstimator, SendStream, VarInt,
+        Incoming, QuicTransportConfig, RecvStream, RttEstimator, SendStream, VarInt,
     },
     tls::CaTlsConfig,
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
@@ -67,6 +67,14 @@ use url::Url;
 /// Thread-safe slot holding an optional Zero-Trust raw UDP fast-path (`3478/udp`) handle
 /// shared across Viewer mouse/key senders, NACK senders, and HUD telemetry.
 pub type SharedUdpFastPath = Arc<RwLock<Option<Arc<udp_fastpath::UdpFastPath>>>>;
+
+/// Per-step timeout for incoming Host QUIC + BiStream #0 + PAKE/Ed25519 handshakes (excluding the
+/// interactive 30s manual host approval dialog) so a half-open connection never lingers.
+const HOST_HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Opaque wrapper around an accepted incoming QUIC connection so Host accept loops can spawn
+/// concurrent handshake tasks without head-of-line blocking subsequent reconnect attempts.
+pub struct IncomingHostConn(Incoming);
 
 /// Creates an initially empty [`SharedUdpFastPath`] handle.
 pub fn new_shared_udp_fastpath() -> SharedUdpFastPath {
@@ -1359,6 +1367,7 @@ impl AetherNode {
     /// detected and reconnected immediately rather than forcing the user to wait ~60s before reconnecting.
     pub async fn refresh_transport_after_session(&self) {
         self.endpoint.network_change().await;
+        let _ = self.publish_lease_once().await;
     }
 
     /// Cleanly closes the underlying `iroh` QUIC endpoint and stops background lease heartbeats
@@ -1661,7 +1670,9 @@ impl AetherNode {
             // direct candidate set changes. Refresh the lease every 25s (< 30s domestic router
             // `nf_conntrack_udp_timeout`) and renew gateway port mapping every 15 minutes.
             let mut tick = tokio::time::interval(Duration::from_secs(2));
-            let mut last_published: Option<(Option<RelayUrl>, Vec<SocketAddr>)> = None;
+            let mut last_published: Option<(Option<String>, Vec<SocketAddr>)> = None;
+            let mut last_local_ips: Vec<IpAddr> = Vec::new();
+            let mut relay_missing_ticks: u32 = 0;
             let mut last_publish_at = Instant::now();
             let mut last_gateway_map_at: Option<Instant> = None;
             let mut retry_not_before = Instant::now();
@@ -1670,6 +1681,41 @@ impl AetherNode {
                 if node.endpoint.is_closed() {
                     break;
                 }
+                let mut current_local_ips: Vec<IpAddr> = node
+                    .endpoint
+                    .addr()
+                    .ip_addrs()
+                    .map(|s| s.ip())
+                    .collect();
+                current_local_ips.sort();
+                current_local_ips.dedup();
+                if !last_local_ips.is_empty() && current_local_ips != last_local_ips {
+                    tracing::info!(
+                        "local interface IP set changed ({} -> {}); refreshing iroh transport sockets",
+                        last_local_ips.len(),
+                        current_local_ips.len()
+                    );
+                    last_local_ips = current_local_ips;
+                    relay_missing_ticks = 0;
+                    node.endpoint.network_change().await;
+                } else if last_local_ips.is_empty() && !current_local_ips.is_empty() {
+                    last_local_ips = current_local_ips;
+                }
+
+                let live_relay = node.endpoint.addr().relay_urls().next().cloned();
+                if live_relay.is_none() && node.configured_relay_url().is_some() {
+                    relay_missing_ticks = relay_missing_ticks.saturating_add(1);
+                    if relay_missing_ticks >= 2 {
+                        relay_missing_ticks = 0;
+                        tracing::warn!(
+                            "home relay disconnected while relay URL is configured; triggering iroh network_change() recovery"
+                        );
+                        node.endpoint.network_change().await;
+                    }
+                } else {
+                    relay_missing_ticks = 0;
+                }
+
                 if !is_relay_forced_env()
                     && last_gateway_map_at
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(15 * 60))
@@ -1701,10 +1747,12 @@ impl AetherNode {
                     continue;
                 }
                 let addr = node.endpoint.addr();
-                let snapshot = (
-                    addr.relay_urls().next().cloned(),
-                    node.collect_advertisable_addrs(),
-                );
+                let effective_relay = addr
+                    .relay_urls()
+                    .next()
+                    .map(|u| u.to_string())
+                    .or_else(|| node.configured_relay_url());
+                let snapshot = (effective_relay, node.collect_advertisable_addrs());
                 let changed = last_published.as_ref() != Some(&snapshot);
                 if !changed && last_publish_at.elapsed() < Duration::from_secs(25) {
                     continue;
@@ -1714,7 +1762,7 @@ impl AetherNode {
                         if changed {
                             tracing::info!(
                                 "published lease: relay={:?} addrs={:?}",
-                                snapshot.0.as_ref().map(|u| u.to_string()),
+                                snapshot.0,
                                 snapshot.1
                             );
                         }
@@ -1737,7 +1785,14 @@ impl AetherNode {
             return Ok(());
         };
         let addr = self.endpoint.addr();
-        let relay_str = addr.relay_urls().next().map(|u| u.to_string());
+        // Fall back to the configured custom/auto relay URL if `iroh`'s home-relay actor is
+        // transiently reconnecting after `network_change()` or a virtual NIC event so the Signal
+        // Server lease is NEVER clobbered with `relay = None`.
+        let relay_str = addr
+            .relay_urls()
+            .next()
+            .map(|u| u.to_string())
+            .or_else(|| self.configured_relay_url());
         let direct_addrs = self.collect_advertisable_addrs();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2385,12 +2440,19 @@ impl AetherNode {
         .await
     }
 
-    /// Accepts and authenticates an incoming Viewer using trusted Ed25519 whitelist, dual SPAKE2+,
-    /// or legacy single-SPAKE2+, optionally gating session acceptance on an explicit Host-side
-    /// secondary manual confirmation prompt (`manual_approval`) after cryptographic verification.
+    /// Accepts the next raw incoming QUIC connection without waiting for its handshake/PAKE
+    /// completion so callers can spawn concurrent [`Self::authenticate_incoming_host_session`]
+    /// tasks and eliminate head-of-line blocking on reconnects.
+    pub async fn accept_incoming_conn(&self) -> Option<IncomingHostConn> {
+        self.endpoint.accept().await.map(IncomingHostConn)
+    }
+
+    /// Completes QUIC handshake, protocol `Hello`, Ed25519 / SPAKE2+ authentication, and optional
+    /// Host manual approval for an [`IncomingHostConn`] with strict per-step timeouts.
     #[allow(clippy::too_many_arguments)]
-    pub async fn accept_host_session_with_policy(
+    pub async fn authenticate_incoming_host_session(
         &self,
+        incoming: IncomingHostConn,
         active_passcode: Arc<RwLock<String>>,
         unattended_passcode: Option<Arc<RwLock<Option<String>>>>,
         trusted_peers: Option<Arc<TrustedPeerStore>>,
@@ -2398,16 +2460,40 @@ impl AetherNode {
         desktop_width: u32,
         desktop_height: u32,
         monitor_count: u8,
-    ) -> anyhow::Result<Option<HostSession>> {
-        let Some(incoming) = self.endpoint.accept().await else {
-            return Ok(None);
-        };
-        let conn = incoming.await.context("incoming QUIC handshake failed")?;
+    ) -> anyhow::Result<HostSession> {
+        let conn = tokio::time::timeout(HOST_HANDSHAKE_STEP_TIMEOUT, incoming.0)
+            .await
+            .map_err(|_| anyhow::anyhow!("incoming QUIC handshake timed out"))?
+            .context("incoming QUIC handshake failed")?;
         let remote_pubkey: [u8; 32] = *conn.remote_id().as_bytes();
 
-        let (mut ctrl_tx, mut ctrl_rx) = conn.accept_bi().await?;
+        let (mut ctrl_tx, mut ctrl_rx) =
+            match tokio::time::timeout(HOST_HANDSHAKE_STEP_TIMEOUT, conn.accept_bi()).await {
+                Ok(Ok(streams)) => streams,
+                Ok(Err(err)) => {
+                    conn.close(2u32.into(), b"accept_bi error");
+                    return Err(err.into());
+                }
+                Err(_) => {
+                    conn.close(2u32.into(), b"accept_bi timeout");
+                    anyhow::bail!("incoming BiStream #0 timed out");
+                }
+            };
         let _ = ctrl_tx.set_priority(80);
-        let hello = read_control_msg(&mut ctrl_rx).await?;
+        let hello =
+            match tokio::time::timeout(HOST_HANDSHAKE_STEP_TIMEOUT, read_control_msg(&mut ctrl_rx))
+                .await
+            {
+                Ok(Ok(msg)) => msg,
+                Ok(Err(err)) => {
+                    conn.close(2u32.into(), b"hello read error");
+                    return Err(err);
+                }
+                Err(_) => {
+                    conn.close(2u32.into(), b"hello timeout");
+                    anyhow::bail!("timed out waiting for viewer Hello on BiStream #0");
+                }
+            };
 
         let (viewer_endpoint_id, short_code, requested_caps) = match hello {
             ControlMessage::Hello {
@@ -2427,7 +2513,10 @@ impl AetherNode {
                 }
                 (viewer_endpoint_id, short_code, requested_caps)
             }
-            _ => anyhow::bail!("expected Hello message on BiStream #0"),
+            _ => {
+                conn.close(2u32.into(), b"unexpected hello");
+                anyhow::bail!("expected Hello message on BiStream #0");
+            }
         };
 
         let supports_m2_auth = (requested_caps & CAP_TRUSTED_AUTH) != 0;
@@ -2450,8 +2539,7 @@ impl AetherNode {
                     desktop_height,
                     monitor_count,
                 )
-                .await
-                .map(Some);
+                .await;
         }
 
         let pass_snapshot = active_passcode.read().clone();
@@ -2476,8 +2564,7 @@ impl AetherNode {
                     desktop_height,
                     monitor_count,
                 )
-                .await
-                .map(Some);
+                .await;
         }
 
         let host_pake = HostPakeHandshake::start_challenge(
@@ -2487,22 +2574,47 @@ impl AetherNode {
             &short_code,
         )?;
 
-        write_control_msg(
-            &mut ctrl_tx,
-            &ControlMessage::Spake2Challenge {
-                host_endpoint_id: self.identity.public_bytes(),
-                pake_msg_b: host_pake.outbound_msg_b.clone(),
-            },
+        if let Err(err) = tokio::time::timeout(
+            HOST_HANDSHAKE_STEP_TIMEOUT,
+            write_control_msg(
+                &mut ctrl_tx,
+                &ControlMessage::Spake2Challenge {
+                    host_endpoint_id: self.identity.public_bytes(),
+                    pake_msg_b: host_pake.outbound_msg_b.clone(),
+                },
+            ),
         )
-        .await?;
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out sending Spake2Challenge"))
+        .and_then(|r| r)
+        {
+            conn.close(2u32.into(), b"challenge timeout");
+            return Err(err);
+        }
 
-        let resp = read_control_msg(&mut ctrl_rx).await?;
+        let resp =
+            match tokio::time::timeout(HOST_HANDSHAKE_STEP_TIMEOUT, read_control_msg(&mut ctrl_rx))
+                .await
+            {
+                Ok(Ok(msg)) => msg,
+                Ok(Err(err)) => {
+                    conn.close(2u32.into(), b"pake read error");
+                    return Err(err);
+                }
+                Err(_) => {
+                    conn.close(2u32.into(), b"pake timeout");
+                    anyhow::bail!("timed out waiting for Spake2Response from viewer");
+                }
+            };
         let (pake_msg_a, client_confirm_mac) = match resp {
             ControlMessage::Spake2Response {
                 pake_msg_a,
                 client_confirm_mac,
             } => (pake_msg_a, client_confirm_mac),
-            _ => anyhow::bail!("expected Spake2Response from viewer"),
+            _ => {
+                conn.close(2u32.into(), b"unexpected pake");
+                anyhow::bail!("expected Spake2Response from viewer");
+            }
         };
 
         match host_pake.verify_viewer_response(&pake_msg_a, &client_confirm_mac) {
@@ -2528,22 +2640,31 @@ impl AetherNode {
                         | CAP_AUDIO_CONTROL
                         | CAP_DRAG_DROP_FILES
                         | CAP_MANUAL_APPROVAL_NOTICE);
-                write_control_msg(
-                    &mut ctrl_tx,
-                    &ControlMessage::AuthResult {
-                        accepted: true,
-                        server_confirm_mac,
-                        granted_caps,
-                        desktop_width,
-                        desktop_height,
-                        monitor_count,
-                        reason: None,
-                    },
+                if let Err(err) = tokio::time::timeout(
+                    HOST_HANDSHAKE_STEP_TIMEOUT,
+                    write_control_msg(
+                        &mut ctrl_tx,
+                        &ControlMessage::AuthResult {
+                            accepted: true,
+                            server_confirm_mac,
+                            granted_caps,
+                            desktop_width,
+                            desktop_height,
+                            monitor_count,
+                            reason: None,
+                        },
+                    ),
                 )
-                .await?;
+                .await
+                .map_err(|_| anyhow::anyhow!("timed out sending AuthResult"))
+                .and_then(|r| r)
+                {
+                    conn.close(2u32.into(), b"auth result timeout");
+                    return Err(err);
+                }
 
                 let viewer_id = conn.remote_id();
-                Ok(Some(HostSession {
+                Ok(HostSession {
                     conn,
                     ctrl_tx,
                     ctrl_rx,
@@ -2551,7 +2672,7 @@ impl AetherNode {
                     granted_caps,
                     configured_relay_url: self.configured_relay_url(),
                     local_endpoint: self.endpoint.clone(),
-                }))
+                })
             }
             Err(err) => {
                 send_auth_rejection_and_flush(
@@ -2563,6 +2684,37 @@ impl AetherNode {
                 Err(err.into())
             }
         }
+    }
+
+    /// Accepts and authenticates an incoming Viewer using trusted Ed25519 whitelist, dual SPAKE2+,
+    /// or legacy single-SPAKE2+, optionally gating session acceptance on an explicit Host-side
+    /// secondary manual confirmation prompt (`manual_approval`) after cryptographic verification.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_host_session_with_policy(
+        &self,
+        active_passcode: Arc<RwLock<String>>,
+        unattended_passcode: Option<Arc<RwLock<Option<String>>>>,
+        trusted_peers: Option<Arc<TrustedPeerStore>>,
+        manual_approval: Option<ManualApprovalHandler>,
+        desktop_width: u32,
+        desktop_height: u32,
+        monitor_count: u8,
+    ) -> anyhow::Result<Option<HostSession>> {
+        let Some(incoming) = self.accept_incoming_conn().await else {
+            return Ok(None);
+        };
+        self.authenticate_incoming_host_session(
+            incoming,
+            active_passcode,
+            unattended_passcode,
+            trusted_peers,
+            manual_approval,
+            desktop_width,
+            desktop_height,
+            monitor_count,
+        )
+        .await
+        .map(Some)
     }
     #[allow(clippy::too_many_arguments)]
     async fn complete_trusted_host_auth(
@@ -2579,18 +2731,43 @@ impl AetherNode {
         monitor_count: u8,
     ) -> anyhow::Result<HostSession> {
         let nonce = generate_auth_nonce();
-        write_control_msg(
-            &mut ctrl_tx,
-            &ControlMessage::TrustedAuthChallenge {
-                host_endpoint_id: self.identity.public_bytes(),
-                nonce,
-            },
+        if let Err(err) = tokio::time::timeout(
+            HOST_HANDSHAKE_STEP_TIMEOUT,
+            write_control_msg(
+                &mut ctrl_tx,
+                &ControlMessage::TrustedAuthChallenge {
+                    host_endpoint_id: self.identity.public_bytes(),
+                    nonce,
+                },
+            ),
         )
-        .await?;
-        let resp = read_control_msg(&mut ctrl_rx).await?;
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out sending TrustedAuthChallenge"))
+        .and_then(|r| r)
+        {
+            conn.close(2u32.into(), b"trusted challenge timeout");
+            return Err(err);
+        }
+        let resp =
+            match tokio::time::timeout(HOST_HANDSHAKE_STEP_TIMEOUT, read_control_msg(&mut ctrl_rx))
+                .await
+            {
+                Ok(Ok(msg)) => msg,
+                Ok(Err(err)) => {
+                    conn.close(2u32.into(), b"trusted read error");
+                    return Err(err);
+                }
+                Err(_) => {
+                    conn.close(2u32.into(), b"trusted auth timeout");
+                    anyhow::bail!("timed out waiting for TrustedAuthResponse from viewer");
+                }
+            };
         let signature = match resp {
             ControlMessage::TrustedAuthResponse { signature } => signature,
-            _ => anyhow::bail!("expected TrustedAuthResponse from trusted viewer"),
+            _ => {
+                conn.close(2u32.into(), b"unexpected trusted auth");
+                anyhow::bail!("expected TrustedAuthResponse from trusted viewer");
+            }
         };
         match verify_trusted_auth_response(
             &viewer_endpoint_id,
@@ -2685,16 +2862,38 @@ impl AetherNode {
             &self.identity.public_bytes(),
             &short_code,
         )?;
-        write_control_msg(
-            &mut ctrl_tx,
-            &ControlMessage::DualPakeChallenge {
-                host_endpoint_id: self.identity.public_bytes(),
-                temp_msg_b: temp_pake.outbound_msg_b.clone(),
-                unattended_msg_b: Some(unatt_pake.outbound_msg_b.clone()),
-            },
+        if let Err(err) = tokio::time::timeout(
+            HOST_HANDSHAKE_STEP_TIMEOUT,
+            write_control_msg(
+                &mut ctrl_tx,
+                &ControlMessage::DualPakeChallenge {
+                    host_endpoint_id: self.identity.public_bytes(),
+                    temp_msg_b: temp_pake.outbound_msg_b.clone(),
+                    unattended_msg_b: Some(unatt_pake.outbound_msg_b.clone()),
+                },
+            ),
         )
-        .await?;
-        let resp = read_control_msg(&mut ctrl_rx).await?;
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out sending DualPakeChallenge"))
+        .and_then(|r| r)
+        {
+            conn.close(2u32.into(), b"dual pake challenge timeout");
+            return Err(err);
+        }
+        let resp =
+            match tokio::time::timeout(HOST_HANDSHAKE_STEP_TIMEOUT, read_control_msg(&mut ctrl_rx))
+                .await
+            {
+                Ok(Ok(msg)) => msg,
+                Ok(Err(err)) => {
+                    conn.close(2u32.into(), b"dual pake read error");
+                    return Err(err);
+                }
+                Err(_) => {
+                    conn.close(2u32.into(), b"dual pake timeout");
+                    anyhow::bail!("timed out waiting for DualPakeResponse from viewer");
+                }
+            };
         let (temp_msg_a, temp_mac, unatt_msg_a, unatt_mac) = match resp {
             ControlMessage::DualPakeResponse {
                 temp_msg_a,
@@ -2707,7 +2906,10 @@ impl AetherNode {
                 unattended_msg_a,
                 unattended_confirm_mac,
             ),
-            _ => anyhow::bail!("expected DualPakeResponse from viewer"),
+            _ => {
+                conn.close(2u32.into(), b"unexpected dual pake");
+                anyhow::bail!("expected DualPakeResponse from viewer");
+            }
         };
         let temp_res = temp_pake.verify_viewer_response(&temp_msg_a, &temp_mac);
         let unatt_res = match (unatt_msg_a, unatt_mac) {
@@ -3771,11 +3973,91 @@ fn build_file_batch_manifest_blocking(
     }))
 }
 
+#[cfg(target_os = "windows")]
+mod win_impersonate {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WTSGetActiveConsoleSessionId() -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSQueryUserToken(session_id: u32, ph_token: *mut *mut c_void) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ImpersonateLoggedOnUser(h_token: *mut c_void) -> i32;
+        fn RevertToSelf() -> i32;
+    }
+
+    /// Temporarily impersonates the active console user on the current synchronous OS thread
+    /// when running under `NT AUTHORITY\SYSTEM` (`AetherDeskSvc --headless-host`). Must NEVER be
+    /// held across an `.await` point.
+    pub(crate) struct ConsoleUserImpersonationGuard {
+        token: *mut c_void,
+    }
+
+    impl ConsoleUserImpersonationGuard {
+        pub fn try_enter() -> Option<Self> {
+            unsafe {
+                let sid = WTSGetActiveConsoleSessionId();
+                if sid == 0xFFFF_FFFF {
+                    return None;
+                }
+                let mut raw_token: *mut c_void = std::ptr::null_mut();
+                if WTSQueryUserToken(sid, &mut raw_token) == 0 || raw_token.is_null() {
+                    return None;
+                }
+                if ImpersonateLoggedOnUser(raw_token) == 0 {
+                    let _ = CloseHandle(raw_token);
+                    return None;
+                }
+                Some(Self { token: raw_token })
+            }
+        }
+    }
+
+    impl Drop for ConsoleUserImpersonationGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RevertToSelf();
+                if !self.token.is_null() {
+                    let _ = CloseHandle(self.token);
+                }
+            }
+        }
+    }
+}
+
+async fn open_clipboard_source_file(path: &Path) -> std::io::Result<tokio::fs::File> {
+    #[cfg(target_os = "windows")]
+    {
+        let owned = path.to_path_buf();
+        let std_file = tokio::task::spawn_blocking(move || {
+            let _imp = win_impersonate::ConsoleUserImpersonationGuard::try_enter();
+            std::fs::File::open(&owned)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        Ok(tokio::fs::File::from_std(std_file))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        tokio::fs::File::open(path).await
+    }
+}
+
 fn build_clipboard_files_manifest_blocking(
     roots: Vec<PathBuf>,
     active_gen: Arc<AtomicU64>,
     my_gen: u64,
 ) -> anyhow::Result<Option<PreparedClipboardManifest>> {
+    #[cfg(target_os = "windows")]
+    let _imp = win_impersonate::ConsoleUserImpersonationGuard::try_enter();
     build_file_batch_manifest_blocking(
         roots,
         MAX_CLIPBOARD_FILE_BATCH_ITEMS,
@@ -3857,7 +4139,7 @@ pub async fn send_clipboard_files(
         let Some(src_path) = maybe_src else {
             continue;
         };
-        let mut file = tokio::fs::File::open(&src_path).await?;
+        let mut file = open_clipboard_source_file(&src_path).await?;
         let mut sent_file = 0u64;
         while sent_file < entry.file_size {
             if active_gen.load(Ordering::Relaxed) != my_gen {
@@ -3970,7 +4252,7 @@ pub async fn send_dropped_files(
         let Some(src_path) = maybe_src else {
             continue;
         };
-        let mut file = tokio::fs::File::open(&src_path).await?;
+        let mut file = open_clipboard_source_file(&src_path).await?;
         let mut sent_file = 0u64;
         while sent_file < entry.file_size {
             let want = (entry.file_size - sent_file).min(FILE_CHUNK_BYTES as u64) as usize;

@@ -746,18 +746,15 @@ pub async fn serve_authenticated_peer(
         None
     };
     let clipboard_for_bi = clipboard.clone();
+    let clipboard_for_input = clipboard.clone();
     let ctrl_tx_clip = ctrl_tx.clone();
     let conn_clip = conn.clone();
     let clip_fwd_task = tokio::spawn(async move {
         let active_gen = Arc::new(AtomicU64::new(0));
         let mut active_transfer: Option<tokio::task::JoinHandle<()>> = None;
-        let mut last_sent_files_fp: Option<[u8; 32]> = None;
-        let mut last_sent_img_fp: Option<[u8; 32]> = None;
         while let Some(item) = clip_out_rx.recv().await {
             match item {
                 ClipboardItem::Text(text) => {
-                    last_sent_files_fp = None;
-                    last_sent_img_fp = None;
                     let _ = active_gen.fetch_add(1, Ordering::Relaxed);
                     // Let any superseded transfer observe `active_gen != my_gen` and send `tx.reset(2)`
                     // cleanly rather than calling `prev.abort()` (which drops `SendStream` and sends a truncated `FIN`).
@@ -781,12 +778,6 @@ pub async fn serve_authenticated_peer(
                     if !clip_media_allowed {
                         continue;
                     }
-                    let img_fp = aether_input::clipboard::rgba_fingerprint(width, height, &png_bytes);
-                    if last_sent_img_fp == Some(img_fp) {
-                        continue;
-                    }
-                    last_sent_img_fp = Some(img_fp);
-                    last_sent_files_fp = None;
                     let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     let _ = active_transfer.take();
                     let conn_img = conn_clip.clone();
@@ -805,12 +796,6 @@ pub async fn serve_authenticated_peer(
                     if !clip_files_allowed {
                         continue;
                     }
-                    let files_fp = aether_input::clipboard::files_fingerprint(&paths);
-                    if last_sent_files_fp == Some(files_fp) {
-                        continue;
-                    }
-                    last_sent_files_fp = Some(files_fp);
-                    last_sent_img_fp = None;
                     let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     let _ = active_transfer.take();
                     let conn_f = conn_clip.clone();
@@ -1726,7 +1711,24 @@ pub async fn serve_authenticated_peer(
                     }
                     _ => {}
                 }
+                let trigger_clip_recheck = matches!(
+                    ev,
+                    InputEvent::KeyScanCode {
+                        scan_code,
+                        pressed: false,
+                        ..
+                    } if matches!(scan_code & 0xFF, 0x2E | 0x2D)
+                );
                 inject_checked(&ev, injector, last_warn);
+                if trigger_clip_recheck {
+                    if let Some(ref cb) = clipboard_for_input {
+                        let cb_recheck = cb.clone();
+                        rt_input.spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(45)).await;
+                            cb_recheck.recheck_now();
+                        });
+                    }
+                }
             }
         };
 
@@ -2087,6 +2089,8 @@ pub async fn serve_authenticated_peer(
         let mut last_pixel_store_at = Instant::now() - Duration::from_secs(1);
         let mut last_published_rect = capturer.desktop_rect();
         *rect_cap.lock() = Some(last_published_rect);
+        let mut last_topology_mon_count = DesktopCapturer::monitor_count().max(1);
+        let mut last_topology_check_at = Instant::now();
 
         let publish_topology = |cap: &DesktopCapturer, sess: &Option<SessionDisplay>| {
             let total = DesktopCapturer::monitor_count().max(1);
@@ -2476,6 +2480,17 @@ pub async fn serve_authenticated_peer(
             if cur_rect != last_published_rect {
                 last_published_rect = cur_rect;
                 *rect_cap.lock() = Some(cur_rect);
+                cfg_cap.lock().force_keyframe = true;
+                publish_topology(&capturer, &session_display);
+                last_topology_mon_count = DesktopCapturer::monitor_count().max(1);
+                last_topology_check_at = Instant::now();
+            } else if last_topology_check_at.elapsed() >= Duration::from_secs(1) {
+                last_topology_check_at = Instant::now();
+                let live_mon_count = DesktopCapturer::monitor_count().max(1);
+                if live_mon_count != last_topology_mon_count {
+                    last_topology_mon_count = live_mon_count;
+                    publish_topology(&capturer, &session_display);
+                }
             }
 
             let has_cursor_tick = tick.cursor.is_some();
