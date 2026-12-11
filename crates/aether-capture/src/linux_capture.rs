@@ -1353,7 +1353,7 @@ impl X11Capturer {
     }
 
     fn poll_next(&mut self, _timeout_ms: u32) -> anyhow::Result<CaptureTick> {
-        let m = &self.monitors[self.active_index];
+        let m = self.monitors[self.active_index].clone();
         let w = m.pixel_w;
         let h = m.pixel_h;
         unsafe {
@@ -1399,7 +1399,7 @@ impl X11Capturer {
                 None
             };
 
-            let cursor = self.sample_xfixes_cursor(m);
+            let cursor = self.sample_xfixes_cursor(&m);
             Ok(CaptureTick { frame, cursor })
         }
     }

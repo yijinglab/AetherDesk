@@ -197,7 +197,7 @@ jobs:
             -p aether-capture \
             -p aether-vdd \
             -p aether-input 2>&1 | tee test_linux_desktop.log; then
-            ERR_MSG=$(grep -A 14 -E 'failures:|test result: FAILED|panicked at|error\[|error:' test_linux_desktop.log | tail -n 140 | sed ':a;N;$!ba;s/\r//g;s/%/%25/g;s/\n/%0A/g')
+            ERR_MSG=$(grep -A 14 -E 'failures:|test result: FAILED|panicked at|error\[|error:' test_linux_desktop.log | tail -n 140 | python3 -c 'import sys; s=sys.stdin.read().replace("\r","").replace("%","%25").replace("\n","%0A"); print(s, end="")')
             echo "::error title=LinuxUnitTestDiagnostic::${ERR_MSG}"
             exit 1
           fi
@@ -209,7 +209,7 @@ jobs:
             --target x86_64-unknown-linux-gnu \
             --bin aether-desktop \
             --bin aether-cli 2>&1 | tee build_linux_desktop.log; then
-            ERR_MSG=$(tail -n 65 build_linux_desktop.log | sed ':a;N;$!ba;s/\r//g;s/%/%25/g;s/\n/%0A/g')
+            ERR_MSG=$(tail -n 65 build_linux_desktop.log | python3 -c 'import sys; s=sys.stdin.read().replace("\r","").replace("%","%25").replace("\n","%0A"); print(s, end="")')
             echo "::error title=LinuxDesktopBuildDiagnostic::${ERR_MSG}"
             exit 1
           fi
@@ -321,7 +321,7 @@ jobs:
             -p aether-codec \
             -p aether-audio \
             -p aether-input 2>&1 | tee test_macos.log; then
-            ERR_MSG=$(grep -A 14 -E 'failures:|test result: FAILED|panicked at|error\[|error:' test_macos.log | tail -n 140 | sed ':a;N;$!ba;s/\r//g;s/%/%25/g;s/\n/%0A/g')
+            ERR_MSG=$(grep -A 14 -E 'failures:|test result: FAILED|panicked at|error\[|error:' test_macos.log | tail -n 140 | python3 -c 'import sys; s=sys.stdin.read().replace("\r","").replace("%","%25").replace("\n","%0A"); print(s, end="")')
             echo "::error title=MacUnitTestDiagnostic::${ERR_MSG}"
             exit 1
           fi
@@ -333,7 +333,7 @@ jobs:
             --target aarch64-apple-darwin \
             --bin aether-desktop \
             --bin aether-cli 2>&1 | tee build_macos_arm64.log; then
-            ERR_MSG=$(tail -n 65 build_macos_arm64.log | sed ':a;N;$!ba;s/\r//g;s/%/%25/g;s/\n/%0A/g')
+            ERR_MSG=$(tail -n 65 build_macos_arm64.log | python3 -c 'import sys; s=sys.stdin.read().replace("\r","").replace("%","%25").replace("\n","%0A"); print(s, end="")')
             echo "::error title=MacArm64BuildDiagnostic::${ERR_MSG}"
             exit 1
           fi
@@ -345,7 +345,7 @@ jobs:
             --target x86_64-apple-darwin \
             --bin aether-desktop \
             --bin aether-cli 2>&1 | tee build_macos_x64.log; then
-            ERR_MSG=$(tail -n 65 build_macos_x64.log | sed ':a;N;$!ba;s/\r//g;s/%/%25/g;s/\n/%0A/g')
+            ERR_MSG=$(tail -n 65 build_macos_x64.log | python3 -c 'import sys; s=sys.stdin.read().replace("\r","").replace("%","%25").replace("\n","%0A"); print(s, end="")')
             echo "::error title=MacIntelBuildDiagnostic::${ERR_MSG}"
             exit 1
           fi
@@ -427,7 +427,16 @@ jobs:
 
             codesign --force --deep --sign - "$APP"
             ln -s /Applications "${STAGE}/Applications"
-            hdiutil create -volname "$VOL" -srcfolder "$STAGE" -ov -format UDZO "dist-macos/AetherDesk-macos-${SHORT}.dmg"
+            for attempt in 1 2 3; do
+              if hdiutil create -volname "$VOL" -srcfolder "$STAGE" -ov -format UDZO "dist-macos/AetherDesk-macos-${SHORT}.dmg"; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "hdiutil create failed after 3 attempts"
+                exit 1
+              fi
+              sleep 2
+            done
           }
 
           package_arch "aarch64-apple-darwin" "arm64" "AetherDesk Apple Silicon"

@@ -746,7 +746,10 @@ impl PortalRemoteDesktopInjector {
                             steps
                         };
                         let _: () = proxy
-                            .call("NotifyPointerAxisDiscrete", &(&sess, empty.clone(), 0u32, steps))
+                            .call(
+                                "NotifyPointerAxisDiscrete",
+                                &(&sess, HashMap::<&str, Value<'_>>::new(), 0u32, steps),
+                            )
                             .await?;
                     }
                     if delta_x != 0 {

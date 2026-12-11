@@ -130,9 +130,6 @@ extern "C" {
 #[link(name = "CoreMedia", kind = "framework")]
 extern "C" {
     static kCMSampleAttachmentKey_NotSync: CFStringRef;
-    static kCMFormatDescriptionColorPrimaries_ITU_R_709_2: CFStringRef;
-    static kCMFormatDescriptionTransferFunction_ITU_R_709_2: CFStringRef;
-    static kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2: CFStringRef;
 
     fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
         allocator: CFAllocatorRef,
@@ -214,9 +211,6 @@ extern "C" {
     static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
     static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
     static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
-    static kVTCompressionPropertyKey_ColorPrimaries: CFStringRef;
-    static kVTCompressionPropertyKey_TransferFunction: CFStringRef;
-    static kVTCompressionPropertyKey_YCbCrMatrix: CFStringRef;
     static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
 
     fn VTIsHardwareDecodeSupported(codec_type: u32) -> u8;
@@ -982,21 +976,6 @@ impl VtEncoder {
                 );
                 CFRelease(max_gop);
             }
-            let _ = VTSessionSetProperty(
-                session as VTSessionRef,
-                kVTCompressionPropertyKey_ColorPrimaries,
-                kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
-            );
-            let _ = VTSessionSetProperty(
-                session as VTSessionRef,
-                kVTCompressionPropertyKey_TransferFunction,
-                kCMFormatDescriptionTransferFunction_ITU_R_709_2,
-            );
-            let _ = VTSessionSetProperty(
-                session as VTSessionRef,
-                kVTCompressionPropertyKey_YCbCrMatrix,
-                kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2,
-            );
 
             let mut enc = Self {
                 codec,
@@ -1150,7 +1129,7 @@ impl VtEncoder {
                     "VTCompressionSessionEncodeFrame failed (OSStatus={enc_st})"
                 ));
             }
-            let comp_st = VTCompressionSessionCompleteFrames(self.session, pts);
+            let comp_st = VTCompressionSessionCompleteFrames(self.session, K_CM_TIME_INVALID);
             if comp_st != 0 {
                 return Err(format!(
                     "VTCompressionSessionCompleteFrames failed (OSStatus={comp_st})"

@@ -2469,7 +2469,7 @@ impl ScreenEncoder {
                                 is_keyframe,
                                 hw_w,
                                 hw_h,
-                                true,
+                                false,
                             ));
                         }
                         Ok(None) => {
@@ -2759,7 +2759,7 @@ impl ScreenEncoder {
                 let force_idr = std::mem::take(&mut self.force_next_idr);
                 if let Ok(Some((bitstream, is_kf))) = vt.encode_nv12(&self.nv12, force_idr) {
                     let (w, h) = self.h264_dims;
-                    return Ok(self.filter_hw_output(bitstream, is_kf, w, h, true));
+                    return Ok(self.filter_hw_output(bitstream, is_kf, w, h, false));
                 }
             }
         }
