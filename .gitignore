@@ -6,3 +6,9 @@
 *.dSYM
 *.redb
 .env
+aether_identity.key
+*.key
+*.dpapi
+*.log
+/.tmp.driveupload/
+
