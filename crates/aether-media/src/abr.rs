@@ -50,8 +50,8 @@ impl NetworkTier {
             Self::Tier1Lan => 4,
             Self::Tier2Ipv6Direct => 6,
             Self::Tier3Ipv4P2p => 6,
-            Self::Tier4XdpRelay => 7,
-            Self::Tier5PublicRelay => 8,
+            Self::Tier4XdpRelay => 5,
+            Self::Tier5PublicRelay => 5,
         }
     }
 
@@ -1258,9 +1258,15 @@ mod tests {
             d = abr.on_path_sample_at(t, 0, 1_000, 35_000, false);
         }
         assert!(d.target_bitrate_kbps <= 15_000, "Tier 5 exceeded 15 Mbps: {}", d.target_bitrate_kbps);
-        assert!(
-            NetworkTier::Tier5PublicRelay.max_inflight_frames() >= 8,
-            "Relay in-flight cap must cover 60 FPS x ~90ms send->decode->ACK BDP"
+        assert_eq!(
+            NetworkTier::Tier4XdpRelay.max_inflight_frames(),
+            5,
+            "XDP relay in-flight cap stays bounded at 5 frames to prevent bufferbloat spikes"
+        );
+        assert_eq!(
+            NetworkTier::Tier5PublicRelay.max_inflight_frames(),
+            5,
+            "Public relay in-flight cap stays bounded at 5 frames to prevent bufferbloat spikes"
         );
     }
 

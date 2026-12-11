@@ -259,9 +259,9 @@ impl D3d11VideoConverter {
 
             let mut nv12_pool = Vec::with_capacity(NV12_POOL_LEN);
             nv12_pool.resize_with(NV12_POOL_LEN, || None);
-            // Pre-allocate only the first 2 surfaces at init; remaining ring slots up to
-            // `NV12_POOL_LEN` are allocated on demand so steady-state UMA memory stays compact.
-            for slot in nv12_pool.iter_mut().take(2) {
+            // Pre-allocate 3 surfaces at init so triple-buffered async CSC + hardware encode never
+            // hits a mid-scroll CreateTexture2D allocation stall; remaining ring slots grow lazily.
+            for slot in nv12_pool.iter_mut().take(3) {
                 let (tex, out_view) = Self::create_nv12_surface_and_view(
                     device,
                     &video_device,

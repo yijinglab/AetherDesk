@@ -73,10 +73,9 @@ use windows::{
     },
 };
 
-const OPEN_CLIPBOARD_ATTEMPTS: usize = 10;
-const OPEN_CLIPBOARD_BACKOFF: Duration = Duration::from_millis(10);
+const OPEN_CLIPBOARD_WRITE_ATTEMPTS: usize = 3;
+const OPEN_CLIPBOARD_WRITE_BACKOFF: Duration = Duration::from_millis(8);
 const DESKTOP_REBIND_CHECK_INTERVAL: Duration = Duration::from_millis(350);
-const WIN32_HRESULT_ACCESS_DENIED: u32 = 0x8007_0005;
 
 thread_local! {
     static WM_CLIPBOARD_UPDATED: Cell<bool> = const { Cell::new(false) };
@@ -200,15 +199,15 @@ impl OpenClipboardGuard {
     /// our concrete `HWND_MESSAGE` owner window so GDI `CF_DIB <-> CF_BITMAP` synthesis works.
     fn open_for_write(owner_hwnd: HWND) -> Result<Self, windows::core::Error> {
         let mut last_err = None;
-        for attempt in 0..OPEN_CLIPBOARD_ATTEMPTS {
+        for attempt in 0..OPEN_CLIPBOARD_WRITE_ATTEMPTS {
             unsafe {
                 match OpenClipboard(owner_hwnd) {
                     Ok(()) => return Ok(Self),
                     Err(err) => {
                         last_err = Some(err);
-                        if attempt + 1 < OPEN_CLIPBOARD_ATTEMPTS {
+                        if attempt + 1 < OPEN_CLIPBOARD_WRITE_ATTEMPTS {
                             pump_thread_messages();
-                            thread::sleep(OPEN_CLIPBOARD_BACKOFF);
+                            thread::sleep(OPEN_CLIPBOARD_WRITE_BACKOFF);
                         }
                     }
                 }
@@ -218,36 +217,11 @@ impl OpenClipboardGuard {
     }
 
     /// Opens the Windows clipboard strictly for read-only inspection (`EnumClipboardFormats` +
-    /// `GetClipboardData`; never calls `EmptyClipboard`). Falls back to `HWND(NULL)` if opening
-    /// with `owner_hwnd` ever returns `ERROR_ACCESS_DENIED` (e.g. across desktop/UIPI transitions).
-    fn open_for_read(owner_hwnd: HWND) -> Result<Self, windows::core::Error> {
-        let mut last_err = None;
-        for attempt in 0..OPEN_CLIPBOARD_ATTEMPTS {
-            unsafe {
-                let first_res = if !owner_hwnd.0.is_null() {
-                    OpenClipboard(owner_hwnd)
-                } else {
-                    OpenClipboard(HWND::default())
-                };
-                match first_res {
-                    Ok(()) => return Ok(Self),
-                    Err(err) => {
-                        if !owner_hwnd.0.is_null()
-                            && err.code().0 as u32 == WIN32_HRESULT_ACCESS_DENIED
-                            && OpenClipboard(HWND::default()).is_ok()
-                        {
-                            return Ok(Self);
-                        }
-                        last_err = Some(err);
-                        if attempt + 1 < OPEN_CLIPBOARD_ATTEMPTS {
-                            pump_thread_messages();
-                            thread::sleep(OPEN_CLIPBOARD_BACKOFF);
-                        }
-                    }
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(windows::core::Error::from_win32))
+    /// `GetClipboardData`; never calls `EmptyClipboard`). Uses a single non-blocking
+    /// `OpenClipboard(HWND(NULL))` attempt with zero spin/sleep so AetherDesk never contends with
+    /// Excel, WPS, WeChat, Snipping Tool, or Explorer while they hold the clipboard lock.
+    fn open_for_read(_owner_hwnd: HWND) -> Result<Self, windows::core::Error> {
+        unsafe { OpenClipboard(HWND::default()).map(|()| Self) }
     }
 }
 

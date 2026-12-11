@@ -621,9 +621,9 @@ pub struct AetherNode {
     mapped_quic_wan: Arc<RwLock<Option<SocketAddr>>>,
 }
 
-/// QUIC datagram send buffer (`2 MiB`). Sized to absorb a single 4K IDR burst on Gigabit LAN
-/// while preventing multi-megabyte blind bufferbloat into WebSocket/TCP relay sockets.
-pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+/// QUIC datagram send buffer (`512 KiB`). Sized to absorb a single 4K IDR burst while preventing
+/// multi-second blind bufferbloat inside WebSocket/TCP relay sockets.
+pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 512 * 1024;
 
 // ---------------------------------------------------------------------------
 // Real-Time Congestion Controller: Cubic + RFC 7661 Idle Decay + Delay-Gradient Cap
@@ -653,11 +653,11 @@ const CC_INITIAL_WINDOW_BYTES: u64 = 64 * 1024;
 const CC_IDLE_DECAY_TIMEOUT: Duration = Duration::from_secs(4);
 const CC_LAN_IDLE_FLOOR_BYTES: u64 = 256 * 1024;
 const CC_RELAY_IDLE_FLOOR_BYTES: u64 = 128 * 1024;
-const CC_WAN_MAX_WINDOW_BYTES: u64 = 768 * 1024;
+const CC_WAN_MAX_WINDOW_BYTES: u64 = 384 * 1024;
 const CC_SUBSTANTIAL_PACKET_BYTES: u64 = 380;
 const CC_SUBSTANTIAL_INFLIGHT_BYTES: u64 = 12 * 1024;
-const CC_DELAY_FREEZE_INFLATION: Duration = Duration::from_millis(65);
-const CC_DELAY_BACKOFF_INFLATION: Duration = Duration::from_millis(110);
+const CC_DELAY_FREEZE_INFLATION: Duration = Duration::from_millis(28);
+const CC_DELAY_BACKOFF_INFLATION: Duration = Duration::from_millis(55);
 const CC_DELAY_GUARD_MIN_WINDOW_BYTES: u64 = 96 * 1024;
 const CC_DELAY_BACKOFF_FLOOR_BYTES: u64 = 64 * 1024;
 
@@ -1012,7 +1012,7 @@ fn build_quic_transport_config() -> QuicTransportConfig {
         .receive_window(VarInt::from_u32(16 * 1024 * 1024))
         .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
         .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_BYTES)
-        .send_window(4 * 1024 * 1024)
+        .send_window(1_536 * 1024)
         .congestion_controller_factory(Arc::new(AetherRealtimeCcConfig))
         .initial_rtt(Duration::from_millis(2))
         .ack_frequency_config(Some(ack_freq))
@@ -2197,7 +2197,7 @@ impl AetherNode {
         }
 
         let (mut ctrl_tx, mut ctrl_rx) = conn.open_bi().await?;
-        let _ = ctrl_tx.set_priority(80);
+        let _ = ctrl_tx.set_priority(100);
         let normalized_code = normalize_short_code(&short_code)?;
 
         // 1. Send Hello (advertise CAP_TRUSTED_AUTH so M2+ hosts can offer TrustedAuthChallenge or DualPakeChallenge)
@@ -2479,7 +2479,7 @@ impl AetherNode {
                     anyhow::bail!("incoming BiStream #0 timed out");
                 }
             };
-        let _ = ctrl_tx.set_priority(80);
+        let _ = ctrl_tx.set_priority(100);
         let hello =
             match tokio::time::timeout(HOST_HANDSHAKE_STEP_TIMEOUT, read_control_msg(&mut ctrl_rx))
                 .await
@@ -3266,7 +3266,7 @@ fn unpack_pos(packed: u32) -> (u16, u16) {
 /// re-sends the final resting position over the reliable path once the pointer has stopped.
 /// Minimum interval (250 Hz) between outgoing fast-path UDP mouse-move datagrams so 1000 Hz
 /// gaming mice never flood Relay sockets while keeping high-DPI 4K cursor motion silky smooth.
-const FAST_MOVE_MIN_INTERVAL_US: u64 = 4_000;
+const FAST_MOVE_MIN_INTERVAL_US: u64 = 2_500;
 
 #[derive(Clone)]
 pub struct FastMoveSender {

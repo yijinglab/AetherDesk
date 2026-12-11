@@ -528,14 +528,14 @@ impl AmfEncoder {
                 set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(init_max_qp_i));
                 set_prop(self.encoder, "HevcMaxQP_P", AMFVariantStruct::from_i64(init_max_qp_p));
                 // Keep hardware Half-Pixel motion estimation active across all resolutions, and
-                // disable expensive 1/4-pixel fractional ME at 4K across all AMD GPUs (VCE/VCN)
-                // so 8,100 CTUs encode ~35-40% faster while keeping crisp desktop text edges.
+                // disable expensive 1/4-pixel fractional ME at 2K/4K across all AMD GPUs (VCE/VCN)
+                // so high-res frames encode ~30-40% faster while keeping crisp desktop text edges.
                 let _ = try_set_prop(
                     self.encoder,
                     "HevcMotionHalfPixel",
                     AMFVariantStruct::from_bool(true),
                 );
-                if self.width >= 3200 {
+                if self.width >= 2560 || self.height >= 1440 {
                     let _ = try_set_prop(
                         self.encoder,
                         "HevcQuarterPixel",
@@ -629,7 +629,7 @@ impl AmfEncoder {
                     "HalfPixel",
                     AMFVariantStruct::from_bool(true),
                 );
-                if self.width >= 3200 {
+                if self.width >= 2560 || self.height >= 1440 {
                     let _ = try_set_prop(
                         self.encoder,
                         "QuarterPixel",
@@ -667,7 +667,7 @@ impl AmfEncoder {
 
     fn apply_qp_caps(&mut self) {
         let (max_qp_i, max_qp_p) = if self.sharpness_boost && !self.qp_cap_released {
-            (24i64, 25i64)
+            (20i64, 21i64)
         } else if self.qp_cap_released {
             // Relax QP up to 38/40 under severe bandwidth caps so 4K native-res keyframes shrink
             // to ~60-90 KB instead of blowing up to 350+ KB and triggering Relay head-drops.

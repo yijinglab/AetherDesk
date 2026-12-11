@@ -30,12 +30,12 @@ use std::{
 /// for decode jitter and turns any single lost frame into a full pipeline stall.
 /// Standing-queue drain: when a frame's send->ACK time exceeds its 30 s floor by more than
 /// DRAIN_ENTER_US, throttle in-flight frames down to 1-2 until the excess drops below DRAIN_EXIT_US.
-const DRAIN_ENTER_US: u32 = 25_000;
-const DRAIN_EXIT_US: u32 = 10_000;
+const DRAIN_ENTER_US: u32 = 20_000;
+const DRAIN_EXIT_US: u32 = 9_000;
 /// Host-measured ACK delay above this counts as congestion even if the viewer-side delay estimate
 /// missed it. High enough to absorb 4K frame serialization jitter while catching relay bufferbloat
 /// early before latency snowballs into a timeout disconnect.
-const HOST_QUEUE_BACKSTOP_US: u32 = 20_000;
+const HOST_QUEUE_BACKSTOP_US: u32 = 16_000;
 /// Stall recovery is derived from the measured send->ACK round trip (3x, clamped 60..400ms) so
 /// low-RTT links recover in ~60ms instead of waiting a fixed 800ms.
 /// Disabled (0): AMF/NVENC ULL hardware encoders have zero reorder delay, so firing synthetic
@@ -44,10 +44,10 @@ const HOST_QUEUE_BACKSTOP_US: u32 = 20_000;
 const IDLE_TAIL_FLUSH_FRAMES: u8 = 0;
 /// Minimum consecutive live frames (<=150 ms apart) to qualify as a real motion burst
 /// (prevents blinking cursors, hover highlights, or short clicks from triggering settle refreshes).
-const MOTION_BURST_MIN_FRAMES: u32 = 1;
+const MOTION_BURST_MIN_FRAMES: u32 = 2;
 /// Wait time after desktop motion stops before emitting one crisp low-QP settle P-frame
 /// (snaps static 4K text razor-sharp without 300 KB IDR bursts, then idles at 0 fps / 0 kbps).
-const MOTION_BURST_IDLE_REFRESH_DELAY: Duration = Duration::from_millis(220);
+const MOTION_BURST_IDLE_REFRESH_DELAY: Duration = Duration::from_millis(135);
 
 /// Sub-15 us condition-variable signal waking the DXGI capture thread immediately upon remote
 /// keyboard, mouse click, scroll, or drag injection instead of waiting for a 4-8 ms idle sleep.
@@ -1600,7 +1600,7 @@ pub async fn serve_authenticated_peer(
         // modal window-drag `MoveSize` / lower-priority `WM_PAINT` repaint loop.
         let mut pending_drag_move: Option<InputEvent> = None;
         let mut last_drag_move_at = Instant::now() - Duration::from_millis(20);
-        const DRAG_MOVE_COALESCE_INTERVAL: Duration = Duration::from_millis(4);
+        const DRAG_MOVE_COALESCE_INTERVAL: Duration = Duration::from_millis(2);
         const STUCK_INPUT_RELEASE_TIMEOUT: Duration = Duration::from_millis(1800);
 
         let release_all_held = |injector: &mut InputInjector,
@@ -2407,7 +2407,7 @@ pub async fn serve_authenticated_peer(
             // while NEVER dropping final resting frames because capture resumes immediately as soon
             // as `slot_producer` is consumed!
             if slot_producer.is_occupied()
-                && last_pixel_store_at.elapsed() < Duration::from_millis(4)
+                && last_pixel_store_at.elapsed() < Duration::from_millis(2)
             {
                 wake_cap.wait_timeout(Duration::from_millis(1));
                 continue;
@@ -2725,11 +2725,11 @@ pub async fn serve_authenticated_peer(
                             }
                         } else if active_udp_fp.is_some()
                             && !job.low_rtt_direct
-                            && datagrams.len() > 10
+                            && datagrams.len() > 24
                         {
                             let max_p_pace = (job.min_interval * 3 / 5)
                                 .clamp(Duration::from_millis(2), Duration::from_millis(10));
-                            Some((8usize, max_p_pace))
+                            Some((12usize, max_p_pace))
                         } else if active_udp_fp.is_none()
                             && !job.low_rtt_direct
                             && datagrams.len() > 16
@@ -2798,7 +2798,7 @@ pub async fn serve_authenticated_peer(
                                     if now >= target_at {
                                         break;
                                     }
-                                    if target_at - now >= Duration::from_millis(2) {
+                                    if target_at - now >= Duration::from_millis(4) {
                                         std::thread::sleep(Duration::from_millis(1));
                                     } else {
                                         std::hint::spin_loop();
@@ -2913,6 +2913,7 @@ pub async fn serve_authenticated_peer(
             // the shared-state lock may already be held).
             let hud_target_kbps = AtomicU32::new(0);
             let hud_queue_ms = AtomicU32::new(0);
+            let telemetry_inflight = Arc::new(AtomicBool::new(false));
 
             let maybe_send_telemetry = |last_telemetry_at: &mut Instant,
                                         encoded_count: &mut u32,
@@ -2947,12 +2948,21 @@ pub async fn serve_authenticated_peer(
                 };
                 *encoded_count = 0;
                 *last_telemetry_at = Instant::now();
-                let tx = ctrl_tx_fallback.clone();
-                let _ = rt_enc.block_on(async move {
-                    if let Ok(mut guard) = tx.try_lock() {
-                        let _ = aether_net::write_control_msg(&mut guard, &msg).await;
-                    }
-                });
+                // Non-blocking async dispatch: NEVER call `rt_enc.block_on` on the real-time GPU
+                // encoder OS thread, or a single TCP :3340 stall freezes video encoding for seconds!
+                if !telemetry_inflight.swap(true, Ordering::AcqRel) {
+                    let tx = ctrl_tx_fallback.clone();
+                    let inflight = telemetry_inflight.clone();
+                    rt_enc.spawn(async move {
+                        let _ = tokio::time::timeout(Duration::from_millis(600), async {
+                            if let Ok(mut guard) = tx.try_lock() {
+                                let _ = aether_net::write_control_msg(&mut guard, &msg).await;
+                            }
+                        })
+                        .await;
+                        inflight.store(false, Ordering::Release);
+                    });
+                }
             };
 
             while !stop_enc.load(Ordering::Relaxed) && conn_enc.close_reason().is_none() {
@@ -3087,24 +3097,42 @@ pub async fn serve_authenticated_peer(
                         .unwrap_or(20_000)
                 };
                 let rtt_secs = (ack_rtt_us as f32 / 1_000_000.0).clamp(0.004, 0.5);
-                // Standing queue on the path (the newest ACK took far longer than its 30 s floor):
-                // hold new frames back until everything in flight is acknowledged. The queue is
-                // then empty, so latency returns to the floor within about one queue-drain time
-                // instead of staying at seconds. Hysteresis avoids flapping around the threshold.
+                // Standing queue on the path (either reported by the newest ACK or measured live
+                // directly from the oldest unacknowledged frame on the sender): hold new frames back
+                // immediately so latency never snowballs into multi-second stalls even when ACKs
+                // themselves are delayed behind ISP/relay bufferbloat.
+                let live_unacked_excess_us = if state_snap.highest_acked_seq > 0 {
+                    sent_times_enc
+                        .lock()
+                        .iter()
+                        .find(|&&(s, _, _)| s > state_snap.highest_acked_seq)
+                        .map(|&(_, sent_at, _)| {
+                            (sent_at.elapsed().as_micros().min(u64::from(u32::MAX)) as u32)
+                                .saturating_sub(ack_rtt_us)
+                        })
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let effective_queue_us = if live_unacked_excess_us > 35_000 {
+                    state_snap.ack_queue_us.max(live_unacked_excess_us)
+                } else {
+                    state_snap.ack_queue_us
+                };
                 if draining {
-                    if state_snap.ack_queue_us < DRAIN_EXIT_US {
+                    if effective_queue_us < DRAIN_EXIT_US {
                         draining = false;
                     }
-                } else if state_snap.ack_queue_us > DRAIN_ENTER_US {
+                } else if effective_queue_us > DRAIN_ENTER_US {
                     draining = true;
                 }
                 let tier_cap = state_snap.active_tier.max_inflight_frames();
                 let bdp_window = ((f32::from(effective_fps.max(24)) * rtt_secs).ceil() as u32 + 2)
                     .clamp(4, tier_cap);
                 let max_in_flight = if draining {
-                    // Aggressive fast-drain: collapse in-flight credit to 1 frame on >50 ms queue
-                    // (or 2 frames on 25-50 ms queue) so standing bufferbloat empties in ~1 RTT!
-                    if state_snap.ack_queue_us > 50_000 {
+                    // Aggressive fast-drain: collapse in-flight credit to 1 frame on >30 ms queue
+                    // (or 2 frames on 20-30 ms queue) so standing bufferbloat empties in ~1 RTT!
+                    if effective_queue_us > 30_000 {
                         1
                     } else {
                         2.min(bdp_window)
@@ -3112,11 +3140,10 @@ pub async fn serve_authenticated_peer(
                 } else {
                     bdp_window
                 };
-                // ACKs of in-flight frames legitimately take as long as the queue is deep, so the
-                // stall timeout grows with it; otherwise a deep queue would be mistaken for a dead
-                // link and answered with a (huge) forced keyframe.
-                let stall_timeout = Duration::from_micros(u64::from(ack_rtt_us.max(4_000)) * 4)
-                    .clamp(Duration::from_millis(600), Duration::from_millis(1_200));
+                // Tight bounded stall recovery so a dropped feedback burst recovers cleanly without
+                // holding the encoder frozen for >1 s or flooding extra frames into congestion.
+                let stall_timeout = Duration::from_micros(u64::from(ack_rtt_us.max(4_000)) * 3)
+                    .clamp(Duration::from_millis(160), Duration::from_millis(260));
                 let sent_seq = frame_seq.saturating_sub(1);
                 let in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
                 if in_flight > 0 && in_flight >= max_in_flight {

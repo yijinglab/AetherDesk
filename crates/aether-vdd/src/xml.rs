@@ -13,28 +13,201 @@ pub const DEFAULT_VDD_SETTINGS_PATH: &str = r"C:\VirtualDisplayDriver\vdd_settin
 /// installers on Windows when `C:\VirtualDisplayDriver\vdd_settings.xml` does not exist yet.
 const ALT_VDD_SETTINGS_PATHS: &[&str] = &[
     r"C:\Program Files\Virtual Display Driver\vdd_settings.xml",
+    r"C:\VirtualDisplayDriver\vdd_settings.xml",
     r"C:\IddSampleDriver\vdd_settings.xml",
 ];
 
-/// Resolves the active `vdd_settings.xml` path (honoring `AETHER_VDD_SETTINGS_PATH` if set, and
-/// automatically detecting existing modern `Program Files\Virtual Display Driver` installs).
+const VDD_BINARY_MARKERS: &[&str] = &[
+    "MttVDD.dll",
+    "IddSampleDriver.dll",
+    "MttVDD.inf",
+    "VirtualDisplayDriver.inf",
+    "IddSampleDriver.inf",
+];
+
+/// Escapes XML special characters for text elements such as `<friendlyname>`.
+pub fn escape_xml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn registry_vdd_settings_paths() -> Vec<PathBuf> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            h_key: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            h_key: isize,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(h_key: isize) -> i32;
+    }
+
+    const HKEY_LOCAL_MACHINE: isize = (0x8000_0002u32 as i32) as isize;
+    const KEY_READ: u32 = 0x0002_0019;
+    const KEY_WOW64_64KEY: u32 = 0x0100;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+
+    let subkeys = [
+        r"SOFTWARE\MikeTheTech\VirtualDisplayDriver",
+        r"SOFTWARE\VirtualDisplayDriver",
+    ];
+    let value_names = ["VDDPATH", "vddpath", "SettingsPath", "InstallPath"];
+    let mut out = Vec::new();
+
+    for sub in subkeys {
+        let sub_w: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey: isize = 0;
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                sub_w.as_ptr(),
+                0,
+                KEY_READ | KEY_WOW64_64KEY,
+                &mut hkey,
+            )
+        };
+        if rc != 0 || hkey == 0 {
+            continue;
+        }
+        for val_name in value_names {
+            let val_w: Vec<u16> = val_name.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut reg_type: u32 = 0;
+            let mut buf = [0u16; 520];
+            let mut cb_data = (buf.len() * 2) as u32;
+            let qrc = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    val_w.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut reg_type,
+                    buf.as_mut_ptr() as *mut u8,
+                    &mut cb_data,
+                )
+            };
+            if qrc == 0 && (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ) && cb_data >= 2 {
+                let u16_len = (cb_data as usize / 2).min(buf.len());
+                let end = buf[..u16_len]
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(u16_len);
+                let raw = String::from_utf16_lossy(&buf[..end]).trim().trim_matches('"').to_string();
+                if !raw.is_empty() {
+                    let candidate = if raw.to_ascii_lowercase().ends_with(".xml") {
+                        PathBuf::from(raw)
+                    } else {
+                        PathBuf::from(raw).join("vdd_settings.xml")
+                    };
+                    if !out.iter().any(|p: &PathBuf| paths_equal_ci(p, &candidate)) {
+                        out.push(candidate);
+                    }
+                }
+            }
+        }
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "windows"))]
+fn registry_vdd_settings_paths() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+fn paths_equal_ci(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+fn dir_has_vdd_binaries(xml_path: &Path) -> bool {
+    let Some(dir) = xml_path.parent() else {
+        return false;
+    };
+    VDD_BINARY_MARKERS.iter().any(|name| dir.join(name).exists())
+}
+
+/// Ordered candidate `vdd_settings.xml` paths combining Windows Registry (`VDDPATH` /
+/// `SettingsPath`) and standard `Virtual-Display-Driver` install folders.
+pub fn candidate_settings_paths() -> Vec<PathBuf> {
+    let mut out = registry_vdd_settings_paths();
+    for raw in ALT_VDD_SETTINGS_PATHS {
+        let p = PathBuf::from(raw);
+        if !out.iter().any(|existing| paths_equal_ci(existing, &p)) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Resolves the active `vdd_settings.xml` path (honoring `AETHER_VDD_SETTINGS_PATH` if set, then
+/// `HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver` `VDDPATH`, then directories containing the
+/// installed driver binaries, then existing `Program Files\Virtual Display Driver` / default paths).
 pub fn settings_path() -> PathBuf {
     if let Some(custom) = std::env::var_os("AETHER_VDD_SETTINGS_PATH") {
         if !custom.is_empty() {
             return PathBuf::from(custom);
         }
     }
-    let default = PathBuf::from(DEFAULT_VDD_SETTINGS_PATH);
-    if default.exists() {
-        return default;
-    }
-    for candidate in ALT_VDD_SETTINGS_PATHS {
-        let path = PathBuf::from(candidate);
-        if path.exists() {
-            return path;
+    let reg_paths = registry_vdd_settings_paths();
+    for p in &reg_paths {
+        if p.exists() || p.parent().is_some_and(Path::exists) {
+            return p.clone();
         }
     }
-    default
+    let candidates = candidate_settings_paths();
+    if let Some(with_bin) = candidates.iter().find(|p| dir_has_vdd_binaries(p)) {
+        return with_bin.clone();
+    }
+    if let Some(existing) = candidates.iter().find(|p| p.exists()) {
+        return existing.clone();
+    }
+    PathBuf::from(DEFAULT_VDD_SETTINGS_PATH)
+}
+
+/// Keeps any pre-existing secondary `vdd_settings.xml` (e.g. a legacy shadow file left under
+/// `C:\VirtualDisplayDriver\vdd_settings.xml` while the driver lives in `Program Files`) in sync
+/// with the primary XML so `MttVDD` never reads a stale `<count>0</count>` copy.
+fn sync_secondary_settings_files(primary: &Path, content: &str) {
+    if std::env::var_os("AETHER_VDD_SETTINGS_PATH").is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    let candidates = candidate_settings_paths();
+    if !candidates.iter().any(|c| paths_equal_ci(c, primary)) {
+        return;
+    }
+    for cand in candidates {
+        if !paths_equal_ci(&cand, primary) && cand.exists() {
+            if let Err(err) = std::fs::write(&cand, content) {
+                tracing::debug!(
+                    "failed to mirror vdd_settings.xml to secondary {}: {err}",
+                    cand.display()
+                );
+            }
+        }
+    }
 }
 
 /// Parses `<monitors>...<count>N</count>...</monitors>` from `vdd_settings.xml`.
@@ -176,13 +349,15 @@ pub fn ensure_resolution_pool_in_file(path: &Path, extra: VddResolution) -> Resu
     };
     let (updated, changed) = ensure_resolution_pool(&existing, extra)?;
     if changed || !path.exists() {
-        std::fs::write(path, updated)?;
+        std::fs::write(path, &updated)?;
+        sync_secondary_settings_files(path, &updated);
     }
     Ok(changed)
 }
 
 /// Generates a minimal, upstream-compatible `vdd_settings.xml` when none exists yet.
 pub fn default_vdd_settings_xml(count: u32, gpu_name: &str, initial: VddResolution) -> String {
+    let escaped_gpu = escape_xml_text(gpu_name);
     let mut xml = format!(
         r#"<?xml version='1.0' encoding='utf-8'?>
 <vdd_settings>
@@ -190,7 +365,7 @@ pub fn default_vdd_settings_xml(count: u32, gpu_name: &str, initial: VddResoluti
         <count>{count}</count>
     </monitors>
     <gpu>
-        <friendlyname>{gpu_name}</friendlyname>
+        <friendlyname>{escaped_gpu}</friendlyname>
     </gpu>
     <global>
         <g_refresh_rate>60</g_refresh_rate>
@@ -288,14 +463,16 @@ pub fn ensure_resolution_in_file(path: &Path, mode: VddResolution) -> Result<boo
             std::fs::create_dir_all(parent)?;
         }
         let xml = default_vdd_settings_xml(1, "default", mode);
-        std::fs::write(path, xml)?;
+        std::fs::write(path, &xml)?;
+        sync_secondary_settings_files(path, &xml);
         return Ok(true);
     }
 
     let existing = std::fs::read_to_string(path)?;
     let (updated, changed) = ensure_resolution(&existing, mode)?;
     if changed {
-        std::fs::write(path, updated)?;
+        std::fs::write(path, &updated)?;
+        sync_secondary_settings_files(path, &updated);
     }
     Ok(changed)
 }
@@ -313,6 +490,7 @@ pub fn parse_gpu_friendly_name(xml: &str) -> Option<String> {
 
 /// Updates `<friendlyname>...</friendlyname>` inside `<gpu>...</gpu>`.
 pub fn set_gpu_friendly_name(xml: &str, friendly_name: &str) -> Result<String, VddError> {
+    let escaped = escape_xml_text(friendly_name);
     let gpu_start = xml
         .find("<gpu>")
         .ok_or_else(|| VddError::XmlFormat("missing <gpu> section".into()))?;
@@ -331,9 +509,9 @@ pub fn set_gpu_friendly_name(xml: &str, friendly_name: &str) -> Result<String, V
 
     let val_start = gpu_start + open_rel + "<friendlyname>".len();
     let val_end = gpu_start + close_rel;
-    let mut out = String::with_capacity(xml.len() + friendly_name.len());
+    let mut out = String::with_capacity(xml.len() + escaped.len());
     out.push_str(&xml[..val_start]);
-    out.push_str(friendly_name);
+    out.push_str(&escaped);
     out.push_str(&xml[val_end..]);
     Ok(out)
 }
@@ -411,13 +589,15 @@ pub fn ensure_hardware_cursor_in_file(path: &Path) -> Result<bool, VddError> {
             std::fs::create_dir_all(parent)?;
         }
         let xml = default_vdd_settings_xml(1, "default", VddResolution::clamped(1920, 1080, 60));
-        std::fs::write(path, xml)?;
+        std::fs::write(path, &xml)?;
+        sync_secondary_settings_files(path, &xml);
         return Ok(true);
     }
     let existing = std::fs::read_to_string(path)?;
     let (updated, changed) = ensure_hardware_cursor(&existing)?;
     if changed {
-        std::fs::write(path, updated)?;
+        std::fs::write(path, &updated)?;
+        sync_secondary_settings_files(path, &updated);
     }
     Ok(changed)
 }
@@ -507,12 +687,14 @@ pub fn set_monitor_count_in_file(path: &Path, count: u32) -> Result<(), VddError
             std::fs::create_dir_all(parent)?;
         }
         let xml = default_vdd_settings_xml(count, "default", VddResolution::clamped(1920, 1080, 60));
-        std::fs::write(path, xml)?;
+        std::fs::write(path, &xml)?;
+        sync_secondary_settings_files(path, &xml);
         return Ok(());
     }
     let existing = std::fs::read_to_string(path)?;
     let updated = set_monitor_count(&existing, count)?;
-    std::fs::write(path, updated)?;
+    std::fs::write(path, &updated)?;
+    sync_secondary_settings_files(path, &updated);
     Ok(())
 }
 
@@ -523,12 +705,14 @@ pub fn set_gpu_in_file(path: &Path, friendly_name: &str) -> Result<bool, VddErro
             std::fs::create_dir_all(parent)?;
         }
         let xml = default_vdd_settings_xml(1, friendly_name, VddResolution::clamped(1920, 1080, 60));
-        std::fs::write(path, xml)?;
+        std::fs::write(path, &xml)?;
+        sync_secondary_settings_files(path, &xml);
         return Ok(true);
     }
     let existing = std::fs::read_to_string(path)?;
     let cur = parse_gpu_friendly_name(&existing);
-    let mut updated = if cur.as_deref() != Some(friendly_name) {
+    let escaped = escape_xml_text(friendly_name);
+    let mut updated = if cur.as_deref() != Some(escaped.as_str()) {
         set_gpu_friendly_name(&existing, friendly_name)?
     } else {
         existing.clone()
@@ -537,7 +721,8 @@ pub fn set_gpu_in_file(path: &Path, friendly_name: &str) -> Result<bool, VddErro
     updated = updated2;
     let changed = updated != existing || d3d_changed;
     if changed {
-        std::fs::write(path, updated)?;
+        std::fs::write(path, &updated)?;
+        sync_secondary_settings_files(path, &updated);
     }
     Ok(changed)
 }
@@ -671,5 +856,20 @@ mod tests {
         assert!(up2.contains("<XorCursorSupportLevel>2</XorCursorSupportLevel>"));
         let (_, ch2_again) = ensure_hardware_cursor(&up2).unwrap();
         assert!(!ch2_again);
+    }
+
+    #[test]
+    fn escapes_xml_special_chars_in_gpu_friendly_name() {
+        let base = default_vdd_settings_xml(
+            1,
+            "AMD Radeon(TM) RX & <Graphics>",
+            VddResolution::clamped(1920, 1080, 60),
+        );
+        assert!(base.contains("<friendlyname>AMD Radeon(TM) RX &amp; &lt;Graphics&gt;</friendlyname>"));
+        let updated = set_gpu_friendly_name(&base, "Intel Iris & Xe").unwrap();
+        assert_eq!(
+            parse_gpu_friendly_name(&updated).as_deref(),
+            Some("Intel Iris &amp; Xe")
+        );
     }
 }

@@ -399,10 +399,39 @@ impl VddController {
         Ok(reply.contains("PONG"))
     }
 
-    /// Updates `<monitors><count>` in `vdd_settings.xml` and restarts the PnP device safely
-    /// (avoiding upstream `MttVDD` pipe `ReloadDriver(hPipe)` UMDF Code 43 crashes).
+    /// Updates `<monitors><count>` in `vdd_settings.xml`, attempts instant Named Pipe hot-plug
+    /// via `SETDISPLAYCOUNT` first, and falls back to safe PnP restart (`pnputil`) when offline.
     pub fn set_display_count(&self, count: u32) -> Result<(), VddError> {
         xml::set_monitor_count_in_file(&self.settings_path, count)?;
+        if pipe::send_command(&PipeCommand::SetDisplayCount(count), false).is_ok() {
+            if count > 0 {
+                let _ = display::activate_vdd_in_ccd(true);
+                let deadline = Instant::now() + Duration::from_millis(1000);
+                let mut tries = 0u32;
+                while Instant::now() < deadline {
+                    if !display::list_vdd_displays().is_empty() {
+                        tracing::info!(
+                            "MttVDD virtual display attached via named pipe SETDISPLAYCOUNT {count}"
+                        );
+                        return Ok(());
+                    }
+                    tries += 1;
+                    if tries == 3 {
+                        let _ = display::activate_vdd_in_ccd(true);
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            } else {
+                let deadline = Instant::now() + Duration::from_millis(800);
+                while Instant::now() < deadline {
+                    if display::list_vdd_displays().is_empty() {
+                        tracing::info!("MttVDD virtual display detached via named pipe SETDISPLAYCOUNT 0");
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
         pnp::restart_vdd_device()
     }
 
@@ -516,16 +545,32 @@ impl VddController {
             // Marker first: if we crash mid-creation, the next host start still cleans up.
             host::write_owner_marker()?;
             self.set_display_count(1)?;
-            let mut info = if extend_with_existing {
-                match self.wait_for_vdd_display(Duration::from_millis(1400)) {
-                    Ok(found) => found,
-                    Err(_) => {
-                        let _ = display::ensure_extend_topology();
-                        self.wait_for_vdd_display(Duration::from_millis(3800))?
+            let mut info = match self.wait_for_vdd_display(
+                Duration::from_secs(6),
+                extend_with_existing,
+            ) {
+                Ok(found) => found,
+                Err(first_err) => {
+                    // Fallback: if `<gpu><friendlyname>` was bound to a sleeping/unreachable dGPU
+                    // (e.g. Optimus laptop), reset to `default` and retry once before failing.
+                    let cur_gpu = std::fs::read_to_string(&self.settings_path)
+                        .ok()
+                        .and_then(|s| xml::parse_gpu_friendly_name(&s));
+                    if cur_gpu
+                        .as_deref()
+                        .is_some_and(|g| !g.eq_ignore_ascii_case("default"))
+                    {
+                        tracing::warn!(
+                            "MttVDD did not attach with GPU {:?}; resetting <friendlyname> to default and retrying",
+                            cur_gpu
+                        );
+                        let _ = xml::set_gpu_in_file(&self.settings_path, "default");
+                        let _ = self.set_display_count(1);
+                        self.wait_for_vdd_display(Duration::from_secs(5), extend_with_existing)?
+                    } else {
+                        return Err(first_err);
                     }
                 }
-            } else {
-                self.wait_for_vdd_display(Duration::from_secs(5))?
             };
             if extend_with_existing
                 && display::is_display_cloned_with_other(
@@ -611,12 +656,24 @@ impl VddController {
         })
     }
 
-    fn wait_for_vdd_display(&self, timeout: Duration) -> Result<VddDisplayInfo, VddError> {
+    fn wait_for_vdd_display(
+        &self,
+        timeout: Duration,
+        extend_with_existing: bool,
+    ) -> Result<VddDisplayInfo, VddError> {
         let deadline = Instant::now() + timeout;
+        let mut attempt = 0u32;
         while Instant::now() < deadline {
             if let Some(d) = display::list_vdd_displays().into_iter().next() {
                 return Ok(d);
             }
+            if attempt % 4 == 0 {
+                let _ = display::activate_vdd_in_ccd(extend_with_existing);
+                if let Some(d) = display::list_vdd_displays().into_iter().next() {
+                    return Ok(d);
+                }
+            }
+            attempt += 1;
             std::thread::sleep(Duration::from_millis(120));
         }
         Err(VddError::Timeout(

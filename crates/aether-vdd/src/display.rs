@@ -90,16 +90,13 @@ pub fn classify_display(adapter_device_id: &str, device_string: &str) -> Display
     let id = adapter_device_id.to_ascii_lowercase();
     let desc = device_string.to_ascii_lowercase();
 
-    if id.contains("mttvdd") {
+    if id.contains("mttvdd") || is_vdd_device_string(device_string) {
         return DisplayOwner::Mtt;
     }
     for (needle, vendor) in THIRD_PARTY_VDD_KEYWORDS {
         if id.contains(needle) || desc.contains(needle) {
             return DisplayOwner::ThirdPartyVirtual(*vendor);
         }
-    }
-    if id.is_empty() && is_vdd_device_string(device_string) {
-        return DisplayOwner::Mtt;
     }
     if id.starts_with(r"root\") && !id.starts_with(r"root\basicdisplay") {
         return DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::OtherVirtual);
@@ -283,36 +280,294 @@ pub fn is_display_cloned_with_other(device_name: &str, displays: &[DisplayEntry]
         .any(|other| display_origin(&other.device_name) == Some(my_origin))
 }
 
+#[cfg(target_os = "windows")]
+mod win_ccd {
+    use super::*;
+    use std::ffi::c_void;
+    use windows::Win32::Devices::Display::{
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+        DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+        QDC_ALL_PATHS,
+    };
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+
+    const DISPLAYCONFIG_PATH_ACTIVE_FLAG: u32 = 0x0000_0001;
+    const DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL: u32 = 0xFFFF_FFFF;
+    const SDC_TOPOLOGY_EXTEND: u32 = 0x0000_0004;
+    const SDC_USE_SUPPLIED_DISPLAY_CONFIG: u32 = 0x0000_0020;
+    const SDC_APPLY: u32 = 0x0000_0080;
+    const SDC_SAVE_TO_DATABASE: u32 = 0x0000_0200;
+    const SDC_ALLOW_CHANGES: u32 = 0x0000_0400;
+    const ERROR_ACCESS_DENIED_I32: i32 = 5;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetDisplayConfig(
+            num_path_array_elements: u32,
+            path_array: *const c_void,
+            num_mode_info_array_elements: u32,
+            mode_info_array: *const c_void,
+            flags: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WTSGetActiveConsoleSessionId() -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSQueryUserToken(session_id: u32, ph_token: *mut *mut c_void) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ImpersonateLoggedOnUser(h_token: *mut c_void) -> i32;
+        fn RevertToSelf() -> i32;
+    }
+
+    struct ConsoleImpersonationGuard {
+        token: *mut c_void,
+    }
+
+    impl ConsoleImpersonationGuard {
+        fn try_impersonate() -> Option<Self> {
+            unsafe {
+                let sid = WTSGetActiveConsoleSessionId();
+                if sid == 0xFFFF_FFFF {
+                    return None;
+                }
+                let mut token: *mut c_void = std::ptr::null_mut();
+                if WTSQueryUserToken(sid, &mut token) == 0 || token.is_null() {
+                    return None;
+                }
+                if ImpersonateLoggedOnUser(token) == 0 {
+                    let _ = CloseHandle(token);
+                    return None;
+                }
+                Some(Self { token })
+            }
+        }
+    }
+
+    impl Drop for ConsoleImpersonationGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RevertToSelf();
+                if !self.token.is_null() {
+                    let _ = CloseHandle(self.token);
+                }
+            }
+        }
+    }
+
+    fn call_set_display_config(
+        num_paths: u32,
+        paths_ptr: *const c_void,
+        flags: u32,
+    ) -> i32 {
+        let rc = unsafe { SetDisplayConfig(num_paths, paths_ptr, 0, std::ptr::null(), flags) };
+        if rc == ERROR_ACCESS_DENIED_I32 {
+            if let Some(_imp) = ConsoleImpersonationGuard::try_impersonate() {
+                return unsafe {
+                    SetDisplayConfig(num_paths, paths_ptr, 0, std::ptr::null(), flags)
+                };
+            }
+        }
+        rc
+    }
+
+    fn is_mtt_ccd_path(path: &DISPLAYCONFIG_PATH_INFO) -> bool {
+        let mut adapter_lower = String::new();
+        let mut adapter = DISPLAYCONFIG_ADAPTER_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: 0,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut adapter.header) } == 0 {
+            adapter_lower = utf16_cstr_to_string(&adapter.adapterDevicePath).to_ascii_lowercase();
+            if adapter_lower.contains("mttvdd") {
+                return true;
+            }
+        }
+
+        let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } == 0 {
+            let friendly = utf16_cstr_to_string(&target.monitorFriendlyDeviceName);
+            let dev_path = utf16_cstr_to_string(&target.monitorDevicePath).to_ascii_lowercase();
+            if is_vdd_device_string(&friendly)
+                || dev_path.contains("mttvdd")
+                || dev_path.contains("mtt1337")
+            {
+                return true;
+            }
+        }
+
+        if adapter_lower.contains("iddsampledriver") {
+            let is_third_party = THIRD_PARTY_VDD_KEYWORDS
+                .iter()
+                .filter(|(needle, _)| *needle != "iddsampledriver")
+                .any(|(needle, _)| adapter_lower.contains(needle));
+            if !is_third_party {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn ensure_extend_topology() -> bool {
+        call_set_display_config(0, std::ptr::null(), SDC_TOPOLOGY_EXTEND | SDC_APPLY) == 0
+    }
+
+    pub fn activate_vdd_in_ccd(extend_with_existing: bool) -> bool {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        let ok = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut path_count, &mut mode_count)
+                == ERROR_SUCCESS
+        };
+        if !ok || path_count == 0 {
+            return extend_with_existing && ensure_extend_topology();
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        let queried = unsafe {
+            QueryDisplayConfig(
+                QDC_ALL_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            ) == ERROR_SUCCESS
+        };
+        if !queried {
+            return extend_with_existing && ensure_extend_topology();
+        }
+        paths.truncate(path_count as usize);
+
+        let active_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
+            .iter()
+            .copied()
+            .filter(|p| (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) != 0)
+            .collect();
+
+        if active_paths.iter().any(is_mtt_ccd_path) {
+            return true;
+        }
+
+        // Prefer an inactive MTT VDD target that reports `targetAvailable == true`.
+        let candidate = paths
+            .iter()
+            .copied()
+            .find(|p| {
+                (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) == 0
+                    && p.targetInfo.targetAvailable.as_bool()
+                    && is_mtt_ccd_path(p)
+            })
+            .or_else(|| {
+                paths.iter().copied().find(|p| {
+                    (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) == 0 && is_mtt_ccd_path(p)
+                })
+            });
+
+        if let Some(mut vdd_path) = candidate {
+            let adapter_key = (
+                vdd_path.sourceInfo.adapterId.HighPart,
+                vdd_path.sourceInfo.adapterId.LowPart,
+            );
+            let mut desired: Vec<DISPLAYCONFIG_PATH_INFO> = if extend_with_existing {
+                active_paths
+            } else {
+                Vec::new()
+            };
+            let free_source_id = (0u32..16)
+                .find(|&sid| {
+                    !desired.iter().any(|p| {
+                        (
+                            p.sourceInfo.adapterId.HighPart,
+                            p.sourceInfo.adapterId.LowPart,
+                        ) == adapter_key
+                            && p.sourceInfo.id == sid
+                    })
+                })
+                .unwrap_or(vdd_path.sourceInfo.id);
+
+            vdd_path.sourceInfo.id = free_source_id;
+            vdd_path.flags |= DISPLAYCONFIG_PATH_ACTIVE_FLAG;
+            desired.push(vdd_path);
+
+            // Reset mode indices to INVALID on all supplied paths since mode_info_array is NULL
+            // and Windows CCD (`SDC_ALLOW_CHANGES`) computes valid desktop/target modes fresh.
+            for p in &mut desired {
+                p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+                p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+            }
+
+            let rc = call_set_display_config(
+                desired.len() as u32,
+                desired.as_ptr() as *const c_void,
+                SDC_APPLY
+                    | SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                    | SDC_ALLOW_CHANGES
+                    | SDC_SAVE_TO_DATABASE,
+            );
+            if rc == 0 {
+                tracing::info!(
+                    "activated unattached MttVDD target via CCD SetDisplayConfig (paths={})",
+                    desired.len()
+                );
+                return true;
+            }
+            tracing::debug!("CCD explicit MttVDD path activation returned {rc}; falling back");
+        }
+
+        if extend_with_existing {
+            ensure_extend_topology()
+        } else {
+            false
+        }
+    }
+}
+
 /// Switches multi-monitor Windows desktop topology to **Extend** (`SDC_TOPOLOGY_EXTEND | SDC_APPLY`)
 /// so a newly hot-plugged second virtual display is never trapped in `PC screen only` (detached)
 /// or `Duplicate` (resolution-locked to a 1080p physical screen).
 #[cfg(target_os = "windows")]
 pub fn ensure_extend_topology() -> bool {
-    #[link(name = "user32")]
-    extern "system" {
-        fn SetDisplayConfig(
-            num_path_array_elements: u32,
-            path_array: *const core::ffi::c_void,
-            num_mode_info_array_elements: u32,
-            mode_info_array: *const core::ffi::c_void,
-            flags: u32,
-        ) -> i32;
-    }
-    const SDC_TOPOLOGY_EXTEND: u32 = 0x0000_0004;
-    const SDC_APPLY: u32 = 0x0000_0080;
-    unsafe {
-        SetDisplayConfig(
-            0,
-            core::ptr::null(),
-            0,
-            core::ptr::null(),
-            SDC_TOPOLOGY_EXTEND | SDC_APPLY,
-        ) == 0
-    }
+    win_ccd::ensure_extend_topology()
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn ensure_extend_topology() -> bool {
+    false
+}
+
+/// Explicitly activates an unattached `MttVDD` display target via Windows CCD (`QDC_ALL_PATHS` ->
+/// `SetDisplayConfig`), retrying with active console user impersonation if called from `SYSTEM`.
+#[cfg(target_os = "windows")]
+pub fn activate_vdd_in_ccd(extend_with_existing: bool) -> bool {
+    win_ccd::activate_vdd_in_ccd(extend_with_existing)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn activate_vdd_in_ccd(_extend_with_existing: bool) -> bool {
     false
 }
 
@@ -542,6 +797,20 @@ mod tests {
         );
         // Legacy fallback when the hardware ID is unavailable.
         assert_eq!(classify_display("", "VDD by MTT"), DisplayOwner::Mtt);
+        // MTT VDD v23.x uses `root\iddsampledriver` hardware ID with MTT device strings.
+        assert_eq!(
+            classify_display(r"root\iddsampledriver\0000", "VDD by MTT"),
+            DisplayOwner::Mtt
+        );
+        assert_eq!(
+            classify_display(r"ROOT\iddsampledriver\0001", "Virtual Display Driver"),
+            DisplayOwner::Mtt
+        );
+        // Generic third-party IddSampleDriver without MTT device string stays ThirdPartyVirtual.
+        assert_eq!(
+            classify_display(r"root\iddsampledriver\0002", "Generic Sample Display"),
+            DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::IddSample)
+        );
     }
 
     #[test]

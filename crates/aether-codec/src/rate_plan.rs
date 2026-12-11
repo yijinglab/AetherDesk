@@ -141,8 +141,8 @@ pub const MAX_QP_RELAXED: QpLimits = QpLimits {
 };
 /// Stop-motion text sharpening QP ceiling applied to settle P-frames after scrolling stops.
 pub const MAX_QP_SHARP: QpLimits = QpLimits {
-    inter_p: 25,
-    intra: 24,
+    inter_p: 21,
+    intra: 20,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

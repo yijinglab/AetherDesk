@@ -2260,7 +2260,7 @@ fn fit_present_rect(surf_w: u32, surf_h: u32, vid_w: u32, vid_h: u32) -> Present
         w,
         h,
         integer_scale,
-        sharpen: if downscaled { 0.22 } else { 0.0 },
+        sharpen: if downscaled { 0.32 } else { 0.0 },
     }
 }
 
@@ -2344,14 +2344,14 @@ fn compute_present_rect_with_scale(
                 w: sw,
                 h: ch,
                 integer_scale: exact_1x,
-                sharpen: if downscaled { 0.22 } else { 0.0 },
+                sharpen: if downscaled { 0.32 } else { 0.0 },
             }
         }
     }
 }
 
 /// Strength of the contrast-adaptive sharpen applied when the picture is shown 1:1 or magnified.
-const CAS_STRENGTH: f32 = 0.35;
+const CAS_STRENGTH: f32 = 0.42;
 
 /// Returns `(cas_strength, catmull_upscale)` for the shader.
 ///
@@ -2496,7 +2496,7 @@ fn compute_present_rect_for_viewport(
                 w: sw,
                 h: sh,
                 integer_scale: exact_integer_upscale,
-                sharpen: if downscaled { 0.22 } else { 0.0 },
+                sharpen: if downscaled { 0.32 } else { 0.0 },
             };
         }
         return fit_present_rect(surf_w, surf_h, vid_w, vid_h);
@@ -2782,8 +2782,43 @@ struct ViewportApp {
     proxy: Option<ViewportProxy>,
     /// Buffers any initial `UpdateToolbarState` event that arrives before `resumed()` builds `gpu`.
     pending_toolbar_event: Option<ViewportEvent>,
+    /// Fractional wheel-delta accumulators (in Win32 `WHEEL_DELTA = 120` units) so high-rate
+    /// precision trackpad / smooth-wheel `PixelDelta` events never truncate sub-unit motion.
+    wheel_accum_x: f64,
+    wheel_accum_y: f64,
     /// Late-bound UI-thread fast path for absolute mouse moves (see [`FastMoveSlot`]).
     fast_move: FastMoveSlot,
+}
+
+/// Converts a `winit` [`MouseScrollDelta`] into Win32 `WHEEL_DELTA` (120 per notch) units while
+/// preserving fractional remainders across consecutive precision-trackpad / smooth-wheel events.
+fn accumulate_wheel_delta(
+    delta: MouseScrollDelta,
+    scale_factor: f64,
+    accum_x: &mut f64,
+    accum_y: &mut f64,
+) -> (i16, i16) {
+    let sf = scale_factor.max(0.5);
+    match delta {
+        MouseScrollDelta::LineDelta(lx, ly) => {
+            *accum_x += f64::from(lx) * 120.0;
+            *accum_y += f64::from(ly) * 120.0;
+        }
+        MouseScrollDelta::PixelDelta(px) => {
+            // ~40 logical px equals one 120-unit Win32 wheel notch (~3.0 wheel units / logical px).
+            *accum_x += (px.x / sf) * 3.0;
+            *accum_y += (px.y / sf) * 3.0;
+        }
+    }
+    let ix = accum_x
+        .trunc()
+        .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+    let iy = accum_y
+        .trunc()
+        .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+    *accum_x -= f64::from(ix);
+    *accum_y -= f64::from(iy);
+    (ix, iy)
 }
 
 fn compute_resize_direction(
@@ -4088,6 +4123,8 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             }
             WindowEvent::Focused(false) => {
                 self.window_focused = false;
+                self.wheel_accum_x = 0.0;
+                self.wheel_accum_y = 0.0;
                 #[cfg(target_os = "windows")]
                 win_ll_hook::set_focused(false);
                 self.release_forwarded_input();
@@ -4471,12 +4508,17 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 if !self.cursor_in_video {
                     return;
                 }
-                let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(lx, ly) => {
-                        ((lx * 120.0) as i16, (ly * 120.0) as i16)
-                    }
-                    MouseScrollDelta::PixelDelta(px) => (px.x as i16, px.y as i16),
-                };
+                let scale_factor = self
+                    .gpu
+                    .as_ref()
+                    .map(|g| g.window.scale_factor())
+                    .unwrap_or(1.0);
+                let (dx, dy) = accumulate_wheel_delta(
+                    delta,
+                    scale_factor,
+                    &mut self.wheel_accum_x,
+                    &mut self.wheel_accum_y,
+                );
                 if dx != 0 || dy != 0 {
                     let _ = self
                         .input_tx
@@ -4679,21 +4721,15 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     }
                 }
                 #[cfg(target_os = "windows")]
-                if win_ll_hook::is_grabbing()
-                    && !self.modifiers.control_key()
-                    && matches!(
-                        event.physical_key,
-                        PhysicalKey::Code(
-                            KeyCode::SuperLeft
-                                | KeyCode::SuperRight
-                                | KeyCode::AltLeft
-                                | KeyCode::AltRight
-                        )
-                    )
-                {
-                    // Already intercepted and forwarded in exact order by the dedicated
-                    // WH_KEYBOARD_LL hook thread; skip duplicate winit event.
-                    return;
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if win_ll_hook::is_grabbing()
+                        && win_ll_hook::is_modifier_latched(code)
+                        && event.state == ElementState::Pressed
+                    {
+                        // Already intercepted and forwarded in exact order by the dedicated
+                        // WH_KEYBOARD_LL hook thread; skip duplicate winit event.
+                        return;
+                    }
                 }
                 #[cfg(target_os = "windows")]
                 let resolved_sc: Option<(u16, bool)> = {
@@ -4889,6 +4925,8 @@ pub fn run_viewport_blocking(
         last_titlebar_click: None,
         proxy: sinks.proxy,
         pending_toolbar_event: None,
+        wheel_accum_x: 0.0,
+        wheel_accum_y: 0.0,
         fast_move: sinks.fast_move,
     };
     tracing::info!(
@@ -5023,6 +5061,33 @@ mod tests {
         assert_eq!(resample_params(&rect(false), 0.67), (CAS_STRENGTH, 1.0));
         // Whole-number magnification stays pixel exact.
         assert_eq!(resample_params(&rect(true), 0.5), (0.0, 0.0));
+    }
+
+    #[test]
+    fn wheel_accumulator_preserves_subpixel_trackpad_glides_and_scales_by_dpi() {
+        use winit::dpi::PhysicalPosition;
+        use winit::event::MouseScrollDelta;
+
+        let mut ax = 0.0;
+        let mut ay = 0.0;
+        // Discrete line scroll still maps 1 line -> 120 Win32 wheel units.
+        assert_eq!(
+            super::accumulate_wheel_delta(MouseScrollDelta::LineDelta(0.0, -1.0), 1.0, &mut ax, &mut ay),
+            (0, -120)
+        );
+        // Slow trackpad pixel glides (0.4 physical px @ 1.5x DPI = 0.8 wheel units each)
+        // must accumulate smoothly instead of truncating to 0 forever.
+        let mut total_y = 0i32;
+        for _ in 0..5 {
+            let (_, dy) = super::accumulate_wheel_delta(
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 0.4)),
+                1.5,
+                &mut ax,
+                &mut ay,
+            );
+            total_y += i32::from(dy);
+        }
+        assert_eq!(total_y, 4);
     }
 
     #[test]
@@ -5325,6 +5390,7 @@ mod win_ll_hook {
     const VK_SPACE: u32 = 0x20;
     const VK_LWIN: u32 = 0x5B;
     const VK_RWIN: u32 = 0x5C;
+    const VK_F4: u32 = 0x73;
     const VK_LCONTROL: i32 = 0xA2;
     const VK_RCONTROL: i32 = 0xA3;
     const VK_LMENU: u32 = 0xA4;
@@ -5447,45 +5513,6 @@ mod win_ll_hook {
             || ((GetAsyncKeyState(VK_RCONTROL) as u16) & 0x8000) != 0
     }
 
-    #[inline]
-    unsafe fn is_vk_physically_down(vk: u32) -> bool {
-        ((GetAsyncKeyState(vk as i32) as u16) & 0x8000) != 0
-    }
-
-    /// Self-heals stale Win/Alt modifier latches if another remote desktop app's `WH_KEYBOARD_LL`
-    /// hook swallowed a physical `KeyUp` before it reached AetherDesk's hook.
-    #[inline]
-    unsafe fn heal_stale_modifier_latches(event_vk: u32, released: bool) {
-        if LWIN_HELD.load(Ordering::Relaxed)
-            && !(released && event_vk == VK_LWIN)
-            && !is_vk_physically_down(VK_LWIN)
-            && LWIN_HELD.swap(false, Ordering::Relaxed)
-        {
-            send_key(0x5B, true, false);
-        }
-        if RWIN_HELD.load(Ordering::Relaxed)
-            && !(released && event_vk == VK_RWIN)
-            && !is_vk_physically_down(VK_RWIN)
-            && RWIN_HELD.swap(false, Ordering::Relaxed)
-        {
-            send_key(0x5C, true, false);
-        }
-        if LALT_HELD.load(Ordering::Relaxed)
-            && !(released && (event_vk == VK_LMENU || event_vk == VK_MENU))
-            && !is_vk_physically_down(VK_LMENU)
-            && LALT_HELD.swap(false, Ordering::Relaxed)
-        {
-            send_key(0x38, false, false);
-        }
-        if RALT_HELD.load(Ordering::Relaxed)
-            && !(released && event_vk == VK_RMENU)
-            && !is_vk_physically_down(VK_RMENU)
-            && RALT_HELD.swap(false, Ordering::Relaxed)
-        {
-            send_key(0x38, true, false);
-        }
-    }
-
     unsafe extern "system" fn ll_kbd_proc(code: i32, w_param: usize, l_param: isize) -> isize {
         if code == HC_ACTION && l_param != 0 {
             let kb = &*(l_param as *const KbdLlHookStruct);
@@ -5506,10 +5533,6 @@ mod win_ll_hook {
                     }
 
                     let vk = kb.vk_code;
-                    if any_latched {
-                        heal_stale_modifier_latches(vk, released);
-                    }
-
                     let is_lwin = vk == VK_LWIN;
                     let is_rwin = vk == VK_RWIN;
                     let is_win = is_lwin || is_rwin;
@@ -5517,28 +5540,39 @@ mod win_ll_hook {
                     let is_ralt = vk == VK_RMENU;
                     let is_alt = is_lalt || is_ralt || vk == VK_MENU;
 
+                    // Always deliver KeyUp for keys we intercepted on KeyDown even if focus dropped mid-press.
+                    let must_release = released
+                        && ((is_lwin && LWIN_HELD.load(Ordering::Relaxed))
+                            || (is_rwin && RWIN_HELD.load(Ordering::Relaxed))
+                            || ((is_lalt || vk == VK_MENU) && LALT_HELD.load(Ordering::Relaxed))
+                            || (is_ralt && RALT_HELD.load(Ordering::Relaxed)));
+
+                    // If foreground already left the Viewer while a modifier remained latched and
+                    // this event isn't its own KeyUp, release stale remote modifiers cleanly.
+                    // Never poll `GetAsyncKeyState` on hook-swallowed Alt/Win keys: `win32k` omits
+                    // updating `gafAsyncKeyState` when `WH_KEYBOARD_LL` returns 1, which previously
+                    // caused `Alt+<key>` combos to emit a fake `Alt KeyUp` before `<key>`.
+                    if !fg && any_latched && !must_release {
+                        release_held_system_keys();
+                        return CallNextHookEx(0, code, w_param, l_param);
+                    }
+
                     let win_held =
                         LWIN_HELD.load(Ordering::Relaxed) || RWIN_HELD.load(Ordering::Relaxed);
                     let alt_held =
                         LALT_HELD.load(Ordering::Relaxed) || RALT_HELD.load(Ordering::Relaxed);
 
-                    // Always deliver KeyUp for keys we intercepted on KeyDown even if focus dropped mid-press.
-                    let must_release = released
-                        && ((is_lwin && LWIN_HELD.load(Ordering::Relaxed))
-                            || (is_rwin && RWIN_HELD.load(Ordering::Relaxed))
-                            || (is_lalt && LALT_HELD.load(Ordering::Relaxed))
-                            || (is_ralt && RALT_HELD.load(Ordering::Relaxed)));
-
                     // Intercept only when Viewer is foreground:
-                    // 1. LWin/RWin + any key pressed while Win is held (Win+D/E/R/Tab/Arrows) in strict order.
-                    // 2. Pure Alt + Alt+Tab/Esc/Space when Ctrl is NOT held (keeps Ctrl+Alt+* local hotkeys working).
+                    // 1. LWin/RWin press + any key while Win is held (Win+D/E/R/Tab/Arrows) in strict order.
+                    // 2. Pure Alt press + Alt+Tab/Esc/Space/F4 when Ctrl is NOT held (keeps Ctrl+Alt+*
+                    //    local hotkeys working). Win/Alt KeyUp is handled strictly via `must_release`
+                    //    so an unlatched Alt KeyUp (e.g. releasing Ctrl before Alt) is never swallowed.
+                    let is_alt_sys_combo =
+                        alt_held && matches!(vk, VK_TAB | VK_ESCAPE | VK_SPACE | VK_F4);
                     let grab_when_focused = fg
-                        && (is_win
+                        && ((pressed && is_win)
                             || win_held
-                            || ((is_alt
-                                || (alt_held
-                                    && matches!(vk, VK_TAB | VK_ESCAPE | VK_SPACE)))
-                                && !is_ctrl_down()));
+                            || (((pressed && is_alt) || is_alt_sys_combo) && !is_ctrl_down()));
 
                     if grab_when_focused || must_release {
                         if is_lwin {
@@ -5630,6 +5664,17 @@ mod win_ll_hook {
         CAPTURE_ENABLED.load(Ordering::Relaxed)
             && FOCUSED.load(Ordering::Relaxed)
             && HOOK_THREAD_ID.load(Ordering::Acquire) != 0
+    }
+
+    pub fn is_modifier_latched(code: winit::keyboard::KeyCode) -> bool {
+        use winit::keyboard::KeyCode;
+        match code {
+            KeyCode::SuperLeft => LWIN_HELD.load(Ordering::Relaxed),
+            KeyCode::SuperRight => RWIN_HELD.load(Ordering::Relaxed),
+            KeyCode::AltLeft => LALT_HELD.load(Ordering::Relaxed),
+            KeyCode::AltRight => RALT_HELD.load(Ordering::Relaxed),
+            _ => false,
+        }
     }
 
     pub fn toggle_capture() -> bool {

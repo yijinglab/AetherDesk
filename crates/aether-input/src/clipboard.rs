@@ -678,11 +678,33 @@ impl ClipboardBridge {
                 }
 
                 let mut last_snapshot_at = Instant::now();
+                let mut pending_seq_settle: Option<(u32, Instant)> = None;
+                let mut last_external_change_at: Option<Instant> = None;
+                const CLIPBOARD_SETTLE_DELAY: Duration = Duration::from_millis(40);
+                const LOCAL_COPY_PROTECT_WINDOW: Duration = Duration::from_millis(450);
 
                 loop {
                     engine.pump_events();
-                    let force_recheck = match cmd_rx.recv_timeout(POLL_INTERVAL) {
+                    let wait_timeout = if pending_seq_settle.is_some() {
+                        Duration::from_millis(25)
+                    } else {
+                        POLL_INTERVAL
+                    };
+                    let force_recheck = match cmd_rx.recv_timeout(wait_timeout) {
                         Ok(ClipboardWorkerCmd::ApplyText(remote_text, done)) => {
+                            let live_seq = clipboard_sequence_number();
+                            if live_seq.is_some() && last_seq.is_some() && live_seq != last_seq {
+                                last_external_change_at = Some(Instant::now());
+                            }
+                            let local_copy_active = pending_seq_settle.is_some()
+                                || last_external_change_at
+                                    .is_some_and(|t| t.elapsed() < LOCAL_COPY_PROTECT_WINDOW);
+                            if done.is_none() && local_copy_active {
+                                tracing::debug!(
+                                    "skipping remote clipboard text overwrite during local copy window"
+                                );
+                                continue;
+                            }
                             let fp = ClipboardFingerprint::Text(
                                 *blake3::hash(remote_text.as_bytes()).as_bytes(),
                             );
@@ -691,6 +713,7 @@ impl ClipboardBridge {
                                     remote_shield.record(fp.clone());
                                     last_fp = Some(fp);
                                     unsent_baseline = false;
+                                    pending_seq_settle = None;
                                     last_seq = clipboard_sequence_number();
                                     let _ = engine.take_clipboard_update_event();
                                     last_snapshot_at = Instant::now();
@@ -707,6 +730,19 @@ impl ClipboardBridge {
                             continue;
                         }
                         Ok(ClipboardWorkerCmd::ApplyImagePng(png_bytes, done)) => {
+                            let live_seq = clipboard_sequence_number();
+                            if live_seq.is_some() && last_seq.is_some() && live_seq != last_seq {
+                                last_external_change_at = Some(Instant::now());
+                            }
+                            let local_copy_active = pending_seq_settle.is_some()
+                                || last_external_change_at
+                                    .is_some_and(|t| t.elapsed() < LOCAL_COPY_PROTECT_WINDOW);
+                            if done.is_none() && local_copy_active {
+                                tracing::debug!(
+                                    "skipping remote clipboard image overwrite during local copy window"
+                                );
+                                continue;
+                            }
                             match decode_png_to_rgba(&png_bytes) {
                                 Ok((w, h, rgba)) => {
                                     let fp =
@@ -719,6 +755,7 @@ impl ClipboardBridge {
                                             remote_shield.record(fp.clone());
                                             last_fp = Some(fp);
                                             unsent_baseline = false;
+                                            pending_seq_settle = None;
                                             last_seq = clipboard_sequence_number();
                                             let _ = engine.take_clipboard_update_event();
                                             last_snapshot_at = Instant::now();
@@ -742,6 +779,19 @@ impl ClipboardBridge {
                             continue;
                         }
                         Ok(ClipboardWorkerCmd::ApplyFiles(paths, done)) => {
+                            let live_seq = clipboard_sequence_number();
+                            if live_seq.is_some() && last_seq.is_some() && live_seq != last_seq {
+                                last_external_change_at = Some(Instant::now());
+                            }
+                            let local_copy_active = pending_seq_settle.is_some()
+                                || last_external_change_at
+                                    .is_some_and(|t| t.elapsed() < LOCAL_COPY_PROTECT_WINDOW);
+                            if done.is_none() && local_copy_active {
+                                tracing::debug!(
+                                    "skipping remote clipboard files overwrite during local copy window"
+                                );
+                                continue;
+                            }
                             let valid: Vec<PathBuf> =
                                 paths.into_iter().filter(|p| p.exists()).collect();
                             if !valid.is_empty() {
@@ -755,6 +805,7 @@ impl ClipboardBridge {
                                         remote_shield.record(fp.clone());
                                         last_fp = Some(fp);
                                         unsent_baseline = false;
+                                        pending_seq_settle = None;
                                         last_seq = clipboard_sequence_number();
                                         let _ = engine.take_clipboard_update_event();
                                         last_snapshot_at = Instant::now();
@@ -780,12 +831,34 @@ impl ClipboardBridge {
                     let wm_updated = engine.take_clipboard_update_event();
                     let seq = clipboard_sequence_number();
                     let seq_advanced = (seq.is_some() && seq != last_seq) || wm_updated;
-                    let periodic_due = last_snapshot_at.elapsed() >= Duration::from_millis(750);
+                    // Zero background `OpenClipboard` polling when OS sequence numbers exist.
+                    let periodic_due =
+                        seq.is_none() && last_snapshot_at.elapsed() >= Duration::from_millis(750);
+
+                    if seq_advanced && !force_recheck && !desktop_rebound {
+                        let now = Instant::now();
+                        let cur_seq = seq.unwrap_or(0);
+                        let is_new_seq = pending_seq_settle.is_none_or(|(s, _)| s != cur_seq);
+                        if is_new_seq {
+                            pending_seq_settle = Some((cur_seq, now));
+                            last_external_change_at = Some(now);
+                            continue;
+                        }
+                        if let Some((_, changed_at)) = pending_seq_settle {
+                            if now.duration_since(changed_at) < CLIPBOARD_SETTLE_DELAY {
+                                continue;
+                            }
+                        }
+                    }
+
+                    let settle_ready = pending_seq_settle
+                        .is_some_and(|(_, changed_at)| changed_at.elapsed() >= CLIPBOARD_SETTLE_DELAY);
+
                     if !force_recheck
                         && !desktop_rebound
                         && !seq_advanced
+                        && !settle_ready
                         && !periodic_due
-                        && seq.is_some()
                     {
                         continue;
                     }
@@ -799,18 +872,22 @@ impl ClipboardBridge {
                     ) {
                         WinClipboardRead::Busy => {
                             // Source app (e.g. Snipping Tool / Explorer / WeChat) still holds
-                            // `OpenClipboard` — do NOT update `last_seq` so we retry in 80 ms!
+                            // `OpenClipboard` — keep `last_seq` untouched and retry gently.
+                            pending_seq_settle = Some((seq.unwrap_or(0), Instant::now()));
                             continue;
                         }
                         WinClipboardRead::OwnedBySelf => {
+                            pending_seq_settle = None;
                             last_seq = seq;
                         }
                         WinClipboardRead::Empty => {
+                            pending_seq_settle = None;
                             last_seq = seq;
                             last_fp = None;
                             unsent_baseline = false;
                         }
                         WinClipboardRead::Captured(fp, maybe_item) => {
+                            pending_seq_settle = None;
                             last_seq = seq;
                             if remote_shield.contains(&fp) {
                                 last_fp = Some(fp);
@@ -818,10 +895,10 @@ impl ClipboardBridge {
                                 continue;
                             }
                             if last_fp.as_ref() == Some(&fp) {
-                                // Allow explicit user re-copies (`seq_advanced`) of pre-session
-                                // baseline items or items copied >= 650ms ago while deduplicating
-                                // multi-format double-commits from Chrome/Explorer/WeChat.
-                                let allow_recopy = seq_advanced
+                                // Allow explicit user re-copies (`seq_advanced` / `settle_ready`)
+                                // of pre-session baseline items or items copied >= 650ms ago while
+                                // deduplicating multi-format double-commits from Chrome/Explorer/WeChat.
+                                let allow_recopy = (seq_advanced || settle_ready)
                                     && (unsent_baseline
                                         || last_local_emit_at.is_some_and(|t| {
                                             t.elapsed() >= Duration::from_millis(650)

@@ -752,13 +752,13 @@ impl InputEvent {
 /// Magic 2-byte marker distinguishing sequenced UniStream input frames (`0xFFFF`) from legacy `u16` length frames.
 pub const SEQUENCED_INPUT_STREAM_MAGIC: u16 = 0xFFFF;
 
-/// Merges adjacent mouse-motion events while preserving the order of everything else.
+/// Merges adjacent mouse-motion and mouse-wheel events while preserving ordering across barriers.
 ///
 /// * consecutive absolute [`InputEvent::MouseMove`]: latest position wins (a position is a state).
-/// * consecutive [`InputEvent::MouseMoveRelative`]: deltas are **summed** (a delta is an event, so
-///   keeping only the last one would silently drop motion). If the sum would overflow `i16` the
-///   event is kept separate instead of being clamped.
-/// * motion is never merged across a click, key or wheel event, so ordering is unchanged.
+/// * consecutive [`InputEvent::MouseMoveRelative`] or [`InputEvent::MouseWheel`]: deltas are
+///   **summed** (a delta is an event, so keeping only the last one would silently drop motion or
+///   scroll). If the sum would overflow `i16` the event is kept separate instead of being clamped.
+/// * motion and wheel events never merge across clicks, keys, or each other.
 pub fn coalesce_mouse_motion(events: Vec<InputEvent>) -> Vec<InputEvent> {
     let mut out: Vec<InputEvent> = Vec::with_capacity(events.len());
     for ev in events {
@@ -778,6 +778,20 @@ pub fn coalesce_mouse_motion(events: Vec<InputEvent>) -> Vec<InputEvent> {
                 Some(InputEvent::MouseMoveRelative { dx: last_dx, dy: last_dy }),
                 InputEvent::MouseMoveRelative { dx, dy },
             ) => match (last_dx.checked_add(*dx), last_dy.checked_add(*dy)) {
+                (Some(sum_x), Some(sum_y)) => {
+                    *last_dx = sum_x;
+                    *last_dy = sum_y;
+                    true
+                }
+                _ => false,
+            },
+            (
+                Some(InputEvent::MouseWheel {
+                    delta_x: last_dx,
+                    delta_y: last_dy,
+                }),
+                InputEvent::MouseWheel { delta_x, delta_y },
+            ) => match (last_dx.checked_add(*delta_x), last_dy.checked_add(*delta_y)) {
                 (Some(sum_x), Some(sum_y)) => {
                     *last_dx = sum_x;
                     *last_dy = sum_y;
@@ -1848,6 +1862,33 @@ mod tests {
         ]);
         assert_eq!(mixed.len(), 2);
         assert!(coalesce_mouse_motion(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn test_coalesce_adjacent_mouse_wheels_sum_without_crossing_moves() {
+        let wheel = |dx, dy| InputEvent::MouseWheel {
+            delta_x: dx,
+            delta_y: dy,
+        };
+        let mv = |x, y| InputEvent::MouseMove {
+            norm_x: x,
+            norm_y: y,
+        };
+        assert_eq!(
+            coalesce_mouse_motion(vec![
+                wheel(0, -30),
+                wheel(0, -45),
+                mv(100, 200),
+                wheel(10, 60),
+                wheel(-4, 60),
+            ]),
+            vec![wheel(0, -75), mv(100, 200), wheel(6, 120)]
+        );
+        // i16 overflow stays separate instead of wrapping/clamping.
+        assert_eq!(
+            coalesce_mouse_motion(vec![wheel(0, i16::MAX), wheel(0, 1)]),
+            vec![wheel(0, i16::MAX), wheel(0, 1)]
+        );
     }
 
     #[test]

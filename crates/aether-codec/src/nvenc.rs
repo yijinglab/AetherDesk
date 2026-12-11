@@ -435,10 +435,10 @@ impl NvencEncoder {
             VideoCodec::Hevc => NV_ENC_CODEC_HEVC_GUID,
         };
 
-        // Quality: at 4K or 4:4:4 prefer P2 (~1.8-3 ms/frame at 4K60) with spatial AQ + VBR,
-        // falling back to P4 if an older driver rejects P2; <=2K 4:2:0 uses P4. Safe: P1 / CBR.
+        // Quality: at 2K/4K or 4:4:4 prefer P2 (~1.5-3 ms/frame) with spatial AQ + VBR,
+        // falling back to P4 if an older driver rejects P2; <=1080p 4:2:0 uses P4. Safe: P1 / CBR.
         let preset_candidates: &[(NvGuid, &'static str)] = match profile {
-            NvencProfile::Quality if width >= 3200 || yuv444 => &[
+            NvencProfile::Quality if width >= 2560 || height >= 1440 || yuv444 => &[
                 (NV_ENC_PRESET_P2_GUID, "P2"),
                 (NV_ENC_PRESET_P4_GUID, "P4"),
             ],

@@ -1853,7 +1853,7 @@ async fn run_viewer_streams(
         match ClipboardBridge::spawn_rich_with_options(
             viewer_clip_cache.clone(),
             clip_files_allowed,
-            true,
+            false,
             move |item| clip_local_tx.send(item).is_ok(),
         ) {
             Ok(bridge) => Some(bridge),

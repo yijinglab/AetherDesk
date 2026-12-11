@@ -1037,7 +1037,7 @@ impl UdpFastPath {
 
         let relay_sent = if self.relay_addr.is_some() {
             let tick = self.relay_ping_tick.fetch_add(1, Ordering::Relaxed);
-            if tick % 8 == 1 && self.is_relay_ready() {
+            if tick % 3 == 1 && self.is_relay_ready() {
                 self.send_relay_ping();
             }
             self.send_relay_punch()
@@ -1218,10 +1218,13 @@ impl UdpFastPath {
         if !is_direct_pkt {
             // Packet arrived via XDP Relay
             self.last_relay_rx_ms.store(now_ms, Ordering::Relaxed);
-            self.relay_ever_ready.store(true, Ordering::Release);
+            let first_relay = !self.relay_ever_ready.swap(true, Ordering::AcqRel);
             if !self.ready.swap(true, Ordering::AcqRel) {
                 self.ever_ready.store(true, Ordering::Release);
                 let _ = self.send_relay_punch();
+            }
+            if first_relay {
+                self.send_relay_ping();
             }
             if pt_len == 1 && pt[0] == INTERNAL_PUNCH_TAG {
                 return None;
@@ -1242,7 +1245,13 @@ impl UdpFastPath {
                 let now_us = self.epoch.elapsed().as_micros() as u64;
                 let rtt = now_us.saturating_sub(echo_ts).min(u64::from(u32::MAX)) as u32;
                 if rtt > 0 {
-                    self.relay_rtt_us.store(rtt, Ordering::Relaxed);
+                    let prev = self.relay_rtt_us.load(Ordering::Relaxed);
+                    let smoothed = if prev > 0 && rtt > prev.saturating_mul(4) && rtt > 120_000 {
+                        ((u64::from(prev) * 3 + u64::from(rtt)) / 4) as u32
+                    } else {
+                        rtt
+                    };
+                    self.relay_rtt_us.store(smoothed, Ordering::Relaxed);
                 }
                 return None;
             }
