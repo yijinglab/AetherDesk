@@ -21,6 +21,7 @@ env:
 jobs:
   cross-build-win64:
     name: Cross-Compile Windows x64 (cargo-xwin)
+    if: startsWith(github.ref, 'refs/tags/v') || !contains(github.event.head_commit.message, '[notes-only]')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -113,6 +114,7 @@ jobs:
 
   build-linux-relay-xdp:
     name: Build Static Linux x64 XDP Relay (Aya eBPF + musl)
+    if: startsWith(github.ref, 'refs/tags/v') || !contains(github.event.head_commit.message, '[notes-only]')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -162,6 +164,7 @@ jobs:
 
   build-linux-desktop:
     name: Build Linux x64 Desktop (Ubuntu / Arch Wayland + Niri)
+    if: startsWith(github.ref, 'refs/tags/v') || !contains(github.event.head_commit.message, '[notes-only]')
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
@@ -291,6 +294,7 @@ jobs:
 
   build-macos:
     name: Build macOS Intel x64 & Apple Silicon arm64 (macOS 12.3+)
+    if: startsWith(github.ref, 'refs/tags/v') || !contains(github.event.head_commit.message, '[notes-only]')
     runs-on: macos-latest
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.3"

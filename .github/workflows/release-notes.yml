@@ -1,0 +1,40 @@
+name: Sync Release Notes
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "deploy/release-notes/**"
+      - ".github/workflows/release-notes.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-notes:
+    name: Update GitHub Release Descriptions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sync release notes to published GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for note_file in deploy/release-notes/v*.md; do
+            [ -f "$note_file" ] || continue
+            tag="$(basename "$note_file" .md)"
+            title="AetherDesk ${tag}"
+            if gh release view "$tag" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              echo "Updating release notes for ${tag}..."
+              gh release edit "$tag" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --title "$title" \
+                --notes-file "$note_file"
+            else
+              echo "Release ${tag} not published yet; skipping for now."
+            fi
+          done
