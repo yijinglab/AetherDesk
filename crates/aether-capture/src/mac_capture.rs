@@ -358,6 +358,7 @@ extern "C" fn handle_sc_sample_buffer(
                 bgra_bytes: Bytes::from(tight),
                 captured_at: now,
                 timestamp_us: 0,
+                dirty_area_permille: 1000,
             })
         } else {
             None

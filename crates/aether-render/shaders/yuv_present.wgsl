@@ -50,21 +50,12 @@ fn vs_main(@builtin(vertex_index) vert_idx: u32) -> VertexOutput {
 }
 
 fn sample_y_area(uv: vec2<f32>, foot_uv: vec2<f32>, ratio: f32) -> f32 {
-    if (ratio > 2.2) {
-        var acc: f32 = 0.0;
-        for (var iy: i32 = 0; iy < 4; iy = iy + 1) {
-            let oy = (f32(iy) - 1.5) * 0.25 * foot_uv.y;
-            for (var ix: i32 = 0; ix < 4; ix = ix + 1) {
-                let ox = (f32(ix) - 1.5) * 0.25 * foot_uv.x;
-                acc = acc + textureSampleLevel(tex_y, linear_sampler, uv + vec2<f32>(ox, oy), 0.0).r;
-            }
-        }
-        return acc * 0.0625;
-    }
     if (ratio > 1.05) {
-        // Proportional 2x2 sub-footprint bilinear supersampling: smoothly converges to exact 1:1
-        // texel centers as ratio -> 1.0 without blurring 1px CJK/code strokes.
-        let sub = clamp((ratio - 1.0) / ratio, 0.0, 0.5);
+        // Exact 4-tap bilinear area integration: at ratio >= 2.0 (`sub = 0.5`), 4 hardware
+        // bilinear taps placed at `+-0.25 * foot_uv` integrate the exact pixel footprint without
+        // the 5x5 over-blur of a 16-tap bilinear grid; as ratio -> 1.0, taps converge smoothly to
+        // exact 1:1 texel centers so 1px ClearType / CJK / terminal strokes stay razor-sharp.
+        let sub = select(clamp((ratio - 1.0) / ratio, 0.0, 0.5), 0.5, ratio >= 2.0);
         let dx = 0.25 * sub * foot_uv.x;
         let dy = 0.25 * sub * foot_uv.y;
         let a = textureSampleLevel(tex_y, linear_sampler, uv + vec2<f32>(-dx, -dy), 0.0).r;
@@ -155,10 +146,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     var y_val = y_base;
     var cas_amt: f32 = 0.0;
-    var cas_step = vec2<f32>(1.0, 1.0) / tex_size;
+    let one_texel = vec2<f32>(1.0, 1.0) / tex_size;
+    var cas_step = one_texel;
     if (ratio > 1.05 && params.sharpen > 0.001) {
-        cas_amt = 0.22 * clamp(params.sharpen / 0.22, 0.0, 1.25);
-        cas_step = foot_uv * 0.5;
+        cas_amt = clamp(params.sharpen, 0.0, 0.55);
+        cas_step = max(foot_uv * 0.38, one_texel);
     } else if (ratio <= 1.05 && params.cas_strength > 0.001) {
         cas_amt = clamp(params.cas_strength, 0.0, 1.0);
     }
@@ -178,13 +170,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let mn = min(min(min(nn, ns), min(ne, nw)), nc);
         let mx = max(max(max(nn, ns), max(ne, nw)), nc);
         let amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0));
-        let peak = -1.0 / mix(8.0, 5.0, clamp(cas_amt, 0.0, 1.0));
+        let peak = -1.0 / mix(8.0, 4.8, clamp(cas_amt, 0.0, 1.0));
         let wgt = amp * peak;
         let sharp = (wgt * (n + s + e + w) + y_base) / (1.0 + 4.0 * wgt);
         let raw_mn = min(min(min(n, s), min(e, w)), y_base);
         let raw_mx = max(max(max(n, s), max(e, w)), y_base);
         y_val = clamp(
-            y_base + clamp(sharp - y_base, -0.09, 0.09),
+            y_base + clamp(sharp - y_base, -0.11, 0.11),
             raw_mn,
             raw_mx,
         );

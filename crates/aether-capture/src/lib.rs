@@ -43,6 +43,9 @@ pub struct CapturedDesktopFrame {
     pub gpu_texture: Option<GpuDesktopTexture>,
     pub captured_at: Instant,
     pub timestamp_us: u64,
+    /// Fraction (`1..=1000` permille) of the desktop surface modified on this frame (`<= 12`
+    /// indicates micro-dirty updates like a blinking terminal cursor or single typed character).
+    pub dirty_area_permille: u16,
 }
 
 impl CapturedDesktopFrame {

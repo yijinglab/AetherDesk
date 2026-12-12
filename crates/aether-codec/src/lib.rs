@@ -285,6 +285,10 @@ impl HwEncoder {
         matches!(self, Self::Vpl(_))
     }
 
+    fn is_single_pipe_vpl_igpu(&self) -> bool {
+        matches!(self, Self::Vpl(v) if v.is_single_pipe_igpu())
+    }
+
     fn is_polaris(&self) -> bool {
         matches!(self, Self::Amf(a) if a.is_polaris())
     }
@@ -340,6 +344,15 @@ impl HwEncoder {
             Self::Amf(a) => a.set_sharpness_boost(active),
             Self::Vpl(v) => v.set_sharpness_boost(active),
             Self::Mf(m) => m.set_sharpness_boost(active, qp_cap_released),
+        }
+    }
+
+    fn set_micro_dirty(&mut self, active: bool) {
+        match self {
+            Self::Nvenc(n) => n.set_micro_dirty(active),
+            Self::Amf(a) => a.set_micro_dirty(active),
+            Self::Vpl(v) => v.set_micro_dirty(active),
+            Self::Mf(_) => {}
         }
     }
 
@@ -812,8 +825,10 @@ pub struct ScreenEncoder {
     /// QP ceiling lifted because the link is congested; applied to Direct NVENC (see
     /// [`ScreenEncoder::set_qp_cap_released`]).
     qp_cap_released: bool,
-    /// Temporary stop-motion sharpness boost (MaxQP 24-25) active on settle P-frames.
+    /// Temporary stop-motion sharpness boost (MaxQP 19-21) active on settle P-frames.
     sharpness_boost: bool,
+    /// True when <1.2% of desktop pixels changed (e.g. cursor blink / clock tick).
+    micro_dirty: bool,
     /// Latched when a locally encoded frame is dropped before reaching the network: every non-IDR
     /// frame already in flight inside async hardware queues (AMF / QSV / MFT) is discarded until a
     /// fresh IDR keyframe actually emerges.
@@ -901,6 +916,7 @@ impl ScreenEncoder {
             idr_boost: 6,
             qp_cap_released: false,
             sharpness_boost: false,
+            micro_dirty: false,
             discard_until_idr: true,
             idr_submitted_since_drop: false,
             #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -1091,6 +1107,20 @@ impl ScreenEncoder {
         }
     }
 
+    /// Signals whether the incoming frame has micro-dirty damage (<1.2% changed pixels, e.g.
+    /// cursor blink or tray clock tick) so hardware VBR raises `MinQP_P` slightly and avoids
+    /// spending background bit-bucket budgets on static frames.
+    pub fn set_micro_dirty(&mut self, active: bool) {
+        if self.micro_dirty == active {
+            return;
+        }
+        self.micro_dirty = active;
+        #[cfg(target_os = "windows")]
+        if let Some(hw) = self.hw.as_mut() {
+            hw.set_micro_dirty(active);
+        }
+    }
+
     /// VBV multiplier for forced IDR frames: high (sharp keyframes) on fast direct paths, low on
     /// relay paths where a large keyframe would queue for hundreds of milliseconds.
     pub fn set_idr_boost(&mut self, factor: u32) {
@@ -1173,12 +1203,26 @@ impl ScreenEncoder {
         }
     }
 
-    /// True when the active hardware encoder is Intel oneVPL / MediaSDK (`VplEncoder`), allowing
-    /// `presenter` Auto-Bitrate to apply single-pipe Intel iGPU PAK CABAC sweet-spot ceilings.
+    /// True when the active hardware encoder is Intel oneVPL / MediaSDK (`VplEncoder`).
     pub fn is_intel_vpl(&self) -> bool {
         #[cfg(target_os = "windows")]
         {
             matches!(self.hw, Some(HwEncoder::Vpl(_)))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    /// True ONLY on single-pipe integrated Intel GPUs (UHD / Iris Xe / N-series), false on
+    /// discrete Intel Arc A/B-series dGPUs.
+    pub fn is_single_pipe_intel_igpu(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.hw
+                .as_ref()
+                .is_some_and(HwEncoder::is_single_pipe_vpl_igpu)
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -1606,6 +1650,7 @@ impl ScreenEncoder {
                 Ok(mut enc) => {
                     enc.set_idr_boost(self.idr_boost);
                     enc.set_qp_cap_released(self.qp_cap_released);
+                    enc.set_micro_dirty(self.micro_dirty);
                     self.hw_yuv444_active = enc.is_yuv444();
                     self.backend = format!(
                         "NVENC Direct (VRAM zero-copy, {} {} ULL)",
@@ -1674,6 +1719,7 @@ impl ScreenEncoder {
                 Ok(mut enc) => {
                     enc.set_idr_boost(self.idr_boost);
                     enc.set_qp_cap_released(self.qp_cap_released);
+                    enc.set_micro_dirty(self.micro_dirty);
                     self.backend = enc.name().to_string();
                     tracing::info!(
                         "hardware {} encoder {} at {enc_w}x{enc_h} {}fps",
@@ -1738,6 +1784,7 @@ impl ScreenEncoder {
                 Ok(mut enc) => {
                     enc.set_idr_boost(self.idr_boost);
                     enc.set_qp_cap_released(self.qp_cap_released);
+                    enc.set_micro_dirty(self.micro_dirty);
                     self.backend = enc.name().to_string();
                     tracing::info!(
                         "hardware {} encoder {} at {enc_w}x{enc_h} {}fps",

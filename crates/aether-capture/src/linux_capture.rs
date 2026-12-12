@@ -742,6 +742,7 @@ impl WlrCapturer {
                 bgra_bytes: Bytes::from(bgra),
                 captured_at: Instant::now(),
                 timestamp_us: self.started_at.elapsed().as_micros() as u64,
+                dirty_area_permille: 1000,
             }),
             cursor: None,
         })
@@ -1087,6 +1088,7 @@ impl PortalPipewireCapturer {
                         bgra_bytes: Bytes::from(raw),
                         captured_at: Instant::now(),
                         timestamp_us: self.started_at.elapsed().as_micros() as u64,
+                        dirty_area_permille: 1000,
                     })
                 } else {
                     None
@@ -1387,6 +1389,7 @@ impl X11Capturer {
                         bgra_bytes: Bytes::from(bgra),
                         captured_at: Instant::now(),
                         timestamp_us: self.started_at.elapsed().as_micros() as u64,
+                        dirty_area_permille: 1000,
                     })
                 } else {
                     None

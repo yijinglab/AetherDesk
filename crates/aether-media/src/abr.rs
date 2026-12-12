@@ -329,8 +329,22 @@ impl AbrController {
             if let Some(live_kbps) = preserved_auto {
                 self.current_bitrate_kbps = live_kbps.clamp(clamped_min_br, clamped_max_br);
             } else {
-                // Start at 15 Mbps so opening keyframes are crisp; VBR spends minimal bits while static.
-                self.current_bitrate_kbps = 15_000u32.clamp(clamped_min_br, clamped_max_br);
+                // Start at full 40 Mbps optimal VBR target on classified fast UDP tiers (LAN/P2P/XDP),
+                // or 15 Mbps when untiered / on Tier-5 public TCP relay.
+                let start_kbps = if matches!(
+                    self.active_tier,
+                    Some(
+                        NetworkTier::Tier1Lan
+                            | NetworkTier::Tier2Ipv6Direct
+                            | NetworkTier::Tier3Ipv4P2p
+                            | NetworkTier::Tier4XdpRelay
+                    )
+                ) {
+                    40_000u32
+                } else {
+                    15_000u32
+                };
+                self.current_bitrate_kbps = start_kbps.clamp(clamped_min_br, clamped_max_br);
             }
         } else {
             self.prev_auto_bitrate_kbps = None;
@@ -361,7 +375,7 @@ impl AbrController {
 
     /// Called when the transport upgrades from a constrained fallback tier (e.g. L5 TCP/n0 relay)
     /// to a fast path (L4 XDP 3478/udp or L1/L2/L3 direct P2P). Clears early startup congestion
-    /// scars so the fast path starts cleanly at 15 Mbps / 60 fps instead of staying stuck at 1 Mbps / 24 fps.
+    /// scars and unlocks the full 40 Mbps optimal VBR budget across all resolution presets.
     pub fn on_tier_upgrade(&mut self, new_tier: NetworkTier) {
         self.active_tier = Some(new_tier);
         self.congested_streak = 0;
@@ -371,7 +385,12 @@ impl AbrController {
         self.last_backoff_at = None;
         if self.auto_bitrate {
             let cap = self.max_bitrate_kbps.min(new_tier.ceiling_kbps());
-            let target = 15_000u32.clamp(self.min_bitrate_kbps, cap);
+            let default_start = if new_tier == NetworkTier::Tier5PublicRelay {
+                15_000u32
+            } else {
+                40_000u32
+            };
+            let target = default_start.clamp(self.min_bitrate_kbps, cap);
             if self.current_bitrate_kbps < target {
                 self.current_bitrate_kbps = target;
             }
@@ -430,8 +449,8 @@ impl AbrController {
     }
 
     /// Called when desktop motion resumes after `>= 20 s` of 0-FPS idle on a non-LAN WAN/XDP path.
-    /// Soft-clamps a stale pre-idle bitrate (`30-45 Mbps`) to `<= 22 Mbps` for one `RAMP_COOLDOWN`
-    /// so brief reading pauses never trigger a bitrate cliff while long pauses still avoid bursts.
+    /// Clears stale pre-idle congestion streaks and queue-delay EWMA while preserving full target
+    /// bitrate (bitrate is only lowered under confirmed weak-network congestion).
     pub fn on_wan_idle_resume(&mut self) {
         self.on_wan_idle_resume_at(Instant::now());
     }
@@ -440,12 +459,6 @@ impl AbrController {
         self.congested_streak = 0;
         self.smoothed_qdelay_us = 0;
         self.last_ramp_at = Some(now);
-        if self.auto_bitrate {
-            let soft_cap = 22_000u32.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
-            if self.current_bitrate_kbps > soft_cap {
-                self.current_bitrate_kbps = soft_cap;
-            }
-        }
     }
 
     /// Records the recent actual video send/ack throughput (kbps). When a static desktop sends
@@ -546,7 +559,10 @@ impl AbrController {
 
         if !self.path_class_seen {
             self.path_class_seen = true;
-            if !is_direct && self.auto_bitrate {
+            if !is_direct
+                && !matches!(self.active_tier, Some(NetworkTier::Tier4XdpRelay))
+                && self.auto_bitrate
+            {
                 self.current_bitrate_kbps = self
                     .current_bitrate_kbps
                     .min(RELAY_START_KBPS)
@@ -560,25 +576,28 @@ impl AbrController {
                 || (matches!(self.active_tier, Some(NetworkTier::Tier1Lan))
                     && baseline_rtt_us < 15_000));
         let is_low_rtt_direct = is_direct && baseline_rtt_us > 0 && baseline_rtt_us < 15_000;
+        let is_fast_udp_tier = is_low_rtt_direct
+            || matches!(
+                self.active_tier,
+                Some(
+                    NetworkTier::Tier1Lan
+                        | NetworkTier::Tier2Ipv6Direct
+                        | NetworkTier::Tier3Ipv4P2p
+                        | NetworkTier::Tier4XdpRelay
+                )
+            );
 
-        // Effective ceiling respects user max; in Auto bitrate mode it adapts to link class so
-        // WAN/Relay links stay snappy without queue buildup while LAN still gets crystal-clear streams.
+        // Effective ceiling respects user max; in Auto bitrate mode it uses the physical network
+        // tier ceiling (never throttling purely on propagation RTT distance).
         let effective_max_bitrate = if self.auto_bitrate {
-            // LAN (Wi-Fi 150Mbps links deliver ~70-90Mbps of goodput), internet P2P, then relay.
-            // A relay ceiling does not depend on RTT: how much it can carry is a property of the
-            // relay's bandwidth, which the delay/loss/delivery-rate loop discovers, not of distance.
             let path_cap: u32 = if let Some(tier) = self.active_tier {
                 tier.ceiling_kbps()
             } else if !is_direct {
                 RELAY_MAX_KBPS
             } else if is_clean_lan {
                 80_000
-            } else if baseline_rtt_us < 35_000 {
-                40_000
-            } else if baseline_rtt_us < 60_000 {
-                20_000
             } else {
-                12_000
+                45_000
             };
             self.max_bitrate_kbps
                 .min(path_cap)
@@ -615,21 +634,17 @@ impl AbrController {
             && eff_qdelay_us < 8_000
             && loss_rate_permille <= 2
             && rtt_inflation_us < 5_000;
-        // Desktop idle-freeze guard: freeze upward probing when the screen is static, while
-        // allowing active 2K/4K VBR motion (>= 3.5 Mbps on low-RTT direct LAN, where partial-screen
-        // motion spends 4-12 Mbps out of a 40 Mbps cap) to smoothly climb to 80-100 Mbps.
-        let recovery_floor = if is_low_rtt_direct {
+        // Desktop idle-freeze guard: freeze upward probing above the 40 Mbps optimal baseline when
+        // the screen is static, while allowing active 2K/4K VBR motion to climb to 80-100 Mbps on LAN/P2P.
+        let recovery_floor = if is_fast_udp_tier {
             40_000u32.min(effective_max_bitrate)
         } else {
             15_000u32.min(effective_max_bitrate)
         };
         let idle_frozen = self.current_bitrate_kbps >= recovery_floor
             && self.fresh_sent_kbps(now).is_some_and(|sent| {
-                if is_low_rtt_direct {
-                    sent < 3_500 && sent.saturating_mul(4) < self.current_bitrate_kbps
-                } else {
-                    sent < 2_500 && sent.saturating_mul(4) < self.current_bitrate_kbps
-                }
+                let active_thresh = if is_fast_udp_tier { 3_500 } else { 2_500 };
+                sent < active_thresh && sent.saturating_mul(4) < self.current_bitrate_kbps
             });
 
         if severe_congestion || moderate_congestion {
@@ -693,14 +708,14 @@ impl AbrController {
         };
 
         // 1. Cooldown-gated delay-gradient + RTT-inflation + packet-loss AIMD control
-        if is_low_rtt_direct
+        if is_fast_udp_tier
             && clean_link
             && self.auto_bitrate
             && self.last_backoff_at.is_none()
             && self.current_bitrate_kbps < effective_max_bitrate.min(40_000)
         {
-            // Fast-start clean LAN sessions at 40 Mbps so 4K opening keyframes and scrolling text
-            // on AMD/NVIDIA never starve into macroblocks.
+            // Fast-start clean LAN / P2P / XDP sessions at 40 Mbps optimal bitrate across all
+            // resolution presets; only confirmed network congestion lowers bitrate.
             self.current_bitrate_kbps = effective_max_bitrate.min(40_000);
             self.last_ramp_at = Some(now);
         } else if severe_congestion {
@@ -1639,13 +1654,13 @@ mod tests {
         }
         assert!(!d_clean.release_qp_cap, "drained clean link must relock tight QP cap");
 
-        // Resuming from >=20s static desktop idle on XDP/WAN soft-clamps to <=22 Mbps.
+        // Resuming from >=20s static desktop idle on a clean XDP/WAN path preserves full optimal bitrate.
         t += Duration::from_secs(25);
         abr.on_wan_idle_resume_at(t);
         let d_resume = abr.on_path_sample_at(t + Duration::from_millis(100), 0, 1_500, 25_000, false);
         assert!(
-            d_resume.target_bitrate_kbps <= 22_000,
-            "WAN idle resume must soft-start <=22 Mbps, got {}",
+            d_resume.target_bitrate_kbps >= 30_000,
+            "WAN idle resume on clean link must preserve optimal bitrate, got {}",
             d_resume.target_bitrate_kbps
         );
     }

@@ -876,6 +876,8 @@ pub struct VtEncoder {
     session: VTCompressionSessionRef,
     output_slot: Box<EncodeOutputSlot>,
     frame_idx: i64,
+    epoch: std::time::Instant,
+    last_pts_us: i64,
 }
 
 unsafe impl Send for VtEncoder {}
@@ -985,6 +987,8 @@ impl VtEncoder {
                 session,
                 output_slot,
                 frame_idx: 0,
+                epoch: std::time::Instant::now(),
+                last_pts_us: 0,
             };
             enc.set_rate(bitrate_kbps, fps.max(15));
             let prep = VTCompressionSessionPrepareToEncodeFrames(enc.session);
@@ -1097,15 +1101,18 @@ impl VtEncoder {
             };
 
             self.frame_idx += 1;
+            let raw_us = self.epoch.elapsed().as_micros() as i64;
+            let pts_us = raw_us.max(self.last_pts_us.saturating_add(1));
+            self.last_pts_us = pts_us;
             let pts = CMTime {
-                value: self.frame_idx,
-                timescale: self.fps as i32,
+                value: pts_us,
+                timescale: 1_000_000,
                 flags: 1,
                 epoch: 0,
             };
             let dur = CMTime {
-                value: 1,
-                timescale: self.fps as i32,
+                value: (1_000_000 / i64::from(self.fps.max(15))).max(1),
+                timescale: 1_000_000,
                 flags: 1,
                 epoch: 0,
             };

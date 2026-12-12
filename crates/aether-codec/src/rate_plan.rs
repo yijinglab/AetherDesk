@@ -123,27 +123,27 @@ const RC_AQ_STRENGTH_MASK: u32 = 0xF << RC_AQ_STRENGTH_SHIFT;
 
 /// Spatial AQ strength (1 = weak .. 15 = aggressive).
 pub const AQ_STRENGTH: u32 = 7;
-/// Lowest QP the Quality profile will spend bits on (no point coding static content near-lossless).
+/// Lowest QP the Quality profile will spend bits on (prevents near-lossless static VBR waste).
 pub const MIN_QP: QpLimits = QpLimits {
-    inter_p: 18,
-    intra: 16,
+    inter_p: 21,
+    intra: 18,
 };
-/// Normal sharpness floor: QP stays <= 29/31 while the link keeps up (paired with NVENC `-2`
-/// chroma QP offset so Cb/Cr stays <= 29 without bloating 4K motion P-frames into 220 KB stalls).
+/// Normal sharpness floor: QP stays <= 26/28 while the link keeps up (paired with `-2` chroma QP
+/// offset so Cb/Cr stays <= 24/26 for razor-sharp 4K ClearType & colored terminal text).
 pub const MAX_QP: QpLimits = QpLimits {
-    inter_p: 31,
-    intra: 29,
+    inter_p: 28,
+    intra: 26,
 };
-/// Hard weak-network QP ceiling: under congestion or queue spikes, allow QP up to 36/38 so
-/// 2K/4K window drags and scrolls strictly obey the backed-off bitrate without blasting bursts.
+/// Hard weak-network QP ceiling: under confirmed congestion, allow QP up to 34/36 so 2K/4K
+/// window drags and scrolls obey the backed-off bitrate without severe macroblock blur.
 pub const MAX_QP_RELAXED: QpLimits = QpLimits {
-    inter_p: 38,
-    intra: 36,
+    inter_p: 36,
+    intra: 34,
 };
 /// Stop-motion text sharpening QP ceiling applied to settle P-frames after scrolling stops.
 pub const MAX_QP_SHARP: QpLimits = QpLimits {
-    inter_p: 21,
-    intra: 20,
+    inter_p: 20,
+    intra: 19,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,10 +330,10 @@ mod tests {
         assert_eq!(AQ_STRENGTH, 7);
         assert_eq!(plan.min_qp, Some(MIN_QP));
         assert_eq!(plan.max_qp, Some(MAX_QP));
-        assert_eq!(MAX_QP.inter_p, 31);
-        assert_eq!(MAX_QP.intra, 29);
-        assert_eq!(MAX_QP_SHARP.inter_p, 21);
-        assert_eq!(MAX_QP_SHARP.intra, 20);
+        assert_eq!(MAX_QP.inter_p, 28);
+        assert_eq!(MAX_QP.intra, 26);
+        assert_eq!(MAX_QP_SHARP.inter_p, 20);
+        assert_eq!(MAX_QP_SHARP.intra, 19);
         assert!(plan.vbv_bits >= 4_000_000, "4K VBV floor, got {}", plan.vbv_bits);
     }
 
@@ -342,8 +342,8 @@ mod tests {
         let held = RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, false);
         let released = RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, true);
         assert_eq!(released.max_qp, Some(MAX_QP_RELAXED));
-        assert_eq!(released.max_qp.unwrap().inter_p, 38);
-        assert_eq!(released.max_qp.unwrap().intra, 36);
+        assert_eq!(released.max_qp.unwrap().inter_p, 36);
+        assert_eq!(released.max_qp.unwrap().intra, 34);
         assert_eq!(released.max_bps, released.average_bps);
         assert!(
             released.vbv_bits < 1_000_000 && released.vbv_bits < held.vbv_bits,

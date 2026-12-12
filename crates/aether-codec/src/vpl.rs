@@ -490,6 +490,20 @@ fn is_annexb_keyframe(data: &[u8], codec: VideoCodec) -> bool {
     false
 }
 
+/// Distinguishes discrete dual-engine Intel Arc A/B-series dGPUs (Alchemist DG2 / Battlemage BMG)
+/// from single-pipe integrated Intel UHD / Iris Xe / Core Ultra iGPUs.
+fn is_intel_arc_discrete(device_id: u32, gpu_name: &str) -> bool {
+    if matches!(device_id, 0x5690..=0x56FF | 0xE200..=0xE2FF) {
+        return true;
+    }
+    let lower = gpu_name.to_ascii_lowercase();
+    lower.contains("arc(tm) a")
+        || lower.contains("arc a")
+        || lower.contains("arc(tm) b")
+        || lower.contains("arc b")
+        || lower.contains("arc pro")
+}
+
 /// Pure-Rust Intel oneVPL / MediaSDK hardware encoder (`libmfx64-gen.dll` / `libmfxhw64.dll`)
 /// running directly on the capture `ID3D11Device` in GPU VRAM.
 pub struct VplEncoder {
@@ -517,6 +531,10 @@ pub struct VplEncoder {
     cached_headers: Vec<u8>,
     bitstream_buf: Vec<u8>,
     frame_order: u64,
+    epoch: Instant,
+    last_pts_90k: u64,
+    is_arc_dgpu: bool,
+    micro_dirty: bool,
     pending_force_idr: bool,
     qp_cap_released: bool,
     sharpness_boost: bool,
@@ -558,6 +576,7 @@ impl VplEncoder {
         codec: VideoCodec,
     ) -> Result<Self, String> {
         let (device_id, dxgi_idx, gpu_name) = inspect_intel_d3d11_device(device)?;
+        let is_arc_dgpu = is_intel_arc_discrete(device_id, &gpu_name);
         let lib = VplLibrary::load_for_device(Some(device_id))?;
 
         unsafe {
@@ -628,7 +647,7 @@ impl VplEncoder {
             let is_high_res = (width as u64) * (height as u64) > 1920 * 1200;
             for &(lp, tu, ext_tier) in combos {
                 let mut co1 = Self::build_co1();
-                let mut co2 = Self::build_co2(false, false, is_high_res);
+                let mut co2 = Self::build_co2(false, false, is_high_res, is_arc_dgpu);
                 let mut co3 = Self::build_co3(is_high_res, ext_tier >= 4);
                 let mut ext_ptrs =
                     Self::collect_ext_ptrs(codec, ext_tier, &mut co1, &mut co2, &mut co3);
@@ -758,6 +777,10 @@ impl VplEncoder {
                 cached_headers,
                 bitstream_buf: vec![0u8; bs_cap],
                 frame_order: 0,
+                epoch: Instant::now(),
+                last_pts_90k: 0,
+                is_arc_dgpu,
+                micro_dirty: false,
                 pending_force_idr: true,
                 qp_cap_released: false,
                 sharpness_boost: false,
@@ -795,6 +818,16 @@ impl VplEncoder {
         // Store settle-frame hint without calling `MFXVideoENCODE_Reset` (which previously fired
         // `sts=-14` 350ms after motion stopped and locked ABR for the rest of the session).
         self.sharpness_boost = active;
+    }
+
+    pub fn set_micro_dirty(&mut self, active: bool) {
+        self.micro_dirty = active;
+    }
+
+    /// True on single-pipe integrated Intel GPUs (UHD / Iris Xe / N-series), false on discrete
+    /// dual-engine Intel Arc A/B-series dGPUs.
+    pub fn is_single_pipe_igpu(&self) -> bool {
+        !self.is_arc_dgpu
     }
 
     pub fn reconfigure_rate(&mut self, bitrate_kbps: u32, fps: u32) -> Result<(), String> {
@@ -865,7 +898,8 @@ impl VplEncoder {
             let is_high_res = (self.width as u64) * (self.height as u64) > 1920 * 1200;
             let init_fps = self.base_params.u.mfx.FrameInfo.FrameRateExtN.clamp(15, 120);
             let mut co1 = Self::build_co1();
-            let mut co2 = Self::build_co2(self.qp_cap_released, false, is_high_res);
+            let mut co2 =
+                Self::build_co2(self.qp_cap_released, false, is_high_res, self.is_arc_dgpu);
             let mut co3 = Self::build_co3(is_high_res, self.ext_tier >= 4);
             let mut ext_ptrs =
                 Self::collect_ext_ptrs(self.codec, self.ext_tier, &mut co1, &mut co2, &mut co3);
@@ -1035,7 +1069,12 @@ impl VplEncoder {
         out
     }
 
-    fn build_co2(qp_cap_released: bool, sharpness_boost: bool, is_high_res: bool) -> mfxExtCodingOption2 {
+    fn build_co2(
+        qp_cap_released: bool,
+        sharpness_boost: bool,
+        is_high_res: bool,
+        is_arc_dgpu: bool,
+    ) -> mfxExtCodingOption2 {
         let mut co2 = mfxExtCodingOption2::default();
         co2.LookAheadDepth = 0;
         // Explicitly disable Trellis (`MFX_TRELLIS_OFF = 0x01`, NOT `0 = driver default ON`),
@@ -1049,21 +1088,22 @@ impl VplEncoder {
         co2.BRefType = MFX_CODINGOPTION_OFF;
         co2.AdaptiveI = MFX_CODINGOPTION_OFF;
         co2.AdaptiveB = MFX_CODINGOPTION_OFF;
-        // Keep high-res (>1920x1200) uncongested MaxQP at 32/34 so single-pipe Intel UHD VDENC
-        // never triggers 40-71 ms multi-pass PAK re-encode stalls during 2K/4K window dragging,
-        // while `sharpness_boost` snaps paused text to 20/21 within 135 ms.
+        // Discrete Intel Arc A/B dGPUs and <=1080p streams use crisp 26/28 MaxQP; single-pipe
+        // Intel UHD/Iris Xe iGPUs at >1920x1200 use 28/30 (avoiding blurry 32/34 text while
+        // staying pure single-pass PAK without re-encode stalls). `MinQPI=19 / MinQPP=21` stops
+        // static VBR from spending near-lossless QP 16 bits on background dither.
         let (max_qp_i, max_qp_p) = if sharpness_boost && !qp_cap_released {
-            (20u8, 21u8)
+            (19u8, 20u8)
         } else if qp_cap_released {
-            (36u8, 38u8)
-        } else if is_high_res {
-            (32u8, 34u8)
-        } else {
+            (35u8, 36u8)
+        } else if is_high_res && !is_arc_dgpu {
             (28u8, 30u8)
+        } else {
+            (26u8, 28u8)
         };
-        co2.MinQPI = 16;
+        co2.MinQPI = 19;
         co2.MaxQPI = max_qp_i;
-        co2.MinQPP = 16;
+        co2.MinQPP = 21;
         co2.MaxQPP = max_qp_p;
         co2
     }
@@ -1261,7 +1301,10 @@ impl VplEncoder {
         let mut surf = mfxFrameSurface1::default();
         surf.Info = self.base_params.u.mfx.FrameInfo;
         surf.Data.MemId = mid;
-        surf.Data.TimeStamp = self.frame_order.saturating_mul(1_500);
+        let raw_pts_90k = ((self.epoch.elapsed().as_micros() * 90) / 1_000) as u64;
+        let pts_90k = raw_pts_90k.max(self.last_pts_90k.saturating_add(1));
+        self.last_pts_90k = pts_90k;
+        surf.Data.TimeStamp = pts_90k;
         surf.Data.FrameOrder = self.frame_order as u32;
 
         let mut ctrl = mfxEncodeCtrl::default();

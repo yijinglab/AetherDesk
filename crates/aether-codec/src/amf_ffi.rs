@@ -255,7 +255,9 @@ pub struct AMFDataVtbl {
     pub Convert: unsafe extern "system" fn(*mut AMFData, AMF_MEMORY_TYPE) -> AMF_RESULT, // 15
     pub _pad_16_18: [*const c_void; 3],                                           // 16..=18
     pub SetPts: unsafe extern "system" fn(*mut AMFData, i64),                     // 19
-    pub _pad_20_22: [*const c_void; 3],                                           // 20..=22
+    pub GetPts: unsafe extern "system" fn(*mut AMFData) -> i64,                   // 20
+    pub SetDuration: unsafe extern "system" fn(*mut AMFData, i64),                // 21
+    pub GetDuration: unsafe extern "system" fn(*mut AMFData) -> i64,              // 22
 }
 
 #[repr(C)]

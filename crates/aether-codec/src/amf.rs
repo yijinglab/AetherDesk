@@ -204,6 +204,9 @@ pub struct AmfEncoder {
     idr_boost: u32,
     qp_cap_released: bool,
     sharpness_boost: bool,
+    micro_dirty: bool,
+    epoch: Instant,
+    last_pts_100ns: i64,
     applied_bitrate_bps: u64,
     applied_rc_fps: u32,
     last_rate_update: Instant,
@@ -321,6 +324,9 @@ impl AmfEncoder {
                 idr_boost: 3,
                 qp_cap_released: false,
                 sharpness_boost: false,
+                micro_dirty: false,
+                epoch: Instant::now(),
+                last_pts_100ns: 0,
                 applied_bitrate_bps: 0,
                 applied_rc_fps: 0,
                 last_rate_update: Instant::now(),
@@ -412,8 +418,8 @@ impl AmfEncoder {
         };
         let static_vbv_ref_bps = bitrate_bps.max(static_vbv_floor).min(max_peak_bps);
         let vbv_bits = self.compute_vbv_bits(static_vbv_ref_bps, enc_fps);
-        let init_max_qp_i: i64 = 29;
-        let init_max_qp_p: i64 = 31;
+        let init_max_qp_i: i64 = 25;
+        let init_max_qp_p: i64 = 27;
         self.applied_bitrate_bps = bitrate_bps;
         self.applied_rc_fps = enc_fps;
         self.last_rate_update = Instant::now();
@@ -524,17 +530,31 @@ impl AmfEncoder {
                 set_prop(self.encoder, "HevcNominalRange", AMFVariantStruct::from_i64(0));
                 set_prop(self.encoder, "HevcOutColorProfile", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "HevcMinQP_I", AMFVariantStruct::from_i64(18));
-                set_prop(self.encoder, "HevcMinQP_P", AMFVariantStruct::from_i64(18));
+                set_prop(self.encoder, "HevcMinQP_P", AMFVariantStruct::from_i64(20));
                 set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(init_max_qp_i));
                 set_prop(self.encoder, "HevcMaxQP_P", AMFVariantStruct::from_i64(init_max_qp_p));
-                // Disable quarter-pel ME at >=2560x1440 across AMD VCN / Ryzen UMA GPUs (keeping
-                // half-pel ME enabled) so 2K/4K dragging stays <10 ms/frame without VCN stalls.
+                let _ = try_set_prop(
+                    self.encoder,
+                    "HevcCbQpOffset",
+                    AMFVariantStruct::from_i64(-2),
+                );
+                let _ = try_set_prop(
+                    self.encoder,
+                    "HevcCrQpOffset",
+                    AMFVariantStruct::from_i64(-2),
+                );
+                // Keep quarter-pel ME enabled up to 2560x1600 on modern RDNA/Vega GPUs for sharper
+                // sub-pixel text motion; disable at 4K (or >=1440p on Polaris) so VCN stays <9 ms.
                 let _ = try_set_prop(
                     self.encoder,
                     "HevcMotionHalfPixel",
                     AMFVariantStruct::from_bool(true),
                 );
-                let enable_qpel = self.width < 2560 && self.height < 1440;
+                let enable_qpel = if self.is_polaris {
+                    self.width < 2560 && self.height < 1440
+                } else {
+                    self.width <= 2560 && self.height <= 1600
+                };
                 let _ = try_set_prop(
                     self.encoder,
                     "HevcQuarterPixel",
@@ -620,14 +640,28 @@ impl AmfEncoder {
                 let _ =
                     try_set_prop(self.encoder, "EnableVBAQ", AMFVariantStruct::from_bool(false));
                 set_prop(self.encoder, "DeBlockingFilter", AMFVariantStruct::from_bool(true));
-                set_prop(self.encoder, "MinQP", AMFVariantStruct::from_i64(18));
+                set_prop(self.encoder, "MinQP", AMFVariantStruct::from_i64(20));
                 set_prop(self.encoder, "MaxQP", AMFVariantStruct::from_i64(init_max_qp_p));
+                let _ = try_set_prop(
+                    self.encoder,
+                    "CbQpDelta",
+                    AMFVariantStruct::from_i64(-2),
+                );
+                let _ = try_set_prop(
+                    self.encoder,
+                    "CrQpDelta",
+                    AMFVariantStruct::from_i64(-2),
+                );
                 let _ = try_set_prop(
                     self.encoder,
                     "HalfPixel",
                     AMFVariantStruct::from_bool(true),
                 );
-                let enable_qpel = self.width < 2560 && self.height < 1440;
+                let enable_qpel = if self.is_polaris {
+                    self.width < 2560 && self.height < 1440
+                } else {
+                    self.width <= 2560 && self.height <= 1600
+                };
                 let _ = try_set_prop(
                     self.encoder,
                     "QuarterPixel",
@@ -663,27 +697,37 @@ impl AmfEncoder {
     }
 
     fn apply_qp_caps(&mut self) {
-        let (max_qp_i, max_qp_p) = if self.sharpness_boost && !self.qp_cap_released {
-            (20i64, 21i64)
+        let ((max_qp_i, max_qp_p), min_qp_p) = if self.sharpness_boost && !self.qp_cap_released {
+            ((19i64, 20i64), 18i64)
         } else if self.qp_cap_released {
-            // Relax QP up to 38/40 under severe bandwidth caps so 4K native-res keyframes shrink
-            // to ~60-90 KB instead of blowing up to 350+ KB and triggering Relay head-drops.
-            (38i64, 40i64)
+            // Relax QP up to 35/36 under confirmed network congestion so 4K frames obey the
+            // backed-off pipe without severe macroblock blur.
+            ((35i64, 36i64), 20i64)
         } else if self.idr_boost <= 1 {
             // Tier-5 Public Relay (`idr_boost == 1`): keep 4K IDR bursts compact while preserving
-            // crisp 1px text on P-frames at MaxQP 31.
-            (32i64, 31i64)
+            // crisp 1px text on P-frames at MaxQP 29.
+            ((29i64, 29i64), if self.micro_dirty { 24 } else { 20 })
         } else {
-            (29i64, 31i64)
+            ((25i64, 27i64), if self.micro_dirty { 24 } else { 20 })
         };
         let _lock = AmfD3d11Lock::acquire(self.multithread.as_ref());
         unsafe {
             match self.codec {
                 VideoCodec::Hevc => {
+                    let _ = try_set_prop(
+                        self.encoder,
+                        "HevcMinQP_P",
+                        AMFVariantStruct::from_i64(min_qp_p),
+                    );
                     set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(max_qp_i));
                     set_prop(self.encoder, "HevcMaxQP_P", AMFVariantStruct::from_i64(max_qp_p));
                 }
                 VideoCodec::H264 => {
+                    let _ = try_set_prop(
+                        self.encoder,
+                        "MinQP",
+                        AMFVariantStruct::from_i64(min_qp_p),
+                    );
                     set_prop(self.encoder, "MaxQP", AMFVariantStruct::from_i64(max_qp_p));
                 }
             }
@@ -707,6 +751,17 @@ impl AmfEncoder {
             return;
         }
         self.sharpness_boost = active;
+        self.apply_qp_caps();
+    }
+
+    pub fn set_micro_dirty(&mut self, active: bool) {
+        if self.micro_dirty == active {
+            return;
+        }
+        if self.pending_hw_estimate > 0 {
+            return;
+        }
+        self.micro_dirty = active;
         self.apply_qp_caps();
     }
 
@@ -887,6 +942,17 @@ impl AmfEncoder {
                     return Err(format!("AMF CreateSurfaceFromDX11Native failed: {rc}"));
                 }
 
+                // Stamp real 100 ns monotonic wall-clock PTS + duration so AMD VCN/VCE VBR rate
+                // control sees true frame spacing (e.g. 500 ms cursor blink vs 16.6 ms 60 FPS drag)
+                // instead of assuming every frame arrived at 60 FPS and dumping 30x excess bits!
+                let raw_pts = (self.epoch.elapsed().as_nanos() / 100) as i64;
+                let pts_100ns = raw_pts.max(self.last_pts_100ns.saturating_add(1));
+                self.last_pts_100ns = pts_100ns;
+                let dur_100ns = 10_000_000i64 / i64::from(self.applied_rc_fps.max(15));
+                let data_ptr = surface as *mut AMFData;
+                ((*(*data_ptr).pVtbl).SetPts)(data_ptr, pts_100ns);
+                ((*(*data_ptr).pVtbl).SetDuration)(data_ptr, dur_100ns);
+
                 if tag_idr {
                     match self.codec {
                         VideoCodec::Hevc => {
@@ -927,6 +993,11 @@ impl AmfEncoder {
 
             // 2. Submit directly to AMF hardware; ONLY drain/wait when VCE/VCN itself signals
             //    `AMF_INPUT_FULL` (preserving every drained P-frame inside `self.ready_queue`).
+            let submit_gap = if self.frames_submitted == 0 {
+                Duration::from_secs(1)
+            } else {
+                self.last_submit_at.elapsed()
+            };
             let t0 = Instant::now();
             let submit_budget = Duration::from_millis(if self.width >= 3200 { 45 } else { 20 });
             let submit_deadline = t0 + submit_budget;
@@ -965,19 +1036,23 @@ impl AmfEncoder {
                 let _ = ((*(*surface).pVtbl).Release)(surface);
             }
 
-            // 3. 2-deep async VCN hardware pipeline harvest:
+            // 3. Adaptive 2-deep async VCN hardware pipeline harvest:
             //    - Opening frame / forced IDR harvests synchronously up to 38 ms for instant display.
             //    - Once 2 frames are in flight (`pending_hw_estimate >= 2`), wait up to 24 ms so VCN
             //      queue depth never exceeds 2 frames (zero latency accumulation).
-            //    - On steady-state 4K P-frames with 1 frame in flight, wait 3 ms: fast RDNA3/4 GPUs
-            //      return immediately, while RX 480/580/Vega/APUs return `Ok(None)` so `enc_handle`
-            //      overlaps frame N+1 into VCN's ME front-end while CABAC finishes frame N (driving
-            //      GPU Video Encode utilization from <50% up to 85-95%+!).
+            //    - On lone / low-cadence frames (`submit_gap >= 24 ms`, e.g. cursor blink, typing,
+            //      single click), harvest immediately via `QueryTimeout = 1` event (~5-9 ms) so the
+            //      frame never sits stranded until the 30 ms presenter poll (`编 39.3 ms`).
+            //    - On continuous 60 FPS motion (`submit_gap < 24 ms`) with 1 frame in flight, wait
+            //      3-5 ms so fast RDNA3/4 GPUs return immediately while Polaris/Vega/Ryzen APUs
+            //      overlap frame N+1 into VCN's ME front-end while CABAC finishes frame N.
             if self.ready_queue.is_empty() {
                 let harvest_budget = if self.frames_emitted == 0 || tag_idr {
                     Duration::from_millis(38)
                 } else if self.pending_hw_estimate >= 2 {
                     Duration::from_millis(if self.width >= 3200 { 24 } else { 12 })
+                } else if submit_gap >= Duration::from_millis(24) {
+                    Duration::from_millis(if self.width >= 3200 { 22 } else { 14 })
                 } else if self.width >= 3200 {
                     Duration::from_millis(3)
                 } else if self.width >= 2560 {

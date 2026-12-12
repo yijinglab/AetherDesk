@@ -316,12 +316,16 @@ pub struct NvencEncoder {
     profile: NvencProfile,
     /// QP ceiling lifted because the link is congested (see [`Self::set_qp_cap_released`]).
     qp_cap_released: bool,
-    /// Temporary tight QP ceiling (20/21) for stop-motion text sharpening settle P-frames.
+    /// Temporary tight QP ceiling (19/20) for stop-motion text sharpening settle P-frames.
     sharpness_boost: bool,
+    /// Active when <1.2% of desktop pixels changed (e.g. cursor blink / clock tick).
+    micro_dirty: bool,
     /// Latched when the driver rejects live VBV buffer resize so subsequent `reconfigure_rate`
     /// calls skip redundant double `nvEncReconfigureEncoder` driver round-trips under D3D11 lock.
     vbv_locked: bool,
     frame_idx: u32,
+    epoch: std::time::Instant,
+    last_pts_100ns: u64,
 }
 
 // SAFETY: Every D3D11 and NVENC access is synchronized via `ID3D11Multithread` (`SetMultithreadProtected(1)`
@@ -579,8 +583,11 @@ impl NvencEncoder {
             profile,
             qp_cap_released: false,
             sharpness_boost: false,
+            micro_dirty: false,
             vbv_locked: false,
             frame_idx: 0,
+            epoch: std::time::Instant::now(),
+            last_pts_100ns: 0,
         })
     }
 
@@ -736,6 +743,10 @@ impl NvencEncoder {
         self.sharpness_boost = active;
     }
 
+    pub fn set_micro_dirty(&mut self, active: bool) {
+        self.micro_dirty = active;
+    }
+
     /// Short label of the active quality profile for the HUD.
     pub fn profile_label(&self) -> &'static str {
         match (self.yuv444, self.profile, self.preset_tag) {
@@ -767,8 +778,12 @@ impl NvencEncoder {
         }
 
         let rc = &self.encode_config.rc_params;
-        // Compare bitfields AND explicit max_qp values so 30/32 <-> 35/35 <-> 24/25 always reconfigures.
+        // Compare bitfields AND explicit min/max_qp values so QP transitions always reconfigure.
         let bitfields_match = rc_bitfields(rc.bitfields, &plan) == rc.bitfields;
+        let min_qp_match = match plan.min_qp {
+            Some(q) => rc.min_qp.qp_inter_p == q.inter_p && rc.min_qp.qp_intra == q.intra,
+            None => true,
+        };
         let max_qp_match = match plan.max_qp {
             Some(q) => rc.max_qp.qp_inter_p == q.inter_p && rc.max_qp.qp_intra == q.intra,
             None => true,
@@ -779,6 +794,7 @@ impl NvencEncoder {
             && rc.max_bit_rate == plan.max_bps
             && vbv_match
             && bitfields_match
+            && min_qp_match
             && max_qp_match
             && self.init_params.frame_rate_num == rc_fps
         {
@@ -1047,6 +1063,10 @@ impl NvencEncoder {
         } else {
             0
         };
+        let raw_pts = (self.epoch.elapsed().as_nanos() / 100) as u64;
+        let pts_100ns = raw_pts.max(self.last_pts_100ns.saturating_add(1));
+        self.last_pts_100ns = pts_100ns;
+        let dur_100ns = 10_000_000 / u64::from(self.init_params.frame_rate_num.max(15));
         let mut pic = NvEncPicParams {
             version: NV_ENC_PIC_PARAMS_VER,
             input_width: self.width,
@@ -1054,8 +1074,8 @@ impl NvencEncoder {
             input_pitch: 0,
             encode_pic_flags,
             frame_idx,
-            input_time_stamp: u64::from(frame_idx),
-            input_duration: 1,
+            input_time_stamp: pts_100ns,
+            input_duration: dur_100ns,
             input_buffer: map.mapped_resource,
             output_bitstream: self.session.bitstream_buf,
             buffer_fmt: map.mapped_buffer_fmt,

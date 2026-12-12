@@ -18,14 +18,14 @@ use std::{
 use windows::{
     core::{Interface, HRESULT},
     Win32::{
-        Foundation::{BOOL, LUID},
+        Foundation::{BOOL, LUID, RECT},
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
             Direct3D11::{
                 D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
                 ID3D11Resource, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
-                D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+                D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
+                D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
                 D3D11_MAP_WRITE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
                 D3D11_USAGE_STAGING,
@@ -39,7 +39,7 @@ use windows::{
                 CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
                 IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
                 DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND,
-                DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+                DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
                 DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
                 DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
                 DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
@@ -423,6 +423,12 @@ pub struct DxgiCapturer {
     ring_cursor: usize,
     ring_dims: (u32, u32),
     ring_format: DXGI_FORMAT,
+    canvas_tex: Option<Arc<ID3D11Texture2D>>,
+    canvas_dims: (u32, u32),
+    canvas_format: DXGI_FORMAT,
+    canvas_valid: bool,
+    dirty_rects_buf: Vec<RECT>,
+    move_rects_buf: Vec<DXGI_OUTDUPL_MOVE_RECT>,
     gdi_fallback: GdiFallbackResources,
     staging_cache: Arc<Mutex<Option<ID3D11Texture2D>>>,
     has_captured_initial: bool,
@@ -540,6 +546,9 @@ impl DxgiCapturer {
                                 self.bound_name = new_bound_name;
                                 self.bound_missing_since = None;
                                 self.has_captured_initial = false;
+                                self.canvas_tex = None;
+                                self.canvas_dims = (0, 0);
+                                self.canvas_valid = false;
                                 self.consecutive_reacquires = 0;
                                 self.gdi_fallback.last_digest = None;
                                 self.gdi_fallback.active_logged = false;
@@ -579,6 +588,9 @@ impl DxgiCapturer {
                                 self.height = h;
                                 self.desktop_rect = rect;
                                 self.has_captured_initial = false;
+                                self.canvas_tex = None;
+                                self.canvas_dims = (0, 0);
+                                self.canvas_valid = false;
                                 self.needs_static_refresh = true;
                                 self.force_hcursor_refresh = true;
                                 self.gdi_fallback.last_digest = None;
@@ -632,6 +644,12 @@ impl DxgiCapturer {
             ring_cursor: 0,
             ring_dims: (0, 0),
             ring_format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            canvas_tex: None,
+            canvas_dims: (0, 0),
+            canvas_format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            canvas_valid: false,
+            dirty_rects_buf: Vec::with_capacity(64),
+            move_rects_buf: Vec::with_capacity(16),
             gdi_fallback: GdiFallbackResources::new(now),
             staging_cache: Arc::new(Mutex::new(None)),
             has_captured_initial: false,
@@ -972,6 +990,11 @@ impl DxgiCapturer {
             self.gpu_ring = Default::default();
             self.ring_cursor = 0;
             self.ring_dims = (0, 0);
+        }
+        if geometry_changed || desktop_switched || self.canvas_dims != (w, h) {
+            self.canvas_tex = None;
+            self.canvas_dims = (0, 0);
+            self.canvas_valid = false;
         }
         self.width = w;
         self.height = h;
@@ -1489,6 +1512,7 @@ impl DxgiCapturer {
                     gpu_texture: Some(gpu_handle),
                     captured_at,
                     timestamp_us,
+                    dirty_area_permille: 1000,
                 };
             }
         }
@@ -1501,6 +1525,7 @@ impl DxgiCapturer {
             gpu_texture: None,
             captured_at,
             timestamp_us,
+            dirty_area_permille: 1000,
         }
     }
 
@@ -1514,6 +1539,10 @@ impl DxgiCapturer {
         self.ring_cursor = 0;
         self.ring_dims = (0, 0);
         self.ring_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        self.canvas_tex = None;
+        self.canvas_dims = (0, 0);
+        self.canvas_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        self.canvas_valid = false;
         self.gdi_fallback.reset_device_resources();
         self.staging_cache = Arc::new(Mutex::new(None));
         self.has_captured_initial = false;
@@ -1827,16 +1856,27 @@ impl DxgiCapturer {
             // previously disabled `allow_initial_static` forever if `ACCESS_LOST` fired within 80 ms!).
             let allow_static_refresh = (!self.has_captured_initial || self.needs_static_refresh)
                 && self.dupl_opened_at.elapsed() >= Duration::from_millis(20);
-            let frame = if frame_info.LastPresentTime != 0
+            let damage_plan = if frame_info.LastPresentTime != 0
                 || frame_info.AccumulatedFrames > 0
                 || allow_static_refresh
             {
+                self.extract_frame_damage(&dupl, &frame_info, allow_static_refresh)
+            } else {
+                None
+            };
+            let frame = if let Some((dirty_area_permille, use_partial_dirty_copy)) = damage_plan {
                 if let Some(res) = resource_opt {
                     match res
                         .cast::<ID3D11Texture2D>()
                         .map_err(anyhow::Error::from)
                         .and_then(|src_tex| {
-                            self.capture_desktop_texture(&src_tex, captured_at, timestamp_us)
+                            self.capture_desktop_texture(
+                                &src_tex,
+                                captured_at,
+                                timestamp_us,
+                                dirty_area_permille,
+                                use_partial_dirty_copy,
+                            )
                         }) {
                         Ok(captured) => {
                             self.has_captured_initial = true;
@@ -1969,26 +2009,184 @@ impl DxgiCapturer {
         self.create_ring_texture(src_desc)
     }
 
+    /// Inspects `DXGI_OUTDUPL_FRAME_INFO` metadata (`GetFrameMoveRects` + `GetFrameDirtyRects`)
+    /// to skip zero-pixel DWM composition wakes (`0 kbps`) and isolate micro-dirty updates
+    /// (blinking terminal cursor, clock ticks, single keystrokes) so unchanged swapchain regions
+    /// never leak 1-LSB backbuffer dither into AMD AMF, Intel oneVPL, or NVIDIA NVENC.
+    unsafe fn extract_frame_damage(
+        &mut self,
+        dupl: &IDXGIOutputDuplication,
+        frame_info: &DXGI_OUTDUPL_FRAME_INFO,
+        allow_static_refresh: bool,
+    ) -> Option<(u16, bool)> {
+        if allow_static_refresh || !self.has_captured_initial {
+            return Some((1000, false));
+        }
+        let meta_bytes = frame_info.TotalMetadataBufferSize as usize;
+        if meta_bytes == 0 {
+            return None;
+        }
+
+        let move_elem = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+        let max_moves = (meta_bytes / move_elem).max(1);
+        if self.move_rects_buf.len() < max_moves {
+            self.move_rects_buf
+                .resize(max_moves, DXGI_OUTDUPL_MOVE_RECT::default());
+        }
+        let mut move_req = 0u32;
+        let move_ok = dupl
+            .GetFrameMoveRects(
+                (self.move_rects_buf.len() * move_elem) as u32,
+                self.move_rects_buf.as_mut_ptr(),
+                &mut move_req,
+            )
+            .is_ok();
+        let move_count = if move_ok {
+            (move_req as usize / move_elem).min(self.move_rects_buf.len())
+        } else {
+            0
+        };
+
+        let dirty_elem = std::mem::size_of::<RECT>();
+        let max_dirty = (meta_bytes / dirty_elem).max(1);
+        if self.dirty_rects_buf.len() < max_dirty {
+            self.dirty_rects_buf.resize(max_dirty, RECT::default());
+        }
+        let mut dirty_req = 0u32;
+        let dirty_ok = dupl
+            .GetFrameDirtyRects(
+                (self.dirty_rects_buf.len() * dirty_elem) as u32,
+                self.dirty_rects_buf.as_mut_ptr(),
+                &mut dirty_req,
+            )
+            .is_ok();
+        let dirty_count = if dirty_ok {
+            (dirty_req as usize / dirty_elem).min(self.dirty_rects_buf.len())
+        } else {
+            0
+        };
+
+        if !move_ok || !dirty_ok {
+            return Some((1000, false));
+        }
+        if move_count == 0 && dirty_count == 0 {
+            return None;
+        }
+
+        let w = self.width.max(1) as i64;
+        let h = self.height.max(1) as i64;
+        let total_px = (w * h).max(1) as u64;
+        let mut changed_px: u64 = 0;
+
+        for mv in &self.move_rects_buf[..move_count] {
+            let r = mv.DestinationRect;
+            let l = i64::from(r.left).clamp(0, w);
+            let t = i64::from(r.top).clamp(0, h);
+            let rr = i64::from(r.right).clamp(l, w);
+            let bb = i64::from(r.bottom).clamp(t, h);
+            changed_px = changed_px.saturating_add(((rr - l) * (bb - t)) as u64);
+        }
+        for r in &self.dirty_rects_buf[..dirty_count] {
+            let l = i64::from(r.left).clamp(0, w);
+            let t = i64::from(r.top).clamp(0, h);
+            let rr = i64::from(r.right).clamp(l, w);
+            let bb = i64::from(r.bottom).clamp(t, h);
+            changed_px = changed_px.saturating_add(((rr - l) * (bb - t)) as u64);
+        }
+        if changed_px == 0 {
+            return None;
+        }
+        let clamped_px = changed_px.min(total_px);
+        let permille = ((clamped_px.saturating_mul(1000) + total_px - 1) / total_px)
+            .clamp(1, 1000) as u16;
+        // Truncate `dirty_rects_buf` to the live count so `capture_desktop_texture` can iterate it directly.
+        self.dirty_rects_buf.truncate(dirty_count);
+        let use_partial = move_count == 0 && dirty_count > 0 && dirty_count <= 48 && permille <= 250;
+        Some((permille, use_partial))
+    }
+
     unsafe fn capture_desktop_texture(
         &mut self,
         src_tex: &ID3D11Texture2D,
         captured_at: Instant,
         timestamp_us: u64,
+        dirty_area_permille: u16,
+        use_partial_dirty_copy: bool,
     ) -> anyhow::Result<CapturedDesktopFrame> {
         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
         src_tex.GetDesc(&mut src_desc);
         self.width = src_desc.Width;
         self.height = src_desc.Height;
 
+        if self.canvas_dims != (src_desc.Width, src_desc.Height)
+            || self.canvas_format != src_desc.Format
+        {
+            self.canvas_tex = None;
+            self.canvas_dims = (src_desc.Width, src_desc.Height);
+            self.canvas_format = src_desc.Format;
+            self.canvas_valid = false;
+        }
+
         if let Some(ring_tex) = self.ensure_gpu_ring_slot(&src_desc) {
+            if use_partial_dirty_copy && self.canvas_tex.is_none() {
+                self.canvas_tex = self.create_ring_texture(&src_desc);
+                self.canvas_valid = false;
+            }
             {
                 let _lock = D3d11LockGuard::acquire(&self.device);
                 let dst_res: ID3D11Resource = ring_tex.as_ref().cast()?;
                 let src_res: ID3D11Resource = src_tex.cast()?;
-                // Do NOT call `self.context.Flush()` here: downstream `VideoProcessorBlt` or staging
-                // `CopyResource` executes on the exact same `ID3D11DeviceContext` in strict FIFO
-                // order, and per-frame capture flushes stall Intel iGPU command submission queues.
-                self.context.CopyResource(&dst_res, &src_res);
+                if use_partial_dirty_copy {
+                    if let Some(ref canvas) = self.canvas_tex {
+                        let canvas_res: ID3D11Resource = canvas.as_ref().cast()?;
+                        if !self.canvas_valid {
+                            self.context.CopyResource(&canvas_res, &src_res);
+                            self.canvas_valid = true;
+                        } else {
+                            let max_w = src_desc.Width;
+                            let max_h = src_desc.Height;
+                            for r in &self.dirty_rects_buf {
+                                // Align box edges to even 2px boundaries so 4:2:0 UV chroma pairs
+                                // never straddle a stale/fresh texel boundary during GPU CSC.
+                                let left = ((r.left.max(0) as u32) & !1).min(max_w);
+                                let top = ((r.top.max(0) as u32) & !1).min(max_h);
+                                let right = (((r.right.max(0) as u32).saturating_add(1)) & !1)
+                                    .min(max_w);
+                                let bottom = (((r.bottom.max(0) as u32).saturating_add(1)) & !1)
+                                    .min(max_h);
+                                if right > left && bottom > top {
+                                    let src_box = D3D11_BOX {
+                                        left,
+                                        top,
+                                        front: 0,
+                                        right,
+                                        bottom,
+                                        back: 1,
+                                    };
+                                    self.context.CopySubresourceRegion(
+                                        &canvas_res,
+                                        0,
+                                        left,
+                                        top,
+                                        0,
+                                        &src_res,
+                                        0,
+                                        Some(&src_box),
+                                    );
+                                }
+                            }
+                        }
+                        self.context.CopyResource(&dst_res, &canvas_res);
+                    } else {
+                        self.canvas_valid = false;
+                        self.context.CopyResource(&dst_res, &src_res);
+                    }
+                } else {
+                    // Full-motion drag/scroll path: single zero-overhead DMA copy without touching
+                    // `canvas_tex` (avoids doubling 4K VRAM bandwidth on integrated GPUs).
+                    self.canvas_valid = false;
+                    self.context.CopyResource(&dst_res, &src_res);
+                }
             }
             let gpu_handle = GpuDesktopTexture {
                 device: self.device.clone(),
@@ -2006,6 +2204,7 @@ impl DxgiCapturer {
                 gpu_texture: Some(gpu_handle),
                 captured_at,
                 timestamp_us,
+                dirty_area_permille,
             });
         }
 
@@ -2031,6 +2230,7 @@ impl DxgiCapturer {
             gpu_texture: None,
             captured_at,
             timestamp_us,
+            dirty_area_permille,
         })
     }
 

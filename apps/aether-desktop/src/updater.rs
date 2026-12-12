@@ -901,7 +901,10 @@ pub fn apply_staged_binary_and_relaunch(
     crate::service_tray::shutdown_system_tray();
 
     let mut cmd = Command::new(&current_exe);
-    cmd.arg("--no-auto-elevate").arg("--after-update");
+    if is_process_elevated() {
+        cmd.arg("--no-auto-elevate");
+    }
+    cmd.arg("--after-update");
     cmd.spawn()
         .with_context(|| format!("failed to relaunch {}", current_exe.display()))?;
 

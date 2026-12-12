@@ -3037,16 +3037,13 @@ pub async fn serve_authenticated_peer(
                     }
                 };
                 // Single-pipe Intel UHD / Iris Xe PAK CABAC throughput stalls near 100 Mbps, whereas
-                // 36-40 Mbps finishes cleanly in <14 ms with visually lossless screen text across all
-                // resolutions. Keep this safety ceiling resolution-independent so 720p/1080p/2K/4K
-                // all receive the exact same optimal bitrate.
+                // 45 Mbps finishes cleanly in <13 ms with visually lossless screen text across all
+                // resolutions (discrete dual-engine Intel Arc A/B dGPUs are unrestricted up to 100M).
                 let effective_target_kbps = if state_snap.auto_bitrate
                     && !state_snap.yuv444
-                    && encoder.is_intel_vpl()
+                    && encoder.is_single_pipe_intel_igpu()
                 {
-                    let want_hevc_now = state_snap.hevc && !state_snap.force_openh264;
-                    let vpl_cap = if want_hevc_now { 36_000 } else { 40_000 };
-                    state_snap.decision.target_bitrate_kbps.min(vpl_cap)
+                    state_snap.decision.target_bitrate_kbps.min(45_000)
                 } else {
                     state_snap.decision.target_bitrate_kbps
                 };
@@ -3193,11 +3190,19 @@ pub async fn serve_authenticated_peer(
                 // Unified top-of-loop stall recovery: runs BEFORE BOTH `in_flight >= max_in_flight`
                 // AND `queued_bytes > queue_budget` so losing shards on 1..3 large 4K frames can
                 // NEVER deadlock the encoder at 0 FPS waiting for a frozen `highest_acked_seq`.
-                let stall_timeout = Duration::from_micros(u64::from(ack_rtt_us.max(4_000)) * 3)
-                    .clamp(Duration::from_millis(160), Duration::from_millis(260));
+                // Scale with RTT + NACK round-trip margin so 50-80ms WAN/XDP links never falsely
+                // trigger QP-cap release on a single tail-packet retransmit.
+                let stall_timeout =
+                    Duration::from_micros(u64::from(ack_rtt_us.max(6_000)) * 4 + 90_000)
+                        .clamp(Duration::from_millis(240), Duration::from_millis(480));
+                let sustained_backlog_thresh = Duration::from_micros(
+                    u64::from(ack_rtt_us.max(6_000)).saturating_mul(2) + 45_000,
+                )
+                .clamp(aether_media::SUSTAINED_BACKLOG, Duration::from_millis(240));
                 let sent_seq = frame_seq.saturating_sub(1);
                 let mut in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
                 if in_flight > 0 && state_snap.last_ack_at.elapsed() >= stall_timeout {
+                    let was_congested_before_stall = draining || state_snap.ack_queue_us > 25_000;
                     let pruned_seq = {
                         let mut times = sent_times_enc.lock();
                         let mut max_pruned = state_snap.highest_acked_seq;
@@ -3224,8 +3229,11 @@ pub async fn serve_authenticated_peer(
                         g.force_keyframe = true;
                         state_snap = *g;
                     }
-                    sender_backlog.store(true, Ordering::Relaxed);
-                    qp_cap_released_until = Some(Instant::now() + Duration::from_millis(1200));
+                    if was_congested_before_stall {
+                        sender_backlog.store(true, Ordering::Relaxed);
+                        qp_cap_released_until =
+                            Some(Instant::now() + Duration::from_millis(1000));
+                    }
                     backlog_since = None;
                     backlog_clear_since = None;
                     backlog_active = false;
@@ -3237,7 +3245,7 @@ pub async fn serve_authenticated_peer(
                         saturated_enc.store(true, Ordering::Relaxed);
                         backlog_clear_since = None;
                         let since = *backlog_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() >= aether_media::SUSTAINED_BACKLOG {
+                        if since.elapsed() >= sustained_backlog_thresh {
                             sender_backlog.store(true, Ordering::Relaxed);
                             qp_cap_released_until =
                                 Some(Instant::now() + Duration::from_millis(900));
@@ -3342,11 +3350,17 @@ pub async fn serve_authenticated_peer(
                     saturated_enc.store(true, Ordering::Relaxed);
                 }
                 if queued_bytes > queue_budget {
-                    // A burst that drains in a few ms (keyframe, scroll) only skips frames. Only a
-                    // backlog that *persists* is congestion: back ABR off and release the QP cap.
+                    // A burst in flight over a 50-80ms WAN/XDP RTT only skips/coalesces capture to
+                    // keep latency tight. Only escalate to ABR backoff & MaxQP release when the
+                    // backlog persists past the RTT-scaled threshold AND either the local pacer or
+                    // the receiver's one-way queue delay confirms real link saturation.
                     backlog_clear_since = None;
                     let since = *backlog_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= aether_media::SUSTAINED_BACKLOG {
+                    let pacer_saturated =
+                        (pacer_pending_bytes.load(Ordering::Acquire) as usize) > queue_budget;
+                    let path_queue_elevated =
+                        !udp_fp_ready_now || draining || state_snap.ack_queue_us > 22_000 || pacer_saturated;
+                    if path_queue_elevated && since.elapsed() >= sustained_backlog_thresh {
                         sender_backlog.store(true, Ordering::Relaxed);
                         qp_cap_released_until = Some(Instant::now() + Duration::from_millis(900));
                         if !backlog_active {
@@ -3469,6 +3483,7 @@ pub async fn serve_authenticated_peer(
                         }
                     } else {
                         shared_cfg.lock().force_keyframe = false;
+                        encoder.set_micro_dirty(false);
                         encoder.request_keyframe();
                         match encoder.reencode_last_frame()? {
                             Some(encoded_kf) => {
@@ -3512,6 +3527,7 @@ pub async fn serve_authenticated_peer(
                     // on a static desktop so 1-frame-buffered DXVA/QSV decoders flush frame #1 onto
                     // screen immediately without waiting for remote desktop motion!
                     pending_static_idr_companion = false;
+                    encoder.set_micro_dirty(false);
                     if let Ok(Some(companion)) = encoder.reencode_last_frame() {
                         frame_is_synthetic = true;
                         pre_encoded = Some(companion);
@@ -3531,6 +3547,7 @@ pub async fn serve_authenticated_peer(
                     // 4K IDR (eliminating 250ms IDR spikes & 60ms Relay pacing stalls), then idles at 0 fps.
                     had_motion_burst = false;
                     motion_burst_frames = 0;
+                    encoder.set_micro_dirty(false);
                     encoder.set_sharpness_boost(true);
                     let flush_res = encoder.reencode_last_frame();
                     encoder.set_sharpness_boost(false);
@@ -3606,9 +3623,6 @@ pub async fn serve_authenticated_peer(
                             }
                         } else if post_idle_resume && !low_rtt_direct && g.auto_bitrate {
                             g.wan_idle_resumed = true;
-                            if g.decision.target_bitrate_kbps > 22_000 {
-                                g.decision.target_bitrate_kbps = 22_000;
-                            }
                         }
                         let fk = g.force_keyframe;
                         g.force_keyframe = false;
@@ -3639,12 +3653,17 @@ pub async fn serve_authenticated_peer(
                     encoder.set_qp_cap_released(qp_cap_released);
                     let capped_bitrate_kbps = if state_snap.auto_bitrate
                         && !yuv444
-                        && encoder.is_intel_vpl()
+                        && encoder.is_single_pipe_intel_igpu()
                     {
                         bitrate_kbps.min(effective_target_kbps)
                     } else {
                         bitrate_kbps
                     };
+                    let is_micro_dirty = !force_kf
+                        && !frame_is_synthetic
+                        && desktop.dirty_area_permille > 0
+                        && desktop.dirty_area_permille <= 12;
+                    encoder.set_micro_dirty(is_micro_dirty);
                     encoder.set_fps(effective_fps);
                     encoder.update_abr(capped_bitrate_kbps, yuv444);
                     // Strictly lock native / user-selected `max_output` resolution across BOTH
