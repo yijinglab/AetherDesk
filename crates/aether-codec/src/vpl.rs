@@ -1405,11 +1405,14 @@ impl VplEncoder {
             && (src_desc.BindFlags & self.required_bind) == self.required_bind;
 
         if can_direct_zero_copy {
-            let direct_mid = self.alloc_state.set_external_direct(nv12_tex.clone());
-            let direct_res = {
+            {
                 let _lock = D3d11MtGuard::acquire(self.multithread.as_ref());
-                unsafe { self.submit_with_mid(direct_mid, tag_idr) }
-            };
+                unsafe {
+                    self.imm_context.Flush();
+                }
+            }
+            let direct_mid = self.alloc_state.set_external_direct(nv12_tex.clone());
+            let direct_res = unsafe { self.submit_with_mid(direct_mid, tag_idr) };
             self.alloc_state.clear_external_direct();
             match direct_res {
                 Ok(pkt) => {
