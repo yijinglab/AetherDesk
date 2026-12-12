@@ -280,6 +280,173 @@ pub fn is_display_cloned_with_other(device_name: &str, displays: &[DisplayEntry]
         .any(|other| display_origin(&other.device_name) == Some(my_origin))
 }
 
+/// Returns `true` if `device_name` overlaps any other attached display rectangle OR sits at
+/// desktop origin `(0, 0)` (which belongs strictly to Primary Screen 1).
+pub fn is_display_overlapping_any(device_name: &str, displays: &[DisplayEntry]) -> bool {
+    let Some((mx, my)) = display_origin(device_name) else {
+        return true;
+    };
+    let Some(me) = displays
+        .iter()
+        .find(|d| d.device_name.eq_ignore_ascii_case(device_name))
+    else {
+        return false;
+    };
+    let mw = me.width as i32;
+    let mh = me.height as i32;
+    for other in displays {
+        if !other.attached
+            || other.width == 0
+            || other.height == 0
+            || other.device_name.eq_ignore_ascii_case(device_name)
+        {
+            continue;
+        }
+        let Some((ox, oy)) = display_origin(&other.device_name) else {
+            continue;
+        };
+        if (mx, my) == (ox, oy) {
+            return true;
+        }
+        let ow = other.width as i32;
+        let oh = other.height as i32;
+        if mx < ox.saturating_add(ow)
+            && mx.saturating_add(mw) > ox
+            && my < oy.saturating_add(oh)
+            && my.saturating_add(mh) > oy
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Selects the newly created extended **second** `MttVDD` display from `live`, strictly never
+/// returning Screen 1 (or any 1-display transient state during PnP arrival).
+///
+/// Requires BOTH:
+/// - at least 2 attached active displays total (Screen 1 + Screen 2 coexisting), AND
+/// - at least `target_mtt_count` attached `MttVDD` displays.
+pub fn select_second_vdd_candidate(
+    live: &[DisplayEntry],
+    pre_mtt_names: &[String],
+    primary_device: Option<&str>,
+    target_mtt_count: u32,
+) -> Option<VddDisplayInfo> {
+    let attached: Vec<&DisplayEntry> = live
+        .iter()
+        .filter(|d| d.attached && d.width > 0 && d.height > 0)
+        .collect();
+    if attached.len() < 2 {
+        return None;
+    }
+    let mtt: Vec<&DisplayEntry> = attached
+        .iter()
+        .copied()
+        .filter(|d| d.owner == DisplayOwner::Mtt)
+        .collect();
+    if mtt.len() < target_mtt_count.max(1) as usize {
+        return None;
+    }
+
+    let is_pre_mtt = |name: &str| {
+        pre_mtt_names
+            .iter()
+            .any(|old| old.eq_ignore_ascii_case(name))
+    };
+    let is_known_primary = |name: &str| {
+        primary_device.is_some_and(|p| p.eq_ignore_ascii_case(name))
+    };
+
+    // Priority 1: Non-primary MttVDD display that was NOT present before and is NOT Screen 1.
+    if let Some(d) = mtt.iter().copied().find(|d| {
+        !d.is_primary && !is_pre_mtt(&d.device_name) && !is_known_primary(&d.device_name)
+    }) {
+        return Some(d.to_vdd_info());
+    }
+
+    // Priority 2: Non-primary MttVDD display that is NOT Screen 1 (handles PnP GDI rename when
+    // Screen 1 itself is an MttVDD display).
+    if let Some(d) = mtt
+        .iter()
+        .copied()
+        .rev()
+        .find(|d| !d.is_primary && !is_known_primary(&d.device_name))
+    {
+        return Some(d.to_vdd_info());
+    }
+
+    // Priority 3: If Windows CCD momentarily promoted the newly attached MttVDD to Primary while
+    // Screen 1 (Physical/UU/known MTT) is still attached, still select the new MttVDD so the caller
+    // can immediately restore Screen 1 back to Primary (0, 0) and move Screen 2 to Extend right.
+    let primary_still_present = primary_device.is_some_and(|p| {
+        attached
+            .iter()
+            .any(|d| d.device_name.eq_ignore_ascii_case(p))
+    });
+    if pre_mtt_names.is_empty() || primary_still_present {
+        if let Some(d) = mtt
+            .iter()
+            .copied()
+            .find(|d| !is_pre_mtt(&d.device_name) && !is_known_primary(&d.device_name))
+        {
+            return Some(d.to_vdd_info());
+        }
+    }
+
+    // Priority 4: Multiple MttVDD displays exist and none reports `is_primary` yet; pick the last
+    // non-first display so Screen 1 (index 0) is never chosen as Screen 2.
+    if mtt.len() >= 2 {
+        if let Some(d) = mtt
+            .iter()
+            .skip(1)
+            .copied()
+            .rev()
+            .find(|d| !is_known_primary(&d.device_name))
+        {
+            return Some(d.to_vdd_info());
+        }
+    }
+
+    None
+}
+
+/// Resolves Screen 1's surviving GDI device name from `live`, even if Windows PnP renumbered
+/// `\\.\DISPLAYn` after hot-plugging or unplugging Screen 2. Never returns `second_vdd_name`.
+pub fn find_surviving_primary_device(
+    live: &[DisplayEntry],
+    saved_primary_name: Option<&str>,
+    second_vdd_name: Option<&str>,
+) -> Option<String> {
+    let is_sec = |name: &str| {
+        second_vdd_name.is_some_and(|s| s.eq_ignore_ascii_case(name))
+    };
+    let attached: Vec<&DisplayEntry> = live
+        .iter()
+        .filter(|d| d.attached && d.width > 0 && d.height > 0 && !is_sec(&d.device_name))
+        .collect();
+    if let Some(saved) = saved_primary_name {
+        if let Some(d) = attached
+            .iter()
+            .copied()
+            .find(|d| d.device_name.eq_ignore_ascii_case(saved))
+        {
+            return Some(d.device_name.clone());
+        }
+    }
+    if let Some(d) = attached.iter().copied().find(|d| d.is_primary) {
+        return Some(d.device_name.clone());
+    }
+    if let Some(d) = attached
+        .iter()
+        .copied()
+        .find(|d| d.owner != DisplayOwner::Mtt)
+    {
+        return Some(d.device_name.clone());
+    }
+    attached.first().map(|d| d.device_name.clone())
+}
+
 /// Snapshot of active GDI + CCD display targets captured right BEFORE hot-plugging or unplugging
 /// an extended virtual display, guaranteeing Screen 1 is never detached or replaced by Windows PnP.
 #[derive(Debug, Clone, Default)]
@@ -425,20 +592,32 @@ mod win_ccd {
         }
     }
 
+    fn call_set_display_config_with_modes(
+        num_paths: u32,
+        paths_ptr: *const c_void,
+        num_modes: u32,
+        modes_ptr: *const c_void,
+        flags: u32,
+    ) -> i32 {
+        let rc = unsafe {
+            SetDisplayConfig(num_paths, paths_ptr, num_modes, modes_ptr, flags)
+        };
+        if rc == ERROR_ACCESS_DENIED_I32 {
+            if let Some(_imp) = ConsoleImpersonationGuard::try_impersonate() {
+                return unsafe {
+                    SetDisplayConfig(num_paths, paths_ptr, num_modes, modes_ptr, flags)
+                };
+            }
+        }
+        rc
+    }
+
     fn call_set_display_config(
         num_paths: u32,
         paths_ptr: *const c_void,
         flags: u32,
     ) -> i32 {
-        let rc = unsafe { SetDisplayConfig(num_paths, paths_ptr, 0, std::ptr::null(), flags) };
-        if rc == ERROR_ACCESS_DENIED_I32 {
-            if let Some(_imp) = ConsoleImpersonationGuard::try_impersonate() {
-                return unsafe {
-                    SetDisplayConfig(num_paths, paths_ptr, 0, std::ptr::null(), flags)
-                };
-            }
-        }
-        rc
+        call_set_display_config_with_modes(num_paths, paths_ptr, 0, std::ptr::null(), flags)
     }
 
     fn is_mtt_ccd_path(path: &DISPLAYCONFIG_PATH_INFO) -> bool {
@@ -571,6 +750,7 @@ mod win_ccd {
             return target_mtt_count > 0 && ensure_extend_topology();
         }
         paths.truncate(path_count as usize);
+        modes.truncate(mode_count as usize);
 
         let target_key = |p: &DISPLAYCONFIG_PATH_INFO| {
             (
@@ -580,12 +760,17 @@ mod win_ccd {
             )
         };
 
+        let need_mtt = target_mtt_count as usize;
         let mut desired: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
+        let mut desired_was_active: Vec<bool> = Vec::new();
         let mut all_already_active = true;
+        let mut mtt_added = 0usize;
 
-        // 1. Preserve every pre-existing non-MTT display target (Screen 1) in original order.
+        // 1. Preserve EVERY pre-existing display target from `snap` (Screen 1 — whether Physical,
+        //    third-party virtual like UU GameViewer, or pre-existing MttVDD Screen 1 when
+        //    `need_mtt > 0`) in original order with its exact mode indices intact!
         for &(ah, al, tid, was_mtt) in &snap.active_ccd_targets {
-            if was_mtt {
+            if was_mtt && mtt_added >= need_mtt {
                 continue;
             }
             let found = paths
@@ -602,11 +787,16 @@ mod win_ccd {
                         .find(|p| target_key(p) == (ah, al, tid))
                 });
             if let Some(p) = found {
-                if (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) == 0 {
+                let is_act = (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) != 0;
+                if !is_act {
                     all_already_active = false;
                 }
                 if !desired.iter().any(|d| target_key(d) == target_key(&p)) {
                     desired.push(p);
+                    desired_was_active.push(is_act);
+                    if was_mtt || is_mtt_ccd_path(&p) {
+                        mtt_added += 1;
+                    }
                 }
             }
         }
@@ -618,14 +808,20 @@ mod win_ccd {
                 && !desired.iter().any(|d| target_key(d) == target_key(p))
             {
                 desired.push(*p);
+                desired_was_active.push(true);
             }
         }
 
-        // 3. Attach `target_mtt_count` distinct MttVDD targets (preserving active ones first, then
-        //    available hot-plugged targets, then remaining MttVDD targets).
-        let need_mtt = target_mtt_count as usize;
-        let mut mtt_added = 0usize;
-        if need_mtt > 0 {
+        // 3. Attach remaining `target_mtt_count` distinct MttVDD targets (preserving active ones
+        //    first, then available hot-plugged targets, then remaining MttVDD targets).
+        let active_mtt_now = paths
+            .iter()
+            .filter(|p| (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) != 0 && is_mtt_ccd_path(p))
+            .count();
+        if active_mtt_now != need_mtt {
+            all_already_active = false;
+        }
+        if mtt_added < need_mtt {
             for pass in 0..3 {
                 for p in &paths {
                     if mtt_added >= need_mtt {
@@ -648,18 +844,11 @@ mod win_ccd {
                         all_already_active = false;
                     }
                     desired.push(*p);
+                    desired_was_active.push(is_act);
                     mtt_added += 1;
                 }
             }
             if mtt_added < need_mtt {
-                all_already_active = false;
-            }
-        } else {
-            // Unplugging down to 0 MttVDD screens: if any MttVDD path is still active, prune it.
-            if paths
-                .iter()
-                .any(|p| (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) != 0 && is_mtt_ccd_path(p))
-            {
                 all_already_active = false;
             }
         }
@@ -690,9 +879,14 @@ mod win_ccd {
             return true;
         }
 
-        // Assign distinct `sourceInfo.id` per source adapter so multi-head outputs extend instead of cloning.
+        // Assign distinct `sourceInfo.id` per source adapter so multi-head outputs extend instead of
+        // cloning. CRITICAL: preserve existing `modeInfoIdx` (resolution + refresh + (0,0) origin)
+        // on EVERY already-active Screen 1 path so Windows CCD NEVER resets Screen 1 to 1280x720 or
+        // swaps Primary onto Screen 2! Only newly activated / reassigned paths use INVALID modeIdx.
         let mut used_sources: Vec<((i32, u32), u32)> = Vec::with_capacity(desired.len());
-        for p in &mut desired {
+        let mut any_kept_mode = false;
+        let modes_len = modes.len() as u32;
+        for (idx, p) in desired.iter_mut().enumerate() {
             let akey = (
                 p.sourceInfo.adapterId.HighPart,
                 p.sourceInfo.adapterId.LowPart,
@@ -705,34 +899,70 @@ mod win_ccd {
                     .find(|&sid| !used_sources.contains(&(akey, sid)))
                     .unwrap_or(cur_sid)
             };
+            let sid_changed = chosen_sid != cur_sid;
             used_sources.push((akey, chosen_sid));
             p.sourceInfo.id = chosen_sid;
             p.flags |= DISPLAYCONFIG_PATH_ACTIVE_FLAG;
-            p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
-            p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+
+            let src_mode_idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx };
+            let tgt_mode_idx = unsafe { p.targetInfo.Anonymous.modeInfoIdx };
+            let keep_existing_mode = desired_was_active[idx]
+                && !sid_changed
+                && src_mode_idx < modes_len
+                && (tgt_mode_idx < modes_len
+                    || tgt_mode_idx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL);
+            if keep_existing_mode {
+                any_kept_mode = true;
+            } else {
+                p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+                p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+            }
         }
 
-        let rc = call_set_display_config(
-            desired.len() as u32,
-            desired.as_ptr() as *const c_void,
-            SDC_APPLY
-                | SDC_USE_SUPPLIED_DISPLAY_CONFIG
-                | SDC_ALLOW_CHANGES
-                | SDC_SAVE_TO_DATABASE,
-        );
+        let sdc_flags = SDC_APPLY
+            | SDC_USE_SUPPLIED_DISPLAY_CONFIG
+            | SDC_ALLOW_CHANGES
+            | SDC_SAVE_TO_DATABASE;
+        let rc = if any_kept_mode && !modes.is_empty() {
+            let r = call_set_display_config_with_modes(
+                desired.len() as u32,
+                desired.as_ptr() as *const c_void,
+                modes.len() as u32,
+                modes.as_ptr() as *const c_void,
+                sdc_flags,
+            );
+            if r != 0 {
+                tracing::debug!(
+                    "CCD mode-preserving SetDisplayConfig returned {r}; retrying with fresh CCD mode solve"
+                );
+                for p in &mut desired {
+                    p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+                    p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+                }
+                call_set_display_config(
+                    desired.len() as u32,
+                    desired.as_ptr() as *const c_void,
+                    sdc_flags,
+                )
+            } else {
+                0
+            }
+        } else {
+            call_set_display_config(
+                desired.len() as u32,
+                desired.as_ptr() as *const c_void,
+                sdc_flags,
+            )
+        };
         if rc == 0 {
             tracing::info!(
-                "enforced multi-screen preserved Extend topology via CCD SetDisplayConfig (active_paths={}, mtt_target={target_mtt_count})",
+                "enforced multi-screen preserved Extend topology via CCD SetDisplayConfig (active_paths={}, mtt_target={target_mtt_count}, preserved_modes={any_kept_mode})",
                 desired.len()
             );
             return true;
         }
-        tracing::debug!("CCD preserved-extend SetDisplayConfig returned {rc}; trying fallback");
-        if target_mtt_count > 0 && desired.len() >= 2 {
-            ensure_extend_topology()
-        } else {
-            false
-        }
+        tracing::debug!("CCD preserved-extend SetDisplayConfig returned {rc}");
+        false
     }
 
     pub fn activate_vdd_in_ccd(extend_with_existing: bool) -> bool {
@@ -761,6 +991,7 @@ mod win_ccd {
             return extend_with_existing && ensure_extend_topology();
         }
         paths.truncate(path_count as usize);
+        modes.truncate(mode_count as usize);
 
         let active_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
             .iter()
@@ -811,23 +1042,46 @@ mod win_ccd {
 
             vdd_path.sourceInfo.id = free_source_id;
             vdd_path.flags |= DISPLAYCONFIG_PATH_ACTIVE_FLAG;
+            vdd_path.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+            vdd_path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
             desired.push(vdd_path);
 
-            // Reset mode indices to INVALID on all supplied paths since mode_info_array is NULL
-            // and Windows CCD (`SDC_ALLOW_CHANGES`) computes valid desktop/target modes fresh.
-            for p in &mut desired {
-                p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
-                p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
-            }
-
-            let rc = call_set_display_config(
-                desired.len() as u32,
-                desired.as_ptr() as *const c_void,
-                SDC_APPLY
-                    | SDC_USE_SUPPLIED_DISPLAY_CONFIG
-                    | SDC_ALLOW_CHANGES
-                    | SDC_SAVE_TO_DATABASE,
-            );
+            let sdc_flags = SDC_APPLY
+                | SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                | SDC_ALLOW_CHANGES
+                | SDC_SAVE_TO_DATABASE;
+            let rc = if extend_with_existing && !modes.is_empty() {
+                let r = call_set_display_config_with_modes(
+                    desired.len() as u32,
+                    desired.as_ptr() as *const c_void,
+                    modes.len() as u32,
+                    modes.as_ptr() as *const c_void,
+                    sdc_flags,
+                );
+                if r != 0 {
+                    for p in &mut desired {
+                        p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+                        p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+                    }
+                    call_set_display_config(
+                        desired.len() as u32,
+                        desired.as_ptr() as *const c_void,
+                        sdc_flags,
+                    )
+                } else {
+                    0
+                }
+            } else {
+                for p in &mut desired {
+                    p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+                    p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+                }
+                call_set_display_config(
+                    desired.len() as u32,
+                    desired.as_ptr() as *const c_void,
+                    sdc_flags,
+                )
+            };
             if rc == 0 {
                 tracing::info!(
                     "activated unattached MttVDD target via CCD SetDisplayConfig (paths={})",
@@ -1139,6 +1393,156 @@ pub fn apply_display_mode(_device_name: &str, _mode: VddResolution) -> Result<()
     Err(VddError::UnsupportedPlatform)
 }
 
+/// Ensures `device_name` (Screen 1) still matches `expected_mode` and — when `must_be_primary`
+/// is true — still owns Primary `(0, 0)` origin. Strict no-op (zero Win32 calls, zero flicker)
+/// whenever Screen 1 is already intact; restores Screen 1 immediately if Windows CCD/PnP dropped
+/// it to `1280x720` or swapped Primary onto a newly hot-plugged virtual monitor.
+#[cfg(target_os = "windows")]
+pub fn restore_display_mode_and_primary(
+    device_name: &str,
+    expected_mode: VddResolution,
+    must_be_primary: bool,
+) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{
+        ChangeDisplaySettingsExW, EnumDisplaySettingsExW, CDS_NORESET, CDS_TYPE,
+        CDS_UPDATEREGISTRY, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
+        DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
+    };
+
+    const CDS_SET_PRIMARY_FLAG: CDS_TYPE = CDS_TYPE(0x0000_0010);
+
+    let live = list_displays();
+    let Some(entry) = live
+        .iter()
+        .find(|d| d.attached && d.device_name.eq_ignore_ascii_case(device_name))
+    else {
+        return false;
+    };
+    let origin = display_origin(device_name);
+    let mode_ok = entry.width == expected_mode.width
+        && entry.height == expected_mode.height
+        && (expected_mode.refresh_hz == 0 || entry.refresh_hz == expected_mode.refresh_hz);
+    let primary_ok = !must_be_primary || (entry.is_primary && origin == Some((0, 0)));
+    if mode_ok && primary_ok {
+        return true;
+    }
+
+    let target = snap_to_supported_mode(device_name, expected_mode).unwrap_or(expected_mode);
+    tracing::warn!(
+        "Screen 1 ({device_name}) altered by Windows/PnP (live={}x{}@{}Hz primary={} origin={origin:?}); restoring {} (primary={must_be_primary})",
+        entry.width,
+        entry.height,
+        entry.refresh_hz,
+        entry.is_primary,
+        target
+    );
+
+    if must_be_primary && (!entry.is_primary || origin != Some((0, 0))) {
+        // Stage moving any other display sitting at (0, 0) to the right of Screen 1 first, then
+        // re-anchor Screen 1 at (0, 0) with `CDS_SET_PRIMARY` + original resolution, then commit!
+        let mut next_x = target.width as i32;
+        for other in &live {
+            if !other.attached
+                || other.width == 0
+                || other.height == 0
+                || other.device_name.eq_ignore_ascii_case(device_name)
+            {
+                continue;
+            }
+            if display_origin(&other.device_name) == Some((0, 0)) || other.is_primary {
+                let owide: Vec<u16> = other
+                    .device_name
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let mut odm = DEVMODEW {
+                    dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                    ..Default::default()
+                };
+                let ok = unsafe {
+                    EnumDisplaySettingsExW(
+                        PCWSTR(owide.as_ptr()),
+                        ENUM_CURRENT_SETTINGS,
+                        &mut odm,
+                        ENUM_DISPLAY_SETTINGS_FLAGS(0),
+                    )
+                }
+                .as_bool();
+                if ok {
+                    odm.Anonymous1.Anonymous2.dmPosition.x = next_x;
+                    odm.Anonymous1.Anonymous2.dmPosition.y = 0;
+                    odm.dmFields = DM_POSITION;
+                    let _ = unsafe {
+                        ChangeDisplaySettingsExW(
+                            PCWSTR(owide.as_ptr()),
+                            Some(&odm),
+                            None,
+                            CDS_UPDATEREGISTRY | CDS_NORESET,
+                            None,
+                        )
+                    };
+                    next_x = next_x.saturating_add(other.width as i32);
+                }
+            }
+        }
+
+        let wide_name: Vec<u16> = device_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            EnumDisplaySettingsExW(
+                PCWSTR(wide_name.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm,
+                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+            )
+        }
+        .as_bool();
+        if ok {
+            dm.Anonymous1.Anonymous2.dmPosition.x = 0;
+            dm.Anonymous1.Anonymous2.dmPosition.y = 0;
+            dm.dmPelsWidth = target.width;
+            dm.dmPelsHeight = target.height;
+            dm.dmDisplayFrequency = target.refresh_hz;
+            dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+            let staged = unsafe {
+                ChangeDisplaySettingsExW(
+                    PCWSTR(wide_name.as_ptr()),
+                    Some(&dm),
+                    None,
+                    CDS_UPDATEREGISTRY | CDS_SET_PRIMARY_FLAG | CDS_NORESET,
+                    None,
+                )
+            };
+            if staged == DISP_CHANGE_SUCCESSFUL {
+                let committed = unsafe {
+                    ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None)
+                };
+                if committed == DISP_CHANGE_SUCCESSFUL {
+                    return true;
+                }
+            }
+        }
+    }
+
+    apply_display_mode(device_name, target).is_ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn restore_display_mode_and_primary(
+    _device_name: &str,
+    _expected_mode: VddResolution,
+    _must_be_primary: bool,
+) -> bool {
+    true
+}
+
 #[cfg(target_os = "windows")]
 fn utf16_cstr_to_string(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
@@ -1235,5 +1639,92 @@ mod tests {
         assert_eq!(pick_nearest_mode(&modes, m(1900, 1188, 60)), Some(m(1920, 1200, 60)));
         assert_eq!(pick_nearest_mode(&modes, m(3400, 1420, 60)), Some(m(3440, 1440, 60)));
         assert_eq!(pick_nearest_mode(&[], m(1920, 1080, 60)), None);
+    }
+
+    fn mk_entry(
+        name: &str,
+        owner: DisplayOwner,
+        is_primary: bool,
+        w: u32,
+        h: u32,
+    ) -> DisplayEntry {
+        DisplayEntry {
+            device_name: name.into(),
+            device_string: "Display".into(),
+            adapter_device_id: String::new(),
+            owner,
+            attached: true,
+            is_primary,
+            has_monitor: true,
+            width: w,
+            height: h,
+            refresh_hz: 60,
+        }
+    }
+
+    #[test]
+    fn select_second_vdd_never_picks_screen1_even_after_mtt_pnp_rename() {
+        // Case 1: Physical Screen 1 + new MttVDD Screen 2.
+        let live_phys = vec![
+            mk_entry(r"\\.\DISPLAY1", DisplayOwner::Physical, true, 1920, 1080),
+            mk_entry(r"\\.\DISPLAY2", DisplayOwner::Mtt, false, 1280, 720),
+        ];
+        let picked = select_second_vdd_candidate(&live_phys, &[], Some(r"\\.\DISPLAY1"), 1)
+            .expect("must select DISPLAY2");
+        assert_eq!(picked.device_name, r"\\.\DISPLAY2");
+        assert!(!picked.is_primary);
+
+        // Case 2: Screen 1 is MttVDD (DISPLAY51); PnP restart renamed displays to DISPLAY52
+        // (Primary Screen 1) and DISPLAY53 (Secondary Screen 2). Must pick DISPLAY53, NEVER DISPLAY52!
+        let live_renamed = vec![
+            mk_entry(r"\\.\DISPLAY52", DisplayOwner::Mtt, true, 1920, 1080),
+            mk_entry(r"\\.\DISPLAY53", DisplayOwner::Mtt, false, 1280, 720),
+        ];
+        let pre = vec![r"\\.\DISPLAY51".to_string()];
+        let picked2 = select_second_vdd_candidate(&live_renamed, &pre, Some(r"\\.\DISPLAY51"), 2)
+            .expect("must select non-primary DISPLAY53");
+        assert_eq!(picked2.device_name, r"\\.\DISPLAY53");
+        assert!(!picked2.is_primary);
+
+        // Case 3: Transient 1-display PnP state (only renamed Screen 1 present so far) must return None.
+        let live_transient = vec![mk_entry(
+            r"\\.\DISPLAY52",
+            DisplayOwner::Mtt,
+            true,
+            1280,
+            720,
+        )];
+        assert_eq!(
+            select_second_vdd_candidate(&live_transient, &pre, Some(r"\\.\DISPLAY51"), 2),
+            None
+        );
+
+        // Case 4: UU Remote Screen 1 + MttVDD Screen 2 that momentarily stole Primary.
+        let live_stolen = vec![
+            mk_entry(
+                r"\\.\DISPLAY35",
+                DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::GameViewer),
+                false,
+                2560,
+                1440,
+            ),
+            mk_entry(r"\\.\DISPLAY36", DisplayOwner::Mtt, true, 1280, 720),
+        ];
+        let picked4 = select_second_vdd_candidate(&live_stolen, &[], Some(r"\\.\DISPLAY35"), 1)
+            .expect("must identify DISPLAY36 even when CCD swapped primary");
+        assert_eq!(picked4.device_name, r"\\.\DISPLAY36");
+    }
+
+    #[test]
+    fn find_surviving_primary_excludes_second_vdd_and_handles_rename() {
+        let live = vec![
+            mk_entry(r"\\.\DISPLAY52", DisplayOwner::Mtt, true, 1280, 720),
+            mk_entry(r"\\.\DISPLAY53", DisplayOwner::Mtt, false, 3840, 2160),
+        ];
+        assert_eq!(
+            find_surviving_primary_device(&live, Some(r"\\.\DISPLAY51"), Some(r"\\.\DISPLAY53"))
+                .as_deref(),
+            Some(r"\\.\DISPLAY52")
+        );
     }
 }

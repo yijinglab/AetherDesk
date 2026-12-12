@@ -1438,7 +1438,18 @@ async fn handle_viewport_action(
         }
         ViewportAction::ToggleVirtualDisplay => {
             let enable = !topology.vdd_enabled.load(Ordering::Relaxed);
-            let (req_w, req_h) = *prefs.vdd_dims.lock();
+            let (mut req_w, mut req_h) = *prefs.vdd_dims.lock();
+            if enable && (req_w < 1920 || req_h < 1080) {
+                let (dw, dh) = desired_vdd_initial_dims(*resolution.lock(), None);
+                if dw >= 1920 && dh >= 1080 {
+                    req_w = dw;
+                    req_h = dh;
+                } else {
+                    req_w = 2560;
+                    req_h = 1440;
+                }
+                *prefs.vdd_dims.lock() = (req_w, req_h);
+            }
             if out
                 .send(ControlMessage::SetVirtualDisplayEnabled {
                     enabled: enable,
@@ -3833,7 +3844,11 @@ async fn run_viewer_streams(
                         topology
                             .active_is_owned_vdd
                             .store(active_is_owned_vdd, Ordering::Relaxed);
-                        if active_is_owned_vdd && active_width >= 640 && active_height >= 480 {
+                        if vdd_enabled
+                            && active_is_owned_vdd
+                            && active_width >= 1920
+                            && active_height >= 1080
+                        {
                             *runtime_prefs.vdd_dims.lock() = (active_width, active_height);
                         }
                         // Always bind `effective_host_dims` to the active screen's real dimensions

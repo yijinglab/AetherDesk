@@ -306,11 +306,11 @@ pub fn ensure_resolution(xml: &str, mode: VddResolution) -> Result<(String, bool
 /// resizes only snap between advertised modes (`ChangeDisplaySettingsExW`) and never need a
 /// driver reload. 16:9, 16:10, ultrawide and Surface 3:2 families.
 pub const STANDARD_RESOLUTION_POOL: &[(u32, u32)] = &[
-    (1280, 720),
-    (1600, 900),
     (1920, 1080),
     (2560, 1440),
     (3840, 2160),
+    (1600, 900),
+    (1280, 720),
     (1440, 900),
     (1920, 1200),
     (2560, 1600),
@@ -374,13 +374,18 @@ pub fn default_vdd_settings_xml(count: u32, gpu_name: &str, initial: VddResoluti
     </global>
     <resolutions>
         <resolution>
-            <width>1280</width>
-            <height>720</height>
+            <width>1920</width>
+            <height>1080</height>
             <refresh_rate>60</refresh_rate>
         </resolution>
         <resolution>
-            <width>1366</width>
-            <height>768</height>
+            <width>2560</width>
+            <height>1440</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>3840</width>
+            <height>2160</height>
             <refresh_rate>60</refresh_rate>
         </resolution>
         <resolution>
@@ -389,18 +394,18 @@ pub fn default_vdd_settings_xml(count: u32, gpu_name: &str, initial: VddResoluti
             <refresh_rate>60</refresh_rate>
         </resolution>
         <resolution>
-            <width>1920</width>
-            <height>1080</height>
+            <width>1366</width>
+            <height>768</height>
+            <refresh_rate>60</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>1280</width>
+            <height>720</height>
             <refresh_rate>60</refresh_rate>
         </resolution>
         <resolution>
             <width>1920</width>
             <height>1200</height>
-            <refresh_rate>60</refresh_rate>
-        </resolution>
-        <resolution>
-            <width>2560</width>
-            <height>1440</height>
             <refresh_rate>60</refresh_rate>
         </resolution>
         <resolution>
@@ -416,11 +421,6 @@ pub fn default_vdd_settings_xml(count: u32, gpu_name: &str, initial: VddResoluti
         <resolution>
             <width>3440</width>
             <height>1440</height>
-            <refresh_rate>60</refresh_rate>
-        </resolution>
-        <resolution>
-            <width>3840</width>
-            <height>2160</height>
             <refresh_rate>60</refresh_rate>
         </resolution>
     </resolutions>

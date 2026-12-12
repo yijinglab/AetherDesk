@@ -2103,26 +2103,31 @@ fn rasterize_scene(
         }
 
         let total_mons = state.monitor_count.max(1);
-        let seg_pad = sc(3, s);
-        let seg_gap = sc(3, s);
-        let seg_inner_h = btn_h.saturating_sub(seg_pad * 2).max(1);
-        let seg_inner_y = btn_y + seg_pad;
-        let dot_slot = sc(11, s);
+        let tab_gap = sc(8, s);
+        let dot_slot = sc(12, s);
         let mut mon_tabs: Vec<(u8, String, bool, bool, u32, u32, u32, u32)> = Vec::new();
-        let mut track_inner_w = 0u32;
+        let mut tabs_total_w = 0u32;
         for idx in 0..total_mons {
             let is_cur = state.active_monitor == idx;
             let is_vdd_tab = (state.active_is_vdd && is_cur)
                 || (state.vdd_enabled && state.known_vdd_monitor == Some(idx));
             let lbl = if is_vdd_tab {
                 let tag = if state.vdd_dims.0 >= 3800 {
-                    "4K"
+                    "4K".to_string()
                 } else if state.vdd_dims.0 >= 2500 {
-                    "2K"
+                    "2K".to_string()
+                } else if state.vdd_dims.0 >= 1900 {
+                    "1080P".to_string()
+                } else if state.vdd_dims.1 >= 480 {
+                    format!("{}P", state.vdd_dims.1)
                 } else {
-                    "1080P"
+                    "4K".to_string()
                 };
-                format!("虚拟屏 {tag}")
+                if idx > 0 {
+                    format!("屏幕 {} · {tag}", idx + 1)
+                } else {
+                    format!("虚拟屏 {tag}")
+                }
             } else {
                 format!("屏幕 {}", idx + 1)
             };
@@ -2133,92 +2138,88 @@ fn rasterize_scene(
                 TextWeight::Medium
             };
             let (tw, th) = measure_text(te, &lbl, f_sm, weight, false);
-            let pad_l = sc(9, s) + if is_cur { dot_slot } else { 0 };
-            let pad_r = if show_close_x { sc(4, s) } else { sc(10, s) };
-            let close_w = if show_close_x { sc(22, s) } else { 0 };
+            let pad_l = sc(11, s) + if is_cur { dot_slot } else { 0 };
+            let pad_r = if show_close_x { sc(4, s) } else { sc(12, s) };
+            let close_w = if show_close_x { sc(24, s) } else { 0 };
             let tab_w = pad_l + tw + pad_r + close_w;
-            let next_track_w = seg_pad * 2
-                + track_inner_w
-                + if mon_tabs.is_empty() { 0 } else { seg_gap }
-                + tab_w;
-            if lx + next_track_w > left_limit {
+            let next_w = tabs_total_w + if mon_tabs.is_empty() { 0 } else { tab_gap } + tab_w;
+            if lx + next_w > left_limit {
                 break;
             }
             if !mon_tabs.is_empty() {
-                track_inner_w += seg_gap;
+                tabs_total_w += tab_gap;
             }
-            track_inner_w += tab_w;
+            tabs_total_w += tab_w;
             mon_tabs.push((idx, lbl, is_cur, is_vdd_tab, tab_w, tw, th, close_w));
         }
 
         if !mon_tabs.is_empty() {
-            let track_w = seg_pad * 2 + track_inner_w;
-            blend_rounded_rect(buf, w, h, lx, btn_y, track_w, btn_h, btn_rad, TRACK_BG);
-            stroke_rounded_rect(buf, w, h, lx, btn_y, track_w, btn_h, btn_rad, HAIRLINE_SUBTLE);
-            let mut tx = lx + seg_pad;
-            let inner_rad = btn_rad.saturating_sub(2).max(5);
+            let mut tx = lx;
             for (idx, lbl, is_cur, is_vdd_tab, tab_w, tw, th, close_w) in mon_tabs {
                 let show_close_x = close_w > 0;
-                let tab_hov = rect_hovered(hover, tx, seg_inner_y, tab_w, seg_inner_h);
+                let tab_hov = rect_hovered(hover, tx, btn_y, tab_w, btn_h);
                 if is_cur {
-                    draw_micro_shadow(buf, w, h, tx, seg_inner_y, tab_w, seg_inner_h, inner_rad, s);
-                    blend_rounded_rect(
-                        buf,
-                        w,
-                        h,
-                        tx,
-                        seg_inner_y,
-                        tab_w,
-                        seg_inner_h,
-                        inner_rad,
-                        [255, 255, 255, 255],
-                    );
+                    // Distinct, unmistakable active screen pill (Indigo for Screen 1 / standard
+                    // displays, Violet for virtual Screen 2) with crisp white Semibold label +
+                    // luminous status dot so the active display stands out at a 0.1s glance!
+                    let active_bg = if is_vdd_tab {
+                        [124, 58, 237, 255] // Violet-600 #7C3AED
+                    } else {
+                        ACCENT_INDIGO // Indigo-600 #4F46E5
+                    };
+                    let active_border = if is_vdd_tab {
+                        [109, 40, 217, 235] // Violet-700
+                    } else {
+                        ACCENT_INDIGO_HOVER // Indigo-700
+                    };
+                    draw_micro_shadow(buf, w, h, tx, btn_y, tab_w, btn_h, btn_rad, s);
+                    blend_rounded_rect(buf, w, h, tx, btn_y, tab_w, btn_h, btn_rad, active_bg);
                     stroke_rounded_rect(
                         buf,
                         w,
                         h,
                         tx,
-                        seg_inner_y,
+                        btn_y,
                         tab_w,
-                        seg_inner_h,
-                        inner_rad,
-                        HAIRLINE_BORDER,
+                        btn_h,
+                        btn_rad,
+                        active_border,
                     );
-                    // Small refined accent dot indicating active display (replaces solid blue pill!)
-                    let dot_col = if is_vdd_tab {
-                        [124, 58, 237, 255] // Violet-600
+                    let dot_cx = (tx + sc(10, s)) as f32 + 2.4 * s;
+                    let dot_cy = btn_y as f32 + btn_h as f32 * 0.5;
+                    fill_circle_f(buf, w, h, dot_cx, dot_cy, 4.5 * s, [255, 255, 255, 62]);
+                    fill_circle_f(buf, w, h, dot_cx, dot_cy, 2.6 * s, [255, 255, 255, 250]);
+                } else {
+                    let inactive_bg = if tab_hov {
+                        [226, 232, 240, 255] // Slate-200 hover
                     } else {
-                        ACCENT_INDIGO
+                        [241, 245, 249, 248] // Slate-100 recessed pill
                     };
-                    fill_circle_f(
-                        buf,
-                        w,
-                        h,
-                        (tx + sc(9, s)) as f32 + 2.2 * s,
-                        seg_inner_y as f32 + seg_inner_h as f32 * 0.5,
-                        2.6 * s,
-                        dot_col,
-                    );
-                } else if tab_hov {
-                    blend_rounded_rect(
+                    let inactive_border = if tab_hov {
+                        [79, 70, 229, 96]
+                    } else {
+                        [15, 23, 42, 34]
+                    };
+                    blend_rounded_rect(buf, w, h, tx, btn_y, tab_w, btn_h, btn_rad, inactive_bg);
+                    stroke_rounded_rect(
                         buf,
                         w,
                         h,
                         tx,
-                        seg_inner_y,
+                        btn_y,
                         tab_w,
-                        seg_inner_h,
-                        inner_rad,
-                        [255, 255, 255, 145],
+                        btn_h,
+                        btn_rad,
+                        inactive_border,
                     );
                 }
-                let text_x = tx + sc(9, s) + if is_cur { dot_slot } else { 0 };
+                let text_x = tx + sc(11, s) + if is_cur { dot_slot } else { 0 };
                 let (tab_fg, tab_wt) = if is_cur {
-                    (TEXT_PRIMARY, TextWeight::Semibold)
+                    ([255, 255, 255, 255], TextWeight::Semibold)
                 } else if tab_hov {
                     (TEXT_PRIMARY, TextWeight::Medium)
                 } else {
-                    (TEXT_MUTED, TextWeight::Medium)
+                    (TEXT_SECONDARY, TextWeight::Medium)
                 };
                 draw_label(
                     buf,
@@ -2226,7 +2227,7 @@ fn rasterize_scene(
                     w,
                     h,
                     text_x,
-                    seg_inner_y + (seg_inner_h.saturating_sub(th)) / 2,
+                    btn_y + (btn_h.saturating_sub(th)) / 2,
                     tw + sc(2, s),
                     &lbl,
                     f_sm,
@@ -2244,30 +2245,40 @@ fn rasterize_scene(
                 });
                 if show_close_x {
                     let cx_box = tx + select_w;
-                    let close_hov = rect_hovered(hover, cx_box, seg_inner_y, close_w, seg_inner_h);
+                    let close_hov = rect_hovered(hover, cx_box, btn_y, close_w, btn_h);
                     if close_hov {
-                        let pad_y = sc(3, s);
+                        let pad_y = sc(4, s);
                         blend_rounded_rect(
                             buf,
                             w,
                             h,
                             cx_box,
-                            seg_inner_y + pad_y,
-                            close_w.saturating_sub(sc(2, s)),
-                            seg_inner_h.saturating_sub(pad_y * 2),
-                            sc(5, s),
-                            [254, 226, 226, 235],
+                            btn_y + pad_y,
+                            close_w.saturating_sub(sc(3, s)),
+                            btn_h.saturating_sub(pad_y * 2),
+                            sc(6, s),
+                            if is_cur {
+                                [239, 68, 68, 240]
+                            } else {
+                                [254, 226, 226, 245]
+                            },
                         );
                     }
                     draw_icon_close_x(
                         buf,
                         w,
                         h,
-                        cx_box as f32 + close_w as f32 * 0.45,
-                        seg_inner_y as f32 + seg_inner_h as f32 * 0.5,
+                        cx_box as f32 + close_w as f32 * 0.44,
+                        btn_y as f32 + btn_h as f32 * 0.5,
                         s,
                         if close_hov {
-                            [220, 38, 38, 255]
+                            if is_cur {
+                                [255, 255, 255, 255]
+                            } else {
+                                [220, 38, 38, 255]
+                            }
+                        } else if is_cur {
+                            [238, 242, 255, 225]
                         } else {
                             TEXT_MUTED
                         },
@@ -2280,9 +2291,9 @@ fn rasterize_scene(
                         action: OverlayClick::RemoveVdd,
                     });
                 }
-                tx += tab_w + seg_gap;
+                tx += tab_w + tab_gap;
             }
-            lx += track_w + sc(6, s);
+            lx = tx;
         }
 
         if !state.vdd_enabled {
@@ -2780,7 +2791,7 @@ fn draw_segmented_control(
                 sw,
                 inner_h,
                 inner_rad,
-                [255, 255, 255, 255],
+                ACCENT_INDIGO_SOFT,
             );
             stroke_rounded_rect(
                 buf,
@@ -2791,7 +2802,7 @@ fn draw_segmented_control(
                 sw,
                 inner_h,
                 inner_rad,
-                HAIRLINE_BORDER,
+                [79, 70, 229, 115],
             );
         } else if hovered {
             blend_rounded_rect(
@@ -2803,11 +2814,11 @@ fn draw_segmented_control(
                 sw,
                 inner_h,
                 inner_rad,
-                [255, 255, 255, 138],
+                [255, 255, 255, 168],
             );
         }
         let (fg, wt) = if item.active {
-            (TEXT_PRIMARY, TextWeight::Semibold)
+            (ACCENT_INDIGO_HOVER, TextWeight::Semibold)
         } else if !item.enabled {
             (TEXT_DISABLED, TextWeight::Regular)
         } else if hovered {
@@ -3580,7 +3591,11 @@ fn draw_control_popover(
                 let is_vdd_tab = (state.active_is_vdd && is_cur)
                     || (state.vdd_enabled && state.known_vdd_monitor == Some(idx));
                 if is_vdd_tab {
-                    "虚拟屏".to_string()
+                    if idx > 0 {
+                        format!("屏幕 {} · 虚拟", idx + 1)
+                    } else {
+                        "虚拟屏".to_string()
+                    }
                 } else {
                     format!("屏幕 {}", idx + 1)
                 }

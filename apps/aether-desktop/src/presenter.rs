@@ -2394,7 +2394,30 @@ pub async fn serve_authenticated_peer(
                                     last_cursor_pos = None;
                                     last_shape_hash = [0u8; 32];
                                     capturer.request_cursor_shape_refresh();
-                                    let (w, h) = capturer.dimensions();
+                                    let (mut w, mut h) = capturer.dimensions();
+                                    // If DXGI opened before WDDM flushed Screen 2's new mode
+                                    // (e.g. transiently reporting 1280x720), re-open once after a
+                                    // short settle so the capture surface matches Screen 2's real size.
+                                    if (w != vdd_info.width || h != vdd_info.height)
+                                        && vdd_info.width >= 640
+                                        && vdd_info.height >= 480
+                                    {
+                                        std::thread::sleep(Duration::from_millis(200));
+                                        if capturer.switch_device(&vdd_info.device_name).is_ok() {
+                                            slot_producer.clear();
+                                            let idx2 = capturer.monitor_index();
+                                            mon_cap.store(idx2, Ordering::Relaxed);
+                                            let rect2 = capturer.desktop_rect();
+                                            last_published_rect = rect2;
+                                            *rect_cap.lock() = Some(rect2);
+                                            aether_input::warp_cursor_to_rect_center(rect2);
+                                            capturer.notify_cursor_warped();
+                                            let mut g = cfg_cap.lock();
+                                            g.capture_epoch = g.capture_epoch.wrapping_add(1);
+                                            g.force_keyframe = true;
+                                            (w, h) = capturer.dimensions();
+                                        }
+                                    }
                                     let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
                                         text: format!(
                                             "已新建虚拟第二屏 ({w}x{h} @ {auto_dpi}% DPI)，屏幕 1 已保留"
@@ -2489,15 +2512,17 @@ pub async fn serve_authenticated_peer(
             }
             if let Some(mode) = req_vdd_mode {
                 let cur_dims = capturer.dimensions();
-                // Resize ONLY the extended second virtual screen (or headless owned MttVDD):
-                // never mutate a physical monitor or UU Remote's `DISPLAY35`.
+                // Resize STRICTLY the extended second virtual screen (never Screen 1, even if
+                // Screen 1 is a borrowed/adopted MttVDD, physical monitor, or UU Remote display!).
+                // Only true 0-monitor headless sessions (`HostDisplayPlan::CreateMtt`) allow
+                // resizing their single headless primary virtual display.
                 let target_vdd_dev = session_display.as_ref().and_then(|s| {
                     s.second_vdd_device_name()
                         .map(str::to_string)
                         .or_else(|| {
-                            let cur_dev = capturer.device_name()?;
-                            s.is_device_owned_vdd(Some(cur_dev))
-                                .then(|| cur_dev.to_string())
+                            s.is_headless_single_vdd()
+                                .then(|| s.owned_vdd_device_name().map(str::to_string))
+                                .flatten()
                         })
                 });
                 let viewing_target_vdd = match (target_vdd_dev.as_deref(), capturer.device_name()) {
@@ -2505,11 +2530,20 @@ pub async fn serve_authenticated_peer(
                     _ => false,
                 };
                 if let Some(target_dev) = target_vdd_dev {
-                    if last_applied_vdd_mode != Some(mode)
-                        && (!viewing_target_vdd
-                            || cur_dims.0 != mode.width
-                            || cur_dims.1 != mode.height)
-                    {
+                    // Check the target device's ACTUAL live mode (never trust a stale cache if
+                    // Windows defaulted Screen 2 to 1280x720 earlier!).
+                    let live_target_dims = aether_vdd::display::current_mode(&target_dev)
+                        .map(|(w, h, _)| (w, h));
+                    let needs_apply = match live_target_dims {
+                        Some((lw, lh)) => lw != mode.width || lh != mode.height,
+                        None => {
+                            last_applied_vdd_mode != Some(mode)
+                                && (!viewing_target_vdd
+                                    || cur_dims.0 != mode.width
+                                    || cur_dims.1 != mode.height)
+                        }
+                    };
+                    if needs_apply {
                         let res = session_display
                             .as_ref()
                             .map(|sess| sess.set_mode_on_device(Some(&target_dev), mode));
@@ -2531,28 +2565,49 @@ pub async fn serve_authenticated_peer(
                                             sess.set_dpi_on_device(Some(&dev_name), auto_dpi);
                                     }
                                     if viewing_target_vdd {
-                                        std::thread::sleep(Duration::from_millis(220));
-                                        if let Err(err) = capturer.switch_device(&dev_name) {
-                                            tracing::warn!(
-                                                "reopen DXGI after VDD resize failed: {err:#}"
-                                            );
-                                        } else {
-                                            slot_producer.clear();
-                                            let target_idx = capturer.monitor_index();
-                                            mon_cap.store(target_idx, Ordering::Relaxed);
-                                            let rect = capturer.desktop_rect();
-                                            last_published_rect = rect;
-                                            *rect_cap.lock() = Some(rect);
-                                            aether_input::warp_cursor_to_rect_center(rect);
-                                            capturer.notify_cursor_warped();
-                                            {
-                                                let mut g = cfg_cap.lock();
-                                                g.capture_epoch = g.capture_epoch.wrapping_add(1);
-                                                g.force_keyframe = true;
+                                        for retry in 0..4 {
+                                            std::thread::sleep(Duration::from_millis(if retry == 0 {
+                                                200
+                                            } else {
+                                                140
+                                            }));
+                                            match capturer.switch_device(&dev_name) {
+                                                Ok(()) => {
+                                                    let (cw, ch) = capturer.dimensions();
+                                                    if cw == applied_mode.width
+                                                        && ch == applied_mode.height
+                                                        || retry == 3
+                                                    {
+                                                        slot_producer.clear();
+                                                        let target_idx = capturer.monitor_index();
+                                                        mon_cap.store(target_idx, Ordering::Relaxed);
+                                                        let rect = capturer.desktop_rect();
+                                                        last_published_rect = rect;
+                                                        *rect_cap.lock() = Some(rect);
+                                                        aether_input::warp_cursor_to_rect_center(
+                                                            rect,
+                                                        );
+                                                        capturer.notify_cursor_warped();
+                                                        {
+                                                            let mut g = cfg_cap.lock();
+                                                            g.capture_epoch =
+                                                                g.capture_epoch.wrapping_add(1);
+                                                            g.force_keyframe = true;
+                                                        }
+                                                        last_cursor_pos = None;
+                                                        last_shape_hash = [0u8; 32];
+                                                        capturer.request_cursor_shape_refresh();
+                                                        break;
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    if retry == 3 {
+                                                        tracing::warn!(
+                                                            "reopen DXGI after VDD resize failed: {err:#}"
+                                                        );
+                                                    }
+                                                }
                                             }
-                                            last_cursor_pos = None;
-                                            last_shape_hash = [0u8; 32];
-                                            capturer.request_cursor_shape_refresh();
                                         }
                                     }
                                     publish_topology(&capturer, &session_display);
@@ -2583,14 +2638,16 @@ pub async fn serve_authenticated_peer(
                     s.second_vdd_device_name()
                         .map(str::to_string)
                         .or_else(|| {
-                            let cur_dev = capturer.device_name()?;
-                            s.is_device_owned_vdd(Some(cur_dev))
-                                .then(|| cur_dev.to_string())
+                            s.is_headless_single_vdd()
+                                .then(|| s.owned_vdd_device_name().map(str::to_string))
+                                .flatten()
                         })
                 });
                 if let Some(target_dev) = target_vdd_dev {
                     let target_pct = if dpi_req == 0 {
-                        let host_w = capturer.dimensions().0;
+                        let host_w = aether_vdd::display::current_mode(&target_dev)
+                            .map(|(w, _, _)| w)
+                            .unwrap_or_else(|| capturer.dimensions().0);
                         let client_w = if viewer_max_w < 65_535 { viewer_max_w } else { host_w };
                         aether_vdd::dpi::compute_auto_dpi_percent(host_w, client_w)
                     } else {
@@ -2635,7 +2692,7 @@ pub async fn serve_authenticated_peer(
                         let (w, h) = capturer.dimensions();
                         let is_vdd = session_display
                             .as_ref()
-                            .is_some_and(|s| s.is_device_owned_vdd(capturer.device_name()));
+                            .is_some_and(|s| s.is_device_second_vdd(capturer.device_name()));
                         let tag = if is_vdd { " [VDD]" } else { "" };
                         let text = format!("Monitor {}/{total}{tag} ({w}x{h})", target + 1);
                         let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice { text });

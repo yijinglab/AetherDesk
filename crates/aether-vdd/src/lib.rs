@@ -151,6 +151,12 @@ pub struct SessionDisplay {
     /// physical/UU hosts, `1` when Screen 1 itself is an `MttVDD` display) so deleting Screen 2
     /// restores the exact pre-existing Screen 1 count!
     base_mtt_count: u32,
+    /// Exact Screen 1 resolution & refresh captured immediately BEFORE creating Screen 2 so any
+    /// Windows CCD/PnP drift (e.g. dropping Screen 1 to `1280x720`) is immediately restored.
+    saved_primary_mode: Option<VddResolution>,
+    saved_primary_was_primary: bool,
+    /// Pre-creation topology snapshot (containing ONLY Screen 1, never Screen 2) used on teardown.
+    saved_primary_snap: Option<display::PreTopologySnapshot>,
     owned: bool,
     keep_resident: bool,
 }
@@ -226,25 +232,58 @@ impl SessionDisplay {
                     || host::has_active_non_mtt_display(&display::list_displays())))
     }
 
+    /// Returns `true` ONLY when this session created a single headless primary `MttVDD` display
+    /// (`HostDisplayPlan::CreateMtt`) and has NOT added a second extended virtual screen.
+    pub fn is_headless_single_vdd(&self) -> bool {
+        matches!(self.plan, HostDisplayPlan::CreateMtt)
+            && self.owned
+            && self.owned_vdd_device.is_some()
+            && self.second_vdd_device.is_none()
+    }
+
     fn resolve_modifiable_device<'a>(&'a self, preferred: Option<&'a str>) -> Result<&'a str, VddError> {
-        if let Some(q) = preferred {
-            if self.is_device_owned_vdd(Some(q)) {
-                return Ok(q);
-            }
-        }
+        // Hard isolation: whenever the extended second virtual screen exists, ALL virtual-screen
+        // mode/DPI commands target ONLY `second_vdd_device` — NEVER Screen 1 (even if Screen 1 is
+        // itself an MttVDD display or the caller passed Screen 1's device name).
         if let Some(ref sec) = self.second_vdd_device {
             return Ok(sec.as_str());
         }
-        match (&self.owned_vdd_device, self.owned) {
-            (Some(name), true) => Ok(name.as_str()),
-            _ => Err(VddError::ReadOnlyDisplay(
-                self.device_name.clone().unwrap_or_default(),
-            )),
+        if self.is_headless_single_vdd() {
+            if let Some(q) = preferred {
+                if self.is_device_owned_vdd(Some(q)) {
+                    return Ok(q);
+                }
+            }
+            if let Some(ref name) = self.owned_vdd_device {
+                return Ok(name.as_str());
+            }
+        }
+        Err(VddError::ReadOnlyDisplay(
+            self.device_name.clone().unwrap_or_default(),
+        ))
+    }
+
+    fn restore_saved_primary_if_needed(&self, exclude_second: Option<&str>) {
+        let Some(orig_mode) = self.saved_primary_mode else {
+            return;
+        };
+        let live = display::list_displays();
+        if let Some(pri_dev) = display::find_surviving_primary_device(
+            &live,
+            self.primary_borrowed_device.as_deref(),
+            exclude_second,
+        ) {
+            let _ = display::restore_display_mode_and_primary(
+                &pri_dev,
+                orig_mode,
+                self.saved_primary_was_primary,
+            );
         }
     }
 
     /// Snaps `requested` to the nearest advertised mode on the target AetherDesk-owned virtual
-    /// display (preferring the extended second virtual screen) and applies it without touching Screen 1.
+    /// display (strictly the extended second virtual screen when present) and applies it without
+    /// touching Screen 1.
     pub fn set_mode(&self, requested: VddResolution) -> Result<VddResolution, VddError> {
         self.set_mode_on_device(None, requested).map(|(_, m)| m)
     }
@@ -255,24 +294,81 @@ impl SessionDisplay {
         requested: VddResolution,
     ) -> Result<(String, VddResolution), VddError> {
         let dev = self.resolve_modifiable_device(target_device)?.to_string();
+        if self.second_vdd_device.is_some()
+            && self
+                .primary_borrowed_device
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(&dev))
+        {
+            return Err(VddError::ReadOnlyDisplay(dev));
+        }
         #[cfg(target_os = "linux")]
         if niri::is_niri_active() {
             niri::apply_output_mode(&dev, requested)?;
             return Ok((dev, requested));
         }
-        let mode = display::snap_to_supported_mode(&dev, requested).ok_or_else(|| {
-            VddError::DisplayModeFailed(format!("{dev} advertises no display modes"))
-        })?;
-        let snap = display::list_displays();
-        let extend_x = if self.is_device_second_vdd(Some(&dev))
-            && display::is_display_cloned_with_other(&dev, &snap)
-        {
-            Some(display::compute_rightmost_extend_x(&dev, &snap))
+        let mut last_err: Option<VddError> = None;
+        let mut applied_mode: Option<VddResolution> = None;
+        for attempt in 0..4 {
+            let Some(mode) = display::snap_to_supported_mode(&dev, requested) else {
+                last_err = Some(VddError::DisplayModeFailed(format!(
+                    "{dev} advertises no display modes"
+                )));
+                std::thread::sleep(Duration::from_millis(120));
+                continue;
+            };
+            let snap = display::list_displays();
+            let extend_x = if self.is_device_second_vdd(Some(&dev))
+                && (display::is_display_overlapping_any(&dev, &snap)
+                    || display::display_origin(&dev) == Some((0, 0)))
+            {
+                Some(display::compute_rightmost_extend_x(&dev, &snap))
+            } else {
+                None
+            };
+            match display::apply_extended_display_mode(&dev, mode, extend_x) {
+                Ok(()) => {
+                    std::thread::sleep(Duration::from_millis(80));
+                    match display::current_mode(&dev) {
+                        Some((cw, ch, chz)) if cw == mode.width && ch == mode.height => {
+                            applied_mode = Some(VddResolution::clamped(
+                                cw,
+                                ch,
+                                if chz > 0 { chz } else { mode.refresh_hz },
+                            ));
+                            break;
+                        }
+                        None => {
+                            applied_mode = Some(mode);
+                            break;
+                        }
+                        Some((cw, ch, chz)) => {
+                            tracing::debug!(
+                                "retrying mode {mode} on {dev} (attempt {}): live is {cw}x{ch}@{chz}Hz",
+                                attempt + 1
+                            );
+                            applied_mode = Some(VddResolution::clamped(cw, ch, chz));
+                        }
+                    }
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+            if attempt < 3 {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
+        if self.second_vdd_device.is_some() {
+            self.restore_saved_primary_if_needed(Some(&dev));
+        }
+        if let Some(mode) = applied_mode {
+            Ok((dev, mode))
         } else {
-            None
-        };
-        display::apply_extended_display_mode(&dev, mode, extend_x)?;
-        Ok((dev, mode))
+            Err(last_err.unwrap_or_else(|| {
+                VddError::DisplayModeFailed(format!("failed to apply {requested} on {dev}"))
+            }))
+        }
     }
 
     pub fn set_dpi(&self, target_percent: u32) -> Result<u32, VddError> {
@@ -320,36 +416,50 @@ impl SessionDisplay {
         let base_mtt_count = pre_mtt_names.len() as u32;
         let target_mtt_count = base_mtt_count.saturating_add(1).max(1);
 
-        // Always remember Screen 1's device name before hot-plugging Screen 2 so deleting Screen 2
-        // returns cleanly to Screen 1.
-        if self.primary_borrowed_device.is_none() {
-            self.primary_borrowed_device = self
-                .owned_vdd_device
-                .clone()
-                .or_else(|| self.device_name.clone())
-                .or_else(|| {
-                    pre_snap
-                        .active_displays
-                        .iter()
-                        .find(|d| d.is_primary)
-                        .or_else(|| pre_snap.active_displays.first())
-                        .map(|d| d.device_name.clone())
-                });
+        // Always snapshot Screen 1's exact GDI device name, resolution, refresh rate, and Primary
+        // flag BEFORE hot-plugging Screen 2 so neither create nor delete can ever leave Screen 1
+        // resized to 1280x720 or stripped of Primary (0, 0).
+        let primary_entry = self
+            .primary_borrowed_device
+            .as_deref()
+            .or(self.owned_vdd_device.as_deref())
+            .or(self.device_name.as_deref())
+            .and_then(|wanted| {
+                pre_snap
+                    .active_displays
+                    .iter()
+                    .find(|d| d.device_name.eq_ignore_ascii_case(wanted))
+            })
+            .or_else(|| pre_snap.active_displays.iter().find(|d| d.is_primary))
+            .or_else(|| pre_snap.active_displays.first());
+        let saved_primary_mode = primary_entry
+            .filter(|d| d.width >= 640 && d.height >= 480)
+            .map(|d| VddResolution::clamped(d.width, d.height, d.refresh_hz));
+        let saved_primary_was_primary = primary_entry.map(|d| d.is_primary).unwrap_or(true);
+        if let Some(pri) = primary_entry {
+            self.primary_borrowed_device = Some(pri.device_name.clone());
         }
+        let primary_dev_snapshot = self.primary_borrowed_device.clone();
 
-        let vdd = {
+        let (vdd, surviving_primary) = {
             #[cfg(target_os = "linux")]
             if niri::supports_virtual_output() {
                 if base_mtt_count == 0 {
                     let _ = host::write_owner_marker();
                 }
-                niri::create_virtual_output_excluding(initial_mode, &pre_mtt_names)?
+                (
+                    niri::create_virtual_output_excluding(initial_mode, &pre_mtt_names)?,
+                    primary_dev_snapshot.clone(),
+                )
             } else {
                 self.controller.provision_extended_second_vdd_locked(
                     initial_mode,
                     &pre_snap,
                     &pre_mtt_names,
                     target_mtt_count,
+                    primary_dev_snapshot.as_deref(),
+                    saved_primary_mode,
+                    saved_primary_was_primary,
                 )?
             }
             #[cfg(not(target_os = "linux"))]
@@ -359,51 +469,120 @@ impl SessionDisplay {
                     &pre_snap,
                     &pre_mtt_names,
                     target_mtt_count,
+                    primary_dev_snapshot.as_deref(),
+                    saved_primary_mode,
+                    saved_primary_was_primary,
                 )?
             }
         };
+        if let Some(surv_pri) = surviving_primary {
+            if self
+                .owned_vdd_device
+                .as_deref()
+                .is_some_and(|old| primary_dev_snapshot.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(old)))
+            {
+                self.owned_vdd_device = Some(surv_pri.clone());
+            }
+            self.primary_borrowed_device = Some(surv_pri);
+        }
         self.base_mtt_count = base_mtt_count;
+        self.saved_primary_mode = saved_primary_mode;
+        self.saved_primary_was_primary = saved_primary_was_primary;
+        self.saved_primary_snap = Some(pre_snap);
         self.second_vdd_device = Some(vdd.device_name.clone());
         self.device_name = Some(vdd.device_name.clone());
         Ok(vdd)
     }
 
     /// Deletes ONLY the on-demand second virtual screen (`second_vdd_device`), preserving Screen 1
-    /// (`primary_borrowed_device` / `base_mtt_count`) intact and returning Screen 1's GDI name.
+    /// (`primary_borrowed_device` / `base_mtt_count`) intact and restoring Screen 1's exact
+    /// pre-existing resolution/primary state if Windows PnP/CCD altered it during removal.
     pub fn disable_second_display(&mut self) -> Result<Option<String>, VddError> {
         let Some(sec_dev) = self.second_vdd_device.clone() else {
             return Ok(self.primary_borrowed_device_name().map(str::to_string));
         };
         let _lock = lifecycle_lock();
-        let pre_snap = display::capture_topology_snapshot();
+        let restore_snap = self
+            .saved_primary_snap
+            .clone()
+            .unwrap_or_else(display::capture_topology_snapshot);
         let restore_count = self.base_mtt_count;
+        let saved_mode = self.saved_primary_mode;
+        let saved_was_primary = self.saved_primary_was_primary;
+        let old_primary = self.primary_borrowed_device.clone();
         tracing::info!(
-            "deleting on-demand AetherDesk second virtual display {} (restoring MttVDD count -> {restore_count}, preserving Screen 1 {:?})",
+            "deleting on-demand AetherDesk second virtual display {} (restoring MttVDD count -> {restore_count}, preserving Screen 1 {:?} mode={:?})",
             sec_dev,
-            self.primary_borrowed_device_name()
+            old_primary,
+            saved_mode
         );
         #[cfg(target_os = "linux")]
-        if niri::supports_virtual_output() {
+        let used_niri = if niri::supports_virtual_output() {
             let _ = niri::remove_virtual_output(&sec_dev);
             if restore_count == 0 && self.owned_vdd_device.is_none() {
                 host::clear_owner_marker();
             }
+            true
         } else {
             self.controller
-                .set_display_count_preserving(restore_count, Some(&pre_snap))?;
+                .set_display_count_preserving(restore_count, Some(&restore_snap))?;
             if restore_count == 0 && self.owned_vdd_device.is_none() {
                 host::clear_owner_marker();
             }
-        }
+            false
+        };
         #[cfg(not(target_os = "linux"))]
-        {
+        let used_niri = {
             self.controller
-                .set_display_count_preserving(restore_count, Some(&pre_snap))?;
+                .set_display_count_preserving(restore_count, Some(&restore_snap))?;
             if restore_count == 0 && self.owned_vdd_device.is_none() {
                 host::clear_owner_marker();
             }
-        }
+            false
+        };
         self.second_vdd_device = None;
+
+        if !used_niri {
+            std::thread::sleep(Duration::from_millis(180));
+            let live_after = display::list_displays();
+            if let Some(surv_pri) =
+                display::find_surviving_primary_device(&live_after, old_primary.as_deref(), None)
+            {
+                if self.owned_vdd_device.is_some()
+                    && old_primary.as_deref().is_some_and(|o| {
+                        self.owned_vdd_device
+                            .as_deref()
+                            .is_some_and(|w| w.eq_ignore_ascii_case(o))
+                    })
+                {
+                    self.owned_vdd_device = Some(surv_pri.clone());
+                }
+                self.primary_borrowed_device = Some(surv_pri.clone());
+
+                if let Some(orig_mode) = saved_mode {
+                    for retry in 0..4 {
+                        let _ = display::restore_display_mode_and_primary(
+                            &surv_pri,
+                            orig_mode,
+                            saved_was_primary,
+                        );
+                        match display::current_mode(&surv_pri) {
+                            Some((cw, ch, _))
+                                if cw == orig_mode.width && ch == orig_mode.height =>
+                            {
+                                break;
+                            }
+                            None => break,
+                            _ if retry < 3 => std::thread::sleep(Duration::from_millis(150)),
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        }
+
+        self.saved_primary_snap = None;
+        self.saved_primary_mode = None;
         let fallback = self
             .primary_borrowed_device
             .clone()
@@ -430,7 +609,10 @@ impl Drop for SessionDisplay {
             return;
         }
         let _lock = lifecycle_lock();
-        let pre_snap = display::capture_topology_snapshot();
+        let restore_snap = self
+            .saved_primary_snap
+            .clone()
+            .unwrap_or_else(display::capture_topology_snapshot);
         let restore_count = if has_headless_primary {
             0
         } else {
@@ -458,11 +640,28 @@ impl Drop for SessionDisplay {
         }
         match self
             .controller
-            .set_display_count_preserving(restore_count, Some(&pre_snap))
+            .set_display_count_preserving(restore_count, Some(&restore_snap))
         {
             Ok(()) => {
                 if restore_count == 0 {
                     host::clear_owner_marker();
+                }
+                if has_second && !has_headless_primary {
+                    if let Some(orig_mode) = self.saved_primary_mode {
+                        std::thread::sleep(Duration::from_millis(160));
+                        let live = display::list_displays();
+                        if let Some(surv_pri) = display::find_surviving_primary_device(
+                            &live,
+                            self.primary_borrowed_device.as_deref(),
+                            None,
+                        ) {
+                            let _ = display::restore_display_mode_and_primary(
+                                &surv_pri,
+                                orig_mode,
+                                self.saved_primary_was_primary,
+                            );
+                        }
+                    }
                 }
             }
             Err(err) => tracing::warn!("failed to unplug owned virtual display: {err}"),
@@ -530,6 +729,8 @@ impl VddController {
         count: u32,
         pre_snap: Option<&display::PreTopologySnapshot>,
     ) -> Result<(), VddError> {
+        let before_mtt_cnt = display::list_vdd_displays().len();
+        let is_shrinking = (count as usize) < before_mtt_cnt;
         xml::set_monitor_count_in_file(&self.settings_path, count)?;
         let apply_preserve = || {
             if let Some(snap) = pre_snap {
@@ -539,52 +740,51 @@ impl VddController {
             }
         };
         if pipe::send_command(&PipeCommand::SetDisplayCount(count), false).is_ok() {
-            if count > 0 {
-                apply_preserve();
-                let deadline = Instant::now() + Duration::from_millis(1400);
-                let mut tries = 0u32;
-                while Instant::now() < deadline {
-                    let live = display::list_displays();
-                    let mtt_cnt = live
-                        .iter()
-                        .filter(|d| d.attached && d.owner == DisplayOwner::Mtt)
-                        .count();
-                    let pre_ok = pre_snap
-                        .map(|s| display::all_pre_non_mtt_attached(s, &live))
-                        .unwrap_or(true);
-                    if mtt_cnt >= count as usize && pre_ok {
-                        tracing::info!(
-                            "MttVDD virtual display(s) attached via named pipe SETDISPLAYCOUNT {count} (Screen 1 preserved)"
-                        );
-                        return Ok(());
-                    }
-                    tries += 1;
-                    if tries % 2 == 0 {
-                        apply_preserve();
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
+            // Give MttVDD IddCx monitor arrival/departure a brief head start before poking CCD.
+            std::thread::sleep(Duration::from_millis(150));
+            let wait_ms = if count == 0 {
+                1500
+            } else if is_shrinking {
+                1800
             } else {
-                let deadline = Instant::now() + Duration::from_millis(1000);
-                while Instant::now() < deadline {
-                    let live = display::list_displays();
-                    let mtt_empty = !live
-                        .iter()
-                        .any(|d| d.attached && d.owner == DisplayOwner::Mtt);
-                    if mtt_empty {
-                        apply_preserve();
-                        tracing::info!(
-                            "MttVDD virtual display detached via named pipe SETDISPLAYCOUNT 0"
-                        );
-                        return Ok(());
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
+                2000
+            };
+            let deadline = Instant::now() + Duration::from_millis(wait_ms);
+            let mut tries = 0u32;
+            while Instant::now() < deadline {
+                let live = display::list_displays();
+                let mtt_cnt = live
+                    .iter()
+                    .filter(|d| d.attached && d.owner == DisplayOwner::Mtt)
+                    .count();
+                let pre_ok = pre_snap
+                    .map(|s| display::all_pre_non_mtt_attached(s, &live))
+                    .unwrap_or(true);
+                if display_count_converged(before_mtt_cnt, mtt_cnt, count, pre_ok) {
+                    tracing::info!(
+                        "MttVDD display count converged {before_mtt_cnt} -> {mtt_cnt} (target={count}) via named pipe (Screen 1 preserved)"
+                    );
+                    return Ok(());
                 }
+                tries += 1;
+                if count > 0 && ((!is_shrinking && tries % 2 == 1) || (is_shrinking && tries % 3 == 0))
+                {
+                    apply_preserve();
+                } else if count == 0 && !pre_ok && tries % 2 == 0 {
+                    apply_preserve();
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
         }
         pnp::restart_vdd_device()?;
-        std::thread::sleep(Duration::from_millis(220));
-        apply_preserve();
+        std::thread::sleep(Duration::from_millis(320));
+        let live_after_pnp = display::list_displays();
+        let pre_ok = pre_snap
+            .map(|s| display::all_pre_non_mtt_attached(s, &live_after_pnp))
+            .unwrap_or(true);
+        if count > 0 || !pre_ok {
+            apply_preserve();
+        }
         Ok(())
     }
 
@@ -657,6 +857,9 @@ impl VddController {
             owned_vdd_device: None,
             second_vdd_device: None,
             base_mtt_count: 0,
+            saved_primary_mode: None,
+            saved_primary_was_primary: true,
+            saved_primary_snap: None,
             owned: false,
             keep_resident,
         };
@@ -698,16 +901,20 @@ impl VddController {
         Ok(session)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn provision_extended_second_vdd_locked(
         &self,
         initial_mode: VddResolution,
         pre_snap: &display::PreTopologySnapshot,
         pre_mtt_names: &[String],
         target_mtt_count: u32,
-    ) -> Result<VddDisplayInfo, VddError> {
+        primary_device: Option<&str>,
+        saved_primary_mode: Option<VddResolution>,
+        saved_primary_was_primary: bool,
+    ) -> Result<(VddDisplayInfo, Option<String>), VddError> {
         let base_mtt_count = pre_mtt_names.len() as u32;
         let had_marker_before = host::owner_marker_present();
-        let created = (|| -> Result<VddDisplayInfo, VddError> {
+        let created = (|| -> Result<(VddDisplayInfo, Option<String>), VddError> {
             if base_mtt_count == 0 {
                 let _ = self.ensure_physical_gpu_bound(false);
             }
@@ -721,6 +928,7 @@ impl VddController {
                 Duration::from_secs(6),
                 pre_snap,
                 pre_mtt_names,
+                primary_device,
                 target_mtt_count,
             ) {
                 Ok(found) => found,
@@ -744,6 +952,7 @@ impl VddController {
                             Duration::from_secs(5),
                             pre_snap,
                             pre_mtt_names,
+                            primary_device,
                             target_mtt_count,
                         )?
                     } else {
@@ -752,61 +961,148 @@ impl VddController {
                 }
             };
 
-            // Enforce Extend topology & position Screen 2 to the right of Screen 1 so Screen 1 is
-            // never cloned at (0, 0) or detached.
-            let _ = display::ensure_preserved_extend_in_ccd(pre_snap, target_mtt_count);
-            let live_before_mode = display::list_displays();
-            let cloned_now =
-                display::is_display_cloned_with_other(&info.device_name, &live_before_mode);
-            if cloned_now {
-                tracing::info!(
-                    "un-cloning second virtual display {} into Extend topology alongside Screen 1",
-                    info.device_name
+            // Step 1: Identify surviving Screen 1 (never `info.device_name`) and IMMEDIATELY restore
+            // Screen 1's exact pre-existing resolution + Primary (0, 0) status if Windows PnP/CCD
+            // nudged it during monitor arrival.
+            let live_now = display::list_displays();
+            let surviving_primary = display::find_surviving_primary_device(
+                &live_now,
+                primary_device,
+                Some(&info.device_name),
+            );
+            if let (Some(ref pri_dev), Some(orig_mode)) = (&surviving_primary, saved_primary_mode) {
+                let _ = display::restore_display_mode_and_primary(
+                    pri_dev,
+                    orig_mode,
+                    saved_primary_was_primary,
                 );
-                let _ = display::ensure_extend_topology();
-                std::thread::sleep(Duration::from_millis(180));
             }
-            let live_after_ext = display::list_displays();
-            let extend_x = if display::is_display_cloned_with_other(&info.device_name, &live_after_ext)
-            {
-                Some(display::compute_rightmost_extend_x(
-                    &info.device_name,
-                    &live_after_ext,
-                ))
-            } else {
-                None
-            };
-            if let Some(snapped) = display::snap_to_supported_mode(&info.device_name, initial_mode)
-            {
-                match display::apply_extended_display_mode(&info.device_name, snapped, extend_x) {
-                    Ok(()) => {
-                        info.width = snapped.width;
-                        info.height = snapped.height;
-                        info.refresh_hz = snapped.refresh_hz;
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            "second virtual display mode {snapped} on {} not applied: {err}",
-                            info.device_name
-                        );
+
+            // Step 2: Wait up to 1.5s for Windows WDDM/IddCx to finish enumerating Screen 2's full
+            // mode table so we never prematurely snap 4K/2K/1080p down to a 1280x720 fallback!
+            let mode_ready_deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < mode_ready_deadline {
+                let modes = display::list_supported_modes(&info.device_name);
+                let has_exact = modes
+                    .iter()
+                    .any(|m| m.width == initial_mode.width && m.height == initial_mode.height);
+                if has_exact || modes.len() >= 4 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+
+            // Step 3: Apply `initial_mode` EXCLUSIVELY to Screen 2 (`info.device_name`), placing it
+            // cleanly to the right of Screen 1 whenever cloned/overlapping/(0,0), retrying until
+            // `display::current_mode(&info.device_name)` verifies the target dimensions took effect!
+            for attempt in 0..5 {
+                let live_for_mode = display::list_displays();
+                let needs_extend_pos =
+                    display::is_display_overlapping_any(&info.device_name, &live_for_mode)
+                        || display::display_origin(&info.device_name) == Some((0, 0))
+                        || display::display_origin(&info.device_name).is_none();
+                let extend_x = if needs_extend_pos {
+                    Some(display::compute_rightmost_extend_x(
+                        &info.device_name,
+                        &live_for_mode,
+                    ))
+                } else {
+                    None
+                };
+                if let Some(snapped) =
+                    display::snap_to_supported_mode(&info.device_name, initial_mode)
+                {
+                    match display::apply_extended_display_mode(&info.device_name, snapped, extend_x)
+                    {
+                        Ok(()) => {
+                            std::thread::sleep(Duration::from_millis(100));
+                            match display::current_mode(&info.device_name) {
+                                Some((cw, ch, chz))
+                                    if cw == snapped.width && ch == snapped.height =>
+                                {
+                                    info.width = cw;
+                                    info.height = ch;
+                                    info.refresh_hz = if chz > 0 { chz } else { snapped.refresh_hz };
+                                    info.is_primary = false;
+                                    tracing::info!(
+                                        "verified second virtual display {} at {}x{}@{}Hz (extend_x={extend_x:?}, attempt={})",
+                                        info.device_name,
+                                        info.width,
+                                        info.height,
+                                        info.refresh_hz,
+                                        attempt + 1
+                                    );
+                                    break;
+                                }
+                                None => {
+                                    info.width = snapped.width;
+                                    info.height = snapped.height;
+                                    info.refresh_hz = snapped.refresh_hz;
+                                    info.is_primary = false;
+                                    break;
+                                }
+                                Some((cw, ch, chz)) => {
+                                    info.width = cw;
+                                    info.height = ch;
+                                    info.refresh_hz = chz;
+                                    tracing::warn!(
+                                        "second virtual display {} reported {cw}x{ch}@{chz}Hz after applying {snapped} (attempt {}); retrying",
+                                        info.device_name,
+                                        attempt + 1
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "second virtual display mode {snapped} on {} attempt {} failed: {err}",
+                                info.device_name,
+                                attempt + 1
+                            );
+                        }
                     }
                 }
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
             }
-            // Final verification: ensure Screen 1 was not detached during mode commit.
+
+            // Step 4: Final Screen 1 integrity check — ensure Screen 1 was neither detached nor
+            // resized during Screen 2's mode commit.
             let final_live = display::list_displays();
             if !display::all_pre_non_mtt_attached(pre_snap, &final_live) {
                 let _ = display::ensure_preserved_extend_in_ccd(pre_snap, target_mtt_count);
                 std::thread::sleep(Duration::from_millis(160));
             }
-            Ok(info)
+            if let (Some(ref pri_dev), Some(orig_mode)) = (&surviving_primary, saved_primary_mode) {
+                let _ = display::restore_display_mode_and_primary(
+                    pri_dev,
+                    orig_mode,
+                    saved_primary_was_primary,
+                );
+            }
+            Ok((info, surviving_primary))
         })();
 
         match created {
-            Ok(info) => Ok(info),
+            Ok(pair) => Ok(pair),
             Err(err) => {
                 let _ = self.set_display_count_preserving(base_mtt_count, Some(pre_snap));
                 if base_mtt_count == 0 && !had_marker_before && host::owner_marker_present() {
                     host::clear_owner_marker();
+                }
+                if let Some(orig_mode) = saved_primary_mode {
+                    std::thread::sleep(Duration::from_millis(150));
+                    let live = display::list_displays();
+                    if let Some(pri_dev) =
+                        display::find_surviving_primary_device(&live, primary_device, None)
+                    {
+                        let _ = display::restore_display_mode_and_primary(
+                            &pri_dev,
+                            orig_mode,
+                            saved_primary_was_primary,
+                        );
+                    }
                 }
                 Err(err)
             }
@@ -818,29 +1114,26 @@ impl VddController {
         timeout: Duration,
         pre_snap: &display::PreTopologySnapshot,
         pre_mtt_names: &[String],
+        primary_device: Option<&str>,
         target_mtt_count: u32,
     ) -> Result<VddDisplayInfo, VddError> {
         let deadline = Instant::now() + timeout;
         let mut attempt = 0u32;
         while Instant::now() < deadline {
-            if attempt % 2 == 0 {
-                let _ = display::ensure_preserved_extend_in_ccd(pre_snap, target_mtt_count);
-            }
             let live = display::list_displays();
             let pre_ok = display::all_pre_non_mtt_attached(pre_snap, &live);
-            let new_vdd = live
-                .iter()
-                .filter(|d| d.attached && d.width > 0 && d.height > 0 && d.owner == DisplayOwner::Mtt)
-                .find(|d| {
-                    !pre_mtt_names
-                        .iter()
-                        .any(|old| old.eq_ignore_ascii_case(&d.device_name))
-                })
-                .map(DisplayEntry::to_vdd_info);
             if pre_ok {
-                if let Some(found) = new_vdd {
+                if let Some(found) = display::select_second_vdd_candidate(
+                    &live,
+                    pre_mtt_names,
+                    primary_device,
+                    target_mtt_count,
+                ) {
                     return Ok(found);
                 }
+            }
+            if attempt % 3 == 1 {
+                let _ = display::ensure_preserved_extend_in_ccd(pre_snap, target_mtt_count);
             }
             attempt += 1;
             std::thread::sleep(Duration::from_millis(120));
@@ -1000,6 +1293,28 @@ impl VddController {
     }
 }
 
+/// Returns `true` when the live attached `MttVDD` display count has converged from `before_mtt`
+/// to `target_mtt` while all pre-existing non-MTT displays remain attached. Handles both growing
+/// (`0 -> 1`, `1 -> 2`) and shrinking (`2 -> 1`, `1 -> 0`) transitions cleanly.
+pub fn display_count_converged(
+    before_mtt: usize,
+    live_mtt: usize,
+    target_mtt: u32,
+    pre_non_mtt_ok: bool,
+) -> bool {
+    if !pre_non_mtt_ok {
+        return false;
+    }
+    let target = target_mtt as usize;
+    if target == 0 {
+        live_mtt == 0
+    } else if target < before_mtt {
+        live_mtt <= target && live_mtt > 0
+    } else {
+        live_mtt >= target
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,5 +1328,58 @@ mod tests {
 
         let c = VddResolution::clamped(100, 9999, 0);
         assert_eq!((c.width, c.height, c.refresh_hz), (640, 4320, 60));
+    }
+
+    #[test]
+    fn display_count_convergence_handles_grow_and_shrink() {
+        // Growing 0 -> 1 and 1 -> 2
+        assert!(!display_count_converged(0, 0, 1, true));
+        assert!(display_count_converged(0, 1, 1, true));
+        assert!(!display_count_converged(1, 1, 2, true));
+        assert!(display_count_converged(1, 2, 2, true));
+        // Shrinking 2 -> 1 MUST NOT converge while 2 monitors are still attached!
+        assert!(!display_count_converged(2, 2, 1, true));
+        assert!(display_count_converged(2, 1, 1, true));
+        assert!(!display_count_converged(2, 0, 1, true));
+        // Shrinking 1 -> 0
+        assert!(!display_count_converged(1, 1, 0, true));
+        assert!(display_count_converged(1, 0, 0, true));
+        // Non-MTT Screen 1 missing always blocks convergence
+        assert!(!display_count_converged(0, 1, 1, false));
+    }
+
+    #[test]
+    fn session_display_never_routes_mode_edits_to_borrowed_screen1() {
+        let mut sess = SessionDisplay {
+            controller: VddController::new(),
+            plan: HostDisplayPlan::Borrow {
+                device_name: r"\\.\DISPLAY51".into(),
+                owner: DisplayOwner::Mtt,
+            },
+            device_name: Some(r"\\.\DISPLAY51".into()),
+            primary_borrowed_device: Some(r"\\.\DISPLAY51".into()),
+            owned_vdd_device: Some(r"\\.\DISPLAY51".into()),
+            second_vdd_device: Some(r"\\.\DISPLAY52".into()),
+            base_mtt_count: 1,
+            saved_primary_mode: Some(VddResolution::clamped(1920, 1080, 60)),
+            saved_primary_was_primary: true,
+            saved_primary_snap: None,
+            owned: true,
+            keep_resident: true,
+        };
+        // Even if caller passes Screen 1's device name, resolver strictly redirects to Screen 2.
+        assert_eq!(
+            sess.resolve_modifiable_device(Some(r"\\.\DISPLAY51")).unwrap(),
+            r"\\.\DISPLAY52"
+        );
+        assert_eq!(
+            sess.resolve_modifiable_device(None).unwrap(),
+            r"\\.\DISPLAY52"
+        );
+
+        // Without Screen 2, a borrowed Screen 1 (even adopted MttVDD) is strictly read-only.
+        sess.second_vdd_device = None;
+        assert!(!sess.is_headless_single_vdd());
+        assert!(sess.resolve_modifiable_device(Some(r"\\.\DISPLAY51")).is_err());
     }
 }
