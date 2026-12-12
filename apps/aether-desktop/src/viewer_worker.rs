@@ -157,11 +157,43 @@ pub fn drain_active_viewers_for_update_handoff() -> Vec<ViewerLaunchSpec> {
     specs
 }
 
+fn normalize_viewer_target_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(code) = aether_proto::normalize_short_code(trimmed) {
+        code
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
 pub fn spawn_remote_viewer_process(
     spec: ViewerLaunchSpec,
     on_event: impl Fn(ViewerProcessEvent) + Send + Sync + 'static,
 ) {
     std::thread::spawn(move || {
+        // Terminate any existing/frozen `--internal-viewer` targeting the exact same peer before
+        // spawning a fresh reconnect window so stale reconnect loops never compete for the peer.
+        let target_key = normalize_viewer_target_key(&spec.target);
+        let stale_entries: Vec<ActiveViewerEntry> = {
+            let mut guard = active_viewers()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut removed = Vec::new();
+            let mut idx = 0;
+            while idx < guard.len() {
+                if normalize_viewer_target_key(&guard[idx].spec.target) == target_key {
+                    removed.push(guard.remove(idx));
+                } else {
+                    idx += 1;
+                }
+            }
+            removed
+        };
+        for stale in stale_entries {
+            stale.suppressed_for_update.store(true, Ordering::Release);
+            terminate_viewer_pid(stale.pid);
+        }
+
         let short_label = summarize_target_label(&spec.target);
         let passcode_was_empty = spec.passcode.trim().is_empty();
         on_event(ViewerProcessEvent::Connecting {

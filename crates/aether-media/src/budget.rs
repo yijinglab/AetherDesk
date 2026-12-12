@@ -12,9 +12,9 @@ use std::time::Duration;
 pub const MIN_SEND_QUEUE_BYTES: usize = 32 * 1024;
 
 /// A backlog must persist this long before it is treated as *congestion* (ABR back-off, QP-cap
-/// release). A keyframe or scroll burst that drains on a fast link in a few milliseconds is
-/// normal and must not be mistaken for a slow path.
-pub const SUSTAINED_BACKLOG: Duration = Duration::from_millis(140);
+/// release). Keep at 35 ms so a single 2K/4K dragged P-frame cannot lock into a ~120 ms (~8 FPS)
+/// sawtooth cycle while normal <15 ms LAN bursts remain unaffected.
+pub const SUSTAINED_BACKLOG: Duration = Duration::from_millis(35);
 
 /// Maximum unsent bytes allowed in the local send queue: 1.5 average frames at the target
 /// bitrate and frame rate (about 32 KiB at 10 Mbps / 60 fps, ~190 KiB at 60 Mbps / 60 fps).

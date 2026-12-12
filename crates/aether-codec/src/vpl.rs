@@ -1049,16 +1049,17 @@ impl VplEncoder {
         co2.BRefType = MFX_CODINGOPTION_OFF;
         co2.AdaptiveI = MFX_CODINGOPTION_OFF;
         co2.AdaptiveB = MFX_CODINGOPTION_OFF;
-        // Keep MaxQP tight on clean links (28/29 at high-res, 26/28 <=1080p) so slow scrolls
-        // preserve crisp 1px colored text without chroma deadzone skips.
+        // Keep high-res (>1920x1200) uncongested MaxQP at 32/34 so single-pipe Intel UHD VDENC
+        // never triggers 40-71 ms multi-pass PAK re-encode stalls during 2K/4K window dragging,
+        // while `sharpness_boost` snaps paused text to 20/21 within 135 ms.
         let (max_qp_i, max_qp_p) = if sharpness_boost && !qp_cap_released {
             (20u8, 21u8)
         } else if qp_cap_released {
             (36u8, 38u8)
         } else if is_high_res {
-            (28u8, 29u8)
+            (32u8, 34u8)
         } else {
-            (26u8, 28u8)
+            (28u8, 30u8)
         };
         co2.MinQPI = 16;
         co2.MaxQPI = max_qp_i;

@@ -134,6 +134,32 @@ mod win_impl {
             lp_password: *const u16,
             lp_display_name: *const u16,
         ) -> i32;
+        fn QueryServiceConfigW(
+            h_service: *mut c_void,
+            lp_service_config: *mut c_void,
+            cb_buf_size: u32,
+            pcb_bytes_needed: *mut u32,
+        ) -> i32;
+    }
+
+    #[repr(C)]
+    struct QueryServiceConfigRaw {
+        dw_service_type: u32,
+        dw_start_type: u32,
+        dw_error_control: u32,
+        lp_binary_path_name: *mut u16,
+        lp_load_order_group: *mut u16,
+        dw_tag_id: u32,
+        lp_dependencies: *mut u16,
+        lp_service_start_name: *mut u16,
+        lp_display_name: *mut u16,
+    }
+
+    #[repr(C)]
+    struct WtsSessionInfoW {
+        session_id: u32,
+        win_station_name: *mut u16,
+        state: i32,
     }
 
     #[link(name = "kernel32")]
@@ -155,6 +181,63 @@ mod win_impl {
             p_response: *mut u32,
             b_wait: i32,
         ) -> i32;
+        fn WTSEnumerateSessionsW(
+            h_server: *mut c_void,
+            reserved: u32,
+            version: u32,
+            pp_session_info: *mut *mut WtsSessionInfoW,
+            p_count: *mut u32,
+        ) -> i32;
+        fn WTSFreeMemory(p_memory: *mut c_void);
+        fn WTSQueryUserToken(session_id: u32, ph_token: *mut *mut c_void) -> i32;
+    }
+
+    unsafe fn active_interactive_session_id() -> u32 {
+        let mut infos: *mut WtsSessionInfoW = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        if WTSEnumerateSessionsW(std::ptr::null_mut(), 0, 1, &mut infos, &mut count) != 0
+            && !infos.is_null()
+        {
+            let slice = std::slice::from_raw_parts(infos, count as usize);
+            // `WTSActive == 0`: handles both active Console sessions and active RDP sessions.
+            let active_sid = slice
+                .iter()
+                .find(|s| s.state == 0 && s.session_id != 0 && s.session_id != 0xFFFF_FFFF)
+                .map(|s| s.session_id);
+            WTSFreeMemory(infos.cast::<c_void>());
+            if let Some(sid) = active_sid {
+                return sid;
+            }
+        }
+        WTSGetActiveConsoleSessionId()
+    }
+
+    unsafe fn session_has_logged_in_user(session_id: u32) -> bool {
+        if session_id == 0xFFFF_FFFF {
+            return false;
+        }
+        let mut raw_token: *mut c_void = std::ptr::null_mut();
+        if WTSQueryUserToken(session_id, &mut raw_token) != 0 && !raw_token.is_null() {
+            let _ = CloseHandle(HANDLE(raw_token));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn service_status_has_active_sharing() -> bool {
+        let path = shared_programdata_dir().join("service_status.json");
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| {
+                v.get("active_sharing_banner")
+                    .and_then(|b| b.as_str())
+                    .map(|s| !s.trim().is_empty())
+            })
+            .unwrap_or(false)
     }
 
     /// Returns `true` when an interactive AetherDesk GUI instance (hidden tray window) is active
@@ -786,6 +869,55 @@ mod win_impl {
         }
     }
 
+    /// Checks whether the installed `AetherDeskSvc` binary path matches the currently running exe.
+    pub fn installed_service_exe_matches_current() -> bool {
+        const SERVICE_QUERY_CONFIG: u32 = 0x0001;
+        let Ok(exe) = std::env::current_exe() else {
+            return true;
+        };
+        let expected = format!("\"{}\" --service", exe.display()).to_ascii_lowercase();
+        unsafe {
+            let name_w = wide_null(SERVICE_NAME_STR);
+            let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+                return true;
+            };
+            let matches = OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_CONFIG)
+                .map(|h| {
+                    let mut buf = vec![0u8; 4096];
+                    let mut needed: u32 = 0;
+                    let ok = if QueryServiceConfigW(
+                        h.0,
+                        buf.as_mut_ptr().cast::<c_void>(),
+                        buf.len() as u32,
+                        &mut needed,
+                    ) != 0
+                    {
+                        let cfg = &*(buf.as_ptr().cast::<QueryServiceConfigRaw>());
+                        if cfg.lp_binary_path_name.is_null() {
+                            false
+                        } else {
+                            let mut len = 0usize;
+                            while *cfg.lp_binary_path_name.add(len) != 0 && len < 1024 {
+                                len += 1;
+                            }
+                            let slice = std::slice::from_raw_parts(cfg.lp_binary_path_name, len);
+                            let actual = String::from_utf16_lossy(slice)
+                                .trim()
+                                .to_ascii_lowercase();
+                            actual == expected
+                        }
+                    } else {
+                        true
+                    };
+                    let _ = CloseServiceHandle(h);
+                    ok
+                })
+                .unwrap_or(true);
+            let _ = CloseServiceHandle(scm);
+            matches
+        }
+    }
+
     pub fn is_service_running() -> bool {
         unsafe {
             let name_w = wide_null(SERVICE_NAME_STR);
@@ -840,15 +972,27 @@ mod win_impl {
         report_service_status(SERVICE_RUNNING, 0, 0);
 
         let mut last_session_id = u32::MAX;
+        let mut last_had_user_token = false;
         let mut child_handle: Option<HANDLE> = None;
 
         while !SERVICE_STOPPED_FLAG.load(Ordering::Relaxed) {
-            let active_sid = WTSGetActiveConsoleSessionId();
+            let active_sid = active_interactive_session_id();
+            let has_user_token = session_has_logged_in_user(active_sid);
             let child_alive = child_handle.is_some_and(|h| {
                 WaitForSingleObject(h, 0).0 == windows::Win32::Foundation::WAIT_TIMEOUT.0
             });
+            // When Windows boots into Session 1 `Winlogon` before login, `--headless-host` starts
+            // before any user desktop exists; once the user logs in (`false -> true`) and no remote
+            // session is active, respawn cleanly onto the logged-in user's `winsta0\default`.
+            let user_logged_in_transition = child_alive
+                && active_sid == last_session_id
+                && !last_had_user_token
+                && has_user_token
+                && !service_status_has_active_sharing();
 
-            if active_sid != 0xFFFF_FFFF && (!child_alive || active_sid != last_session_id) {
+            if active_sid != 0xFFFF_FFFF
+                && (!child_alive || active_sid != last_session_id || user_logged_in_transition)
+            {
                 if let Some(h) = child_handle.take() {
                     let _ = TerminateProcess(h, 0);
                     let _ = WaitForSingleObject(h, 1500);
@@ -857,6 +1001,7 @@ mod win_impl {
                 if let Some(h) = spawn_system_host_in_session(active_sid) {
                     child_handle = Some(h);
                     last_session_id = active_sid;
+                    last_had_user_token = has_user_token;
                 }
             }
             std::thread::sleep(std::time::Duration::from_secs(1));
@@ -1259,6 +1404,9 @@ mod win_impl {
         }
     }
 
+    pub fn installed_service_exe_matches_current() -> bool {
+        true
+    }
     pub fn is_service_running() -> bool {
         false
     }
@@ -1298,9 +1446,10 @@ pub use win_impl::platform_service_ui_strings;
 
 pub use win_impl::{
     bring_main_window_to_front, ensure_service_updated_and_running, ensure_shared_programdata_acl,
-    ensure_software_sas_policy, install_and_start_service, is_gui_instance_running,
-    is_service_installed, is_service_running, notify_existing_instance_to_show,
-    prompt_console_manual_approval, run_windows_service_dispatcher, shutdown_system_tray,
-    spawn_system_tray, stop_service_if_running, uninstall_service, wait_for_previous_tray_exit,
+    ensure_software_sas_policy, install_and_start_service, installed_service_exe_matches_current,
+    is_gui_instance_running, is_service_installed, is_service_running,
+    notify_existing_instance_to_show, prompt_console_manual_approval,
+    run_windows_service_dispatcher, shutdown_system_tray, spawn_system_tray,
+    stop_service_if_running, uninstall_service, wait_for_previous_tray_exit,
 };
 

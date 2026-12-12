@@ -110,6 +110,9 @@ pub struct FrameReassembler {
     one_way_floor: WindowedMin,
     /// Last local timestamp seen, to unwrap the 32-bit microsecond clock into a monotonic u64.
     last_now_us: Option<u32>,
+    /// Most recent receiver timestamp seen across `push_datagram_at` / NACK / expiry checks,
+    /// used to enforce bounded age limits (`120 ms`) on incomplete keyframe protection.
+    latest_arrival_us: Option<u32>,
     now_unwrapped_us: u64,
     /// Minimum queuing delay observed since the last stats snapshot. Using the minimum instead of
     /// the most recent sample keeps a single stale-timestamp frame (idle flush / re-encode) from
@@ -127,6 +130,7 @@ impl FrameReassembler {
             missing_shards_window: 0,
             one_way_floor: WindowedMin::new(DELAY_FLOOR_WINDOW, DELAY_FLOOR_BUCKET),
             last_now_us: None,
+            latest_arrival_us: None,
             now_unwrapped_us: 0,
             min_queuing_delay_us: None,
         }
@@ -190,6 +194,9 @@ impl FrameReassembler {
         mut datagram: Bytes,
         arrival_now_us: Option<u32>,
     ) -> Result<Option<ReassembledFrame>, MediaError> {
+        if let Some(t) = arrival_now_us {
+            self.latest_arrival_us = Some(t);
+        }
         let hdr = VideoShardHeader::decode(&datagram)?;
         let payload = datagram.split_off(VIDEO_HEADER_LEN);
 
@@ -272,7 +279,8 @@ impl FrameReassembler {
             .iter()
             .any(|(&seq, s)| seq < hdr.frame_seq && !s.completed);
         let oldest_incomplete_keyframe = self.slots.iter().find_map(|(&seq, s)| {
-            (seq < hdr.frame_seq && !s.completed && (s.flags & FLAG_KEYFRAME) != 0).then_some(seq)
+            (seq < hdr.frame_seq && !s.completed && (s.flags & FLAG_KEYFRAME) != 0)
+                .then_some((seq, s.first_arrival_us))
         });
         let in_order = match self.highest_emitted_seq {
             Some(e) => hdr.frame_seq <= e.saturating_add(1),
@@ -289,8 +297,14 @@ impl FrameReassembler {
             .keys()
             .next()
             .is_some_and(|&oldest| hdr.frame_seq.saturating_sub(oldest) >= max_reorder_gap);
-        let keyframe_still_viable = oldest_incomplete_keyframe
-            .is_some_and(|kf_seq| hdr.frame_seq.saturating_sub(kf_seq) < 16);
+        let keyframe_still_viable = oldest_incomplete_keyframe.is_some_and(|(kf_seq, kf_t0)| {
+            let within_frames = hdr.frame_seq.saturating_sub(kf_seq) < 8;
+            let within_time = match (arrival_now_us.or(self.latest_arrival_us), kf_t0) {
+                (Some(now), Some(t0)) => now.wrapping_sub(t0) < 120_000,
+                _ => true,
+            };
+            within_frames && within_time
+        });
 
         // Hold an out-of-order small P-frame when:
         // 1. An older multi-shard IDR keyframe is still assembling (`keyframe_still_viable`):
@@ -335,10 +349,63 @@ impl FrameReassembler {
         self.slots.values().any(|s| !s.completed && s.nack_sent)
     }
 
+    /// True when at least one incomplete frame is currently buffered waiting for shards.
+    pub fn has_incomplete_slots(&self) -> bool {
+        self.slots.values().any(|s| !s.completed)
+    }
+
+    /// Evicts any incomplete frame whose first shard arrived at least `max_age_us` ago
+    /// (at least `120_000 us` for incomplete keyframes so multi-shard 4K IDRs get NACK recovery
+    /// without ever deadlocking the Viewer at 0 FPS when the final in-flight frame loses shards).
+    /// Advances `highest_emitted_seq` and returns `Some(max_evicted_seq)` so the Viewer immediately
+    /// releases Host ACK credit and fires a PLI.
+    pub fn expire_stalled_incomplete(&mut self, now_us: u32, max_age_us: u32) -> Option<u32> {
+        self.latest_arrival_us = Some(now_us);
+        let kf_max_age_us = max_age_us.max(120_000);
+        let expired: Vec<u32> = self
+            .slots
+            .iter()
+            .filter_map(|(&seq, slot)| {
+                if slot.completed {
+                    return None;
+                }
+                let t0 = slot.first_arrival_us?;
+                let limit = if (slot.flags & FLAG_KEYFRAME) != 0 {
+                    kf_max_age_us
+                } else {
+                    max_age_us
+                };
+                (now_us.wrapping_sub(t0) >= limit).then_some(seq)
+            })
+            .collect();
+        if expired.is_empty() {
+            return None;
+        }
+        let mut max_evicted = 0u32;
+        for seq in expired {
+            if let Some(slot) = self.slots.remove(&seq) {
+                let missed = slot.data_shards.saturating_sub(slot.received_total) as u64;
+                self.expected_shards_window += slot.data_shards as u64;
+                self.missing_shards_window += missed.max(1);
+                max_evicted = max_evicted.max(seq);
+            }
+        }
+        if max_evicted > 0 {
+            self.highest_emitted_seq = Some(
+                self.highest_emitted_seq
+                    .map_or(max_evicted, |prev| prev.max(max_evicted)),
+            );
+            Some(max_evicted)
+        } else {
+            None
+        }
+    }
+
     /// Generates one-shot Reed-Solomon-aware selective NACK requests for incomplete frames whose
     /// missing shard count exceeds remaining in-flight parity: requests only `shortfall + 1`
     /// missing shard indices as soon as either a newer `frame_seq` arrives or `nack_delay_us` elapses.
     pub fn poll_nack_requests(&mut self, now_us: u32, nack_delay_us: u32) -> Vec<VideoNackDatagram> {
+        self.latest_arrival_us = Some(now_us);
         let newest_seen = self.slots.keys().next_back().copied().unwrap_or(0);
         let mut out = Vec::new();
         for (&seq, slot) in self.slots.iter_mut() {
@@ -394,13 +461,18 @@ impl FrameReassembler {
         loop {
             let next_ready_seq = if flush_gaps {
                 let oldest_kf = self.slots.iter().find_map(|(&seq, s)| {
-                    (!s.completed && (s.flags & FLAG_KEYFRAME) != 0).then_some(seq)
+                    (!s.completed && (s.flags & FLAG_KEYFRAME) != 0)
+                        .then_some((seq, s.first_arrival_us))
                 });
                 self.slots.iter().find_map(|(&seq, s)| {
                     let frame = s.completed_frame.as_ref()?;
                     if !frame.is_keyframe {
-                        if let Some(kf_seq) = oldest_kf {
-                            if seq > kf_seq && seq.saturating_sub(kf_seq) < 16 {
+                        if let Some((kf_seq, kf_t0)) = oldest_kf {
+                            let within_time = match (self.latest_arrival_us, kf_t0) {
+                                (Some(now), Some(t0)) => now.wrapping_sub(t0) < 120_000,
+                                _ => true,
+                            };
+                            if seq > kf_seq && seq.saturating_sub(kf_seq) < 8 && within_time {
                                 return None;
                             }
                         }
@@ -480,12 +552,19 @@ impl FrameReassembler {
 
     fn evict_overflow_slots(&mut self) {
         while self.slots.len() > self.max_window_frames {
-            // Evict the oldest non-keyframe slot first so a burst of tiny 1-shard P-frames never
-            // evicts an in-progress 4K IDR keyframe (which would otherwise stall Viewer at 0fps).
+            // Evict the oldest non-keyframe slot (or any expired >120 ms incomplete keyframe)
+            // first so a burst of tiny P-frames never evicts a fresh 4K IDR while a dead IDR
+            // cannot hold the reassembly window hostage forever.
+            let latest_now = self.latest_arrival_us;
             let victim_seq = self
                 .slots
                 .iter()
-                .find(|(_, s)| (s.flags & FLAG_KEYFRAME) == 0)
+                .find(|(_, s)| {
+                    if (s.flags & FLAG_KEYFRAME) == 0 {
+                        return true;
+                    }
+                    matches!((latest_now, s.first_arrival_us), (Some(now), Some(t0)) if now.wrapping_sub(t0) >= 120_000)
+                })
                 .or_else(|| self.slots.iter().next())
                 .map(|(&seq, _)| seq);
             let Some(oldest_seq) = victim_seq else {
@@ -764,5 +843,33 @@ mod tests {
             .map(|f| f.frame_seq)
             .collect();
         assert_eq!(drained, vec![3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn test_expire_stalled_incomplete_evicts_stuck_keyframe_after_120ms_and_nacks_64_shards() {
+        let mut r = FrameReassembler::new(24);
+        let big_idr = vec![0x99u8; 96_000];
+        let dgrams = crate::packetize_frame_with_fec(
+            &big_idr, 1, 10, 10_000, true, false, false, 1200, 0.0,
+        )
+        .unwrap();
+        assert!(dgrams.len() >= 80);
+        // Deliver only 40 shards out of 80+ (shortfall = 40+ <= MAX_VIDEO_NACK_SHARDS=64).
+        for d in dgrams.iter().take(40) {
+            assert!(r.push_datagram_at(d.clone(), 10_000).unwrap().is_none());
+        }
+        let nacks = r.poll_nack_requests(20_000, 6_000);
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(nacks[0].frame_seq, 10);
+        assert!(nacks[0].missing_shards.len() >= 40);
+
+        // Before 120 ms, keyframe stays protected.
+        assert_eq!(r.expire_stalled_incomplete(100_000, 45_000), None);
+        assert!(r.has_incomplete_slots());
+
+        // At >=120 ms, stuck keyframe is evicted so Viewer can immediately release ACK credit + PLI.
+        assert_eq!(r.expire_stalled_incomplete(135_000, 45_000), Some(10));
+        assert!(!r.has_incomplete_slots());
+        assert_eq!(r.highest_emitted_seq, Some(10));
     }
 }

@@ -10,7 +10,10 @@ use std::{
     collections::VecDeque,
     io::{Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -72,11 +75,16 @@ pub fn is_windows_system_profile_path(path: &Path) -> bool {
 pub fn clipboard_staging_root() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-            if !local_app_data.as_os_str().is_empty()
-                && !is_windows_system_profile_path(&local_app_data)
-            {
-                return local_app_data.join("AetherDesk").join("ClipboardCache");
+        // Under `NT AUTHORITY\SYSTEM` OR an Over-the-Shoulder UAC elevated admin process,
+        // `%LOCALAPPDATA%` may point to a profile directory inaccessible to non-elevated desktop
+        // apps (`explorer.exe`, `WeChat.exe`, browsers) on `Ctrl+V`; stage in `%PUBLIC%` instead.
+        if !crate::is_process_elevated() {
+            if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+                if !local_app_data.as_os_str().is_empty()
+                    && !is_windows_system_profile_path(&local_app_data)
+                {
+                    return local_app_data.join("AetherDesk").join("ClipboardCache");
+                }
             }
         }
         let public_dir = std::env::var_os("PUBLIC")
@@ -529,6 +537,34 @@ fn filter_initial_connect_item(item: ClipboardItem) -> Option<ClipboardItem> {
     }
 }
 
+/// Returns `true` when a re-read producing the same content fingerprint as `last_fp` should still
+/// be forwarded to the peer (e.g. re-copying pre-session baseline text, copying after a remote item
+/// cleared `last_local_emit_at`, or explicit user `Ctrl+C` >= 450 ms after the previous local emit).
+fn should_allow_same_fp_recopy(
+    seq_or_recheck: bool,
+    unsent_baseline: bool,
+    last_local_emit_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    seq_or_recheck
+        && (unsent_baseline
+            || last_local_emit_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(450)))
+}
+
+/// Returns `true` only when an asynchronous remote clipboard write should defer to an in-progress
+/// local copy. When the user is actively focused inside the remote Viewer window (`viewer_focused`),
+/// incoming Host copies MUST NEVER be dropped even if a local translation/clipboard helper bumped
+/// the OS clipboard sequence number while the user pressed `Ctrl+C`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn should_skip_remote_apply_for_local_copy(
+    has_sync_ack: bool,
+    viewer_focused: bool,
+    local_copy_active: bool,
+) -> bool {
+    !has_sync_ack && !viewer_focused && local_copy_active
+}
+
 /// Owns a dedicated OS clipboard worker thread supporting text, images, and files.
 ///
 /// Cloning [`ClipboardBridge`] shares the sender channel to the same worker thread; dropping all
@@ -536,6 +572,7 @@ fn filter_initial_connect_item(item: ClipboardItem) -> Option<ClipboardItem> {
 #[derive(Clone)]
 pub struct ClipboardBridge {
     cmd_tx: mpsc::Sender<ClipboardWorkerCmd>,
+    remote_window_focused: Option<Arc<AtomicBool>>,
 }
 
 impl ClipboardBridge {
@@ -571,6 +608,25 @@ impl ClipboardBridge {
         push_initial_clipboard: bool,
         on_local_change: impl FnMut(ClipboardItem) -> bool + Send + 'static,
     ) -> anyhow::Result<Self> {
+        Self::spawn_rich_with_focus(
+            staging_root,
+            allow_files,
+            push_initial_clipboard,
+            None,
+            on_local_change,
+        )
+    }
+
+    /// Starts the rich clipboard synchronization worker with optional Viewer window focus state.
+    /// When `remote_window_focused` is `Some(flag)` and `flag` is `true`, incoming remote copies
+    /// from the Host are applied unconditionally without being suppressed by local copy hooks.
+    pub fn spawn_rich_with_focus(
+        staging_root: PathBuf,
+        allow_files: bool,
+        push_initial_clipboard: bool,
+        remote_window_focused: Option<Arc<AtomicBool>>,
+        on_local_change: impl FnMut(ClipboardItem) -> bool + Send + 'static,
+    ) -> anyhow::Result<Self> {
         let _ = std::fs::create_dir_all(&staging_root);
         cleanup_stale_clipboard_batches(&staging_root, STALE_BATCH_TTL);
         let canon_staging_root = std::fs::canonicalize(&staging_root).ok();
@@ -578,6 +634,7 @@ impl ClipboardBridge {
         let (cmd_tx, cmd_rx) = mpsc::channel::<ClipboardWorkerCmd>();
         let (ready_tx, ready_rx) = mpsc::channel::<anyhow::Result<()>>();
 
+        let focus_flag_handle = remote_window_focused.clone();
         #[cfg(target_os = "windows")]
         {
             Self::spawn_windows_worker(
@@ -585,6 +642,7 @@ impl ClipboardBridge {
                 canon_staging_root,
                 allow_files,
                 push_initial_clipboard,
+                remote_window_focused,
                 cmd_rx,
                 ready_tx,
                 on_local_change,
@@ -593,6 +651,7 @@ impl ClipboardBridge {
 
         #[cfg(not(target_os = "windows"))]
         {
+            let _ = remote_window_focused;
             Self::spawn_non_windows_worker(
                 staging_root,
                 canon_staging_root,
@@ -607,15 +666,20 @@ impl ClipboardBridge {
         ready_rx
             .recv()
             .unwrap_or_else(|_| Err(anyhow::anyhow!("clipboard thread exited during startup")))?;
-        Ok(Self { cmd_tx })
+        Ok(Self {
+            cmd_tx,
+            remote_window_focused: focus_flag_handle,
+        })
     }
 
     #[cfg(target_os = "windows")]
+    #[allow(clippy::too_many_arguments)]
     fn spawn_windows_worker(
         staging_root: PathBuf,
         canon_staging_root: Option<PathBuf>,
         allow_files: bool,
         push_initial_clipboard: bool,
+        remote_window_focused: Option<Arc<AtomicBool>>,
         cmd_rx: mpsc::Receiver<ClipboardWorkerCmd>,
         ready_tx: mpsc::Sender<anyhow::Result<()>>,
         mut on_local_change: impl FnMut(ClipboardItem) -> bool + Send + 'static,
@@ -690,16 +754,24 @@ impl ClipboardBridge {
                     } else {
                         POLL_INTERVAL
                     };
+                    let viewer_focused = remote_window_focused
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::Relaxed));
                     let force_recheck = match cmd_rx.recv_timeout(wait_timeout) {
                         Ok(ClipboardWorkerCmd::ApplyText(remote_text, done)) => {
                             let live_seq = clipboard_sequence_number();
                             if live_seq.is_some() && last_seq.is_some() && live_seq != last_seq {
                                 last_external_change_at = Some(Instant::now());
+                                last_seq = live_seq;
                             }
                             let local_copy_active = pending_seq_settle.is_some()
                                 || last_external_change_at
                                     .is_some_and(|t| t.elapsed() < LOCAL_COPY_PROTECT_WINDOW);
-                            if done.is_none() && local_copy_active {
+                            if should_skip_remote_apply_for_local_copy(
+                                done.is_some(),
+                                viewer_focused,
+                                local_copy_active,
+                            ) {
                                 tracing::debug!(
                                     "skipping remote clipboard text overwrite during local copy window"
                                 );
@@ -733,11 +805,16 @@ impl ClipboardBridge {
                             let live_seq = clipboard_sequence_number();
                             if live_seq.is_some() && last_seq.is_some() && live_seq != last_seq {
                                 last_external_change_at = Some(Instant::now());
+                                last_seq = live_seq;
                             }
                             let local_copy_active = pending_seq_settle.is_some()
                                 || last_external_change_at
                                     .is_some_and(|t| t.elapsed() < LOCAL_COPY_PROTECT_WINDOW);
-                            if done.is_none() && local_copy_active {
+                            if should_skip_remote_apply_for_local_copy(
+                                done.is_some(),
+                                viewer_focused,
+                                local_copy_active,
+                            ) {
                                 tracing::debug!(
                                     "skipping remote clipboard image overwrite during local copy window"
                                 );
@@ -782,11 +859,16 @@ impl ClipboardBridge {
                             let live_seq = clipboard_sequence_number();
                             if live_seq.is_some() && last_seq.is_some() && live_seq != last_seq {
                                 last_external_change_at = Some(Instant::now());
+                                last_seq = live_seq;
                             }
                             let local_copy_active = pending_seq_settle.is_some()
                                 || last_external_change_at
                                     .is_some_and(|t| t.elapsed() < LOCAL_COPY_PROTECT_WINDOW);
-                            if done.is_none() && local_copy_active {
+                            if should_skip_remote_apply_for_local_copy(
+                                done.is_some(),
+                                viewer_focused,
+                                local_copy_active,
+                            ) {
                                 tracing::debug!(
                                     "skipping remote clipboard files overwrite during local copy window"
                                 );
@@ -835,7 +917,7 @@ impl ClipboardBridge {
                     let periodic_due =
                         seq.is_none() && last_snapshot_at.elapsed() >= Duration::from_millis(750);
 
-                    if seq_advanced && !force_recheck && !desktop_rebound {
+                    if seq_advanced && !desktop_rebound {
                         let now = Instant::now();
                         let cur_seq = seq.unwrap_or(0);
                         let is_new_seq = pending_seq_settle.is_none_or(|(s, _)| s != cur_seq);
@@ -895,14 +977,16 @@ impl ClipboardBridge {
                                 continue;
                             }
                             if last_fp.as_ref() == Some(&fp) {
-                                // Allow explicit user re-copies (`seq_advanced` / `settle_ready`)
-                                // of pre-session baseline items or items copied >= 650ms ago while
+                                // Allow explicit user re-copies (`seq_advanced` / `settle_ready` /
+                                // `force_recheck`) of pre-session baseline items or items copied
+                                // when `last_local_emit_at` is `None` or >= 450 ms old while
                                 // deduplicating multi-format double-commits from Chrome/Explorer/WeChat.
-                                let allow_recopy = (seq_advanced || settle_ready)
-                                    && (unsent_baseline
-                                        || last_local_emit_at.is_some_and(|t| {
-                                            t.elapsed() >= Duration::from_millis(650)
-                                        }));
+                                let allow_recopy = should_allow_same_fp_recopy(
+                                    seq_advanced || settle_ready || force_recheck,
+                                    unsent_baseline,
+                                    last_local_emit_at,
+                                    Instant::now(),
+                                );
                                 if !allow_recopy {
                                     continue;
                                 }
@@ -958,19 +1042,25 @@ impl ClipboardBridge {
                 );
                 let mut last_fp: Option<ClipboardFingerprint> =
                     initial.as_ref().map(|(fp, _)| fp.clone());
+                let mut unsent_baseline = !push_initial_clipboard && last_fp.is_some();
+                let mut last_local_emit_at: Option<Instant> = None;
                 let mut remote_shield = RecentClipboardShield::default();
                 if push_initial_clipboard {
                     if let Some((_, Some(item))) = initial {
                         if let Some(filtered) = filter_initial_connect_item(item) {
+                            last_local_emit_at = Some(Instant::now());
                             if !on_local_change(filtered) {
                                 return;
                             }
+                        } else {
+                            unsent_baseline = true;
                         }
                     }
                 }
 
                 loop {
-                    match cmd_rx.recv_timeout(POLL_INTERVAL) {
+                    let recv_res = cmd_rx.recv_timeout(POLL_INTERVAL);
+                    match recv_res {
                         Ok(ClipboardWorkerCmd::ApplyText(remote_text, done)) => {
                             let fp = ClipboardFingerprint::Text(
                                 *blake3::hash(remote_text.as_bytes()).as_bytes(),
@@ -978,6 +1068,7 @@ impl ClipboardBridge {
                             if clipboard.set_text(remote_text).is_ok() {
                                 remote_shield.record(fp.clone());
                                 last_fp = Some(fp);
+                                unsent_baseline = false;
                             }
                             if let Some(ack) = done {
                                 let _ = ack.send(());
@@ -994,6 +1085,7 @@ impl ClipboardBridge {
                                 if clipboard.set_image(img).is_ok() {
                                     remote_shield.record(fp.clone());
                                     last_fp = Some(fp);
+                                    unsent_baseline = false;
                                 }
                             }
                             if let Some(ack) = done {
@@ -1008,14 +1100,16 @@ impl ClipboardBridge {
                                 if clipboard.set().file_list(&valid).is_ok() {
                                     remote_shield.record(fp.clone());
                                     last_fp = Some(fp);
+                                    unsent_baseline = false;
                                 }
                             }
                             if let Some(ack) = done {
                                 let _ = ack.send(());
                             }
                         }
-                        Ok(ClipboardWorkerCmd::RecheckNow)
-                        | Err(mpsc::RecvTimeoutError::Timeout) => {
+                        recheck @ (Ok(ClipboardWorkerCmd::RecheckNow)
+                        | Err(mpsc::RecvTimeoutError::Timeout)) => {
+                            let explicit_recheck = matches!(recheck, Ok(ClipboardWorkerCmd::RecheckNow));
                             let Some((fp, maybe_item)) = snapshot_clipboard_state_non_win(
                                 &mut clipboard,
                                 allow_files,
@@ -1023,17 +1117,28 @@ impl ClipboardBridge {
                                 canon_staging_root.as_deref(),
                             ) else {
                                 last_fp = None;
+                                unsent_baseline = false;
                                 continue;
                             };
                             if remote_shield.contains(&fp) {
                                 last_fp = Some(fp);
+                                unsent_baseline = false;
                                 continue;
                             }
-                            if last_fp.as_ref() == Some(&fp) {
+                            if last_fp.as_ref() == Some(&fp)
+                                && !should_allow_same_fp_recopy(
+                                    explicit_recheck,
+                                    unsent_baseline,
+                                    last_local_emit_at,
+                                    Instant::now(),
+                                )
+                            {
                                 continue;
                             }
                             remote_shield.clear();
+                            unsent_baseline = false;
                             last_fp = Some(fp);
+                            last_local_emit_at = Some(Instant::now());
                             if let Some(item) = maybe_item {
                                 if !on_local_change(item) {
                                     break;
@@ -1045,6 +1150,14 @@ impl ClipboardBridge {
                 }
             })?;
         Ok(())
+    }
+
+    /// Updates whether the remote Viewer window is currently focused (when `true`, incoming Host
+    /// clipboard items are never skipped due to local translation/clipboard hook sequence bumps).
+    pub fn set_remote_window_focused(&self, focused: bool) {
+        if let Some(ref flag) = self.remote_window_focused {
+            flag.store(focused, Ordering::Relaxed);
+        }
     }
 
     /// Triggers an immediate OS clipboard check (used when the Viewer window regains focus).
@@ -1280,5 +1393,44 @@ mod tests {
         assert!(shield.contains(&fp_txt));
         assert!(shield.contains(&fp_img));
         assert!(shield.contains(&fp_file));
+    }
+
+    #[test]
+    fn test_same_fp_recopy_allows_none_last_emit_and_respects_450ms_window() {
+        let now = Instant::now();
+        // When `last_local_emit_at` is `None` (e.g., session started empty or after applying a
+        // remote item), an explicit sequence change or recheck MUST allow forwarding the item!
+        assert!(should_allow_same_fp_recopy(true, false, None, now));
+        assert!(!should_allow_same_fp_recopy(false, false, None, now));
+        assert!(!should_allow_same_fp_recopy(
+            true,
+            false,
+            Some(now - Duration::from_millis(120)),
+            now
+        ));
+        assert!(should_allow_same_fp_recopy(
+            true,
+            false,
+            Some(now - Duration::from_millis(500)),
+            now
+        ));
+        assert!(should_allow_same_fp_recopy(
+            true,
+            true,
+            Some(now - Duration::from_millis(50)),
+            now
+        ));
+    }
+
+    #[test]
+    fn test_focused_viewer_window_never_drops_incoming_host_clipboard() {
+        // Focused Viewer window overrides `LOCAL_COPY_PROTECT_WINDOW` so local translation or
+        // clipboard tools bumping sequence numbers on Ctrl+C never block Host -> Viewer copies.
+        assert!(!should_skip_remote_apply_for_local_copy(false, true, true));
+        // Unfocused Viewer still defers async overwrites while user is copying locally outside.
+        assert!(should_skip_remote_apply_for_local_copy(false, false, true));
+        // Explicit sync applies (images/files) and quiet periods always apply.
+        assert!(!should_skip_remote_apply_for_local_copy(true, false, true));
+        assert!(!should_skip_remote_apply_for_local_copy(false, false, false));
     }
 }

@@ -22,7 +22,7 @@ pub const PACKET_TYPE_AUDIO: u8 = 0x03;
 pub const PACKET_TYPE_URGENT_INPUT: u8 = 0x04;
 pub const PACKET_TYPE_VIDEO_NACK: u8 = 0x05;
 pub const PACKET_TYPE_RECEIVER_FEEDBACK: u8 = 0x06;
-pub const MAX_VIDEO_NACK_SHARDS: usize = 16;
+pub const MAX_VIDEO_NACK_SHARDS: usize = 64;
 pub const RECEIVER_FEEDBACK_DATAGRAM_LEN: usize = 12;
 
 /// Video shard header bitflags.
@@ -2047,7 +2047,7 @@ mod tests {
     fn test_video_nack_datagram_roundtrip_and_cap() {
         let orig = VideoNackDatagram {
             frame_seq: 42_007,
-            missing_shards: (0..22u16).collect(),
+            missing_shards: (0..80u16).collect(),
         };
         let raw = orig.encode();
         assert_eq!(raw.len(), 6 + MAX_VIDEO_NACK_SHARDS * 2);
@@ -2055,7 +2055,7 @@ mod tests {
         assert_eq!(decoded.frame_seq, 42_007);
         assert_eq!(decoded.missing_shards.len(), MAX_VIDEO_NACK_SHARDS);
         assert_eq!(decoded.missing_shards[0], 0);
-        assert_eq!(decoded.missing_shards[15], 15);
+        assert_eq!(decoded.missing_shards[MAX_VIDEO_NACK_SHARDS - 1], (MAX_VIDEO_NACK_SHARDS - 1) as u16);
     }
 
     #[test]

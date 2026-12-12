@@ -50,8 +50,8 @@ impl NetworkTier {
             Self::Tier1Lan => 4,
             Self::Tier2Ipv6Direct => 6,
             Self::Tier3Ipv4P2p => 6,
-            Self::Tier4XdpRelay => 6,
-            Self::Tier5PublicRelay => 6,
+            Self::Tier4XdpRelay => 5,
+            Self::Tier5PublicRelay => 5,
         }
     }
 
@@ -708,11 +708,12 @@ impl AbrController {
                 let factor = if backlog { 0.70 } else { 0.80 };
                 self.current_bitrate_kbps = backed_off(self.current_bitrate_kbps, factor);
                 self.last_backoff_at = Some(now);
-                // Gate QP 38/40 relaxation strictly to real sustained congestion or low bitrates
-                // so a single transient 2K/4K scroll/drag spike never collapses text chroma.
-                if self.current_bitrate_kbps <= 10_000
-                    || self.congested_streak >= 4
-                    || (backlog && self.current_bitrate_kbps <= 16_000)
+                // Release QP cap promptly on confirmed severe congestion (`backlog` or 2+ severe
+                // samples) or low bitrate so 2K/4K drag/scroll bursts drain cleanly at 60 FPS
+                // instead of locking into <10 FPS queue starvation; static pause snaps back to QP 20/21.
+                if backlog
+                    || self.current_bitrate_kbps <= 10_000
+                    || self.congested_streak >= 2
                 {
                     self.congested_qp_released = true;
                 }
@@ -1264,13 +1265,13 @@ mod tests {
         assert!(d.target_bitrate_kbps <= 15_000, "Tier 5 exceeded 15 Mbps: {}", d.target_bitrate_kbps);
         assert_eq!(
             NetworkTier::Tier4XdpRelay.max_inflight_frames(),
-            6,
-            "XDP relay in-flight cap allows 6 frames so 60 FPS window dragging stays silky"
+            5,
+            "XDP relay in-flight cap balances 60 FPS fluidity and bounded standing queue"
         );
         assert_eq!(
             NetworkTier::Tier5PublicRelay.max_inflight_frames(),
-            6,
-            "Public relay in-flight cap allows 6 frames without ACK-window starvation"
+            5,
+            "Public relay in-flight cap avoids multi-frame TCP bufferbloat"
         );
     }
 
@@ -1612,25 +1613,21 @@ mod tests {
         assert!(d.target_bitrate_kbps >= 30_000, "ramped to {}", d.target_bitrate_kbps);
         assert!(!d.release_qp_cap);
 
-        // A brief 2-sample transient queue spike at >30 Mbps must NOT collapse text to QP 38/40.
+        // A single transient queue spike at >30 Mbps must NOT collapse text to QP 38/40.
         t += Duration::from_millis(400);
-        let _ = abr.on_path_sample_at(t, 0, 40_000, 65_000, false);
-        t += Duration::from_millis(120);
-        let d_brief = abr.on_path_sample_at(t, 0, 45_000, 70_000, false);
+        let d_brief = abr.on_path_sample_at(t, 0, 40_000, 65_000, false);
         assert!(
             !d_brief.release_qp_cap,
-            "brief 2-sample spike at {} kbps must preserve tight text QP cap",
+            "single transient spike at {} kbps must preserve tight text QP cap",
             d_brief.target_bitrate_kbps
         );
 
-        // Sustained severe congestion (congested_streak >= 4) DOES release QP/VBV cap to drain queue.
-        t += Duration::from_millis(400);
-        let _ = abr.on_path_sample_at(t, 0, 45_000, 70_000, false);
-        t += Duration::from_millis(400);
-        let d_cong = abr.on_path_sample_at(t, 0, 48_000, 75_000, false);
+        // Confirmed severe congestion (congested_streak >= 2) releases QP/VBV cap immediately to drain queue.
+        t += Duration::from_millis(120);
+        let d_cong = abr.on_path_sample_at(t, 0, 45_000, 70_000, false);
         assert!(
             d_cong.release_qp_cap,
-            "sustained severe queue congestion must release QP/VBV cap at {} kbps",
+            "confirmed severe queue congestion must release QP/VBV cap at {} kbps",
             d_cong.target_bitrate_kbps
         );
 

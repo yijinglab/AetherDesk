@@ -1294,6 +1294,7 @@ pub enum ViewportAction {
     PullRemoteFile(String),
     UploadLocalFile(PathBuf),
     WindowFocused,
+    WindowBlurred,
     WindowMinimized(bool),
     RequestCursorShapeRefresh,
     Disconnect,
@@ -4130,6 +4131,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 self.wheel_accum_y = 0.0;
                 #[cfg(target_os = "windows")]
                 win_ll_hook::on_focus_changed(false);
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::WindowBlurred);
+                }
                 self.release_forwarded_input();
                 if self.relative_mouse {
                     self.set_relative_mouse(event_loop, false);
@@ -4575,10 +4579,20 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
                 // Local viewport hotkeys: Ctrl+Alt+S (scale), Ctrl+Alt+R (resolution),
                 // Ctrl+Alt+F (fullscreen), Ctrl+Alt+M / 1..9 (monitor), Ctrl+Alt+A (mute audio),
-                // Ctrl+Alt+Shift+Z (relative mouse lock).
-                if !event.repeat && event.state == ElementState::Pressed
+                // Ctrl+Alt+H (status), Ctrl+Alt+V (VDD), Ctrl+Alt+Shift+Z/Q.
+                if !event.repeat
+                    && event.state == ElementState::Pressed
                     && self.modifiers.control_key()
-                    && self.modifiers.alt_key()
+                    && (self.modifiers.alt_key() || {
+                        #[cfg(target_os = "windows")]
+                        {
+                            win_ll_hook::take_local_hotkey_alt_grant()
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            false
+                        }
+                    })
                 {
                     match event.physical_key {
                         PhysicalKey::Code(KeyCode::KeyS) => {
@@ -4725,14 +4739,15 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     }
                 }
                 #[cfg(target_os = "windows")]
-                if win_ll_hook::is_grabbing()
+                if win_ll_hook::is_hook_active()
                     && matches!(
                         event.physical_key,
                         PhysicalKey::Code(KeyCode::SuperLeft | KeyCode::SuperRight)
                     )
                 {
-                    // Win keys are exclusively captured and forwarded by the WH_KEYBOARD_LL hook
-                    // thread; never duplicate or leak them through winit.
+                    // Win keys are exclusively captured and forwarded by the active WH_KEYBOARD_LL
+                    // hook thread; only drop in winit when the hook is actually installed so a
+                    // failed hook installation still lets winit forward Win (0x5B/0x5C).
                     return;
                 }
                 #[cfg(target_os = "windows")]
@@ -4928,14 +4943,7 @@ pub fn run_viewport_blocking(
         mac_swap_cmd_ctrl: {
             #[cfg(target_os = "macos")]
             {
-                !matches!(
-                    std::env::var("AETHER_MAC_SWAP_CMD_CTRL")
-                        .unwrap_or_default()
-                        .trim()
-                        .to_ascii_lowercase()
-                        .as_str(),
-                    "0" | "false" | "no" | "off"
-                )
+                parse_mac_swap_cmd_ctrl_env(std::env::var("AETHER_MAC_SWAP_CMD_CTRL").ok().as_deref())
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -5437,6 +5445,82 @@ mod tests {
             (0.0, 0.0, 2560.0, 1600.0)
         );
     }
+
+    #[test]
+    fn test_mac_cmd_ctrl_swap_defaults_false_for_1to1_win_key() {
+        use super::{keycode_to_ps2_set1, parse_mac_swap_cmd_ctrl_env};
+        use winit::keyboard::KeyCode;
+
+        assert!(!parse_mac_swap_cmd_ctrl_env(None));
+        assert!(!parse_mac_swap_cmd_ctrl_env(Some("")));
+        assert!(!parse_mac_swap_cmd_ctrl_env(Some("0")));
+        assert!(parse_mac_swap_cmd_ctrl_env(Some("1")));
+        assert!(parse_mac_swap_cmd_ctrl_env(Some("true")));
+
+        // Default (`false`): physical Win/Command sends Win (0x5B), Control sends Ctrl (0x1D).
+        assert_eq!(keycode_to_ps2_set1(KeyCode::SuperLeft, false), Some((0x5B, true)));
+        assert_eq!(keycode_to_ps2_set1(KeyCode::ControlLeft, false), Some((0x1D, false)));
+        // Opt-in swap (`true`): Command <-> Control swap works when explicitly requested.
+        assert_eq!(keycode_to_ps2_set1(KeyCode::SuperLeft, true), Some((0x1D, false)));
+        assert_eq!(keycode_to_ps2_set1(KeyCode::ControlLeft, true), Some((0x5B, true)));
+    }
+
+    #[test]
+    fn test_local_viewer_ctrl_alt_hotkey_never_leaks_task_switching_shortcuts() {
+        use super::is_local_viewer_ctrl_alt_hotkey;
+
+        // Task switching & system chords MUST stay `false` so WH_KEYBOARD_LL captures them for
+        // the controlled Host instead of switching the controller's own windows.
+        for shift in [false, true] {
+            assert!(!is_local_viewer_ctrl_alt_hotkey(0x09 /* Tab */, shift));
+            assert!(!is_local_viewer_ctrl_alt_hotkey(0x1B /* Esc */, shift));
+            assert!(!is_local_viewer_ctrl_alt_hotkey(0x20 /* Space */, shift));
+            assert!(!is_local_viewer_ctrl_alt_hotkey(0x73 /* F4 */, shift));
+            assert!(!is_local_viewer_ctrl_alt_hotkey(0x2E /* Delete */, shift));
+        }
+        // Only AetherDesk's explicit local Viewer toolbar hotkeys pass through to `winit`.
+        for vk in [0x53u32, 0x48, 0x52, 0x4D, 0x56, 0x41, 0x46, 0x31, 0x39] {
+            assert!(is_local_viewer_ctrl_alt_hotkey(vk, false));
+            assert!(!is_local_viewer_ctrl_alt_hotkey(vk, true));
+        }
+        assert!(is_local_viewer_ctrl_alt_hotkey(0x5A /* Z */, true));
+        assert!(is_local_viewer_ctrl_alt_hotkey(0x51 /* Q */, true));
+        assert!(!is_local_viewer_ctrl_alt_hotkey(0x5A /* Z */, false));
+        assert!(!is_local_viewer_ctrl_alt_hotkey(0x51 /* Q */, false));
+    }
+}
+
+/// Parses `AETHER_MAC_SWAP_CMD_CTRL` (defaults to `false` so physical Win/Command maps 1:1 to
+/// Windows `Win` `0x5B/0x5C` and `Control` maps 1:1 to `Ctrl` `0x1D`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_mac_swap_cmd_ctrl_env(raw: Option<&str>) -> bool {
+    matches!(
+        raw.unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Returns `true` strictly for AetherDesk's own local Viewer `Ctrl+Alt+*` shortcuts handled by
+/// `winit`. Every other `Alt+*` and `Ctrl+Alt+*` chord (notably `Alt+Tab`, `Ctrl+Alt+Tab`,
+/// `Alt+Esc`, `Ctrl+Alt+Esc`, `Alt+Space`, `Alt+F4`) returns `false` so `win_ll_hook` intercepts
+/// and forwards it exclusively to the controlled Host.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_local_viewer_ctrl_alt_hotkey(vk: u32, shift_down: bool) -> bool {
+    if shift_down {
+        matches!(vk, 0x5A /* Z */ | 0x51 /* Q */)
+    } else {
+        matches!(
+            vk,
+            0x53 /* S */
+                | 0x48 /* H */
+                | 0x52 /* R */
+                | 0x4D /* M */
+                | 0x56 /* V */
+                | 0x41 /* A */
+                | 0x46 /* F */
+                | 0x31..=0x39 /* 1..=9 */
+        )
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -5458,12 +5542,18 @@ mod win_ll_hook {
     const WM_KEYUP: usize = 0x0101;
     const WM_SYSKEYDOWN: usize = 0x0104;
     const WM_SYSKEYUP: usize = 0x0105;
+    const VK_SHIFT: i32 = 0x10;
+    const VK_SHIFT_U32: u32 = 0x10;
     const VK_CONTROL: i32 = 0x11;
     const VK_CONTROL_U32: u32 = 0x11;
     const VK_MENU: u32 = 0x12;
     const VK_ESCAPE: u32 = 0x1B;
     const VK_LWIN: u32 = 0x5B;
     const VK_RWIN: u32 = 0x5C;
+    const VK_LSHIFT: i32 = 0xA0;
+    const VK_RSHIFT: i32 = 0xA1;
+    const VK_LSHIFT_U32: u32 = 0xA0;
+    const VK_RSHIFT_U32: u32 = 0xA1;
     const VK_LCONTROL: i32 = 0xA2;
     const VK_RCONTROL: i32 = 0xA3;
     const VK_LCONTROL_U32: u32 = 0xA2;
@@ -5475,6 +5565,7 @@ mod win_ll_hook {
     const KEYEVENTF_KEYUP: u32 = 0x0002;
     const LLKHF_EXTENDED: u32 = 0x01;
     const LLKHF_INJECTED: u32 = 0x10;
+    const LLKHF_ALTDOWN: u32 = 0x20;
 
     #[repr(C)]
     struct KbdLlHookStruct {
@@ -5562,6 +5653,8 @@ mod win_ll_hook {
     static TARGET_PID: AtomicU32 = AtomicU32::new(0);
     static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static LOCAL_HOTKEY_ALT_GRANT: AtomicBool = AtomicBool::new(false);
     static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
     static CAPTURE_ENABLED: AtomicBool = AtomicBool::new(true);
     static LWIN_HELD: AtomicBool = AtomicBool::new(false);
@@ -5712,6 +5805,7 @@ mod win_ll_hook {
         if RALT_HELD.swap(false, Ordering::Relaxed) {
             send_key(0x38, true, false);
         }
+        LOCAL_HOTKEY_ALT_GRANT.store(false, Ordering::Release);
     }
 
     /// Queries Win32 live foreground window directly against `TARGET_HWND` / `TARGET_PID`,
@@ -5745,6 +5839,13 @@ mod win_ll_hook {
             || ((GetAsyncKeyState(VK_RCONTROL) as u16) & 0x8000) != 0
     }
 
+    #[inline]
+    unsafe fn is_shift_down() -> bool {
+        ((GetAsyncKeyState(VK_SHIFT) as u16) & 0x8000) != 0
+            || ((GetAsyncKeyState(VK_LSHIFT) as u16) & 0x8000) != 0
+            || ((GetAsyncKeyState(VK_RSHIFT) as u16) & 0x8000) != 0
+    }
+
     unsafe extern "system" fn ll_kbd_proc(code: i32, w_param: usize, l_param: isize) -> isize {
         if code == HC_ACTION && l_param != 0 {
             let kb = &*(l_param as *const KbdLlHookStruct);
@@ -5772,6 +5873,14 @@ mod win_ll_hook {
                     let is_ralt = vk == VK_RMENU;
                     let is_alt = is_lalt || is_ralt || vk == VK_MENU;
                     let is_ctrl_key = matches!(vk, VK_CONTROL_U32 | VK_LCONTROL_U32 | VK_RCONTROL_U32);
+                    let is_shift_key = matches!(vk, VK_SHIFT_U32 | VK_LSHIFT_U32 | VK_RSHIFT_U32);
+                    // International keyboard layouts synthesize a fake `VK_LCONTROL` (`0x21D`)
+                    // ahead of `AltGr`; drop it while focused so it never spoofs `ctrl_down`.
+                    let is_fake_altgr_lctrl =
+                        vk == VK_LCONTROL_U32 && (kb.scan_code & 0xFFF) == 0x21D;
+                    if fg && is_fake_altgr_lctrl {
+                        return 1;
+                    }
 
                     let (scan_code, extended) = if is_lwin {
                         (0x5Bu16, true)
@@ -5816,27 +5925,39 @@ mod win_ll_hook {
                         LWIN_HELD.load(Ordering::Relaxed) || RWIN_HELD.load(Ordering::Relaxed);
                     let alt_held =
                         LALT_HELD.load(Ordering::Relaxed) || RALT_HELD.load(Ordering::Relaxed);
+                    let alt_active = alt_held || (kb.flags & LLKHF_ALTDOWN) != 0;
                     let ctrl_down = is_ctrl_down();
 
-                    // Escape hatch: if the user holds `Alt` and then adds `Ctrl` (e.g. local
-                    // `Ctrl+Alt+R/F/M/Del`), cleanly release remote `Alt` and pass through locally.
-                    if fg && alt_held && !win_held && (is_ctrl_key || ctrl_down) && !must_release {
+                    // Selective local Viewer shortcut escape hatch: allow ONLY AetherDesk's own
+                    // `Ctrl+Alt+*` toolbar hotkeys (`F/R/S/M/V/A/H/1..9` & `Shift+Z/Q`) through to
+                    // `winit` after releasing remote `Alt`. Every other `Alt+*` and `Ctrl+Alt+*`
+                    // chord (`Alt+Tab`, `Ctrl+Alt+Tab`, `Alt+Esc`, `Ctrl+Alt+Esc`, `Alt+Space`,
+                    // `Alt+F4`) is intercepted exclusively for the controlled Host!
+                    if fg
+                        && pressed
+                        && !win_held
+                        && ctrl_down
+                        && alt_active
+                        && !is_ctrl_key
+                        && !is_shift_key
+                        && !is_alt
+                        && super::is_local_viewer_ctrl_alt_hotkey(vk, is_shift_down())
+                    {
                         release_held_alt_keys();
+                        LOCAL_HOTKEY_ALT_GRANT.store(true, Ordering::Release);
                         return CallNextHookEx(0, code, w_param, l_param);
                     }
 
                     // Intercept exclusively for the remote Host when Viewer is foreground:
-                    // 1. LWin/RWin press + EVERY chord key while Win is held (`Win`, `Win+D/E/R/Tab/Arrows/...`).
+                    // 1. LWin/RWin press + EVERY chord key while Win is held (`Win`, `Win+D/E/R/Tab/...`).
                     // 2. `Ctrl+Esc` (opens remote Start Menu instead of local Start Menu).
-                    // 3. Pure Alt press + EVERY chord key while Alt is held when Ctrl is NOT held
-                    //    (`Alt+Tab/F4/Space/Esc/A/S/Enter/Arrows/...`), all on this single hook thread
-                    //    in strict hardware chronological order!
+                    // 3. Alt press + EVERY `Alt+*` and `Ctrl+Alt+*` chord key (including `Alt+Tab`
+                    //    and `Ctrl+Alt+Tab` task switching!) except the local Viewer hotkeys above.
                     let is_ctrl_esc = pressed && ctrl_down && vk == VK_ESCAPE;
-                    let grab_when_focused = fg
-                        && ((pressed && is_win)
-                            || win_held
-                            || is_ctrl_esc
-                            || (((pressed && is_alt) || (alt_held && !is_ctrl_key)) && !ctrl_down));
+                    let is_alt_chord =
+                        (pressed && is_alt) || (alt_active && !is_ctrl_key && !is_shift_key);
+                    let grab_when_focused =
+                        fg && ((pressed && is_win) || win_held || is_ctrl_esc || is_alt_chord);
 
                     if grab_when_focused || must_release {
                         if is_lwin {
@@ -5925,9 +6046,11 @@ mod win_ll_hook {
                 let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_kbd_proc, hmod, 0);
                 if hook == 0 {
                     tracing::warn!("SetWindowsHookExW(WH_KEYBOARD_LL) failed; Win/Alt+Tab grab inactive");
+                    HOOK_ACTIVE.store(false, Ordering::Release);
                     HOOK_THREAD_ID.store(0, Ordering::Release);
                     return;
                 }
+                HOOK_ACTIVE.store(true, Ordering::Release);
                 tracing::info!("Viewer WH_KEYBOARD_LL system shortcut hook installed (PID={my_pid})");
                 let mut msg = Msg::default();
                 while GetMessageW(&mut msg, 0, 0, 0) > 0 {
@@ -5947,6 +6070,7 @@ mod win_ll_hook {
                     DispatchMessageW(&msg);
                 }
                 let _ = UnhookWindowsHookEx(hook);
+                HOOK_ACTIVE.store(false, Ordering::Release);
                 HOOK_THREAD_ID.store(0, Ordering::Release);
             });
     }
@@ -5955,6 +6079,14 @@ mod win_ll_hook {
         CAPTURE_ENABLED.load(Ordering::Relaxed)
             && !MODAL_OPEN.load(Ordering::Relaxed)
             && HOOK_THREAD_ID.load(Ordering::Acquire) != 0
+    }
+
+    pub fn is_hook_active() -> bool {
+        HOOK_ACTIVE.load(Ordering::Acquire) && is_grabbing()
+    }
+
+    pub fn take_local_hotkey_alt_grant() -> bool {
+        LOCAL_HOTKEY_ALT_GRANT.swap(false, Ordering::AcqRel)
     }
 
     pub fn is_modifier_latched(code: winit::keyboard::KeyCode) -> bool {

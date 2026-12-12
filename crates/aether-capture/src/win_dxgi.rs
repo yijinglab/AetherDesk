@@ -58,6 +58,7 @@ const DXGI_ERROR_UNSUPPORTED_HR: HRESULT = HRESULT(0x887A0004u32 as i32);
 const DXGI_ERROR_NOT_CURRENTLY_AVAILABLE_HR: HRESULT = HRESULT(0x887A0022u32 as i32);
 const DXGI_ERROR_SESSION_DISCONNECTED_HR: HRESULT = HRESULT(0x887A0028u32 as i32);
 const E_ACCESSDENIED_HR: HRESULT = HRESULT(0x80070005u32 as i32);
+const E_INVALIDARG_HR: HRESULT = HRESULT(0x80070057u32 as i32);
 
 const GDI_FALLBACK_MIN_INTERVAL: Duration = Duration::from_millis(16);
 const GDI_DXGI_RECOVERY_PROBE_INTERVAL: Duration = Duration::from_secs(2);
@@ -946,6 +947,7 @@ impl DxgiCapturer {
 
     fn is_transient_dupl_error(code: HRESULT) -> bool {
         code == E_ACCESSDENIED_HR
+            || code == E_INVALIDARG_HR
             || code == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE_HR
             || code == DXGI_ERROR_UNSUPPORTED_HR
             || code == DXGI_ERROR_SESSION_DISCONNECTED_HR

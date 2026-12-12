@@ -398,7 +398,7 @@ impl AmfEncoder {
     unsafe fn configure_properties(&mut self, bitrate_kbps: u32, fps: u32) {
         let (capped_kbps, max_peak_bps) = self.clamp_codec_kbps(bitrate_kbps);
         let bitrate_bps = u64::from(capped_kbps) * 1_000;
-        let peak_bps = ((bitrate_bps * 3) / 2)
+        let peak_bps = ((bitrate_bps * 13) / 10)
             .min(max_peak_bps)
             .max(bitrate_bps);
         let enc_fps = self.effective_rc_fps(fps);
@@ -412,8 +412,8 @@ impl AmfEncoder {
         };
         let static_vbv_ref_bps = bitrate_bps.max(static_vbv_floor).min(max_peak_bps);
         let vbv_bits = self.compute_vbv_bits(static_vbv_ref_bps, enc_fps);
-        let init_max_qp_i: i64 = 26;
-        let init_max_qp_p: i64 = 28;
+        let init_max_qp_i: i64 = 29;
+        let init_max_qp_p: i64 = 31;
         self.applied_bitrate_bps = bitrate_bps;
         self.applied_rc_fps = enc_fps;
         self.last_rate_update = Instant::now();
@@ -527,15 +527,14 @@ impl AmfEncoder {
                 set_prop(self.encoder, "HevcMinQP_P", AMFVariantStruct::from_i64(18));
                 set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(init_max_qp_i));
                 set_prop(self.encoder, "HevcMaxQP_P", AMFVariantStruct::from_i64(init_max_qp_p));
-                // Keep 1/4-pixel luma (1/8-pixel chroma) motion estimation active at 2K across all
-                // AMD GPUs and at 4K on Vega/RDNA+ so slow scrolling never blurs or shifts chroma;
-                // only disable 4K quarter-pel on legacy Polaris VCE 3.4 to keep frame time <16 ms.
+                // Disable quarter-pel ME at >=2560x1440 across AMD VCN / Ryzen UMA GPUs (keeping
+                // half-pel ME enabled) so 2K/4K dragging stays <10 ms/frame without VCN stalls.
                 let _ = try_set_prop(
                     self.encoder,
                     "HevcMotionHalfPixel",
                     AMFVariantStruct::from_bool(true),
                 );
-                let enable_qpel = !(self.is_polaris && (self.width >= 3200 || self.height >= 1800));
+                let enable_qpel = self.width < 2560 && self.height < 1440;
                 let _ = try_set_prop(
                     self.encoder,
                     "HevcQuarterPixel",
@@ -628,7 +627,7 @@ impl AmfEncoder {
                     "HalfPixel",
                     AMFVariantStruct::from_bool(true),
                 );
-                let enable_qpel = !(self.is_polaris && (self.width >= 3200 || self.height >= 1800));
+                let enable_qpel = self.width < 2560 && self.height < 1440;
                 let _ = try_set_prop(
                     self.encoder,
                     "QuarterPixel",
@@ -672,10 +671,10 @@ impl AmfEncoder {
             (38i64, 40i64)
         } else if self.idr_boost <= 1 {
             // Tier-5 Public Relay (`idr_boost == 1`): keep 4K IDR bursts compact while preserving
-            // crisp 1px text and chroma on P-frames at MaxQP 28.
-            (30i64, 28i64)
+            // crisp 1px text on P-frames at MaxQP 31.
+            (32i64, 31i64)
         } else {
-            (26i64, 28i64)
+            (29i64, 31i64)
         };
         let _lock = AmfD3d11Lock::acquire(self.multithread.as_ref());
         unsafe {
@@ -740,7 +739,7 @@ impl AmfEncoder {
         let peak_bps = if self.qp_cap_released {
             bitrate_bps
         } else {
-            ((bitrate_bps * 3) / 2)
+            ((bitrate_bps * 13) / 10)
                 .min(max_peak_bps)
                 .max(bitrate_bps)
         };

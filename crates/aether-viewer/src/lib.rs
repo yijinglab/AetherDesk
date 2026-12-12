@@ -527,66 +527,108 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
     }
 
-    // Initial connection (fail-fast if target/passcode is wrong on first connect).
-    let (first_session, first_plan, first_monitor) = rt.block_on(async {
-        let node = AetherNode::bind_viewer(
-            config.identity.clone(),
-            config.signal_url.clone(),
-            relay_clean.clone(),
-        )
-        .await?;
-        let mut s = node
-            .connect_viewer_with_caps(&config.target, &config.passcode, requested_caps)
-            .await?;
-        let start_tier = shared_negotiator.lock().active_tier();
-        let est_window = estimate_initial_viewport_size(s.desktop_width, s.desktop_height);
-        let plan = plan_for_tier(
-            config.resolution,
-            (s.desktop_width, s.desktop_height),
-            est_window,
-            plan_fps,
-            start_tier,
-        );
-        if (s.granted_caps & CAP_CODEC_NEGOTIATION) != 0 && start_tier > CodecTier::HevcHardware {
-            s.send_control(&ControlMessage::RequestCodecTier {
-                tier: start_tier.to_u8(),
-                reason: format!("viewer startup tier {}", start_tier.short_label()),
-            })
-            .await?;
-        }
-        for msg in stream_control_messages_with_policy(
-            plan,
-            fps,
-            bitrate_mbps,
-            effective_yuv444,
-            start_tier.uses_hevc(),
-            fluid_motion,
-        ) {
-            if start_tier.clamps_to_1080p()
-                && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. })
-            {
-                continue;
-            }
-            s.send_control(&msg).await?;
-        }
-        let mon_total = s.monitor_count.max(1);
-        let start_mon = if mon_total > 1 {
-            config.initial_monitor % mon_total
-        } else {
-            0
-        };
-        if start_mon > 0 {
-            s.send_control(&ControlMessage::SwitchMonitor {
-                monitor_index: start_mon,
-            })
-            .await?;
-        }
-        if !config.audio_enabled && (s.granted_caps & CAP_AUDIO_CONTROL) != 0 {
-            let _ = s
-                .send_control(&ControlMessage::SetAudioMuted { muted: true })
+    // Initial connection (fail-fast if target/passcode is wrong on first connect; transparent
+    // one-shot fallback to legacy identity when connecting to an un-upgraded <= v0.2.119 Host).
+    let (first_session, first_plan, first_monitor, first_used_legacy) = rt.block_on(async {
+        let dial_once = |use_legacy: bool| {
+            let identity = config.identity.clone();
+            let signal_url = config.signal_url.clone();
+            let relay_url = relay_clean.clone();
+            let target = config.target.clone();
+            let passcode = config.passcode.clone();
+            let neg = shared_negotiator.clone();
+            async move {
+                let node = if use_legacy {
+                    AetherNode::bind_viewer_legacy_identity(identity, signal_url, relay_url).await?
+                } else {
+                    AetherNode::bind_viewer(identity, signal_url, relay_url).await?
+                };
+                let mut s = match node
+                    .connect_viewer_with_caps(&target, &passcode, requested_caps)
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(err) => {
+                        node.shutdown().await;
+                        return Err(err);
+                    }
+                };
+                let start_tier = neg.lock().active_tier();
+                let est_window = estimate_initial_viewport_size(s.desktop_width, s.desktop_height);
+                let plan = plan_for_tier(
+                    config.resolution,
+                    (s.desktop_width, s.desktop_height),
+                    est_window,
+                    plan_fps,
+                    start_tier,
+                );
+                let setup_res: anyhow::Result<u8> = async {
+                    if (s.granted_caps & CAP_CODEC_NEGOTIATION) != 0
+                        && start_tier > CodecTier::HevcHardware
+                    {
+                        s.send_control(&ControlMessage::RequestCodecTier {
+                            tier: start_tier.to_u8(),
+                            reason: format!("viewer startup tier {}", start_tier.short_label()),
+                        })
+                        .await?;
+                    }
+                    for msg in stream_control_messages_with_policy(
+                        plan,
+                        fps,
+                        bitrate_mbps,
+                        effective_yuv444,
+                        start_tier.uses_hevc(),
+                        fluid_motion,
+                    ) {
+                        if start_tier.clamps_to_1080p()
+                            && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. })
+                        {
+                            continue;
+                        }
+                        s.send_control(&msg).await?;
+                    }
+                    let mon_total = s.monitor_count.max(1);
+                    let start_mon = if mon_total > 1 {
+                        config.initial_monitor % mon_total
+                    } else {
+                        0
+                    };
+                    if start_mon > 0 {
+                        s.send_control(&ControlMessage::SwitchMonitor {
+                            monitor_index: start_mon,
+                        })
+                        .await?;
+                    }
+                    if !config.audio_enabled && (s.granted_caps & CAP_AUDIO_CONTROL) != 0 {
+                        let _ = s
+                            .send_control(&ControlMessage::SetAudioMuted { muted: true })
+                            .await;
+                    }
+                    Ok(start_mon)
+                }
                 .await;
+                match setup_res {
+                    Ok(start_mon) => Ok((s, plan, start_mon)),
+                    Err(err) => {
+                        node.shutdown().await;
+                        Err(err)
+                    }
+                }
+            }
+        };
+        match dial_once(false).await {
+            Ok((s, plan, mon)) => {
+                Ok::<(ViewerSession, StreamPlan, u8, bool), anyhow::Error>((s, plan, mon, false))
+            }
+            Err(err) if format!("{err:#}").contains("TLS identity mismatch") => {
+                tracing::info!(
+                    "peer rejected ephemeral viewer transport key (legacy <=v0.2.119 Host); retrying with persistent identity"
+                );
+                let (s, plan, mon) = dial_once(true).await?;
+                Ok((s, plan, mon, true))
+            }
+            Err(err) => Err(err),
         }
-        Ok::<(ViewerSession, StreamPlan, u8), anyhow::Error>((s, plan, start_mon))
     })?;
 
     let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
@@ -612,6 +654,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         let mut cur_scale = config.scale;
         let mut cur_monitor = first_monitor;
         let mut cur_audio_muted = !config.audio_enabled;
+        let mut use_legacy_viewer_identity = first_used_legacy;
         let mut first_bundle = Some((first_session, first_plan));
         let mut reconnect_kind = ReconnectReason::HostUpdating;
         let mut attempt: u32 = 0;
@@ -686,20 +729,38 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                     break;
                 }
 
-                // Interruptible dial bounded to 4.5s per attempt so the control window never feels stuck.
+                // Interruptible dial bounded to 12s per attempt so custom-relay probe, signal
+                // resolve, online(), QUIC connect, and SPAKE2+/Ed25519 handshake complete cleanly.
                 let dial_res = cur_res;
                 let dial_mon = cur_monitor;
                 let dial_muted = cur_audio_muted;
+                let dial_legacy = use_legacy_viewer_identity;
                 let dial_fut = async {
-                    let node = AetherNode::bind_viewer(
-                        config.identity.clone(),
-                        config.signal_url.clone(),
-                        relay_clean.clone(),
-                    )
-                    .await?;
-                    let mut s = node
+                    let node = if dial_legacy {
+                        AetherNode::bind_viewer_legacy_identity(
+                            config.identity.clone(),
+                            config.signal_url.clone(),
+                            relay_clean.clone(),
+                        )
+                        .await?
+                    } else {
+                        AetherNode::bind_viewer(
+                            config.identity.clone(),
+                            config.signal_url.clone(),
+                            relay_clean.clone(),
+                        )
+                        .await?
+                    };
+                    let mut s = match node
                         .connect_viewer_with_caps(&config.target, &config.passcode, requested_caps)
-                        .await?;
+                        .await
+                    {
+                        Ok(s) => s,
+                        Err(err) => {
+                            node.shutdown().await;
+                            return Err(err);
+                        }
+                    };
                     let cur_tier = neg_net.lock().active_tier();
                     let plan = plan_for_tier(
                         dial_res,
@@ -708,46 +769,58 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                         plan_fps,
                         cur_tier,
                     );
-                    if (s.granted_caps & CAP_CODEC_NEGOTIATION) != 0
-                        && cur_tier > CodecTier::HevcHardware
-                    {
-                        s.send_control(&ControlMessage::RequestCodecTier {
-                            tier: cur_tier.to_u8(),
-                            reason: format!("viewer reconnect tier {}", cur_tier.short_label()),
-                        })
-                        .await?;
-                    }
-                    for msg in stream_control_messages_with_policy(
-                        plan,
-                        fps,
-                        bitrate_mbps,
-                        effective_yuv444,
-                        cur_tier.uses_hevc(),
-                        fluid_motion,
-                    ) {
-                        if cur_tier.clamps_to_1080p()
-                            && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. })
+                    let setup_res: anyhow::Result<u8> = async {
+                        if (s.granted_caps & CAP_CODEC_NEGOTIATION) != 0
+                            && cur_tier > CodecTier::HevcHardware
                         {
-                            continue;
+                            s.send_control(&ControlMessage::RequestCodecTier {
+                                tier: cur_tier.to_u8(),
+                                reason: format!("viewer reconnect tier {}", cur_tier.short_label()),
+                            })
+                            .await?;
                         }
-                        s.send_control(&msg).await?;
+                        for msg in stream_control_messages_with_policy(
+                            plan,
+                            fps,
+                            bitrate_mbps,
+                            effective_yuv444,
+                            cur_tier.uses_hevc(),
+                            fluid_motion,
+                        ) {
+                            if cur_tier.clamps_to_1080p()
+                                && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. })
+                            {
+                                continue;
+                            }
+                            s.send_control(&msg).await?;
+                        }
+                        let mon_total = s.monitor_count.max(1);
+                        let eff_mon = dial_mon % mon_total;
+                        if eff_mon > 0 {
+                            s.send_control(&ControlMessage::SwitchMonitor {
+                                monitor_index: eff_mon,
+                            })
+                            .await?;
+                        }
+                        if dial_muted && (s.granted_caps & CAP_AUDIO_CONTROL) != 0 {
+                            let _ = s
+                                .send_control(&ControlMessage::SetAudioMuted { muted: true })
+                                .await;
+                        }
+                        Ok(eff_mon)
                     }
-                    let mon_total = s.monitor_count.max(1);
-                    let eff_mon = dial_mon % mon_total;
-                    if eff_mon > 0 {
-                        s.send_control(&ControlMessage::SwitchMonitor {
-                            monitor_index: eff_mon,
-                        })
-                        .await?;
+                    .await;
+                    match setup_res {
+                        Ok(eff_mon) => {
+                            Ok::<(ViewerSession, StreamPlan, u8), anyhow::Error>((s, plan, eff_mon))
+                        }
+                        Err(err) => {
+                            node.shutdown().await;
+                            Err(err)
+                        }
                     }
-                    if dial_muted && (s.granted_caps & CAP_AUDIO_CONTROL) != 0 {
-                        let _ = s
-                            .send_control(&ControlMessage::SetAudioMuted { muted: true })
-                            .await;
-                    }
-                    Ok::<(ViewerSession, StreamPlan, u8), anyhow::Error>((s, plan, eff_mon))
                 };
-                let dial_timed = tokio::time::timeout(Duration::from_millis(4500), dial_fut);
+                let dial_timed = tokio::time::timeout(Duration::from_millis(12_000), dial_fut);
                 tokio::pin!(dial_timed);
                 let dial_outcome = loop {
                     tokio::select! {
@@ -785,6 +858,12 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                         tracing::warn!(
                             "auto-reconnect attempt {attempt}/{max_attempts} failed: {err_str}"
                         );
+                        if !use_legacy_viewer_identity && err_str.contains("TLS identity mismatch")
+                        {
+                            use_legacy_viewer_identity = true;
+                            attempt = attempt.saturating_sub(1);
+                            continue;
+                        }
                         let fatal_auth =
                             err_str.contains(aether_proto::AUTH_REJECT_INVALID_PASSCODE)
                                 || err_str.contains(aether_proto::AUTH_REJECT_INVALID_DUAL_PASSCODE)
@@ -806,7 +885,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                     }
                     Some(Err(_)) => {
                         tracing::warn!(
-                            "auto-reconnect attempt {attempt}/{max_attempts} timed out after 4.5s"
+                            "auto-reconnect attempt {attempt}/{max_attempts} timed out after 12s"
                         );
                         continue;
                     }
@@ -1741,7 +1820,14 @@ async fn drive_viewport_controls(
                 if matches!(action, ViewportAction::WindowFocused) {
                     emit_toolbar();
                     if let Some(ref cb) = clipboard_ctrl {
+                        cb.set_remote_window_focused(true);
                         cb.recheck_now();
+                    }
+                    continue;
+                }
+                if matches!(action, ViewportAction::WindowBlurred) {
+                    if let Some(ref cb) = clipboard_ctrl {
+                        cb.set_remote_window_focused(false);
                     }
                     continue;
                 }
@@ -1858,11 +1944,13 @@ async fn run_viewer_streams(
     let viewer_clip_cache = clipboard_staging_root();
     let (clip_local_tx, mut clip_local_rx) =
         tokio::sync::mpsc::unbounded_channel::<ClipboardItem>();
+    let viewer_window_focused = Arc::new(AtomicBool::new(true));
     let clipboard = if clip_sync_allowed {
-        match ClipboardBridge::spawn_rich_with_options(
+        match ClipboardBridge::spawn_rich_with_focus(
             viewer_clip_cache.clone(),
             clip_files_allowed,
             false,
+            Some(viewer_window_focused),
             move |item| clip_local_tx.send(item).is_ok(),
         ) {
             Ok(bridge) => Some(bridge),
@@ -2398,6 +2486,9 @@ async fn run_viewer_streams(
                     ) {
                         last_decoded_seq = seq;
                         pending.retain(|&s, _| s > last_decoded_seq);
+                    } else {
+                        ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
+                        skip_drain = true;
                     }
                 } else if awaiting_recovery_keyframe {
                     // Reject broken-chain P-frames while awaiting IDR recovery so corrupted motion
@@ -2442,6 +2533,9 @@ async fn run_viewer_streams(
                     &mut decode_samples,
                 ) {
                     last_decoded_seq = seq;
+                } else {
+                    ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
+                    skip_drain = true;
                 }
 
                 if !skip_drain {
@@ -2568,13 +2662,16 @@ async fn run_viewer_streams(
     let qdelay_dgram = queue_delay_shared.clone();
     let proxy_dgram_close = proxy.clone();
     let audio_dgram = audio_handle.clone();
-    let (shard_tx, shard_rx) = std::sync::mpsc::sync_channel::<(Bytes, u32)>(1024);
+    let (shard_tx, shard_rx) = std::sync::mpsc::sync_channel::<(Bytes, u32)>(4096);
     let reasm_stop = Arc::new(AtomicBool::new(false));
     let reasm_stop_worker = reasm_stop.clone();
     let epoch_reasm = epoch;
     let conn_nack = session.conn.clone();
     let udp_fp_nack = viewer_udp_fp.clone();
     let rtt_reasm = latest_rtt_us.clone();
+    let ack_seq_reasm = highest_acked_seq.clone();
+    let pli_reasm = need_pli_keyframe.clone();
+    let notify_reasm = ack_notify.clone();
     let reasm_handle = std::thread::Builder::new()
         .name("aether-fec-reasm".into())
         .spawn(move || {
@@ -2681,13 +2778,60 @@ async fn run_viewer_streams(
                 if let Some(dl) = gap_flush_deadline {
                     if Instant::now() >= dl {
                         gap_flush_deadline = None;
+                        let now_us = epoch_reasm.elapsed().as_micros() as u32;
+                        let (_, nack_grace) = compute_nack_grace();
                         for ready in reassembler.drain_ready_frames(true) {
                             push_reassembled(ready);
                         }
-                        if reassembler.has_inflight_nack() {
+                        // If the very last frame in flight lost >FEC shards and Host stopped
+                        // sending behind `queue_budget`/`max_in_flight`, `drain_ready_frames(true)`
+                        // returns empty — evict the stalled slot, release Host ACK credit, and
+                        // immediately fire a PLI so 0-FPS scroll deadlocks are impossible!
+                        let max_age_us = (nack_grace.as_micros() as u32).saturating_add(12_000);
+                        if let Some(evicted_seq) =
+                            reassembler.expire_stalled_incomplete(now_us, max_age_us)
+                        {
+                            for ready in reassembler.drain_ready_frames(true) {
+                                push_reassembled(ready);
+                            }
+                            ack_seq_reasm.fetch_max(evicted_seq, Ordering::Relaxed);
+                            pli_reasm.store(true, Ordering::Relaxed);
+                            send_fast_feedback_dgram(
+                                &udp_fp_nack,
+                                &conn_nack,
+                                evicted_seq,
+                                &loss_dgram,
+                                &qdelay_dgram,
+                                true,
+                            );
+                            notify_reasm.notify_one();
+                        }
+                        if reassembler.has_incomplete_slots() {
                             let (_, next_grace) = compute_nack_grace();
                             gap_flush_deadline = Some(Instant::now() + next_grace);
                         }
+                    }
+                } else if reassembler.has_incomplete_slots() {
+                    let now_us = epoch_reasm.elapsed().as_micros() as u32;
+                    let (_, nack_grace) = compute_nack_grace();
+                    let max_age_us = (nack_grace.as_micros() as u32).saturating_add(12_000);
+                    if let Some(evicted_seq) =
+                        reassembler.expire_stalled_incomplete(now_us, max_age_us)
+                    {
+                        for ready in reassembler.drain_ready_frames(true) {
+                            push_reassembled(ready);
+                        }
+                        ack_seq_reasm.fetch_max(evicted_seq, Ordering::Relaxed);
+                        pli_reasm.store(true, Ordering::Relaxed);
+                        send_fast_feedback_dgram(
+                            &udp_fp_nack,
+                            &conn_nack,
+                            evicted_seq,
+                            &loss_dgram,
+                            &qdelay_dgram,
+                            true,
+                        );
+                        notify_reasm.notify_one();
                     }
                 }
                 if last_decay.elapsed() >= Duration::from_millis(40) {
@@ -2708,7 +2852,7 @@ async fn run_viewer_streams(
         .expect("spawn aether-fec-reasm thread");
 
     let (udp_fp_tx, mut udp_fp_rx) =
-        tokio::sync::mpsc::channel::<aether_net::IncomingDatagram>(2048);
+        tokio::sync::mpsc::channel::<aether_net::IncomingDatagram>(4096);
     let dgram_task = tokio::spawn(async move {
         let mut last_cursor_seq = 0u32;
         loop {

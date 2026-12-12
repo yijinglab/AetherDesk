@@ -165,7 +165,6 @@ impl ClientHandle {
 
 struct ClientSlot {
     active: ClientHandle,
-    inactive: Vec<ClientHandle>,
 }
 
 #[derive(Default)]
@@ -188,13 +187,13 @@ impl ClientRegistry {
                 old.active.store(false, Ordering::Release);
                 let msg = status_same_endpoint_frame(old.proto);
                 old.try_send_ctrl(msg);
-                slot.inactive.push(old);
+                // Immediately shut down the superseded socket instead of stashing it in an
+                // `inactive` queue so a half-dead zombie WebSocket can NEVER be resurrected into
+                // `slot.active` on unregister and blackhole reconnect traffic.
+                old.shutdown();
             }
             Entry::Vacant(entry) => {
-                entry.insert(ClientSlot {
-                    active: handle,
-                    inactive: Vec::new(),
-                });
+                entry.insert(ClientSlot { active: handle });
                 stats.active_clients.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -220,20 +219,11 @@ impl ClientRegistry {
         self.clients.remove_if_mut(&endpoint_id, |_key, slot| {
             if slot.active.conn_id == conn_id {
                 slot.active.active.store(false, Ordering::Release);
-                if let Some(promoted) = slot.inactive.pop() {
-                    promoted.active.store(true, Ordering::Release);
-                    let healthy = status_healthy_frame(promoted.proto);
-                    promoted.try_send_ctrl(healthy);
-                    slot.active = promoted;
-                    false
-                } else {
-                    if let Some((_, peers)) = self.sent_to.remove(&endpoint_id) {
-                        notify_peers = Some(peers);
-                    }
-                    true
+                if let Some((_, peers)) = self.sent_to.remove(&endpoint_id) {
+                    notify_peers = Some(peers);
                 }
+                true
             } else {
-                slot.inactive.retain(|c| c.conn_id != conn_id);
                 false
             }
         });
@@ -254,11 +244,7 @@ impl ClientRegistry {
 
     fn shutdown_all(&self) {
         for entry in self.clients.iter() {
-            let slot = entry.value();
-            slot.active.shutdown();
-            for old in &slot.inactive {
-                old.shutdown();
-            }
+            entry.value().active.shutdown();
         }
     }
 }
@@ -272,13 +258,6 @@ fn status_same_endpoint_frame(proto: RelayProtoVersion) -> Bytes {
             p.extend_from_slice(b"same endpoint connected");
             ws::build_server_ws_frame(0x82, &p)
         }
-    }
-}
-
-fn status_healthy_frame(proto: RelayProtoVersion) -> Bytes {
-    match proto {
-        RelayProtoVersion::V2 => ws::build_server_ws_frame(0x82, &[FRAME_STATUS, 0x00]),
-        RelayProtoVersion::V1 => ws::build_server_ws_frame(0x82, &[FRAME_HEALTH]),
     }
 }
 

@@ -316,8 +316,11 @@ pub struct NvencEncoder {
     profile: NvencProfile,
     /// QP ceiling lifted because the link is congested (see [`Self::set_qp_cap_released`]).
     qp_cap_released: bool,
-    /// Temporary tight QP ceiling (24/25) for stop-motion text sharpening settle P-frames.
+    /// Temporary tight QP ceiling (20/21) for stop-motion text sharpening settle P-frames.
     sharpness_boost: bool,
+    /// Latched when the driver rejects live VBV buffer resize so subsequent `reconfigure_rate`
+    /// calls skip redundant double `nvEncReconfigureEncoder` driver round-trips under D3D11 lock.
+    vbv_locked: bool,
     frame_idx: u32,
 }
 
@@ -440,12 +443,14 @@ impl NvencEncoder {
             VideoCodec::Hevc => NV_ENC_CODEC_HEVC_GUID,
         };
 
-        // Quality: keep NVENC P4 across 1080p/2K/4K 4:2:0 so sub-pixel RDO never skips weak
-        // colored text chroma residuals during slow scrolling; use P2 first only for 4K 4:4:4.
+        // Quality: use ultra-fast NVENC P2 at >=2560x1440 or 4:4:4 (1.5-3 ms 4K encode time with
+        // zero DWM drag contention; paired with `-2` chroma QP offset & 135 ms crisp settle P-frame),
+        // while keeping P4 at <=1920x1200 4:2:0.
         let preset_candidates: &[(NvGuid, &'static str)] = match profile {
-            NvencProfile::Quality if yuv444 && (width >= 3200 || height >= 1800) => &[
+            NvencProfile::Quality if width >= 2560 || height >= 1440 || yuv444 => &[
                 (NV_ENC_PRESET_P2_GUID, "P2"),
                 (NV_ENC_PRESET_P4_GUID, "P4"),
+                (NV_ENC_PRESET_P1_GUID, "P1"),
             ],
             NvencProfile::Quality => &[
                 (NV_ENC_PRESET_P4_GUID, "P4"),
@@ -574,6 +579,7 @@ impl NvencEncoder {
             profile,
             qp_cap_released: false,
             sharpness_boost: false,
+            vbv_locked: false,
             frame_idx: 0,
         })
     }
@@ -767,9 +773,11 @@ impl NvencEncoder {
             Some(q) => rc.max_qp.qp_inter_p == q.inter_p && rc.max_qp.qp_intra == q.intra,
             None => true,
         };
+        let vbv_match = self.vbv_locked
+            || (rc.vbv_buffer_size == plan.vbv_bits && rc.vbv_initial_delay == plan.vbv_bits);
         if rc.average_bit_rate == plan.average_bps
             && rc.max_bit_rate == plan.max_bps
-            && rc.vbv_buffer_size == plan.vbv_bits
+            && vbv_match
             && bitfields_match
             && max_qp_match
             && self.init_params.frame_rate_num == rc_fps
@@ -780,6 +788,10 @@ impl NvencEncoder {
         let saved_rc = self.encode_config.rc_params;
         let saved_fps = self.init_params.frame_rate_num;
         apply_rate_plan(&mut self.encode_config.rc_params, &plan, self.idr_scale);
+        if self.vbv_locked {
+            self.encode_config.rc_params.vbv_buffer_size = saved_rc.vbv_buffer_size;
+            self.encode_config.rc_params.vbv_initial_delay = saved_rc.vbv_initial_delay;
+        }
         self.init_params.frame_rate_num = rc_fps;
 
         let _lock = D3d11LockGuard::acquire(self.session.multithread.as_ref());
@@ -793,7 +805,12 @@ impl NvencEncoder {
         let mut st = unsafe { reconfig_fn(self.session.encoder, &mut params) };
         if st != NV_ENC_SUCCESS {
             // Some GeForce driver branches reject live VBV buffer size mutations without reset;
-            // retry preserving the session's initial VBV capacity so ABR never stalls or desyncs.
+            // retry preserving the session's initial VBV capacity and latch `vbv_locked` so future
+            // rate/QP checks never pay two synchronous driver calls under `D3d11LockGuard`.
+            let tried_vbv_change = !self.vbv_locked
+                && (self.encode_config.rc_params.vbv_buffer_size != saved_rc.vbv_buffer_size
+                    || self.encode_config.rc_params.vbv_initial_delay
+                        != saved_rc.vbv_initial_delay);
             self.encode_config.rc_params.vbv_buffer_size = saved_rc.vbv_buffer_size;
             self.encode_config.rc_params.vbv_initial_delay = saved_rc.vbv_initial_delay;
             let mut retry_init = self.init_params;
@@ -804,6 +821,9 @@ impl NvencEncoder {
                 bitfields: 0,
             };
             st = unsafe { reconfig_fn(self.session.encoder, &mut retry_params) };
+            if st == NV_ENC_SUCCESS && tried_vbv_change {
+                self.vbv_locked = true;
+            }
             if st != NV_ENC_SUCCESS
                 && (self.encode_config.rc_params.cb_qp_index_offset != 0
                     || self.encode_config.rc_params.cr_qp_index_offset != 0)
@@ -818,6 +838,9 @@ impl NvencEncoder {
                     bitfields: 0,
                 };
                 st = unsafe { reconfig_fn(self.session.encoder, &mut chroma_params) };
+                if st == NV_ENC_SUCCESS && tried_vbv_change {
+                    self.vbv_locked = true;
+                }
             }
             if st != NV_ENC_SUCCESS {
                 self.encode_config.rc_params = saved_rc;

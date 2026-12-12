@@ -310,7 +310,7 @@ pub async fn serve_authenticated_peer(
     stop_flag: Arc<AtomicBool>,
     updating_restart: Arc<AtomicBool>,
     on_notice: HostNotice,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let _timer_guard = WinTimerPeriodGuard::activate_1ms();
     let shared_cfg = Arc::new(Mutex::new(SharedEncoderState {
         decision: AbrDecision {
@@ -957,6 +957,7 @@ pub async fn serve_authenticated_peer(
                     if highest_frame_seq < highest_processed_fb_seq && !request_keyframe {
                         continue;
                     }
+                    let seq_advanced = highest_frame_seq > highest_processed_fb_seq;
                     highest_processed_fb_seq = highest_processed_fb_seq.max(highest_frame_seq);
                     let (measured_rtt_us, all_frames_acked, oldest_unacked_age_us) = {
                         let mut times = sent_times_ctrl.lock();
@@ -1071,6 +1072,8 @@ pub async fn serve_authenticated_peer(
                     };
                     // Live unacked head-of-line age backstop: detects standing queues mid-stall
                     // even when delayed ACKs haven't returned yet (`measured_rtt_us == 0`).
+                    // Cap duplicate heartbeat feedback (`!seq_advanced`) so repeated 500ms ticks
+                    // with a frozen `highest_frame_seq` never poison `ack_queue_us` past 500ms.
                     if oldest_unacked_age_us > 0 {
                         let base_floor = if ack_floor_us > 0 {
                             ack_floor_us
@@ -1079,8 +1082,11 @@ pub async fn serve_authenticated_peer(
                             if prev_min > 0 { prev_min } else { transport_rtt_us }
                         };
                         if base_floor > 0 {
-                            let inflight_excess = oldest_unacked_age_us
+                            let mut inflight_excess = oldest_unacked_age_us
                                 .saturating_sub(base_floor.saturating_add(16_000));
+                            if !seq_advanced && measured_rtt_us == 0 {
+                                inflight_excess = inflight_excess.min(80_000);
+                            }
                             ack_queue_us = ack_queue_us.max(inflight_excess);
                         }
                     }
@@ -1600,7 +1606,10 @@ pub async fn serve_authenticated_peer(
         // modal window-drag `MoveSize` / lower-priority `WM_PAINT` repaint loop.
         let mut pending_drag_move: Option<InputEvent> = None;
         let mut last_drag_move_at = Instant::now() - Duration::from_millis(20);
-        const DRAG_MOVE_COALESCE_INTERVAL: Duration = Duration::from_millis(7);
+        // Tracks a bare Win key press (`0x5B`/`0x5C`) with no chord key so coalesced network
+        // bursts never inject Win Down + Win Up 2 us apart (which Win11 Start Menu ignores).
+        let mut lone_win_press: Option<(u16, Instant)> = None;
+        const DRAG_MOVE_COALESCE_INTERVAL: Duration = Duration::from_millis(4);
         const STUCK_INPUT_RELEASE_TIMEOUT: Duration = Duration::from_millis(1800);
 
         let release_all_held = |injector: &mut InputInjector,
@@ -1657,6 +1666,7 @@ pub async fn serve_authenticated_peer(
                                buttons: &mut Vec<(aether_proto::MouseButtonKind, u16, u16)>,
                                pending_drag: &mut Option<InputEvent>,
                                last_drag_at: &mut Instant,
+                               lone_win: &mut Option<(u16, Instant)>,
                                last_warn: &mut Instant| {
             if events.is_empty() {
                 return;
@@ -1687,6 +1697,11 @@ pub async fn serve_authenticated_peer(
                         pressed: true,
                     } => {
                         keys.insert((scan_code, extended));
+                        if extended && matches!(scan_code, 0x5B | 0x5C) {
+                            *lone_win = Some((scan_code, Instant::now()));
+                        } else {
+                            *lone_win = None;
+                        }
                     }
                     InputEvent::KeyScanCode {
                         scan_code,
@@ -1694,6 +1709,17 @@ pub async fn serve_authenticated_peer(
                         pressed: false,
                     } => {
                         keys.remove(&(scan_code, extended));
+                        if extended && matches!(scan_code, 0x5B | 0x5C) {
+                            if let Some((down_sc, down_at)) = lone_win.take() {
+                                if down_sc == scan_code {
+                                    if let Some(rem) =
+                                        Duration::from_millis(24).checked_sub(down_at.elapsed())
+                                    {
+                                        std::thread::sleep(rem);
+                                    }
+                                }
+                            }
+                        }
                     }
                     InputEvent::MouseButton {
                         button,
@@ -1701,6 +1727,7 @@ pub async fn serve_authenticated_peer(
                         norm_x,
                         norm_y,
                     } => {
+                        *lone_win = None;
                         if let Some(slot) = buttons.iter_mut().find(|(b, _, _)| *b == button) {
                             slot.1 = norm_x;
                             slot.2 = norm_y;
@@ -1726,14 +1753,21 @@ pub async fn serve_authenticated_peer(
                         scan_code,
                         pressed: false,
                         ..
-                    } if matches!(scan_code & 0xFF, 0x2E | 0x2D)
+                    } if matches!(scan_code & 0xFF, 0x2E | 0x2D | 0x52 | 0x37 | 0x1F)
+                ) || matches!(
+                    ev,
+                    InputEvent::MouseButton {
+                        button: aether_proto::MouseButtonKind::Left,
+                        pressed: false,
+                        ..
+                    }
                 );
                 inject_checked(&ev, injector, last_warn);
                 if trigger_clip_recheck {
                     if let Some(ref cb) = clipboard_for_input {
                         let cb_recheck = cb.clone();
                         rt_input.spawn(async move {
-                            for delay_ms in [45u64, 135u64] {
+                            for delay_ms in [55u64, 150u64, 300u64] {
                                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                                 cb_recheck.recheck_now();
                             }
@@ -1774,6 +1808,7 @@ pub async fn serve_authenticated_peer(
                         &mut pressed_buttons,
                         &mut pending_drag_move,
                         &mut last_drag_move_at,
+                        &mut lone_win_press,
                         &mut last_inject_warn,
                     );
                     if pending_drag_move.is_some()
@@ -1821,6 +1856,7 @@ pub async fn serve_authenticated_peer(
                             &mut pressed_buttons,
                             &mut pending_drag_move,
                             &mut last_drag_move_at,
+                            &mut lone_win_press,
                             &mut last_inject_warn,
                         );
                         item = next;
@@ -1840,6 +1876,7 @@ pub async fn serve_authenticated_peer(
                 &mut pressed_buttons,
                 &mut pending_drag_move,
                 &mut last_drag_move_at,
+                &mut lone_win_press,
                 &mut last_inject_warn,
             );
         }
@@ -2058,7 +2095,7 @@ pub async fn serve_authenticated_peer(
         }
 
         let mut capturer = None;
-        for attempt in 0..8 {
+        for attempt in 0..25 {
             if stop_cap.load(Ordering::Relaxed) {
                 return;
             }
@@ -2074,14 +2111,14 @@ pub async fn serve_authenticated_peer(
                     break;
                 }
                 Err(err) => {
-                    if attempt == 7 {
+                    if attempt == 24 {
                         tracing::error!(
                             "failed to open DXGI monitor capture after retries: {err:#}"
                         );
                         stop_cap.store(true, Ordering::Relaxed);
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(80));
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
         }
@@ -2611,7 +2648,7 @@ pub async fn serve_authenticated_peer(
         path_rtt: Duration,
     }
 
-    let (pacer_tx, pacer_rx) = std::sync::mpsc::sync_channel::<EncodedSendJob>(1);
+    let (pacer_tx, pacer_rx) = std::sync::mpsc::sync_channel::<EncodedSendJob>(2);
     let pacer_queued = Arc::new(AtomicU32::new(0));
     let pacer_pending_bytes = Arc::new(AtomicU64::new(0));
     let pacer_dropped = Arc::new(AtomicBool::new(false));
@@ -2716,29 +2753,33 @@ pub async fn serve_authenticated_peer(
                         true
                     };
 
+                    let wan_chunk = ((u64::from(job.target_bitrate_kbps) * 125 / 1_000) / 1_150)
+                        .clamp(2, 12) as usize;
                     let pace_params =
                         if job.encoded.is_keyframe && !job.low_rtt_direct && datagrams.len() > 16 {
                             if active_udp_fp.is_some() {
-                                Some((16usize, Duration::from_millis(55)))
+                                Some((wan_chunk.min(12), Duration::from_millis(55)))
                             } else {
-                                Some((8usize, Duration::from_millis(85)))
+                                Some((wan_chunk.min(8), Duration::from_millis(85)))
                             }
                         } else if active_udp_fp.is_some()
                             && !job.low_rtt_direct
-                            && datagrams.len() > 24
+                            && datagrams.len() > 18
                         {
-                            let max_p_pace = (job.min_interval * 3 / 5)
-                                .clamp(Duration::from_millis(2), Duration::from_millis(10));
-                            Some((12usize, max_p_pace))
+                            let max_p_pace = (job.min_interval * 3 / 4)
+                                .clamp(Duration::from_millis(3), Duration::from_millis(12));
+                            Some((wan_chunk.min(10), max_p_pace))
                         } else if active_udp_fp.is_none()
                             && !job.low_rtt_direct
-                            && datagrams.len() > 16
+                            && datagrams.len() > 14
                         {
                             let max_p_pace = (job.min_interval * 3 / 4)
                                 .clamp(Duration::from_millis(4), Duration::from_millis(16));
-                            Some((8usize, max_p_pace))
+                            Some((wan_chunk.min(8), max_p_pace))
+                        } else if job.low_rtt_direct && total_dgram_bytes > 131_072 {
+                            Some((12usize, Duration::from_millis(12)))
                         } else if job.low_rtt_direct && datagrams.len() > 36 {
-                            Some((16usize, Duration::from_millis(3)))
+                            Some((12usize, Duration::from_millis(6)))
                         } else {
                             None
                         };
@@ -2892,8 +2933,11 @@ pub async fn serve_authenticated_peer(
             let mut last_telemetry_at = Instant::now();
             let mut backlog_active = false;
             let mut backlog_events: u32 = 0;
-            // When the local queue first went over budget in the current episode.
+            // When the local queue first went over budget in the current episode, and when it
+            // last stayed comfortably below half-budget (prevents sawtooth 1ms clear resets).
             let mut backlog_since: Option<Instant> = None;
+            let mut backlog_clear_since: Option<Instant> = None;
+            let mut last_pacer_drop_idr_at: Option<Instant> = None;
             // Standing-queue drain mode (see DRAIN_ENTER_US).
             let mut draining = false;
             // While set and in the future, the encoder's QP ceiling is released so it can obey a
@@ -2970,7 +3014,14 @@ pub async fn serve_authenticated_peer(
                     held_async_encoded = None;
                     pending_capture_ts.clear();
                     encoder.on_frame_dropped();
-                    shared_cfg.lock().force_keyframe = true;
+                    sender_backlog.store(true, Ordering::Relaxed);
+                    qp_cap_released_until = Some(Instant::now() + Duration::from_millis(1200));
+                    if last_pacer_drop_idr_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+                    {
+                        last_pacer_drop_idr_at = Some(Instant::now());
+                        shared_cfg.lock().force_keyframe = true;
+                    }
                 }
                 let local_drop_count = pacer_drop_count.load(Ordering::Relaxed);
                 let state_snap = *shared_cfg.lock();
@@ -3101,19 +3152,16 @@ pub async fn serve_authenticated_peer(
                 // directly from the oldest unacknowledged frame on the sender): hold new frames back
                 // immediately so latency never snowballs into multi-second stalls even when ACKs
                 // themselves are delayed behind ISP/relay bufferbloat.
-                let live_unacked_excess_us = if state_snap.highest_acked_seq > 0 {
-                    sent_times_enc
-                        .lock()
-                        .iter()
-                        .find(|&&(s, _, _)| s > state_snap.highest_acked_seq)
-                        .map(|&(_, sent_at, _)| {
-                            (sent_at.elapsed().as_micros().min(u128::from(u32::MAX)) as u32)
-                                .saturating_sub(ack_rtt_us)
-                        })
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
+                let mut state_snap = state_snap;
+                let live_unacked_excess_us = sent_times_enc
+                    .lock()
+                    .iter()
+                    .find(|&&(s, _, _)| s > state_snap.highest_acked_seq)
+                    .map(|&(_, sent_at, _)| {
+                        (sent_at.elapsed().as_micros().min(u128::from(u32::MAX)) as u32)
+                            .saturating_sub(ack_rtt_us)
+                    })
+                    .unwrap_or(0);
                 let effective_queue_us = if live_unacked_excess_us > 45_000 {
                     state_snap.ack_queue_us.max(live_unacked_excess_us)
                 } else {
@@ -3142,60 +3190,70 @@ pub async fn serve_authenticated_peer(
                 } else {
                     bdp_window
                 };
-                // Tight bounded stall recovery so a dropped feedback burst recovers cleanly without
-                // holding the encoder frozen for >1 s or flooding extra frames into congestion.
+                // Unified top-of-loop stall recovery: runs BEFORE BOTH `in_flight >= max_in_flight`
+                // AND `queued_bytes > queue_budget` so losing shards on 1..3 large 4K frames can
+                // NEVER deadlock the encoder at 0 FPS waiting for a frozen `highest_acked_seq`.
                 let stall_timeout = Duration::from_micros(u64::from(ack_rtt_us.max(4_000)) * 3)
                     .clamp(Duration::from_millis(160), Duration::from_millis(260));
                 let sent_seq = frame_seq.saturating_sub(1);
-                let in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
+                let mut in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
+                if in_flight > 0 && state_snap.last_ack_at.elapsed() >= stall_timeout {
+                    let pruned_seq = {
+                        let mut times = sent_times_enc.lock();
+                        let mut max_pruned = state_snap.highest_acked_seq;
+                        while let Some(&(s, sent_at, _)) = times.front() {
+                            if sent_at.elapsed() >= stall_timeout {
+                                max_pruned = max_pruned.max(s);
+                                times.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                        max_pruned
+                    };
+                    let next_acked = pruned_seq
+                        .max(state_snap.highest_acked_seq.saturating_add(1))
+                        .min(sent_seq);
+                    {
+                        let mut g = shared_cfg.lock();
+                        g.highest_acked_seq = g.highest_acked_seq.max(next_acked);
+                        g.last_ack_at = Instant::now();
+                        g.ack_queue_us = 0;
+                        // Unconditionally emit a compact recovery IDR so Viewer immediately exits
+                        // `awaiting_recovery_keyframe` instead of dropping all P-frames at 0 FPS.
+                        g.force_keyframe = true;
+                        state_snap = *g;
+                    }
+                    sender_backlog.store(true, Ordering::Relaxed);
+                    qp_cap_released_until = Some(Instant::now() + Duration::from_millis(1200));
+                    backlog_since = None;
+                    backlog_clear_since = None;
+                    backlog_active = false;
+                    in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
+                }
                 if in_flight > 0 && in_flight >= max_in_flight {
-                    // Only treat an in-flight ceiling hit as congestion when the send->ACK queue
-                    // has genuinely persisted for `SUSTAINED_BACKLOG` (never at 0 ms on a single
-                    // VBR scroll/drag frame that transiently crosses `DRAIN_ENTER_US`).
                     let queue_growing = draining || state_snap.ack_queue_us > 28_000;
-                    if state_snap.highest_acked_seq > 0 && queue_growing {
+                    if queue_growing {
                         saturated_enc.store(true, Ordering::Relaxed);
+                        backlog_clear_since = None;
                         let since = *backlog_since.get_or_insert_with(Instant::now);
                         if since.elapsed() >= aether_media::SUSTAINED_BACKLOG {
                             sender_backlog.store(true, Ordering::Relaxed);
-                        }
-                    } else {
-                        backlog_since = None;
-                    }
-                    if state_snap.last_ack_at.elapsed() < stall_timeout {
-                        maybe_send_telemetry(
-                            &mut last_telemetry_at,
-                            &mut encoded_count,
-                            encode_latency_ewma_us,
-                            local_drop_count,
-                            backlog_events,
-                            host_pipeline_ewma_us,
-                            &reported_backend,
-                        );
-                        std::thread::sleep(Duration::from_millis(1));
-                        continue;
-                    }
-                    // Genuine feedback stall: skip the unacknowledged frames and force one IDR so
-                    // the receiver resyncs immediately instead of waiting for the next PLI round trip.
-                    let advanced_ack = {
-                        let mut g = shared_cfg.lock();
-                        // Advance credit by 1 frame (never clear the entire window) and avoid slamming
-                        // a 400KB IDR into a deep queue when ACKs are merely delayed.
-                        g.highest_acked_seq = g.highest_acked_seq.saturating_add(1).min(sent_seq);
-                        g.last_ack_at = Instant::now();
-                        if in_flight > 0 && state_snap.ack_queue_us < 100_000 {
-                            g.force_keyframe = true;
-                        }
-                        g.highest_acked_seq
-                    };
-                    let mut times = sent_times_enc.lock();
-                    while let Some(&(s, _, _)) = times.front() {
-                        if s <= advanced_ack {
-                            times.pop_front();
-                        } else {
-                            break;
+                            qp_cap_released_until =
+                                Some(Instant::now() + Duration::from_millis(900));
                         }
                     }
+                    maybe_send_telemetry(
+                        &mut last_telemetry_at,
+                        &mut encoded_count,
+                        encode_latency_ewma_us,
+                        local_drop_count,
+                        backlog_events,
+                        host_pipeline_ewma_us,
+                        &reported_backend,
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
                 }
 
                 let path_stats = aether_net::active_path_stats(&conn_enc);
@@ -3286,10 +3344,11 @@ pub async fn serve_authenticated_peer(
                 if queued_bytes > queue_budget {
                     // A burst that drains in a few ms (keyframe, scroll) only skips frames. Only a
                     // backlog that *persists* is congestion: back ABR off and release the QP cap.
+                    backlog_clear_since = None;
                     let since = *backlog_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= aether_media::SUSTAINED_BACKLOG {
                         sender_backlog.store(true, Ordering::Relaxed);
-                        qp_cap_released_until = Some(Instant::now() + Duration::from_millis(800));
+                        qp_cap_released_until = Some(Instant::now() + Duration::from_millis(900));
                         if !backlog_active {
                             backlog_active = true;
                             backlog_events = backlog_events.saturating_add(1);
@@ -3307,15 +3366,19 @@ pub async fn serve_authenticated_peer(
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
-                backlog_since = None;
-                backlog_active = false;
-                if !draining && !state_snap.decision.release_qp_cap {
-                    qp_cap_released_until = None;
+                if queued_bytes <= queue_budget / 2 {
+                    let clear_since = *backlog_clear_since.get_or_insert_with(Instant::now);
+                    if clear_since.elapsed() >= Duration::from_millis(80) {
+                        backlog_since = None;
+                        backlog_active = false;
+                    }
+                } else {
+                    backlog_clear_since = None;
                 }
 
-                // Keep at most 1 encoded frame queued for the dedicated FEC/pacer thread so stale
-                // frames never stack between GPU encode and network transmit.
-                if pacer_queued.load(Ordering::Acquire) >= 1 {
+                // Pipeline up to 2 encoded frames to the dedicated FEC/pacer thread so GPU encode
+                // of frame N+1 overlaps in parallel with network drip-pacing of frame N.
+                if pacer_queued.load(Ordering::Acquire) >= 2 {
                     maybe_send_telemetry(
                         &mut last_telemetry_at,
                         &mut encoded_count,
@@ -3946,7 +4009,9 @@ pub async fn serve_authenticated_peer(
         }
     })
     .await;
-    Ok(())
+    let clean_user_disconnect =
+        !is_update_restart && !unexpected_transport_drop.load(Ordering::Relaxed);
+    Ok(clean_user_disconnect)
 }
 
 /// Clamps a requested stream/virtual-display resolution proportionally into `3840x2160`

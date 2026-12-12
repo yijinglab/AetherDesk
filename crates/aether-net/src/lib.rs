@@ -619,11 +619,14 @@ pub struct AetherNode {
     pinned_qad_certs: PinnedQadCerts,
     /// Optional external WAN `IP:Port` mapped for `iroh`'s UDP socket via NAT-PMP / PCP / UPnP IGD.
     mapped_quic_wan: Arc<RwLock<Option<SocketAddr>>>,
+    /// True for Viewer nodes using a fresh ephemeral QUIC transport key (eliminating relay
+    /// `EndpointId` slot collisions with the local Host service or stale Viewer windows).
+    use_ephemeral_transport_key: bool,
 }
 
-/// QUIC datagram send buffer (`1 MiB`). Sized to absorb 4K VBR window-drag and IDR bursts
-/// cleanly without triggering overflow drops while preventing multi-second blind bufferbloat.
-pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 1024 * 1024;
+/// QUIC datagram send buffer (`512 KiB`). Sized to absorb 4K VBR window-drag and IDR bursts
+/// cleanly without multi-second WebSocket/TCP relay bufferbloat.
+pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 512 * 1024;
 
 // ---------------------------------------------------------------------------
 // Real-Time Congestion Controller: Cubic + RFC 7661 Idle Decay + Delay-Gradient Cap
@@ -653,11 +656,11 @@ const CC_INITIAL_WINDOW_BYTES: u64 = 64 * 1024;
 const CC_IDLE_DECAY_TIMEOUT: Duration = Duration::from_secs(4);
 const CC_LAN_IDLE_FLOOR_BYTES: u64 = 256 * 1024;
 const CC_RELAY_IDLE_FLOOR_BYTES: u64 = 128 * 1024;
-const CC_WAN_MAX_WINDOW_BYTES: u64 = 512 * 1024;
+const CC_WAN_MAX_WINDOW_BYTES: u64 = 320 * 1024;
 const CC_SUBSTANTIAL_PACKET_BYTES: u64 = 380;
 const CC_SUBSTANTIAL_INFLIGHT_BYTES: u64 = 12 * 1024;
-const CC_DELAY_FREEZE_INFLATION: Duration = Duration::from_millis(40);
-const CC_DELAY_BACKOFF_INFLATION: Duration = Duration::from_millis(75);
+const CC_DELAY_FREEZE_INFLATION: Duration = Duration::from_millis(25);
+const CC_DELAY_BACKOFF_INFLATION: Duration = Duration::from_millis(50);
 const CC_DELAY_GUARD_MIN_WINDOW_BYTES: u64 = 96 * 1024;
 const CC_DELAY_BACKOFF_FLOOR_BYTES: u64 = 64 * 1024;
 
@@ -1017,7 +1020,7 @@ fn build_quic_transport_config() -> QuicTransportConfig {
         .initial_rtt(Duration::from_millis(2))
         .ack_frequency_config(Some(ack_freq))
         .keep_alive_interval(Duration::from_secs(2))
-        .max_idle_timeout(Some(VarInt::from_u32(45_000).into()))
+        .max_idle_timeout(Some(VarInt::from_u32(12_000).into()))
         .build()
 }
 
@@ -1337,20 +1340,28 @@ impl AetherNode {
         signal_server_url: Option<String>,
         custom_relay_url: Option<String>,
     ) -> anyhow::Result<Self> {
-        Self::bind_internal(identity, signal_server_url, custom_relay_url, false).await
+        Self::bind_internal(identity, signal_server_url, custom_relay_url, false, false).await
     }
 
-    /// Binds a Viewer-side endpoint. Relays (default n0 or a configured custom relay) act only as a
-    /// Happy-Eyeballs rendezvous: the connection comes up on the relay first for an instant first
-    /// frame, then iroh's QUIC NAT traversal plus the UPnP/NAT-PMP/PCP port mapping punch a direct
-    /// path and the stream migrates to P2P automatically. Set `AETHER_FORCE_RELAY=1` to stay on the
-    /// relay and never hole-punch.
+    /// Binds a Viewer-side endpoint with an ephemeral QUIC transport key (preventing relay
+    /// `EndpointId` eviction collisions with the local Host or a previous viewer session) while
+    /// keeping `identity` as the Viewer's canonical Ed25519 identity for `TrustedPeerStore` & PAKE.
     pub async fn bind_viewer(
         identity: Arc<DeviceIdentity>,
         signal_server_url: Option<String>,
         custom_relay_url: Option<String>,
     ) -> anyhow::Result<Self> {
-        Self::bind_internal(identity, signal_server_url, custom_relay_url, true).await
+        Self::bind_internal(identity, signal_server_url, custom_relay_url, true, true).await
+    }
+
+    /// Backward-compatible Viewer bind using `identity` directly as the QUIC transport key
+    /// (used automatically as a one-shot fallback when dialing legacy `<= v0.2.119` Hosts).
+    pub async fn bind_viewer_legacy_identity(
+        identity: Arc<DeviceIdentity>,
+        signal_server_url: Option<String>,
+        custom_relay_url: Option<String>,
+    ) -> anyhow::Result<Self> {
+        Self::bind_internal(identity, signal_server_url, custom_relay_url, true, false).await
     }
 
     /// Returns the primary configured custom (or auto-selected) relay base URL on this node.
@@ -1381,8 +1392,14 @@ impl AetherNode {
         signal_server_url: Option<String>,
         custom_relay_url: Option<String>,
         is_viewer: bool,
+        use_ephemeral_transport_key: bool,
     ) -> anyhow::Result<Self> {
-        let secret_key = SecretKey::from_bytes(&identity.secret_bytes());
+        let secret_key = if use_ephemeral_transport_key {
+            let transport_id = DeviceIdentity::generate_ephemeral();
+            SecretKey::from_bytes(&transport_id.secret_bytes())
+        } else {
+            SecretKey::from_bytes(&identity.secret_bytes())
+        };
         let transport_cfg = build_quic_transport_config();
         let pinned_qad_certs = PinnedQadCerts::default();
         let mut builder = Endpoint::builder(presets::Minimal)
@@ -1401,7 +1418,8 @@ impl AetherNode {
         {
             let relay_url = RelayUrl::from_str(relay_str)
                 .with_context(|| format!("invalid custom relay URL: {relay_str}"))?;
-            if let Some(rtt) = probe_relay_reachable(&relay_url, Duration::from_millis(600)).await {
+            if let Some(rtt) = probe_relay_reachable(&relay_url, Duration::from_millis(2_000)).await
+            {
                 tracing::info!(
                     "Tier-4 custom relay {} reachable ({:.1}ms TCP RTT)",
                     relay_url,
@@ -1412,21 +1430,20 @@ impl AetherNode {
                 builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter([cfg])));
             } else {
                 tracing::warn!(
-                    "Tier-4 custom relay {} unreachable; automatically falling back to Tier-5 global n0 relay",
+                    "Tier-4 custom relay {} TCP probe timed out (2s); preserving custom relay in RelayMap",
                     relay_url
                 );
+                let cfg = resolve_relay_config(&relay_url, &pinned_qad_certs).await;
+                initial_relays.push(relay_url);
                 if is_viewer {
-                    builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter(
-                        default_prod_relays(),
-                    )));
-                } else if let Some((best_cfg, _rtt)) = probe_fastest_regional_relay().await {
-                    initial_auto_relay = Some(best_cfg.url.clone());
-                    builder =
-                        builder.relay_mode(RelayMode::Custom(RelayMap::from_iter([best_cfg])));
+                    // Never discard an explicitly configured custom relay on a transient spike:
+                    // keep it first in RelayMap alongside fallback n0 relays so Viewer can still
+                    // reach a Host homed on the custom relay as soon as the blip clears.
+                    let mut relays = Vec::with_capacity(5);
+                    relays.push(cfg);
+                    relays.extend(default_prod_relays());
+                    builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter(relays)));
                 } else {
-                    // Still keep the configured relay so reconnection can succeed once it recovers
-                    let cfg = resolve_relay_config(&relay_url, &pinned_qad_certs).await;
-                    initial_relays.push(relay_url);
                     builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter([cfg])));
                 }
             }
@@ -1462,6 +1479,7 @@ impl AetherNode {
             auto_relay: Arc::new(RwLock::new(initial_auto_relay)),
             pinned_qad_certs,
             mapped_quic_wan: Arc::new(RwLock::new(None)),
+            use_ephemeral_transport_key,
         };
 
         if !is_viewer {
@@ -1498,6 +1516,35 @@ impl AetherNode {
             auto_relay: Arc::new(RwLock::new(None)),
             pinned_qad_certs: PinnedQadCerts::default(),
             mapped_quic_wan: Arc::new(RwLock::new(None)),
+            use_ephemeral_transport_key: false,
+        })
+    }
+
+    #[cfg(test)]
+    async fn bind_direct_only_ephemeral_viewer_for_test(
+        identity: Arc<DeviceIdentity>,
+    ) -> anyhow::Result<Self> {
+        let transport_id = DeviceIdentity::generate_ephemeral();
+        let secret_key = SecretKey::from_bytes(&transport_id.secret_bytes());
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .secret_key(secret_key)
+            .transport_config(build_quic_transport_config())
+            .alpns(vec![AETHER_ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .context("failed to bind direct-only ephemeral viewer test endpoint")?;
+
+        Ok(Self {
+            identity,
+            endpoint,
+            signal_client: Arc::new(RwLock::new(None)),
+            peer_store: KnownPeerStore::default(),
+            custom_relays: Arc::new(RwLock::new(Vec::new())),
+            auto_relay: Arc::new(RwLock::new(None)),
+            pinned_qad_certs: PinnedQadCerts::default(),
+            mapped_quic_wan: Arc::new(RwLock::new(None)),
+            use_ephemeral_transport_key: true,
         })
     }
 
@@ -2136,8 +2183,12 @@ impl AetherNode {
                 .or_else(|| self.custom_relays.read().first().cloned())
                 .context("AETHER_FORCE_RELAY set but neither peer has a relay URL")?;
             let relay_cfg = resolve_relay_config(&relay_url, &self.pinned_qad_certs).await;
-            let relay_ep =
-                bind_relay_only_endpoint(&self.identity, relay_cfg, &self.pinned_qad_certs).await?;
+            let relay_ep = if self.use_ephemeral_transport_key {
+                let ephem = DeviceIdentity::generate_ephemeral();
+                bind_relay_only_endpoint(&ephem, relay_cfg, &self.pinned_qad_certs).await?
+            } else {
+                bind_relay_only_endpoint(&self.identity, relay_cfg, &self.pinned_qad_certs).await?
+            };
             for _ in 0..60 {
                 if relay_ep.addr().relay_urls().next().is_some() {
                     break;
@@ -2154,16 +2205,13 @@ impl AetherNode {
             .with_context(|| format!("QUIC relay connection via {relay_url} failed"))?;
             (conn, relay_ep)
         } else {
-            // Happy Eyeballs: one dial carrying the relay URL AND every direct candidate. iroh
-            // brings up the relay path first (fast first frame), then QUIC NAT traversal + the
-            // UPnP/NAT-PMP/PCP port mapping iroh set up at bind punch a direct path and the
-            // connection migrates onto it automatically, dropping the relay. Wait up to 2.5s for
-            // online() first so address discovery has our public (reflexive) address to punch with.
-            if tokio::time::timeout(Duration::from_millis(2500), self.endpoint.online())
+            // Happy Eyeballs: cap pre-dial `online()` wait to 1.2s so reconnect attempts leave
+            // ample budget for QUIC connect + SPAKE2+/Ed25519 authentication.
+            if tokio::time::timeout(Duration::from_millis(1200), self.endpoint.online())
                 .await
                 .is_err()
             {
-                tracing::warn!("relay rendezvous not ready after 2.5s; dialing anyway");
+                tracing::warn!("relay rendezvous not ready after 1.2s; dialing anyway");
             }
             let conn = tokio::time::timeout(
                 Duration::from_secs(15),
@@ -2465,7 +2513,7 @@ impl AetherNode {
             .await
             .map_err(|_| anyhow::anyhow!("incoming QUIC handshake timed out"))?
             .context("incoming QUIC handshake failed")?;
-        let remote_pubkey: [u8; 32] = *conn.remote_id().as_bytes();
+        let _remote_transport_pubkey: [u8; 32] = *conn.remote_id().as_bytes();
 
         let (mut ctrl_tx, mut ctrl_rx) =
             match tokio::time::timeout(HOST_HANDSHAKE_STEP_TIMEOUT, conn.accept_bi()).await {
@@ -2502,14 +2550,17 @@ impl AetherNode {
                 short_code,
                 requested_caps,
             } => {
-                if protocol_version != PROTOCOL_VERSION || viewer_endpoint_id != remote_pubkey {
+                // Allow Viewers to bind an ephemeral QUIC transport key (eliminating relay slot
+                // collisions with local Host / stale Viewers) while authenticating `viewer_endpoint_id`
+                // cryptographically via `TrustedAuthChallenge` Ed25519 signature or `SPAKE2+` MAC.
+                if protocol_version != PROTOCOL_VERSION {
                     send_auth_rejection_and_flush(
                         &conn,
                         &mut ctrl_tx,
                         "protocol version or TLS identity mismatch",
                     )
                     .await;
-                    anyhow::bail!("viewer identity or protocol mismatch");
+                    anyhow::bail!("viewer protocol version mismatch");
                 }
                 (viewer_endpoint_id, short_code, requested_caps)
             }
@@ -2663,7 +2714,8 @@ impl AetherNode {
                     return Err(err);
                 }
 
-                let viewer_id = conn.remote_id();
+                let viewer_id =
+                    EndpointId::from_bytes(&viewer_endpoint_id).unwrap_or_else(|_| conn.remote_id());
                 Ok(HostSession {
                     conn,
                     ctrl_tx,
@@ -2811,7 +2863,8 @@ impl AetherNode {
                     },
                 )
                 .await?;
-                let viewer_id = conn.remote_id();
+                let viewer_id =
+                    EndpointId::from_bytes(&viewer_endpoint_id).unwrap_or_else(|_| conn.remote_id());
                 Ok(HostSession {
                     conn,
                     ctrl_tx,
@@ -2955,7 +3008,8 @@ impl AetherNode {
                 },
             )
             .await?;
-            let viewer_id = conn.remote_id();
+            let viewer_id =
+                EndpointId::from_bytes(&viewer_endpoint_id).unwrap_or_else(|_| conn.remote_id());
             Ok(HostSession {
                 conn,
                 ctrl_tx,
@@ -6656,5 +6710,85 @@ mod realtime_cc_tests {
         assert!(is_fast_direct_path(Some(&good_p2p)));
         assert!(!is_fast_direct_path(Some(&bloated_p2p)));
         assert!(!is_fast_direct_path(Some(&relay)));
+    }
+
+    #[tokio::test]
+    async fn ephemeral_viewer_transport_key_authenticates_trusted_and_pake_preserving_identity() {
+        let host_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let viewer_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let host = AetherNode::bind_direct_only_for_test(host_id).await.unwrap();
+        let viewer = AetherNode::bind_direct_only_ephemeral_viewer_for_test(viewer_id.clone())
+            .await
+            .unwrap();
+        wait_for_bound_addrs(&host).await;
+
+        assert_ne!(
+            viewer.endpoint.id().as_bytes(),
+            &viewer_id.public_bytes(),
+            "viewer must use an ephemeral QUIC transport key distinct from its persistent DeviceIdentity"
+        );
+
+        let ticket = host.export_direct_ticket();
+        let pass = Arc::new(RwLock::new("654321".to_string()));
+
+        // 1. SPAKE2+ authentication succeeds and records the Viewer's persistent DeviceIdentity.
+        let host_pake = {
+            let host = host.clone();
+            let pass = pass.clone();
+            tokio::spawn(async move {
+                host.accept_host_session_with_policy(pass, None, None, None, 1920, 1080, 1)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            })
+        };
+        let vs_pake = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&ticket, "654321"),
+        )
+        .await
+        .unwrap()
+        .expect("ephemeral transport viewer must authenticate via SPAKE2+");
+        let hs_pake = host_pake.await.unwrap();
+        assert_eq!(hs_pake.viewer_id.as_bytes(), &viewer_id.public_bytes());
+        vs_pake.conn.close(0u32.into(), b"done");
+        hs_pake.conn.close(0u32.into(), b"done");
+
+        // 2. TrustedPeerStore Ed25519 zero-passcode authentication succeeds and preserves persistent identity.
+        let tmp = std::env::temp_dir().join(format!(
+            "aether_net_ephem_trusted_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let trust_store = Arc::new(TrustedPeerStore::with_path(tmp.join("trusted_peers.json")));
+        trust_store
+            .trust_pubkey(&viewer_id.public_bytes(), "Ephemeral Viewer PC".into())
+            .unwrap();
+        let host_trusted = {
+            let host = host.clone();
+            let pass = pass.clone();
+            let trust = trust_store.clone();
+            tokio::spawn(async move {
+                host.accept_host_session_with_policy(pass, None, Some(trust), None, 1920, 1080, 1)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            })
+        };
+        let vs_trusted = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&ticket, ""),
+        )
+        .await
+        .unwrap()
+        .expect("ephemeral transport viewer must authenticate via TrustedPeerStore");
+        let hs_trusted = host_trusted.await.unwrap();
+        assert_eq!(hs_trusted.viewer_id.as_bytes(), &viewer_id.public_bytes());
+        vs_trusted.conn.close(0u32.into(), b"done");
+        hs_trusted.conn.close(0u32.into(), b"done");
+
+        host.shutdown().await;
+        viewer.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

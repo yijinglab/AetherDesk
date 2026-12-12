@@ -713,9 +713,9 @@ impl UdpFastPath {
     ) -> anyhow::Result<Arc<Self>> {
         let std_v4 = std::net::UdpSocket::bind("0.0.0.0:0")?;
         let v4_local_port = std_v4.local_addr()?.port();
-        // Bound SO_SNDBUF to 512 KiB (prevents multi-second kernel bufferbloat) while keeping
-        // 4 MiB SO_RCVBUF so bursty 4K IDR shards never overflow the receiver socket queue.
-        configure_udp_socket(&std_v4, false, 512 * 1024, 4 * 1024 * 1024);
+        // Give UdpFastPath 2 MiB SO_SNDBUF / 4 MiB SO_RCVBUF so 4K keyframe bursts never
+        // self-drop inside the local kernel UDP socket while keeping user-space pacing tight.
+        configure_udp_socket(&std_v4, false, 2 * 1024 * 1024, 4 * 1024 * 1024);
         let v4_socket = Arc::new(UdpSocket::from_std(std_v4)?);
         // Prime Tokio's Interest::WRITABLE readiness bit so t=0 non-blocking try_send_to()
         // calls never fail with spurious WouldBlock before the first epoll_wait tick.
@@ -724,7 +724,7 @@ impl UdpFastPath {
         let (v6_socket, v6_local_port) = match std::net::UdpSocket::bind("[::]:0") {
             Ok(std_v6) => {
                 let port = std_v6.local_addr().ok().map(|a| a.port());
-                configure_udp_socket(&std_v6, true, 512 * 1024, 4 * 1024 * 1024);
+                configure_udp_socket(&std_v6, true, 2 * 1024 * 1024, 4 * 1024 * 1024);
                 match UdpSocket::from_std(std_v6) {
                     Ok(s) => {
                         let _ = s.writable().await;

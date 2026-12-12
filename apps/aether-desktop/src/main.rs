@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -1447,11 +1447,20 @@ fn run_headless_service_host() -> anyhow::Result<()> {
 
         let handshake_sem = Arc::new(tokio::sync::Semaphore::new(8));
         let handoff_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let handshakes_in_flight = Arc::new(AtomicUsize::new(0));
+        struct HandshakeGuard(Arc<AtomicUsize>);
+        impl Drop for HandshakeGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         while let Some(incoming) = node.accept_incoming_conn().await {
             let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
                 tracing::warn!("service host busy with concurrent handshakes; dropping excess connection");
                 continue;
             };
+            handshakes_in_flight.fetch_add(1, Ordering::AcqRel);
+            let hs_guard = HandshakeGuard(handshakes_in_flight.clone());
             let (dw, dh) = DesktopCapturer::primary_screen_dimensions();
             let mon_cnt = DesktopCapturer::monitor_count();
             let node_auth = node.clone();
@@ -1464,7 +1473,9 @@ fn run_headless_service_host() -> anyhow::Result<()> {
             let seq_task = session_seq.clone();
             let status_task = ipc_status.clone();
             let auto_rot_task = auto_rotate_passcode.clone();
+            let hs_counter_task = handshakes_in_flight.clone();
             tokio::spawn(async move {
+                let _hs_guard = hs_guard;
                 let auth_res = node_auth
                     .authenticate_incoming_host_session(
                         incoming,
@@ -1484,7 +1495,7 @@ fn run_headless_service_host() -> anyhow::Result<()> {
                         let prev_sess = { active_sess_task.lock().clone() };
                         if let Some(prev) = prev_sess {
                             prev.stop_flag.store(true, Ordering::Relaxed);
-                            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
                             while !prev.finished.load(Ordering::Acquire) {
                                 let notified = prev.done_notify.notified();
                                 if prev.finished.load(Ordering::Acquire)
@@ -1515,6 +1526,7 @@ fn run_headless_service_host() -> anyhow::Result<()> {
                             write_json_atomic(&service_status_path(), &*g);
                         }
                         drop(_handoff);
+                        drop(_hs_guard);
 
                         let (tx, mut notice_rx) = tokio::sync::mpsc::unbounded_channel();
                         let status_notice = status_task.clone();
@@ -1533,14 +1545,16 @@ fn run_headless_service_host() -> anyhow::Result<()> {
                         let auto_rot_done = auto_rot_task.clone();
                         let status_done = status_task.clone();
                         let upd_done = updating_restart.clone();
+                        let hs_done = hs_counter_task;
                         tokio::spawn(async move {
-                            let _ = presenter::serve_authenticated_peer(
+                            let clean_disconnect = presenter::serve_authenticated_peer(
                                 host_session,
                                 stop_flag,
                                 updating_restart,
                                 tx,
                             )
-                            .await;
+                            .await
+                            .unwrap_or(false);
                             finished.store(true, Ordering::Release);
                             done_notify.notify_waiters();
                             if seq_done.load(Ordering::Acquire) == my_id {
@@ -1550,10 +1564,15 @@ fn run_headless_service_host() -> anyhow::Result<()> {
                                         *g = None;
                                     }
                                 }
-                                node_done.refresh_transport_after_session().await;
+                                let peer_reconnecting = hs_done.load(Ordering::Acquire) > 0;
+                                if !peer_reconnecting {
+                                    node_done.refresh_transport_after_session().await;
+                                }
                                 let mut g = status_done.lock();
                                 g.active_sharing_banner.clear();
-                                if auto_rot_done.load(Ordering::Relaxed)
+                                if clean_disconnect
+                                    && !peer_reconnecting
+                                    && auto_rot_done.load(Ordering::Relaxed)
                                     && !upd_done.load(Ordering::Relaxed)
                                 {
                                     let next = generate_6digit_passcode();
@@ -2043,11 +2062,12 @@ fn main() -> anyhow::Result<()> {
     }));
     let approval_controller = GuiApprovalPromptController::new(ui.as_weak(), ipc_cmd.clone());
 
-    // Auto-upgrade an already-installed `AetherDeskSvc` in place whenever the executable version
-    // or unified Short Code changed (e.g. upgrading from v0.2.102 -> v0.2.103), so Lock Screen /
-    // UAC Secure Desktop fixes activate immediately without requiring manual service reinstall.
+    // Auto-upgrade an already-installed `AetherDeskSvc` in place whenever the executable version,
+    // binary path, or unified Short Code changed, so Lock Screen / UAC / Clipboard fixes activate
+    // immediately without leaving an older service binary silently owning Host sessions.
     if is_process_elevated() && service_tray::is_service_installed() {
         let needs_restart = !service_tray::is_service_running()
+            || !service_tray::installed_service_exe_matches_current()
             || existing_svc_status.as_ref().is_none_or(|st| {
                 st.version != env!("CARGO_PKG_VERSION")
                     || st.short_code != identity.short_code()
@@ -2056,6 +2076,17 @@ fn main() -> anyhow::Result<()> {
             if let Err(err) = service_tray::ensure_service_updated_and_running() {
                 tracing::warn!("auto-update of AetherDeskSvc failed: {err:#}");
             }
+        }
+    } else if !is_process_elevated() && service_tray::is_service_running() {
+        let svc_outdated = !service_tray::installed_service_exe_matches_current()
+            || existing_svc_status
+                .as_ref()
+                .is_some_and(|st| st.version != env!("CARGO_PKG_VERSION"));
+        if svc_outdated {
+            ui.set_status_text(
+                "提示：系统后台服务版本或路径较旧，请以管理员身份运行一次或点击重装服务以启用最新剪贴板与快捷键修复"
+                    .into(),
+            );
         }
     }
 
@@ -2661,11 +2692,20 @@ fn main() -> anyhow::Result<()> {
                 // Accept incoming remote assistance sessions concurrently in-process while service is off
                 let handshake_sem = Arc::new(tokio::sync::Semaphore::new(8));
                 let handoff_lock = Arc::new(tokio::sync::Mutex::new(()));
+                let handshakes_in_flight = Arc::new(AtomicUsize::new(0));
+                struct GuiHandshakeGuard(Arc<AtomicUsize>);
+                impl Drop for GuiHandshakeGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
                 while let Some(incoming) = node.accept_incoming_conn().await {
                     let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
                         tracing::warn!("host busy with concurrent handshakes; dropping excess connection");
                         continue;
                     };
+                    handshakes_in_flight.fetch_add(1, Ordering::AcqRel);
+                    let hs_guard = GuiHandshakeGuard(handshakes_in_flight.clone());
                     let (dw, dh) = DesktopCapturer::primary_screen_dimensions();
                     let mon_cnt = DesktopCapturer::monitor_count();
                     let node_auth = node.clone();
@@ -2678,7 +2718,9 @@ fn main() -> anyhow::Result<()> {
                     let sess_seq_task = sess_seq_boot.clone();
                     let auto_rot_task = auto_rot_boot.clone();
                     let ui_task = ui_weak.clone();
+                    let hs_counter_task = handshakes_in_flight.clone();
                     tokio::spawn(async move {
+                        let _hs_guard = hs_guard;
                         let auth_res = node_auth
                             .authenticate_incoming_host_session(
                                 incoming,
@@ -2699,7 +2741,7 @@ fn main() -> anyhow::Result<()> {
                                 if let Some(prev) = prev_sess {
                                     prev.stop_flag.store(true, Ordering::Relaxed);
                                     let deadline =
-                                        tokio::time::Instant::now() + Duration::from_secs(2);
+                                        tokio::time::Instant::now() + Duration::from_secs(4);
                                     while !prev.finished.load(Ordering::Acquire) {
                                         let notified = prev.done_notify.notified();
                                         if prev.finished.load(Ordering::Acquire) {
@@ -2729,6 +2771,7 @@ fn main() -> anyhow::Result<()> {
                                     done_notify: done_notify.clone(),
                                 });
                                 drop(_handoff);
+                                drop(_hs_guard);
 
                                 let ui_on = ui_task.clone();
                                 let _ = slint::invoke_from_event_loop(move || {
@@ -2760,14 +2803,16 @@ fn main() -> anyhow::Result<()> {
                                 let auto_rotate_done = auto_rot_task.clone();
                                 let node_done = node_auth.clone();
                                 let upd_done = updating_restart.clone();
+                                let hs_done = hs_counter_task;
                                 tokio::spawn(async move {
-                                    let _ = presenter::serve_authenticated_peer(
+                                    let clean_disconnect = presenter::serve_authenticated_peer(
                                         host_session,
                                         stop_flag,
                                         updating_restart,
                                         on_notice,
                                     )
-                                    .await;
+                                    .await
+                                    .unwrap_or(false);
                                     finished.store(true, Ordering::Release);
                                     done_notify.notify_waiters();
 
@@ -2778,8 +2823,14 @@ fn main() -> anyhow::Result<()> {
                                                 *guard = None;
                                             }
                                         }
-                                        node_done.refresh_transport_after_session().await;
-                                        let next_pass = if auto_rotate_done.load(Ordering::Relaxed)
+                                        let peer_reconnecting =
+                                            hs_done.load(Ordering::Acquire) > 0;
+                                        if !peer_reconnecting {
+                                            node_done.refresh_transport_after_session().await;
+                                        }
+                                        let next_pass = if clean_disconnect
+                                            && !peer_reconnecting
+                                            && auto_rotate_done.load(Ordering::Relaxed)
                                             && !upd_done.load(Ordering::Relaxed)
                                         {
                                             let next = generate_6digit_passcode();

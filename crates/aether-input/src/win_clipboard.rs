@@ -52,7 +52,7 @@ use windows::{
             },
         },
         System::{
-            Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED},
+            Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED},
             DataExchange::{
                 AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
                 GetClipboardData, GetClipboardOwner, OpenClipboard, RegisterClipboardFormatW,
@@ -75,6 +75,8 @@ use windows::{
 
 const OPEN_CLIPBOARD_WRITE_ATTEMPTS: usize = 3;
 const OPEN_CLIPBOARD_WRITE_BACKOFF: Duration = Duration::from_millis(8);
+const OPEN_CLIPBOARD_READ_ATTEMPTS: usize = 4;
+const OPEN_CLIPBOARD_READ_BACKOFF: Duration = Duration::from_millis(8);
 const DESKTOP_REBIND_CHECK_INTERVAL: Duration = Duration::from_millis(350);
 
 thread_local! {
@@ -101,9 +103,24 @@ extern "system" {
     fn CloseHandle(h_object: *mut c_void) -> i32;
 }
 
+#[repr(C)]
+struct WtsSessionInfoW {
+    session_id: u32,
+    win_station_name: *mut u16,
+    state: i32,
+}
+
 #[link(name = "wtsapi32")]
 extern "system" {
     fn WTSQueryUserToken(session_id: u32, ph_token: *mut *mut c_void) -> i32;
+    fn WTSEnumerateSessionsW(
+        h_server: *mut c_void,
+        reserved: u32,
+        version: u32,
+        pp_session_info: *mut *mut WtsSessionInfoW,
+        p_count: *mut u32,
+    ) -> i32;
+    fn WTSFreeMemory(p_memory: *mut c_void);
 }
 
 #[link(name = "advapi32")]
@@ -142,7 +159,28 @@ unsafe fn open_live_input_desktop() -> isize {
     hdesk
 }
 
-/// Scoped RAII guard that temporarily impersonates the active console user on the calling thread
+unsafe fn active_interactive_session_id() -> Option<u32> {
+    let mut infos: *mut WtsSessionInfoW = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    if WTSEnumerateSessionsW(std::ptr::null_mut(), 0, 1, &mut infos, &mut count) != 0
+        && !infos.is_null()
+    {
+        let slice = std::slice::from_raw_parts(infos, count as usize);
+        // `WTSActive == 0`; prefer active interactive session (covers both Console and RDP).
+        let active_sid = slice
+            .iter()
+            .find(|s| s.state == 0 && s.session_id != 0 && s.session_id != 0xFFFF_FFFF)
+            .map(|s| s.session_id);
+        WTSFreeMemory(infos.cast::<c_void>());
+        if active_sid.is_some() {
+            return active_sid;
+        }
+    }
+    let console_sid = WTSGetActiveConsoleSessionId();
+    (console_sid != 0xFFFF_FFFF).then_some(console_sid)
+}
+
+/// Scoped RAII guard that temporarily impersonates the active interactive user on the calling thread
 /// when running under `NT AUTHORITY\SYSTEM` (`AetherDeskSvc --headless-host`). No-op for normal
 /// interactive user processes (`WTSQueryUserToken` fails cleanly with `ERROR_PRIVILEGE_NOT_HELD`).
 pub(crate) struct ConsoleUserImpersonationGuard {
@@ -152,10 +190,7 @@ pub(crate) struct ConsoleUserImpersonationGuard {
 impl ConsoleUserImpersonationGuard {
     pub fn try_enter() -> Option<Self> {
         unsafe {
-            let active_sid = WTSGetActiveConsoleSessionId();
-            if active_sid == 0xFFFF_FFFF {
-                return None;
-            }
+            let active_sid = active_interactive_session_id()?;
             let mut raw_token: *mut c_void = std::ptr::null_mut();
             if WTSQueryUserToken(active_sid, &mut raw_token) == 0 || raw_token.is_null() {
                 return None;
@@ -217,11 +252,26 @@ impl OpenClipboardGuard {
     }
 
     /// Opens the Windows clipboard strictly for read-only inspection (`EnumClipboardFormats` +
-    /// `GetClipboardData`; never calls `EmptyClipboard`). Uses a single non-blocking
-    /// `OpenClipboard(HWND(NULL))` attempt with zero spin/sleep so AetherDesk never contends with
-    /// Excel, WPS, WeChat, Snipping Tool, or Explorer while they hold the clipboard lock.
+    /// `GetClipboardData`; never calls `EmptyClipboard`). Uses short bounded retries (4 x 8 ms)
+    /// while pumping thread messages so brief locks held by Explorer / Chrome / Excel / WeChat /
+    /// `cbdhsvc` never drop Host->Viewer clipboard reads.
     fn open_for_read(_owner_hwnd: HWND) -> Result<Self, windows::core::Error> {
-        unsafe { OpenClipboard(HWND::default()).map(|()| Self) }
+        let mut last_err = None;
+        for attempt in 0..OPEN_CLIPBOARD_READ_ATTEMPTS {
+            unsafe {
+                match OpenClipboard(HWND::default()) {
+                    Ok(()) => return Ok(Self),
+                    Err(err) => {
+                        last_err = Some(err);
+                        if attempt + 1 < OPEN_CLIPBOARD_READ_ATTEMPTS {
+                            pump_thread_messages();
+                            thread::sleep(OPEN_CLIPBOARD_READ_BACKOFF);
+                        }
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(windows::core::Error::from_win32))
     }
 }
 
@@ -599,11 +649,12 @@ impl WinClipboardEngine {
 
     pub fn new() -> anyhow::Result<Self> {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-
             // Bind the clipboard worker thread to the live Windows input desktop (`WinSta0\Default`
-            // or `WinSta0\Winlogon`) BEFORE creating any `HWND`, because Win32 forbids
-            // `SetThreadDesktop` while the calling thread owns any window.
+            // or `WinSta0\Winlogon`) BEFORE any COM init or `HWND` creation!
+            // CRITICAL: `COINIT_APARTMENTTHREADED` creates a hidden `OleMainThreadWndClass` HWND
+            // immediately, which causes `SetThreadDesktop` to ALWAYS fail with `ERROR_BUSY (170)`.
+            // We MUST bind the desktop first and use `COINIT_MULTITHREADED` (zero hidden HWNDs;
+            // fully supported by WIC `CLSID_WICImagingFactory`) so future desktop switches succeed.
             let mut attached_hdesk: isize = 0;
             let mut attached_desktop_name = String::new();
             let hdesk = open_live_input_desktop();
@@ -617,11 +668,23 @@ impl WinClipboardEngine {
                         attached_desktop_name
                     );
                 } else {
+                    let err = windows::core::Error::from_win32();
+                    tracing::warn!(
+                        "WinClipboardEngine initial SetThreadDesktop('{name}') failed: {err}"
+                    );
                     let _ = CloseDesktop(hdesk);
                 }
             }
 
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+
             let (hwnd, listener_registered) = Self::create_owner_hwnd()?;
+            if !listener_registered {
+                tracing::warn!(
+                    "WinClipboardEngine AddClipboardFormatListener failed: {}",
+                    windows::core::Error::from_win32()
+                );
+            }
             WM_CLIPBOARD_UPDATED.with(|flag| flag.set(false));
 
             Ok(Self {
@@ -662,9 +725,7 @@ impl WinClipboardEngine {
     /// whenever Windows switches active input desktop (`Winlogon <-> Default` across Lock Screen
     /// / UAC / SYSTEM service boot). Returns `true` when rebound so the caller re-snapshots.
     pub fn ensure_on_active_input_desktop(&mut self) -> bool {
-        if self.attached_hdesk != 0
-            && self.last_desktop_check.elapsed() < DESKTOP_REBIND_CHECK_INTERVAL
-        {
+        if self.last_desktop_check.elapsed() < DESKTOP_REBIND_CHECK_INTERVAL {
             return false;
         }
         self.last_desktop_check = Instant::now();
@@ -698,6 +759,10 @@ impl WinClipboardEngine {
                 );
                 true
             } else {
+                let err = windows::core::Error::from_win32();
+                tracing::warn!(
+                    "WinClipboardEngine SetThreadDesktop('{live_name}') failed: {err}"
+                );
                 let _ = CloseDesktop(hdesk);
                 false
             };
@@ -998,16 +1063,15 @@ impl WinClipboardEngine {
                 .collect()
         };
 
-        let mut existing_files = filter_valid_paths(&raw_hdrop_paths);
-        let mut _imp_guard: Option<ConsoleUserImpersonationGuard> = None;
-        if !raw_hdrop_paths.is_empty() && existing_files.len() < raw_hdrop_paths.len() {
-            // Only enter console-user impersonation AFTER `CloseClipboard()` when SYSTEM could not
-            // stat one or more `CF_HDROP` paths (e.g. per-user mapped drives `Z:\` or SMB shares).
-            _imp_guard = ConsoleUserImpersonationGuard::try_enter();
-            if _imp_guard.is_some() {
-                existing_files = filter_valid_paths(&raw_hdrop_paths);
-            }
-        }
+        // Unconditionally impersonate the active interactive user AFTER `CloseClipboard()` when
+        // inspecting `CF_HDROP` paths under SYSTEM so OneDrive placeholders, EFS files, nested
+        // user-ACL folders, and mapped network drives (`Z:\`) all stat, hash, and preflight cleanly.
+        let _imp_guard: Option<ConsoleUserImpersonationGuard> = if !raw_hdrop_paths.is_empty() {
+            ConsoleUserImpersonationGuard::try_enter()
+        } else {
+            None
+        };
+        let existing_files = filter_valid_paths(&raw_hdrop_paths);
 
         let choice = select_clipboard_kind(
             !existing_files.is_empty(),
