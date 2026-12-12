@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
 
 fn default_fps() -> u8 {
@@ -25,7 +28,7 @@ fn default_audio_enabled() -> bool {
     true
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewerLaunchSpec {
     pub target: String,
     pub passcode: String,
@@ -81,6 +84,79 @@ pub enum ViewerProcessEvent {
     },
 }
 
+struct ActiveViewerEntry {
+    id: u64,
+    pid: u32,
+    spec: ViewerLaunchSpec,
+    suppressed_for_update: Arc<AtomicBool>,
+}
+
+static NEXT_VIEWER_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_VIEWERS: OnceLock<Mutex<Vec<ActiveViewerEntry>>> = OnceLock::new();
+
+fn active_viewers() -> &'static Mutex<Vec<ActiveViewerEntry>> {
+    ACTIVE_VIEWERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(target_os = "windows")]
+fn allow_child_foreground(pid: u32) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(pid);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn terminate_viewer_pid(pid: u32) {
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> isize;
+        fn TerminateProcess(h_process: isize, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if h != 0 {
+            let _ = TerminateProcess(h, 0);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn terminate_viewer_pid(pid: u32) {
+    let _ = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status();
+}
+
+/// Snapshots all currently open `--internal-viewer` child sessions, suppresses disconnect error
+/// dialogs on the outgoing Launcher UI, and terminates the stale pre-update child processes so the
+/// freshly updated `--after-update` Launcher can seamlessly relaunch them onto the new binary.
+pub fn drain_active_viewers_for_update_handoff() -> Vec<ViewerLaunchSpec> {
+    let entries: Vec<ActiveViewerEntry> = {
+        let mut guard = active_viewers()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    let mut specs = Vec::with_capacity(entries.len());
+    for entry in entries {
+        entry.suppressed_for_update.store(true, Ordering::Release);
+        terminate_viewer_pid(entry.pid);
+        specs.push(entry.spec);
+    }
+    specs
+}
+
 pub fn spawn_remote_viewer_process(
     spec: ViewerLaunchSpec,
     on_event: impl Fn(ViewerProcessEvent) + Send + Sync + 'static,
@@ -134,6 +210,22 @@ pub fn spawn_remote_viewer_process(
             }
         };
 
+        let child_pid = child.id();
+        #[cfg(target_os = "windows")]
+        allow_child_foreground(child_pid);
+
+        let entry_id = NEXT_VIEWER_ID.fetch_add(1, Ordering::Relaxed);
+        let suppressed_for_update = Arc::new(AtomicBool::new(false));
+        active_viewers()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(ActiveViewerEntry {
+                id: entry_id,
+                pid: child_pid,
+                spec: spec.clone(),
+                suppressed_for_update: suppressed_for_update.clone(),
+            });
+
         if let Some(mut stdin) = child.stdin.take() {
             if let Ok(json_bytes) = serde_json::to_vec(&spec) {
                 let _ = stdin.write_all(&json_bytes);
@@ -169,7 +261,17 @@ pub fn spawn_remote_viewer_process(
             }
         };
 
-        match child.wait() {
+        let wait_res = child.wait();
+        active_viewers()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|e| e.id != entry_id);
+        if suppressed_for_update.load(Ordering::Acquire) {
+            preserve_session_log(&err_log_path, &err_log_dir);
+            return;
+        }
+
+        match wait_res {
             Ok(status) if status.success() => {
                 preserve_session_log(&err_log_path, &err_log_dir);
                 on_event(ViewerProcessEvent::SessionEnded {

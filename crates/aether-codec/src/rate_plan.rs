@@ -122,16 +122,16 @@ const RC_AQ_STRENGTH_SHIFT: u32 = 12;
 const RC_AQ_STRENGTH_MASK: u32 = 0xF << RC_AQ_STRENGTH_SHIFT;
 
 /// Spatial AQ strength (1 = weak .. 15 = aggressive).
-pub const AQ_STRENGTH: u32 = 10;
+pub const AQ_STRENGTH: u32 = 7;
 /// Lowest QP the Quality profile will spend bits on (no point coding static content near-lossless).
 pub const MIN_QP: QpLimits = QpLimits {
     inter_p: 18,
     intra: 16,
 };
-/// Normal sharpness floor: QP stays <= 30/32 while the link keeps up.
+/// Normal sharpness floor: QP stays <= 26/28 while the link keeps up so 1px colored text stays crisp.
 pub const MAX_QP: QpLimits = QpLimits {
-    inter_p: 32,
-    intra: 30,
+    inter_p: 28,
+    intra: 26,
 };
 /// Hard weak-network QP ceiling: under congestion or queue spikes, allow QP up to 36/38 so
 /// 2K/4K window drags and scrolls strictly obey the backed-off bitrate without blasting bursts.
@@ -159,14 +159,14 @@ pub struct RatePlan {
     pub max_qp: Option<QpLimits>,
 }
 
-/// Single-frame-VBV size in bits: 3 average frames with a resolution based floor so a 2.8K/4K
-/// keyframe does not collapse into mosaic.
+/// Single-frame-VBV size in bits: 4 average frames with a resolution based floor so a 2.8K/4K
+/// keyframe or VBR scroll/drag P-frame does not hit emergency QP spikes.
 pub fn single_frame_vbv_bits(bitrate_bps: u32, fps: u32, width: u32, height: u32) -> u32 {
     let rc_fps = u64::from(fps.clamp(15, 60));
     let per_frame = u64::from(bitrate_bps) / rc_fps;
     let pixel_floor =
         (u64::from(width) * u64::from(height) / 2).clamp(512 * 1024, 16 * 1024 * 1024);
-    (per_frame * 3).clamp(pixel_floor, 32 * 1024 * 1024) as u32
+    (per_frame * 4).clamp(pixel_floor, 32 * 1024 * 1024) as u32
 }
 
 impl RatePlan {
@@ -203,11 +203,11 @@ impl RatePlan {
                 profile,
                 vbr: true,
                 average_bps: bitrate_bps,
-                // Zero burst overshoot (`1.0x`) while congested; 25% headroom on clean links.
+                // Zero burst overshoot (`1.0x`) while congested; 50% VBR headroom on clean links.
                 max_bps: if qp_cap_released {
                     bitrate_bps
                 } else {
-                    (u64::from(bitrate_bps) * 5 / 4).min(u64::from(u32::MAX)) as u32
+                    (u64::from(bitrate_bps) * 3 / 2).min(u64::from(u32::MAX)) as u32
                 },
                 vbv_bits,
                 aq_strength: Some(AQ_STRENGTH),
@@ -324,10 +324,13 @@ mod tests {
         let plan = RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, false);
         assert!(plan.vbr);
         assert_eq!(plan.average_bps, 10_000_000);
-        assert_eq!(plan.max_bps, 12_500_000);
+        assert_eq!(plan.max_bps, 15_000_000);
         assert_eq!(plan.aq_strength, Some(AQ_STRENGTH));
+        assert_eq!(AQ_STRENGTH, 7);
         assert_eq!(plan.min_qp, Some(MIN_QP));
         assert_eq!(plan.max_qp, Some(MAX_QP));
+        assert_eq!(MAX_QP.inter_p, 28);
+        assert_eq!(MAX_QP.intra, 26);
         assert!(plan.vbv_bits >= 4_000_000, "4K VBV floor, got {}", plan.vbv_bits);
     }
 

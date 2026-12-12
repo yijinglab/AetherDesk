@@ -1,6 +1,6 @@
 # Maintainer: yijinglab <https://github.com/yijinglab/AetherDesk>
 pkgname=aetherdesk-bin
-pkgver=0.2.118
+pkgver=0.2.119
 pkgrel=1
 pkgdesc="Zero-Trust Low-Latency P2P Remote Desktop (HEVC/H.264, Wayland/Niri/X11)"
 arch=('x86_64')

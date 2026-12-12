@@ -257,6 +257,11 @@ fn configure_low_latency_config(
     cfg.frame_field_mode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
 
     apply_rate_plan(&mut cfg.rc_params, plan, idr_scale);
+    // Protect 4:2:0 Cb/Cr chroma planes by -2 QP (~21% finer quantization step) so slow scrolling
+    // over 1px colored IDE/web text never starves Cb/Cr into greenish deadzone skips.
+    let chroma_qp_offset: i8 = if yuv444 { 0 } else { -2 };
+    cfg.rc_params.cb_qp_index_offset = chroma_qp_offset;
+    cfg.rc_params.cr_qp_index_offset = chroma_qp_offset;
 
     unsafe {
         match codec {
@@ -435,14 +440,18 @@ impl NvencEncoder {
             VideoCodec::Hevc => NV_ENC_CODEC_HEVC_GUID,
         };
 
-        // Quality: at 2K/4K or 4:4:4 prefer P2 (~1.5-3 ms/frame) with spatial AQ + VBR,
-        // falling back to P4 if an older driver rejects P2; <=1080p 4:2:0 uses P4. Safe: P1 / CBR.
+        // Quality: keep NVENC P4 across 1080p/2K/4K 4:2:0 so sub-pixel RDO never skips weak
+        // colored text chroma residuals during slow scrolling; use P2 first only for 4K 4:4:4.
         let preset_candidates: &[(NvGuid, &'static str)] = match profile {
-            NvencProfile::Quality if width >= 2560 || height >= 1440 || yuv444 => &[
+            NvencProfile::Quality if yuv444 && (width >= 3200 || height >= 1800) => &[
                 (NV_ENC_PRESET_P2_GUID, "P2"),
                 (NV_ENC_PRESET_P4_GUID, "P4"),
             ],
-            NvencProfile::Quality => &[(NV_ENC_PRESET_P4_GUID, "P4")],
+            NvencProfile::Quality => &[
+                (NV_ENC_PRESET_P4_GUID, "P4"),
+                (NV_ENC_PRESET_P2_GUID, "P2"),
+                (NV_ENC_PRESET_P1_GUID, "P1"),
+            ],
             NvencProfile::Safe => &[(NV_ENC_PRESET_P1_GUID, "P1")],
         };
 
@@ -509,6 +518,16 @@ impl NvencEncoder {
         };
 
         let mut st = unsafe { init_enc(session.encoder, &mut init_params) };
+        if st != NV_ENC_SUCCESS
+            && (encode_config.rc_params.cb_qp_index_offset != 0
+                || encode_config.rc_params.cr_qp_index_offset != 0)
+        {
+            // Older GeForce driver branches may reject non-zero chroma QP offsets on certain GPUs.
+            encode_config.rc_params.cb_qp_index_offset = 0;
+            encode_config.rc_params.cr_qp_index_offset = 0;
+            init_params.encode_config = encode_config.as_mut();
+            st = unsafe { init_enc(session.encoder, &mut init_params) };
+        }
         if st != NV_ENC_SUCCESS && codec == VideoCodec::Hevc {
             // Legacy Maxwell GM206 / early Pascal fallback: retry Main Tier (`tier = 0`).
             encode_config.encode_codec_config.hevc_config.tier = 0;
@@ -785,6 +804,21 @@ impl NvencEncoder {
                 bitfields: 0,
             };
             st = unsafe { reconfig_fn(self.session.encoder, &mut retry_params) };
+            if st != NV_ENC_SUCCESS
+                && (self.encode_config.rc_params.cb_qp_index_offset != 0
+                    || self.encode_config.rc_params.cr_qp_index_offset != 0)
+            {
+                self.encode_config.rc_params.cb_qp_index_offset = 0;
+                self.encode_config.rc_params.cr_qp_index_offset = 0;
+                let mut chroma_init = self.init_params;
+                chroma_init.encode_config = self.encode_config.as_mut();
+                let mut chroma_params = NvEncReconfigureParams {
+                    version: NV_ENC_RECONFIGURE_PARAMS_VER,
+                    re_init_encode_params: chroma_init,
+                    bitfields: 0,
+                };
+                st = unsafe { reconfig_fn(self.session.encoder, &mut chroma_params) };
+            }
             if st != NV_ENC_SUCCESS {
                 self.encode_config.rc_params = saved_rc;
                 self.init_params.frame_rate_num = saved_fps;

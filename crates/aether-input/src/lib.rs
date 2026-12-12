@@ -377,6 +377,172 @@ impl Drop for InputInjector {
     }
 }
 
+/// Maps layout-invariant PS/2 Set-1 `(scan_code, extended)` keys (modifiers, system keys,
+/// function keys, navigation arrows, numpad) directly to their Win32 `VK_*` constants.
+pub fn ps2_scancode_to_invariant_vk(sc: u16, extended: bool) -> Option<u16> {
+    let sc = sc & 0xFF;
+    let vk = if extended {
+        match sc {
+            0x1C => 0x0D, // VK_RETURN (Numpad Enter)
+            0x1D => 0xA3, // VK_RCONTROL
+            0x35 => 0x6F, // VK_DIVIDE
+            0x37 => 0x2C, // VK_SNAPSHOT (PrintScreen)
+            0x38 => 0xA5, // VK_RMENU (Right Alt)
+            0x45 => 0x90, // VK_NUMLOCK
+            0x47 => 0x24, // VK_HOME
+            0x48 => 0x26, // VK_UP
+            0x49 => 0x21, // VK_PRIOR (PageUp)
+            0x4B => 0x25, // VK_LEFT
+            0x4D => 0x27, // VK_RIGHT
+            0x4F => 0x23, // VK_END
+            0x50 => 0x28, // VK_DOWN
+            0x51 => 0x22, // VK_NEXT (PageDown)
+            0x52 => 0x2D, // VK_INSERT
+            0x53 => 0x2E, // VK_DELETE
+            0x5B => 0x5B, // VK_LWIN
+            0x5C => 0x5C, // VK_RWIN
+            0x5D => 0x5D, // VK_APPS (ContextMenu)
+            _ => return None,
+        }
+    } else {
+        match sc {
+            0x01 => 0x1B, // VK_ESCAPE
+            0x0E => 0x08, // VK_BACK
+            0x0F => 0x09, // VK_TAB
+            0x1C => 0x0D, // VK_RETURN
+            0x1D => 0xA2, // VK_LCONTROL
+            0x2A => 0xA0, // VK_LSHIFT
+            0x36 => 0xA1, // VK_RSHIFT
+            0x37 => 0x6A, // VK_MULTIPLY
+            0x38 => 0xA4, // VK_LMENU (Left Alt)
+            0x39 => 0x20, // VK_SPACE
+            0x3A => 0x14, // VK_CAPITAL (CapsLock)
+            0x3B => 0x70, // VK_F1
+            0x3C => 0x71, // VK_F2
+            0x3D => 0x72, // VK_F3
+            0x3E => 0x73, // VK_F4
+            0x3F => 0x74, // VK_F5
+            0x40 => 0x75, // VK_F6
+            0x41 => 0x76, // VK_F7
+            0x42 => 0x77, // VK_F8
+            0x43 => 0x78, // VK_F9
+            0x44 => 0x79, // VK_F10
+            0x45 => 0x13, // VK_PAUSE
+            0x46 => 0x91, // VK_SCROLL
+            0x47 => 0x67, // VK_NUMPAD7
+            0x48 => 0x68, // VK_NUMPAD8
+            0x49 => 0x69, // VK_NUMPAD9
+            0x4A => 0x6D, // VK_SUBTRACT
+            0x4B => 0x64, // VK_NUMPAD4
+            0x4C => 0x65, // VK_NUMPAD5
+            0x4D => 0x66, // VK_NUMPAD6
+            0x4E => 0x6B, // VK_ADD
+            0x4F => 0x61, // VK_NUMPAD1
+            0x50 => 0x62, // VK_NUMPAD2
+            0x51 => 0x63, // VK_NUMPAD3
+            0x52 => 0x60, // VK_NUMPAD0
+            0x53 => 0x6E, // VK_DECIMAL
+            0x56 => 0xE2, // VK_OEM_102
+            0x57 => 0x7A, // VK_F11
+            0x58 => 0x7B, // VK_F12
+            0x64 => 0x7C, // VK_F13
+            0x65 => 0x7D, // VK_F14
+            0x66 => 0x7E, // VK_F15
+            0x67 => 0x7F, // VK_F16
+            0x68 => 0x80, // VK_F17
+            0x69 => 0x81, // VK_F18
+            0x6A => 0x82, // VK_F19
+            0x6B => 0x83, // VK_F20
+            0x6C => 0x84, // VK_F21
+            0x6D => 0x85, // VK_F22
+            0x6E => 0x86, // VK_F23
+            0x76 => 0x87, // VK_F24
+            _ => return None,
+        }
+    };
+    Some(vk)
+}
+
+/// Standard US QWERTY fallback `PS/2 Set-1 -> Win32 VK` table used when `MapVirtualKeyExW`
+/// returns `0` (e.g. headless `NT AUTHORITY\SYSTEM` service thread or Winlogon desktop).
+pub fn ps2_scancode_to_us_fallback_vk(sc: u16) -> u16 {
+    match sc & 0xFF {
+        0x02 => b'1' as u16,
+        0x03 => b'2' as u16,
+        0x04 => b'3' as u16,
+        0x05 => b'4' as u16,
+        0x06 => b'5' as u16,
+        0x07 => b'6' as u16,
+        0x08 => b'7' as u16,
+        0x09 => b'8' as u16,
+        0x0A => b'9' as u16,
+        0x0B => b'0' as u16,
+        0x0C => 0xBD, // VK_OEM_MINUS
+        0x0D => 0xBB, // VK_OEM_PLUS
+        0x10 => b'Q' as u16,
+        0x11 => b'W' as u16,
+        0x12 => b'E' as u16,
+        0x13 => b'R' as u16,
+        0x14 => b'T' as u16,
+        0x15 => b'Y' as u16,
+        0x16 => b'U' as u16,
+        0x17 => b'I' as u16,
+        0x18 => b'O' as u16,
+        0x19 => b'P' as u16,
+        0x1A => 0xDB, // VK_OEM_4 '['
+        0x1B => 0xDD, // VK_OEM_6 ']'
+        0x1E => b'A' as u16,
+        0x1F => b'S' as u16,
+        0x20 => b'D' as u16,
+        0x21 => b'F' as u16,
+        0x22 => b'G' as u16,
+        0x23 => b'H' as u16,
+        0x24 => b'J' as u16,
+        0x25 => b'K' as u16,
+        0x26 => b'L' as u16,
+        0x27 => 0xBA, // VK_OEM_1 ';'
+        0x28 => 0xDE, // VK_OEM_7 '\''
+        0x29 => 0xC0, // VK_OEM_3 '`'
+        0x2B => 0xDC, // VK_OEM_5 '\\'
+        0x2C => b'Z' as u16,
+        0x2D => b'X' as u16,
+        0x2E => b'C' as u16,
+        0x2F => b'V' as u16,
+        0x30 => b'B' as u16,
+        0x31 => b'N' as u16,
+        0x32 => b'M' as u16,
+        0x33 => 0xBC, // VK_OEM_COMMA
+        0x34 => 0xBE, // VK_OEM_PERIOD
+        0x35 => 0xBF, // VK_OEM_2 '/'
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod scancode_vk_tests {
+    use super::{ps2_scancode_to_invariant_vk, ps2_scancode_to_us_fallback_vk};
+
+    #[test]
+    fn test_ps2_scancode_to_win32_vk_mapping() {
+        assert_eq!(ps2_scancode_to_invariant_vk(0x5B, true), Some(0x5B)); // VK_LWIN
+        assert_eq!(ps2_scancode_to_invariant_vk(0x5C, true), Some(0x5C)); // VK_RWIN
+        assert_eq!(ps2_scancode_to_invariant_vk(0x38, false), Some(0xA4)); // VK_LMENU
+        assert_eq!(ps2_scancode_to_invariant_vk(0x38, true), Some(0xA5)); // VK_RMENU
+        assert_eq!(ps2_scancode_to_invariant_vk(0x1D, false), Some(0xA2)); // VK_LCONTROL
+        assert_eq!(ps2_scancode_to_invariant_vk(0x1D, true), Some(0xA3)); // VK_RCONTROL
+        assert_eq!(ps2_scancode_to_invariant_vk(0x2A, false), Some(0xA0)); // VK_LSHIFT
+        assert_eq!(ps2_scancode_to_invariant_vk(0x36, false), Some(0xA1)); // VK_RSHIFT
+        assert_eq!(ps2_scancode_to_invariant_vk(0x3E, false), Some(0x73)); // VK_F4
+        assert_eq!(ps2_scancode_to_invariant_vk(0x4B, true), Some(0x25)); // VK_LEFT
+        assert_eq!(ps2_scancode_to_invariant_vk(0x4B, false), Some(0x64)); // VK_NUMPAD4
+        assert_eq!(ps2_scancode_to_us_fallback_vk(0x1E), b'A' as u16);
+        assert_eq!(ps2_scancode_to_us_fallback_vk(0x20), b'D' as u16);
+        assert_eq!(ps2_scancode_to_us_fallback_vk(0x12), b'E' as u16);
+        assert_eq!(ps2_scancode_to_us_fallback_vk(0x13), b'R' as u16);
+        assert_eq!(ps2_scancode_to_us_fallback_vk(0x2F), b'V' as u16);
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win_imp {
     use aether_proto::{InputEvent, MouseButtonKind};
@@ -577,7 +743,7 @@ mod win_imp {
                             mouseData: 0,
                             dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                             time: 0,
-                            dwExtraInfo: 0,
+                            dwExtraInfo: aether_proto::AETHER_INJECTED_EXTRA_INFO,
                         },
                     },
                 };
@@ -593,7 +759,7 @@ mod win_imp {
                             mouseData: 0,
                             dwFlags: MOUSEEVENTF_MOVE,
                             time: 0,
-                            dwExtraInfo: 0,
+                            dwExtraInfo: aether_proto::AETHER_INJECTED_EXTRA_INFO,
                         },
                     },
                 };
@@ -634,7 +800,7 @@ mod win_imp {
                                     | MOUSEEVENTF_ABSOLUTE
                                     | MOUSEEVENTF_VIRTUALDESK,
                                 time: 0,
-                                dwExtraInfo: 0,
+                                dwExtraInfo: aether_proto::AETHER_INJECTED_EXTRA_INFO,
                             },
                         },
                     },
@@ -647,7 +813,7 @@ mod win_imp {
                                 mouseData: mouse_data,
                                 dwFlags: btn_flag,
                                 time: 0,
-                                dwExtraInfo: 0,
+                                dwExtraInfo: aether_proto::AETHER_INJECTED_EXTRA_INFO,
                             },
                         },
                     },
@@ -665,7 +831,7 @@ mod win_imp {
                                 mouseData: i32::from(delta_y) as u32,
                                 dwFlags: MOUSEEVENTF_WHEEL,
                                 time: 0,
-                                dwExtraInfo: 0,
+                                dwExtraInfo: aether_proto::AETHER_INJECTED_EXTRA_INFO,
                             },
                         },
                     }], true)?;
@@ -680,7 +846,7 @@ mod win_imp {
                                 mouseData: i32::from(delta_x) as u32,
                                 dwFlags: MOUSEEVENTF_HWHEEL,
                                 time: 0,
-                                dwExtraInfo: 0,
+                                dwExtraInfo: aether_proto::AETHER_INJECTED_EXTRA_INFO,
                             },
                         },
                     }], true)?;
@@ -694,11 +860,12 @@ mod win_imp {
             } => {
                 let sc = scan_code & 0xFF;
                 let is_ext = extended || matches!(sc, 0x5B | 0x5C | 0x5D);
-                let is_win_key = is_ext && matches!(sc, 0x5B | 0x5C);
-                // Per Win32 KEYBDINPUT docs, Windows IGNORES `wVk` whenever `KEYEVENTF_SCANCODE`
-                // is set. Explorer Start Menu & Win+* hotkeys on Windows 10/11 require virtual-key
-                // injection (`wVk = VK_LWIN/VK_RWIN` WITHOUT `KEYEVENTF_SCANCODE`).
-                let mut flags = if is_win_key {
+                let vk = resolve_win32_vk(sc, is_ext);
+                // Populate BOTH explicit `wVk` and hardware `wScan` (Sunshine / FreeRDP / RustDesk
+                // pattern) so Windows Shell (`Win`, `Win+D/E/R/Tab`), UAC/Winlogon, Win32 apps
+                // checking `wParam == VK_*`, and DirectInput/games checking `wScan` all work
+                // reliably even when injected from the headless `NT AUTHORITY\SYSTEM` service.
+                let mut flags = if vk != 0 {
                     KEYBD_EVENT_FLAGS(0)
                 } else {
                     KEYEVENTF_SCANCODE
@@ -709,26 +876,48 @@ mod win_imp {
                 if !pressed {
                     flags |= KEYEVENTF_KEYUP;
                 }
-                let final_vk = if is_ext && sc == 0x5B {
-                    VK_LWIN
-                } else if is_ext && sc == 0x5C {
-                    VK_RWIN
-                } else {
-                    VIRTUAL_KEY(0)
-                };
-                send_inputs(&[INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: final_vk,
-                            wScan: if is_win_key { 0 } else { sc },
-                            dwFlags: flags,
-                            time: 0,
-                            dwExtraInfo: 0,
+                send_inputs(
+                    &[INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(vk),
+                                wScan: sc,
+                                dwFlags: flags,
+                                time: 0,
+                                dwExtraInfo: aether_proto::AETHER_INJECTED_EXTRA_INFO,
+                            },
                         },
-                    },
-                }], true)
+                    }],
+                    true,
+                )
             }
+        }
+    }
+
+    fn resolve_win32_vk(sc: u16, extended: bool) -> u16 {
+        if let Some(vk) = super::ps2_scancode_to_invariant_vk(sc, extended) {
+            return vk;
+        }
+        const MAPVK_VSC_TO_VK_EX: u32 = 3;
+        let mapped = unsafe {
+            let fg = GetForegroundWindow();
+            let fg_tid = if fg != 0 {
+                GetWindowThreadProcessId(fg, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let hkl = GetKeyboardLayout(fg_tid);
+            if hkl != 0 {
+                MapVirtualKeyExW(u32::from(sc), MAPVK_VSC_TO_VK_EX, hkl)
+            } else {
+                0
+            }
+        };
+        if (1..=254).contains(&mapped) {
+            mapped as u16
+        } else {
+            super::ps2_scancode_to_us_fallback_vk(sc)
         }
     }
 
@@ -787,7 +976,7 @@ mod win_imp {
                         wScan: scan_code,
                         dwFlags: flags,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: aether_proto::AETHER_INJECTED_EXTRA_INFO,
                     },
                 },
             };
@@ -808,6 +997,10 @@ mod win_imp {
             lpn_length_needed: *mut u32,
         ) -> i32;
         fn LockWorkStation() -> i32;
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn GetKeyboardLayout(id_thread: u32) -> isize;
+        fn MapVirtualKeyExW(u_code: u32, u_map_type: u32, dwhkl: isize) -> u32;
     }
 
     #[link(name = "wtsapi32")]
@@ -1225,7 +1418,7 @@ mod win_imp {
                         mouseData: 0,
                         dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: aether_proto::AETHER_INJECTED_EXTRA_INFO,
                     },
                 },
             };
@@ -1372,17 +1565,17 @@ mod win_imp {
 
         std::thread::sleep(Duration::from_millis(if focus_switched { 60 } else { 35 }));
 
-        // 5. Inject clean atomic `Ctrl+V` (scan codes: Left Ctrl = 0x1D, V = 0x2F).
+        // 5. Inject clean atomic `Ctrl+V` (VK_LCONTROL=0xA2 / 0x1D, 'V'=0x56 / 0x2F).
         let press_ctrl_v = [
             INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(0),
+                        wVk: VIRTUAL_KEY(0xA2),
                         wScan: 0x1D,
-                        dwFlags: KEYEVENTF_SCANCODE,
+                        dwFlags: KEYBD_EVENT_FLAGS(0),
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: aether_proto::AETHER_INJECTED_EXTRA_INFO,
                     },
                 },
             },
@@ -1390,11 +1583,11 @@ mod win_imp {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(0),
+                        wVk: VIRTUAL_KEY(b'V' as u16),
                         wScan: 0x2F,
-                        dwFlags: KEYEVENTF_SCANCODE,
+                        dwFlags: KEYBD_EVENT_FLAGS(0),
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: aether_proto::AETHER_INJECTED_EXTRA_INFO,
                     },
                 },
             },
@@ -1404,11 +1597,11 @@ mod win_imp {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(0),
+                        wVk: VIRTUAL_KEY(b'V' as u16),
                         wScan: 0x2F,
-                        dwFlags: KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP,
+                        dwFlags: KEYEVENTF_KEYUP,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: aether_proto::AETHER_INJECTED_EXTRA_INFO,
                     },
                 },
             },
@@ -1416,11 +1609,11 @@ mod win_imp {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(0),
+                        wVk: VIRTUAL_KEY(0xA2),
                         wScan: 0x1D,
-                        dwFlags: KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP,
+                        dwFlags: KEYEVENTF_KEYUP,
                         time: 0,
-                        dwExtraInfo: 0,
+                        dwExtraInfo: aether_proto::AETHER_INJECTED_EXTRA_INFO,
                     },
                 },
             },

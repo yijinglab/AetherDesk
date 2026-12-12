@@ -621,9 +621,9 @@ pub struct AetherNode {
     mapped_quic_wan: Arc<RwLock<Option<SocketAddr>>>,
 }
 
-/// QUIC datagram send buffer (`512 KiB`). Sized to absorb a single 4K IDR burst while preventing
-/// multi-second blind bufferbloat inside WebSocket/TCP relay sockets.
-pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 512 * 1024;
+/// QUIC datagram send buffer (`1 MiB`). Sized to absorb 4K VBR window-drag and IDR bursts
+/// cleanly without triggering overflow drops while preventing multi-second blind bufferbloat.
+pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Real-Time Congestion Controller: Cubic + RFC 7661 Idle Decay + Delay-Gradient Cap
@@ -653,11 +653,11 @@ const CC_INITIAL_WINDOW_BYTES: u64 = 64 * 1024;
 const CC_IDLE_DECAY_TIMEOUT: Duration = Duration::from_secs(4);
 const CC_LAN_IDLE_FLOOR_BYTES: u64 = 256 * 1024;
 const CC_RELAY_IDLE_FLOOR_BYTES: u64 = 128 * 1024;
-const CC_WAN_MAX_WINDOW_BYTES: u64 = 384 * 1024;
+const CC_WAN_MAX_WINDOW_BYTES: u64 = 512 * 1024;
 const CC_SUBSTANTIAL_PACKET_BYTES: u64 = 380;
 const CC_SUBSTANTIAL_INFLIGHT_BYTES: u64 = 12 * 1024;
-const CC_DELAY_FREEZE_INFLATION: Duration = Duration::from_millis(28);
-const CC_DELAY_BACKOFF_INFLATION: Duration = Duration::from_millis(55);
+const CC_DELAY_FREEZE_INFLATION: Duration = Duration::from_millis(40);
+const CC_DELAY_BACKOFF_INFLATION: Duration = Duration::from_millis(75);
 const CC_DELAY_GUARD_MIN_WINDOW_BYTES: u64 = 96 * 1024;
 const CC_DELAY_BACKOFF_FLOOR_BYTES: u64 = 64 * 1024;
 
@@ -3264,9 +3264,9 @@ fn unpack_pos(packed: u32) -> (u16, u16) {
 /// A datagram can be lost and mouse moves are not retransmitted, so the handle also records the
 /// newest position; [`DualPathInputSender`]'s owner polls [`FastMoveSender::take_unsettled`] and
 /// re-sends the final resting position over the reliable path once the pointer has stopped.
-/// Minimum interval (250 Hz) between outgoing fast-path UDP mouse-move datagrams so 1000 Hz
+/// Minimum interval (~333 Hz) between outgoing fast-path UDP mouse-move datagrams so 1000 Hz
 /// gaming mice never flood Relay sockets while keeping high-DPI 4K cursor motion silky smooth.
-const FAST_MOVE_MIN_INTERVAL_US: u64 = 2_500;
+const FAST_MOVE_MIN_INTERVAL_US: u64 = 3_000;
 
 #[derive(Clone)]
 pub struct FastMoveSender {

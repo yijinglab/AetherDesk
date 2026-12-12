@@ -1293,6 +1293,102 @@ pub fn unseal_update_passcode_lease(
     Some(payload.passcode)
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct UpdateViewerRelaunchLeasePayload {
+    specs_json: Vec<u8>,
+    target_version: String,
+    issued_at_unix_ms: u64,
+    nonce: [u8; 16],
+    mac: [u8; 32],
+}
+
+fn compute_update_viewer_lease_mac(
+    specs_json: &[u8],
+    target_version: &str,
+    issued_at_unix_ms: u64,
+    nonce: &[u8; 16],
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"aetherdesk-update-viewer-relaunch-lease-v1:");
+    h.update(specs_json);
+    h.update(b":");
+    h.update(normalize_semver_core(target_version).as_bytes());
+    h.update(b":");
+    h.update(&issued_at_unix_ms.to_le_bytes());
+    h.update(b":");
+    h.update(nonce);
+    *h.finalize().as_bytes()
+}
+
+/// Seals a one-time, version-bound, short-TTL active Viewer launch-spec list via Windows DPAPI
+/// (or platform-protected secret store) so self-updating Launcher seamlessly relaunches open
+/// `--internal-viewer` windows onto the newly installed binary without leaking passcodes to disk.
+pub fn seal_update_viewer_relaunch_lease(
+    specs_json: &[u8],
+    target_version: &str,
+    issued_at_unix_ms: u64,
+    machine_scope: bool,
+) -> Result<Vec<u8>, CryptoError> {
+    if specs_json.is_empty() || specs_json.len() > 256 * 1024 {
+        return Err(CryptoError::UnsealFailed(
+            "update viewer relaunch lease payload size out of bounds".into(),
+        ));
+    }
+    let clean_ver = normalize_semver_core(target_version);
+    if clean_ver.is_empty() {
+        return Err(CryptoError::UnsealFailed(
+            "update viewer relaunch lease requires a non-empty target version".into(),
+        ));
+    }
+    let mut nonce = [0u8; 16];
+    OsRng.fill(&mut nonce);
+    let mac = compute_update_viewer_lease_mac(specs_json, clean_ver, issued_at_unix_ms, &nonce);
+    let payload = UpdateViewerRelaunchLeasePayload {
+        specs_json: specs_json.to_vec(),
+        target_version: clean_ver.to_string(),
+        issued_at_unix_ms,
+        nonce,
+        mac,
+    };
+    let json = serde_json::to_vec(&payload)
+        .map_err(|e| CryptoError::UnsealFailed(format!("serialize viewer lease failed: {e}")))?;
+    seal_secret_bytes_scoped(&json, machine_scope)
+}
+
+/// Unseals and strictly verifies a one-time active Viewer relaunch lease against the running
+/// binary version (`running_version`) and TTL (`max_ttl_ms`).
+pub fn unseal_update_viewer_relaunch_lease(
+    sealed: &[u8],
+    running_version: &str,
+    now_unix_ms: u64,
+    max_ttl_ms: u64,
+) -> Option<Vec<u8>> {
+    let raw = unseal_secret_bytes(sealed).ok()?;
+    let payload: UpdateViewerRelaunchLeasePayload = serde_json::from_slice(&raw).ok()?;
+    if payload.specs_json.is_empty() || payload.specs_json.len() > 256 * 1024 {
+        return None;
+    }
+    let expected_mac = compute_update_viewer_lease_mac(
+        &payload.specs_json,
+        &payload.target_version,
+        payload.issued_at_unix_ms,
+        &payload.nonce,
+    );
+    if !constant_time_eq_32(&expected_mac, &payload.mac) {
+        return None;
+    }
+    if normalize_semver_core(&payload.target_version) != normalize_semver_core(running_version) {
+        return None;
+    }
+    if now_unix_ms.saturating_add(5_000) < payload.issued_at_unix_ms {
+        return None;
+    }
+    if now_unix_ms.saturating_sub(payload.issued_at_unix_ms) > max_ttl_ms {
+        return None;
+    }
+    Some(payload.specs_json)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1476,6 +1572,27 @@ mod tests {
         }
         assert_eq!(
             unseal_update_passcode_lease(&tampered, "0.2.111", t0 + 1_000, 120_000),
+            None
+        );
+    }
+
+    #[test]
+    fn test_update_viewer_relaunch_lease_ttl_and_version_binding() {
+        let t0 = 1_700_000_000_000u64;
+        let sample = br#"[{"target":"123456789","passcode":"654321"}]"#;
+        let sealed = seal_update_viewer_relaunch_lease(sample, "v0.2.119", t0, false).unwrap();
+
+        assert_eq!(
+            unseal_update_viewer_relaunch_lease(&sealed, "0.2.119", t0 + 10_000, 120_000)
+                .as_deref(),
+            Some(sample.as_slice())
+        );
+        assert_eq!(
+            unseal_update_viewer_relaunch_lease(&sealed, "0.2.118", t0 + 10_000, 120_000),
+            None
+        );
+        assert_eq!(
+            unseal_update_viewer_relaunch_lease(&sealed, "0.2.119", t0 + 125_000, 120_000),
             None
         );
     }

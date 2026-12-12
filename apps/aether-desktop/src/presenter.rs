@@ -30,12 +30,12 @@ use std::{
 /// for decode jitter and turns any single lost frame into a full pipeline stall.
 /// Standing-queue drain: when a frame's send->ACK time exceeds its 30 s floor by more than
 /// DRAIN_ENTER_US, throttle in-flight frames down to 1-2 until the excess drops below DRAIN_EXIT_US.
-const DRAIN_ENTER_US: u32 = 20_000;
-const DRAIN_EXIT_US: u32 = 9_000;
+const DRAIN_ENTER_US: u32 = 38_000;
+const DRAIN_EXIT_US: u32 = 16_000;
 /// Host-measured ACK delay above this counts as congestion even if the viewer-side delay estimate
 /// missed it. High enough to absorb 4K frame serialization jitter while catching relay bufferbloat
 /// early before latency snowballs into a timeout disconnect.
-const HOST_QUEUE_BACKSTOP_US: u32 = 16_000;
+const HOST_QUEUE_BACKSTOP_US: u32 = 28_000;
 /// Stall recovery is derived from the measured send->ACK round trip (3x, clamped 60..400ms) so
 /// low-RTT links recover in ~60ms instead of waiting a fixed 800ms.
 /// Disabled (0): AMF/NVENC ULL hardware encoders have zero reorder delay, so firing synthetic
@@ -1600,7 +1600,7 @@ pub async fn serve_authenticated_peer(
         // modal window-drag `MoveSize` / lower-priority `WM_PAINT` repaint loop.
         let mut pending_drag_move: Option<InputEvent> = None;
         let mut last_drag_move_at = Instant::now() - Duration::from_millis(20);
-        const DRAG_MOVE_COALESCE_INTERVAL: Duration = Duration::from_millis(2);
+        const DRAG_MOVE_COALESCE_INTERVAL: Duration = Duration::from_millis(7);
         const STUCK_INPUT_RELEASE_TIMEOUT: Duration = Duration::from_millis(1800);
 
         let release_all_held = |injector: &mut InputInjector,
@@ -3114,7 +3114,7 @@ pub async fn serve_authenticated_peer(
                 } else {
                     0
                 };
-                let effective_queue_us = if live_unacked_excess_us > 35_000 {
+                let effective_queue_us = if live_unacked_excess_us > 45_000 {
                     state_snap.ack_queue_us.max(live_unacked_excess_us)
                 } else {
                     state_snap.ack_queue_us
@@ -3130,12 +3130,14 @@ pub async fn serve_authenticated_peer(
                 let bdp_window = ((f32::from(effective_fps.max(24)) * rtt_secs).ceil() as u32 + 2)
                     .clamp(4, tier_cap);
                 let max_in_flight = if draining {
-                    // Aggressive fast-drain: collapse in-flight credit to 1 frame on >30 ms queue
-                    // (or 2 frames on 20-30 ms queue) so standing bufferbloat empties in ~1 RTT!
-                    if effective_queue_us > 30_000 {
+                    // Gradual drain curve: trim credit smoothly instead of slamming 5 -> 1 on a
+                    // normal 25-40 ms VBR scroll/drag P-frame (eliminates sawtooth drag stutters).
+                    if effective_queue_us > 75_000 {
                         1
-                    } else {
+                    } else if effective_queue_us > 52_000 {
                         2.min(bdp_window)
+                    } else {
+                        bdp_window.saturating_sub(1).max(3).min(bdp_window)
                     }
                 } else {
                     bdp_window
@@ -3148,15 +3150,17 @@ pub async fn serve_authenticated_peer(
                 let in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
                 if in_flight > 0 && in_flight >= max_in_flight {
                     // Only treat an in-flight ceiling hit as congestion when the send->ACK queue
-                    // is actually growing above the RTT floor; pure propagation-RTT pacing on a
-                    // clean relay link (q1-3ms) must not trigger immediate 0.70 ABR backoff.
-                    let queue_growing = draining || state_snap.ack_queue_us > 20_000;
+                    // has genuinely persisted for `SUSTAINED_BACKLOG` (never at 0 ms on a single
+                    // VBR scroll/drag frame that transiently crosses `DRAIN_ENTER_US`).
+                    let queue_growing = draining || state_snap.ack_queue_us > 28_000;
                     if state_snap.highest_acked_seq > 0 && queue_growing {
                         saturated_enc.store(true, Ordering::Relaxed);
                         let since = *backlog_since.get_or_insert_with(Instant::now);
-                        if in_flight > max_in_flight || since.elapsed() >= aether_media::SUSTAINED_BACKLOG {
+                        if since.elapsed() >= aether_media::SUSTAINED_BACKLOG {
                             sender_backlog.store(true, Ordering::Relaxed);
                         }
+                    } else {
+                        backlog_since = None;
                     }
                     if state_snap.last_ack_at.elapsed() < stall_timeout {
                         maybe_send_telemetry(
@@ -3257,17 +3261,22 @@ pub async fn serve_authenticated_peer(
                     effective_fps,
                 );
                 let res_burst_floor = if active_enc_w >= 3200 {
-                    96 * 1024
-                } else if active_enc_w >= 2560 {
-                    72 * 1024
+                    144 * 1024
+                } else if active_enc_w >= 2200 {
+                    108 * 1024
                 } else {
-                    48 * 1024
+                    72 * 1024
                 };
-                // Give 2K/4K VBR scroll bursts tight excess-queue headroom (384 KiB floor on LAN,
-                // 1.5x base / 48-96 KiB floor on WAN/Relay) so bursts trigger pre-encode coalescing
-                // instead of flooding OS/router/relay FIFO buffers.
+                // Give 2K/4K VBR window-drag and scroll bursts generous headroom on clean links
+                // (384 KiB LAN floor; 2x base / 72-144 KiB floor on clean WAN/XDP) while clamping
+                // tightly to 1.5x base once congestion or draining starts.
                 let queue_budget = if low_rtt_direct {
                     base_budget.saturating_mul(2).max(384 * 1024)
+                } else if !draining && !state_snap.decision.release_qp_cap {
+                    base_budget
+                        .saturating_mul(2)
+                        .max(res_burst_floor)
+                        .min(768 * 1024)
                 } else {
                     (base_budget.saturating_mul(3) / 2).max(res_burst_floor)
                 };
@@ -3280,7 +3289,7 @@ pub async fn serve_authenticated_peer(
                     let since = *backlog_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= aether_media::SUSTAINED_BACKLOG {
                         sender_backlog.store(true, Ordering::Relaxed);
-                        qp_cap_released_until = Some(Instant::now() + Duration::from_secs(3));
+                        qp_cap_released_until = Some(Instant::now() + Duration::from_millis(800));
                         if !backlog_active {
                             backlog_active = true;
                             backlog_events = backlog_events.saturating_add(1);
@@ -3300,6 +3309,9 @@ pub async fn serve_authenticated_peer(
                 }
                 backlog_since = None;
                 backlog_active = false;
+                if !draining && !state_snap.decision.release_qp_cap {
+                    qp_cap_released_until = None;
+                }
 
                 // Keep at most 1 encoded frame queued for the dedicated FEC/pacer thread so stale
                 // frames never stack between GPU encode and network transmit.
@@ -3514,25 +3526,25 @@ pub async fn serve_authenticated_peer(
                     let desktop_captured_at = desktop.captured_at;
                     let idle_gap = last_frame_sent.elapsed();
                     let post_idle_resume =
-                        total_encoded_frames > 0 && idle_gap >= Duration::from_secs(3);
+                        total_encoded_frames > 0 && idle_gap >= Duration::from_secs(20);
                     let post_idle_tcp_relay = !udp_fp_ready_now
                         && !fast_direct_path
                         && total_encoded_frames > 0
-                        && idle_gap >= Duration::from_secs(4);
-                    if post_idle_resume {
+                        && idle_gap >= Duration::from_secs(12);
+                    if post_idle_resume || post_idle_tcp_relay {
                         next_due = Instant::now();
                     }
                     let (force_kf, yuv444, hevc, force_openh264, bitrate_kbps, fec_ratio, max_output) = {
                         let mut g = shared_cfg.lock();
                         if post_idle_tcp_relay && g.auto_bitrate {
                             g.relay_idle_resumed = true;
-                            if g.decision.target_bitrate_kbps > 8_000 {
-                                g.decision.target_bitrate_kbps = 8_000;
+                            if g.decision.target_bitrate_kbps > 10_000 {
+                                g.decision.target_bitrate_kbps = 10_000;
                             }
                         } else if post_idle_resume && !low_rtt_direct && g.auto_bitrate {
                             g.wan_idle_resumed = true;
-                            if g.decision.target_bitrate_kbps > 12_000 {
-                                g.decision.target_bitrate_kbps = 12_000;
+                            if g.decision.target_bitrate_kbps > 22_000 {
+                                g.decision.target_bitrate_kbps = 22_000;
                             }
                         }
                         let fk = g.force_keyframe;

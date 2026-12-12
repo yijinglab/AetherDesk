@@ -1529,13 +1529,22 @@ async fn handle_viewport_action(
             hud_notify.notify_one();
         }
         ViewportAction::SendCombo("win") => {
-            for pressed in [true, false] {
-                let _ = input_tx_ctrl.send(InputEvent::KeyScanCode {
+            // Space synthetic Win Down -> 25 ms -> Win Up asynchronously so Windows 11
+            // StartMenuExperienceHost reliably registers toolbar Win clicks.
+            let tx = input_tx_ctrl.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(InputEvent::KeyScanCode {
                     scan_code: 0x5B,
                     extended: true,
-                    pressed,
+                    pressed: true,
                 });
-            }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let _ = tx.send(InputEvent::KeyScanCode {
+                    scan_code: 0x5B,
+                    extended: true,
+                    pressed: false,
+                });
+            });
         }
         ViewportAction::SendCombo("taskmgr") => {
             // Ctrl (0x1D) + Shift (0x2A) + Esc (0x01)

@@ -580,6 +580,158 @@ fn consume_one_time_update_passcode_lease() -> Option<String> {
     restored
 }
 
+fn update_viewer_lease_path(machine_scope: bool) -> PathBuf {
+    app_data_dir(machine_scope).join("update_viewer_relaunch_lease.dpapi")
+}
+
+/// Seals active `--internal-viewer` launch specs into a one-time, version-bound, 120s-TTL DPAPI
+/// lease strictly for a verified self-update restart so open remote windows automatically reload
+/// onto the newly updated binary.
+fn save_one_time_update_viewer_lease(
+    specs: &[viewer_worker::ViewerLaunchSpec],
+    target_version: &str,
+) {
+    if specs.is_empty() {
+        return;
+    }
+    let Ok(specs_json) = serde_json::to_vec(specs) else {
+        return;
+    };
+    let now_ms = now_unix_ms();
+    for machine_scope in [true, false] {
+        let path = update_viewer_lease_path(machine_scope);
+        if let Ok(sealed) = aether_crypto::seal_update_viewer_relaunch_lease(
+            &specs_json,
+            target_version,
+            now_ms,
+            machine_scope,
+        ) {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&path, sealed);
+        }
+    }
+}
+
+fn clear_one_time_update_viewer_lease() {
+    for machine_scope in [true, false] {
+        let _ = std::fs::remove_file(update_viewer_lease_path(machine_scope));
+    }
+}
+
+fn consume_one_time_update_viewer_lease() -> Vec<viewer_worker::ViewerLaunchSpec> {
+    let now_ms = now_unix_ms();
+    let mut restored: Option<Vec<viewer_worker::ViewerLaunchSpec>> = None;
+    for machine_scope in [true, false] {
+        let path = update_viewer_lease_path(machine_scope);
+        if let Ok(bytes) = std::fs::read(&path) {
+            let _ = std::fs::remove_file(&path);
+            if restored.is_none() {
+                if let Some(raw_json) = aether_crypto::unseal_update_viewer_relaunch_lease(
+                    &bytes,
+                    env!("CARGO_PKG_VERSION"),
+                    now_ms,
+                    120_000,
+                ) {
+                    restored = serde_json::from_slice(&raw_json).ok();
+                }
+            }
+        }
+    }
+    restored.unwrap_or_default()
+}
+
+fn launch_viewer_with_ui_callbacks(
+    spec: viewer_worker::ViewerLaunchSpec,
+    ui_weak: slint::Weak<MainWindow>,
+    kp_conn: Arc<KnownPeerStore>,
+    pa_conn: Arc<DualScopeSavedPeerAuth>,
+) {
+    let target_for_evt = spec.target.clone();
+    viewer_worker::spawn_remote_viewer_process(spec, move |event| {
+        let ui_cb = ui_weak.clone();
+        let kp_cb = kp_conn.clone();
+        let pa_cb = pa_conn.clone();
+        let target_cb = target_for_evt.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(w) = ui_cb.upgrade() else {
+                return;
+            };
+            match event {
+                viewer_worker::ViewerProcessEvent::Connecting { target_label } => {
+                    w.set_status_text(format!("正在连接 {target_label}...").into());
+                }
+                viewer_worker::ViewerProcessEvent::SessionEnded { target_label } => {
+                    kp_cb.update_status(&target_cb, "已连接");
+                    refresh_known_peers_ui(&w, &kp_cb);
+                    w.set_status_text(format!("远控会话已结束 ({target_label})").into());
+                }
+                viewer_worker::ViewerProcessEvent::WrongPasscode {
+                    target_label,
+                    was_empty,
+                } => {
+                    pa_cb.clear_passcode(&target_cb);
+                    kp_cb.update_status(&target_cb, "密码错误");
+                    refresh_known_peers_ui(&w, &kp_cb);
+                    w.set_remote_passcode_input("".into());
+                    w.set_status_text(format!("连接密码错误 ({target_label})").into());
+                    w.set_connect_error_title("连接密码错误".into());
+                    let detail = if was_empty {
+                        format!(
+                            "无法连接设备 {target_label}：未输入连接密码，且本机公钥尚未加入对方「受信任控制端白名单」。请输入对方连接密码后重试。"
+                        )
+                    } else {
+                        format!(
+                            "无法连接设备 {target_label}：连接密码错误或对方临时连接密码已刷新，请核对并重新输入对方最新连接密码。"
+                        )
+                    };
+                    w.set_connect_error_detail(detail.into());
+                    w.set_connect_error_open(true);
+                }
+                viewer_worker::ViewerProcessEvent::ManualApprovalRejected {
+                    target_label,
+                    timed_out,
+                } => {
+                    kp_cb.update_status(
+                        &target_cb,
+                        if timed_out { "确认超时" } else { "对方拒绝" },
+                    );
+                    refresh_known_peers_ui(&w, &kp_cb);
+                    let (title, detail, status) = if timed_out {
+                        (
+                            "等待对方确认超时",
+                            format!(
+                                "设备 {target_label} 开启了连接二次验证，30 秒内未确认接受，连接已自动取消。"
+                            ),
+                            format!("等待设备 {target_label} 二次确认超时"),
+                        )
+                    } else {
+                        (
+                            "对方拒绝了远程控制",
+                            format!("设备 {target_label} 已手动拒绝本次远程控制请求。"),
+                            format!("设备 {target_label} 拒绝了本次远程控制"),
+                        )
+                    };
+                    w.set_status_text(status.into());
+                    w.set_connect_error_title(title.into());
+                    w.set_connect_error_detail(detail.into());
+                    w.set_connect_error_open(true);
+                }
+                viewer_worker::ViewerProcessEvent::ConnectionFailed {
+                    target_label: _,
+                    zh_message,
+                } => {
+                    w.set_status_text(zh_message.clone().into());
+                    w.set_connect_error_title("连接失败".into());
+                    w.set_connect_error_detail(zh_message.into());
+                    w.set_connect_error_open(true);
+                }
+            }
+        });
+    });
+}
+
 /// Unifies `%LOCALAPPDATA%\AetherDesk` and `C:\ProgramData\AetherDesk` into a single canonical
 /// machine-scoped identity & config directory so the interactive GUI, `--internal-viewer`, and
 /// `AetherDeskSvc` (`NT AUTHORITY\SYSTEM`) always share the exact same 9-digit Short Code,
@@ -1816,6 +1968,12 @@ fn main() -> anyhow::Result<()> {
         clear_one_time_update_passcode_lease();
         generate_6digit_passcode()
     };
+    let pending_update_viewers = if after_update {
+        consume_one_time_update_viewer_lease()
+    } else {
+        clear_one_time_update_viewer_lease();
+        Vec::new()
+    };
     let active_passcode = Arc::new(RwLock::new(init_passcode.clone()));
     let auto_rotate_initial = load_saved_auto_rotate_passcode();
     let auto_rotate_passcode = Arc::new(AtomicBool::new(auto_rotate_initial));
@@ -2223,11 +2381,7 @@ fn main() -> anyhow::Result<()> {
                     })
                     .unwrap_or_else(|| ("http://127.0.0.1:8440".into(), None, 0, true, false));
 
-                let ui_evt = ui_weak.clone();
-                let kp_evt = kp_conn.clone();
-                let pa_evt = pa_conn.clone();
-                let target_for_evt = effective_target.clone();
-                viewer_worker::spawn_remote_viewer_process(
+                launch_viewer_with_ui_callbacks(
                     viewer_worker::ViewerLaunchSpec {
                         target: effective_target,
                         passcode: effective_passcode,
@@ -2248,95 +2402,9 @@ fn main() -> anyhow::Result<()> {
                         audio_enabled,
                         fluid_motion,
                     },
-                    move |event| {
-                        let ui_cb = ui_evt.clone();
-                        let kp_cb = kp_evt.clone();
-                        let pa_cb = pa_evt.clone();
-                        let target_cb = target_for_evt.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            let Some(w) = ui_cb.upgrade() else {
-                                return;
-                            };
-                            match event {
-                                viewer_worker::ViewerProcessEvent::Connecting { target_label } => {
-                                    w.set_status_text(
-                                        format!("正在连接 {target_label}...").into(),
-                                    );
-                                }
-                                viewer_worker::ViewerProcessEvent::SessionEnded { target_label } => {
-                                    kp_cb.update_status(&target_cb, "已连接");
-                                    refresh_known_peers_ui(&w, &kp_cb);
-                                    w.set_status_text(
-                                        format!("远控会话已结束 ({target_label})").into(),
-                                    );
-                                }
-                                viewer_worker::ViewerProcessEvent::WrongPasscode {
-                                    target_label,
-                                    was_empty,
-                                } => {
-                                    pa_cb.clear_passcode(&target_cb);
-                                    kp_cb.update_status(&target_cb, "密码错误");
-                                    refresh_known_peers_ui(&w, &kp_cb);
-                                    w.set_remote_passcode_input("".into());
-                                    w.set_status_text(
-                                        format!("连接密码错误 ({target_label})").into(),
-                                    );
-                                    w.set_connect_error_title("连接密码错误".into());
-                                    let detail = if was_empty {
-                                        format!(
-                                            "无法连接设备 {target_label}：未输入连接密码，且本机公钥尚未加入对方「受信任控制端白名单」。请输入对方连接密码后重试。"
-                                        )
-                                    } else {
-                                        format!(
-                                            "无法连接设备 {target_label}：连接密码错误或对方临时连接密码已刷新，请核对并重新输入对方最新连接密码。"
-                                        )
-                                    };
-                                    w.set_connect_error_detail(detail.into());
-                                    w.set_connect_error_open(true);
-                                }
-                                viewer_worker::ViewerProcessEvent::ManualApprovalRejected {
-                                    target_label,
-                                    timed_out,
-                                } => {
-                                    kp_cb.update_status(
-                                        &target_cb,
-                                        if timed_out { "确认超时" } else { "对方拒绝" },
-                                    );
-                                    refresh_known_peers_ui(&w, &kp_cb);
-                                    let (title, detail, status) = if timed_out {
-                                        (
-                                            "等待对方确认超时",
-                                            format!(
-                                                "设备 {target_label} 开启了连接二次验证，30 秒内未确认接受，连接已自动取消。"
-                                            ),
-                                            format!("等待设备 {target_label} 二次确认超时"),
-                                        )
-                                    } else {
-                                        (
-                                            "对方拒绝了远程控制",
-                                            format!(
-                                                "设备 {target_label} 已手动拒绝本次远程控制请求。"
-                                            ),
-                                            format!("设备 {target_label} 拒绝了本次远程控制"),
-                                        )
-                                    };
-                                    w.set_status_text(status.into());
-                                    w.set_connect_error_title(title.into());
-                                    w.set_connect_error_detail(detail.into());
-                                    w.set_connect_error_open(true);
-                                }
-                                viewer_worker::ViewerProcessEvent::ConnectionFailed {
-                                    target_label: _,
-                                    zh_message,
-                                } => {
-                                    w.set_status_text(zh_message.clone().into());
-                                    w.set_connect_error_title("连接失败".into());
-                                    w.set_connect_error_detail(zh_message.into());
-                                    w.set_connect_error_open(true);
-                                }
-                            }
-                        });
-                    },
+                    ui_weak.clone(),
+                    kp_conn.clone(),
+                    pa_conn.clone(),
                 );
             },
         );
@@ -2870,6 +2938,14 @@ fn main() -> anyhow::Result<()> {
                         };
                         save_one_time_update_passcode_lease(&cur_pass, target_ver);
 
+                        // 1b. Seal any currently open `--internal-viewer` remote control windows
+                        //     into a one-time DPAPI lease and close the stale pre-update child
+                        //     processes so the freshly launched binary automatically restores them
+                        //     with all new Viewer features immediately active!
+                        let active_viewers =
+                            viewer_worker::drain_active_viewers_for_update_handoff();
+                        save_one_time_update_viewer_lease(&active_viewers, target_ver);
+
                         // 2. Gracefully notify any active remote Viewer with `DISCONNECT_REASON_HOST_UPDATING`
                         //    so its remote window stays open and reconnects seamlessly in ~1-2s.
                         if let Some(sess) = sess_handoff.lock().clone() {
@@ -2932,6 +3008,33 @@ fn main() -> anyhow::Result<()> {
     // Show main window immediately on startup and force foreground Z-order above other apps.
     ui.show()?;
     service_tray::bring_main_window_to_front();
+    if !pending_update_viewers.is_empty() {
+        let ui_relaunch = ui.as_weak();
+        let kp_relaunch = known_peers_store.clone();
+        let pa_relaunch = peer_auth_store.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(350));
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = ui_relaunch.upgrade() {
+                    w.set_status_text(
+                        format!(
+                            "已自动更新至最新版 v{}，正在无缝重启远控窗口...",
+                            env!("CARGO_PKG_VERSION")
+                        )
+                        .into(),
+                    );
+                }
+                for spec in pending_update_viewers {
+                    launch_viewer_with_ui_callbacks(
+                        spec,
+                        ui_relaunch.clone(),
+                        kp_relaunch.clone(),
+                        pa_relaunch.clone(),
+                    );
+                }
+            });
+        });
+    }
     {
         let ui_fg = ui.as_weak();
         std::thread::spawn(move || {
@@ -2944,9 +3047,10 @@ fn main() -> anyhow::Result<()> {
         });
     }
     slint::run_event_loop_until_quit()?;
-    // Normal user close/quit: clear any stale update lease and immediately rotate AetherDeskSvc's
+    // Normal user close/quit: clear any stale update leases and immediately rotate AetherDeskSvc's
     // temporary 6-digit passcode so a closed-and-reopened instance NEVER reuses an old passcode.
     clear_one_time_update_passcode_lease();
+    clear_one_time_update_viewer_lease();
     ipc_cmd.update(|c| {
         c.active_passcode = generate_6digit_passcode();
     });

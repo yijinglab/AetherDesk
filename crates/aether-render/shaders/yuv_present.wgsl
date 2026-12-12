@@ -61,21 +61,17 @@ fn sample_y_area(uv: vec2<f32>, foot_uv: vec2<f32>, ratio: f32) -> f32 {
         }
         return acc * 0.0625;
     }
-    if (ratio > 1.15) {
-        // 9-tap sharp footprint-weighted reconstruction: preserves 1px CJK/code strokes far
-        // better than a flat 4-tap box average when fitting 4K/2K desktops onto 1080p/1440p screens.
-        let dx = 0.36 * foot_uv.x;
-        let dy = 0.36 * foot_uv.y;
-        let c = textureSampleLevel(tex_y, linear_sampler, uv, 0.0).r;
-        let n = textureSampleLevel(tex_y, linear_sampler, uv + vec2<f32>(0.0, -dy), 0.0).r;
-        let s = textureSampleLevel(tex_y, linear_sampler, uv + vec2<f32>(0.0, dy), 0.0).r;
-        let e = textureSampleLevel(tex_y, linear_sampler, uv + vec2<f32>(dx, 0.0), 0.0).r;
-        let w = textureSampleLevel(tex_y, linear_sampler, uv + vec2<f32>(-dx, 0.0), 0.0).r;
-        let nw = textureSampleLevel(tex_y, linear_sampler, uv + vec2<f32>(-dx, -dy), 0.0).r;
-        let ne = textureSampleLevel(tex_y, linear_sampler, uv + vec2<f32>(dx, -dy), 0.0).r;
-        let sw = textureSampleLevel(tex_y, linear_sampler, uv + vec2<f32>(-dx, dy), 0.0).r;
-        let se = textureSampleLevel(tex_y, linear_sampler, uv + vec2<f32>(dx, dy), 0.0).r;
-        return c * 0.42 + (n + s + e + w) * 0.115 + (nw + ne + sw + se) * 0.03;
+    if (ratio > 1.05) {
+        // Proportional 2x2 sub-footprint bilinear supersampling: smoothly converges to exact 1:1
+        // texel centers as ratio -> 1.0 without blurring 1px CJK/code strokes.
+        let sub = clamp((ratio - 1.0) / ratio, 0.0, 0.5);
+        let dx = 0.25 * sub * foot_uv.x;
+        let dy = 0.25 * sub * foot_uv.y;
+        let a = textureSampleLevel(tex_y, linear_sampler, uv + vec2<f32>(-dx, -dy), 0.0).r;
+        let b = textureSampleLevel(tex_y, linear_sampler, uv + vec2<f32>(dx, -dy), 0.0).r;
+        let c = textureSampleLevel(tex_y, linear_sampler, uv + vec2<f32>(-dx, dy), 0.0).r;
+        let d = textureSampleLevel(tex_y, linear_sampler, uv + vec2<f32>(dx, dy), 0.0).r;
+        return (a + b + c + d) * 0.25;
     }
     return textureSampleLevel(tex_y, linear_sampler, uv, 0.0).r;
 }
@@ -125,67 +121,16 @@ fn sample_uv_raw(p: vec2<f32>, is_nv12: bool) -> vec2<f32> {
     return vec2<f32>(uv_s.r, select(v_p, uv_s.g, is_nv12));
 }
 
-// Left-cosited (BT.709 / H.264 / HEVC MPEG-2) 4:2:0 Catmull-Rom bicubic chroma upsampling
-// with neighborhood anti-ringing clamp: eliminates horizontal chroma phase shift and bilinear
-// color bleeding around colored IDE syntax text and ClearType subpixels.
-fn sample_uv_catmull_420(uv: vec2<f32>, is_nv12: bool) -> vec2<f32> {
-    let uv_size = vec2<f32>(textureDimensions(tex_u));
-    let uv_aligned = vec2<f32>(clamp(uv.x + 0.25 / uv_size.x, 0.0, 1.0), uv.y);
-    let pos = uv_aligned * uv_size;
-    let center = floor(pos - vec2<f32>(0.5)) + vec2<f32>(0.5);
-    let f = pos - center;
-    let f2 = f * f;
-    let f3 = f2 * f;
-    let w0 = f2 - 0.5 * (f3 + f);
-    let w1 = 1.5 * f3 - 2.5 * f2 + vec2<f32>(1.0);
-    let w3 = 0.5 * (f3 - f2);
-    let w2 = vec2<f32>(1.0) - w0 - w1 - w3;
-    let w12 = w1 + w2;
-    let t0 = (center - vec2<f32>(1.0)) / uv_size;
-    let t3 = (center + vec2<f32>(2.0)) / uv_size;
-    let t12 = (center + w2 / w12) / uv_size;
-
-    let s00 = sample_uv_raw(vec2<f32>(t0.x, t0.y), is_nv12);
-    let s10 = sample_uv_raw(vec2<f32>(t12.x, t0.y), is_nv12);
-    let s20 = sample_uv_raw(vec2<f32>(t3.x, t0.y), is_nv12);
-    let s01 = sample_uv_raw(vec2<f32>(t0.x, t12.y), is_nv12);
-    let s11 = sample_uv_raw(vec2<f32>(t12.x, t12.y), is_nv12);
-    let s21 = sample_uv_raw(vec2<f32>(t3.x, t12.y), is_nv12);
-    let s02 = sample_uv_raw(vec2<f32>(t0.x, t3.y), is_nv12);
-    let s12 = sample_uv_raw(vec2<f32>(t12.x, t3.y), is_nv12);
-    let s22 = sample_uv_raw(vec2<f32>(t3.x, t3.y), is_nv12);
-
-    let acc = s00 * (w0.x * w0.y)
-        + s10 * (w12.x * w0.y)
-        + s20 * (w3.x * w0.y)
-        + s01 * (w0.x * w12.y)
-        + s11 * (w12.x * w12.y)
-        + s21 * (w3.x * w12.y)
-        + s02 * (w0.x * w3.y)
-        + s12 * (w12.x * w3.y)
-        + s22 * (w3.x * w3.y);
-
-    let mn = min(min(min(s10, s01), min(s11, s21)), s12);
-    let mx = max(max(max(s10, s01), max(s11, s21)), s12);
-    return clamp(acc, mn, mx);
-}
-
 fn sample_uv_area(uv: vec2<f32>, foot_uv: vec2<f32>, ratio: f32, is_nv12: bool) -> vec2<f32> {
     if (ratio > 1.5) {
-        let dx = 0.25 * foot_uv.x;
-        let dy = 0.25 * foot_uv.y;
-        var acc = vec2<f32>(0.0, 0.0);
-        for (var iy: i32 = 0; iy < 2; iy = iy + 1) {
-            let sy = select(-dy, dy, iy == 1);
-            for (var ix: i32 = 0; ix < 2; ix = ix + 1) {
-                let sx = select(-dx, dx, ix == 1);
-                acc = acc + sample_uv_raw(uv + vec2<f32>(sx, sy), is_nv12);
-            }
-        }
-        return acc * 0.25;
-    }
-    if (params.color_mode != 2u && ratio <= 1.35) {
-        return sample_uv_catmull_420(uv, is_nv12);
+        let sub = clamp((ratio - 1.0) / ratio, 0.0, 0.5);
+        let dx = 0.25 * sub * foot_uv.x;
+        let dy = 0.25 * sub * foot_uv.y;
+        let a = sample_uv_raw(uv + vec2<f32>(-dx, -dy), is_nv12);
+        let b = sample_uv_raw(uv + vec2<f32>(dx, -dy), is_nv12);
+        let c = sample_uv_raw(uv + vec2<f32>(-dx, dy), is_nv12);
+        let d = sample_uv_raw(uv + vec2<f32>(dx, dy), is_nv12);
+        return (a + b + c + d) * 0.25;
     }
     return sample_uv_raw(uv, is_nv12);
 }
@@ -209,30 +154,21 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let v_raw = chroma.y;
 
     var y_val = y_base;
-    if (params.sharpen > 0.0 && ratio > 1.15) {
-        let cas_ratio = min(ratio, 2.0);
-        let step_uv = foot_uv * 0.5;
-        let n = sample_y_area(in.uv + vec2<f32>(0.0, -step_uv.y), foot_uv, cas_ratio);
-        let s = sample_y_area(in.uv + vec2<f32>(0.0, step_uv.y), foot_uv, cas_ratio);
-        let e = sample_y_area(in.uv + vec2<f32>(step_uv.x, 0.0), foot_uv, cas_ratio);
-        let w = sample_y_area(in.uv + vec2<f32>(-step_uv.x, 0.0), foot_uv, cas_ratio);
-        let blur = (n + s + e + w) * 0.25;
-        let raw_mn = min(min(min(n, s), min(e, w)), y_base);
-        let raw_mx = max(max(max(n, s), max(e, w)), y_base);
-        let delta = clamp(y_base - blur, -0.11, 0.11);
-        y_val = clamp(
-            y_base + params.sharpen * delta,
-            max(0.0, raw_mn - 0.015),
-            min(1.0, raw_mx + 0.015),
-        );
-    } else if (params.cas_strength > 0.0 && ratio <= 1.15) {
-        // Contrast-adaptive sharpen (FidelityFX CAS style, luma only) with strict local
-        // min/max neighborhood clamping so text strokes gain crispness with zero white/black halos.
-        let step_uv = foot_uv;
-        let n = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(0.0, -step_uv.y), 0.0).r;
-        let s = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(0.0, step_uv.y), 0.0).r;
-        let e = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(step_uv.x, 0.0), 0.0).r;
-        let w = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(-step_uv.x, 0.0), 0.0).r;
+    var cas_amt: f32 = 0.0;
+    var cas_step = vec2<f32>(1.0, 1.0) / tex_size;
+    if (ratio > 1.05 && params.sharpen > 0.001) {
+        cas_amt = 0.22 * clamp(params.sharpen / 0.22, 0.0, 1.25);
+        cas_step = foot_uv * 0.5;
+    } else if (ratio <= 1.05 && params.cas_strength > 0.001) {
+        cas_amt = clamp(params.cas_strength, 0.0, 1.0);
+    }
+    if (cas_amt > 0.001) {
+        // Single-pass 5-tap direct-texel FidelityFX CAS (luma only) with strict zero-overshoot
+        // `[raw_mn, raw_mx]` clamping so text stays crisp without amplifying DCT mosquito halos.
+        let n = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(0.0, -cas_step.y), 0.0).r;
+        let s = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(0.0, cas_step.y), 0.0).r;
+        let e = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(cas_step.x, 0.0), 0.0).r;
+        let w = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(-cas_step.x, 0.0), 0.0).r;
 
         let nn = nominal_luma(n);
         let ns = nominal_luma(s);
@@ -242,13 +178,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let mn = min(min(min(nn, ns), min(ne, nw)), nc);
         let mx = max(max(max(nn, ns), max(ne, nw)), nc);
         let amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0));
-        let peak = -1.0 / mix(8.0, 5.0, clamp(params.cas_strength, 0.0, 1.0));
+        let peak = -1.0 / mix(8.0, 5.0, clamp(cas_amt, 0.0, 1.0));
         let wgt = amp * peak;
         let sharp = (wgt * (n + s + e + w) + y_base) / (1.0 + 4.0 * wgt);
         let raw_mn = min(min(min(n, s), min(e, w)), y_base);
         let raw_mx = max(max(max(n, s), max(e, w)), y_base);
         y_val = clamp(
-            y_base + clamp(sharp - y_base, -0.10, 0.10),
+            y_base + clamp(sharp - y_base, -0.09, 0.09),
             raw_mn,
             raw_mx,
         );

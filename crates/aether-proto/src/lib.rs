@@ -752,6 +752,17 @@ impl InputEvent {
 /// Magic 2-byte marker distinguishing sequenced UniStream input frames (`0xFFFF`) from legacy `u16` length frames.
 pub const SEQUENCED_INPUT_STREAM_MAGIC: u16 = 0xFFFF;
 
+/// `dwExtraInfo` marker stamped on every Win32 `SendInput` event injected by the AetherDesk Host.
+/// The Viewer `WH_KEYBOARD_LL` hook skips ONLY events carrying this exact tag (plus local mask
+/// taps) so same-PC loopback self-tests never echo infinitely while third-party remappers / Mac
+/// keyboard drivers (`LLKHF_INJECTED`) are still cleanly intercepted for the remote Host.
+pub const AETHER_INJECTED_EXTRA_INFO: usize = 0xAE74_E105;
+
+/// `dwExtraInfo` marker stamped on silent local mask key taps (`VK_NONAME` / `0xE8`) emitted by
+/// the Viewer `WH_KEYBOARD_LL` hook on focus-boundary `Win` releases so Windows Explorer never
+/// opens the local Start Menu without echoing back into the remote session.
+pub const AETHER_LOCAL_MASK_EXTRA_INFO: usize = 0xAE74_E106;
+
 /// Merges adjacent mouse-motion and mouse-wheel events while preserving ordering across barriers.
 ///
 /// * consecutive absolute [`InputEvent::MouseMove`]: latest position wins (a position is a state).
