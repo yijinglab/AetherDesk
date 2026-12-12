@@ -1866,6 +1866,15 @@ fn setup_peer_and_service_callbacks(
 }
 
 fn main() -> anyhow::Result<()> {
+    // Lightweight interactive user-session clipboard worker spawned by `AetherDeskSvc`
+    // (`--headless-host`) under the logged-in user's own primary token on `WinSta0\Default`.
+    // Must run BEFORE any timer/tracing/GUI initialization because `stdin`/`stdout` carry binary
+    // clipboard IPC frames.
+    #[cfg(target_os = "windows")]
+    if std::env::args().any(|a| a == "--clipboard-helper") {
+        return aether_input::run_windows_clipboard_helper_stdio();
+    }
+
     let _timer_guard = win_timer::HighResTimerGuard::enable_1ms();
     enable_per_monitor_dpi_awareness();
 

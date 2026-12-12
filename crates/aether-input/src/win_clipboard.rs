@@ -73,11 +73,11 @@ use windows::{
     },
 };
 
-const OPEN_CLIPBOARD_WRITE_ATTEMPTS: usize = 3;
-const OPEN_CLIPBOARD_WRITE_BACKOFF: Duration = Duration::from_millis(8);
-const OPEN_CLIPBOARD_READ_ATTEMPTS: usize = 4;
-const OPEN_CLIPBOARD_READ_BACKOFF: Duration = Duration::from_millis(8);
-const DESKTOP_REBIND_CHECK_INTERVAL: Duration = Duration::from_millis(350);
+const OPEN_CLIPBOARD_WRITE_ATTEMPTS: usize = 12;
+const OPEN_CLIPBOARD_WRITE_BACKOFF: Duration = Duration::from_millis(12);
+const OPEN_CLIPBOARD_READ_ATTEMPTS: usize = 8;
+const OPEN_CLIPBOARD_READ_BACKOFF: Duration = Duration::from_millis(10);
+const DESKTOP_REBIND_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 thread_local! {
     static WM_CLIPBOARD_UPDATED: Cell<bool> = const { Cell::new(false) };
@@ -159,7 +159,7 @@ unsafe fn open_live_input_desktop() -> isize {
     hdesk
 }
 
-unsafe fn active_interactive_session_id() -> Option<u32> {
+pub(crate) unsafe fn active_interactive_session_id() -> Option<u32> {
     let mut infos: *mut WtsSessionInfoW = std::ptr::null_mut();
     let mut count: u32 = 0;
     if WTSEnumerateSessionsW(std::ptr::null_mut(), 0, 1, &mut infos, &mut count) != 0
@@ -232,11 +232,17 @@ struct OpenClipboardGuard;
 impl OpenClipboardGuard {
     /// Opens the Windows clipboard for writing (`EmptyClipboard` + `SetClipboardData`), passing
     /// our concrete `HWND_MESSAGE` owner window so GDI `CF_DIB <-> CF_BITMAP` synthesis works.
+    /// Falls back to `HWND(NULL)` on the final attempts if the owner HWND is transiently rejected.
     fn open_for_write(owner_hwnd: HWND) -> Result<Self, windows::core::Error> {
         let mut last_err = None;
         for attempt in 0..OPEN_CLIPBOARD_WRITE_ATTEMPTS {
             unsafe {
-                match OpenClipboard(owner_hwnd) {
+                let target_hwnd = if attempt + 2 >= OPEN_CLIPBOARD_WRITE_ATTEMPTS {
+                    HWND::default()
+                } else {
+                    owner_hwnd
+                };
+                match OpenClipboard(target_hwnd) {
                     Ok(()) => return Ok(Self),
                     Err(err) => {
                         last_err = Some(err);
@@ -582,8 +588,13 @@ unsafe fn decode_image_file_for_companion_clipboard(
 pub(crate) struct WinClipboardEngine {
     hwnd: HWND,
     listener_registered: bool,
+    /// Only `true` when running directly under `NT AUTHORITY\SYSTEM` (Lock Screen / fallback).
+    /// Interactive user processes (Viewer, non-service Host, `--clipboard-helper`) stay permanently
+    /// bound to their native `WinSta0\Default` desktop and NEVER destroy/recreate `self.hwnd`.
+    enable_desktop_rebind: bool,
     attached_hdesk: isize,
     attached_desktop_name: String,
+    last_failed_desktop: String,
     last_desktop_check: Instant,
     last_open_warn: Instant,
     fmt_png: u32,
@@ -591,7 +602,6 @@ pub(crate) struct WinClipboardEngine {
     fmt_jfif: u32,
     fmt_gif: u32,
     fmt_preferred_dropeffect: u32,
-    fmt_exclude_monitor: u32,
     fmt_can_include_history: u32,
     fmt_can_upload_cloud: u32,
     fmt_aether_remote: u32,
@@ -649,30 +659,29 @@ impl WinClipboardEngine {
 
     pub fn new() -> anyhow::Result<Self> {
         unsafe {
-            // Bind the clipboard worker thread to the live Windows input desktop (`WinSta0\Default`
-            // or `WinSta0\Winlogon`) BEFORE any COM init or `HWND` creation!
-            // CRITICAL: `COINIT_APARTMENTTHREADED` creates a hidden `OleMainThreadWndClass` HWND
-            // immediately, which causes `SetThreadDesktop` to ALWAYS fail with `ERROR_BUSY (170)`.
-            // We MUST bind the desktop first and use `COINIT_MULTITHREADED` (zero hidden HWNDs;
-            // fully supported by WIC `CLSID_WICImagingFactory`) so future desktop switches succeed.
+            let enable_desktop_rebind = crate::is_running_as_system();
             let mut attached_hdesk: isize = 0;
             let mut attached_desktop_name = String::new();
-            let hdesk = open_live_input_desktop();
-            if hdesk != 0 {
-                let name = query_desktop_name(hdesk);
-                if SetThreadDesktop(hdesk) != 0 {
-                    attached_hdesk = hdesk;
-                    attached_desktop_name = name;
-                    tracing::info!(
-                        "WinClipboardEngine bound to active Windows desktop '{}'",
-                        attached_desktop_name
-                    );
-                } else {
-                    let err = windows::core::Error::from_win32();
-                    tracing::warn!(
-                        "WinClipboardEngine initial SetThreadDesktop('{name}') failed: {err}"
-                    );
-                    let _ = CloseDesktop(hdesk);
+            let mut last_failed_desktop = String::new();
+            if enable_desktop_rebind {
+                let hdesk = open_live_input_desktop();
+                if hdesk != 0 {
+                    let name = query_desktop_name(hdesk);
+                    if SetThreadDesktop(hdesk) != 0 {
+                        attached_hdesk = hdesk;
+                        attached_desktop_name = name;
+                        tracing::info!(
+                            "WinClipboardEngine (SYSTEM fallback) bound to desktop '{}'",
+                            attached_desktop_name
+                        );
+                    } else {
+                        let err = windows::core::Error::from_win32();
+                        tracing::warn!(
+                            "WinClipboardEngine initial SetThreadDesktop('{name}') failed: {err}"
+                        );
+                        last_failed_desktop = name;
+                        let _ = CloseDesktop(hdesk);
+                    }
                 }
             }
 
@@ -690,8 +699,10 @@ impl WinClipboardEngine {
             Ok(Self {
                 hwnd,
                 listener_registered,
+                enable_desktop_rebind,
                 attached_hdesk,
                 attached_desktop_name,
+                last_failed_desktop,
                 last_desktop_check: Instant::now(),
                 last_open_warn: Instant::now() - Duration::from_secs(10),
                 fmt_png: register_format("PNG"),
@@ -699,7 +710,6 @@ impl WinClipboardEngine {
                 fmt_jfif: register_format("JFIF"),
                 fmt_gif: register_format("GIF"),
                 fmt_preferred_dropeffect: register_format("Preferred DropEffect"),
-                fmt_exclude_monitor: register_format("ExcludeClipboardContentFromMonitorProcessing"),
                 fmt_can_include_history: register_format("CanIncludeInClipboardHistory"),
                 fmt_can_upload_cloud: register_format("CanUploadToCloudClipboard"),
                 fmt_aether_remote: register_format("AetherDeskRemoteClipboard"),
@@ -721,10 +731,13 @@ impl WinClipboardEngine {
         WM_CLIPBOARD_UPDATED.with(|flag| flag.replace(false))
     }
 
-    /// Rebinds the clipboard worker thread and recreates its hidden `HWND_MESSAGE` owner window
-    /// whenever Windows switches active input desktop (`Winlogon <-> Default` across Lock Screen
-    /// / UAC / SYSTEM service boot). Returns `true` when rebound so the caller re-snapshots.
+    /// Rebinds the clipboard worker thread when running directly as `NT AUTHORITY\SYSTEM`
+    /// across `Winlogon <-> Default` desktop switches. Strictly a no-op for interactive user
+    /// processes (Viewer, non-service Host, `--clipboard-helper`) so `self.hwnd` is never torn down.
     pub fn ensure_on_active_input_desktop(&mut self) -> bool {
+        if !self.enable_desktop_rebind {
+            return false;
+        }
         if self.last_desktop_check.elapsed() < DESKTOP_REBIND_CHECK_INTERVAL {
             return false;
         }
@@ -735,7 +748,7 @@ impl WinClipboardEngine {
                 return false;
             }
             let live_name = query_desktop_name(hdesk);
-            let need_switch = self.attached_hdesk == 0
+            let need_switch = (self.attached_hdesk == 0 && live_name != self.last_failed_desktop)
                 || (!live_name.is_empty() && live_name != self.attached_desktop_name);
             if !need_switch {
                 let _ = CloseDesktop(hdesk);
@@ -747,6 +760,7 @@ impl WinClipboardEngine {
             let switched = if SetThreadDesktop(hdesk) != 0 {
                 let prev = self.attached_hdesk;
                 self.attached_hdesk = hdesk;
+                self.last_failed_desktop.clear();
                 if !live_name.is_empty() {
                     self.attached_desktop_name = live_name.clone();
                 }
@@ -763,6 +777,7 @@ impl WinClipboardEngine {
                 tracing::warn!(
                     "WinClipboardEngine SetThreadDesktop('{live_name}') failed: {err}"
                 );
+                self.last_failed_desktop = live_name;
                 let _ = CloseDesktop(hdesk);
                 false
             };
@@ -782,23 +797,25 @@ impl WinClipboardEngine {
         }
     }
 
-    /// Tags remote-injected clipboard writes with Microsoft's standard monitor/cloud exclusion
-    /// formats plus AetherDesk's own marker so Windows Cloud Clipboard (`cbdhsvc`) and third-party
-    /// cross-device clipboard sync tools (e.g. Oink, Ditto) do not re-upload or echo the item back.
-    unsafe fn write_remote_exclusion_markers(&self) {
+    /// Writes AetherDesk's own owner marker FIRST (exact RustDesk `append_owner_marker` pattern)
+    /// so even if a secondary optional format fails, our clipboard write is always recognized as
+    /// remote-originated and never echoes back.
+    unsafe fn write_aether_owner_marker_first(&self) {
         let one = 1u32.to_le_bytes();
-        let zero = 0u32.to_le_bytes();
-        if self.fmt_exclude_monitor != 0 {
-            let _ = set_hglobal_bytes(self.fmt_exclude_monitor, &one);
+        if self.fmt_aether_remote != 0 {
+            let _ = set_hglobal_bytes(self.fmt_aether_remote, &one);
         }
+    }
+
+    /// Tags remote-injected clipboard writes with Windows Cloud Clipboard exclusion formats so
+    /// `cbdhsvc` does not re-upload and echo the item back across devices.
+    unsafe fn write_cloud_exclusion_markers(&self) {
+        let zero = 0u32.to_le_bytes();
         if self.fmt_can_include_history != 0 {
             let _ = set_hglobal_bytes(self.fmt_can_include_history, &zero);
         }
         if self.fmt_can_upload_cloud != 0 {
             let _ = set_hglobal_bytes(self.fmt_can_upload_cloud, &zero);
-        }
-        if self.fmt_aether_remote != 0 {
-            let _ = set_hglobal_bytes(self.fmt_aether_remote, &one);
         }
     }
 
@@ -813,8 +830,9 @@ impl WinClipboardEngine {
         let _guard = OpenClipboardGuard::open_for_write(self.hwnd)?;
         unsafe {
             EmptyClipboard()?;
+            self.write_aether_owner_marker_first();
             set_hglobal_bytes(CF_UNICODETEXT.0 as u32, bytes)?;
-            self.write_remote_exclusion_markers();
+            self.write_cloud_exclusion_markers();
         }
         Ok(())
     }
@@ -835,6 +853,7 @@ impl WinClipboardEngine {
         let _guard = OpenClipboardGuard::open_for_write(self.hwnd)?;
         unsafe {
             EmptyClipboard()?;
+            self.write_aether_owner_marker_first();
             if self.fmt_png != 0 {
                 set_hglobal_bytes(self.fmt_png, png_bytes)?;
             }
@@ -843,7 +862,7 @@ impl WinClipboardEngine {
             }
             set_hglobal_bytes(CF_DIBV5.0 as u32, &dibv5)?;
             set_hglobal_bytes(CF_DIB.0 as u32, &dib40)?;
-            self.write_remote_exclusion_markers();
+            self.write_cloud_exclusion_markers();
         }
         Ok(())
     }
@@ -872,6 +891,7 @@ impl WinClipboardEngine {
         let _guard = OpenClipboardGuard::open_for_write(self.hwnd)?;
         unsafe {
             EmptyClipboard()?;
+            self.write_aether_owner_marker_first();
             set_hglobal_bytes(CF_HDROP.0 as u32, &hdrop_bytes)?;
             if self.fmt_preferred_dropeffect != 0 {
                 let _ = set_hglobal_bytes(self.fmt_preferred_dropeffect, &drop_effect_copy);
@@ -883,7 +903,7 @@ impl WinClipboardEngine {
                 let _ = set_hglobal_bytes(CF_DIBV5.0 as u32, &dibv5);
                 let _ = set_hglobal_bytes(CF_DIB.0 as u32, &dib40);
             }
-            self.write_remote_exclusion_markers();
+            self.write_cloud_exclusion_markers();
         }
         Ok(())
     }
@@ -1086,10 +1106,16 @@ impl WinClipboardEngine {
             None => WinClipboardRead::Empty,
             Some(ClipboardFormatChoice::Files) => {
                 let fp = ClipboardFingerprint::Files(files_fingerprint(&existing_files));
-                if existing_files
-                    .iter()
-                    .any(|p| is_under_staging_root(p, staging_root, canon_staging_root))
-                {
+                let secondary_root = crate::clipboard::secondary_windows_staging_root();
+                let secondary_canon = secondary_root
+                    .as_deref()
+                    .and_then(|p| std::fs::canonicalize(p).ok());
+                if existing_files.iter().any(|p| {
+                    is_under_staging_root(p, staging_root, canon_staging_root)
+                        || secondary_root.as_deref().is_some_and(|sec| {
+                            is_under_staging_root(p, sec, secondary_canon.as_deref())
+                        })
+                }) {
                     return WinClipboardRead::Captured(fp, None);
                 }
                 let item = match preflight_file_selection(&existing_files) {

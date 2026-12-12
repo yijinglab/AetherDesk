@@ -1935,7 +1935,12 @@ async fn run_viewer_streams(
             Some(viewer_window_focused),
             move |item| clip_local_tx.send(item).is_ok(),
         ) {
-            Ok(bridge) => Some(bridge),
+            Ok(bridge) => {
+                tracing::info!(
+                    "Viewer clipboard bridge ready (files={clip_files_allowed}, media={clip_media_allowed})"
+                );
+                Some(bridge)
+            }
             Err(err) => {
                 tracing::warn!("clipboard sync disabled: {err:#}");
                 None
@@ -1955,6 +1960,7 @@ async fn run_viewer_streams(
         while let Some(item) = clip_local_rx.recv().await {
             match item {
                 ClipboardItem::Text(text) => {
+                    tracing::info!("viewer->host syncing clipboard text ({} bytes)", text.len());
                     let _ = active_gen.fetch_add(1, Ordering::Relaxed);
                     let _ = active_transfer.take();
                     if ctrl_out_clip

@@ -1089,12 +1089,16 @@ mod win_impl {
             return None;
         }
         let ui_access: u32 = 1;
-        let _ = SetTokenInformation(
+        if let Err(err) = SetTokenInformation(
             dup_token,
             TOKEN_UI_ACCESS_CLASS,
             (&ui_access as *const u32) as *const c_void,
             std::mem::size_of::<u32>() as u32,
-        );
+        ) {
+            tracing::warn!(
+                "SetTokenInformation(TokenUIAccess=1) failed for session {session_id}: {err}"
+            );
+        }
 
         let cmd_str = format!("\"{}\" --headless-host", exe.display());
         for desktop_name in ["winsta0\\default", "winsta0\\winlogon"] {

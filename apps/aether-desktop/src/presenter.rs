@@ -736,7 +736,13 @@ pub async fn serve_authenticated_peer(
             clip_files_allowed,
             move |item| clip_out_tx.send(item).is_ok(),
         ) {
-            Ok(bridge) => Some(bridge),
+            Ok(bridge) => {
+                tracing::info!(
+                    "Host clipboard bridge ready (system={}, files={clip_files_allowed}, media={clip_media_allowed})",
+                    aether_input::is_running_as_system()
+                );
+                Some(bridge)
+            }
             Err(err) => {
                 tracing::warn!("clipboard sync disabled: {err:#}");
                 None
@@ -1402,6 +1408,7 @@ pub async fn serve_authenticated_peer(
                     wake_ctrl.notify();
                 }
                 ControlMessage::ClipboardText { text } => {
+                    tracing::info!("host<-viewer received clipboard text ({} bytes)", text.len());
                     if let Some(bridge) = &clipboard {
                         bridge.apply_remote(text);
                     }

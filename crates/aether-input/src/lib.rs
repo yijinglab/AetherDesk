@@ -1,11 +1,17 @@
+mod clip_ipc;
 pub mod clipboard;
 pub mod dib_codec;
+#[cfg(target_os = "windows")]
+mod win_clip_helper;
 #[cfg(target_os = "windows")]
 mod win_clipboard;
 #[cfg(target_os = "macos")]
 mod mac_input;
 #[cfg(target_os = "linux")]
 mod linux_input;
+
+#[cfg(target_os = "windows")]
+pub use win_clip_helper::run_windows_clipboard_helper_stdio;
 
 #[cfg(target_os = "macos")]
 pub use mac_input::{is_macos_accessibility_trusted, is_macos_screen_recording_trusted};
@@ -53,6 +59,32 @@ pub fn is_process_elevated() -> bool {
     #[cfg(target_os = "windows")]
     unsafe {
         windows::Win32::UI::Shell::IsUserAnAdmin().as_bool()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+/// Returns `true` when the current process runs under `NT AUTHORITY\SYSTEM` (`AetherDeskSvc`
+/// `--headless-host`). Cached once per process since a process's primary user SID never changes.
+pub fn is_running_as_system() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::is_running_as_system_cached()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Returns `true` when the current process token carries `TokenUIAccess = 1` (required by
+/// Windows 10/11 `win32kfull.sys` for `SendInput(Alt+Tab)` to open the native Task Switcher).
+pub fn has_ui_access() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_imp::has_ui_access_cached()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -234,6 +266,8 @@ pub struct InputInjector {
     held_keys: Vec<(u16, bool)>,
     /// Last injected pointer position, used when releasing held buttons.
     last_pos: (u16, u16),
+    #[cfg(target_os = "windows")]
+    alt_tab_cycle: win_imp::WinAltTabCycle,
     #[cfg(target_os = "macos")]
     mac: mac_input::MacInjector,
     #[cfg(target_os = "linux")]
@@ -243,12 +277,21 @@ pub struct InputInjector {
 impl InputInjector {
     pub fn new() -> anyhow::Result<Self> {
         enable_per_monitor_dpi_awareness();
+        #[cfg(target_os = "windows")]
+        tracing::info!(
+            "Win32 InputInjector context: elevated={}, system={}, ui_access={}",
+            is_process_elevated(),
+            is_running_as_system(),
+            has_ui_access()
+        );
         Ok(Self {
             active_monitor_index: 0,
             active_monitor_rect: None,
             held_buttons: Vec::new(),
             held_keys: Vec::new(),
             last_pos: (32768, 32768),
+            #[cfg(target_os = "windows")]
+            alt_tab_cycle: win_imp::WinAltTabCycle::default(),
             #[cfg(target_os = "macos")]
             mac: mac_input::MacInjector::new(),
             #[cfg(target_os = "linux")]
@@ -295,6 +338,40 @@ impl InputInjector {
                 }
             }
         }
+        // Windows 10/11 `win32kfull.sys` silently drops `SendInput(Alt+Tab)` from ANY process
+        // lacking `TokenUIAccess = 1` (even elevated Administrator GUIs running without
+        // `AetherDeskSvc`). When `!has_ui_access()`, intercept `Alt+Tab` / `Alt+Shift+Tab` and
+        // switch top-level windows directly via `SwitchToThisWindow(..., TRUE)` so task switching
+        // works smoothly regardless of whether `AetherDeskSvc` is installed.
+        #[cfg(target_os = "windows")]
+        if !has_ui_access() {
+            if let InputEvent::KeyScanCode {
+                scan_code,
+                extended,
+                pressed,
+            } = *event
+            {
+                let sc = scan_code & 0xFF;
+                let alt_held = self.held_keys.iter().any(|&(k, _)| (k & 0xFF) == 0x38);
+                let win_held = self
+                    .held_keys
+                    .iter()
+                    .any(|&(k, _)| matches!(k & 0xFF, 0x5B | 0x5C));
+                if !extended && sc == 0x0F && alt_held && !win_held {
+                    if pressed {
+                        let reverse = self
+                            .held_keys
+                            .iter()
+                            .any(|&(k, _)| matches!(k & 0xFF, 0x2A | 0x36));
+                        win_imp::step_alt_tab_fallback(&mut self.alt_tab_cycle, reverse);
+                    }
+                    return Ok(());
+                }
+                if !pressed && sc == 0x38 && self.alt_tab_cycle.is_active() {
+                    self.alt_tab_cycle.reset();
+                }
+            }
+        }
         match *event {
             InputEvent::MouseMove { norm_x, norm_y } => self.last_pos = (norm_x, norm_y),
             InputEvent::MouseButton {
@@ -327,6 +404,8 @@ impl InputInjector {
     /// Releases every button and key that is still held down because of injected input, so an
     /// interrupted session never leaves a stuck mouse button or modifier key on the Host.
     pub fn release_all(&mut self) {
+        #[cfg(target_os = "windows")]
+        self.alt_tab_cycle.reset();
         for button in std::mem::take(&mut self.held_buttons) {
             let _ = self.send(&InputEvent::MouseButton {
                 button,
@@ -518,9 +597,43 @@ pub fn ps2_scancode_to_us_fallback_vk(sc: u16) -> u16 {
     }
 }
 
+/// Returns `true` for PS/2 Set-1 system/modifier/task-switch keys that should be injected with
+/// hardware `KEYEVENTF_SCANCODE` (`wVk = 0, wScan = sc`) on Windows 10/11 (matching RustDesk
+/// `rdev::simulate_code`) so `win32kfull` processes `Alt+Tab`, `Ctrl+Alt+Tab`, `Alt+Esc`,
+/// `Alt+Space`, `Alt+F4`, and `Ctrl+Esc` through the authentic hardware keyboard path.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn should_use_scancode_mode_win32(sc: u16, extended: bool) -> bool {
+    let sc = sc & 0xFF;
+    if extended {
+        matches!(sc, 0x1D | 0x38) // RCtrl, RAlt
+    } else {
+        matches!(sc, 0x01 | 0x0F | 0x1D | 0x2A | 0x36 | 0x38) // Esc, Tab, LCtrl, LShift, RShift, LAlt
+    }
+}
+
+/// Computes the next window index for non-UIAccess `Alt+Tab` / `Alt+Shift+Tab` fallback cycling.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn alt_tab_cycle_next_index(current: usize, len: usize, reverse: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    if len == 1 {
+        return Some(0);
+    }
+    let cur = current % len;
+    if reverse {
+        Some((cur + len - 1) % len)
+    } else {
+        Some((cur + 1) % len)
+    }
+}
+
 #[cfg(test)]
 mod scancode_vk_tests {
-    use super::{ps2_scancode_to_invariant_vk, ps2_scancode_to_us_fallback_vk};
+    use super::{
+        alt_tab_cycle_next_index, ps2_scancode_to_invariant_vk, ps2_scancode_to_us_fallback_vk,
+        should_use_scancode_mode_win32,
+    };
 
     #[test]
     fn test_ps2_scancode_to_win32_vk_mapping() {
@@ -541,6 +654,23 @@ mod scancode_vk_tests {
         assert_eq!(ps2_scancode_to_us_fallback_vk(0x13), b'R' as u16);
         assert_eq!(ps2_scancode_to_us_fallback_vk(0x2F), b'V' as u16);
     }
+
+    #[test]
+    fn test_win32_scancode_mode_and_alt_tab_cycle_math() {
+        assert!(should_use_scancode_mode_win32(0x38, false)); // LAlt
+        assert!(should_use_scancode_mode_win32(0x38, true)); // RAlt
+        assert!(should_use_scancode_mode_win32(0x0F, false)); // Tab
+        assert!(should_use_scancode_mode_win32(0x1D, false)); // LCtrl
+        assert!(!should_use_scancode_mode_win32(0x5B, true)); // LWin keeps explicit VK_LWIN
+        assert!(!should_use_scancode_mode_win32(0x1E, false)); // 'A' keeps layout VK
+
+        assert_eq!(alt_tab_cycle_next_index(0, 0, false), None);
+        assert_eq!(alt_tab_cycle_next_index(0, 1, false), Some(0));
+        assert_eq!(alt_tab_cycle_next_index(0, 3, false), Some(1));
+        assert_eq!(alt_tab_cycle_next_index(2, 3, false), Some(0));
+        assert_eq!(alt_tab_cycle_next_index(0, 3, true), Some(2));
+        assert_eq!(alt_tab_cycle_next_index(2, 3, true), Some(1));
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -548,12 +678,20 @@ mod win_imp {
     use aether_proto::{InputEvent, MouseButtonKind};
     use std::{
         mem::size_of,
-        sync::{Mutex, OnceLock},
+        sync::{
+            atomic::{AtomicU32, Ordering},
+            Mutex, OnceLock,
+        },
         time::{Duration, Instant},
     };
     use windows::Win32::{
-        Foundation::{BOOL, LPARAM, RECT},
+        Foundation::{CloseHandle, BOOL, HANDLE, LPARAM, RECT},
         Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO},
+        Security::{
+            GetTokenInformation, IsWellKnownSid, TokenUser, WinLocalSystemSid,
+            TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
         UI::{
             Input::KeyboardAndMouse::{
                 MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
@@ -572,6 +710,215 @@ mod win_imp {
             },
         },
     };
+
+    const TOKEN_UI_ACCESS_CLASS: TOKEN_INFORMATION_CLASS = TOKEN_INFORMATION_CLASS(26);
+    const VK_NONAME_U16: u16 = 0xE8;
+    static SYS_KEY_INJECT_DIAG: AtomicU32 = AtomicU32::new(0);
+
+    pub fn is_running_as_system_cached() -> bool {
+        static CACHED: OnceLock<bool> = OnceLock::new();
+        *CACHED.get_or_init(|| unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return false;
+            }
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            if needed == 0 {
+                let _ = CloseHandle(token);
+                return false;
+            }
+            let mut buf = vec![0u8; needed as usize];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast::<std::ffi::c_void>()),
+                needed,
+                &mut needed,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            if !ok || buf.len() < size_of::<TOKEN_USER>() {
+                return false;
+            }
+            let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+            IsWellKnownSid(tu.User.Sid, WinLocalSystemSid).as_bool()
+        })
+    }
+
+    pub fn has_ui_access_cached() -> bool {
+        static CACHED: OnceLock<bool> = OnceLock::new();
+        *CACHED.get_or_init(|| unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return false;
+            }
+            let mut ui_access: u32 = 0;
+            let mut ret_len: u32 = 0;
+            let ok = GetTokenInformation(
+                token,
+                TOKEN_UI_ACCESS_CLASS,
+                Some((&mut ui_access as *mut u32).cast::<std::ffi::c_void>()),
+                size_of::<u32>() as u32,
+                &mut ret_len,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            ok && ui_access != 0
+        })
+    }
+
+    #[derive(Default)]
+    pub struct WinAltTabCycle {
+        windows: Vec<isize>,
+        index: usize,
+        active: bool,
+        logged_once: bool,
+    }
+
+    impl WinAltTabCycle {
+        pub fn is_active(&self) -> bool {
+            self.active
+        }
+
+        pub fn reset(&mut self) {
+            self.windows.clear();
+            self.index = 0;
+            self.active = false;
+        }
+    }
+
+    unsafe fn is_window_dwm_cloaked(hwnd: isize) -> bool {
+        use windows::core::{s, PCSTR};
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+        type DwmGetAttrFn =
+            unsafe extern "system" fn(isize, u32, *mut std::ffi::c_void, u32) -> i32;
+        static FN_PTR: OnceLock<Option<DwmGetAttrFn>> = OnceLock::new();
+        let func = *FN_PTR.get_or_init(|| {
+            let hmod = LoadLibraryA(s!("dwmapi.dll")).ok()?;
+            let proc = GetProcAddress(hmod, PCSTR(b"DwmGetWindowAttribute\0".as_ptr()))?;
+            Some(std::mem::transmute::<_, DwmGetAttrFn>(proc))
+        });
+        let Some(dwm_get) = func else {
+            return false;
+        };
+        const DWMWA_CLOAKED: u32 = 14;
+        let mut cloaked: u32 = 0;
+        dwm_get(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast::<std::ffi::c_void>(),
+            size_of::<u32>() as u32,
+        ) == 0
+            && cloaked != 0
+    }
+
+    unsafe extern "system" fn enum_alt_tab_windows_proc(hwnd: isize, lparam: isize) -> i32 {
+        const GW_OWNER: u32 = 4;
+        const GWL_EXSTYLE: i32 = -20;
+        const WS_EX_TOOLWINDOW: i32 = 0x0000_0080;
+        const WS_EX_APPWINDOW: i32 = 0x0004_0000;
+        const WS_EX_NOACTIVATE: i32 = 0x0800_0000;
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0 {
+            return 1;
+        }
+        if GetWindow(hwnd, GW_OWNER) != 0 && (ex_style & WS_EX_APPWINDOW) == 0 {
+            return 1;
+        }
+        if GetWindowTextLengthW(hwnd) <= 0 {
+            return 1;
+        }
+        if is_window_dwm_cloaked(hwnd) {
+            return 1;
+        }
+        let mut cls = [0u16; 64];
+        let cls_len = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+        if cls_len > 0 {
+            let name = String::from_utf16_lossy(&cls[..cls_len as usize]);
+            if matches!(
+                name.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Windows.UI.Core.CoreWindow"
+            ) {
+                return 1;
+            }
+        }
+        let list = &mut *(lparam as *mut Vec<isize>);
+        list.push(hwnd);
+        1
+    }
+
+    /// Non-UIAccess `Alt+Tab` / `Alt+Shift+Tab` fallback window switcher.
+    pub fn step_alt_tab_fallback(cycle: &mut WinAltTabCycle, reverse: bool) {
+        let _ = ensure_thread_on_input_desktop(true, false);
+        unsafe {
+            if !cycle.active || cycle.windows.is_empty() {
+                let mut list: Vec<isize> = Vec::with_capacity(16);
+                let _ = EnumWindows(
+                    enum_alt_tab_windows_proc,
+                    (&mut list as *mut Vec<isize>) as isize,
+                );
+                if list.is_empty() {
+                    return;
+                }
+                let fg = GetForegroundWindow();
+                let start_idx = list.iter().position(|&h| h == fg).unwrap_or(0);
+                cycle.windows = list;
+                cycle.index = start_idx;
+                cycle.active = true;
+                // Tap silent `VK_NONAME (0xE8)` so releasing `Alt` after switching never triggers
+                // the destination window's menu bar (`SC_KEYMENU`).
+                let mask = [
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(VK_NONAME_U16),
+                                wScan: 0,
+                                dwFlags: KEYBD_EVENT_FLAGS(0),
+                                time: 0,
+                                dwExtraInfo: aether_proto::AETHER_LOCAL_MASK_EXTRA_INFO,
+                            },
+                        },
+                    },
+                    INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(VK_NONAME_U16),
+                                wScan: 0,
+                                dwFlags: KEYEVENTF_KEYUP,
+                                time: 0,
+                                dwExtraInfo: aether_proto::AETHER_LOCAL_MASK_EXTRA_INFO,
+                            },
+                        },
+                    },
+                ];
+                let _ = SendInput(&mask, size_of::<INPUT>() as i32);
+                if !cycle.logged_once {
+                    cycle.logged_once = true;
+                    tracing::info!(
+                        "Alt+Tab using Z-order SwitchToThisWindow fallback ({} windows; Host lacks TokenUIAccess)",
+                        cycle.windows.len()
+                    );
+                }
+            }
+            if let Some(next_idx) =
+                super::alt_tab_cycle_next_index(cycle.index, cycle.windows.len(), reverse)
+            {
+                cycle.index = next_idx;
+                let target = cycle.windows[next_idx];
+                SwitchToThisWindow(target, 1);
+            }
+        }
+    }
 
     const XBUTTON1_DATA: u32 = 0x0001;
     const XBUTTON2_DATA: u32 = 0x0002;
@@ -860,15 +1207,19 @@ mod win_imp {
             } => {
                 let sc = scan_code & 0xFF;
                 let is_ext = extended || matches!(sc, 0x5B | 0x5C | 0x5D);
-                let vk = resolve_win32_vk(sc, is_ext);
-                // Populate BOTH explicit `wVk` and hardware `wScan` (Sunshine / FreeRDP / RustDesk
-                // pattern) so Windows Shell (`Win`, `Win+D/E/R/Tab`), UAC/Winlogon, Win32 apps
-                // checking `wParam == VK_*`, and DirectInput/games checking `wScan` all work
-                // reliably even when injected from the headless `NT AUTHORITY\SYSTEM` service.
-                let mut flags = if vk != 0 {
-                    KEYBD_EVENT_FLAGS(0)
+                let use_scancode_mode = sc != 0 && super::should_use_scancode_mode_win32(sc, is_ext);
+                let (w_vk, mut flags) = if use_scancode_mode {
+                    // Authentic hardware scancode injection (RustDesk `rdev::simulate_code` path)
+                    // for `Alt`, `Tab`, `Ctrl`, `Shift`, `Esc` so `win32kfull` triggers native
+                    // `Alt+Tab`, `Ctrl+Alt+Tab`, `Alt+Esc`, `Alt+Space`, `Alt+F4`, and `Ctrl+Esc`.
+                    (0u16, KEYEVENTF_SCANCODE)
                 } else {
-                    KEYEVENTF_SCANCODE
+                    let vk = resolve_win32_vk(sc, is_ext);
+                    if vk != 0 {
+                        (vk, KEYBD_EVENT_FLAGS(0))
+                    } else {
+                        (0u16, KEYEVENTF_SCANCODE)
+                    }
                 };
                 if is_ext {
                     flags |= KEYEVENTF_EXTENDEDKEY;
@@ -876,12 +1227,25 @@ mod win_imp {
                 if !pressed {
                     flags |= KEYEVENTF_KEYUP;
                 }
+                if matches!(sc, 0x5B | 0x5C | 0x0F)
+                    && SYS_KEY_INJECT_DIAG.fetch_add(1, Ordering::Relaxed) < 16
+                {
+                    tracing::info!(
+                        "Host SendInput key: sc=0x{:02X} ext={} pressed={} wVk=0x{:02X} scancode_mode={} ui_access={}",
+                        sc,
+                        is_ext,
+                        pressed,
+                        w_vk,
+                        use_scancode_mode,
+                        has_ui_access_cached()
+                    );
+                }
                 send_inputs(
                     &[INPUT {
                         r#type: INPUT_KEYBOARD,
                         Anonymous: INPUT_0 {
                             ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(vk),
+                                wVk: VIRTUAL_KEY(w_vk),
                                 wScan: sc,
                                 dwFlags: flags,
                                 time: 0,
@@ -1001,6 +1365,16 @@ mod win_imp {
         fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
         fn GetKeyboardLayout(id_thread: u32) -> isize;
         fn MapVirtualKeyExW(u_code: u32, u_map_type: u32, dwhkl: isize) -> u32;
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn GetWindow(hwnd: isize, u_cmd: u32) -> isize;
+        fn GetWindowLongW(hwnd: isize, n_index: i32) -> i32;
+        fn GetWindowTextLengthW(hwnd: isize) -> i32;
+        fn GetClassNameW(hwnd: isize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn SwitchToThisWindow(hwnd: isize, f_unknown: i32);
     }
 
     #[link(name = "wtsapi32")]

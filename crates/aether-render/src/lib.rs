@@ -1380,6 +1380,13 @@ pub enum ViewportEvent {
     },
     /// Updates file transfer progress/status in the file drawer.
     FileTransferStatus(String),
+    /// Dispatched by the Windows `WH_KEYBOARD_LL` hook thread when the user invokes an explicit
+    /// local Viewer `Ctrl+Alt+*` hotkey so the UI thread executes it without cross-thread races.
+    #[cfg(target_os = "windows")]
+    LocalHotkey {
+        vk: u32,
+        shift: bool,
+    },
     CloseSession,
 }
 
@@ -3787,6 +3794,150 @@ impl ViewportApp {
         }
         is_min
     }
+    fn dispatch_local_hotkey(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        code: KeyCode,
+        shift: bool,
+    ) -> bool {
+        match code {
+            KeyCode::KeyS if !shift => {
+                self.release_forwarded_input();
+                self.scale_mode = self.scale_mode.next();
+                if let Some(gpu) = &mut self.gpu {
+                    if gpu.is_fullscreen_now() {
+                        gpu.fullscreen_scale_override = if self.scale_mode == DisplayScaleMode::Fit {
+                            None
+                        } else {
+                            Some(self.scale_mode)
+                        };
+                    }
+                    gpu.set_scale_mode(self.scale_mode);
+                    gpu.overlay_state.scale_mode = self.scale_mode;
+                    gpu.overlay_state.scale_label = self.scale_mode.zh_label().to_string();
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                self.apply_scaled_cursor(event_loop);
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::ScaleChanged(self.scale_mode));
+                }
+                true
+            }
+            KeyCode::KeyH if !shift => {
+                self.release_forwarded_input();
+                self.handle_overlay_click(
+                    event_loop,
+                    overlay::OverlayClick::TogglePopover(overlay::OverlayPopover::StatusDetails),
+                );
+                true
+            }
+            KeyCode::KeyR if !shift => {
+                self.release_forwarded_input();
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::CycleResolution);
+                }
+                true
+            }
+            #[cfg(target_os = "macos")]
+            KeyCode::KeyM if shift => {
+                self.release_forwarded_input();
+                self.mac_swap_cmd_ctrl = !self.mac_swap_cmd_ctrl;
+                tracing::info!(
+                    "macOS Command <-> Control swap {}",
+                    if self.mac_swap_cmd_ctrl { "ENABLED" } else { "DISABLED" }
+                );
+                true
+            }
+            KeyCode::KeyM if !shift => {
+                self.release_forwarded_input();
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::CycleMonitor);
+                }
+                true
+            }
+            KeyCode::KeyV if !shift => {
+                self.release_forwarded_input();
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::ToggleVirtualDisplay);
+                }
+                true
+            }
+            KeyCode::KeyA if !shift => {
+                self.release_forwarded_input();
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.audio_muted = !gpu.overlay_state.audio_muted;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::ToggleAudioMute);
+                }
+                true
+            }
+            code @ (KeyCode::Digit1
+            | KeyCode::Digit2
+            | KeyCode::Digit3
+            | KeyCode::Digit4
+            | KeyCode::Digit5
+            | KeyCode::Digit6
+            | KeyCode::Digit7
+            | KeyCode::Digit8
+            | KeyCode::Digit9)
+                if !shift =>
+            {
+                self.release_forwarded_input();
+                let idx = match code {
+                    KeyCode::Digit1 => 0,
+                    KeyCode::Digit2 => 1,
+                    KeyCode::Digit3 => 2,
+                    KeyCode::Digit4 => 3,
+                    KeyCode::Digit5 => 4,
+                    KeyCode::Digit6 => 5,
+                    KeyCode::Digit7 => 6,
+                    KeyCode::Digit8 => 7,
+                    _ => 8,
+                };
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::SelectMonitor(idx));
+                }
+                true
+            }
+            KeyCode::KeyF if !shift => {
+                self.release_forwarded_input();
+                self.toggle_fullscreen();
+                true
+            }
+            KeyCode::KeyZ if shift => {
+                let enable = !self.relative_mouse;
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.relative_mouse = enable;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                self.set_relative_mouse(event_loop, enable);
+                true
+            }
+            KeyCode::KeyQ if shift => {
+                self.release_forwarded_input();
+                #[cfg(target_os = "windows")]
+                {
+                    let enabled = win_ll_hook::toggle_capture();
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.overlay_state.sys_key_grab = enabled;
+                        gpu.overlay_state.dirty = true;
+                        gpu.render_current();
+                    }
+                    tracing::info!(
+                        "System key grab (Win / Alt+Tab) {}",
+                        if enabled { "ENABLED" } else { "PAUSED (local desktop unlocked)" }
+                    );
+                }
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl ApplicationHandler<ViewportEvent> for ViewportApp {
@@ -3812,7 +3963,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 #[cfg(target_os = "windows")]
                 {
                     win32_viewport::harden_window_input(&win, win_size, win_pos, self.proxy.clone());
-                    win_ll_hook::start_for_window(&win, &self.input_tx);
+                    win_ll_hook::start_for_window(&win, &self.input_tx, self.proxy.as_ref());
                 }
                 let win_arc = Arc::new(win);
                 let peer_label = derive_peer_label(&self.window_title_prefix);
@@ -4111,6 +4262,12 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     gpu.render_current();
                 }
             }
+            #[cfg(target_os = "windows")]
+            ViewportEvent::LocalHotkey { vk, shift } => {
+                if let Some(code) = vk_to_local_hotkey_keycode(vk) {
+                    let _ = self.dispatch_local_hotkey(event_loop, code, shift);
+                }
+            }
             ViewportEvent::CloseSession => {
                 #[cfg(target_os = "windows")]
                 win_ll_hook::uninstall();
@@ -4167,7 +4324,11 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     self.prefer_native_system_cursor =
                         win32_viewport::viewer_uses_custom_cursor_style();
                     if let Some(gpu) = &self.gpu {
-                        win_ll_hook::start_for_window(&gpu.window, &self.input_tx);
+                        win_ll_hook::start_for_window(
+                            &gpu.window,
+                            &self.input_tx,
+                            self.proxy.as_ref(),
+                        );
                     }
                     win_ll_hook::set_modal_open(modal_open);
                     win_ll_hook::on_focus_changed(!modal_open);
@@ -4592,163 +4753,15 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 // Local viewport hotkeys: Ctrl+Alt+S (scale), Ctrl+Alt+R (resolution),
                 // Ctrl+Alt+F (fullscreen), Ctrl+Alt+M / 1..9 (monitor), Ctrl+Alt+A (mute audio),
                 // Ctrl+Alt+H (status), Ctrl+Alt+V (VDD), Ctrl+Alt+Shift+Z/Q.
-                let hook_ctrl_alt_grant = {
-                    #[cfg(target_os = "windows")]
-                    {
-                        win_ll_hook::take_local_hotkey_alt_grant()
-                    }
-                    #[cfg(not(target_os = "windows"))]
-                    {
-                        false
-                    }
-                };
                 if !event.repeat
                     && event.state == ElementState::Pressed
-                    && (hook_ctrl_alt_grant
-                        || (self.modifiers.control_key() && self.modifiers.alt_key()))
+                    && self.modifiers.control_key()
+                    && self.modifiers.alt_key()
                 {
-                    match event.physical_key {
-                        PhysicalKey::Code(KeyCode::KeyS) => {
-                            self.release_forwarded_input();
-                            self.scale_mode = self.scale_mode.next();
-                            if let Some(gpu) = &mut self.gpu {
-                                if gpu.is_fullscreen_now() {
-                                    gpu.fullscreen_scale_override =
-                                        if self.scale_mode == DisplayScaleMode::Fit {
-                                            None
-                                        } else {
-                                            Some(self.scale_mode)
-                                        };
-                                }
-                                gpu.set_scale_mode(self.scale_mode);
-                                gpu.overlay_state.scale_mode = self.scale_mode;
-                                gpu.overlay_state.scale_label = self.scale_mode.zh_label().to_string();
-                                gpu.overlay_state.dirty = true;
-                                gpu.render_current();
-                            }
-                            self.apply_scaled_cursor(event_loop);
-                            if let Some(tx) = &self.action_tx {
-                                let _ = tx.send(ViewportAction::ScaleChanged(self.scale_mode));
-                            }
+                    if let PhysicalKey::Code(code) = event.physical_key {
+                        if self.dispatch_local_hotkey(event_loop, code, self.modifiers.shift_key()) {
                             return;
                         }
-                        PhysicalKey::Code(KeyCode::KeyH) => {
-                            self.release_forwarded_input();
-                            self.handle_overlay_click(
-                                event_loop,
-                                overlay::OverlayClick::TogglePopover(
-                                    overlay::OverlayPopover::StatusDetails,
-                                ),
-                            );
-                            return;
-                        }
-                        PhysicalKey::Code(KeyCode::KeyR) => {
-                            self.release_forwarded_input();
-                            if let Some(tx) = &self.action_tx {
-                                let _ = tx.send(ViewportAction::CycleResolution);
-                            }
-                            return;
-                        }
-                        #[cfg(target_os = "macos")]
-                        PhysicalKey::Code(KeyCode::KeyM) if self.modifiers.shift_key() => {
-                            self.release_forwarded_input();
-                            self.mac_swap_cmd_ctrl = !self.mac_swap_cmd_ctrl;
-                            tracing::info!(
-                                "macOS Command <-> Control swap {}",
-                                if self.mac_swap_cmd_ctrl { "ENABLED" } else { "DISABLED" }
-                            );
-                            return;
-                        }
-                        PhysicalKey::Code(KeyCode::KeyM) => {
-                            self.release_forwarded_input();
-                            if let Some(tx) = &self.action_tx {
-                                let _ = tx.send(ViewportAction::CycleMonitor);
-                            }
-                            return;
-                        }
-                        PhysicalKey::Code(KeyCode::KeyV) => {
-                            self.release_forwarded_input();
-                            if let Some(tx) = &self.action_tx {
-                                let _ = tx.send(ViewportAction::ToggleVirtualDisplay);
-                            }
-                            return;
-                        }
-                        PhysicalKey::Code(KeyCode::KeyA) => {
-                            self.release_forwarded_input();
-                            if let Some(gpu) = &mut self.gpu {
-                                gpu.overlay_state.audio_muted = !gpu.overlay_state.audio_muted;
-                                gpu.overlay_state.dirty = true;
-                                gpu.render_current();
-                            }
-                            if let Some(tx) = &self.action_tx {
-                                let _ = tx.send(ViewportAction::ToggleAudioMute);
-                            }
-                            return;
-                        }
-                        PhysicalKey::Code(
-                            code @ (KeyCode::Digit1
-                            | KeyCode::Digit2
-                            | KeyCode::Digit3
-                            | KeyCode::Digit4
-                            | KeyCode::Digit5
-                            | KeyCode::Digit6
-                            | KeyCode::Digit7
-                            | KeyCode::Digit8
-                            | KeyCode::Digit9),
-                        ) => {
-                            self.release_forwarded_input();
-                            let idx = match code {
-                                KeyCode::Digit1 => 0,
-                                KeyCode::Digit2 => 1,
-                                KeyCode::Digit3 => 2,
-                                KeyCode::Digit4 => 3,
-                                KeyCode::Digit5 => 4,
-                                KeyCode::Digit6 => 5,
-                                KeyCode::Digit7 => 6,
-                                KeyCode::Digit8 => 7,
-                                _ => 8,
-                            };
-                            if let Some(tx) = &self.action_tx {
-                                let _ = tx.send(ViewportAction::SelectMonitor(idx));
-                            }
-                            return;
-                        }
-                        PhysicalKey::Code(KeyCode::KeyF) => {
-                            self.release_forwarded_input();
-                            self.toggle_fullscreen();
-                            return;
-                        }
-                        PhysicalKey::Code(KeyCode::KeyZ) if self.modifiers.shift_key() => {
-                            let enable = !self.relative_mouse;
-                            if let Some(gpu) = &mut self.gpu {
-                                gpu.overlay_state.relative_mouse = enable;
-                                gpu.overlay_state.dirty = true;
-                                gpu.render_current();
-                            }
-                            self.set_relative_mouse(event_loop, enable);
-                            return;
-                        }
-                        // Escape hatch: Ctrl+Alt+Shift+Q toggles WH_KEYBOARD_LL system-key grab
-                        // (Win / Alt+Tab / Alt+Esc / Alt+Space) so fullscreen users can always
-                        // release focus back to the local desktop.
-                        PhysicalKey::Code(KeyCode::KeyQ) if self.modifiers.shift_key() => {
-                            self.release_forwarded_input();
-                            #[cfg(target_os = "windows")]
-                            {
-                                let enabled = win_ll_hook::toggle_capture();
-                                if let Some(gpu) = &mut self.gpu {
-                                    gpu.overlay_state.sys_key_grab = enabled;
-                                    gpu.overlay_state.dirty = true;
-                                    gpu.render_current();
-                                }
-                                tracing::info!(
-                                    "System key grab (Win / Alt+Tab) {}",
-                                    if enabled { "ENABLED" } else { "PAUSED (local desktop unlocked)" }
-                                );
-                            }
-                            return;
-                        }
-                        _ => {}
                     }
                 }
                 #[cfg(target_os = "windows")]
@@ -4791,41 +4804,57 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
 
                 if let Some((scan_code, extended)) = resolved_sc {
                     #[cfg(target_os = "windows")]
-                    if win_ll_hook::is_grabbing()
-                        && (win_ll_hook::is_scancode_latched(scan_code, extended)
-                            || (event.state == ElementState::Pressed
-                                && matches!(
-                                    event.physical_key,
-                                    PhysicalKey::Code(code) if win_ll_hook::is_modifier_latched(code)
-                                )))
                     {
-                        // Already intercepted and forwarded in exact hardware order by the
-                        // dedicated WH_KEYBOARD_LL hook thread; skip duplicate winit event.
-                        return;
-                    }
-                    // Fail-open self-healing fallback: Win32 ONLY delivers `WM_KEYDOWN` / `WM_SYSKEYDOWN`
-                    // for `Win` or `Alt` to `winit` if `WH_KEYBOARD_LL` failed to intercept it (e.g.
-                    // pre-empted by a newly launched third-party hook or silently detached by Windows
-                    // `LowLevelHooksTimeout`). Inject silent `0xE8` mask key to block the local Start
-                    // Menu, revive `WH_KEYBOARD_LL` to LIFO #1 immediately, and still deliver the key!
-                    #[cfg(target_os = "windows")]
-                    if win_ll_hook::is_grabbing()
-                        && matches!(
+                        // Lock keys (`CapsLock`/`NumLock`/`ScrollLock`) are forwarded to Host AND
+                        // passed through `CallNextHookEx` by `WH_KEYBOARD_LL` so local LEDs stay
+                        // accurate; skip the duplicate `winit` delivery whenever the hook is active.
+                        let is_lock_key = matches!(
                             event.physical_key,
                             PhysicalKey::Code(
-                                KeyCode::SuperLeft
-                                    | KeyCode::SuperRight
-                                    | KeyCode::AltLeft
-                                    | KeyCode::AltRight
+                                KeyCode::CapsLock | KeyCode::NumLock | KeyCode::ScrollLock
                             )
-                        )
-                    {
-                        let is_win_press = event.state == ElementState::Pressed
+                        );
+                        if win_ll_hook::is_hook_active()
+                            && (is_lock_key
+                                || win_ll_hook::is_scancode_latched(scan_code, extended)
+                                || (event.state == ElementState::Pressed
+                                    && matches!(
+                                        event.physical_key,
+                                        PhysicalKey::Code(code) if win_ll_hook::is_modifier_latched(code)
+                                    )))
+                        {
+                            return;
+                        }
+                        // Fail-open self-healing fallback: Win32 ONLY delivers `WM_KEYDOWN` /
+                        // `WM_SYSKEYDOWN` / `WM_KEYUP` for `Win` or `Alt` to `winit` if
+                        // `WH_KEYBOARD_LL` was silently detached by Windows (`LowLevelHooksTimeout`)
+                        // or pre-empted by a newly installed third-party hook.
+                        // CRITICAL: On `Win` Press, mask local Start Menu via silent `0xE8` and
+                        // let `winit` forward BOTH Press AND Release; ONLY re-install `WH_KEYBOARD_LL`
+                        // AFTER Release so a refreshed hook NEVER swallows `Win Up` mid-tap!
+                        if win_ll_hook::is_grabbing()
                             && matches!(
+                                event.physical_key,
+                                PhysicalKey::Code(
+                                    KeyCode::SuperLeft
+                                        | KeyCode::SuperRight
+                                        | KeyCode::AltLeft
+                                        | KeyCode::AltRight
+                                )
+                            )
+                        {
+                            let is_win = matches!(
                                 event.physical_key,
                                 PhysicalKey::Code(KeyCode::SuperLeft | KeyCode::SuperRight)
                             );
-                        win_ll_hook::on_winit_unhooked_system_key(is_win_press);
+                            if event.state == ElementState::Pressed {
+                                if is_win {
+                                    win_ll_hook::mask_local_win_without_rehook();
+                                }
+                            } else {
+                                win_ll_hook::request_rehook_if_idle();
+                            }
+                        }
                     }
                     let pressed = event.state == ElementState::Pressed;
                     let key = (scan_code, extended);
@@ -5513,6 +5542,32 @@ mod tests {
         assert!(!is_local_viewer_ctrl_alt_hotkey(0x5A /* Z */, false));
         assert!(!is_local_viewer_ctrl_alt_hotkey(0x51 /* Q */, false));
     }
+
+    #[test]
+    fn test_win32_ll_key_to_ps2_mapping_for_win_alt_tab_and_rshift() {
+        use super::{vk_to_local_hotkey_keycode, win32_ll_key_to_ps2};
+        use winit::keyboard::KeyCode;
+
+        // Win keys always produce E0 0x5B / E0 0x5C regardless of raw scan_code/flags.
+        assert_eq!(win32_ll_key_to_ps2(0x5B, 0x5B, 0x01, 0), Some((0x5B, true)));
+        assert_eq!(win32_ll_key_to_ps2(0x5B, 0, 0, 0), Some((0x5B, true)));
+        assert_eq!(win32_ll_key_to_ps2(0x5C, 0x5C, 0x01, 0), Some((0x5C, true)));
+        // Alt & Tab
+        assert_eq!(win32_ll_key_to_ps2(0xA4, 0x38, 0, 0), Some((0x38, false)));
+        assert_eq!(win32_ll_key_to_ps2(0xA5, 0x38, 0x01, 0), Some((0x38, true)));
+        assert_eq!(win32_ll_key_to_ps2(0x09, 0x0F, 0, 0), Some((0x0F, false)));
+        // Right Shift must NEVER carry extended=true even when VM/KVM drivers set LLKHF_EXTENDED.
+        assert_eq!(win32_ll_key_to_ps2(0xA1, 0x36, 0x01, 0), Some((0x36, false)));
+        assert_eq!(win32_ll_key_to_ps2(0xA0, 0x2A, 0, 0), Some((0x2A, false)));
+        // Pause vs NumLock share scan 0x45; NumLock is extended, Pause is non-extended.
+        assert_eq!(win32_ll_key_to_ps2(0x13, 0x45, 0, 0), Some((0x45, false)));
+        assert_eq!(win32_ll_key_to_ps2(0x90, 0x45, 0x01, 0), Some((0x45, true)));
+        // Local hotkey VK decoding
+        assert_eq!(vk_to_local_hotkey_keycode(0x51), Some(KeyCode::KeyQ));
+        assert_eq!(vk_to_local_hotkey_keycode(0x46), Some(KeyCode::KeyF));
+        assert_eq!(vk_to_local_hotkey_keycode(0x31), Some(KeyCode::Digit1));
+        assert_eq!(vk_to_local_hotkey_keycode(0x09), None);
+    }
 }
 
 /// Parses `AETHER_MAC_SWAP_CMD_CTRL` (defaults to `false` so physical Win/Command maps 1:1 to
@@ -5526,9 +5581,9 @@ fn parse_mac_swap_cmd_ctrl_env(raw: Option<&str>) -> bool {
 }
 
 /// Returns `true` strictly for AetherDesk's own local Viewer `Ctrl+Alt+*` shortcuts handled by
-/// `winit`. Every other `Alt+*` and `Ctrl+Alt+*` chord (notably `Alt+Tab`, `Ctrl+Alt+Tab`,
-/// `Alt+Esc`, `Ctrl+Alt+Esc`, `Alt+Space`, `Alt+F4`) returns `false` so `win_ll_hook` intercepts
-/// and forwards it exclusively to the controlled Host.
+/// `ViewportApp`. Every other `Alt+*` and `Ctrl+Alt+*` chord (notably `Alt+Tab`, `Alt+Shift+Tab`,
+/// `Ctrl+Alt+Tab`, `Alt+Esc`, `Ctrl+Alt+Esc`, `Alt+Space`, `Alt+F4`) returns `false` so
+/// `win_ll_hook` intercepts and forwards it exclusively to the controlled Host.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn is_local_viewer_ctrl_alt_hotkey(vk: u32, shift_down: bool) -> bool {
     if shift_down {
@@ -5548,6 +5603,89 @@ fn is_local_viewer_ctrl_alt_hotkey(vk: u32, shift_down: bool) -> bool {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn vk_to_local_hotkey_keycode(vk: u32) -> Option<KeyCode> {
+    Some(match vk {
+        0x53 => KeyCode::KeyS,
+        0x48 => KeyCode::KeyH,
+        0x52 => KeyCode::KeyR,
+        0x4D => KeyCode::KeyM,
+        0x56 => KeyCode::KeyV,
+        0x41 => KeyCode::KeyA,
+        0x46 => KeyCode::KeyF,
+        0x5A => KeyCode::KeyZ,
+        0x51 => KeyCode::KeyQ,
+        0x31 => KeyCode::Digit1,
+        0x32 => KeyCode::Digit2,
+        0x33 => KeyCode::Digit3,
+        0x34 => KeyCode::Digit4,
+        0x35 => KeyCode::Digit5,
+        0x36 => KeyCode::Digit6,
+        0x37 => KeyCode::Digit7,
+        0x38 => KeyCode::Digit8,
+        0x39 => KeyCode::Digit9,
+        _ => return None,
+    })
+}
+
+/// Deterministic Win32 `KBDLLHOOKSTRUCT -> PS/2 Set-1 (scan_code, extended)` translator modeled on
+/// RustDesk `rdev` (`windows/common.rs`) so right-shift, pause/numlock, Win, Alt, Ctrl, and arrows
+/// always produce exact IBM PC Set-1 scan codes without driver/VM flag quirks.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn win32_ll_key_to_ps2(
+    vk: u32,
+    raw_scan_code: u32,
+    flags: u32,
+    mapped_fallback_sc: u16,
+) -> Option<(u16, bool)> {
+    const LLKHF_EXTENDED_FLAG: u32 = 0x01;
+    let is_ext_flag = (flags & LLKHF_EXTENDED_FLAG) != 0;
+    let pair = match vk {
+        0x5B /* VK_LWIN */ => (0x5B, true),
+        0x5C /* VK_RWIN */ => (0x5C, true),
+        0x5D /* VK_APPS */ => (0x5D, true),
+        0x12 /* VK_MENU */ | 0xA4 /* VK_LMENU */ => (0x38, false),
+        0xA5 /* VK_RMENU */ => (0x38, true),
+        0x11 /* VK_CONTROL */ | 0xA2 /* VK_LCONTROL */ => (0x1D, false),
+        0xA3 /* VK_RCONTROL */ => (0x1D, true),
+        0x10 /* VK_SHIFT */ | 0xA0 /* VK_LSHIFT */ => (0x2A, false),
+        // Match RustDesk `rdev`: Windows/VM drivers sometimes set LLKHF_EXTENDED on RShift (0x36),
+        // which MUST stay non-extended so Host `SendInput` does not treat it as an extended key.
+        0xA1 /* VK_RSHIFT */ => (0x36, false),
+        0x09 /* VK_TAB */ => (0x0F, false),
+        0x1B /* VK_ESCAPE */ => (0x01, false),
+        0x13 /* VK_PAUSE */ => (0x45, false),
+        0x90 /* VK_NUMLOCK */ => (0x45, true),
+        0x2C /* VK_SNAPSHOT */ => (0x37, true),
+        0x6F /* VK_DIVIDE */ => (0x35, true),
+        0x0D /* VK_RETURN */ => (0x1C, is_ext_flag),
+        _ => {
+            let sc = (raw_scan_code & 0xFF) as u16;
+            let sc = if sc != 0 { sc } else { mapped_fallback_sc & 0xFF };
+            if sc == 0 {
+                return None;
+            }
+            (sc, is_ext_flag)
+        }
+    };
+    Some(pair)
+}
+
+/// Unified single-source Windows `WH_KEYBOARD_LL` keyboard grab modeled directly on RustDesk
+/// (`rdev` + `keyboard.rs`), CrossDesk (`keyboard_capturer.cpp`), and SDL2 (`SDL_windowsevents.c`).
+///
+/// Key guarantees:
+/// 1. Installed ONCE on a `TIME_CRITICAL` message-loop thread with `hmod = NULL` (zero 1 s timer
+///    re-hook thrashing that used to create dual-hook races and dropped `Win Up` events).
+/// 2. While the Viewer window is focused, ALL physical keys (`Win`, `Win+*`, `Alt+Tab`,
+///    `Alt+Shift+Tab`, `Ctrl+Alt+Tab`, `Alt+Esc`, `Alt+F4`, `Ctrl+Esc`, normal typing) flow through
+///    this single hook thread in strict hardware chronological order — eliminating `winit` vs hook
+///    split-brain races where `Ctrl`/`Shift` arrived out of order with `Alt`/`Win`.
+/// 3. Tracks `PRE_GRAB_KEYS` on focus gain (SDL2 pattern) so keys already held before focusing the
+///    Viewer release cleanly locally instead of sticking, while keys pressed inside the Viewer are
+///    swallowed on both Down and Up so local Start Menu / local Alt+Tab NEVER activate.
+/// 4. Lock keys (`CapsLock`/`NumLock`/`ScrollLock`) forward to Host and pass `CallNextHookEx`
+///    (RustDesk pattern) so local keyboard LEDs stay accurate.
 #[cfg(target_os = "windows")]
 mod win_ll_hook {
     use aether_proto::{InputEvent, AETHER_INJECTED_EXTRA_INFO, AETHER_LOCAL_MASK_EXTRA_INFO};
@@ -5561,26 +5699,27 @@ mod win_ll_hook {
     const WH_KEYBOARD_LL: i32 = 13;
     const HC_ACTION: i32 = 0;
     const WM_QUIT: u32 = 0x0012;
-    const WM_TIMER: u32 = 0x0113;
     const WM_USER: u32 = 0x0400;
     const WM_APP: u32 = 0x8000;
     const WM_REFRESH_LL_HOOK: u32 = WM_APP + 1;
     const PM_NOREMOVE: u32 = 0x0000;
-    const HOOK_WATCHDOG_TIMER_ID: usize = 1;
-    const HOOK_WATCHDOG_INTERVAL_MS: u32 = 1_000;
     const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
     const WM_KEYDOWN: usize = 0x0100;
     const WM_KEYUP: usize = 0x0101;
     const WM_SYSKEYDOWN: usize = 0x0104;
     const WM_SYSKEYUP: usize = 0x0105;
+    const VK_TAB: u32 = 0x09;
     const VK_SHIFT: i32 = 0x10;
     const VK_SHIFT_U32: u32 = 0x10;
     const VK_CONTROL: i32 = 0x11;
     const VK_CONTROL_U32: u32 = 0x11;
     const VK_MENU: u32 = 0x12;
+    const VK_CAPITAL: u32 = 0x14;
     const VK_ESCAPE: u32 = 0x1B;
     const VK_LWIN: u32 = 0x5B;
     const VK_RWIN: u32 = 0x5C;
+    const VK_NUMLOCK: u32 = 0x90;
+    const VK_SCROLL: u32 = 0x91;
     const VK_LSHIFT: i32 = 0xA0;
     const VK_RSHIFT: i32 = 0xA1;
     const VK_LSHIFT_U32: u32 = 0xA0;
@@ -5591,10 +5730,10 @@ mod win_ll_hook {
     const VK_RCONTROL_U32: u32 = 0xA3;
     const VK_LMENU: u32 = 0xA4;
     const VK_RMENU: u32 = 0xA5;
+    const VK_PACKET: u32 = 0xE7;
     const VK_NONAME: u16 = 0xE8;
     const INPUT_KEYBOARD: u32 = 1;
     const KEYEVENTF_KEYUP: u32 = 0x0002;
-    const LLKHF_EXTENDED: u32 = 0x01;
     const LLKHF_INJECTED: u32 = 0x10;
     const LLKHF_ALTDOWN: u32 = 0x20;
 
@@ -5677,24 +5816,18 @@ mod win_ll_hook {
             max: u32,
             remove_msg: u32,
         ) -> i32;
+        fn TranslateMessage(lp_msg: *const Msg) -> i32;
         fn DispatchMessageW(lp_msg: *const Msg) -> isize;
         fn PostThreadMessageW(id_thread: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
-        fn SetTimer(
-            h_wnd: isize,
-            n_id_event: usize,
-            u_elapse: u32,
-            lp_timer_func: usize,
-        ) -> usize;
-        fn KillTimer(h_wnd: isize, u_id_event: usize) -> i32;
     }
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
         fn GetCurrentProcessId() -> u32;
         fn GetCurrentThreadId() -> u32;
         fn GetCurrentThread() -> isize;
         fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
+        fn GetLastError() -> u32;
     }
 
     static TARGET_PID: AtomicU32 = AtomicU32::new(0);
@@ -5702,13 +5835,17 @@ mod win_ll_hook {
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
     static WINIT_FOCUSED: AtomicBool = AtomicBool::new(true);
-    static LOCAL_HOTKEY_ALT_GRANT: AtomicBool = AtomicBool::new(false);
     static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
     static CAPTURE_ENABLED: AtomicBool = AtomicBool::new(true);
     static LWIN_HELD: AtomicBool = AtomicBool::new(false);
     static RWIN_HELD: AtomicBool = AtomicBool::new(false);
     static LALT_HELD: AtomicBool = AtomicBool::new(false);
     static RALT_HELD: AtomicBool = AtomicBool::new(false);
+    static LCTRL_HELD: AtomicBool = AtomicBool::new(false);
+    static RCTRL_HELD: AtomicBool = AtomicBool::new(false);
+    static LSHIFT_HELD: AtomicBool = AtomicBool::new(false);
+    static RSHIFT_HELD: AtomicBool = AtomicBool::new(false);
+    static DIAG_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
     static HOOK_HELD_SCANCODES: [AtomicU64; 8] = [
         AtomicU64::new(0),
         AtomicU64::new(0),
@@ -5719,7 +5856,16 @@ mod win_ll_hook {
         AtomicU64::new(0),
         AtomicU64::new(0),
     ];
+    /// Keys already held down BEFORE the Viewer window gained focus (SDL2 `pre_hook_key_state`
+    /// pattern), so releasing them inside the Viewer passes through locally without sticking.
+    static PRE_GRAB_VKS: [AtomicU64; 4] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
     static INPUT_TX: OnceLock<RwLock<Option<UnboundedSender<InputEvent>>>> = OnceLock::new();
+    static VIEWPORT_PROXY: OnceLock<RwLock<Option<super::ViewportProxy>>> = OnceLock::new();
 
     #[inline]
     fn scancode_slot(scan_code: u16, extended: bool) -> (usize, u64) {
@@ -5746,11 +5892,53 @@ mod win_ll_hook {
     }
 
     #[inline]
+    fn clear_pre_grab_vk(vk: u32) -> bool {
+        if vk >= 256 {
+            return false;
+        }
+        let word = (vk >> 6) as usize;
+        let bit = 1u64 << (vk & 63);
+        (PRE_GRAB_VKS[word].fetch_and(!bit, Ordering::AcqRel) & bit) != 0
+    }
+
+    unsafe fn snapshot_pre_grab_keys() {
+        for slot in &PRE_GRAB_VKS {
+            slot.store(0, Ordering::Release);
+        }
+        const TRACKED_VKS: &[u32] = &[
+            VK_LWIN,
+            VK_RWIN,
+            VK_LMENU,
+            VK_RMENU,
+            VK_MENU,
+            VK_LCONTROL_U32,
+            VK_RCONTROL_U32,
+            VK_CONTROL_U32,
+            VK_LSHIFT_U32,
+            VK_RSHIFT_U32,
+            VK_SHIFT_U32,
+            VK_TAB,
+            VK_ESCAPE,
+        ];
+        for &vk in TRACKED_VKS {
+            if ((GetAsyncKeyState(vk as i32) as u16) & 0x8000) != 0 {
+                let word = (vk >> 6) as usize;
+                let bit = 1u64 << (vk & 63);
+                PRE_GRAB_VKS[word].fetch_or(bit, Ordering::AcqRel);
+            }
+        }
+    }
+
+    #[inline]
     fn any_hook_key_held() -> bool {
         if LWIN_HELD.load(Ordering::Relaxed)
             || RWIN_HELD.load(Ordering::Relaxed)
             || LALT_HELD.load(Ordering::Relaxed)
             || RALT_HELD.load(Ordering::Relaxed)
+            || LCTRL_HELD.load(Ordering::Relaxed)
+            || RCTRL_HELD.load(Ordering::Relaxed)
+            || LSHIFT_HELD.load(Ordering::Relaxed)
+            || RSHIFT_HELD.load(Ordering::Relaxed)
         {
             return true;
         }
@@ -5762,8 +5950,6 @@ mod win_ll_hook {
     #[inline]
     fn send_key(scan_code: u16, extended: bool, pressed: bool) {
         if let Some(cell) = INPUT_TX.get() {
-            // Never block inside a Win32 `WH_KEYBOARD_LL` callback (`LowLevelHooksTimeout`):
-            // `RwLock::try_read()` allows lock-free concurrent reads without stalling desktop input.
             if let Ok(guard) = cell.try_read() {
                 if let Some(tx) = guard.as_ref() {
                     let _ = tx.send(InputEvent::KeyScanCode {
@@ -5771,6 +5957,17 @@ mod win_ll_hook {
                         extended,
                         pressed,
                     });
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn send_local_hotkey_event(vk: u32, shift: bool) {
+        if let Some(cell) = VIEWPORT_PROXY.get() {
+            if let Ok(guard) = cell.try_read() {
+                if let Some(proxy) = guard.as_ref() {
+                    let _ = proxy.send_event(super::ViewportEvent::LocalHotkey { vk, shift });
                 }
             }
         }
@@ -5811,35 +6008,21 @@ mod win_ll_hook {
         );
     }
 
-    fn release_held_alt_and_chord_modifiers() {
+    fn release_all_hook_keys() {
+        // Clear modifier bits first so non-modifier keys release BEFORE their modifiers
+        // (preventing the remote OS from seeing a bare chord key after releasing Win/Alt/Ctrl).
         for &(sc, ext) in &[
-            (0x1Du16, false),
+            (0x5Bu16, true),
+            (0x5C, true),
+            (0x38, false),
+            (0x38, true),
+            (0x1D, false),
             (0x1D, true),
             (0x2A, false),
             (0x36, false),
         ] {
-            if is_scancode_latched(sc, ext) {
-                clear_scancode_held(sc, ext);
-                send_key(sc, ext, false);
-            }
+            clear_scancode_held(sc, ext);
         }
-        clear_scancode_held(0x38, false);
-        clear_scancode_held(0x38, true);
-        if LALT_HELD.swap(false, Ordering::Relaxed) {
-            send_key(0x38, false, false);
-        }
-        if RALT_HELD.swap(false, Ordering::Relaxed) {
-            send_key(0x38, true, false);
-        }
-    }
-
-    fn release_all_hook_keys() {
-        // Clear the 4 system modifier bits first so non-modifier chord keys release BEFORE their
-        // modifiers (preventing the remote OS from seeing a bare chord key after releasing Win/Alt).
-        clear_scancode_held(0x5B, true);
-        clear_scancode_held(0x5C, true);
-        clear_scancode_held(0x38, false);
-        clear_scancode_held(0x38, true);
 
         for (word_idx, word_atomic) in HOOK_HELD_SCANCODES.iter().enumerate() {
             let mut bits = word_atomic.swap(0, Ordering::AcqRel);
@@ -5864,11 +6047,20 @@ mod win_ll_hook {
         if RALT_HELD.swap(false, Ordering::Relaxed) {
             send_key(0x38, true, false);
         }
-        LOCAL_HOTKEY_ALT_GRANT.store(false, Ordering::Release);
+        if LCTRL_HELD.swap(false, Ordering::Relaxed) {
+            send_key(0x1D, false, false);
+        }
+        if RCTRL_HELD.swap(false, Ordering::Relaxed) {
+            send_key(0x1D, true, false);
+        }
+        if LSHIFT_HELD.swap(false, Ordering::Relaxed) {
+            send_key(0x2A, false, false);
+        }
+        if RSHIFT_HELD.swap(false, Ordering::Relaxed) {
+            send_key(0x36, false, false);
+        }
     }
 
-    /// Queries Win32 live foreground window directly against `TARGET_HWND` / `TARGET_PID`,
-    /// eliminating any stale focus-atomic desynchronization during window open or focus churn.
     #[inline]
     unsafe fn is_viewer_foreground() -> bool {
         if !CAPTURE_ENABLED.load(Ordering::Relaxed) || MODAL_OPEN.load(Ordering::Relaxed) {
@@ -5876,8 +6068,6 @@ mod win_ll_hook {
         }
         let fg = GetForegroundWindow();
         if fg == 0 {
-            // Microsoft docs: `GetForegroundWindow()` can transiently return `NULL` while a window
-            // transition is settling; trust `winit`'s live focus state across that brief gap.
             return WINIT_FOCUSED.load(Ordering::Acquire);
         }
         let target_hwnd = TARGET_HWND.load(Ordering::Acquire);
@@ -5895,8 +6085,8 @@ mod win_ll_hook {
 
     #[inline]
     unsafe fn is_ctrl_down() -> bool {
-        is_scancode_latched(0x1D, false)
-            || is_scancode_latched(0x1D, true)
+        LCTRL_HELD.load(Ordering::Relaxed)
+            || RCTRL_HELD.load(Ordering::Relaxed)
             || ((GetAsyncKeyState(VK_CONTROL) as u16) & 0x8000) != 0
             || ((GetAsyncKeyState(VK_LCONTROL) as u16) & 0x8000) != 0
             || ((GetAsyncKeyState(VK_RCONTROL) as u16) & 0x8000) != 0
@@ -5904,190 +6094,185 @@ mod win_ll_hook {
 
     #[inline]
     unsafe fn is_shift_down() -> bool {
-        is_scancode_latched(0x2A, false)
-            || is_scancode_latched(0x36, false)
+        LSHIFT_HELD.load(Ordering::Relaxed)
+            || RSHIFT_HELD.load(Ordering::Relaxed)
             || ((GetAsyncKeyState(VK_SHIFT) as u16) & 0x8000) != 0
             || ((GetAsyncKeyState(VK_LSHIFT) as u16) & 0x8000) != 0
             || ((GetAsyncKeyState(VK_RSHIFT) as u16) & 0x8000) != 0
     }
 
+    fn modifier_flag_for_vk(vk: u32) -> Option<&'static AtomicBool> {
+        match vk {
+            VK_LWIN => Some(&LWIN_HELD),
+            VK_RWIN => Some(&RWIN_HELD),
+            VK_LMENU | VK_MENU => Some(&LALT_HELD),
+            VK_RMENU => Some(&RALT_HELD),
+            VK_LCONTROL_U32 | VK_CONTROL_U32 => Some(&LCTRL_HELD),
+            VK_RCONTROL_U32 => Some(&RCTRL_HELD),
+            VK_LSHIFT_U32 | VK_SHIFT_U32 => Some(&LSHIFT_HELD),
+            VK_RSHIFT_U32 => Some(&RSHIFT_HELD),
+            _ => None,
+        }
+    }
+
     unsafe extern "system" fn ll_kbd_proc(code: i32, w_param: usize, l_param: isize) -> isize {
-        if code == HC_ACTION && l_param != 0 {
-            let kb = &*(l_param as *const KbdLlHookStruct);
-            // Skip ONLY our own injected events (Host loopback self-test & local mask key).
-            // Third-party remappers, Mac keyboard drivers, PowerToys, AutoHotkey, or VM/KVM hooks
-            // set `LLKHF_INJECTED` with other `dwExtraInfo` values and MUST still be intercepted!
-            let is_self_injected = (kb.flags & LLKHF_INJECTED) != 0
-                && (kb.dw_extra_info == AETHER_INJECTED_EXTRA_INFO
-                    || kb.dw_extra_info == AETHER_LOCAL_MASK_EXTRA_INFO);
-            if !is_self_injected {
-                let pressed = matches!(w_param, WM_KEYDOWN | WM_SYSKEYDOWN);
-                let released = matches!(w_param, WM_KEYUP | WM_SYSKEYUP);
-                if pressed || released {
-                    let any_latched = any_hook_key_held();
-                    let fg = is_viewer_foreground();
-                    if !fg && !any_latched {
-                        return CallNextHookEx(0, code, w_param, l_param);
-                    }
+        if code != HC_ACTION || l_param == 0 {
+            return CallNextHookEx(0, code, w_param, l_param);
+        }
+        let kb = &*(l_param as *const KbdLlHookStruct);
+        // Skip ONLY our own injected events (Host loopback self-test & local mask key).
+        let is_self_injected = (kb.flags & LLKHF_INJECTED) != 0
+            && (kb.dw_extra_info == AETHER_INJECTED_EXTRA_INFO
+                || kb.dw_extra_info == AETHER_LOCAL_MASK_EXTRA_INFO);
+        if is_self_injected || kb.vk_code == VK_PACKET {
+            return CallNextHookEx(0, code, w_param, l_param);
+        }
 
-                    let vk = kb.vk_code;
-                    let is_lwin = vk == VK_LWIN;
-                    let is_rwin = vk == VK_RWIN;
-                    let is_win = is_lwin || is_rwin;
-                    let is_lalt = vk == VK_LMENU;
-                    let is_ralt = vk == VK_RMENU;
-                    let is_alt = is_lalt || is_ralt || vk == VK_MENU;
-                    let is_ctrl_key = matches!(vk, VK_CONTROL_U32 | VK_LCONTROL_U32 | VK_RCONTROL_U32);
-                    let is_shift_key = matches!(vk, VK_SHIFT_U32 | VK_LSHIFT_U32 | VK_RSHIFT_U32);
-                    // International keyboard layouts synthesize a fake `VK_LCONTROL` (`0x21D`)
-                    // ahead of `AltGr`; drop it while focused so it never spoofs `ctrl_down`.
-                    let is_fake_altgr_lctrl =
-                        vk == VK_LCONTROL_U32 && (kb.scan_code & 0xFFF) == 0x21D;
-                    if fg && is_fake_altgr_lctrl {
-                        return 1;
-                    }
+        let pressed = matches!(w_param, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let released = matches!(w_param, WM_KEYUP | WM_SYSKEYUP);
+        if !pressed && !released {
+            return CallNextHookEx(0, code, w_param, l_param);
+        }
 
-                    let (scan_code, extended) = if is_lwin {
-                        (0x5Bu16, true)
-                    } else if is_rwin {
-                        (0x5Cu16, true)
-                    } else if is_ralt {
-                        (0x38u16, true)
-                    } else if is_alt {
-                        (0x38u16, false)
-                    } else {
-                        let raw_sc = (kb.scan_code & 0xFF) as u16;
-                        let sc = if raw_sc != 0 {
-                            raw_sc
-                        } else {
-                            (MapVirtualKeyW(vk, 0) & 0xFF) as u16
-                        };
-                        (sc, (kb.flags & LLKHF_EXTENDED) != 0)
-                    };
+        let any_latched = any_hook_key_held();
+        let fg = is_viewer_foreground();
+        if !fg && !any_latched {
+            return CallNextHookEx(0, code, w_param, l_param);
+        }
 
-                    // Unconditionally deliver KeyUp for ANY key (modifier or chord key) whose
-                    // KeyDown was intercepted by this hook, regardless of release order or focus!
-                    let must_release = released
-                        && ((is_lwin && LWIN_HELD.load(Ordering::Relaxed))
-                            || (is_rwin && RWIN_HELD.load(Ordering::Relaxed))
-                            || ((is_lalt || vk == VK_MENU) && LALT_HELD.load(Ordering::Relaxed))
-                            || (is_ralt && RALT_HELD.load(Ordering::Relaxed))
-                            || (scan_code != 0 && is_scancode_latched(scan_code, extended)));
+        let vk = kb.vk_code;
+        // International keyboard layouts synthesize a fake `VK_LCONTROL` (`0x21D`) ahead of `AltGr`;
+        // drop it while focused so it never spoofs `ctrl_down`.
+        if fg && vk == VK_LCONTROL_U32 && (kb.scan_code & 0xFFF) == 0x21D {
+            return 1;
+        }
 
-                    if !fg && any_latched && !must_release {
-                        release_all_hook_keys();
-                        return CallNextHookEx(0, code, w_param, l_param);
-                    }
+        let mapped_fallback = if (kb.scan_code & 0xFF) == 0 {
+            (MapVirtualKeyW(vk, 0) & 0xFF) as u16
+        } else {
+            0
+        };
+        let Some((scan_code, extended)) =
+            super::win32_ll_key_to_ps2(vk, kb.scan_code, kb.flags, mapped_fallback)
+        else {
+            return CallNextHookEx(0, code, w_param, l_param);
+        };
 
-                    // Boundary guard: if `Win` was pressed before focusing the Viewer and released
-                    // inside the Viewer, suppress local Start Menu activation via silent `0xE8`.
-                    if fg && released && is_win && !must_release {
-                        send_local_mask_key();
-                        return 1;
-                    }
+        let mod_flag = modifier_flag_for_vk(vk);
+        let was_latched = is_scancode_latched(scan_code, extended)
+            || mod_flag.is_some_and(|f| f.load(Ordering::Relaxed));
 
-                    let win_held =
-                        LWIN_HELD.load(Ordering::Relaxed) || RWIN_HELD.load(Ordering::Relaxed);
-                    let alt_held =
-                        LALT_HELD.load(Ordering::Relaxed) || RALT_HELD.load(Ordering::Relaxed);
-                    let alt_active = alt_held || (kb.flags & LLKHF_ALTDOWN) != 0;
-                    let ctrl_down = is_ctrl_down();
-
-                    // Selective local Viewer shortcut escape hatch: allow ONLY AetherDesk's own
-                    // `Ctrl+Alt+*` toolbar hotkeys (`F/R/S/M/V/A/H/1..9` & `Shift+Z/Q`) through to
-                    // `winit` after releasing remote `Alt`. Every other `Alt+*` and `Ctrl+Alt+*`
-                    // chord (`Alt+Tab`, `Ctrl+Alt+Tab`, `Alt+Esc`, `Ctrl+Alt+Esc`, `Alt+Space`,
-                    // `Alt+F4`) is intercepted exclusively for the controlled Host!
-                    if fg
-                        && pressed
-                        && !win_held
-                        && ctrl_down
-                        && alt_active
-                        && !is_ctrl_key
-                        && !is_shift_key
-                        && !is_alt
-                        && super::is_local_viewer_ctrl_alt_hotkey(vk, is_shift_down())
-                    {
-                        release_held_alt_and_chord_modifiers();
-                        LOCAL_HOTKEY_ALT_GRANT.store(true, Ordering::Release);
-                        return CallNextHookEx(0, code, w_param, l_param);
-                    }
-
-                    // Intercept exclusively on this single hook thread in strict hardware order
-                    // when Viewer is foreground:
-                    // 1. LWin/RWin press + EVERY chord key while Win is held (`Win`, `Win+D/E/R/Tab/...`).
-                    // 2. `Ctrl+Esc` (opens remote Start Menu instead of local Start Menu).
-                    // 3. Alt press + EVERY key while Alt is held — including `Ctrl` and `Shift`
-                    //    (`Alt+Tab`, `Ctrl+Alt+Tab`, `Alt+Ctrl+Tab`, `Alt+Shift+Tab`, `Alt+Shift`,
-                    //    `Alt+Esc`, `Alt+Space`, `Alt+F4`) so modifiers never leak to the local OS
-                    //    or race out-of-order across the separate `winit` UI thread!
-                    let is_ctrl_esc = pressed && ctrl_down && vk == VK_ESCAPE;
-                    let is_alt_chord = (pressed && is_alt) || alt_active;
-                    let grab_when_focused =
-                        fg && ((pressed && is_win) || win_held || is_ctrl_esc || is_alt_chord);
-
-                    if grab_when_focused || must_release {
-                        if is_lwin {
-                            if pressed {
-                                mark_scancode_held(0x5B, true);
-                                if LWIN_HELD.swap(true, Ordering::Relaxed) {
-                                    return 1;
-                                }
-                            } else {
-                                LWIN_HELD.store(false, Ordering::Relaxed);
-                                clear_scancode_held(0x5B, true);
-                            }
-                            send_key(0x5B, true, pressed);
-                            return 1;
-                        }
-                        if is_rwin {
-                            if pressed {
-                                mark_scancode_held(0x5C, true);
-                                if RWIN_HELD.swap(true, Ordering::Relaxed) {
-                                    return 1;
-                                }
-                            } else {
-                                RWIN_HELD.store(false, Ordering::Relaxed);
-                                clear_scancode_held(0x5C, true);
-                            }
-                            send_key(0x5C, true, pressed);
-                            return 1;
-                        }
-                        if is_alt {
-                            let (ext, held) = if is_ralt {
-                                (true, &RALT_HELD)
-                            } else {
-                                (false, &LALT_HELD)
-                            };
-                            if pressed {
-                                mark_scancode_held(0x38, ext);
-                                if held.swap(true, Ordering::Relaxed) {
-                                    return 1;
-                                }
-                            } else {
-                                held.store(false, Ordering::Relaxed);
-                                clear_scancode_held(0x38, ext);
-                            }
-                            send_key(0x38, ext, pressed);
-                            return 1;
-                        }
-                        if scan_code != 0 {
-                            if pressed {
-                                mark_scancode_held(scan_code, extended);
-                            } else {
-                                clear_scancode_held(scan_code, extended);
-                            }
-                            send_key(scan_code, extended, pressed);
-                        }
-                        return 1;
-                    }
+        // Viewer lost focus while keys were still held: release cleanly on Host and pass locally.
+        if !fg {
+            if released && was_latched {
+                clear_scancode_held(scan_code, extended);
+                if let Some(f) = mod_flag {
+                    f.store(false, Ordering::Relaxed);
                 }
+                send_key(scan_code, extended, false);
+            } else if any_latched {
+                release_all_hook_keys();
             }
+            return CallNextHookEx(0, code, w_param, l_param);
+        }
+
+        let is_lock_key = matches!(vk, VK_CAPITAL | VK_NUMLOCK | VK_SCROLL);
+        if is_lock_key {
+            // Forward lock keys to Host AND pass through locally so keyboard LEDs remain accurate
+            // (exact RustDesk `keyboard.rs` behavior).
+            if pressed {
+                mark_scancode_held(scan_code, extended);
+            } else {
+                clear_scancode_held(scan_code, extended);
+            }
+            send_key(scan_code, extended, pressed);
+            return CallNextHookEx(0, code, w_param, l_param);
+        }
+
+        let win_held = LWIN_HELD.load(Ordering::Relaxed) || RWIN_HELD.load(Ordering::Relaxed);
+        let alt_held = LALT_HELD.load(Ordering::Relaxed)
+            || RALT_HELD.load(Ordering::Relaxed)
+            || (kb.flags & LLKHF_ALTDOWN) != 0;
+        let ctrl_down = is_ctrl_down();
+        let shift_down = is_shift_down();
+
+        // Explicit local Viewer toolbar hotkeys (`Ctrl+Alt+S/H/R/M/V/A/F/1..9` & `Shift+Z/Q`):
+        // release held remote modifiers and execute directly on the UI thread via `ViewportProxy`.
+        // `Alt+Tab`, `Alt+Shift+Tab`, `Ctrl+Alt+Tab`, `Alt+Esc`, `Alt+Space`, `Alt+F4`, `Win`,
+        // `Win+*`, and `Ctrl+Esc` are NEVER matched here — they go 100% exclusively to Host!
+        if pressed
+            && !win_held
+            && ctrl_down
+            && alt_held
+            && mod_flag.is_none()
+            && super::is_local_viewer_ctrl_alt_hotkey(vk, shift_down)
+        {
+            release_all_hook_keys();
+            send_local_hotkey_event(vk, shift_down);
+            return 1;
+        }
+
+        let is_win = matches!(vk, VK_LWIN | VK_RWIN);
+
+        if pressed {
+            let _ = clear_pre_grab_vk(vk);
+            if let Some(f) = mod_flag {
+                mark_scancode_held(scan_code, extended);
+                // Swallow OS key-repeat for held modifier keys without spamming duplicate downs.
+                if f.swap(true, Ordering::Relaxed) {
+                    return 1;
+                }
+            } else {
+                mark_scancode_held(scan_code, extended);
+            }
+            if (is_win || (vk == VK_TAB && alt_held)) && DIAG_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 12 {
+                tracing::info!(
+                    "WH_KEYBOARD_LL intercepted key down -> Host: vk=0x{:02X} sc=0x{:02X} ext={} alt={} ctrl={} win={}",
+                    vk,
+                    scan_code,
+                    extended,
+                    alt_held,
+                    ctrl_down,
+                    win_held
+                );
+            }
+            send_key(scan_code, extended, true);
+            return 1;
+        }
+
+        // Released while Viewer is focused:
+        if was_latched {
+            clear_scancode_held(scan_code, extended);
+            if let Some(f) = mod_flag {
+                f.store(false, Ordering::Relaxed);
+            }
+            if is_win && DIAG_LOG_COUNT.load(Ordering::Relaxed) < 16 {
+                tracing::info!(
+                    "WH_KEYBOARD_LL intercepted key up -> Host: vk=0x{:02X} sc=0x{:02X} ext={}",
+                    vk,
+                    scan_code,
+                    extended
+                );
+            }
+            send_key(scan_code, extended, false);
+            return 1;
+        }
+
+        // Key was already down BEFORE the Viewer window gained focus (SDL2 pre-hook release rule):
+        // let the release pass through locally so Windows does not get a stuck modifier, masking a
+        // stray pre-focus `Win` release so local Explorer doesn't open Start Menu on focus entry.
+        let was_pre_grab = clear_pre_grab_vk(vk);
+        if is_win && was_pre_grab {
+            send_local_mask_key();
         }
         CallNextHookEx(0, code, w_param, l_param)
     }
 
-    pub fn start_for_window(window: &Window, tx: &UnboundedSender<InputEvent>) {
+    pub fn start_for_window(
+        window: &Window,
+        tx: &UnboundedSender<InputEvent>,
+        proxy: Option<&super::ViewportProxy>,
+    ) {
         let my_pid = unsafe { GetCurrentProcessId() };
         TARGET_PID.store(my_pid, Ordering::Release);
         if let Some(hwnd) = super::win32_viewport::window_hwnd(window) {
@@ -6096,32 +6281,40 @@ mod win_ll_hook {
         MODAL_OPEN.store(false, Ordering::Relaxed);
         WINIT_FOCUSED.store(true, Ordering::Release);
 
+        // Avoid taking a write lock on `INPUT_TX` on every focus regain when the hook thread is
+        // already running with the same channel (prevents `try_read` keystroke contention).
+        if HOOK_THREAD_ID.load(Ordering::Acquire) != 0 {
+            return;
+        }
+
         let cell = INPUT_TX.get_or_init(|| RwLock::new(None));
         if let Ok(mut g) = cell.write() {
             *g = Some(tx.clone());
         }
-
-        if HOOK_THREAD_ID.load(Ordering::Acquire) != 0 {
-            return;
+        if let Some(p) = proxy {
+            let pcell = VIEWPORT_PROXY.get_or_init(|| RwLock::new(None));
+            if let Ok(mut g) = pcell.write() {
+                *g = Some(p.clone());
+            }
         }
 
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let _ = std::thread::Builder::new()
             .name("viewer-kbd-hook".into())
             .spawn(move || unsafe {
-                // Elevate hook thread scheduling priority so 4K DX12 shader/present bursts never
-                // starve `ll_kbd_proc` past Windows's 300 ms `LowLevelHooksTimeout` threshold.
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-                // Force Win32 thread message-queue creation BEFORE publishing `HOOK_THREAD_ID` so
-                // early `PostThreadMessageW(WM_REFRESH_LL_HOOK)` calls never fail with `1444`.
+                // Force Win32 thread message-queue creation BEFORE publishing `HOOK_THREAD_ID`.
                 let mut init_msg = Msg::default();
                 let _ = PeekMessageW(&mut init_msg, 0, WM_USER, WM_USER, PM_NOREMOVE);
 
                 let tid = GetCurrentThreadId();
-                let hmod = GetModuleHandleW(std::ptr::null());
-                let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_kbd_proc, hmod, 0);
+                // Pass `hmod = 0` (`NULL`), matching RustDesk `rdev` & CrossDesk for `WH_KEYBOARD_LL`.
+                let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_kbd_proc, 0, 0);
                 if hook == 0 {
-                    tracing::warn!("SetWindowsHookExW(WH_KEYBOARD_LL) failed; Win/Alt+Tab grab inactive");
+                    let err = GetLastError();
+                    tracing::warn!(
+                        "SetWindowsHookExW(WH_KEYBOARD_LL) failed (err={err}); Win/Alt+Tab grab inactive"
+                    );
                     HOOK_ACTIVE.store(false, Ordering::Release);
                     HOOK_THREAD_ID.store(0, Ordering::Release);
                     let _ = ready_tx.send(());
@@ -6129,40 +6322,35 @@ mod win_ll_hook {
                 }
                 HOOK_THREAD_ID.store(tid, Ordering::Release);
                 HOOK_ACTIVE.store(true, Ordering::Release);
-                let timer_id = SetTimer(0, HOOK_WATCHDOG_TIMER_ID, HOOK_WATCHDOG_INTERVAL_MS, 0);
+                snapshot_pre_grab_keys();
                 let _ = ready_tx.send(());
-                tracing::info!("Viewer WH_KEYBOARD_LL system shortcut hook installed (PID={my_pid})");
+                tracing::info!(
+                    "Viewer unified WH_KEYBOARD_LL hook installed (PID={my_pid}, TID={tid})"
+                );
 
                 let mut msg = Msg::default();
                 while GetMessageW(&mut msg, 0, 0, 0) > 0 {
                     if msg.message == WM_QUIT {
                         break;
                     }
-                    let should_refresh = msg.message == WM_REFRESH_LL_HOOK
-                        || (msg.message == WM_TIMER && is_viewer_foreground());
-                    if should_refresh
+                    if msg.message == WM_REFRESH_LL_HOOK
                         && CAPTURE_ENABLED.load(Ordering::Relaxed)
                         && !MODAL_OPEN.load(Ordering::Relaxed)
                         && !any_hook_key_held()
                     {
-                        // Self-heal silent `LowLevelHooksTimeout` detachments AND re-assert LIFO #1
-                        // above any third-party remote desktop / utility hook installed mid-session.
-                        let fresh = SetWindowsHookExW(WH_KEYBOARD_LL, ll_kbd_proc, hmod, 0);
+                        let fresh = SetWindowsHookExW(WH_KEYBOARD_LL, ll_kbd_proc, 0, 0);
                         if fresh != 0 {
                             if hook != 0 {
                                 let _ = UnhookWindowsHookEx(hook);
                             }
                             hook = fresh;
                             HOOK_ACTIVE.store(true, Ordering::Release);
+                            tracing::info!("Viewer WH_KEYBOARD_LL refreshed to LIFO #1");
                         }
-                        if msg.message == WM_REFRESH_LL_HOOK {
-                            continue;
-                        }
+                        continue;
                     }
+                    let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
-                }
-                if timer_id != 0 {
-                    let _ = KillTimer(0, timer_id);
                 }
                 if hook != 0 {
                     let _ = UnhookWindowsHookEx(hook);
@@ -6170,18 +6358,19 @@ mod win_ll_hook {
                 HOOK_ACTIVE.store(false, Ordering::Release);
                 HOOK_THREAD_ID.store(0, Ordering::Release);
             });
-        let _ = ready_rx.recv_timeout(std::time::Duration::from_millis(25));
+        let _ = ready_rx.recv_timeout(std::time::Duration::from_millis(50));
     }
 
-    /// Invoked by `winit` if a `Win` or `Alt` keystroke ever leaks past `WH_KEYBOARD_LL`.
-    /// Masks the local Windows Start Menu via `0xE8` and immediately re-hooks at LIFO position #1.
-    pub fn on_winit_unhooked_system_key(mask_local_win: bool) {
+    pub fn mask_local_win_without_rehook() {
         unsafe {
-            if mask_local_win {
-                send_local_mask_key();
-            }
-            let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
-            if tid != 0 && !any_hook_key_held() {
+            send_local_mask_key();
+        }
+    }
+
+    pub fn request_rehook_if_idle() {
+        let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+        if tid != 0 && !any_hook_key_held() {
+            unsafe {
                 let _ = PostThreadMessageW(tid, WM_REFRESH_LL_HOOK, 0, 0);
             }
         }
@@ -6193,13 +6382,8 @@ mod win_ll_hook {
             && HOOK_THREAD_ID.load(Ordering::Acquire) != 0
     }
 
-    #[allow(dead_code)]
     pub fn is_hook_active() -> bool {
         HOOK_ACTIVE.load(Ordering::Acquire) && is_grabbing()
-    }
-
-    pub fn take_local_hotkey_alt_grant() -> bool {
-        LOCAL_HOTKEY_ALT_GRANT.swap(false, Ordering::AcqRel)
     }
 
     pub fn is_modifier_latched(code: winit::keyboard::KeyCode) -> bool {
@@ -6209,6 +6393,10 @@ mod win_ll_hook {
             KeyCode::SuperRight => RWIN_HELD.load(Ordering::Relaxed),
             KeyCode::AltLeft => LALT_HELD.load(Ordering::Relaxed),
             KeyCode::AltRight => RALT_HELD.load(Ordering::Relaxed),
+            KeyCode::ControlLeft => LCTRL_HELD.load(Ordering::Relaxed),
+            KeyCode::ControlRight => RCTRL_HELD.load(Ordering::Relaxed),
+            KeyCode::ShiftLeft => LSHIFT_HELD.load(Ordering::Relaxed),
+            KeyCode::ShiftRight => RSHIFT_HELD.load(Ordering::Relaxed),
             _ => false,
         }
     }
@@ -6219,6 +6407,10 @@ mod win_ll_hook {
         CAPTURE_ENABLED.store(next, Ordering::Relaxed);
         if !next {
             release_all_hook_keys();
+        } else {
+            unsafe {
+                snapshot_pre_grab_keys();
+            }
         }
         next
     }
@@ -6234,12 +6426,13 @@ mod win_ll_hook {
         WINIT_FOCUSED.store(focused, Ordering::Release);
         if !focused {
             release_all_hook_keys();
-        } else if !any_hook_key_held() {
-            let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
-            if tid != 0 {
-                unsafe {
-                    let _ = PostThreadMessageW(tid, WM_REFRESH_LL_HOOK, 0, 0);
-                }
+        } else {
+            unsafe {
+                snapshot_pre_grab_keys();
+            }
+            // Only re-hook on focus regain if the hook somehow became inactive (never thrash!).
+            if !HOOK_ACTIVE.load(Ordering::Acquire) {
+                request_rehook_if_idle();
             }
         }
     }
