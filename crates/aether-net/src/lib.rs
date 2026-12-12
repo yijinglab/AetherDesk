@@ -6568,6 +6568,86 @@ mod tests {
         viewer.endpoint.close().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn ephemeral_viewer_transport_key_authenticates_trusted_and_pake_preserving_identity() {
+        let host_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let viewer_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let host = AetherNode::bind_direct_only_for_test(host_id).await.unwrap();
+        let viewer = AetherNode::bind_direct_only_ephemeral_viewer_for_test(viewer_id.clone())
+            .await
+            .unwrap();
+        wait_for_bound_addrs(&host).await;
+
+        assert_ne!(
+            viewer.endpoint.id().as_bytes(),
+            &viewer_id.public_bytes(),
+            "viewer must use an ephemeral QUIC transport key distinct from its persistent DeviceIdentity"
+        );
+
+        let ticket = host.export_direct_ticket();
+        let pass = Arc::new(RwLock::new("654321".to_string()));
+
+        // 1. SPAKE2+ authentication succeeds and records the Viewer's persistent DeviceIdentity.
+        let host_pake = {
+            let host = host.clone();
+            let pass = pass.clone();
+            tokio::spawn(async move {
+                host.accept_host_session_with_policy(pass, None, None, None, 1920, 1080, 1)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            })
+        };
+        let vs_pake = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&ticket, "654321"),
+        )
+        .await
+        .unwrap()
+        .expect("ephemeral transport viewer must authenticate via SPAKE2+");
+        let hs_pake = host_pake.await.unwrap();
+        assert_eq!(hs_pake.viewer_id.as_bytes(), &viewer_id.public_bytes());
+        vs_pake.conn.close(0u32.into(), b"done");
+        hs_pake.conn.close(0u32.into(), b"done");
+
+        // 2. TrustedPeerStore Ed25519 zero-passcode authentication succeeds and preserves persistent identity.
+        let tmp = std::env::temp_dir().join(format!(
+            "aether_net_ephem_trusted_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let trust_store = Arc::new(TrustedPeerStore::with_path(tmp.join("trusted_peers.json")));
+        trust_store
+            .trust_pubkey(&viewer_id.public_bytes(), "Ephemeral Viewer PC".into())
+            .unwrap();
+        let host_trusted = {
+            let host = host.clone();
+            let pass = pass.clone();
+            let trust = trust_store.clone();
+            tokio::spawn(async move {
+                host.accept_host_session_with_policy(pass, None, Some(trust), None, 1920, 1080, 1)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            })
+        };
+        let vs_trusted = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&ticket, ""),
+        )
+        .await
+        .unwrap()
+        .expect("ephemeral transport viewer must authenticate via TrustedPeerStore");
+        let hs_trusted = host_trusted.await.unwrap();
+        assert_eq!(hs_trusted.viewer_id.as_bytes(), &viewer_id.public_bytes());
+        vs_trusted.conn.close(0u32.into(), b"done");
+        hs_trusted.conn.close(0u32.into(), b"done");
+
+        host.shutdown().await;
+        viewer.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 
 
@@ -6710,85 +6790,5 @@ mod realtime_cc_tests {
         assert!(is_fast_direct_path(Some(&good_p2p)));
         assert!(!is_fast_direct_path(Some(&bloated_p2p)));
         assert!(!is_fast_direct_path(Some(&relay)));
-    }
-
-    #[tokio::test]
-    async fn ephemeral_viewer_transport_key_authenticates_trusted_and_pake_preserving_identity() {
-        let host_id = Arc::new(DeviceIdentity::generate_ephemeral());
-        let viewer_id = Arc::new(DeviceIdentity::generate_ephemeral());
-        let host = AetherNode::bind_direct_only_for_test(host_id).await.unwrap();
-        let viewer = AetherNode::bind_direct_only_ephemeral_viewer_for_test(viewer_id.clone())
-            .await
-            .unwrap();
-        wait_for_bound_addrs(&host).await;
-
-        assert_ne!(
-            viewer.endpoint.id().as_bytes(),
-            &viewer_id.public_bytes(),
-            "viewer must use an ephemeral QUIC transport key distinct from its persistent DeviceIdentity"
-        );
-
-        let ticket = host.export_direct_ticket();
-        let pass = Arc::new(RwLock::new("654321".to_string()));
-
-        // 1. SPAKE2+ authentication succeeds and records the Viewer's persistent DeviceIdentity.
-        let host_pake = {
-            let host = host.clone();
-            let pass = pass.clone();
-            tokio::spawn(async move {
-                host.accept_host_session_with_policy(pass, None, None, None, 1920, 1080, 1)
-                    .await
-                    .unwrap()
-                    .unwrap()
-            })
-        };
-        let vs_pake = tokio::time::timeout(
-            Duration::from_secs(10),
-            viewer.connect_viewer(&ticket, "654321"),
-        )
-        .await
-        .unwrap()
-        .expect("ephemeral transport viewer must authenticate via SPAKE2+");
-        let hs_pake = host_pake.await.unwrap();
-        assert_eq!(hs_pake.viewer_id.as_bytes(), &viewer_id.public_bytes());
-        vs_pake.conn.close(0u32.into(), b"done");
-        hs_pake.conn.close(0u32.into(), b"done");
-
-        // 2. TrustedPeerStore Ed25519 zero-passcode authentication succeeds and preserves persistent identity.
-        let tmp = std::env::temp_dir().join(format!(
-            "aether_net_ephem_trusted_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let trust_store = Arc::new(TrustedPeerStore::with_path(tmp.join("trusted_peers.json")));
-        trust_store
-            .trust_pubkey(&viewer_id.public_bytes(), "Ephemeral Viewer PC".into())
-            .unwrap();
-        let host_trusted = {
-            let host = host.clone();
-            let pass = pass.clone();
-            let trust = trust_store.clone();
-            tokio::spawn(async move {
-                host.accept_host_session_with_policy(pass, None, Some(trust), None, 1920, 1080, 1)
-                    .await
-                    .unwrap()
-                    .unwrap()
-            })
-        };
-        let vs_trusted = tokio::time::timeout(
-            Duration::from_secs(10),
-            viewer.connect_viewer(&ticket, ""),
-        )
-        .await
-        .unwrap()
-        .expect("ephemeral transport viewer must authenticate via TrustedPeerStore");
-        let hs_trusted = host_trusted.await.unwrap();
-        assert_eq!(hs_trusted.viewer_id.as_bytes(), &viewer_id.public_bytes());
-        vs_trusted.conn.close(0u32.into(), b"done");
-        hs_trusted.conn.close(0u32.into(), b"done");
-
-        host.shutdown().await;
-        viewer.shutdown().await;
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
