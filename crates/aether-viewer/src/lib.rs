@@ -3743,7 +3743,7 @@ async fn run_viewer_streams(
                             .active_is_owned_vdd
                             .store(active_is_owned_vdd, Ordering::Relaxed);
                         if active_is_owned_vdd && active_width >= 640 && active_height >= 480 {
-                            *prefs.vdd_dims.lock() = (active_width, active_height);
+                            *runtime_prefs.vdd_dims.lock() = (active_width, active_height);
                         }
                         // Always bind `effective_host_dims` to the active screen's real dimensions
                         // so changing `编码分辨率` scales the encoded stream strictly within the
