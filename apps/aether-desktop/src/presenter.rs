@@ -3363,12 +3363,14 @@ pub async fn serve_authenticated_peer(
                 // immediately so latency never snowballs into multi-second stalls even when ACKs
                 // themselves are delayed behind ISP/relay bufferbloat.
                 let mut state_snap = state_snap;
-                let live_unacked_excess_us = sent_times_enc
+                let oldest_unacked_age = sent_times_enc
                     .lock()
                     .iter()
                     .find(|&&(s, _, _)| s > state_snap.highest_acked_seq)
-                    .map(|&(_, sent_at, _)| {
-                        (sent_at.elapsed().as_micros().min(u128::from(u32::MAX)) as u32)
+                    .map(|&(_, sent_at, _)| sent_at.elapsed());
+                let live_unacked_excess_us = oldest_unacked_age
+                    .map(|age| {
+                        (age.as_micros().min(u128::from(u32::MAX)) as u32)
                             .saturating_sub(ack_rtt_us)
                     })
                     .unwrap_or(0);
@@ -3414,13 +3416,20 @@ pub async fn serve_authenticated_peer(
                 .clamp(aether_media::SUSTAINED_BACKLOG, Duration::from_millis(240));
                 let sent_seq = frame_seq.saturating_sub(1);
                 let mut in_flight = sent_seq.saturating_sub(state_snap.highest_acked_seq);
-                if in_flight > 0 && state_snap.last_ack_at.elapsed() >= stall_timeout {
+                if should_trigger_inflight_stall_recovery(
+                    in_flight,
+                    oldest_unacked_age,
+                    pacer_queued.load(Ordering::Acquire),
+                    last_frame_sent.elapsed(),
+                    state_snap.last_ack_at.elapsed(),
+                    stall_timeout,
+                ) {
                     let was_congested_before_stall = draining || state_snap.ack_queue_us > 25_000;
                     let pruned_seq = {
                         let mut times = sent_times_enc.lock();
                         let mut max_pruned = state_snap.highest_acked_seq;
                         while let Some(&(s, sent_at, _)) = times.front() {
-                            if sent_at.elapsed() >= stall_timeout {
+                            if s <= state_snap.highest_acked_seq || sent_at.elapsed() >= stall_timeout {
                                 max_pruned = max_pruned.max(s);
                                 times.pop_front();
                             } else {
@@ -3658,15 +3667,17 @@ pub async fn serve_authenticated_peer(
                     last_encoded_epoch = state_snap.capture_epoch;
                     last_desktop_frame = Some(desktop.clone());
                     let now = Instant::now();
-                    if now.saturating_duration_since(last_motion_at) <= Duration::from_millis(150) {
-                        motion_burst_frames = motion_burst_frames.saturating_add(1);
-                    } else {
-                        motion_burst_frames = 1;
+                    if is_motion_burst_frame(desktop.dirty_area_permille) {
+                        if now.saturating_duration_since(last_motion_at) <= Duration::from_millis(150) {
+                            motion_burst_frames = motion_burst_frames.saturating_add(1);
+                        } else {
+                            motion_burst_frames = 1;
+                        }
+                        if motion_burst_frames >= MOTION_BURST_MIN_FRAMES {
+                            had_motion_burst = true;
+                        }
+                        last_motion_at = now;
                     }
-                    if motion_burst_frames >= MOTION_BURST_MIN_FRAMES {
-                        had_motion_burst = true;
-                    }
-                    last_motion_at = now;
                     let _ = IDLE_TAIL_FLUSH_FRAMES;
                     encoder.set_sharpness_boost(false);
                     Some(desktop)
@@ -4284,6 +4295,39 @@ pub async fn serve_authenticated_peer(
     Ok(clean_user_disconnect)
 }
 
+/// Decides whether the sender's in-flight video credit window has genuinely stalled waiting on a
+/// lost frame/ACK, without falsely firing a 4K recovery IDR on sparse post-idle frames (such as
+/// 500 ms blinking text cursors or 1000 ms taskbar clock ticks) whose prior ACK naturally aged
+/// past `stall_timeout` while `in_flight == 0`.
+fn should_trigger_inflight_stall_recovery(
+    in_flight: u32,
+    oldest_unacked_age: Option<Duration>,
+    pacer_queued: u32,
+    last_frame_sent_age: Duration,
+    last_ack_age: Duration,
+    stall_timeout: Duration,
+) -> bool {
+    if in_flight == 0 || last_ack_age < stall_timeout {
+        return false;
+    }
+    let effective_inflight_age = match oldest_unacked_age {
+        Some(age) => age,
+        // Frame is still actively being packetized/paced locally and has not even left the host.
+        None if pacer_queued > 0 => return false,
+        // All unacked frames were locally dropped before `sent_times` (e.g. send-buffer full):
+        // bound recovery by `last_frame_sent_age` so credit can never deadlock at 0 FPS.
+        None => last_frame_sent_age,
+    };
+    effective_inflight_age >= stall_timeout
+}
+
+/// Only real screen motion (`> 1.2%` changed desktop area, e.g. drag/scroll/tab switch) qualifies
+/// for post-motion `sharpness_boost` settle P-frames; micro-dirty updates (`<= 12‰`, e.g. cursor
+/// blink fade animations or cursor+clock overlaps) must not re-encode the full 4K screen at QP 19.
+fn is_motion_burst_frame(dirty_area_permille: u16) -> bool {
+    dirty_area_permille > 12
+}
+
 /// Clamps a requested stream/virtual-display resolution proportionally into `3840x2160`
 /// (even-aligned) so HiDPI requests like `4096x2304` map directly to built-in `3840x2160`
 /// without triggering a 6-second VDD driver reload or exceeding hardware encoder limits.
@@ -4316,7 +4360,10 @@ fn clamp_to_4k_aspect(width: u32, height: u32) -> (u32, u32) {
 
 #[cfg(test)]
 mod clamp_aspect_tests {
-    use super::clamp_to_4k_aspect;
+    use super::{
+        clamp_to_4k_aspect, is_motion_burst_frame, should_trigger_inflight_stall_recovery,
+    };
+    use std::time::Duration;
 
     #[test]
     fn test_clamp_to_4k_aspect_aligns_auto_resize_to_32px_ctu_and_keeps_standard_heights() {
@@ -4329,5 +4376,106 @@ mod clamp_aspect_tests {
         assert_eq!(clamp_to_4k_aspect(1574, 886), (1568, 864));
         assert_eq!(clamp_to_4k_aspect(1792, 1008), (1792, 992));
         assert_eq!(clamp_to_4k_aspect(1805, 1015), (1792, 992));
+    }
+
+    #[test]
+    fn test_sparse_idle_cursor_blink_and_clock_do_not_trigger_false_stall_idr() {
+        let timeout = Duration::from_millis(290);
+        // Prior frame was ACKed 450 ms ago (500 ms cursor blink) or 950 ms ago (1 s clock tick):
+        // frame N+1 was just sent 14 ms ago -> MUST NOT trigger a false 4K recovery IDR!
+        assert!(!should_trigger_inflight_stall_recovery(
+            1,
+            Some(Duration::from_millis(14)),
+            0,
+            Duration::from_millis(15),
+            Duration::from_millis(464),
+            timeout,
+        ));
+        assert!(!should_trigger_inflight_stall_recovery(
+            1,
+            Some(Duration::from_millis(45)),
+            0,
+            Duration::from_millis(46),
+            Duration::from_millis(995),
+            timeout,
+        ));
+        // Still being locally packetized/paced (`pacer_queued > 0`): MUST NOT trigger.
+        assert!(!should_trigger_inflight_stall_recovery(
+            1,
+            None,
+            1,
+            Duration::from_millis(1),
+            Duration::from_millis(950),
+            timeout,
+        ));
+        // Just finished pacing before `sent_times` read (`last_frame_sent_age = 2 ms`): MUST NOT trigger.
+        assert!(!should_trigger_inflight_stall_recovery(
+            1,
+            None,
+            0,
+            Duration::from_millis(2),
+            Duration::from_millis(950),
+            timeout,
+        ));
+    }
+
+    #[test]
+    fn test_genuine_inflight_stall_still_recovers_promptly_without_0fps_deadlock() {
+        let timeout = Duration::from_millis(290);
+        // Genuine lost post-idle frame: oldest unacked frame has waited >= stall_timeout -> recover!
+        assert!(should_trigger_inflight_stall_recovery(
+            1,
+            Some(Duration::from_millis(290)),
+            0,
+            Duration::from_millis(291),
+            Duration::from_millis(740),
+            timeout,
+        ));
+        // Continuous motion loss with another frame currently in pacer -> recover via oldest_unacked_age!
+        assert!(should_trigger_inflight_stall_recovery(
+            4,
+            Some(Duration::from_millis(310)),
+            1,
+            Duration::from_millis(16),
+            Duration::from_millis(320),
+            timeout,
+        ));
+        // Locally dropped frame absent from `sent_times` with `pacer_queued == 0` -> recover via `last_frame_sent_age`!
+        assert!(should_trigger_inflight_stall_recovery(
+            1,
+            None,
+            0,
+            Duration::from_millis(300),
+            Duration::from_millis(600),
+            timeout,
+        ));
+        // Active ACK progress (`last_ack_age < stall_timeout`) -> hold off, no spurious IDR.
+        assert!(!should_trigger_inflight_stall_recovery(
+            3,
+            Some(Duration::from_millis(310)),
+            0,
+            Duration::from_millis(16),
+            Duration::from_millis(80),
+            timeout,
+        ));
+        // Nothing in flight -> never trigger.
+        assert!(!should_trigger_inflight_stall_recovery(
+            0,
+            None,
+            0,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            timeout,
+        ));
+    }
+
+    #[test]
+    fn test_motion_burst_excludes_micro_dirty_cursor_and_clock_updates() {
+        assert!(!is_motion_burst_frame(0));
+        assert!(!is_motion_burst_frame(1));
+        assert!(!is_motion_burst_frame(12));
+        assert!(is_motion_burst_frame(13));
+        assert!(is_motion_burst_frame(250));
+        assert!(is_motion_burst_frame(1000));
     }
 }

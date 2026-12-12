@@ -205,6 +205,7 @@ pub struct AmfEncoder {
     qp_cap_released: bool,
     sharpness_boost: bool,
     micro_dirty: bool,
+    desired_micro_dirty: bool,
     epoch: Instant,
     last_pts_100ns: i64,
     applied_bitrate_bps: u64,
@@ -325,6 +326,7 @@ impl AmfEncoder {
                 qp_cap_released: false,
                 sharpness_boost: false,
                 micro_dirty: false,
+                desired_micro_dirty: false,
                 epoch: Instant::now(),
                 last_pts_100ns: 0,
                 applied_bitrate_bps: 0,
@@ -755,6 +757,7 @@ impl AmfEncoder {
     }
 
     pub fn set_micro_dirty(&mut self, active: bool) {
+        self.desired_micro_dirty = active;
         if self.micro_dirty == active {
             return;
         }
@@ -925,6 +928,12 @@ impl AmfEncoder {
             if !self.query_hw_once_into_queue(false)? {
                 break;
             }
+        }
+        // Reconcile any deferred `micro_dirty` QP transition once the async queue drains so
+        // `AmfEncoder` never permanently desyncs from `ScreenEncoder::micro_dirty`.
+        if self.pending_hw_estimate == 0 && self.micro_dirty != self.desired_micro_dirty {
+            self.micro_dirty = self.desired_micro_dirty;
+            self.apply_qp_caps();
         }
 
         unsafe {
