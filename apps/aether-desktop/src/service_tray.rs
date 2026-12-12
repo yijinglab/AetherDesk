@@ -226,7 +226,7 @@ mod win_impl {
     }
 
     fn service_status_has_active_sharing() -> bool {
-        let path = shared_programdata_dir().join("service_status.json");
+        let path = shared_programdata_dir().join("service_host_status.json");
         let Ok(raw) = std::fs::read_to_string(path) else {
             return false;
         };

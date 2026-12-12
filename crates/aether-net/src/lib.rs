@@ -624,9 +624,10 @@ pub struct AetherNode {
     use_ephemeral_transport_key: bool,
 }
 
-/// QUIC datagram send buffer (`512 KiB`). Sized to absorb 4K VBR window-drag and IDR bursts
-/// cleanly without multi-second WebSocket/TCP relay bufferbloat.
-pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 512 * 1024;
+/// QUIC datagram send buffer (`1 MiB`). Sized to absorb 4K VBR window-drag and IDR+FEC bursts
+/// cleanly when falling back from `L4-XDP` to `L5-Relay` QUIC (above the 128 KiB input reserve)
+/// without hitting a 384 KiB IDR hard-drop cliff or multi-second TCP bufferbloat.
+pub const DATAGRAM_SEND_BUFFER_BYTES: usize = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Real-Time Congestion Controller: Cubic + RFC 7661 Idle Decay + Delay-Gradient Cap
@@ -5559,6 +5560,43 @@ pub async fn write_control_msg(tx: &mut SendStream, msg: &ControlMessage) -> any
     let framed = msg.encode_framed()?;
     tx.write_all(&framed).await?;
     Ok(())
+}
+
+/// Bounded variant of [`write_control_msg`] that never blocks indefinitely on a wedged BiStream #0
+/// send window. On a genuine write timeout (`timeout` elapsed mid-write), resets the QUIC send
+/// stream cleanly (`tx.reset(2)`) so subsequent writers can never interleave a corrupted frame.
+pub async fn write_control_msg_bounded(
+    tx: &mut SendStream,
+    msg: &ControlMessage,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let framed = msg.encode_framed()?;
+    match tokio::time::timeout(timeout, tx.write_all(&framed)).await {
+        Ok(res) => Ok(res?),
+        Err(_) => {
+            let _ = tx.reset(2u32.into());
+            anyhow::bail!("control stream write timed out after {}ms", timeout.as_millis());
+        }
+    }
+}
+
+/// Acquires a shared BiStream #0 `ctrl_tx` mutex with bounded lock wait (`lock_timeout`,
+/// cancellation-safe) and writes `msg` via [`write_control_msg_bounded`].
+pub async fn write_control_msg_locked_bounded(
+    ctrl_tx: &tokio::sync::Mutex<SendStream>,
+    msg: &ControlMessage,
+    lock_timeout: Duration,
+    write_timeout: Duration,
+) -> anyhow::Result<()> {
+    let mut guard = tokio::time::timeout(lock_timeout, ctrl_tx.lock())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "control stream lock wait timed out after {}ms",
+                lock_timeout.as_millis()
+            )
+        })?;
+    write_control_msg_bounded(&mut guard, msg, write_timeout).await
 }
 
 pub async fn read_control_msg(rx: &mut RecvStream) -> anyhow::Result<ControlMessage> {

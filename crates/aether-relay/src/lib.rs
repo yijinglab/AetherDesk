@@ -51,8 +51,9 @@ const MAX_WRITE_BATCH_FRAMES: usize = 16;
 const MAX_WRITE_BATCH_BYTES: usize = 32 * 1024;
 
 const DOMAIN_SEP_CHALLENGE: &str = "iroh-relay handshake v1 challenge signature";
-const PING_INTERVAL: Duration = Duration::from_secs(15);
+const PING_INTERVAL: Duration = Duration::from_secs(10);
 const PONG_TIMEOUT: Duration = Duration::from_secs(10);
+const ONE_WAY_PING_INTERVAL: Duration = Duration::from_secs(20);
 const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest a forwarded packet may wait in a client's outbound queue before it is dropped at the
@@ -1426,8 +1427,10 @@ async fn run_writer_loop(
 ) {
     let mut batch: Vec<Bytes> = Vec::with_capacity(MAX_WRITE_BATCH_FRAMES);
     let mut ping_seq: u32 = 1;
-    let mut awaiting_pong: Option<(u64, Instant, u64)> = None;
-    let mut keepalive_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut awaiting_pong: Option<(u64, Instant, bool)> = None;
+    let mut last_pong_verified_at = Instant::now();
+    let mut keepalive_tick = tokio::time::interval(Duration::from_secs(2));
+    keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive_tick.tick().await;
 
     loop {
@@ -1438,33 +1441,34 @@ async fn run_writer_loop(
         let first = tokio::select! {
             biased;
             _ = cancel_notify.notified() => break,
-            ctrl = ctrl_rx.recv() => match ctrl {
-                Some(b) => Some(b),
-                None => break,
-            },
-            data = data_rx.recv() => match data {
-                Some((queued_at, b)) => drop_if_stale(queued_at, b),
-                None => break,
-            },
+            // Poll keepalive BEFORE `data_rx` so continuous reconnect/media bursts can never
+            // starve dead-peer detection or leave half-open zombie sockets alive for 45-60s.
             _ = keepalive_tick.tick() => {
                 let now_ms = epoch.elapsed().as_millis() as u64;
                 let last_ms = last_rx_ms.load(Ordering::Acquire);
-                if let Some((expected_tok, sent_at, ping_sent_ms)) = awaiting_pong {
-                    if last_ms > ping_sent_ms
-                        || last_pong_token.load(Ordering::Acquire) == expected_tok
-                    {
+                if let Some((expected_tok, sent_at, require_exact_pong)) = awaiting_pong {
+                    let exact_pong = last_pong_token.load(Ordering::Acquire) == expected_tok;
+                    let any_rx_after = !require_exact_pong
+                        && last_ms > sent_at.checked_duration_since(epoch).map_or(0, |d| d.as_millis() as u64);
+                    if exact_pong || any_rx_after {
                         awaiting_pong = None;
-                    } else if sent_at.elapsed() >= Duration::from_secs(20) {
-                        tracing::warn!("relay client {conn_id} ping/pong timeout (20s idle); closing");
+                        last_pong_verified_at = Instant::now();
+                    } else if sent_at.elapsed() >= PONG_TIMEOUT {
+                        tracing::warn!(
+                            "relay client {conn_id} ping/pong timeout ({}s); closing stale socket",
+                            PONG_TIMEOUT.as_secs()
+                        );
                         break;
                     } else {
                         continue;
                     }
                 }
-                if now_ms.saturating_sub(last_ms) >= PING_INTERVAL.as_millis() as u64 {
+                let idle_due = now_ms.saturating_sub(last_ms) >= PING_INTERVAL.as_millis() as u64;
+                let one_way_due = last_pong_verified_at.elapsed() >= ONE_WAY_PING_INTERVAL;
+                if idle_due || one_way_due {
                     let token = ((conn_id & 0xFFFF_FFFF) << 32) | u64::from(ping_seq);
                     ping_seq = ping_seq.wrapping_add(1).max(1);
-                    awaiting_pong = Some((token, Instant::now(), now_ms));
+                    awaiting_pong = Some((token, Instant::now(), one_way_due && !idle_due));
                     let mut ping_payload = [0u8; 9];
                     ping_payload[0] = FRAME_PING;
                     ping_payload[1..9].copy_from_slice(&token.to_be_bytes());
@@ -1473,6 +1477,14 @@ async fn run_writer_loop(
                     None
                 }
             }
+            ctrl = ctrl_rx.recv() => match ctrl {
+                Some(b) => Some(b),
+                None => break,
+            },
+            data = data_rx.recv() => match data {
+                Some((queued_at, b)) => drop_if_stale(queued_at, b),
+                None => break,
+            },
         };
 
         let Some(first_frame) = first else {

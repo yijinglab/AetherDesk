@@ -1398,15 +1398,28 @@ mod win_imp {
         last_check: Instant,
     }
 
-    fn desktop_bind_state() -> &'static Mutex<DesktopBindTracker> {
-        static STATE: OnceLock<Mutex<DesktopBindTracker>> = OnceLock::new();
-        STATE.get_or_init(|| {
-            Mutex::new(DesktopBindTracker {
+    impl Drop for DesktopBindTracker {
+        fn drop(&mut self) {
+            if self.attached_hdesk != 0 {
+                unsafe {
+                    let _ = CloseDesktop(self.attached_hdesk);
+                }
+                self.attached_hdesk = 0;
+            }
+        }
+    }
+
+    // Win32 `SetThreadDesktop` is strictly PER-THREAD, never process-global! Using thread-local
+    // tracking ensures every newly spawned `input_handle` (after reconnect) and `cap_handle`
+    // thread independently binds to the live `Default` / `Winlogon` desktop instead of inheriting
+    // another thread's stale `attached_name` cache.
+    thread_local! {
+        static DESKTOP_BIND_STATE: std::cell::RefCell<DesktopBindTracker> =
+            std::cell::RefCell::new(DesktopBindTracker {
                 attached_hdesk: 0,
                 attached_name: String::new(),
                 last_check: Instant::now() - Duration::from_secs(1),
-            })
-        })
+            });
     }
 
     unsafe fn query_desktop_name(hdesk: isize) -> String {
@@ -1445,54 +1458,56 @@ mod win_imp {
     /// Proactively keeps the dedicated windowless injector thread bound to the currently active
     /// Windows input desktop (`Default` <-> `Winlogon` for Lock Screen & UAC Secure Desktop).
     fn ensure_thread_on_input_desktop(force_check: bool, force_rebind: bool) -> bool {
-        let mut st = desktop_bind_state()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if !force_check
-            && !force_rebind
-            && st.attached_hdesk != 0
-            && st.last_check.elapsed() < Duration::from_millis(40)
-        {
-            return true;
-        }
-        st.last_check = Instant::now();
-        unsafe {
-            let mut hdesk = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
-            if hdesk == 0 {
-                hdesk = OpenInputDesktop(0, 0, DESKTOP_SWITCH_AND_IO);
-            }
-            if hdesk == 0 {
-                return false;
-            }
-            let live_name = query_desktop_name(hdesk);
-            let need_switch = force_rebind
-                || st.attached_hdesk == 0
-                || (!live_name.is_empty() && live_name != st.attached_name);
-            if !need_switch {
-                let _ = CloseDesktop(hdesk);
+        DESKTOP_BIND_STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if !force_check
+                && !force_rebind
+                && st.attached_hdesk != 0
+                && st.last_check.elapsed() < Duration::from_millis(40)
+            {
                 return true;
             }
-            if SetThreadDesktop(hdesk) != 0 {
-                let prev = st.attached_hdesk;
-                st.attached_hdesk = hdesk;
-                let changed = !live_name.is_empty() && live_name != st.attached_name;
-                if !live_name.is_empty() {
-                    st.attached_name = live_name.clone();
+            st.last_check = Instant::now();
+            unsafe {
+                let mut hdesk = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
+                if hdesk == 0 {
+                    hdesk = OpenInputDesktop(0, 0, DESKTOP_SWITCH_AND_IO);
                 }
-                drop(st);
-                if prev != 0 && prev != hdesk {
-                    let _ = CloseDesktop(prev);
+                if hdesk == 0 {
+                    return false;
                 }
-                if changed {
-                    invalidate_display_layout_cache();
-                    tracing::info!("InputInjector rebound to active Windows desktop '{live_name}'");
+                let live_name = query_desktop_name(hdesk);
+                let need_switch = force_rebind
+                    || st.attached_hdesk == 0
+                    || (!live_name.is_empty() && live_name != st.attached_name);
+                if !need_switch {
+                    let _ = CloseDesktop(hdesk);
+                    return true;
                 }
-                true
-            } else {
-                let _ = CloseDesktop(hdesk);
-                false
+                if SetThreadDesktop(hdesk) != 0 {
+                    let prev = st.attached_hdesk;
+                    st.attached_hdesk = hdesk;
+                    let changed = !live_name.is_empty() && live_name != st.attached_name;
+                    if !live_name.is_empty() {
+                        st.attached_name = live_name.clone();
+                    }
+                    drop(st);
+                    if prev != 0 && prev != hdesk {
+                        let _ = CloseDesktop(prev);
+                    }
+                    if changed {
+                        invalidate_display_layout_cache();
+                        tracing::info!(
+                            "InputInjector rebound to active Windows desktop '{live_name}'"
+                        );
+                    }
+                    true
+                } else {
+                    let _ = CloseDesktop(hdesk);
+                    false
+                }
             }
-        }
+        })
     }
 
     fn send_inputs(inputs: &[INPUT], is_edge: bool) -> anyhow::Result<()> {

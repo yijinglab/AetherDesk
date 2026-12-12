@@ -625,6 +625,8 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     let title = format!("AetherDesk v{} - {short_label}", env!("CARGO_PKG_VERSION"));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let shutdown_net = shutdown_flag.clone();
+    let active_conn_for_exit: Arc<Mutex<Option<QuicConnection>>> = Arc::new(Mutex::new(None));
+    let active_conn_net = active_conn_for_exit.clone();
 
     let proxy_net = proxy.clone();
     let latest_net = latest_frame.clone();
@@ -875,6 +877,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                 }
             };
 
+            *active_conn_net.lock() = Some(session.conn.clone());
             let exit_state = run_viewer_streams(
                 session,
                 proxy_net.clone(),
@@ -906,6 +909,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                 },
             )
             .await;
+            *active_conn_net.lock() = None;
 
             cur_res = exit_state.resolution;
             cur_scale = exit_state.scale;
@@ -936,6 +940,9 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         },
     );
     shutdown_flag.store(true, Ordering::Relaxed);
+    if let Some(conn) = active_conn_for_exit.lock().take() {
+        conn.close(1u32.into(), b"viewer closed");
+    }
     net_handle.abort();
     res
 }
@@ -2943,12 +2950,15 @@ async fn run_viewer_streams(
     let rx_last_hud_fb = rx_last_hud_us.clone();
     let latest_fb = setup.latest_frame.clone();
     let udp_fp_hud = viewer_udp_fp.clone();
+    let last_ctrl_rx_at = Arc::new(Mutex::new(Instant::now()));
+    let last_ctrl_rx_fb = last_ctrl_rx_at.clone();
     let feedback_task = tokio::spawn(async move {
-        let _ = aether_net::write_control_msg(
+        let _ = aether_net::write_control_msg_bounded(
             &mut ctrl_tx,
             &ControlMessage::Ping {
                 sent_ts_us: epoch.elapsed().as_micros() as u64,
             },
+            Duration::from_millis(2500),
         )
         .await;
 
@@ -2960,6 +2970,7 @@ async fn run_viewer_streams(
         let mut p2p_announced = false;
         let mut relay_explained = false;
         let mut last_rx_mbps = 0.0f64;
+        let mut xdp_dead_loss_secs: u32 = 0;
 
         let emit_hud = |fps: u32, rx_mbps_cached: &mut f64| {
             let loss_pct = (loss_fb.load(Ordering::Relaxed) as f32) / 10.0;
@@ -2973,7 +2984,9 @@ async fn run_viewer_streams(
                 && !fp_is_direct
                 && udp_fp_hud.read().is_some()
             {
-                *udp_fp_hud.write() = None;
+                if let Some(old_fp) = udp_fp_hud.write().take() {
+                    old_fp.mark_closed();
+                }
             }
             let xdp_fp_ready = !aether_net::is_fast_direct_path(path.as_ref())
                 && matches!(fp_route, Some(UdpFastPathRoute::Relay { .. }));
@@ -3199,7 +3212,16 @@ async fn run_viewer_streams(
                         conn_hud.close(1u32.into(), b"viewer disconnected");
                         break;
                     }
-                    if aether_net::write_control_msg(&mut ctrl_tx, &out_msg).await.is_err() {
+                    if aether_net::write_control_msg_bounded(
+                        &mut ctrl_tx,
+                        &out_msg,
+                        Duration::from_millis(2500),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        tracing::warn!("viewer control write stalled/failed; closing connection for recovery");
+                        conn_hud.close(2u32.into(), b"ctrl_write_stalled");
                         break;
                     }
                 }
@@ -3227,7 +3249,16 @@ async fn run_viewer_streams(
                             queuing_delay_us: qd_us,
                             request_keyframe: req_kf,
                         };
-                        if aether_net::write_control_msg(&mut ctrl_tx, &fb).await.is_err() {
+                        if aether_net::write_control_msg_bounded(
+                            &mut ctrl_tx,
+                            &fb,
+                            Duration::from_millis(2500),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            tracing::warn!("viewer feedback control write stalled/failed; closing connection for recovery");
+                            conn_hud.close(2u32.into(), b"ctrl_write_stalled");
                             break;
                         }
                     }
@@ -3237,12 +3268,28 @@ async fn run_viewer_streams(
                 }
                 _ = ping_hud_interval.tick() => {
                     half_ticks = half_ticks.wrapping_add(1);
+                    if session_started.elapsed() >= Duration::from_secs(10)
+                        && last_ctrl_rx_fb.lock().elapsed() >= Duration::from_secs(10)
+                    {
+                        tracing::warn!(
+                            "viewer control channel silent for >=10s (no Pong/HostTelemetry); closing connection for auto-recovery"
+                        );
+                        conn_hud.close(2u32.into(), b"control_watchdog_timeout");
+                        break;
+                    }
                     let now_us = epoch.elapsed().as_micros() as u64;
-                    let _ = aether_net::write_control_msg(
+                    if aether_net::write_control_msg_bounded(
                         &mut ctrl_tx,
                         &ControlMessage::Ping { sent_ts_us: now_us },
+                        Duration::from_millis(2500),
                     )
-                    .await;
+                    .await
+                    .is_err()
+                    {
+                        tracing::warn!("viewer Ping write stalled/failed; closing connection for recovery");
+                        conn_hud.close(2u32.into(), b"ctrl_ping_stalled");
+                        break;
+                    }
 
                     let req_kf = pli_fb.swap(false, Ordering::Relaxed);
                     last_reliable_fb_at = Instant::now();
@@ -3252,7 +3299,16 @@ async fn run_viewer_streams(
                         queuing_delay_us: qdelay_fb.load(Ordering::Relaxed),
                         request_keyframe: req_kf,
                     };
-                    if aether_net::write_control_msg(&mut ctrl_tx, &fb).await.is_err() {
+                    if aether_net::write_control_msg_bounded(
+                        &mut ctrl_tx,
+                        &fb,
+                        Duration::from_millis(2500),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        tracing::warn!("viewer periodic ReceiverFeedback write stalled/failed; closing connection for recovery");
+                        conn_hud.close(2u32.into(), b"ctrl_fb_stalled");
                         break;
                     }
 
@@ -3307,6 +3363,34 @@ async fn run_viewer_streams(
 
                     if half_ticks % 2 == 0 {
                         last_fps = fps_fb.swap(0, Ordering::Relaxed);
+                        // Viewer-side XDP Severe-Loss Circuit Breaker: if L4-XDP stays at 0 FPS
+                        // with >=35% shard loss for >=2 consecutive seconds (tiny keepalives still
+                        // passing so 4s silence timer never trips), park local UDP relay for 25s
+                        // so mouse/input/feedback fail over to healthy QUIC in 0 ms and request IDR!
+                        let cur_loss_pm = loss_fb.load(Ordering::Relaxed);
+                        let on_xdp_relay = !aether_net::is_fast_direct_path(
+                            aether_net::active_path_stats(&conn_hud).as_ref(),
+                        ) && udp_fp_hud
+                            .read()
+                            .as_ref()
+                            .is_some_and(|fp| fp.is_relay_ready() && !fp.is_direct_active());
+                        if on_xdp_relay && last_fps == 0 && cur_loss_pm >= 350 {
+                            xdp_dead_loss_secs = xdp_dead_loss_secs.saturating_add(1);
+                            if xdp_dead_loss_secs >= 2 {
+                                xdp_dead_loss_secs = 0;
+                                if let Some(fp) = udp_fp_hud.read().as_ref() {
+                                    tracing::warn!(
+                                        "Viewer L4-XDP circuit breaker tripped (0 FPS, {:.1}% loss for >=2s); failing input/feedback over to QUIC for 25s",
+                                        f64::from(cur_loss_pm) / 10.0
+                                    );
+                                    fp.park_relay_for(Duration::from_secs(25));
+                                }
+                                pli_fb.store(true, Ordering::Relaxed);
+                                notify_fb.notify_one();
+                            }
+                        } else {
+                            xdp_dead_loss_secs = 0;
+                        }
                         emit_hud(last_fps, &mut last_rx_mbps);
                     }
                 }
@@ -3627,6 +3711,7 @@ async fn run_viewer_streams(
                         break;
                     }
                 };
+                *last_ctrl_rx_at.lock() = Instant::now();
                 match msg {
                     ControlMessage::Disconnect { reason } => {
                         exit_branch = format!("host_disconnect({reason})");
@@ -3784,7 +3869,9 @@ async fn run_viewer_streams(
                             if let Some(prev) = active_udp_fp_task.take() {
                                 prev.abort();
                             }
-                            *viewer_udp_fp.write() = None;
+                            if let Some(old_fp) = viewer_udp_fp.write().take() {
+                                old_fp.mark_closed();
+                            }
                             if let Ok(fp) =
                                 aether_net::udp_fastpath::UdpFastPath::bind_optional_relay(
                                     relay_addr_opt,
@@ -3953,7 +4040,9 @@ async fn run_viewer_streams(
     if let Some(prev) = active_udp_fp_task.take() {
         prev.abort();
     }
-    *viewer_udp_fp.write() = None;
+    if let Some(old_fp) = viewer_udp_fp.write().take() {
+        old_fp.mark_closed();
+    }
     drop(ctrl_fut);
     drop(upload_fut);
     clip_send_task.abort();
@@ -3970,14 +4059,20 @@ async fn run_viewer_streams(
     let _ = dgram_task.await;
     decode_queue.close();
     let audio_join = audio_handle.and_then(|arc_h| Arc::try_unwrap(arc_h).ok());
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = reasm_handle.join();
-        let _ = decode_handle.join();
-        if let Some(h) = audio_join {
-            h.stop_and_join();
-        }
-    })
+    let join_res = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || {
+            let _ = reasm_handle.join();
+            let _ = decode_handle.join();
+            if let Some(h) = audio_join {
+                h.stop_and_join();
+            }
+        }),
+    )
     .await;
+    if join_res.is_err() {
+        tracing::warn!("viewer stream worker join exceeded 3s; detaching stalled worker to avoid reconnect hang");
+    }
 
     let res_out = *resolution_state.lock();
     let scale_out = *scale_state.lock();

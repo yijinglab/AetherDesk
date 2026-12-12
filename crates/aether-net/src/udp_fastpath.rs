@@ -657,6 +657,8 @@ pub struct UdpFastPath {
     relay_ever_ready: AtomicBool,
     epoch: Instant,
     last_relay_rx_ms: AtomicU64,
+    relay_parked_until_ms: AtomicU64,
+    closed: AtomicBool,
     relay_rtt_us: AtomicU32,
     relay_ping_tick: AtomicU64,
     active_direct: RwLock<Option<Arc<DirectRoute>>>,
@@ -759,6 +761,8 @@ impl UdpFastPath {
             relay_ever_ready: AtomicBool::new(false),
             epoch: Instant::now(),
             last_relay_rx_ms: AtomicU64::new(0),
+            relay_parked_until_ms: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
             relay_rtt_us: AtomicU32::new(0),
             relay_ping_tick: AtomicU64::new(0),
             active_direct: RwLock::new(None),
@@ -823,13 +827,34 @@ impl UdpFastPath {
             .is_some_and(|r| now_ms.saturating_sub(r.last_rx_ms.load(Ordering::Relaxed)) < DIRECT_ROUTE_SILENCE_MS)
     }
 
+    /// Temporarily parks the XDP UDP relay route (e.g. when sustained >=35% UDP packet loss
+    /// prevents frame reassembly even though tiny keepalives still trickle through) so both
+    /// video and real-time input fail over cleanly to QUIC in 0 ms without waiting 4s for silence.
+    pub fn park_relay_for(&self, duration: Duration) {
+        let now_ms = self.epoch.elapsed().as_millis() as u64;
+        let until_ms = now_ms.saturating_add(duration.as_millis().min(u128::from(u64::MAX)) as u64);
+        self.relay_parked_until_ms.store(until_ms, Ordering::Release);
+    }
+
+    /// Permanently marks this `UdpFastPath` instance closed so any detached background punch loop
+    /// terminates cleanly on its next tick instead of leaking UDP probes after route promotion.
+    pub fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
     /// Returns `true` when the fallback XDP UDP relay has confirmed bidirectional reachability.
     #[inline]
     pub fn is_relay_ready(&self) -> bool {
-        if self.relay_addr.is_none() || !self.relay_ever_ready.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire)
+            || self.relay_addr.is_none()
+            || !self.relay_ever_ready.load(Ordering::Acquire)
+        {
             return false;
         }
         let now_ms = self.epoch.elapsed().as_millis() as u64;
+        if now_ms < self.relay_parked_until_ms.load(Ordering::Acquire) {
+            return false;
+        }
         let last_ms = self.last_relay_rx_ms.load(Ordering::Relaxed);
         now_ms.saturating_sub(last_ms) < RELAY_ROUTE_SILENCE_MS
     }
@@ -1004,6 +1029,9 @@ impl UdpFastPath {
     /// - Detects mid-session Direct P2P drop (`>= 1.6 s`) for 0-ms XDP Relay failback + re-punch.
     /// - Keeps standby XDP Relay `SESSION_MAP` warm (41 B every 400 ms = 0.8 Kbps) for hitless failover.
     pub fn send_punch(&self) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
         let now_ms = self.epoch.elapsed().as_millis() as u64;
         let mut direct_alive = false;
         let stale_direct = {
@@ -1626,8 +1654,11 @@ impl UdpFastPath {
                     }
                 }
 
-                // Wave 2 (after 30ms): Delta-Port Prediction Window for SequentialDelta / Unknown NAT
-                if wave_idx == 1 && !public_v4.is_empty() {
+                // Wave 2 (after 30ms): Delta-Port Prediction Window for SequentialDelta / Unknown NAT.
+                // Run ONLY on initial connect (`round <= 1`) so scheduled follow-up rounds never
+                // burst 64+ destination ports across the live XDP video socket and trip ISP/NAT
+                // UDP flood policers mid-session!
+                if wave_idx == 1 && round <= 1 && !public_v4.is_empty() {
                     let run_delta = matches!(
                         peer_nat,
                         NatMappingKind::SequentialDelta | NatMappingKind::Unknown
@@ -1656,7 +1687,10 @@ impl UdpFastPath {
                 }
 
                 // Wave 3 (after 75ms): Carrier PBA 512-Port Block Sweep + 48-Socket Birthday Pool!
-                if wave_idx == 2 && !public_v4.is_empty() {
+                // Run ONLY on initial connect (`round <= 1`) — repeating 48 ephemeral sockets +
+                // 256 port-scan probes at t=8s and t=33s exhausts home-router/CGNAT UDP session
+                // tables (~512-1024 entries) and trips 60s+ ISP UDP flood throttling (80% loss)!
+                if wave_idx == 2 && round <= 1 && !public_v4.is_empty() {
                     let hard_pair = matches!(my_nat, NatMappingKind::RandomSymmetric)
                         || matches!(peer_nat, NatMappingKind::RandomSymmetric)
                         || (matches!(my_nat, NatMappingKind::SequentialDelta)
@@ -2183,5 +2217,31 @@ mod tests {
 
         r_cone.abort();
         r_sym.abort();
+    }
+
+    #[tokio::test]
+    async fn test_udp_fastpath_park_relay_and_mark_closed() {
+        let secret = [0x44u8; 16];
+        let e2ee = generate_e2ee_key();
+        let relay = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3478);
+        let fp = UdpFastPath::bind(relay, 11, 22, secret, e2ee)
+            .await
+            .unwrap();
+        // Simulate confirmed relay reachability.
+        fp.relay_ever_ready.store(true, Ordering::Release);
+        fp.last_relay_rx_ms
+            .store(fp.epoch.elapsed().as_millis() as u64, Ordering::Release);
+        assert!(fp.is_relay_ready());
+        assert!(fp.is_ready());
+
+        // Severe-loss circuit breaker parks relay immediately in 0 ms without waiting 4s silence.
+        fp.park_relay_for(Duration::from_secs(20));
+        assert!(!fp.is_relay_ready());
+        assert!(!fp.is_ready());
+        assert!(fp.active_route_snapshot().is_none());
+
+        // Explicit close immediately terminates detached punch tasks.
+        fp.mark_closed();
+        assert!(!fp.send_punch());
     }
 }

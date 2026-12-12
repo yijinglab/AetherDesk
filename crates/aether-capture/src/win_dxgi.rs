@@ -81,6 +81,7 @@ struct GdiFallbackResources {
     last_dupl_probe_at: Instant,
     last_desktop_check_at: Instant,
     active_logged: bool,
+    consecutive_blt_failures: u32,
 }
 
 // `DxgiCapturer` is exclusively owned by a single capture thread (`bits_ptr` is never shared).
@@ -102,6 +103,7 @@ impl GdiFallbackResources {
             last_dupl_probe_at: now,
             last_desktop_check_at: now,
             active_logged: false,
+            consecutive_blt_failures: 0,
         }
     }
 
@@ -1390,11 +1392,27 @@ impl DxgiCapturer {
             }
         };
         if !blt_ok {
+            self.gdi_fallback.consecutive_blt_failures =
+                self.gdi_fallback.consecutive_blt_failures.saturating_add(1);
+            if self.gdi_fallback.consecutive_blt_failures >= 15 {
+                self.gdi_fallback.consecutive_blt_failures = 0;
+                self.gdi_fallback.release_gdi_surface();
+                self.gdi_fallback.last_digest = None;
+                self.gdi_fallback.last_desktop_check_at =
+                    now.checked_sub(GDI_DESKTOP_RECHECK_INTERVAL).unwrap_or(now);
+                self.gdi_fallback.last_dupl_probe_at =
+                    now.checked_sub(GDI_DXGI_RECOVERY_PROBE_INTERVAL).unwrap_or(now);
+                let _ = Self::rebind_thread_to_input_desktop();
+                tracing::warn!(
+                    "GDI BitBlt failed 15 consecutive frames (desktop switch or third-party remote app); resetting GDI surface & re-probing DXGI"
+                );
+            }
             return Ok(CaptureTick {
                 frame: None,
                 cursor,
             });
         }
+        self.gdi_fallback.consecutive_blt_failures = 0;
 
         let stride = (w as usize) * 4;
         let byte_len = stride * (h as usize);

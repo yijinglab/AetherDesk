@@ -366,6 +366,7 @@ pub async fn serve_authenticated_peer(
     let capture_wake = Arc::new(CaptureWakeSignal::new());
     let udp_fastpath: Arc<Mutex<Option<Arc<aether_net::udp_fastpath::UdpFastPath>>>> =
         Arc::new(Mutex::new(None));
+    let xdp_severe_loss_trip = Arc::new(AtomicBool::new(false));
     let allocated_udp_session: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
     let (input_frame_tx, input_frame_rx) =
         std::sync::mpsc::channel::<(SequencedInputFrame, bool)>();
@@ -390,8 +391,13 @@ pub async fn serve_authenticated_peer(
             reason: init_444_reason,
         };
         tokio::spawn(async move {
-            let mut guard = tx_444.lock().await;
-            let _ = aether_net::write_control_msg(&mut guard, &rep).await;
+            let _ = aether_net::write_control_msg_locked_bounded(
+                &tx_444,
+                &rep,
+                Duration::from_millis(1200),
+                Duration::from_millis(2500),
+            )
+            .await;
         });
     }
 
@@ -406,6 +412,7 @@ pub async fn serve_authenticated_peer(
         let conn_fp = conn.clone();
         let ctrl_tx_fp = ctrl_tx.clone();
         let fp_slot = udp_fastpath.clone();
+        let xdp_loss_trip_fp = xdp_severe_loss_trip.clone();
         let alloc_slot = allocated_udp_session.clone();
         let fp_input_tx = input_frame_tx.clone();
         let fp_fb_tx = fb_dgram_tx.clone();
@@ -421,7 +428,9 @@ pub async fn serve_authenticated_peer(
             while !stop_fp_task.load(Ordering::Relaxed) && conn_fp.close_reason().is_none() {
                 if aether_net::is_fast_direct_path(aether_net::active_path_stats(&conn_fp).as_ref())
                 {
-                    *fp_slot.lock() = None;
+                    if let Some(old_fp) = fp_slot.lock().take() {
+                        old_fp.mark_closed();
+                    }
                     let prev_alloc = alloc_slot.lock().take();
                     if let Some((base, sid)) = prev_alloc {
                         let _ = aether_net::udp_fastpath::delete_udp_relay_session(
@@ -538,11 +547,29 @@ pub async fn serve_authenticated_peer(
                     relay_secret,
                     e2ee_key,
                 };
-                {
-                    let mut g = ctrl_tx_fp.lock().await;
-                    if aether_net::write_control_msg(&mut g, &offer).await.is_err() {
+                let offer_res = aether_net::write_control_msg_locked_bounded(
+                    &ctrl_tx_fp,
+                    &offer,
+                    Duration::from_millis(1200),
+                    Duration::from_millis(2500),
+                )
+                .await;
+                if offer_res.is_err() {
+                    fp.mark_closed();
+                    let prev_alloc = alloc_slot.lock().take();
+                    if let Some((base, sid)) = prev_alloc {
+                        let _ = aether_net::udp_fastpath::delete_udp_relay_session(
+                            &base,
+                            sid,
+                            ctrl_token.as_deref(),
+                        )
+                        .await;
+                    }
+                    if conn_fp.close_reason().is_some() || stop_fp_task.load(Ordering::Relaxed) {
                         break;
                     }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
                 }
                 if let Some(addr) = relay_udp_opt {
                     tracing::info!(
@@ -602,8 +629,13 @@ pub async fn serve_authenticated_peer(
                         let msg = fp_gather
                             .gather_p2p_candidates(&ips_gather, 1, false)
                             .await;
-                        let mut g = tx_gather.lock().await;
-                        let _ = aether_net::write_control_msg(&mut g, &msg).await;
+                        let _ = aether_net::write_control_msg_locked_bounded(
+                            &tx_gather,
+                            &msg,
+                            Duration::from_millis(1200),
+                            Duration::from_millis(2500),
+                        )
+                        .await;
                     });
                 }
 
@@ -622,6 +654,7 @@ pub async fn serve_authenticated_peer(
                 punch_tick.tick().await;
 
                 let mut need_rebind = false;
+                let mut severe_loss_cooldown = false;
                 while !stop_fp_task.load(Ordering::Relaxed) && conn_fp.close_reason().is_none() {
                     punch_tick.tick().await;
                     if aether_net::is_fast_direct_path(
@@ -633,17 +666,25 @@ pub async fn serve_authenticated_peer(
                         );
                         break;
                     }
+                    if xdp_loss_trip_fp.swap(false, Ordering::AcqRel) && !fp.is_direct_active() {
+                        tracing::warn!(
+                            "L4-XDP circuit breaker tripped (>=35% sustained loss); parking on QUIC for 25s before re-probing fresh UDP port"
+                        );
+                        fp.park_relay_for(Duration::from_secs(25));
+                        need_rebind = true;
+                        severe_loss_cooldown = true;
+                        break;
+                    }
                     let _ = fp.send_punch();
 
                     if p2p_punch_enabled {
-                        let next_retry_wait = match punch_round {
-                            1 => Duration::from_secs(8),
-                            2 => Duration::from_secs(25),
-                            _ => Duration::from_secs(60),
-                        };
+                        // Limit scheduled background retries while L4-XDP is already live to ONE
+                        // lightweight exact-candidate retry at +15s (`punch_round < 2`, no Wave 2/3
+                        // port sweeps) so repeated NAT port scans at 00:08/00:33 never trigger ISP
+                        // UDP flood throttling on the live video socket!
                         let scheduled_retry = !fp.is_direct_active()
-                            && punch_round < 4
-                            && last_repunch_at.elapsed() >= next_retry_wait;
+                            && punch_round < 2
+                            && last_repunch_at.elapsed() >= Duration::from_secs(15);
                         if fp.take_repunch_needed() || scheduled_retry {
                             punch_round = punch_round.saturating_add(1);
                             last_repunch_at = Instant::now();
@@ -655,8 +696,13 @@ pub async fn serve_authenticated_peer(
                                 let msg = fp_gather
                                     .gather_p2p_candidates(&ips_gather, r, false)
                                     .await;
-                                let mut g = tx_gather.lock().await;
-                                let _ = aether_net::write_control_msg(&mut g, &msg).await;
+                                let _ = aether_net::write_control_msg_locked_bounded(
+                                    &tx_gather,
+                                    &msg,
+                                    Duration::from_millis(1200),
+                                    Duration::from_millis(2500),
+                                )
+                                .await;
                             });
                         }
                     }
@@ -705,6 +751,7 @@ pub async fn serve_authenticated_peer(
                 }
 
                 rx_task.abort();
+                fp.mark_closed();
                 *fp_slot.lock() = None;
                 let prev_alloc = alloc_slot.lock().take();
                 if let Some((base, sid)) = prev_alloc {
@@ -715,7 +762,17 @@ pub async fn serve_authenticated_peer(
                     )
                     .await;
                 }
-                if need_rebind {
+                if severe_loss_cooldown {
+                    // Cool down 25s on healthy QUIC so any ISP/CGNAT/router UDP flood policer
+                    // decays cleanly before probing a brand-new ephemeral UDP port + XDP session.
+                    let cooldown_until = Instant::now() + Duration::from_secs(25);
+                    while Instant::now() < cooldown_until
+                        && !stop_fp_task.load(Ordering::Relaxed)
+                        && conn_fp.close_reason().is_none()
+                    {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                } else if need_rebind {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
@@ -767,15 +824,27 @@ pub async fn serve_authenticated_peer(
                     // cleanly rather than calling `prev.abort()` (which drops `SendStream` and sends a truncated `FIN`).
                     let _ = active_transfer.take();
                     let msg = ControlMessage::ClipboardText { text };
-                    let mut guard = ctrl_tx_clip.lock().await;
-                    if aether_net::write_control_msg(&mut guard, &msg).await.is_err() {
+                    if aether_net::write_control_msg_locked_bounded(
+                        &ctrl_tx_clip,
+                        &msg,
+                        Duration::from_millis(1200),
+                        Duration::from_millis(2500),
+                    )
+                    .await
+                    .is_err()
+                    {
                         break;
                     }
                 }
                 ClipboardItem::OversizedNotice(text) => {
                     let msg = ControlMessage::HostNotice { text };
-                    let mut guard = ctrl_tx_clip.lock().await;
-                    let _ = aether_net::write_control_msg(&mut guard, &msg).await;
+                    let _ = aether_net::write_control_msg_locked_bounded(
+                        &ctrl_tx_clip,
+                        &msg,
+                        Duration::from_millis(1200),
+                        Duration::from_millis(2500),
+                    )
+                    .await;
                 }
                 ClipboardItem::ImagePng {
                     width,
@@ -835,8 +904,13 @@ pub async fn serve_authenticated_peer(
                                                 "正在同步远端剪贴板文件 ({mb:.1} MB)..."
                                             ),
                                         };
-                                        let mut g = tx_ref.lock().await;
-                                        let _ = aether_net::write_control_msg(&mut g, &notice).await;
+                                        let _ = aether_net::write_control_msg_locked_bounded(
+                                            &tx_ref,
+                                            &notice,
+                                            Duration::from_millis(1200),
+                                            Duration::from_millis(2500),
+                                        )
+                                        .await;
                                     });
                                 }
                             },
@@ -864,6 +938,7 @@ pub async fn serve_authenticated_peer(
     let sent_times_ctrl = frame_sent_times.clone();
     let conn_ctrl = conn.clone();
     let udp_fp_ctrl = udp_fastpath.clone();
+    let xdp_loss_trip_ctrl = xdp_severe_loss_trip.clone();
     let last_idr_seq_ctrl = last_idr_sent_seq.clone();
     let last_idr_us_ctrl = last_idr_sent_us.clone();
     // Set by the encoder when the send path is genuinely congested/saturated so `ctrl_task`
@@ -905,6 +980,8 @@ pub async fn serve_authenticated_peer(
         let mut last_abr_sample_at: Option<Instant> = None;
         let mut highest_processed_fb_seq: u32 = 0;
         let mut fb_dgram_open = true;
+        let mut xdp_severe_loss_since: Option<Instant> = None;
+        let mut xdp_severe_loss_samples: u32 = 0;
         while !stop_ctrl.load(Ordering::Relaxed) {
             let msg = tokio::select! {
                 maybe_res = ctrl_msg_rx.recv() => {
@@ -1028,6 +1105,28 @@ pub async fn serve_authenticated_peer(
                         measured_rtt_us
                     };
                     let active_tier = NetworkTier::classify(is_direct, mode_label, xdp_active);
+                    // XDP Severe-Loss Circuit Breaker: if raw 3478/udp XDP suffers sustained
+                    // >=35% packet loss for >=2.0s (>=3 feedback samples — exceeding max 35% FEC
+                    // so multi-shard frames cannot complete while tiny keepalives keep `is_ready`
+                    // true), immediately park XDP onto healthy QUIC and force a recovery IDR.
+                    if active_tier == NetworkTier::Tier4XdpRelay && loss_rate_permille >= 350 {
+                        let since = *xdp_severe_loss_since.get_or_insert_with(Instant::now);
+                        xdp_severe_loss_samples = xdp_severe_loss_samples.saturating_add(1);
+                        if xdp_severe_loss_samples >= 3
+                            && since.elapsed() >= Duration::from_secs(2)
+                        {
+                            xdp_severe_loss_since = None;
+                            xdp_severe_loss_samples = 0;
+                            if let Some(fp) = udp_fp_ctrl.lock().as_ref() {
+                                fp.park_relay_for(Duration::from_secs(25));
+                            }
+                            xdp_loss_trip_ctrl.store(true, Ordering::Release);
+                            cfg_ctrl.lock().force_keyframe = true;
+                        }
+                    } else if !xdp_active || loss_rate_permille < 250 {
+                        xdp_severe_loss_since = None;
+                        xdp_severe_loss_samples = 0;
+                    }
                     let tier_changed = active_tier != prev_tier;
                     if active_tier.rank() > prev_tier.rank() {
                         tracing::info!(
@@ -1196,8 +1295,13 @@ pub async fn serve_authenticated_peer(
                     };
                     let tx_ref = ctrl_tx_pong.clone();
                     tokio::spawn(async move {
-                        let mut guard = tx_ref.lock().await;
-                        let _ = aether_net::write_control_msg(&mut guard, &pong).await;
+                        let _ = aether_net::write_control_msg_locked_bounded(
+                            &tx_ref,
+                            &pong,
+                            Duration::from_millis(1200),
+                            Duration::from_millis(2500),
+                        )
+                        .await;
                     });
                 }
                 ControlMessage::ConfigureCodec { hevc } => {
@@ -1267,24 +1371,27 @@ pub async fn serve_authenticated_peer(
                         let tx_ref = ctrl_tx_pong.clone();
                         let notify_cap = (granted_caps & CAP_YUV444_NEGOTIATION) != 0;
                         tokio::spawn(async move {
-                            let mut guard = tx_ref.lock().await;
                             if notify_cap {
-                                let _ = aether_net::write_control_msg(
-                                    &mut guard,
+                                let _ = aether_net::write_control_msg_locked_bounded(
+                                    &tx_ref,
                                     &ControlMessage::ReportYuv444Support {
                                         supported: false,
                                         reason: why.clone(),
                                     },
+                                    Duration::from_millis(1200),
+                                    Duration::from_millis(2500),
                                 )
                                 .await;
                             }
-                            let _ = aether_net::write_control_msg(
-                                &mut guard,
+                            let _ = aether_net::write_control_msg_locked_bounded(
+                                &tx_ref,
                                 &ControlMessage::HostNotice {
                                     text: format!(
                                         "告警: 无法开启 4:4:4 原画（{why}），已保持硬件加速"
                                     ),
                                 },
+                                Duration::from_millis(1200),
+                                Duration::from_millis(2500),
                             )
                             .await;
                         });
@@ -1422,10 +1529,11 @@ pub async fn serve_authenticated_peer(
                     };
                     let tx_ref = ctrl_tx_pong.clone();
                     tokio::spawn(async move {
-                        let mut guard = tx_ref.lock().await;
-                        let _ = aether_net::write_control_msg(
-                            &mut guard,
+                        let _ = aether_net::write_control_msg_locked_bounded(
+                            &tx_ref,
                             &ControlMessage::HostNotice { text: notice_txt },
+                            Duration::from_millis(1200),
+                            Duration::from_millis(2500),
                         )
                         .await;
                     });
@@ -1456,11 +1564,13 @@ pub async fn serve_authenticated_peer(
                                 tokio::spawn(async move {
                                     let reply =
                                         fp.gather_p2p_candidates(&ips, round, true).await;
-                                    {
-                                        let mut guard = tx_ref.lock().await;
-                                        let _ = aether_net::write_control_msg(&mut guard, &reply)
-                                            .await;
-                                    }
+                                    let _ = aether_net::write_control_msg_locked_bounded(
+                                        &tx_ref,
+                                        &reply,
+                                        Duration::from_millis(1200),
+                                        Duration::from_millis(2500),
+                                    )
+                                    .await;
                                     tokio::time::sleep(Duration::from_millis(10)).await;
                                     fp.spawn_synchronized_punch(peer_msg);
                                 });
@@ -1660,8 +1770,13 @@ pub async fn serve_authenticated_peer(
                     let tx_ref = ctrl_tx_input_notice.clone();
                     rt_input.spawn(async move {
                         let notice_msg = ControlMessage::HostNotice { text: msg };
-                        let mut guard = tx_ref.lock().await;
-                        let _ = aether_net::write_control_msg(&mut guard, &notice_msg).await;
+                        let _ = aether_net::write_control_msg_locked_bounded(
+                            &tx_ref,
+                            &notice_msg,
+                            Duration::from_millis(1200),
+                            Duration::from_millis(2500),
+                        )
+                        .await;
                     });
                 }
             }
@@ -2035,8 +2150,15 @@ pub async fn serve_authenticated_peer(
     let ctrl_tx_cursor_writer = ctrl_tx.clone();
     let cursor_ctrl_task = tokio::spawn(async move {
         while let Some(msg) = cursor_ctrl_rx.recv().await {
-            let mut guard = ctrl_tx_cursor_writer.lock().await;
-            if aether_net::write_control_msg(&mut guard, &msg).await.is_err() {
+            if aether_net::write_control_msg_locked_bounded(
+                &ctrl_tx_cursor_writer,
+                &msg,
+                Duration::from_millis(1200),
+                Duration::from_millis(2500),
+            )
+            .await
+            .is_err()
+            {
                 break;
             }
         }
@@ -3087,12 +3209,14 @@ pub async fn serve_authenticated_peer(
                     let tx = ctrl_tx_fallback.clone();
                     let inflight = telemetry_inflight.clone();
                     rt_enc.spawn(async move {
-                        let _ = tokio::time::timeout(Duration::from_millis(600), async {
-                            if let Ok(mut guard) = tx.try_lock() {
-                                let _ = aether_net::write_control_msg(&mut guard, &msg).await;
-                            }
-                        })
-                        .await;
+                        if let Ok(mut guard) = tx.try_lock() {
+                            let _ = aether_net::write_control_msg_bounded(
+                                &mut guard,
+                                &msg,
+                                Duration::from_millis(2500),
+                            )
+                            .await;
+                        }
                         inflight.store(false, Ordering::Release);
                     });
                 }
@@ -3796,8 +3920,13 @@ pub async fn serve_authenticated_peer(
                                     reason: reason_444,
                                 };
                                 rt_enc.spawn(async move {
-                                    let mut guard = tx.lock().await;
-                                    let _ = aether_net::write_control_msg(&mut guard, &rep).await;
+                                    let _ = aether_net::write_control_msg_locked_bounded(
+                                        &tx,
+                                        &rep,
+                                        Duration::from_millis(1200),
+                                        Duration::from_millis(2500),
+                                    )
+                                    .await;
                                 });
                             }
                         }
@@ -3839,24 +3968,27 @@ pub async fn serve_authenticated_peer(
                         let tx = ctrl_tx_fallback.clone();
                         let notify_cap = (granted_caps & CAP_YUV444_NEGOTIATION) != 0;
                         rt_enc.spawn(async move {
-                            let mut guard = tx.lock().await;
                             if notify_cap {
-                                let _ = aether_net::write_control_msg(
-                                    &mut guard,
+                                let _ = aether_net::write_control_msg_locked_bounded(
+                                    &tx,
                                     &ControlMessage::ReportYuv444Support {
                                         supported: false,
                                         reason: reject_reason.clone(),
                                     },
+                                    Duration::from_millis(1200),
+                                    Duration::from_millis(2500),
                                 )
                                 .await;
                             }
-                            let _ = aether_net::write_control_msg(
-                                &mut guard,
+                            let _ = aether_net::write_control_msg_locked_bounded(
+                                &tx,
                                 &ControlMessage::HostNotice {
                                     text: format!(
                                         "告警: 无法开启 4:4:4 原画（{reject_reason}），已保持硬件加速"
                                     ),
                                 },
+                                Duration::from_millis(1200),
+                                Duration::from_millis(2500),
                             )
                             .await;
                         });
@@ -3937,8 +4069,13 @@ pub async fn serve_authenticated_peer(
                                 };
                                 let tx = ctrl_tx_fallback.clone();
                                 rt_enc.spawn(async move {
-                                    let mut guard = tx.lock().await;
-                                    let _ = aether_net::write_control_msg(&mut guard, &rep).await;
+                                    let _ = aether_net::write_control_msg_locked_bounded(
+                                        &tx,
+                                        &rep,
+                                        Duration::from_millis(1200),
+                                        Duration::from_millis(2500),
+                                    )
+                                    .await;
                                 });
                             }
                         }
@@ -4049,17 +4186,34 @@ pub async fn serve_authenticated_peer(
         None
     };
 
-    if let Ok(Err(err)) = done_rx.await {
-        tracing::error!("encoder pipeline error: {err:#}");
-        if !updating_restart.load(Ordering::Relaxed) {
-            unexpected_transport_drop.store(true, Ordering::Relaxed);
+    // Wait for either `enc_handle` exit (`done_rx`), QUIC peer close (`conn.closed()`), or
+    // external `stop_flag` preemption — guaranteeing a momentarily stalled capture/encoder thread
+    // can NEVER hang session teardown or prevent `conn.close()` from executing promptly.
+    let mut stop_poll = tokio::time::interval(Duration::from_millis(50));
+    stop_poll.tick().await;
+    tokio::select! {
+        res = done_rx => {
+            if let Ok(Err(err)) = res {
+                tracing::error!("encoder pipeline error: {err:#}");
+                if !updating_restart.load(Ordering::Relaxed) {
+                    unexpected_transport_drop.store(true, Ordering::Relaxed);
+                }
+            }
         }
+        _ = conn.closed() => {}
+        _ = async {
+            while !stop_flag.load(Ordering::Relaxed) {
+                stop_poll.tick().await;
+            }
+        } => {}
     }
 
     stop_flag.store(true, Ordering::Relaxed);
     udp_fp_negotiator.0.store(true, Ordering::Relaxed);
     udp_fp_negotiator.1.abort();
-    *udp_fastpath.lock() = None;
+    if let Some(old_fp) = udp_fastpath.lock().take() {
+        old_fp.mark_closed();
+    }
     let remaining_udp_alloc = allocated_udp_session.lock().take();
     if let Some((base_url, sid)) = remaining_udp_alloc {
         let ctrl_tok = crate::load_saved_relay_control_token();
@@ -4106,17 +4260,25 @@ pub async fn serve_authenticated_peer(
         tokio::time::sleep(Duration::from_millis(if is_update_restart { 45 } else { 20 })).await;
     }
     conn.close(1u32.into(), disconnect_reason.as_bytes());
-    // Wait until DXGI capture, hardware encoder, video pacer, input, and audio threads exit cleanly.
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = cap_handle.join();
-        let _ = enc_handle.join();
-        let _ = pacer_handle.join();
-        let _ = input_handle.join();
-        if let Some(h) = audio_handle {
-            let _ = h.join();
-        }
-    })
+    // Wait up to 3s (strictly under `main.rs`'s 4s handoff timeout) for DXGI capture, hardware
+    // encoder, video pacer, input, and audio threads to exit cleanly so a stalled GPU driver call
+    // can NEVER wedge `prev.finished` and block/overlap reconnects forever.
+    let join_res = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || {
+            let _ = cap_handle.join();
+            let _ = enc_handle.join();
+            let _ = pacer_handle.join();
+            let _ = input_handle.join();
+            if let Some(h) = audio_handle {
+                let _ = h.join();
+            }
+        }),
+    )
     .await;
+    if join_res.is_err() {
+        tracing::warn!("host session worker thread join exceeded 3s; detaching stalled worker to avoid reconnect deadlock");
+    }
     let clean_user_disconnect =
         !is_update_restart && !unexpected_transport_drop.load(Ordering::Relaxed);
     Ok(clean_user_disconnect)

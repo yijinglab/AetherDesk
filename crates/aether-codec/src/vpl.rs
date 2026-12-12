@@ -1351,9 +1351,13 @@ impl VplEncoder {
                 return Ok(None);
             }
 
+            let sync_deadline = Instant::now() + Duration::from_millis(1500);
             loop {
                 let sync_sts = (self.lib.MFXVideoCORE_SyncOperation)(self.session, syncp, 50);
                 if sync_sts == MFX_WRN_IN_EXECUTION {
+                    if Instant::now() >= sync_deadline {
+                        return Err(MFX_ERR_DEVICE_FAILED);
+                    }
                     continue;
                 }
                 if sync_sts < MFX_ERR_NONE {
@@ -1402,7 +1406,10 @@ impl VplEncoder {
 
         if can_direct_zero_copy {
             let direct_mid = self.alloc_state.set_external_direct(nv12_tex.clone());
-            let direct_res = unsafe { self.submit_with_mid(direct_mid, tag_idr) };
+            let direct_res = {
+                let _lock = D3d11MtGuard::acquire(self.multithread.as_ref());
+                unsafe { self.submit_with_mid(direct_mid, tag_idr) }
+            };
             self.alloc_state.clear_external_direct();
             match direct_res {
                 Ok(pkt) => {
@@ -1926,10 +1933,15 @@ impl VplDecoder {
                             }
                         }
                         if !syncp.is_null() && !out_surf.is_null() {
+                            let sync_deadline = Instant::now() + Duration::from_millis(1500);
                             loop {
                                 let s_sts =
                                     (self.lib.MFXVideoCORE_SyncOperation)(self.session, syncp, 35);
                                 if s_sts == MFX_WRN_IN_EXECUTION {
+                                    if Instant::now() >= sync_deadline {
+                                        self.stream_buf.clear();
+                                        return Err("VplDecoder SyncOperation timed out (1500ms)".into());
+                                    }
                                     continue;
                                 }
                                 if s_sts < MFX_ERR_NONE {
@@ -2020,6 +2032,7 @@ impl VplDecoder {
                     match f_sts {
                         MFX_ERR_NONE | MFX_WRN_VIDEO_PARAM_CHANGED => {
                             if !syncp.is_null() && !out_surf.is_null() {
+                                let sync_deadline = Instant::now() + Duration::from_millis(1500);
                                 loop {
                                     let s_sts = (self.lib.MFXVideoCORE_SyncOperation)(
                                         self.session,
@@ -2027,6 +2040,12 @@ impl VplDecoder {
                                         35,
                                     );
                                     if s_sts == MFX_WRN_IN_EXECUTION {
+                                        if Instant::now() >= sync_deadline {
+                                            return Err(
+                                                "VplDecoder DPB flush SyncOperation timed out (1500ms)"
+                                                    .into(),
+                                            );
+                                        }
                                         continue;
                                     }
                                     if s_sts >= MFX_ERR_NONE {

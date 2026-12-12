@@ -1582,6 +1582,11 @@ fn run_headless_service_host() -> anyhow::Result<()> {
                                 }
                                 g.updated_at_unix_ms = now_unix_ms();
                                 write_json_atomic(&service_status_path(), &*g);
+                            } else if !clean_disconnect
+                                && hs_done.load(Ordering::Acquire) == 0
+                                && { active_done.lock().is_none() }
+                            {
+                                node_done.refresh_transport_after_session().await;
                             }
                         });
                     }
@@ -2858,6 +2863,11 @@ fn main() -> anyhow::Result<()> {
                                                 }
                                             }
                                         });
+                                    } else if !clean_disconnect
+                                        && hs_done.load(Ordering::Acquire) == 0
+                                        && { sess_holder_done.lock().is_none() }
+                                    {
+                                        node_done.refresh_transport_after_session().await;
                                     }
                                 });
                             }
