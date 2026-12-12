@@ -71,7 +71,13 @@ pub fn list_niri_displays() -> Vec<DisplayEntry> {
         return Vec::new();
     };
     let mut items: Vec<NiriOutput> = map.into_values().collect();
-    items.sort_by(|a, b| a.name.cmp(&b.name));
+    // Keep physical/primary outputs ahead of dynamically created `AetherVDD-*` virtual outputs so
+    // Screen 1 always stays at index 0 when adding or deleting the second virtual screen.
+    items.sort_by(|a, b| {
+        let av = a.name.starts_with("AetherVDD");
+        let bv = b.name.starts_with("AetherVDD");
+        av.cmp(&bv).then_with(|| a.name.cmp(&b.name))
+    });
     items
         .into_iter()
         .enumerate()
@@ -123,16 +129,31 @@ pub fn list_niri_displays() -> Vec<DisplayEntry> {
 }
 
 pub fn create_virtual_output(mode: VddResolution) -> Result<VddDisplayInfo, VddError> {
+    create_virtual_output_excluding(mode, &[])
+}
+
+pub fn create_virtual_output_excluding(
+    mode: VddResolution,
+    existing_names: &[String],
+) -> Result<VddDisplayInfo, VddError> {
     if !supports_virtual_output() {
         return Err(VddError::UnsupportedPlatform);
     }
+    let out_name = (1u32..=8)
+        .map(|n| format!("AetherVDD-{n}"))
+        .find(|cand| {
+            !existing_names
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(cand))
+        })
+        .unwrap_or_else(|| NIRI_VIRTUAL_OUTPUT_NAME.to_string());
     let status = Command::new("niri")
         .args([
             "msg",
             "action",
             "create-virtual-output",
             "--name",
-            NIRI_VIRTUAL_OUTPUT_NAME,
+            &out_name,
             "--width",
             &mode.width.to_string(),
             "--height",
@@ -149,7 +170,7 @@ pub fn create_virtual_output(mode: VddResolution) -> Result<VddDisplayInfo, VddE
     }
     std::thread::sleep(std::time::Duration::from_millis(180));
     Ok(VddDisplayInfo {
-        device_name: NIRI_VIRTUAL_OUTPUT_NAME.to_string(),
+        device_name: out_name,
         device_string: "Niri Virtual Display".to_string(),
         width: mode.width,
         height: mode.height,

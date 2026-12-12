@@ -1282,6 +1282,7 @@ pub enum ViewportAction {
     CycleMonitor,
     SelectMonitor(u8),
     ToggleVirtualDisplay,
+    RemoveVirtualDisplay,
     SetVddResolution {
         width: u32,
         height: u32,
@@ -3430,6 +3431,17 @@ impl ViewportApp {
                 self.refresh_cursor_over_ui(event_loop);
                 if let Some(tx) = &self.action_tx {
                     let _ = tx.send(ViewportAction::ToggleVirtualDisplay);
+                }
+            }
+            C::RemoveVdd => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                self.refresh_cursor_over_ui(event_loop);
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::RemoveVirtualDisplay);
                 }
             }
             C::SetVddRes(width, height) => {

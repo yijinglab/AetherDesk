@@ -129,6 +129,7 @@ pub enum OverlayClick {
     TogglePopover(OverlayPopover),
     SelectMonitor(u8),
     ToggleVdd,
+    RemoveVdd,
     SetVddRes(u32, u32),
     SetVddDpi(u16),
     /// `0` = OfficeSharp, `1` = FluidMotion (weak-net bitrate-only), `2` = YUV 4:4:4 lossless chroma
@@ -2134,7 +2135,7 @@ fn rasterize_scene(
             let (tw, th) = measure_text(te, &lbl, f_sm, weight, false);
             let pad_l = sc(9, s) + if is_cur { dot_slot } else { 0 };
             let pad_r = if show_close_x { sc(4, s) } else { sc(10, s) };
-            let close_w = if show_close_x { sc(18, s) } else { 0 };
+            let close_w = if show_close_x { sc(22, s) } else { 0 };
             let tab_w = pad_l + tw + pad_r + close_w;
             let next_track_w = seg_pad * 2
                 + track_inner_w
@@ -2233,15 +2234,31 @@ fn rasterize_scene(
                     false,
                     tab_fg,
                 );
+                let select_w = tab_w.saturating_sub(close_w);
                 state.hits.push(HitTarget {
                     x: tx,
                     y: btn_y,
-                    w: tab_w,
+                    w: select_w,
                     h: btn_h,
                     action: OverlayClick::SelectMonitor(idx),
                 });
                 if show_close_x {
-                    let cx_box = tx + tab_w.saturating_sub(close_w);
+                    let cx_box = tx + select_w;
+                    let close_hov = rect_hovered(hover, cx_box, seg_inner_y, close_w, seg_inner_h);
+                    if close_hov {
+                        let pad_y = sc(3, s);
+                        blend_rounded_rect(
+                            buf,
+                            w,
+                            h,
+                            cx_box,
+                            seg_inner_y + pad_y,
+                            close_w.saturating_sub(sc(2, s)),
+                            seg_inner_h.saturating_sub(pad_y * 2),
+                            sc(5, s),
+                            [254, 226, 226, 235],
+                        );
+                    }
                     draw_icon_close_x(
                         buf,
                         w,
@@ -2249,14 +2266,18 @@ fn rasterize_scene(
                         cx_box as f32 + close_w as f32 * 0.45,
                         seg_inner_y as f32 + seg_inner_h as f32 * 0.5,
                         s,
-                        TEXT_MUTED,
+                        if close_hov {
+                            [220, 38, 38, 255]
+                        } else {
+                            TEXT_MUTED
+                        },
                     );
                     state.hits.push(HitTarget {
                         x: cx_box,
                         y: btn_y,
                         w: close_w,
                         h: btn_h,
-                        action: OverlayClick::ToggleVdd,
+                        action: OverlayClick::RemoveVdd,
                     });
                 }
                 tx += tab_w + seg_gap;
@@ -3315,7 +3336,7 @@ fn draw_control_popover(
         0
     };
     let vdd_sub_extra = if state.vdd_enabled {
-        sc(8, s) + rh + sc(6, s) + rh + sc(8, s) + sc(6, s)
+        sc(8, s) + rh + sc(6, s) + rh + sc(6, s) + rh + sc(8, s) + sc(6, s)
     } else {
         0
     };
@@ -3658,7 +3679,7 @@ fn draw_control_popover(
     );
     cy += seg_h + sc(10, s);
 
-    // 2. Encoding Resolution Cap — right-aligned `<kbd>Ctrl+Alt+R</kbd>` + single-row 6-way Segmented Control
+    // 2. Encoding Stream Resolution — right-aligned `<kbd>Ctrl+Alt+R</kbd>` + single-row 6-way Segmented Control
     draw_section_header_with_kbd(
         buf,
         te,
@@ -3669,7 +3690,7 @@ fn draw_control_popover(
         cy,
         inner_w,
         sec_h,
-        "编码分辨率上限",
+        "编码分辨率",
         &["Ctrl+Alt+R"],
         f_sm,
         f_kbd,
@@ -3912,7 +3933,7 @@ fn draw_control_popover(
     cy += toggle_h + sc(3, s);
 
     if state.vdd_enabled {
-        let sub_h = sc(8, s) + rh + sc(6, s) + rh + sc(8, s);
+        let sub_h = sc(8, s) + rh + sc(6, s) + rh + sc(6, s) + rh + sc(8, s);
         let sub_rad = sc(10, s);
         blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, sub_h, sub_rad, [248, 250, 252, 200]);
         stroke_rounded_rect(buf, w, h, px + pad, cy, inner_w, sub_h, sub_rad, HAIRLINE_SUBTLE);
@@ -4035,6 +4056,27 @@ fn draw_control_popover(
             f_sm,
             &vdd_dpi_items,
             hover,
+        );
+        sy += rh + sc(6, s);
+        draw_ghost_chip(
+            buf,
+            te,
+            &mut state.hits,
+            w,
+            h,
+            s,
+            px + pad + sub_pad,
+            sy,
+            sub_inner,
+            rh,
+            "删除虚拟第二屏（保留第一屏）",
+            None,
+            f_sm,
+            f_kbd,
+            false,
+            true,
+            hover,
+            OverlayClick::RemoveVdd,
         );
         cy += sub_h + sc(6, s);
     }
@@ -5387,6 +5429,7 @@ mod tests {
             find_target_center(&st, |a| matches!(a, OverlayClick::SetFpsCap(60))),
             find_target_center(&st, |a| matches!(a, OverlayClick::ToggleFullscreen)),
             find_target_center(&st, |a| matches!(a, OverlayClick::ToggleVdd)),
+            find_target_center(&st, |a| matches!(a, OverlayClick::RemoveVdd)),
             find_target_center(&st, |a| matches!(a, OverlayClick::SetVddRes(3840, 2160))),
             find_target_center(&st, |a| matches!(a, OverlayClick::SetVddDpi(200))),
             find_target_center(&st, |a| matches!(a, OverlayClick::ToggleRelativeMouse)),

@@ -280,6 +280,66 @@ pub fn is_display_cloned_with_other(device_name: &str, displays: &[DisplayEntry]
         .any(|other| display_origin(&other.device_name) == Some(my_origin))
 }
 
+/// Snapshot of active GDI + CCD display targets captured right BEFORE hot-plugging or unplugging
+/// an extended virtual display, guaranteeing Screen 1 is never detached or replaced by Windows PnP.
+#[derive(Debug, Clone, Default)]
+pub struct PreTopologySnapshot {
+    pub active_displays: Vec<DisplayEntry>,
+    #[cfg(target_os = "windows")]
+    pub active_ccd_targets: Vec<(i32, u32, u32, bool)>,
+}
+
+pub fn capture_topology_snapshot() -> PreTopologySnapshot {
+    let active_displays: Vec<DisplayEntry> = list_displays()
+        .into_iter()
+        .filter(|d| d.attached && d.width > 0 && d.height > 0)
+        .collect();
+    #[cfg(target_os = "windows")]
+    let active_ccd_targets = win_ccd::capture_active_ccd_targets();
+    PreTopologySnapshot {
+        active_displays,
+        #[cfg(target_os = "windows")]
+        active_ccd_targets,
+    }
+}
+
+/// Returns `true` iff every non-MTT display that was active in `snap` is still attached in `live`.
+pub fn all_pre_non_mtt_attached(snap: &PreTopologySnapshot, live: &[DisplayEntry]) -> bool {
+    snap.active_displays
+        .iter()
+        .filter(|pre| pre.owner != DisplayOwner::Mtt)
+        .all(|pre| {
+            live.iter().any(|cur| {
+                cur.attached
+                    && cur.width > 0
+                    && cur.height > 0
+                    && cur.device_name.eq_ignore_ascii_case(&pre.device_name)
+            })
+        })
+}
+
+/// Computes the rightmost desktop X coordinate (`origin.x + width`) across all active displays
+/// except `exclude_device`, so the new extended virtual screen sits cleanly to the right of Screen 1.
+pub fn compute_rightmost_extend_x(exclude_device: &str, displays: &[DisplayEntry]) -> i32 {
+    let mut max_right = 0i32;
+    for d in displays {
+        if !d.attached
+            || d.width == 0
+            || d.height == 0
+            || d.device_name.eq_ignore_ascii_case(exclude_device)
+        {
+            continue;
+        }
+        let (ox, _) = display_origin(&d.device_name).unwrap_or((0, 0));
+        max_right = max_right.max(ox.saturating_add(d.width as i32));
+    }
+    if max_right > 0 {
+        max_right
+    } else {
+        1920
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win_ccd {
     use super::*;
@@ -435,6 +495,246 @@ mod win_ccd {
         call_set_display_config(0, std::ptr::null(), SDC_TOPOLOGY_EXTEND | SDC_APPLY) == 0
     }
 
+    pub fn capture_active_ccd_targets() -> Vec<(i32, u32, u32, bool)> {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        let ok = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut path_count, &mut mode_count)
+                == ERROR_SUCCESS
+        };
+        if !ok || path_count == 0 {
+            return Vec::new();
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        let queried = unsafe {
+            QueryDisplayConfig(
+                QDC_ALL_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            ) == ERROR_SUCCESS
+        };
+        if !queried {
+            return Vec::new();
+        }
+        paths.truncate(path_count as usize);
+        let mut out = Vec::new();
+        for p in &paths {
+            if (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) != 0 {
+                let key = (
+                    p.targetInfo.adapterId.HighPart,
+                    p.targetInfo.adapterId.LowPart,
+                    p.targetInfo.id,
+                    is_mtt_ccd_path(p),
+                );
+                if !out.iter().any(|&(h, l, id, _)| (h, l, id) == (key.0, key.1, key.2)) {
+                    out.push(key);
+                }
+            }
+        }
+        out
+    }
+
+    /// Ensures every pre-existing non-MTT display target from `snap` stays ACTIVE alongside
+    /// `target_mtt_count` distinct `MttVDD` targets in **Extend** topology (unique `sourceInfo.id`
+    /// per adapter), recovering automatically if Windows PnP tried to replace Screen 1 with
+    /// "Second screen only" or leave Screen 2 detached in "PC screen only".
+    pub fn ensure_preserved_extend_in_ccd(
+        snap: &PreTopologySnapshot,
+        target_mtt_count: u32,
+    ) -> bool {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        let ok = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut path_count, &mut mode_count)
+                == ERROR_SUCCESS
+        };
+        if !ok || path_count == 0 {
+            return target_mtt_count > 0 && ensure_extend_topology();
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        let queried = unsafe {
+            QueryDisplayConfig(
+                QDC_ALL_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            ) == ERROR_SUCCESS
+        };
+        if !queried {
+            return target_mtt_count > 0 && ensure_extend_topology();
+        }
+        paths.truncate(path_count as usize);
+
+        let target_key = |p: &DISPLAYCONFIG_PATH_INFO| {
+            (
+                p.targetInfo.adapterId.HighPart,
+                p.targetInfo.adapterId.LowPart,
+                p.targetInfo.id,
+            )
+        };
+
+        let mut desired: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
+        let mut all_already_active = true;
+
+        // 1. Preserve every pre-existing non-MTT display target (Screen 1) in original order.
+        for &(ah, al, tid, was_mtt) in &snap.active_ccd_targets {
+            if was_mtt {
+                continue;
+            }
+            let found = paths
+                .iter()
+                .copied()
+                .find(|p| {
+                    (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) != 0
+                        && target_key(p) == (ah, al, tid)
+                })
+                .or_else(|| {
+                    paths
+                        .iter()
+                        .copied()
+                        .find(|p| target_key(p) == (ah, al, tid))
+                });
+            if let Some(p) = found {
+                if (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) == 0 {
+                    all_already_active = false;
+                }
+                if !desired.iter().any(|d| target_key(d) == target_key(&p)) {
+                    desired.push(p);
+                }
+            }
+        }
+
+        // 2. Keep any other currently active non-MTT paths not already in `desired`.
+        for p in &paths {
+            if (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) != 0
+                && !is_mtt_ccd_path(p)
+                && !desired.iter().any(|d| target_key(d) == target_key(p))
+            {
+                desired.push(*p);
+            }
+        }
+
+        // 3. Attach `target_mtt_count` distinct MttVDD targets (preserving active ones first, then
+        //    available hot-plugged targets, then remaining MttVDD targets).
+        let need_mtt = target_mtt_count as usize;
+        let mut mtt_added = 0usize;
+        if need_mtt > 0 {
+            for pass in 0..3 {
+                for p in &paths {
+                    if mtt_added >= need_mtt {
+                        break;
+                    }
+                    let is_act = (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) != 0;
+                    let is_avail = p.targetInfo.targetAvailable.as_bool();
+                    let pass_match = match pass {
+                        0 => is_act,
+                        1 => !is_act && is_avail,
+                        _ => !is_act && !is_avail,
+                    };
+                    if !pass_match || !is_mtt_ccd_path(p) {
+                        continue;
+                    }
+                    if desired.iter().any(|d| target_key(d) == target_key(p)) {
+                        continue;
+                    }
+                    if !is_act {
+                        all_already_active = false;
+                    }
+                    desired.push(*p);
+                    mtt_added += 1;
+                }
+            }
+            if mtt_added < need_mtt {
+                all_already_active = false;
+            }
+        } else {
+            // Unplugging down to 0 MttVDD screens: if any MttVDD path is still active, prune it.
+            if paths
+                .iter()
+                .any(|p| (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) != 0 && is_mtt_ccd_path(p))
+            {
+                all_already_active = false;
+            }
+        }
+
+        if desired.is_empty() {
+            return false;
+        }
+
+        // Check whether any two desired paths on the same adapter collide on `sourceInfo.id` (Clone).
+        let mut has_same_adapter_source_collision = false;
+        for i in 0..desired.len() {
+            for j in (i + 1)..desired.len() {
+                let ai = (
+                    desired[i].sourceInfo.adapterId.HighPart,
+                    desired[i].sourceInfo.adapterId.LowPart,
+                );
+                let aj = (
+                    desired[j].sourceInfo.adapterId.HighPart,
+                    desired[j].sourceInfo.adapterId.LowPart,
+                );
+                if ai == aj && desired[i].sourceInfo.id == desired[j].sourceInfo.id {
+                    has_same_adapter_source_collision = true;
+                }
+            }
+        }
+
+        if all_already_active && !has_same_adapter_source_collision {
+            return true;
+        }
+
+        // Assign distinct `sourceInfo.id` per source adapter so multi-head outputs extend instead of cloning.
+        let mut used_sources: Vec<((i32, u32), u32)> = Vec::with_capacity(desired.len());
+        for p in &mut desired {
+            let akey = (
+                p.sourceInfo.adapterId.HighPart,
+                p.sourceInfo.adapterId.LowPart,
+            );
+            let cur_sid = p.sourceInfo.id;
+            let chosen_sid = if !used_sources.contains(&(akey, cur_sid)) {
+                cur_sid
+            } else {
+                (0u32..16)
+                    .find(|&sid| !used_sources.contains(&(akey, sid)))
+                    .unwrap_or(cur_sid)
+            };
+            used_sources.push((akey, chosen_sid));
+            p.sourceInfo.id = chosen_sid;
+            p.flags |= DISPLAYCONFIG_PATH_ACTIVE_FLAG;
+            p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+            p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+        }
+
+        let rc = call_set_display_config(
+            desired.len() as u32,
+            desired.as_ptr() as *const c_void,
+            SDC_APPLY
+                | SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                | SDC_ALLOW_CHANGES
+                | SDC_SAVE_TO_DATABASE,
+        );
+        if rc == 0 {
+            tracing::info!(
+                "enforced multi-screen preserved Extend topology via CCD SetDisplayConfig (active_paths={}, mtt_target={target_mtt_count})",
+                desired.len()
+            );
+            return true;
+        }
+        tracing::debug!("CCD preserved-extend SetDisplayConfig returned {rc}; trying fallback");
+        if target_mtt_count > 0 && desired.len() >= 2 {
+            ensure_extend_topology()
+        } else {
+            false
+        }
+    }
+
     pub fn activate_vdd_in_ccd(extend_with_existing: bool) -> bool {
         let mut path_count = 0u32;
         let mut mode_count = 0u32;
@@ -571,6 +871,18 @@ pub fn activate_vdd_in_ccd(_extend_with_existing: bool) -> bool {
     false
 }
 
+/// Preserves all pre-existing Screen 1 targets in `snap` while activating `target_mtt_count`
+/// `MttVDD` virtual displays in **Extend** mode.
+#[cfg(target_os = "windows")]
+pub fn ensure_preserved_extend_in_ccd(snap: &PreTopologySnapshot, target_mtt_count: u32) -> bool {
+    win_ccd::ensure_preserved_extend_in_ccd(snap, target_mtt_count)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_preserved_extend_in_ccd(_snap: &PreTopologySnapshot, _target_mtt_count: u32) -> bool {
+    false
+}
+
 /// Lists all currently attached `Virtual-Display-Driver` (`root\mttvdd`) displays.
 pub fn list_vdd_displays() -> Vec<VddDisplayInfo> {
     list_displays()
@@ -662,6 +974,92 @@ pub fn pick_nearest_mode(modes: &[VddResolution], requested: VddResolution) -> O
 /// Snaps `requested` to the closest mode `device_name` actually supports (no driver reload).
 pub fn snap_to_supported_mode(device_name: &str, requested: VddResolution) -> Option<VddResolution> {
     pick_nearest_mode(&list_supported_modes(device_name), requested)
+}
+
+/// Applies `mode` AND an optional desktop Extend position `(extend_x, 0)` to `device_name` via
+/// `ChangeDisplaySettingsExW`, breaking any cross-adapter `(0, 0)` Duplicate/Clone lock without
+/// modifying Screen 1.
+#[cfg(target_os = "windows")]
+pub fn apply_extended_display_mode(
+    device_name: &str,
+    mode: VddResolution,
+    extend_x: Option<i32>,
+) -> Result<(), VddError> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{
+        ChangeDisplaySettingsExW, EnumDisplaySettingsExW, CDS_NORESET, CDS_TYPE,
+        CDS_UPDATEREGISTRY, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
+        DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
+    };
+
+    if let Some(pos_x) = extend_x {
+        let wide_name: Vec<u16> = device_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            EnumDisplaySettingsExW(
+                PCWSTR(wide_name.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm,
+                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+            )
+        }
+        .as_bool();
+        if ok {
+            dm.Anonymous1.Anonymous2.dmPosition.x = pos_x;
+            dm.Anonymous1.Anonymous2.dmPosition.y = 0;
+            dm.dmPelsWidth = mode.width;
+            dm.dmPelsHeight = mode.height;
+            dm.dmDisplayFrequency = mode.refresh_hz;
+            dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+
+            let staged = unsafe {
+                ChangeDisplaySettingsExW(
+                    PCWSTR(wide_name.as_ptr()),
+                    Some(&dm),
+                    None,
+                    CDS_UPDATEREGISTRY | CDS_NORESET,
+                    None,
+                )
+            };
+            if staged == DISP_CHANGE_SUCCESSFUL {
+                let committed = unsafe {
+                    ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None)
+                };
+                if committed == DISP_CHANGE_SUCCESSFUL {
+                    return Ok(());
+                }
+            }
+
+            let direct = unsafe {
+                ChangeDisplaySettingsExW(
+                    PCWSTR(wide_name.as_ptr()),
+                    Some(&dm),
+                    None,
+                    CDS_UPDATEREGISTRY,
+                    None,
+                )
+            };
+            if direct == DISP_CHANGE_SUCCESSFUL {
+                return Ok(());
+            }
+        }
+    }
+    apply_display_mode(device_name, mode)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn apply_extended_display_mode(
+    device_name: &str,
+    mode: VddResolution,
+    _extend_x: Option<i32>,
+) -> Result<(), VddError> {
+    apply_display_mode(device_name, mode)
 }
 
 /// Applies `mode` to `device_name` via `ChangeDisplaySettingsExW`.

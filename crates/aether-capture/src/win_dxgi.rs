@@ -379,29 +379,66 @@ pub fn device_name_at_index(index: u32) -> Option<String> {
     find_output_by(|idx, _| idx == index).map(|(_, name)| name)
 }
 
-fn find_output_by(pred: impl Fn(u32, &str) -> bool) -> Option<(u32, String)> {
-    unsafe {
-        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
-        let mut flat_idx = 0u32;
-        let mut a_idx = 0u32;
-        while let Ok(adapter) = factory.EnumAdapters1(a_idx) {
-            let mut o_idx = 0u32;
-            while let Ok(output) = adapter.EnumOutputs(o_idx) {
-                if let Ok(desc) = output.GetDesc() {
+/// Enumerates all active DXGI display outputs across every adapter in deterministic desktop order:
+/// Primary display (`DesktopCoordinates == (0, 0)`) is ALWAYS index `0` (`屏幕 1`), followed by
+/// extended secondary displays ordered left-to-right (`left`, `top`, adapter enumeration order).
+/// Prevents newly attached virtual displays on another adapter from shifting Screen 1 away from `0`.
+unsafe fn enumerate_ordered_dxgi_outputs(
+) -> anyhow::Result<Vec<(IDXGIAdapter1, IDXGIOutput1, String)>> {
+    let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1 failed")?;
+    let mut entries: Vec<(bool, i32, i32, usize, IDXGIAdapter1, IDXGIOutput1, String)> =
+        Vec::new();
+    let mut raw_order = 0usize;
+    let mut a_idx = 0u32;
+    while let Ok(adapter) = factory.EnumAdapters1(a_idx) {
+        let mut o_idx = 0u32;
+        while let Ok(output) = adapter.EnumOutputs(o_idx) {
+            if let Ok(out1) = output.cast::<IDXGIOutput1>() {
+                let (name, left, top) = if let Ok(desc) = out1.GetDesc() {
                     let len = desc
                         .DeviceName
                         .iter()
                         .position(|&c| c == 0)
                         .unwrap_or(desc.DeviceName.len());
-                    let name = String::from_utf16_lossy(&desc.DeviceName[..len]);
-                    if pred(flat_idx, &name) {
-                        return Some((flat_idx, name));
-                    }
-                }
-                flat_idx += 1;
-                o_idx += 1;
+                    (
+                        String::from_utf16_lossy(&desc.DeviceName[..len]),
+                        desc.DesktopCoordinates.left,
+                        desc.DesktopCoordinates.top,
+                    )
+                } else {
+                    (String::new(), 0, 0)
+                };
+                let not_primary_origin = !(left == 0 && top == 0);
+                entries.push((
+                    not_primary_origin,
+                    left,
+                    top,
+                    raw_order,
+                    adapter.clone(),
+                    out1,
+                    name,
+                ));
+                raw_order += 1;
             }
-            a_idx += 1;
+            o_idx += 1;
+        }
+        a_idx += 1;
+    }
+    entries.sort_by_key(|e| (e.0, e.1, e.2, e.3));
+    Ok(entries
+        .into_iter()
+        .map(|(_, _, _, _, adp, out1, name)| (adp, out1, name))
+        .collect())
+}
+
+fn find_output_by(pred: impl Fn(u32, &str) -> bool) -> Option<(u32, String)> {
+    unsafe {
+        let ordered = enumerate_ordered_dxgi_outputs().ok()?;
+        for (idx, (_, _, name)) in ordered.into_iter().enumerate() {
+            let flat_idx = idx as u32;
+            if pred(flat_idx, &name) {
+                return Some((flat_idx, name));
+            }
         }
         None
     }
@@ -489,6 +526,11 @@ impl DxgiCapturer {
     }
 
     pub fn monitor_index(&self) -> u32 {
+        if let Some(ref name) = self.bound_name {
+            if let Some(live_idx) = find_monitor_index_by_device_name(name) {
+                return live_idx;
+            }
+        }
         self.monitor_index
     }
 
@@ -724,42 +766,13 @@ impl DxgiCapturer {
     unsafe fn find_monitor_output(
         target_monitor_index: u32,
     ) -> anyhow::Result<(IDXGIAdapter1, IDXGIOutput1)> {
-        let factory: IDXGIFactory1 =
-            CreateDXGIFactory1().context("CreateDXGIFactory1 failed")?;
-
-        let mut current_flat_idx = 0u32;
-        let mut a_idx = 0u32;
-        let mut selected: Option<(IDXGIAdapter1, IDXGIOutput1)> = None;
-
-        'outer: loop {
-            let adapter = match factory.EnumAdapters1(a_idx) {
-                Ok(adp) => adp,
-                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
-                Err(e) => return Err(e.into()),
-            };
-
-            let mut o_idx = 0u32;
-            loop {
-                match adapter.EnumOutputs(o_idx) {
-                    Ok(output) => {
-                        if current_flat_idx == target_monitor_index || selected.is_none() {
-                            let out1: IDXGIOutput1 = output.cast()?;
-                            selected = Some((adapter.clone(), out1));
-                            if current_flat_idx == target_monitor_index {
-                                break 'outer;
-                            }
-                        }
-                        current_flat_idx += 1;
-                        o_idx += 1;
-                    }
-                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            a_idx += 1;
+        let ordered = enumerate_ordered_dxgi_outputs()?;
+        if ordered.is_empty() {
+            anyhow::bail!("no active display output found on any DXGI adapter");
         }
-
-        selected.context("no active display output found on any DXGI adapter")
+        let chosen_idx = (target_monitor_index as usize).min(ordered.len() - 1);
+        let (adp, out1, _) = &ordered[chosen_idx];
+        Ok((adp.clone(), out1.clone()))
     }
 
     fn query_output_geometry(
@@ -1754,7 +1767,7 @@ impl DxgiCapturer {
 
             // Guarantee `ReleaseFrame()` runs on every exit path under `ID3D11Multithread`,
             // preventing `DXGI_ERROR_INVALID_CALL` deadlocks and shared-device UMD races.
-            let mut release_guard = FrameReleaseGuard(Some(dupl), self.device.clone());
+            let mut release_guard = FrameReleaseGuard(Some(dupl.clone()), self.device.clone());
 
             let captured_at = Instant::now();
             let timestamp_us = captured_at.duration_since(self.epoch).as_micros() as u64;

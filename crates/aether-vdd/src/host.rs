@@ -126,10 +126,10 @@ pub fn read_owner_marker_pid() -> Option<u32> {
 pub fn is_pid_alive(pid: u32) -> bool {
     #[link(name = "kernel32")]
     extern "system" {
-        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
-        fn GetExitCodeProcess(process: isize, exit_code: *mut u32) -> i32;
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut std::ffi::c_void;
+        fn GetExitCodeProcess(process: *mut std::ffi::c_void, exit_code: *mut u32) -> i32;
         fn GetLastError() -> u32;
-        fn CloseHandle(object: isize) -> i32;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
     }
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
@@ -143,7 +143,7 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h == 0 {
+        if h.is_null() {
             return GetLastError() == ERROR_ACCESS_DENIED;
         }
         let mut code = 0u32;

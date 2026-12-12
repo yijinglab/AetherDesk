@@ -308,15 +308,6 @@ pub fn stream_control_messages_with_policy(
             max_width: plan.max_output.0,
             max_height: plan.max_output.1,
         },
-    ];
-    if plan.max_output.0 < 65_535 && plan.max_output.1 < 65_535 {
-        msgs.push(ControlMessage::SetVirtualDisplayMode {
-            width: plan.max_output.0,
-            height: plan.max_output.1,
-            refresh_hz: u16::from(init_fps.max(60)),
-        });
-    }
-    msgs.extend([
         ControlMessage::ConfigureStream {
             max_fps: init_fps,
             target_bitrate_kbps: init_kbps,
@@ -334,34 +325,25 @@ pub fn stream_control_messages_with_policy(
             },
             max_bitrate_kbps: if auto_bitrate { 1_000_000 } else { init_kbps },
         },
-    ]);
+    ];
     if fluid_motion {
         msgs.push(ControlMessage::SetDegradePolicy { fluid_motion: true });
     }
     msgs
 }
 
-/// Pure resolution-only control messages emitted when switching resolution presets or resizing the
-/// window in `Auto` mode. Updates only `StreamViewport` (and optional `SetVirtualDisplayMode`) so
-/// the Host's active optimal bitrate and ABR network estimator are never reset or reduced.
+/// Pure encoding-resolution control message emitted when switching `编码分辨率` presets or resizing
+/// the Viewer window in `自动` mode. Updates ONLY `StreamViewport` (never modifying the Host's
+/// actual physical or virtual desktop resolution, and preserving active ABR bitrate).
 pub fn resolution_only_control_messages(
     plan: StreamPlan,
-    fps: u8,
-    emit_vdd_mode: bool,
+    _fps: u8,
+    _emit_vdd_mode: bool,
 ) -> Vec<ControlMessage> {
-    let init_fps = if fps == 0 { 60 } else { fps };
-    let mut msgs = vec![ControlMessage::StreamViewport {
+    vec![ControlMessage::StreamViewport {
         max_width: plan.max_output.0,
         max_height: plan.max_output.1,
-    }];
-    if emit_vdd_mode && plan.max_output.0 < 65_535 && plan.max_output.1 < 65_535 {
-        msgs.push(ControlMessage::SetVirtualDisplayMode {
-            width: plan.max_output.0,
-            height: plan.max_output.1,
-            refresh_hz: u16::from(init_fps.max(60)),
-        });
-    }
-    msgs
+    }]
 }
 
 fn resolve_monitor_target(
@@ -1242,49 +1224,35 @@ async fn handle_viewport_action(
         *resolution.lock() = next_res;
         *pending_resize = None;
         let host = *topology.effective_host_dims.lock();
-        let is_owned_vdd = topology.active_is_owned_vdd.load(Ordering::Relaxed);
         let cur_fps = prefs.fps.load(Ordering::Relaxed);
         let cur_plan_fps = if cur_fps == 0 { 60 } else { cur_fps };
         let tier_now = prefs.active_tier();
-        let unclamped_plan = next_res.plan(host, last_window, cur_plan_fps);
         let plan = plan_for_tier(next_res, host, last_window, cur_plan_fps, tier_now);
         *last = plan;
-        if is_owned_vdd
-            && unclamped_plan.max_output.0 < 65_535
-            && unclamped_plan.max_output.1 < 65_535
-        {
-            *prefs.vdd_dims.lock() = (unclamped_plan.max_output.0, unclamped_plan.max_output.1);
-            if tier_now.clamps_to_1080p()
-                && out
-                    .send(ControlMessage::SetVirtualDisplayMode {
-                        width: unclamped_plan.max_output.0,
-                        height: unclamped_plan.max_output.1,
-                        refresh_hz: u16::from(cur_plan_fps.max(60)),
-                    })
-                    .is_err()
-            {
-                return false;
-            }
-        }
-        let emit_vdd = is_owned_vdd && !tier_now.clamps_to_1080p();
-        for msg in resolution_only_control_messages(plan, cur_fps, emit_vdd) {
+        // Changing `编码分辨率` adjusts ONLY the encoded/transmitted video stream dimensions
+        // (`StreamViewport`) and NEVER modifies the controlled Host's actual screen resolution!
+        for msg in resolution_only_control_messages(plan, cur_fps, false) {
             if out.send(msg).is_err() {
                 return false;
             }
         }
         let req_max = next_res.max_output(last_window.unwrap_or(host));
-        let note = if !is_owned_vdd
-            && (req_max.0 > host.0 || req_max.1 > host.1)
+        let note = if (req_max.0 > host.0 || req_max.1 > host.1)
             && next_res != StreamResolution::Native
         {
             format!(
-                "分辨率 {} (受物理屏上限 {}x{} 约束 · 可在屏幕菜单开启4K虚拟屏)",
+                "编码分辨率 {} (按当前屏幕原生 {}x{} 传输 · 被控屏幕分辨率保持不变)",
                 next_res.label(),
                 plan.output.0,
                 plan.output.1
             )
         } else {
-            format!("分辨率 {} ({}x{})", next_res.label(), plan.output.0, plan.output.1)
+            format!(
+                "编码分辨率 {} ({}x{} · 被控屏幕分辨率保持不变)",
+                next_res.label(),
+                plan.output.0,
+                plan.output.1
+            )
         };
         *hud_note.lock() = Some((note, Instant::now()));
         sync_toolbar(
@@ -1477,12 +1445,28 @@ async fn handle_viewport_action(
             }
             *hud_note.lock() = Some((
                 if enable {
-                    format!("正在开启虚拟第二屏 ({req_w}x{req_h})...")
+                    format!("正在新建虚拟第二屏 ({req_w}x{req_h})，保留屏幕 1...")
                 } else {
-                    "正在关闭虚拟第二屏...".to_string()
+                    "正在删除虚拟第二屏，切回屏幕 1...".to_string()
                 },
                 Instant::now(),
             ));
+            hud_notify.notify_one();
+        }
+        ViewportAction::RemoveVirtualDisplay => {
+            let (req_w, req_h) = *prefs.vdd_dims.lock();
+            if out
+                .send(ControlMessage::SetVirtualDisplayEnabled {
+                    enabled: false,
+                    width: req_w,
+                    height: req_h,
+                    refresh_hz: u16::from(plan_fps.max(60)),
+                })
+                .is_err()
+            {
+                return false;
+            }
+            *hud_note.lock() = Some(("正在删除虚拟第二屏，切回屏幕 1...".to_string(), Instant::now()));
             hud_notify.notify_one();
         }
         ViewportAction::SetVddResolution { width, height } => {
@@ -1756,15 +1740,13 @@ async fn drive_viewport_controls(
                 let cur_res = *resolution.lock();
                 if cur_res.follows_window() {
                     let host = *topology.effective_host_dims.lock();
-                    let is_owned_vdd = topology.active_is_owned_vdd.load(Ordering::Relaxed);
                     let fps = prefs.fps.load(Ordering::Relaxed);
                     let plan_fps = if fps == 0 { 60 } else { fps };
                     let tier_now = prefs.active_tier();
                     let plan = plan_for_tier(cur_res, host, last_window, plan_fps, tier_now);
                     if plan.output != last.output {
                         last = plan;
-                        let emit_vdd = is_owned_vdd && !tier_now.clamps_to_1080p();
-                        for msg in resolution_only_control_messages(plan, fps, emit_vdd) {
+                        for msg in resolution_only_control_messages(plan, fps, false) {
                             if out.send(msg).is_err() {
                                 return;
                             }
@@ -3760,11 +3742,14 @@ async fn run_viewer_streams(
                         topology
                             .active_is_owned_vdd
                             .store(active_is_owned_vdd, Ordering::Relaxed);
-                        *topology.effective_host_dims.lock() = if active_is_owned_vdd {
-                            MAX_STREAM_DIMS
-                        } else {
-                            (active_width.max(2), active_height.max(2))
-                        };
+                        if active_is_owned_vdd && active_width >= 640 && active_height >= 480 {
+                            *prefs.vdd_dims.lock() = (active_width, active_height);
+                        }
+                        // Always bind `effective_host_dims` to the active screen's real dimensions
+                        // so changing `编码分辨率` scales the encoded stream strictly within the
+                        // Host's actual screen size without modifying the Host's screen resolution.
+                        *topology.effective_host_dims.lock() =
+                            (active_width.max(2), active_height.max(2));
                         let _ = proxy.send_event(ViewportEvent::UpdateRemoteDesktopSize {
                             width: active_width.max(2),
                             height: active_height.max(2),
@@ -4031,10 +4016,10 @@ mod tests {
         let res = StreamResolution::Fixed1080p;
         let plan = res.plan((3840, 2160), None, 60);
         let msgs = stream_control_messages(plan, 0, 0, true, false);
-        assert_eq!(msgs.len(), 5);
+        assert_eq!(msgs.len(), 4);
         assert!(matches!(msgs[0], ControlMessage::ConfigureCodec { hevc: false }));
         assert!(matches!(
-            msgs[3],
+            msgs[2],
             ControlMessage::ConfigureStream {
                 max_fps: 60,
                 target_bitrate_kbps: aether_codec::OPTIMAL_STREAM_BITRATE_KBPS,
@@ -4042,7 +4027,7 @@ mod tests {
             }
         ));
         assert!(matches!(
-            msgs[4],
+            msgs[3],
             ControlMessage::NegotiateStream {
                 auto_fps: true,
                 auto_bitrate: true,
@@ -4052,7 +4037,8 @@ mod tests {
             }
         ));
 
-        // All resolution presets (720p/1080p/2K/4K) must request the same optimal bitrate.
+        // All resolution presets (720p/1080p/2K/4K) must request the same optimal bitrate
+        // without emitting SetVirtualDisplayMode.
         for r in [
             StreamResolution::Fixed720p,
             StreamResolution::Fixed1080p,
@@ -4061,8 +4047,11 @@ mod tests {
         ] {
             let p = r.plan((3840, 2160), None, 60);
             let m = stream_control_messages(p, 0, 0, false, true);
+            assert!(!m
+                .iter()
+                .any(|msg| matches!(msg, ControlMessage::SetVirtualDisplayMode { .. })));
             assert!(matches!(
-                m[3],
+                m[2],
                 ControlMessage::ConfigureStream {
                     target_bitrate_kbps: aether_codec::OPTIMAL_STREAM_BITRATE_KBPS,
                     ..
@@ -4070,7 +4059,7 @@ mod tests {
             ));
         }
 
-        // Pure resolution switching emits only StreamViewport (+ optional SetVirtualDisplayMode).
+        // Changing `编码分辨率` emits ONLY StreamViewport (never modifying Host desktop resolution).
         let res_only = resolution_only_control_messages(plan, 0, false);
         assert_eq!(res_only.len(), 1);
         assert!(matches!(
@@ -4081,13 +4070,19 @@ mod tests {
             }
         ));
         let res_with_vdd = resolution_only_control_messages(plan, 0, true);
-        assert_eq!(res_with_vdd.len(), 2);
-        assert!(matches!(res_with_vdd[1], ControlMessage::SetVirtualDisplayMode { .. }));
+        assert_eq!(res_with_vdd.len(), 1);
+        assert!(matches!(
+            res_with_vdd[0],
+            ControlMessage::StreamViewport {
+                max_width: 1920,
+                max_height: 1080
+            }
+        ));
 
         let fluid_msgs = stream_control_messages_with_policy(plan, 0, 0, false, true, true);
-        assert_eq!(fluid_msgs.len(), 6);
+        assert_eq!(fluid_msgs.len(), 5);
         assert!(matches!(
-            fluid_msgs[5],
+            fluid_msgs[4],
             ControlMessage::SetDegradePolicy { fluid_motion: true }
         ));
     }
