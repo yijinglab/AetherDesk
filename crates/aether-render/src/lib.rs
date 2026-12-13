@@ -4662,10 +4662,6 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     }
                     let bit = button_bit(kind);
                     if pressed {
-                        #[cfg(target_os = "windows")]
-                        if self.window_focused {
-                            win_ll_hook::ensure_top_of_chain_on_click();
-                        }
                         if !self.cursor_in_video {
                             self.sync_cursor_inside_video(event_loop);
                         }
@@ -4852,9 +4848,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         // Fail-open self-healing fallback: Win32 ONLY delivers non-lock keys to
                         // `winit::WindowEvent::KeyboardInput` while focused if `WH_KEYBOARD_LL`
                         // was silently detached by Windows (`LowLevelHooksTimeout`) or preempted
-                        // by another remote desktop app's hook.
+                        // by another app's hook.
                         // CRITICAL: On `Win` Press, mask local Start Menu via silent `0xE8` and
-                        // let `winit` forward BOTH Press AND Release; ONLY re-install `WH_KEYBOARD_LL`
+                        // let `winit` forward BOTH Press AND Release; ONLY re-pin `WH_KEYBOARD_LL`
                         // AFTER Release so a refreshed hook NEVER swallows `Win Up` mid-tap!
                         if win_ll_hook::is_grabbing() && !is_lock_key {
                             let is_win = matches!(
@@ -4862,6 +4858,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                                 PhysicalKey::Code(KeyCode::SuperLeft | KeyCode::SuperRight)
                             );
                             if event.state == ElementState::Pressed {
+                                win_ll_hook::note_winit_key_leak_once(scan_code, extended);
                                 if is_win {
                                     win_ll_hook::mask_local_win_without_rehook();
                                 }
@@ -5567,12 +5564,10 @@ mod tests {
         assert_eq!(win32_ll_key_to_ps2(0x5B, 0, 0, 0), Some((0x5B, true)));
         assert_eq!(win32_ll_key_to_ps2(0x5C, 0x5C, 0x01, 0), Some((0x5C, true)));
         assert_eq!(win32_ll_key_to_ps2(0xFF, 0x5B, 0, 0), Some((0x5B, true)));
-        // Idle LIFO #1 re-pin guard: never re-pin mid-keystroke or while keys are held.
-        assert!(!super::should_repin_ll_hook_on_timer(true, true, 10_000, 5_000, 1_000));
-        assert!(!super::should_repin_ll_hook_on_timer(true, false, 10_000, 9_500, 1_000));
-        assert!(!super::should_repin_ll_hook_on_timer(true, false, 10_000, 5_000, 8_500));
-        assert!(!super::should_repin_ll_hook_on_timer(false, false, 10_000, 5_000, 1_000));
-        assert!(super::should_repin_ll_hook_on_timer(true, false, 10_000, 8_000, 7_000));
+        // Focus-gain LIFO #1 re-pin debounce guard: avoid double re-hooking within 300 ms.
+        assert!(!super::should_repin_ll_hook_on_focus(1_150, 1_000));
+        assert!(super::should_repin_ll_hook_on_focus(1_300, 1_000));
+        assert!(super::should_repin_ll_hook_on_focus(500, 0));
         // Alt & Tab
         assert_eq!(win32_ll_key_to_ps2(0xA4, 0x38, 0, 0), Some((0x38, false)));
         assert_eq!(win32_ll_key_to_ps2(0xA5, 0x38, 0x01, 0), Some((0x38, true)));
@@ -5693,38 +5688,33 @@ fn win32_ll_key_to_ps2(
     Some(pair)
 }
 
-/// Pure gate deciding whether the background `WH_KEYBOARD_LL` timer should atomically re-pin our
-/// hook to LIFO #1 (reclaiming priority if UU Remote / ToDesk / Sunlogin installed a hook on top).
-/// Strictly forbids re-hooking while unfocused, while any key is held, or within 1.2 s of typing.
+/// Debounce gate for focus-gain LIFO #1 re-pinning so back-to-back `set_modal_open(false)` +
+/// `on_focus_changed(true)` never thrash `SetWindowsHookExW` twice within 300 ms.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn should_repin_ll_hook_on_timer(
-    fg_active: bool,
-    any_key_held: bool,
-    now_ms: u64,
-    last_key_ms: u64,
-    last_rehook_ms: u64,
-) -> bool {
-    fg_active
-        && !any_key_held
-        && now_ms.saturating_sub(last_key_ms) >= 1_200
-        && now_ms.saturating_sub(last_rehook_ms) >= 2_500
+fn should_repin_ll_hook_on_focus(now_ms: u64, last_rehook_ms: u64) -> bool {
+    last_rehook_ms == 0 || now_ms.saturating_sub(last_rehook_ms) >= 300
 }
 
-/// Unified single-source Windows `WH_KEYBOARD_LL` keyboard grab modeled directly on RustDesk
-/// (`rdev` + `keyboard.rs`), CrossDesk (`keyboard_capturer.cpp`), and SDL2 (`SDL_windowsevents.c`).
+/// Persistent single-source Windows `WH_KEYBOARD_LL` keyboard grab modeled directly on FreeRDP
+/// (`wf_client.c` + `wf_event.c`), SDL2/Moonlight (`SDL_windowswindow.c` + `SDL_windowsevents.c`),
+/// TigerVNC (`win32.c`), and RustDesk (`rdev` + `windows.cc`).
 ///
 /// Key guarantees:
-/// 1. Installed ONCE on a `TIME_CRITICAL` message-loop thread with `hmod = NULL` (zero 1 s timer
-///    re-hook thrashing that used to create dual-hook races and dropped `Win Up` events).
-/// 2. While the Viewer window is focused, ALL physical keys (`Win`, `Win+*`, `Alt+Tab`,
+/// 1. Installed ONCE on a dedicated `TIME_CRITICAL` message-loop thread with an explicit module
+///    handle (`GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT)`, fallback `GetModuleHandleW(NULL)`),
+///    NEVER unhooked on blur (so `hook` can never get stranded at `0` on focus races) and NEVER
+///    re-hooked on a periodic timer (zero AV/Defender hook-hijack heuristics or mid-tap races).
+/// 2. ZERO disk I/O, ZERO `tracing::info!`, and ZERO blocking locks inside `ll_kbd_proc` so
+///    Windows' `300 ms` `LowLevelHooksTimeout` can NEVER silently evict our hook.
+/// 3. While the Viewer window is focused, ALL physical keys (`Win`, `Win+*`, `Alt+Tab`,
 ///    `Alt+Shift+Tab`, `Ctrl+Alt+Tab`, `Alt+Esc`, `Alt+F4`, `Ctrl+Esc`, normal typing) flow through
-///    this single hook thread in strict hardware chronological order — eliminating `winit` vs hook
-///    split-brain races where `Ctrl`/`Shift` arrived out of order with `Alt`/`Win`.
-/// 3. Tracks `PRE_GRAB_KEYS` on focus gain (SDL2 pattern) so keys already held before focusing the
-///    Viewer release cleanly locally instead of sticking, while keys pressed inside the Viewer are
-///    swallowed on both Down and Up so local Start Menu / local Alt+Tab NEVER activate.
-/// 4. Lock keys (`CapsLock`/`NumLock`/`ScrollLock`) forward to Host and pass `CallNextHookEx`
-///    (RustDesk pattern) so local keyboard LEDs stay accurate.
+///    this single hook in strict hardware chronological order; while unfocused, `ll_kbd_proc`
+///    immediately returns `CallNextHookEx` in ~20 ns with zero interference to local/other apps.
+/// 4. On focus regain (`Focused(true)`), re-pins ONCE (debounced >= 300 ms) ahead of any third-party
+///    remote app hook while preserving the existing hook if `SetWindowsHookExW` ever fails.
+/// 5. Tracks `PRE_GRAB_KEYS` on focus gain (SDL2 pattern) so keys already held before focusing the
+///    Viewer release cleanly locally instead of sticking, while lock keys (`CapsLock`/`NumLock`/
+///    `ScrollLock`) forward to Host and pass `CallNextHookEx` so local keyboard LEDs stay accurate.
 #[cfg(target_os = "windows")]
 mod win_ll_hook {
     use aether_proto::{InputEvent, AETHER_INJECTED_EXTRA_INFO, AETHER_LOCAL_MASK_EXTRA_INFO};
@@ -5738,13 +5728,13 @@ mod win_ll_hook {
     const WH_KEYBOARD_LL: i32 = 13;
     const HC_ACTION: i32 = 0;
     const WM_QUIT: u32 = 0x0012;
-    const WM_TIMER: u32 = 0x0113;
     const WM_USER: u32 = 0x0400;
     const WM_APP: u32 = 0x8000;
     const WM_REFRESH_LL_HOOK: u32 = WM_APP + 1;
-    const WM_UNHOOK_LL_HOOK: u32 = WM_APP + 2;
     const PM_NOREMOVE: u32 = 0x0000;
     const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
     const WM_KEYDOWN: usize = 0x0100;
     const WM_KEYUP: usize = 0x0101;
     const WM_SYSKEYDOWN: usize = 0x0104;
@@ -5860,8 +5850,6 @@ mod win_ll_hook {
         fn TranslateMessage(lp_msg: *const Msg) -> i32;
         fn DispatchMessageW(lp_msg: *const Msg) -> isize;
         fn PostThreadMessageW(id_thread: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
-        fn SetTimer(h_wnd: isize, n_id_event: usize, u_elapse: u32, lp_timer_func: usize) -> usize;
-        fn KillTimer(h_wnd: isize, u_id_event: usize) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -5872,11 +5860,18 @@ mod win_ll_hook {
         fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
         fn GetLastError() -> u32;
         fn GetTickCount64() -> u64;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+        fn GetModuleHandleExW(
+            dw_flags: u32,
+            lp_module_name: *const std::ffi::c_void,
+            ph_module: *mut isize,
+        ) -> i32;
     }
 
     static TARGET_PID: AtomicU32 = AtomicU32::new(0);
     static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    static HOOK_THREAD_SPAWNED: AtomicBool = AtomicBool::new(false);
     static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
     static WINIT_FOCUSED: AtomicBool = AtomicBool::new(true);
     static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
@@ -5889,9 +5884,33 @@ mod win_ll_hook {
     static RCTRL_HELD: AtomicBool = AtomicBool::new(false);
     static LSHIFT_HELD: AtomicBool = AtomicBool::new(false);
     static RSHIFT_HELD: AtomicBool = AtomicBool::new(false);
-    static DIAG_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
-    static LAST_KEY_EVENT_MS: AtomicU64 = AtomicU64::new(0);
+    static WINIT_LEAK_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
     static LAST_REHOOK_MS: AtomicU64 = AtomicU64::new(0);
+
+    unsafe fn hook_module_handle() -> isize {
+        let mut hmod: isize = 0;
+        let proc_ptr =
+            (ll_kbd_proc as unsafe extern "system" fn(i32, usize, isize) -> isize) as *const std::ffi::c_void;
+        if GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            proc_ptr,
+            &mut hmod,
+        ) != 0
+            && hmod != 0
+        {
+            return hmod;
+        }
+        GetModuleHandleW(std::ptr::null())
+    }
+
+    unsafe fn install_ll_hook_handle() -> (isize, isize) {
+        let hmod = hook_module_handle();
+        let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_kbd_proc, hmod, 0);
+        if hook == 0 && hmod != 0 {
+            hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_kbd_proc, 0, 0);
+        }
+        (hook, hmod)
+    }
     static HOOK_HELD_SCANCODES: [AtomicU64; 8] = [
         AtomicU64::new(0),
         AtomicU64::new(0),
@@ -6185,9 +6204,6 @@ mod win_ll_hook {
         if !fg && !any_latched {
             return CallNextHookEx(0, code, w_param, l_param);
         }
-        if fg {
-            LAST_KEY_EVENT_MS.store(GetTickCount64(), Ordering::Relaxed);
-        }
 
         let vk = kb.vk_code;
         // International keyboard layouts synthesize a fake `VK_LCONTROL` (`0x21D`) ahead of `AltGr`;
@@ -6274,17 +6290,6 @@ mod win_ll_hook {
             } else {
                 mark_scancode_held(scan_code, extended);
             }
-            if (is_win || (vk == VK_TAB && alt_held)) && DIAG_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 12 {
-                tracing::info!(
-                    "WH_KEYBOARD_LL intercepted key down -> Host: vk=0x{:02X} sc=0x{:02X} ext={} alt={} ctrl={} win={}",
-                    vk,
-                    scan_code,
-                    extended,
-                    alt_held,
-                    ctrl_down,
-                    win_held
-                );
-            }
             send_key(scan_code, extended, true);
             return 1;
         }
@@ -6294,14 +6299,6 @@ mod win_ll_hook {
             clear_scancode_held(scan_code, extended);
             if let Some(f) = mod_flag {
                 f.store(false, Ordering::Relaxed);
-            }
-            if is_win && DIAG_LOG_COUNT.load(Ordering::Relaxed) < 16 {
-                tracing::info!(
-                    "WH_KEYBOARD_LL intercepted key up -> Host: vk=0x{:02X} sc=0x{:02X} ext={}",
-                    vk,
-                    scan_code,
-                    extended
-                );
             }
             send_key(scan_code, extended, false);
             return 1;
@@ -6330,9 +6327,11 @@ mod win_ll_hook {
         MODAL_OPEN.store(false, Ordering::Relaxed);
         WINIT_FOCUSED.store(true, Ordering::Release);
 
-        // Avoid taking a write lock on `INPUT_TX` on every focus regain when the hook thread is
-        // already running with the same channel (prevents `try_read` keystroke contention).
-        if HOOK_THREAD_ID.load(Ordering::Acquire) != 0 {
+        // Avoid spawning duplicate hook threads or locking `INPUT_TX` on focus regain.
+        if HOOK_THREAD_SPAWNED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return;
         }
 
@@ -6348,7 +6347,7 @@ mod win_ll_hook {
         }
 
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let _ = std::thread::Builder::new()
+        let spawn_res = std::thread::Builder::new()
             .name("viewer-kbd-hook".into())
             .spawn(move || unsafe {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
@@ -6357,15 +6356,15 @@ mod win_ll_hook {
                 let _ = PeekMessageW(&mut init_msg, 0, WM_USER, WM_USER, PM_NOREMOVE);
 
                 let tid = GetCurrentThreadId();
-                // Pass `hmod = 0` (`NULL`), matching RustDesk `rdev` & CrossDesk for `WH_KEYBOARD_LL`.
-                let mut hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_kbd_proc, 0, 0);
+                let (mut hook, hmod) = install_ll_hook_handle();
                 if hook == 0 {
                     let err = GetLastError();
                     tracing::warn!(
-                        "SetWindowsHookExW(WH_KEYBOARD_LL) failed (err={err}); Win/Alt+Tab grab inactive"
+                        "SetWindowsHookExW(WH_KEYBOARD_LL) failed (err={err}, hmod=0x{hmod:X}); Win/Alt+Tab grab inactive"
                     );
                     HOOK_ACTIVE.store(false, Ordering::Release);
                     HOOK_THREAD_ID.store(0, Ordering::Release);
+                    HOOK_THREAD_SPAWNED.store(false, Ordering::Release);
                     let _ = ready_tx.send(());
                     return;
                 }
@@ -6373,10 +6372,9 @@ mod win_ll_hook {
                 HOOK_ACTIVE.store(true, Ordering::Release);
                 LAST_REHOOK_MS.store(GetTickCount64(), Ordering::Relaxed);
                 snapshot_pre_grab_keys();
-                let timer_id = SetTimer(0, 0, 2500, 0);
                 let _ = ready_tx.send(());
                 tracing::info!(
-                    "Viewer unified WH_KEYBOARD_LL hook installed (PID={my_pid}, TID={tid})"
+                    "Viewer persistent WH_KEYBOARD_LL hook installed (PID={my_pid}, TID={tid}, hmod=0x{hmod:X})"
                 );
 
                 let mut msg = Msg::default();
@@ -6384,37 +6382,12 @@ mod win_ll_hook {
                     if msg.message == WM_QUIT {
                         break;
                     }
-                    if msg.message == WM_UNHOOK_LL_HOOK {
-                        if hook != 0
-                            && !any_hook_key_held()
-                            && (!WINIT_FOCUSED.load(Ordering::Acquire)
-                                || MODAL_OPEN.load(Ordering::Relaxed)
-                                || !CAPTURE_ENABLED.load(Ordering::Relaxed))
-                        {
-                            let _ = UnhookWindowsHookEx(hook);
-                            hook = 0;
-                            HOOK_ACTIVE.store(false, Ordering::Release);
-                        }
-                        continue;
-                    }
-                    let should_repin_timer = msg.message == WM_TIMER
-                        && WINIT_FOCUSED.load(Ordering::Acquire)
-                        && CAPTURE_ENABLED.load(Ordering::Relaxed)
-                        && !MODAL_OPEN.load(Ordering::Relaxed)
-                        && super::should_repin_ll_hook_on_timer(
-                            is_viewer_foreground(),
-                            any_hook_key_held(),
-                            GetTickCount64(),
-                            LAST_KEY_EVENT_MS.load(Ordering::Relaxed),
-                            LAST_REHOOK_MS.load(Ordering::Relaxed),
-                        );
-                    if (msg.message == WM_REFRESH_LL_HOOK || should_repin_timer)
-                        && WINIT_FOCUSED.load(Ordering::Acquire)
+                    if msg.message == WM_REFRESH_LL_HOOK
                         && CAPTURE_ENABLED.load(Ordering::Relaxed)
                         && !MODAL_OPEN.load(Ordering::Relaxed)
                         && !any_hook_key_held()
                     {
-                        let fresh = SetWindowsHookExW(WH_KEYBOARD_LL, ll_kbd_proc, 0, 0);
+                        let (fresh, _) = install_ll_hook_handle();
                         if fresh != 0 {
                             if hook != 0 {
                                 let _ = UnhookWindowsHookEx(hook);
@@ -6422,30 +6395,46 @@ mod win_ll_hook {
                             hook = fresh;
                             HOOK_ACTIVE.store(true, Ordering::Release);
                             LAST_REHOOK_MS.store(GetTickCount64(), Ordering::Relaxed);
-                            if msg.message == WM_REFRESH_LL_HOOK {
-                                tracing::debug!("Viewer WH_KEYBOARD_LL pinned to LIFO #1");
-                            }
+                        } else {
+                            let err = GetLastError();
+                            tracing::warn!(
+                                "SetWindowsHookExW(WH_KEYBOARD_LL) re-pin failed (err={err}); keeping existing hook"
+                            );
                         }
                         continue;
                     }
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                if timer_id != 0 {
-                    let _ = KillTimer(0, timer_id);
-                }
                 if hook != 0 {
                     let _ = UnhookWindowsHookEx(hook);
                 }
                 HOOK_ACTIVE.store(false, Ordering::Release);
                 HOOK_THREAD_ID.store(0, Ordering::Release);
+                HOOK_THREAD_SPAWNED.store(false, Ordering::Release);
             });
-        let _ = ready_rx.recv_timeout(std::time::Duration::from_millis(50));
+        if spawn_res.is_err() {
+            HOOK_THREAD_SPAWNED.store(false, Ordering::Release);
+            return;
+        }
+        let _ = ready_rx.recv_timeout(std::time::Duration::from_millis(100));
     }
 
     pub fn mask_local_win_without_rehook() {
         unsafe {
             send_local_mask_key();
+        }
+    }
+
+    pub fn note_winit_key_leak_once(scan_code: u16, extended: bool) {
+        if WINIT_LEAK_LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 6 {
+            tracing::warn!(
+                "Key leaked past WH_KEYBOARD_LL into winit (sc=0x{:02X} ext={} hook_active={} fg={}); scheduling re-pin after key up",
+                scan_code,
+                extended,
+                HOOK_ACTIVE.load(Ordering::Acquire),
+                unsafe { is_viewer_foreground() }
+            );
         }
     }
 
@@ -6458,42 +6447,15 @@ mod win_ll_hook {
         }
     }
 
-    pub fn ensure_top_of_chain_on_click() {
-        if !CAPTURE_ENABLED.load(Ordering::Relaxed) || MODAL_OPEN.load(Ordering::Relaxed) {
-            return;
-        }
-        let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
-        if tid == 0 || any_hook_key_held() {
-            return;
-        }
-        let now = unsafe { GetTickCount64() };
-        let need_pin = !HOOK_ACTIVE.load(Ordering::Acquire)
-            || (now.saturating_sub(LAST_KEY_EVENT_MS.load(Ordering::Relaxed)) >= 600
-                && now.saturating_sub(LAST_REHOOK_MS.load(Ordering::Relaxed)) >= 2_000);
-        if need_pin {
-            unsafe {
-                let _ = PostThreadMessageW(tid, WM_REFRESH_LL_HOOK, 0, 0);
-            }
-        }
-    }
-
-    fn request_unhook_if_idle() {
-        let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
-        if tid != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(tid, WM_UNHOOK_LL_HOOK, 0, 0);
-            }
-        }
-    }
-
     pub fn is_grabbing() -> bool {
         CAPTURE_ENABLED.load(Ordering::Relaxed)
             && !MODAL_OPEN.load(Ordering::Relaxed)
+            && HOOK_ACTIVE.load(Ordering::Acquire)
             && HOOK_THREAD_ID.load(Ordering::Acquire) != 0
     }
 
     pub fn is_hook_active() -> bool {
-        HOOK_ACTIVE.load(Ordering::Acquire) && is_grabbing()
+        is_grabbing()
     }
 
     pub fn is_modifier_latched(code: winit::keyboard::KeyCode) -> bool {
@@ -6517,7 +6479,6 @@ mod win_ll_hook {
         CAPTURE_ENABLED.store(next, Ordering::Relaxed);
         if !next {
             release_all_hook_keys();
-            request_unhook_if_idle();
         } else {
             unsafe {
                 snapshot_pre_grab_keys();
@@ -6533,32 +6494,29 @@ mod win_ll_hook {
         MODAL_OPEN.store(open, Ordering::Relaxed);
         if open {
             release_all_hook_keys();
-            request_unhook_if_idle();
         } else if WINIT_FOCUSED.load(Ordering::Acquire) && CAPTURE_ENABLED.load(Ordering::Relaxed) {
             unsafe {
                 snapshot_pre_grab_keys();
             }
-            request_rehook_if_idle();
+            let now = unsafe { GetTickCount64() };
+            if super::should_repin_ll_hook_on_focus(now, LAST_REHOOK_MS.load(Ordering::Relaxed)) {
+                request_rehook_if_idle();
+            }
         }
     }
 
     pub fn on_focus_changed(focused: bool) {
         WINIT_FOCUSED.store(focused, Ordering::Release);
-        if !focused {
-            release_all_hook_keys();
-            // Cleanly unhook while unfocused so AetherDesk never competes with other remote
-            // desktop software (UU Remote / ToDesk / Sunlogin) or local shell shortcuts.
-            request_unhook_if_idle();
-        } else {
-            // Clear any stale held key bits before taking focus, snapshot keys already held before
-            // entry, and ALWAYS install a fresh WH_KEYBOARD_LL at LIFO #1 so AetherDesk runs ahead
-            // of any other remote desktop software's global hook!
-            release_all_hook_keys();
+        release_all_hook_keys();
+        if focused {
             unsafe {
                 snapshot_pre_grab_keys();
             }
             if CAPTURE_ENABLED.load(Ordering::Relaxed) && !MODAL_OPEN.load(Ordering::Relaxed) {
-                request_rehook_if_idle();
+                let now = unsafe { GetTickCount64() };
+                if super::should_repin_ll_hook_on_focus(now, LAST_REHOOK_MS.load(Ordering::Relaxed)) {
+                    request_rehook_if_idle();
+                }
             }
         }
     }

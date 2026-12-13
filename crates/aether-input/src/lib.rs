@@ -371,13 +371,24 @@ impl InputInjector {
                 }
                 if pressed && !win_imp::is_task_switcher_foreground() {
                     let fg_before = win_imp::current_foreground_window();
+                    let switcher_before = win_imp::is_task_switcher_visible();
                     self.held_keys.retain(|&k| k != (scan_code, extended));
                     self.held_keys.push((scan_code, extended));
                     let send_res = self.send(event);
-                    std::thread::sleep(std::time::Duration::from_millis(35));
-                    if !win_imp::did_alt_tab_take_effect(fg_before) {
+                    // Poll up to 90ms in 15ms steps so Windows 11's XAML Alt+Tab switcher has
+                    // time to materialize without being falsely cancelled, while returning in
+                    // 15ms as soon as the native switcher becomes visible or foreground changes.
+                    let mut took_effect = false;
+                    for _ in 0..6 {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        if win_imp::did_alt_tab_take_effect(fg_before, switcher_before) {
+                            took_effect = true;
+                            break;
+                        }
+                    }
+                    if !took_effect {
                         tracing::info!(
-                            "native SendInput(Alt+Tab) had no effect (Win11 UIAccess or third-party remote hook); activating SwitchToThisWindow fallback"
+                            "native SendInput(Alt+Tab) had no effect after 90ms; activating AttachThreadInput window-switch fallback"
                         );
                         self.held_keys.retain(|&k| k != (scan_code, extended));
                         let _ = self.send(&InputEvent::KeyScanCode {
@@ -620,14 +631,15 @@ pub fn ps2_scancode_to_us_fallback_vk(sc: u16) -> u16 {
 }
 
 /// Returns `true` for PS/2 Set-1 system/modifier/task-switch keys that should be injected with
-/// hardware `KEYEVENTF_SCANCODE` (`wVk = 0, wScan = sc`) on Windows 10/11 (matching RustDesk
-/// `rdev::simulate_code`) so `win32kfull` processes `Alt+Tab`, `Ctrl+Alt+Tab`, `Alt+Esc`,
-/// `Alt+Space`, `Alt+F4`, and `Ctrl+Esc` through the authentic hardware keyboard path.
+/// hardware `KEYEVENTF_SCANCODE` (`wVk = 0, wScan = sc`) on Windows 10/11 — matching Sunshine
+/// (`input.cpp`), RustDesk (`rdev::simulate_code`), and TigerVNC (`doScanCodeEvent`) — so
+/// `win32kfull` processes `Win`, `Win+*`, `Alt+Tab`, `Ctrl+Alt+Tab`, `Alt+Esc`, `Alt+Space`,
+/// `Alt+F4`, and `Ctrl+Esc` through the authentic hardware keyboard path.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn should_use_scancode_mode_win32(sc: u16, extended: bool) -> bool {
     let sc = sc & 0xFF;
     if extended {
-        matches!(sc, 0x1D | 0x38) // RCtrl, RAlt
+        matches!(sc, 0x1D | 0x38 | 0x5B | 0x5C | 0x5D) // RCtrl, RAlt, LWin, RWin, Apps
     } else {
         matches!(sc, 0x01 | 0x0F | 0x1D | 0x2A | 0x36 | 0x38) // Esc, Tab, LCtrl, LShift, RShift, LAlt
     }
@@ -695,7 +707,9 @@ mod scancode_vk_tests {
         assert!(should_use_scancode_mode_win32(0x38, true)); // RAlt
         assert!(should_use_scancode_mode_win32(0x0F, false)); // Tab
         assert!(should_use_scancode_mode_win32(0x1D, false)); // LCtrl
-        assert!(!should_use_scancode_mode_win32(0x5B, true)); // LWin keeps explicit VK_LWIN
+        assert!(should_use_scancode_mode_win32(0x5B, true)); // LWin uses hardware scancode + extended
+        assert!(should_use_scancode_mode_win32(0x5C, true)); // RWin uses hardware scancode + extended
+        assert!(should_use_scancode_mode_win32(0x5D, true)); // Apps uses hardware scancode + extended
         assert!(!should_use_scancode_mode_win32(0x1E, false)); // 'A' keeps layout VK
 
         assert_eq!(alt_tab_cycle_next_index(0, 0, false), None);
@@ -914,12 +928,83 @@ mod win_imp {
         }
     }
 
-    pub fn did_alt_tab_take_effect(fg_before: isize) -> bool {
-        let fg_now = unsafe { GetForegroundWindow() };
-        (fg_now != 0 && fg_now != fg_before) || is_task_switcher_foreground()
+    /// Detects visible Windows 10/11 Task Switcher overlays even before `GetForegroundWindow()`
+    /// updates (important for Windows 11's XAML `XamlExplorerHostIslandWindow` / `MultitaskingViewFrame`).
+    pub fn is_task_switcher_visible() -> bool {
+        const CLASSES: &[&[u16]] = &[
+            &[
+                b'M' as u16, b'u' as u16, b'l' as u16, b't' as u16, b'i' as u16, b't' as u16,
+                b'a' as u16, b's' as u16, b'k' as u16, b'i' as u16, b'n' as u16, b'g' as u16,
+                b'V' as u16, b'i' as u16, b'e' as u16, b'w' as u16, b'F' as u16, b'r' as u16,
+                b'a' as u16, b'm' as u16, b'e' as u16, 0,
+            ],
+            &[
+                b'T' as u16, b'a' as u16, b's' as u16, b'k' as u16, b'S' as u16, b'w' as u16,
+                b'i' as u16, b't' as u16, b'c' as u16, b'h' as u16, b'e' as u16, b'r' as u16,
+                b'W' as u16, b'n' as u16, b'd' as u16, 0,
+            ],
+            &[
+                b'X' as u16, b'a' as u16, b'm' as u16, b'l' as u16, b'E' as u16, b'x' as u16,
+                b'p' as u16, b'l' as u16, b'o' as u16, b'r' as u16, b'e' as u16, b'r' as u16,
+                b'H' as u16, b'o' as u16, b's' as u16, b't' as u16, b'I' as u16, b's' as u16,
+                b'l' as u16, b'a' as u16, b'n' as u16, b'd' as u16, b'W' as u16, b'i' as u16,
+                b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16, 0,
+            ],
+        ];
+        unsafe {
+            if is_task_switcher_foreground() {
+                return true;
+            }
+            for cls in CLASSES {
+                let hwnd = FindWindowW(cls.as_ptr(), std::ptr::null());
+                if hwnd != 0 && IsWindowVisible(hwnd) != 0 && !is_window_dwm_cloaked(hwnd) {
+                    return true;
+                }
+            }
+            false
+        }
     }
 
-    /// Non-UIAccess `Alt+Tab` / `Alt+Shift+Tab` fallback window switcher.
+    pub fn did_alt_tab_take_effect(fg_before: isize, switcher_before: bool) -> bool {
+        let fg_now = unsafe { GetForegroundWindow() };
+        (fg_now != 0 && fg_now != fg_before)
+            || is_task_switcher_foreground()
+            || (!switcher_before && is_task_switcher_visible())
+    }
+
+    unsafe fn activate_window_reliably(target: isize) {
+        const SW_RESTORE: i32 = 9;
+        const ASFW_ANY: u32 = 0xFFFF_FFFF;
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if fg != 0 {
+            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+        } else {
+            0
+        };
+        let target_tid = GetWindowThreadProcessId(target, std::ptr::null_mut());
+        let attached_fg =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let attached_target = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+        if IsIconic(target) != 0 {
+            let _ = ShowWindow(target, SW_RESTORE);
+        }
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        SwitchToThisWindow(target, 1);
+        if attached_target {
+            let _ = AttachThreadInput(cur_tid, target_tid, 0);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+    }
+
+    /// Non-UIAccess / blocked-switcher `Alt+Tab` / `Alt+Shift+Tab` fallback window switcher.
     pub fn step_alt_tab_fallback(cycle: &mut WinAltTabCycle, reverse: bool) {
         let _ = ensure_thread_on_input_desktop(true, false);
         unsafe {
@@ -969,8 +1054,9 @@ mod win_imp {
                 if !cycle.logged_once {
                     cycle.logged_once = true;
                     tracing::info!(
-                        "Alt+Tab using Z-order SwitchToThisWindow fallback ({} windows; Host lacks TokenUIAccess)",
-                        cycle.windows.len()
+                        "Alt+Tab using AttachThreadInput Z-order fallback ({} windows; ui_access={})",
+                        cycle.windows.len(),
+                        has_ui_access_cached()
                     );
                 }
             }
@@ -979,7 +1065,7 @@ mod win_imp {
             {
                 cycle.index = next_idx;
                 let target = cycle.windows[next_idx];
-                SwitchToThisWindow(target, 1);
+                activate_window_reliably(target);
             }
         }
     }
@@ -1438,7 +1524,19 @@ mod win_imp {
         fn GetWindowLongW(hwnd: isize, n_index: i32) -> i32;
         fn GetWindowTextLengthW(hwnd: isize) -> i32;
         fn GetClassNameW(hwnd: isize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+        fn BringWindowToTop(hwnd: isize) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
         fn SwitchToThisWindow(hwnd: isize, f_unknown: i32);
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
     }
 
     #[link(name = "wtsapi32")]
@@ -1452,6 +1550,7 @@ mod win_imp {
         fn RevertToSelf() -> i32;
     }
 
+    const DF_ALLOWOTHERACCOUNTHOOK: u32 = 0x0001;
     const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
     const DESKTOP_SWITCH_AND_IO: u32 = 0x01FF;
     const UOI_NAME: i32 = 2;
@@ -1506,7 +1605,7 @@ mod win_imp {
 
     fn query_live_input_desktop_name() -> Option<String> {
         unsafe {
-            let mut hdesk = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
+            let mut hdesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, 0, GENERIC_ALL_ACCESS);
             if hdesk == 0 {
                 hdesk = OpenInputDesktop(0, 0, DESKTOP_SWITCH_AND_IO);
             }
@@ -1533,7 +1632,7 @@ mod win_imp {
             }
             st.last_check = Instant::now();
             unsafe {
-                let mut hdesk = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
+                let mut hdesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, 0, GENERIC_ALL_ACCESS);
                 if hdesk == 0 {
                     hdesk = OpenInputDesktop(0, 0, DESKTOP_SWITCH_AND_IO);
                 }
