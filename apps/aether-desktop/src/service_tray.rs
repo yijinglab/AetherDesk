@@ -35,18 +35,19 @@ mod win_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW,
-        DefWindowProcW, DestroyMenu, DispatchMessageW, EnumWindows, FindWindowW, GetCursorPos,
-        GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsWindowVisible, LoadIconW,
-        PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowPos,
-        ShowWindow, TrackPopupMenu, TranslateMessage, ASFW_ANY, CW_USEDEFAULT, HWND_NOTOPMOST,
-        HWND_TOPMOST, IDI_APPLICATION, MF_STRING, MSG, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-        SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY,
+        DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
+        GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsWindowVisible,
+        LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+        SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, ASFW_ANY, CW_USEDEFAULT,
+        HWND_NOTOPMOST, HWND_TOPMOST, IDI_APPLICATION, MF_STRING, MSG, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY,
         WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
 
     const SERVICE_NAME_STR: &str = "AetherDeskSvc";
     const WM_TRAY_CALLBACK: u32 = WM_APP + 42;
     const WM_WAKE_EXISTING: u32 = WM_APP + 43;
+    const WM_SHUTDOWN_TRAY: u32 = WM_APP + 44;
     const CMD_SHOW_WINDOW: usize = 1001;
     const CMD_QUIT_APP: usize = 1002;
     const HKEY_LOCAL_MACHINE: isize = (0x8000_0002u32 as i32) as isize;
@@ -162,9 +163,36 @@ mod win_impl {
         state: i32,
     }
 
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
+        fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> isize;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowTextW(h_wnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
     }
 
     #[link(name = "wtsapi32")]
@@ -323,7 +351,7 @@ mod win_impl {
     }
 
     /// Destroys the current process's hidden tray window and removes its system tray icon before
-    /// spawning a freshly self-updated process so single-instance detection never races.
+    /// exiting or spawning a freshly self-updated process so single-instance detection never races.
     pub fn shutdown_system_tray() {
         let raw = TRAY_HWND.swap(0, Ordering::AcqRel);
         if raw == 0 {
@@ -336,7 +364,137 @@ mod win_impl {
             nid.hWnd = hwnd;
             nid.uID = 1;
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-            let _ = PostMessageW(hwnd, WM_DESTROY, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(hwnd, WM_SHUTDOWN_TRAY, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn list_other_aether_desktop_pids() -> Vec<u32> {
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+        let my_pid = unsafe { GetCurrentProcessId() };
+        let mut pids = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == 0 || snap == -1 {
+                return pids;
+            }
+            let mut entry = ProcessEntry32W {
+                dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+                cnt_usage: 0,
+                th32_process_id: 0,
+                th32_default_heap_id: 0,
+                th32_module_id: 0,
+                cnt_threads: 0,
+                th32_parent_process_id: 0,
+                pc_pri_class_base: 0,
+                dw_flags: 0,
+                sz_exe_file: [0u16; 260],
+            };
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    let pid = entry.th32_process_id;
+                    if pid != 0 && pid != my_pid {
+                        let len = entry
+                            .sz_exe_file
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(entry.sz_exe_file.len());
+                        let name = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+                        if super::is_aether_desktop_image_name(&name) && !pids.contains(&pid) {
+                            pids.push(pid);
+                        }
+                    }
+                    entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(HANDLE(snap as *mut c_void));
+        }
+        pids
+    }
+
+    /// Posts `WM_AETHER_FORCE_QUIT` to all top-level windows belonging to `target_pids` AND to any
+    /// orphaned `aether-desktop.exe` viewport window (`"AetherDesk v..."`), returning every viewer
+    /// PID that was signaled so the caller can wait briefly for clean `Disconnect` before force-kill.
+    pub fn signal_force_quit_to_viewer_windows(known_pids: &[u32]) -> Vec<u32> {
+        struct EnumCtx {
+            my_pid: u32,
+            known_pids: Vec<u32>,
+            aether_pids: Vec<u32>,
+            signaled_pids: Vec<u32>,
+        }
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam.0 as *mut EnumCtx);
+            let mut pid: u32 = 0;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == ctx.my_pid {
+                return BOOL(1);
+            }
+            let mut matched = ctx.known_pids.contains(&pid);
+            if !matched && ctx.aether_pids.contains(&pid) {
+                let mut title = [0u16; 128];
+                let len = GetWindowTextW(hwnd.0, title.as_mut_ptr(), title.len() as i32);
+                if len > 0 {
+                    let s = String::from_utf16_lossy(&title[..len as usize]);
+                    if s.starts_with("AetherDesk v") {
+                        matched = true;
+                    }
+                }
+            }
+            if matched {
+                let _ = PostMessageW(
+                    hwnd,
+                    aether_proto::WM_AETHER_FORCE_QUIT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+                if !ctx.signaled_pids.contains(&pid) {
+                    ctx.signaled_pids.push(pid);
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut ctx = EnumCtx {
+            my_pid: unsafe { GetCurrentProcessId() },
+            known_pids: known_pids.to_vec(),
+            aether_pids: list_other_aether_desktop_pids(),
+            signaled_pids: known_pids.to_vec(),
+        };
+        unsafe {
+            let _ = EnumWindows(
+                Some(enum_proc),
+                LPARAM((&mut ctx as *mut EnumCtx) as isize),
+            );
+        }
+        ctx.signaled_pids
+    }
+
+    /// Terminates every other `aether-desktop.exe` / `aether-desktop.exe.old*` process (stale
+    /// Launchers, orphaned `--internal-viewer` windows, orphaned `--headless-host` / `--clipboard-helper`
+    /// workers) and waits until they exit cleanly from the OS kernel before self-update relaunch.
+    pub fn terminate_all_other_aether_processes() {
+        const PROCESS_TERMINATE: u32 = 0x0001;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        let pids = list_other_aether_desktop_pids();
+        if pids.is_empty() {
+            return;
+        }
+        let mut handles: Vec<HANDLE> = Vec::with_capacity(pids.len());
+        unsafe {
+            for pid in pids {
+                let raw = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid);
+                if raw != 0 {
+                    let h = HANDLE(raw as *mut c_void);
+                    let _ = TerminateProcess(h, 0);
+                    handles.push(h);
+                }
+            }
+            for h in handles {
+                let _ = WaitForSingleObject(h, 1500);
+                let _ = CloseHandle(h);
+            }
         }
     }
 
@@ -517,8 +675,13 @@ mod win_impl {
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     if let Ok(hmenu) = CreatePopupMenu() {
-                        let _ = AppendMenuW(hmenu, MF_STRING, CMD_SHOW_WINDOW, w!("Show AetherDesk"));
-                        let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT_APP, w!("Quit AetherDesk"));
+                        let _ = AppendMenuW(hmenu, MF_STRING, CMD_SHOW_WINDOW, w!("打开 AetherDesk"));
+                        let _ = AppendMenuW(
+                            hmenu,
+                            MF_STRING,
+                            CMD_QUIT_APP,
+                            w!("退出 AetherDesk（断开连接）"),
+                        );
                         let _ = SetForegroundWindow(hwnd);
                         let _ = TrackPopupMenu(
                             hmenu,
@@ -550,6 +713,10 @@ mod win_impl {
                     }
                     _ => {}
                 }
+                LRESULT(0)
+            }
+            WM_SHUTDOWN_TRAY => {
+                let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -1443,6 +1610,20 @@ mod win_impl {
     pub fn wait_for_previous_tray_exit(_max_wait: std::time::Duration) {}
     pub fn stop_service_if_running() {}
     pub fn bring_main_window_to_front() {}
+    pub fn signal_force_quit_to_viewer_windows(known_pids: &[u32]) -> Vec<u32> {
+        known_pids.to_vec()
+    }
+    pub fn terminate_all_other_aether_processes() {}
+}
+
+/// Returns `true` for executable filenames belonging to AetherDesk (`aether-desktop.exe`,
+/// `aether-desktop.exe.old*`, `aether-desktop.exe.new*`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_aether_desktop_image_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "aether-desktop.exe"
+        || lower.starts_with("aether-desktop.exe.old")
+        || lower.starts_with("aether-desktop.exe.new")
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1453,7 +1634,24 @@ pub use win_impl::{
     ensure_software_sas_policy, install_and_start_service, installed_service_exe_matches_current,
     is_gui_instance_running, is_service_installed, is_service_running,
     notify_existing_instance_to_show, prompt_console_manual_approval,
-    run_windows_service_dispatcher, shutdown_system_tray, spawn_system_tray,
-    stop_service_if_running, uninstall_service, wait_for_previous_tray_exit,
+    run_windows_service_dispatcher, shutdown_system_tray, signal_force_quit_to_viewer_windows,
+    spawn_system_tray, stop_service_if_running, terminate_all_other_aether_processes,
+    uninstall_service, wait_for_previous_tray_exit,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::is_aether_desktop_image_name;
+
+    #[test]
+    fn matches_aether_desktop_and_staged_update_images_only() {
+        assert!(is_aether_desktop_image_name("aether-desktop.exe"));
+        assert!(is_aether_desktop_image_name("Aether-Desktop.EXE"));
+        assert!(is_aether_desktop_image_name("aether-desktop.exe.old"));
+        assert!(is_aether_desktop_image_name("aether-desktop.exe.old.1765500000"));
+        assert!(is_aether_desktop_image_name("aether-desktop.exe.new.1234.abcd"));
+        assert!(!is_aether_desktop_image_name("aether-relay.exe"));
+        assert!(!is_aether_desktop_image_name("explorer.exe"));
+    }
+}
 

@@ -763,6 +763,11 @@ pub const AETHER_INJECTED_EXTRA_INFO: usize = 0xAE74_E105;
 /// opens the local Start Menu without echoing back into the remote session.
 pub const AETHER_LOCAL_MASK_EXTRA_INFO: usize = 0xAE74_E106;
 
+/// Custom Win32 message (`WM_APP + 0x51`) posted by the Launcher to `--internal-viewer` windows on
+/// user quit so each active remote viewport sends a clean `ControlMessage::Disconnect` to its Host,
+/// unhooks `WH_KEYBOARD_LL`, and exits immediately without showing a confirmation modal.
+pub const WM_AETHER_FORCE_QUIT: u32 = 0x8051;
+
 /// Merges adjacent mouse-motion and mouse-wheel events while preserving ordering across barriers.
 ///
 /// * consecutive absolute [`InputEvent::MouseMove`]: latest position wins (a position is a state).

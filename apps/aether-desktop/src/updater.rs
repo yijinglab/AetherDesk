@@ -841,6 +841,11 @@ pub fn apply_staged_binary_and_relaunch(
     if is_process_elevated() && crate::service_tray::is_service_installed() {
         crate::service_tray::stop_service_if_running();
     }
+    // Guarantee ZERO stale `aether-desktop.exe` processes (orphaned `--internal-viewer`,
+    // `--headless-host`, `--clipboard-helper`, or old Launchers) survive across self-update so
+    // `WH_KEYBOARD_LL` (Win / Alt+Tab) and `AetherDeskSvc` (`TokenUIAccess`) immediately run on
+    // the freshly installed binary without ever needing a manual Task Manager kill!
+    crate::service_tray::terminate_all_other_aether_processes();
 
     let mut backup_old = exe_dir.join(format!("{exe_name}.old"));
     if backup_old.exists() && fs::remove_file(&backup_old).is_err() {

@@ -339,37 +339,59 @@ impl InputInjector {
             }
         }
         // Windows 10/11 `win32kfull.sys` silently drops `SendInput(Alt+Tab)` from ANY process
-        // lacking `TokenUIAccess = 1` (even elevated Administrator GUIs running without
-        // `AetherDeskSvc`). When `!has_ui_access()`, intercept `Alt+Tab` / `Alt+Shift+Tab` and
-        // switch top-level windows directly via `SwitchToThisWindow(..., TRUE)` so task switching
-        // works smoothly regardless of whether `AetherDeskSvc` is installed.
+        // lacking `TokenUIAccess = 1` (and can also drop it on unsigned binaries or when another
+        // remote desktop software's Host `WH_KEYBOARD_LL` hook swallows `Alt+Tab`).
+        // - Without UIAccess: switch directly via `SwitchToThisWindow(..., TRUE)`.
+        // - With UIAccess: try native `SendInput(Alt+Tab)` first so the native Task Switcher HUD
+        //   appears when allowed; verify within 35ms whether the switcher opened or foreground
+        //   changed, and seamlessly fall back to `SwitchToThisWindow` if silently swallowed!
         #[cfg(target_os = "windows")]
-        if !has_ui_access() {
-            if let InputEvent::KeyScanCode {
-                scan_code,
-                extended,
-                pressed,
-            } = *event
-            {
-                let sc = scan_code & 0xFF;
-                let alt_held = self.held_keys.iter().any(|&(k, _)| (k & 0xFF) == 0x38);
-                let win_held = self
+        if let InputEvent::KeyScanCode {
+            scan_code,
+            extended,
+            pressed,
+        } = *event
+        {
+            let sc = scan_code & 0xFF;
+            let alt_held = self.held_keys.iter().any(|&(k, _)| (k & 0xFF) == 0x38);
+            let win_held = self
+                .held_keys
+                .iter()
+                .any(|&(k, _)| matches!(k & 0xFF, 0x5B | 0x5C));
+            if !extended && sc == 0x0F && alt_held && !win_held {
+                let reverse = self
                     .held_keys
                     .iter()
-                    .any(|&(k, _)| matches!(k & 0xFF, 0x5B | 0x5C));
-                if !extended && sc == 0x0F && alt_held && !win_held {
+                    .any(|&(k, _)| matches!(k & 0xFF, 0x2A | 0x36));
+                if !has_ui_access() || self.alt_tab_cycle.is_active() {
                     if pressed {
-                        let reverse = self
-                            .held_keys
-                            .iter()
-                            .any(|&(k, _)| matches!(k & 0xFF, 0x2A | 0x36));
                         win_imp::step_alt_tab_fallback(&mut self.alt_tab_cycle, reverse);
                     }
                     return Ok(());
                 }
-                if !pressed && sc == 0x38 && self.alt_tab_cycle.is_active() {
-                    self.alt_tab_cycle.reset();
+                if pressed && !win_imp::is_task_switcher_foreground() {
+                    let fg_before = win_imp::current_foreground_window();
+                    self.held_keys.retain(|&k| k != (scan_code, extended));
+                    self.held_keys.push((scan_code, extended));
+                    let send_res = self.send(event);
+                    std::thread::sleep(std::time::Duration::from_millis(35));
+                    if !win_imp::did_alt_tab_take_effect(fg_before) {
+                        tracing::info!(
+                            "native SendInput(Alt+Tab) had no effect (Win11 UIAccess or third-party remote hook); activating SwitchToThisWindow fallback"
+                        );
+                        self.held_keys.retain(|&k| k != (scan_code, extended));
+                        let _ = self.send(&InputEvent::KeyScanCode {
+                            scan_code,
+                            extended,
+                            pressed: false,
+                        });
+                        win_imp::step_alt_tab_fallback(&mut self.alt_tab_cycle, reverse);
+                    }
+                    return send_res;
                 }
+            }
+            if !pressed && sc == 0x38 && self.alt_tab_cycle.is_active() {
+                self.alt_tab_cycle.reset();
             }
         }
         match *event {
@@ -628,11 +650,23 @@ fn alt_tab_cycle_next_index(current: usize, len: usize, reverse: bool) -> Option
     }
 }
 
+/// Returns `true` for known Windows 10/11 native Alt+Tab Task Switcher window class names.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_windows_task_switcher_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "MultitaskingViewFrame"
+            | "TaskSwitcherWnd"
+            | "XamlExplorerHostIslandWindow"
+            | "ForegroundStaging"
+    )
+}
+
 #[cfg(test)]
 mod scancode_vk_tests {
     use super::{
-        alt_tab_cycle_next_index, ps2_scancode_to_invariant_vk, ps2_scancode_to_us_fallback_vk,
-        should_use_scancode_mode_win32,
+        alt_tab_cycle_next_index, is_windows_task_switcher_class, ps2_scancode_to_invariant_vk,
+        ps2_scancode_to_us_fallback_vk, should_use_scancode_mode_win32,
     };
 
     #[test]
@@ -670,6 +704,10 @@ mod scancode_vk_tests {
         assert_eq!(alt_tab_cycle_next_index(2, 3, false), Some(0));
         assert_eq!(alt_tab_cycle_next_index(0, 3, true), Some(2));
         assert_eq!(alt_tab_cycle_next_index(2, 3, true), Some(1));
+        assert!(is_windows_task_switcher_class("MultitaskingViewFrame"));
+        assert!(is_windows_task_switcher_class("XamlExplorerHostIslandWindow"));
+        assert!(is_windows_task_switcher_class("TaskSwitcherWnd"));
+        assert!(!is_windows_task_switcher_class("Notepad"));
     }
 }
 
@@ -853,6 +891,32 @@ mod win_imp {
         let list = &mut *(lparam as *mut Vec<isize>);
         list.push(hwnd);
         1
+    }
+
+    pub fn current_foreground_window() -> isize {
+        let _ = ensure_thread_on_input_desktop(true, false);
+        unsafe { GetForegroundWindow() }
+    }
+
+    pub fn is_task_switcher_foreground() -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg == 0 {
+                return false;
+            }
+            let mut cls = [0u16; 64];
+            let len = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32);
+            if len <= 0 {
+                return false;
+            }
+            let name = String::from_utf16_lossy(&cls[..len as usize]);
+            super::is_windows_task_switcher_class(&name)
+        }
+    }
+
+    pub fn did_alt_tab_take_effect(fg_before: isize) -> bool {
+        let fg_now = unsafe { GetForegroundWindow() };
+        (fg_now != 0 && fg_now != fg_before) || is_task_switcher_foreground()
     }
 
     /// Non-UIAccess `Alt+Tab` / `Alt+Shift+Tab` fallback window switcher.

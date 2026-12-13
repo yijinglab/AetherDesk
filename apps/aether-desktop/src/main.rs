@@ -1955,7 +1955,11 @@ fn main() -> anyhow::Result<()> {
 
     #[cfg(target_os = "windows")]
     if !is_process_elevated() && !std::env::args().any(|a| a == "--no-auto-elevate") {
-        if let Ok(true) = relaunch_as_admin_with_args(&["--no-auto-elevate"]) {
+        let mut elevate_args = vec!["--no-auto-elevate"];
+        if after_update {
+            elevate_args.push("--after-update");
+        }
+        if let Ok(true) = relaunch_as_admin_with_args(&elevate_args) {
             return Ok(());
         }
     }
@@ -2080,7 +2084,8 @@ fn main() -> anyhow::Result<()> {
     // binary path, or unified Short Code changed, so Lock Screen / UAC / Clipboard fixes activate
     // immediately without leaving an older service binary silently owning Host sessions.
     if is_process_elevated() && service_tray::is_service_installed() {
-        let needs_restart = !service_tray::is_service_running()
+        let needs_restart = after_update
+            || !service_tray::is_service_running()
             || !service_tray::installed_service_exe_matches_current()
             || existing_svc_status.as_ref().is_none_or(|st| {
                 st.version != env!("CARGO_PKG_VERSION")
@@ -2089,6 +2094,18 @@ fn main() -> anyhow::Result<()> {
         if needs_restart {
             if let Err(err) = service_tray::ensure_service_updated_and_running() {
                 tracing::warn!("auto-update of AetherDeskSvc failed: {err:#}");
+            } else if after_update {
+                // Wait briefly for the freshly restarted `--headless-host` (`TokenUIAccess = 1`)
+                // to publish its updated status before auto-relaunching Viewers.
+                let deadline = Instant::now() + Duration::from_millis(1200);
+                while Instant::now() < deadline {
+                    if read_json_file::<ServiceHostStatus>(&service_status_path())
+                        .is_some_and(|st| st.version == env!("CARGO_PKG_VERSION"))
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(60));
+                }
             }
         }
     } else if !is_process_elevated() && service_tray::is_service_running() {
@@ -3075,15 +3092,20 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Show main window immediately on startup and force foreground Z-order above other apps.
+    // Show main window immediately on startup; only pull Launcher to the very front when we are
+    // NOT immediately auto-relaunching remote viewport windows after self-update (otherwise the
+    // delayed 80ms foreground steal races with the newly opened `--internal-viewer` focus/hook!).
     ui.show()?;
-    service_tray::bring_main_window_to_front();
-    if !pending_update_viewers.is_empty() {
+    let auto_relaunching_viewers = !pending_update_viewers.is_empty();
+    if !auto_relaunching_viewers {
+        service_tray::bring_main_window_to_front();
+    }
+    if auto_relaunching_viewers {
         let ui_relaunch = ui.as_weak();
         let kp_relaunch = known_peers_store.clone();
         let pa_relaunch = peer_auth_store.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(350));
+            std::thread::sleep(Duration::from_millis(260));
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(w) = ui_relaunch.upgrade() {
                     w.set_status_text(
@@ -3104,8 +3126,7 @@ fn main() -> anyhow::Result<()> {
                 }
             });
         });
-    }
-    {
+    } else {
         let ui_fg = ui.as_weak();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(80));
@@ -3117,12 +3138,49 @@ fn main() -> anyhow::Result<()> {
         });
     }
     slint::run_event_loop_until_quit()?;
-    // Normal user close/quit: clear any stale update leases and immediately rotate AetherDeskSvc's
-    // temporary 6-digit passcode so a closed-and-reopened instance NEVER reuses an old passcode.
+    // Normal user close / bottom-right tray Quit:
+    // 1. Remove system tray icon immediately.
+    // 2. Gracefully disconnect & terminate ALL active `--internal-viewer` remote control windows
+    //    (including orphaned viewers) so remote Hosts immediately receive `Disconnect`.
+    // 3. Gracefully disconnect any active incoming Host session (both in-process GUI Host and
+    //    `AetherDeskSvc` `--headless-host`), shut down our QUIC node, clear update leases, and
+    //    rotate the temporary 6-digit passcode so nothing stays connected after quitting!
+    service_tray::shutdown_system_tray();
+    let _ = viewer_worker::disconnect_and_terminate_all_viewers(false);
+
+    if let Some(sess) = active_session.lock().clone() {
+        sess.stop_flag.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_millis(450);
+        while !sess.finished.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    if let Some(node) = shared_node.write().take() {
+        let _ = rt.block_on(tokio::time::timeout(
+            Duration::from_millis(350),
+            node.shutdown(),
+        ));
+    }
+
     clear_one_time_update_passcode_lease();
     clear_one_time_update_viewer_lease();
+    let svc_was_sharing = service_tray::is_service_running()
+        && read_json_file::<ServiceHostStatus>(&service_status_path())
+            .is_some_and(|st| !st.active_sharing_banner.trim().is_empty());
     ipc_cmd.update(|c| {
+        c.disconnect_seq = c.disconnect_seq.wrapping_add(1).max(1);
         c.active_passcode = generate_6digit_passcode();
     });
-    Ok(())
+    if svc_was_sharing {
+        let deadline = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < deadline {
+            let cleared = read_json_file::<ServiceHostStatus>(&service_status_path())
+                .is_some_and(|st| st.active_sharing_banner.trim().is_empty());
+            if cleared {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(45));
+        }
+    }
+    std::process::exit(0);
 }

@@ -110,8 +110,37 @@ fn allow_child_foreground(pid: u32) {
 }
 
 #[cfg(target_os = "windows")]
+fn wait_for_pids_exit(pids: &[u32], timeout_ms: u32) {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> isize;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
+    for &pid in pids {
+        let remaining = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis() as u32;
+        unsafe {
+            let h = OpenProcess(SYNCHRONIZE, 0, pid);
+            if h != 0 {
+                let _ = WaitForSingleObject(h, remaining);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn terminate_viewer_pid(pid: u32) {
     const PROCESS_TERMINATE: u32 = 0x0001;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(
@@ -120,12 +149,14 @@ fn terminate_viewer_pid(pid: u32) {
             dw_process_id: u32,
         ) -> isize;
         fn TerminateProcess(h_process: isize, u_exit_code: u32) -> i32;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
         fn CloseHandle(h_object: isize) -> i32;
     }
     unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        let h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid);
         if h != 0 {
             let _ = TerminateProcess(h, 0);
+            let _ = WaitForSingleObject(h, 1000);
             let _ = CloseHandle(h);
         }
     }
@@ -138,10 +169,15 @@ fn terminate_viewer_pid(pid: u32) {
         .status();
 }
 
-/// Snapshots all currently open `--internal-viewer` child sessions, suppresses disconnect error
-/// dialogs on the outgoing Launcher UI, and terminates the stale pre-update child processes so the
-/// freshly updated `--after-update` Launcher can seamlessly relaunch them onto the new binary.
-pub fn drain_active_viewers_for_update_handoff() -> Vec<ViewerLaunchSpec> {
+/// Disconnects and terminates ALL open `--internal-viewer` sessions (including any orphaned
+/// viewer windows from previous launches on Windows):
+/// - `for_update == false` (User tray/window Quit): first posts `WM_AETHER_FORCE_QUIT` so each
+///   viewer sends a clean `ControlMessage::Disconnect` to its remote Host and uninstalls its
+///   `WH_KEYBOARD_LL` hook, waits up to 420 ms, then force-terminates any stragglers.
+/// - `for_update == true` (Self-update handoff): force-terminates tracked pre-update viewer
+///   processes synchronously (`WaitForSingleObject`) without sending explicit user-disconnect,
+///   returning their specs so `--after-update` relaunches them cleanly on the new binary.
+pub fn disconnect_and_terminate_all_viewers(for_update: bool) -> Vec<ViewerLaunchSpec> {
     let entries: Vec<ActiveViewerEntry> = {
         let mut guard = active_viewers()
             .lock()
@@ -149,12 +185,35 @@ pub fn drain_active_viewers_for_update_handoff() -> Vec<ViewerLaunchSpec> {
         std::mem::take(&mut *guard)
     };
     let mut specs = Vec::with_capacity(entries.len());
+    let mut known_pids = Vec::with_capacity(entries.len());
     for entry in entries {
         entry.suppressed_for_update.store(true, Ordering::Release);
-        terminate_viewer_pid(entry.pid);
+        known_pids.push(entry.pid);
         specs.push(entry.spec);
     }
+
+    if !for_update {
+        let all_pids = crate::service_tray::signal_force_quit_to_viewer_windows(&known_pids);
+        #[cfg(target_os = "windows")]
+        if !all_pids.is_empty() {
+            wait_for_pids_exit(&all_pids, 420);
+        }
+        for pid in all_pids {
+            terminate_viewer_pid(pid);
+        }
+    } else {
+        for pid in known_pids {
+            terminate_viewer_pid(pid);
+        }
+    }
     specs
+}
+
+/// Snapshots all currently open `--internal-viewer` child sessions, suppresses disconnect error
+/// dialogs on the outgoing Launcher UI, and terminates the stale pre-update child processes so the
+/// freshly updated `--after-update` Launcher can seamlessly relaunch them onto the new binary.
+pub fn drain_active_viewers_for_update_handoff() -> Vec<ViewerLaunchSpec> {
+    disconnect_and_terminate_all_viewers(true)
 }
 
 fn normalize_viewer_target_key(raw: &str) -> String {
