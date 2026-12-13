@@ -263,20 +263,30 @@ component NavTabButton inherits Rectangle {
     in property <int> badge-count: 0;
     callback clicked();
 
-    height: 52px;
-    border-radius: 10px;
+    height: 54px;
+    border-radius: 11px;
     border-width: 1px;
     border-color: root.active
-        ? (root.dark-mode ? #6366f138 : #4f46e51c)
+        ? (root.dark-mode ? #6366f140 : #4f46e522)
         : transparent;
     background: root.active
         ? (root.dark-mode ? #1e1b4b : #eef2ff)
-        : (ta.has-hover ? (root.dark-mode ? #ffffff0d : #0f172a08) : transparent);
+        : (ta.has-hover ? (root.dark-mode ? #ffffff0d : #0f172a07) : transparent);
     animate background { duration: 120ms; }
 
     property <color> fg: root.active
         ? (root.dark-mode ? #818cf8 : #4f46e5)
         : (root.dark-mode ? #94a3b8 : #64748b);
+
+    // Sleek left active indicator bar
+    if root.active : Rectangle {
+        x: 2px;
+        y: (parent.height - self.height) / 2;
+        width: 3px;
+        height: 22px;
+        border-radius: 1.5px;
+        background: root.dark-mode ? #818cf8 : #4f46e5;
+    }
 
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -383,10 +393,14 @@ component NavTabButton inherits Rectangle {
 export component MainWindow inherits Window {
     title: "AetherDesk";
     icon: @image-url("../assets/aetherdesk-256.png");
-    min-width: 820px;
-    min-height: 560px;
-    preferred-width: 880px;
-    preferred-height: 590px;
+    // Fixed studio-proportioned Launcher size: natively disables OS maximize button,
+    // edge resizing, and double-click titlebar maximize across Windows, macOS, and Linux.
+    width: 920px;
+    height: 620px;
+    min-width: 920px;
+    max-width: 920px;
+    min-height: 620px;
+    max-height: 620px;
     background: root.bg-window;
 
     init => {
@@ -398,13 +412,14 @@ export component MainWindow inherits Window {
     in-out property <int> active-tab: 0;
     in-out property <bool> hide-local-passcode: false;
 
-    property <color> bg-window: root.dark-mode ? #0f131b : #f6f7f9;
-    property <color> bg-rail: root.dark-mode ? #0b0e14 : #f1f3f7;
+    property <color> bg-window: root.dark-mode ? #0f131b : #f4f6fa;
+    property <color> bg-rail: root.dark-mode ? #0b0e14 : #f8fafc;
+    property <color> bg-header: root.dark-mode ? #0f131b : #ffffff;
     property <color> bg-card: root.dark-mode ? #151a24 : #ffffff;
-    property <color> bg-subtle: root.dark-mode ? #0c1017 : #f3f5f8;
-    property <color> bg-track: root.dark-mode ? #0f1522 : #f1f5f9;
-    property <color> border-col: root.dark-mode ? #ffffff14 : #0f172a0f;
-    property <color> shadow-card: root.dark-mode ? #00000040 : #0f172a0b;
+    property <color> bg-subtle: root.dark-mode ? #0c1017 : #f8fafc;
+    property <color> bg-track: root.dark-mode ? #0f1522 : #eef2f6;
+    property <color> border-col: root.dark-mode ? #ffffff14 : #0f172a10;
+    property <color> shadow-card: root.dark-mode ? #00000040 : #0f172a0d;
     property <color> text-primary: root.dark-mode ? #f1f5f9 : #0f172a;
     property <color> text-secondary: root.dark-mode ? #94a3b8 : #475569;
     property <color> text-muted: root.dark-mode ? #64748b : #64748b;
@@ -415,7 +430,7 @@ export component MainWindow inherits Window {
     property <color> emerald-soft: root.dark-mode ? #064e3b : #ecfdf5;
 
     // Application data properties (100% compatible with main.rs)
-    in property <string> app-version: "v0.2.131";
+    in property <string> app-version: "v0.2.132";
     in property <string> local-short-code: "--- --- ---";
     in property <string> local-endpoint-id: "";
     in property <string> local-passcode: "------";
@@ -509,204 +524,61 @@ export component MainWindow inherits Window {
     callback remove-known-peer(string);
     callback copy-to-clipboard(string);
 
-    VerticalLayout {
+    // ========================================================================
+    // Full-Height Left Navigation Rail + Streamlined Top Status Header & Canvas
+    // ========================================================================
+    HorizontalLayout {
         spacing: 0px;
 
-        // ====================================================================
-        // Top Header Bar (48px, matches Design Fig. 1-4)
-        // ====================================================================
+        // Left Navigation Rail (78px, brand emblem anchored at top)
         Rectangle {
-            height: 48px;
+            width: 78px;
             background: root.bg-rail;
 
-            HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                spacing: 10px;
+            VerticalLayout {
+                padding-left: 9px;
+                padding-right: 9px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 8px;
                 alignment: space-between;
 
-                HorizontalLayout {
-                    spacing: 9px;
-                    alignment: start;
-                    horizontal-stretch: 1;
-
-                    // AetherDesk App Icon
-                    Image {
-                        source: @image-url("../assets/aetherdesk-256.png");
-                        width: 28px;
-                        height: 28px;
-                        image-fit: contain;
-                        y: (parent.height - self.height) / 2;
-                    }
-
-                    Text {
-                        text: "AetherDesk";
-                        font-size: 14.5px;
-                        font-weight: 700;
-                        color: root.text-primary;
-                        vertical-alignment: center;
-                    }
-
-                    if root.app-version != "" : Rectangle {
-                        background: root.bg-card;
-                        border-color: root.border-col;
-                        border-width: 1px;
-                        border-radius: 6px;
-                        height: 21px;
-                        y: (parent.height - self.height) / 2;
-                        HorizontalLayout {
-                            padding-left: 7px;
-                            padding-right: 7px;
-                            Text {
-                                text: root.app-version;
-                                font-family: "Consolas";
-                                font-size: 11px;
-                                font-weight: 500;
-                                color: root.text-muted;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        width: 8px;
-                        height: 8px;
-                        border-radius: 4px;
-                        background: root.emerald;
-                        y: (parent.height - self.height) / 2;
-                    }
-
-                    Text {
-                        horizontal-stretch: 1;
-                        text: root.status-text;
-                        font-size: 12px;
-                        font-weight: 500;
-                        color: root.emerald;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: end;
-
-                    if !root.is-elevated : GhostButton {
-                        text: "管理员提权";
-                        dark-mode: root.dark-mode;
-                        height: 28px;
-                        y: (parent.height - self.height) / 2;
-                        text-color-override: root.accent;
-                        clicked => { root.elevate-host(); }
-                    }
-
-                    if root.is-elevated : Rectangle {
-                        height: 28px;
-                        y: (parent.height - self.height) / 2;
-                        border-radius: 8px;
-                        background: root.emerald-soft;
-                        border-color: root.dark-mode ? #065f46 : #a7f3d0;
-                        border-width: 1px;
-                        HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            spacing: 5px;
-                            Rectangle {
-                                width: 7px;
-                                height: 7px;
-                                border-radius: 3.5px;
-                                background: root.emerald;
-                                y: (parent.height - self.height) / 2;
-                            }
-                            Text {
-                                text: "管理员模式";
-                                font-size: 11.5px;
-                                font-weight: 600;
-                                color: root.emerald;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-
-                    if root.update-available : Rectangle {
-                        height: 28px;
-                        y: (parent.height - self.height) / 2;
-                        border-radius: 8px;
-                        background: upd-hdr-ta.pressed
-                            ? #3730a3
-                            : upd-hdr-ta.has-hover
-                                ? #4338ca
-                                : #4f46e5;
-                        drop-shadow-blur: 8px;
-                        drop-shadow-offset-y: 2px;
-                        drop-shadow-color: #4f46e52b;
-                        animate background { duration: 120ms; }
-
-                        upd-hdr-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                root.update-error = "";
-                                root.update-modal-open = true;
-                            }
-                        }
-
-                        HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            spacing: 5px;
-                            Rectangle {
-                                width: 6px;
-                                height: 6px;
-                                border-radius: 3px;
-                                background: #c7d2fe;
-                                y: (parent.height - self.height) / 2;
-                            }
-                            Text {
-                                text: "发现新版 " + root.update-latest-version + " · 更新";
-                                font-size: 11.5px;
-                                font-weight: 600;
-                                color: #ffffff;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-
-                    if !root.update-available : GhostButton {
-                        text: root.update-checking ? "检查中..." : "检查更新";
-                        dark-mode: false;
-                        enabled: !root.update-checking;
-                        height: 28px;
-                        y: (parent.height - self.height) / 2;
-                        clicked => { root.check-for-updates(true); }
-                    }
-                }
-            }
-
-            // Bottom subtle divider
-            Rectangle {
-                y: parent.height - 1px;
-                height: 1px;
-                width: parent.width;
-                background: root.border-col;
-            }
-        }
-
-        // ====================================================================
-        // Workspace: Left Navigation Rail (68px) + Active Tab Content
-        // ====================================================================
-        HorizontalLayout {
-            vertical-stretch: 1;
-            spacing: 0px;
-
-            // Left Icon Rail
-            Rectangle {
-                width: 72px;
-                background: root.bg-rail;
-
                 VerticalLayout {
-                    padding: 9px;
-                    spacing: 6px;
-                    alignment: space-between;
+                    spacing: 12px;
+                    alignment: start;
+
+                    // Brand Emblem Tile
+                    Rectangle {
+                        height: 40px;
+                        Rectangle {
+                            width: 38px;
+                            height: 38px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 11px;
+                            background: root.bg-card;
+                            border-width: 1px;
+                            border-color: root.border-col;
+                            drop-shadow-blur: 10px;
+                            drop-shadow-offset-y: 2px;
+                            drop-shadow-color: root.shadow-card;
+
+                            Image {
+                                source: @image-url("../assets/aetherdesk-256.png");
+                                width: 24px;
+                                height: 24px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                image-fit: contain;
+                            }
+                        }
+                    }
+
+                    // Subtle Rail Divider
+                    Rectangle {
+                        height: 1px;
+                        background: root.border-col;
+                    }
 
                     VerticalLayout {
                         spacing: 6px;
@@ -742,33 +614,210 @@ export component MainWindow inherits Window {
                             clicked => { root.active-tab = 3; }
                         }
                     }
+                }
 
+                // Bottom subtle version badge
+                if root.app-version != "" : Rectangle {
+                    height: 22px;
+                    border-radius: 6px;
+                    background: root.bg-card;
+                    border-width: 1px;
+                    border-color: root.border-col;
                     Text {
+                        width: 100%;
+                        height: 100%;
                         text: root.app-version;
                         font-family: "Consolas";
                         font-size: 10px;
+                        font-weight: 500;
                         color: root.text-muted;
                         horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Right hairline divider
+            Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                height: parent.height;
+                background: root.border-col;
+            }
+        }
+
+        // Right Workspace: Clean White Header Bar + Active Tab Content + Footer
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 0px;
+
+            // Streamlined Top Header Bar (52px, blends seamlessly with Light OS titlebar)
+            Rectangle {
+                height: 52px;
+                background: root.bg-header;
+
+                HorizontalLayout {
+                    padding-left: 22px;
+                    padding-right: 22px;
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    // Left: Live Node Status Pill (no duplicate titlebar text)
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+                        horizontal-stretch: 1;
+
+                        Rectangle {
+                            height: 28px;
+                            max-width: 495px;
+                            clip: true;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 14px;
+                            background: root.emerald-soft;
+                            border-width: 1px;
+                            border-color: root.dark-mode ? #065f46 : #a7f3d0;
+                            horizontal-stretch: 0;
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 12px;
+                                spacing: 7px;
+
+                                Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    border-radius: 3.5px;
+                                    background: root.emerald;
+                                    y: (parent.height - self.height) / 2;
+                                }
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.status-text;
+                                    font-size: 12px;
+                                    font-weight: 500;
+                                    color: root.emerald;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+
+                    // Right: Privilege Status + Auto-Update Actions
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+
+                        if !root.is-elevated : GhostButton {
+                            text: "管理员提权";
+                            dark-mode: root.dark-mode;
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            text-color-override: root.accent;
+                            clicked => { root.elevate-host(); }
+                        }
+
+                        if root.is-elevated : Rectangle {
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 8px;
+                            background: root.emerald-soft;
+                            border-color: root.dark-mode ? #065f46 : #a7f3d0;
+                            border-width: 1px;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 6px;
+                                Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    border-radius: 3.5px;
+                                    background: root.emerald;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                Text {
+                                    text: "管理员模式";
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    color: root.emerald;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        if root.update-available : Rectangle {
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 8px;
+                            background: upd-hdr-ta.pressed
+                                ? #3730a3
+                                : upd-hdr-ta.has-hover
+                                    ? #4338ca
+                                    : #4f46e5;
+                            drop-shadow-blur: 8px;
+                            drop-shadow-offset-y: 2px;
+                            drop-shadow-color: #4f46e52b;
+                            animate background { duration: 120ms; }
+
+                            upd-hdr-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.update-error = "";
+                                    root.update-modal-open = true;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 11px;
+                                padding-right: 11px;
+                                spacing: 6px;
+                                Rectangle {
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: #c7d2fe;
+                                    y: (parent.height - self.height) / 2;
+                                }
+                                Text {
+                                    text: "发现新版 " + root.update-latest-version + " · 更新";
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    color: #ffffff;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        if !root.update-available : GhostButton {
+                            text: root.update-checking ? "检查中..." : "检查更新";
+                            dark-mode: root.dark-mode;
+                            enabled: !root.update-checking;
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.check-for-updates(true); }
+                        }
                     }
                 }
 
-                // Right subtle divider
+                // Bottom hairline divider
                 Rectangle {
-                    x: parent.width - 1px;
-                    width: 1px;
-                    height: parent.height;
+                    y: parent.height - 1px;
+                    height: 1px;
+                    width: parent.width;
                     background: root.border-col;
                 }
             }
 
-            // Right Active View + Footer
+            // Active View + Footer
             VerticalLayout {
-                horizontal-stretch: 1;
+                vertical-stretch: 1;
                 padding-left: 22px;
                 padding-right: 22px;
                 padding-top: 16px;
                 padding-bottom: 10px;
-                spacing: 12px;
+                spacing: 14px;
 
                 // Dedicated Full-Width Active Screen Sharing Banner (never collides with header!)
                 if root.active-sharing-banner != "" : Rectangle {
@@ -864,20 +913,22 @@ export component MainWindow inherits Window {
                                         spacing: 2px;
                                         Text {
                                             text: "允许控制本机";
-                                            font-size: 14.5px;
-                                            font-weight: 600;
+                                            font-size: 15px;
+                                            font-weight: 700;
                                             color: root.text-primary;
                                         }
                                         Text {
-                                            text: "将设备代码和临时密码发给对方";
+                                            text: "将设备代码与连接密码分享给对方即可建立直连";
                                             font-size: 11.5px;
                                             color: root.text-muted;
                                         }
                                     }
                                     Rectangle {
                                         background: root.emerald-soft;
-                                        border-radius: 11px;
-                                        height: 22px;
+                                        border-color: root.dark-mode ? #065f46 : #a7f3d0;
+                                        border-width: 1px;
+                                        border-radius: 12px;
+                                        height: 24px;
                                         HorizontalLayout {
                                             padding-left: 9px;
                                             padding-right: 9px;
@@ -905,53 +956,77 @@ export component MainWindow inherits Window {
                                     background: root.bg-subtle;
                                     border-color: root.border-col;
                                     border-width: 1px;
-                                    border-radius: 11px;
-                                    height: 70px;
+                                    border-radius: 12px;
+                                    height: 76px;
 
                                     HorizontalLayout {
-                                        padding-left: 14px;
+                                        padding-left: 15px;
                                         padding-right: 12px;
                                         alignment: space-between;
 
                                         VerticalLayout {
                                             alignment: center;
-                                            spacing: 2px;
+                                            spacing: 3px;
                                             Text {
                                                 text: "本机设备代码";
                                                 font-size: 11px;
+                                                font-weight: 500;
                                                 color: root.text-muted;
                                             }
                                             Text {
                                                 text: root.local-short-code;
                                                 font-family: "Consolas";
-                                                font-size: 24px;
+                                                font-size: 25px;
                                                 font-weight: 700;
                                                 color: root.accent;
                                             }
                                         }
                                         HorizontalLayout {
-                                            spacing: 5px;
+                                            spacing: 6px;
                                             alignment: end;
                                             GhostButton {
                                                 text: "复制";
                                                 dark-mode: root.dark-mode;
-                                                height: 29px;
+                                                height: 30px;
                                                 y: (parent.height - self.height) / 2;
                                                 clicked => { root.copy-to-clipboard(root.local-short-code); }
                                             }
-                                            GhostButton {
-                                                text: "复制邀请";
-                                                dark-mode: root.dark-mode;
-                                                height: 29px;
+                                            Rectangle {
+                                                height: 30px;
                                                 y: (parent.height - self.height) / 2;
-                                                text-color-override: root.accent;
-                                                clicked => {
-                                                    root.copy-to-clipboard(
-                                                        "AetherDesk 远程协助邀请\n设备代码: "
-                                                        + root.local-short-code
-                                                        + "\n连接密码: "
-                                                        + root.local-passcode
-                                                    );
+                                                border-radius: 8px;
+                                                border-width: 1px;
+                                                border-color: inv-ta.has-hover ? root.accent : root.accent-border;
+                                                background: inv-ta.pressed
+                                                    ? #3730a3
+                                                    : inv-ta.has-hover
+                                                        ? root.accent
+                                                        : root.accent-soft;
+                                                animate background { duration: 120ms; }
+
+                                                inv-ta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        root.copy-to-clipboard(
+                                                            "AetherDesk 远程协助邀请\n设备代码: "
+                                                            + root.local-short-code
+                                                            + "\n连接密码: "
+                                                            + root.local-passcode
+                                                        );
+                                                    }
+                                                }
+
+                                                HorizontalLayout {
+                                                    padding-left: 11px;
+                                                    padding-right: 11px;
+                                                    alignment: center;
+                                                    Text {
+                                                        text: "复制邀请";
+                                                        font-size: 12px;
+                                                        font-weight: 600;
+                                                        color: inv-ta.has-hover ? #ffffff : root.accent;
+                                                        vertical-alignment: center;
+                                                    }
                                                 }
                                             }
                                         }
@@ -963,26 +1038,27 @@ export component MainWindow inherits Window {
                                     background: root.bg-subtle;
                                     border-color: root.border-col;
                                     border-width: 1px;
-                                    border-radius: 11px;
-                                    height: 66px;
+                                    border-radius: 12px;
+                                    height: 70px;
 
                                     HorizontalLayout {
-                                        padding-left: 14px;
-                                        padding-right: 10px;
+                                        padding-left: 15px;
+                                        padding-right: 12px;
                                         alignment: space-between;
 
                                         VerticalLayout {
                                             alignment: center;
-                                            spacing: 2px;
+                                            spacing: 3px;
                                             Text {
                                                 text: root.auto-rotate-passcode ? "一次性连接密码" : "临时连接密码";
                                                 font-size: 11px;
+                                                font-weight: 500;
                                                 color: root.text-muted;
                                             }
                                             Text {
                                                 text: root.hide-local-passcode ? "••• •••" : root.local-passcode;
                                                 font-family: "Consolas";
-                                                font-size: 20px;
+                                                font-size: 21px;
                                                 font-weight: 700;
                                                 color: root.emerald;
                                             }
@@ -993,21 +1069,21 @@ export component MainWindow inherits Window {
                                             GhostButton {
                                                 text: root.hide-local-passcode ? "显示" : "隐藏";
                                                 dark-mode: root.dark-mode;
-                                                height: 28px;
+                                                height: 29px;
                                                 y: (parent.height - self.height) / 2;
                                                 clicked => { root.hide-local-passcode = !root.hide-local-passcode; }
                                             }
                                             GhostButton {
                                                 text: "复制";
                                                 dark-mode: root.dark-mode;
-                                                height: 28px;
+                                                height: 29px;
                                                 y: (parent.height - self.height) / 2;
                                                 clicked => { root.copy-to-clipboard(root.local-passcode); }
                                             }
                                             GhostButton {
                                                 text: "刷新";
                                                 dark-mode: root.dark-mode;
-                                                height: 28px;
+                                                height: 29px;
                                                 y: (parent.height - self.height) / 2;
                                                 clicked => { root.refresh-passcode(); }
                                             }
@@ -1035,15 +1111,19 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                     Rectangle {
-                                        height: 20px;
-                                        TouchArea {
+                                        height: 22px;
+                                        border-radius: 6px;
+                                        background: unatt-ta.has-hover ? root.bg-subtle : transparent;
+                                        unatt-ta := TouchArea {
                                             mouse-cursor: pointer;
                                             clicked => { root.active-tab = 2; }
                                         }
                                         HorizontalLayout {
+                                            padding-left: 6px;
+                                            padding-right: 6px;
                                             Text {
-                                                text: root.unattended-enabled ? "DPAPI 无人值守: 开 →" : "DPAPI 无人值守: 关 →";
-                                                font-size: 11px;
+                                                text: root.unattended-enabled ? "无人值守: 已开启 →" : "无人值守: 未设置 →";
+                                                font-size: 11.5px;
                                                 font-weight: 500;
                                                 color: root.unattended-enabled ? root.emerald : root.text-muted;
                                                 vertical-alignment: center;
@@ -1074,21 +1154,21 @@ export component MainWindow inherits Window {
                                     spacing: 2px;
                                     Text {
                                         text: "控制远程设备";
-                                        font-size: 14.5px;
-                                        font-weight: 600;
+                                        font-size: 15px;
+                                        font-weight: 700;
                                         color: root.text-primary;
                                     }
                                     Text {
-                                        text: "输入对方 9 位代码或粘贴 aether:// 直连票据";
+                                        text: "输入对方 9 位代码，或粘贴 aether:// 直连票据";
                                         font-size: 11.5px;
                                         color: root.text-muted;
                                     }
                                 }
 
                                 VerticalLayout {
-                                    spacing: 10px;
+                                    spacing: 11px;
                                     LineEdit {
-                                        height: 38px;
+                                        height: 40px;
                                         placeholder-text: "输入设备代码，如 712 904 331";
                                         text <=> root.remote-target-input;
                                         edited(val) => { root.remote-target-edited(val); }
@@ -1105,8 +1185,8 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                     LineEdit {
-                                        height: 38px;
-                                        placeholder-text: "6位密码/无人值守密码(白名单可留空)";
+                                        height: 40px;
+                                        placeholder-text: "6位密码 / 无人值守密码（白名单可留空）";
                                         input-type: password;
                                         text <=> root.remote-passcode-input;
                                         accepted => {
@@ -1122,7 +1202,7 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                     PrimaryButton {
-                                        height: 40px;
+                                        height: 42px;
                                         text: "连接远程桌面";
                                         clicked => {
                                             root.connect-remote(
@@ -1249,22 +1329,22 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    // Bottom Recent Devices Strip (matches Fig. 1 horizontal cards)
+                    // Bottom Recent Devices Strip
                     Rectangle {
                         background: root.bg-card;
                         border-color: root.border-col;
                         border-width: 1px;
                         border-radius: 14px;
-                        height: 122px;
+                        height: 128px;
                         drop-shadow-blur: 16px;
                         drop-shadow-offset-y: 4px;
                         drop-shadow-color: root.shadow-card;
 
                         VerticalLayout {
-                            padding-left: 16px;
-                            padding-right: 16px;
-                            padding-top: 12px;
-                            padding-bottom: 12px;
+                            padding-left: 18px;
+                            padding-right: 18px;
+                            padding-top: 13px;
+                            padding-bottom: 13px;
                             spacing: 10px;
 
                             HorizontalLayout {
@@ -1273,15 +1353,17 @@ export component MainWindow inherits Window {
                                     spacing: 8px;
                                     Text {
                                         text: "最近与常用设备";
-                                        font-size: 12px;
+                                        font-size: 12.5px;
                                         font-weight: 600;
-                                        color: root.text-secondary;
+                                        color: root.text-primary;
                                         vertical-alignment: center;
                                     }
                                     Rectangle {
                                         background: root.bg-subtle;
+                                        border-color: root.border-col;
+                                        border-width: 1px;
                                         border-radius: 9px;
-                                        height: 18px;
+                                        height: 19px;
                                         HorizontalLayout {
                                             padding-left: 7px;
                                             padding-right: 7px;
@@ -1289,7 +1371,7 @@ export component MainWindow inherits Window {
                                                 text: root.total-known-peers;
                                                 font-family: "Consolas";
                                                 font-size: 11px;
-                                                font-weight: 500;
+                                                font-weight: 600;
                                                 color: root.text-secondary;
                                                 vertical-alignment: center;
                                             }
@@ -1297,12 +1379,16 @@ export component MainWindow inherits Window {
                                     }
                                 }
                                 Rectangle {
-                                    height: 20px;
-                                    TouchArea {
+                                    height: 22px;
+                                    border-radius: 6px;
+                                    background: all-dev-ta.has-hover ? root.accent-soft : transparent;
+                                    all-dev-ta := TouchArea {
                                         mouse-cursor: pointer;
                                         clicked => { root.active-tab = 1; }
                                     }
                                     HorizontalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 6px;
                                         Text {
                                             text: "管理全部 →";
                                             font-size: 12px;
@@ -1314,17 +1400,25 @@ export component MainWindow inherits Window {
                                 }
                             }
 
-                            if root.recent-peers.length == 0 : Text {
-                                text: "暂无历史设备，连接成功后会自动显示在这里方便一键填入。";
-                                font-size: 12px;
-                                color: root.text-muted;
-                                vertical-alignment: center;
+                            if root.recent-peers.length == 0 : Rectangle {
+                                height: 68px;
+                                border-radius: 10px;
+                                background: root.bg-subtle;
+                                border-width: 1px;
+                                border-color: root.border-col;
+                                Text {
+                                    text: "暂无历史设备，连接成功后会自动显示在这里，方便下次一键直连";
+                                    font-size: 12px;
+                                    color: root.text-muted;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
                             }
 
                             if root.recent-peers.length > 0 : HorizontalLayout {
                                 spacing: 12px;
                                 for peer in root.recent-peers : Rectangle {
-                                    height: 64px;
+                                    height: 68px;
                                     horizontal-stretch: 1;
 
                                     Rectangle {
@@ -1714,6 +1808,7 @@ export component MainWindow inherits Window {
                                         GhostButton {
                                             text: "删除";
                                             dark-mode: root.dark-mode;
+                                            text-color-override: #dc2626;
                                             height: 32px;
                                             y: (parent.height - self.height) / 2;
                                             clicked => { root.remove-known-peer(peer.short-code); }
@@ -1813,6 +1908,7 @@ export component MainWindow inherits Window {
                                             height: 34px;
                                             text: "清除";
                                             dark-mode: root.dark-mode;
+                                            text-color-override: #dc2626;
                                             clicked => { root.clear-unattended-passcode(); }
                                         }
                                     }
@@ -2066,6 +2162,7 @@ export component MainWindow inherits Window {
                                         height: 28px;
                                         text: "移除";
                                         dark-mode: root.dark-mode;
+                                        text-color-override: #dc2626;
                                         clicked => { root.revoke-trusted-peer(tp.endpoint-id); }
                                     }
                                 }
@@ -2389,9 +2486,9 @@ export component MainWindow inherits Window {
                 // Compact Footer
                 HorizontalLayout {
                     alignment: start;
-                    height: 22px;
+                    height: 20px;
                     Text {
-                        text: "AetherDesk " + root.app-version + " · TLS 1.3 + SPAKE2+ 端到端加密 · MIT License · 基于Slint构建";
+                        text: "AetherDesk " + root.app-version + " · TLS 1.3 + SPAKE2+ 端到端加密 · MIT License";
                         color: root.text-muted;
                         font-size: 11px;
                         vertical-alignment: center;

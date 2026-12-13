@@ -3093,10 +3093,12 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Show main window immediately on startup; only pull Launcher to the very front when we are
+    // Show main window immediately on startup, lock out maximize / double-click maximize, and
+    // apply seamless Light Win11 titlebar chrome; only pull Launcher to the very front when we are
     // NOT immediately auto-relaunching remote viewport windows after self-update (otherwise the
     // delayed 80ms foreground steal races with the newly opened `--internal-viewer` focus/hook!).
     ui.show()?;
+    service_tray::configure_main_window_chrome();
     let auto_relaunching_viewers = !pending_update_viewers.is_empty();
     if !auto_relaunching_viewers {
         service_tray::bring_main_window_to_front();
@@ -3108,6 +3110,7 @@ fn main() -> anyhow::Result<()> {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(260));
             let _ = slint::invoke_from_event_loop(move || {
+                service_tray::configure_main_window_chrome();
                 if let Some(w) = ui_relaunch.upgrade() {
                     w.set_status_text(
                         format!(

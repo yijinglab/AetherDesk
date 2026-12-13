@@ -334,6 +334,216 @@ mod win_impl {
     static mut TRAY_SHOW_CB: Option<Box<dyn Fn() + Send + Sync>> = None;
     static mut TRAY_QUIT_CB: Option<Box<dyn Fn() + Send + Sync>> = None;
     static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    static MAIN_SUBCLASS_HWND: std::sync::atomic::AtomicIsize =
+        std::sync::atomic::AtomicIsize::new(0);
+
+    const MAIN_WINDOW_SUBCLASS_ID: usize = 0xAE74_E201;
+    const GWL_STYLE: i32 = -16;
+    const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
+    const WS_THICKFRAME: u32 = 0x0004_0000;
+    const SWP_NOZORDER_RAW: u32 = 0x0004;
+    const SWP_FRAMECHANGED_RAW: u32 = 0x0020;
+    const SWP_NOMOVE_RAW: u32 = 0x0002;
+    const SWP_NOSIZE_RAW: u32 = 0x0001;
+    const WM_NCDESTROY_RAW: u32 = 0x0082;
+    const MF_BYCOMMAND_RAW: u32 = 0x0000_0000;
+    const SC_SIZE_RAW: u32 = 0xF000;
+    const SC_MAXIMIZE_RAW: u32 = 0xF030;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+    const DWMWCP_ROUND: u32 = 2;
+    // Pure white `#FFFFFF` caption, Slate-900 `#0F172A` text, Slate-300 `#CBD5E1` border (0x00BBGGRR)
+    const MAIN_CAPTION_COLOR_LIGHT: u32 = 0x00FF_FFFF;
+    const MAIN_TEXT_COLOR_LIGHT: u32 = 0x002A_170F;
+    const MAIN_BORDER_COLOR_LIGHT: u32 = 0x00E1_D5CB;
+
+    type MainSubclassProc = unsafe extern "system" fn(
+        hwnd: isize,
+        u_msg: u32,
+        w_param: usize,
+        l_param: isize,
+        u_id_subclass: usize,
+        dw_ref_data: usize,
+    ) -> isize;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongW(h_wnd: isize, n_index: i32) -> i32;
+        fn SetWindowLongW(h_wnd: isize, n_index: i32, dw_new_long: i32) -> i32;
+        fn GetSystemMenu(h_wnd: isize, b_revert: i32) -> isize;
+        fn DeleteMenu(h_menu: isize, u_position: u32, u_flags: u32) -> i32;
+        fn DrawMenuBar(h_wnd: isize) -> i32;
+        fn IsZoomed(h_wnd: isize) -> i32;
+        #[link_name = "SetWindowPos"]
+        fn SetWindowPosRaw(
+            h_wnd: isize,
+            h_wnd_insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "comctl32")]
+    extern "system" {
+        fn SetWindowSubclass(
+            h_wnd: isize,
+            pfn_subclass: MainSubclassProc,
+            u_id_subclass: usize,
+            dw_ref_data: usize,
+        ) -> i32;
+        fn RemoveWindowSubclass(
+            h_wnd: isize,
+            pfn_subclass: MainSubclassProc,
+            u_id_subclass: usize,
+        ) -> i32;
+        fn DefSubclassProc(
+            h_wnd: isize,
+            u_msg: u32,
+            w_param: usize,
+            l_param: isize,
+        ) -> isize;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    unsafe extern "system" fn main_window_subclass_proc(
+        hwnd: isize,
+        u_msg: u32,
+        w_param: usize,
+        l_param: isize,
+        _u_id_subclass: usize,
+        _dw_ref_data: usize,
+    ) -> isize {
+        if super::should_block_main_window_msg(u_msg, w_param) {
+            return 0;
+        }
+        if u_msg == WM_NCDESTROY_RAW {
+            let _ = RemoveWindowSubclass(hwnd, main_window_subclass_proc, MAIN_WINDOW_SUBCLASS_ID);
+            let _ = MAIN_SUBCLASS_HWND.compare_exchange(
+                hwnd,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+        DefSubclassProc(hwnd, u_msg, w_param, l_param)
+    }
+
+    unsafe fn apply_main_window_chrome(target: HWND) {
+        let raw = target.0 as isize;
+        if raw == 0 {
+            return;
+        }
+        // 1. Strip maximize button and resize border styles so the Launcher stays cleanly fixed.
+        let style = GetWindowLongW(raw, GWL_STYLE) as u32;
+        let locked = style & !(WS_MAXIMIZEBOX | WS_THICKFRAME);
+        if locked != style {
+            let _ = SetWindowLongW(raw, GWL_STYLE, locked as i32);
+            let _ = SetWindowPosRaw(
+                raw,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE_RAW | SWP_NOSIZE_RAW | SWP_NOZORDER_RAW | SWP_FRAMECHANGED_RAW,
+            );
+        }
+        if IsZoomed(raw) != 0 {
+            let _ = ShowWindow(target, SW_RESTORE);
+        }
+
+        // 2. Remove Maximize and Size from the Alt+Space system menu.
+        let hmenu = GetSystemMenu(raw, 0);
+        if hmenu != 0 {
+            let _ = DeleteMenu(hmenu, SC_MAXIMIZE_RAW, MF_BYCOMMAND_RAW);
+            let _ = DeleteMenu(hmenu, SC_SIZE_RAW, MF_BYCOMMAND_RAW);
+            let _ = DrawMenuBar(raw);
+        }
+
+        // 3. Install idempotent Win32 subclass blocking double-click maximize & Win+Up/Snap maximize.
+        if MAIN_SUBCLASS_HWND.load(Ordering::Acquire) != raw
+            && SetWindowSubclass(raw, main_window_subclass_proc, MAIN_WINDOW_SUBCLASS_ID, 0) != 0
+        {
+            MAIN_SUBCLASS_HWND.store(raw, Ordering::Release);
+        }
+
+        // 4. Match Windows 11 native titlebar chrome to our refined Light UI header bar.
+        let dark_off: u32 = 0;
+        let _ = DwmSetWindowAttribute(
+            raw,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_off as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let round: u32 = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            raw,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&round as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let caption: u32 = MAIN_CAPTION_COLOR_LIGHT;
+        let _ = DwmSetWindowAttribute(
+            raw,
+            DWMWA_CAPTION_COLOR,
+            (&caption as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let text_col: u32 = MAIN_TEXT_COLOR_LIGHT;
+        let _ = DwmSetWindowAttribute(
+            raw,
+            DWMWA_TEXT_COLOR,
+            (&text_col as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let border_col: u32 = MAIN_BORDER_COLOR_LIGHT;
+        let _ = DwmSetWindowAttribute(
+            raw,
+            DWMWA_BORDER_COLOR,
+            (&border_col as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+
+    unsafe fn locate_main_hwnd() -> HWND {
+        let mut target = HWND(std::ptr::null_mut());
+        let _ = EnumWindows(
+            Some(find_main_hwnd_proc),
+            LPARAM(&mut target as *mut HWND as isize),
+        );
+        if target.0.is_null() {
+            if let Ok(found) = FindWindowW(PCWSTR::null(), w!("AetherDesk")) {
+                target = found;
+            }
+        }
+        target
+    }
+
+    /// Disables the maximize button, double-click titlebar maximize, Aero-Snap maximize, and
+    /// applies seamless Light Windows 11 DWM titlebar styling on AetherDesk's main Launcher window.
+    pub fn configure_main_window_chrome() {
+        unsafe {
+            let target = locate_main_hwnd();
+            if !target.0.is_null() {
+                apply_main_window_chrome(target);
+            }
+        }
+    }
 
     /// If an existing AetherDesk instance is already running in the system tray, asks it to
     /// restore and jump to the foreground, returning `true` so the new process can exit cleanly.
@@ -531,19 +741,11 @@ mod win_impl {
     /// cleanly to the very front above all other applications on Windows 10/11.
     pub fn bring_main_window_to_front() {
         unsafe {
-            let mut target = HWND(std::ptr::null_mut());
-            let _ = EnumWindows(
-                Some(find_main_hwnd_proc),
-                LPARAM(&mut target as *mut HWND as isize),
-            );
-            if target.0.is_null() {
-                if let Ok(found) = FindWindowW(PCWSTR::null(), w!("AetherDesk")) {
-                    target = found;
-                }
-            }
+            let target = locate_main_hwnd();
             if target.0.is_null() {
                 return;
             }
+            apply_main_window_chrome(target);
             let _ = ShowWindow(target, SW_RESTORE);
             let fg = GetForegroundWindow();
             let fg_tid = if !fg.0.is_null() {
@@ -1610,10 +1812,31 @@ mod win_impl {
     pub fn wait_for_previous_tray_exit(_max_wait: std::time::Duration) {}
     pub fn stop_service_if_running() {}
     pub fn bring_main_window_to_front() {}
+    pub fn configure_main_window_chrome() {}
     pub fn signal_force_quit_to_viewer_windows(known_pids: &[u32]) -> Vec<u32> {
         known_pids.to_vec()
     }
     pub fn terminate_all_other_aether_processes() {}
+}
+
+/// Returns `true` for Win32 window messages that attempt to maximize or edge-resize the fixed-size
+/// Launcher window (non-client double-click `WM_NCLBUTTONDBLCLK`, `SC_MAXIMIZE` including the
+/// double-click `0xF032` variant, and `SC_SIZE`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn should_block_main_window_msg(u_msg: u32, w_param: usize) -> bool {
+    const WM_NCLBUTTONDBLCLK: u32 = 0x00A3;
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    const SC_SIZE: usize = 0xF000;
+    const SC_MAXIMIZE: usize = 0xF030;
+
+    if u_msg == WM_NCLBUTTONDBLCLK {
+        return true;
+    }
+    if u_msg == WM_SYSCOMMAND {
+        let cmd = w_param & 0xFFF0;
+        return cmd == SC_MAXIMIZE || cmd == SC_SIZE;
+    }
+    false
 }
 
 /// Returns `true` for executable filenames belonging to AetherDesk (`aether-desktop.exe`,
@@ -1630,10 +1853,10 @@ pub(crate) fn is_aether_desktop_image_name(name: &str) -> bool {
 pub use win_impl::platform_service_ui_strings;
 
 pub use win_impl::{
-    bring_main_window_to_front, ensure_service_updated_and_running, ensure_shared_programdata_acl,
-    ensure_software_sas_policy, install_and_start_service, installed_service_exe_matches_current,
-    is_gui_instance_running, is_service_installed, is_service_running,
-    notify_existing_instance_to_show, prompt_console_manual_approval,
+    bring_main_window_to_front, configure_main_window_chrome, ensure_service_updated_and_running,
+    ensure_shared_programdata_acl, ensure_software_sas_policy, install_and_start_service,
+    installed_service_exe_matches_current, is_gui_instance_running, is_service_installed,
+    is_service_running, notify_existing_instance_to_show, prompt_console_manual_approval,
     run_windows_service_dispatcher, shutdown_system_tray, signal_force_quit_to_viewer_windows,
     spawn_system_tray, stop_service_if_running, terminate_all_other_aether_processes,
     uninstall_service, wait_for_previous_tray_exit,
@@ -1641,7 +1864,7 @@ pub use win_impl::{
 
 #[cfg(test)]
 mod tests {
-    use super::is_aether_desktop_image_name;
+    use super::{is_aether_desktop_image_name, should_block_main_window_msg};
 
     #[test]
     fn matches_aether_desktop_and_staged_update_images_only() {
@@ -1652,6 +1875,22 @@ mod tests {
         assert!(is_aether_desktop_image_name("aether-desktop.exe.new.1234.abcd"));
         assert!(!is_aether_desktop_image_name("aether-relay.exe"));
         assert!(!is_aether_desktop_image_name("explorer.exe"));
+    }
+
+    #[test]
+    fn blocks_main_window_maximize_and_dblclick_messages_only() {
+        // WM_NCLBUTTONDBLCLK (titlebar / frame double-click)
+        assert!(should_block_main_window_msg(0x00A3, 2));
+        // WM_SYSCOMMAND: SC_MAXIMIZE (0xF030) and titlebar dblclick maximize (0xF032)
+        assert!(should_block_main_window_msg(0x0112, 0xF030));
+        assert!(should_block_main_window_msg(0x0112, 0xF032));
+        // WM_SYSCOMMAND: SC_SIZE (0xF000)
+        assert!(should_block_main_window_msg(0x0112, 0xF000));
+        // Minimize (0xF020), Move (0xF010), Close (0xF060), Restore (0xF120) must pass through
+        assert!(!should_block_main_window_msg(0x0112, 0xF020));
+        assert!(!should_block_main_window_msg(0x0112, 0xF010));
+        assert!(!should_block_main_window_msg(0x0112, 0xF060));
+        assert!(!should_block_main_window_msg(0x0112, 0xF120));
     }
 }
 
