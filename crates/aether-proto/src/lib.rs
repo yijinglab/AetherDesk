@@ -763,6 +763,11 @@ pub const AETHER_INJECTED_EXTRA_INFO: usize = 0xAE74_E105;
 /// opens the local Start Menu without echoing back into the remote session.
 pub const AETHER_LOCAL_MASK_EXTRA_INFO: usize = 0xAE74_E106;
 
+/// `dwExtraInfo` marker stamped on the one-shot silent `VK_NONAME` (`0xE8`) startup self-probe
+/// used to verify live `WH_KEYBOARD_LL` delivery on the UI thread (and auto-fallback to a
+/// dedicated hook thread if needed).
+pub const AETHER_HOOK_PROBE_EXTRA_INFO: usize = 0xAE74_E107;
+
 /// Custom Win32 message (`WM_APP + 0x51`) posted by the Launcher to `--internal-viewer` windows on
 /// user quit so each active remote viewport sends a clean `ControlMessage::Disconnect` to its Host,
 /// unhooks `WH_KEYBOARD_LL`, and exits immediately without showing a confirmation modal.

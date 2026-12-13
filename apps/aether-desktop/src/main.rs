@@ -1902,7 +1902,7 @@ fn main() -> anyhow::Result<()> {
             .with_writer(std::io::stderr)
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| "info".into()),
+                    .unwrap_or_else(|_| "info,wgpu_core=warn,wgpu_hal=warn,naga=warn".into()),
             )
             .try_init();
         if let Err(err) = viewer_worker::run_isolated_viewer_from_stdin() {
