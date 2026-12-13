@@ -3984,6 +3984,8 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
 
         match event_loop.create_window(attrs) {
             Ok(win) => {
+                #[cfg(target_os = "windows")]
+                event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
                 win.set_ime_allowed(false);
                 #[cfg(target_os = "windows")]
                 win32_viewport::harden_window_input(&win, win_size, win_pos, self.proxy.clone());
@@ -4926,10 +4928,20 @@ pub type ViewportProxy = EventLoopProxy<ViewportEvent>;
 pub fn build_viewport_loop() -> anyhow::Result<(EventLoop<ViewportEvent>, ViewportProxy)> {
     #[cfg(target_os = "windows")]
     let event_loop = {
+        use winit::event_loop::DeviceEvents;
         use winit::platform::windows::EventLoopBuilderExtWindows;
-        EventLoop::<ViewportEvent>::with_user_event()
+        let el = EventLoop::<ViewportEvent>::with_user_event()
             .with_any_thread(true)
-            .build()?
+            .build()?;
+        // CRITICAL (Windows): `winit 0.30` implicitly calls `RegisterRawInputDevices` for
+        // `HID_USAGE_GENERIC_KEYBOARD` (`RIDEV_DEVNOTIFY`) inside `EventLoop::build()`. On
+        // Windows 10/11 systems with input/security filter drivers (e.g. Huorong `hrdevmon` /
+        // `sysdiag`), holding a keyboard Raw Input registration causes ALL `WH_KEYBOARD_LL`
+        // hooks across the OS to be silently bypassed whenever our window is foreground
+        // (`ll_calls == 0`), breaking `Alt+Tab` and `Win` interception. AetherDesk never uses
+        // `winit::event::DeviceEvent`, so immediately unregister Raw Input (`RIDEV_REMOVE`).
+        el.listen_device_events(DeviceEvents::Never);
+        el
     };
     #[cfg(not(target_os = "windows"))]
     let event_loop = EventLoop::<ViewportEvent>::with_user_event().build()?;
@@ -5823,6 +5835,20 @@ mod win_ll_hook {
     const KEYEVENTF_KEYUP: u32 = 0x0002;
     const LLKHF_INJECTED: u32 = 0x10;
     const LLKHF_ALTDOWN: u32 = 0x20;
+    const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
+    const HID_USAGE_GENERIC_KEYBOARD: u16 = 0x06;
+    const RIDEV_REMOVE: u32 = 0x0000_0001;
+
+    #[repr(C)]
+    struct RawInputDevice {
+        us_usage_page: u16,
+        us_usage: u16,
+        dw_flags: u32,
+        hwnd_target: isize,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: [(); 16] = [(); std::mem::size_of::<RawInputDevice>()];
 
     #[repr(C)]
     struct TokenElevation {
@@ -5911,6 +5937,16 @@ mod win_ll_hook {
         fn TranslateMessage(lp_msg: *const Msg) -> i32;
         fn DispatchMessageW(lp_msg: *const Msg) -> isize;
         fn PostThreadMessageW(id_thread: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
+        fn RegisterRawInputDevices(
+            p_raw_input_devices: *const RawInputDevice,
+            ui_num_devices: u32,
+            cb_size: u32,
+        ) -> i32;
+        fn GetRegisteredRawInputDevices(
+            p_raw_input_devices: *mut RawInputDevice,
+            pui_num_devices: *mut u32,
+            cb_size: u32,
+        ) -> u32;
     }
 
     #[link(name = "kernel32")]
@@ -5988,6 +6024,20 @@ mod win_ll_hook {
         );
         let _ = CloseHandle(tok);
         ok != 0 && elev.token_is_elevated != 0
+    }
+
+    unsafe fn unregister_keyboard_raw_input() -> (bool, u32) {
+        let rid = RawInputDevice {
+            us_usage_page: HID_USAGE_PAGE_GENERIC,
+            us_usage: HID_USAGE_GENERIC_KEYBOARD,
+            dw_flags: RIDEV_REMOVE,
+            hwnd_target: 0,
+        };
+        let sz = std::mem::size_of::<RawInputDevice>() as u32;
+        let ok = RegisterRawInputDevices(&rid, 1, sz) != 0;
+        let mut remaining: u32 = 0;
+        let _ = GetRegisteredRawInputDevices(std::ptr::null_mut(), &mut remaining, sz);
+        (ok, remaining)
     }
 
     unsafe fn install_ll_hook_handle(prefer_module_handle: bool) -> (isize, isize, u32) {
@@ -6520,6 +6570,7 @@ mod win_ll_hook {
                 let _ = PeekMessageW(&mut init_msg, 0, WM_USER, WM_USER, PM_NOREMOVE);
 
                 let tid = GetCurrentThreadId();
+                let (raw_kbd_removed, raw_devs) = unregister_keyboard_raw_input();
                 // Exact `v0.2.127` / RustDesk `rdev` / `LlProbe2` order: `hmod = NULL` first,
                 // fallback to `GetModuleHandleW(NULL)`.
                 let (mut hook, hmod, err) = install_ll_hook_handle(false);
@@ -6544,7 +6595,7 @@ mod win_ll_hook {
                 let _ = ready_tx.send(true);
                 let elevated = is_process_elevated_win32();
                 tracing::info!(
-                    "Viewer WH_KEYBOARD_LL installed on dedicated thread (PID={my_pid}, TID={tid}, hmod=0x{hmod:X}, hhook=0x{hook:X}, elevated={elevated})"
+                    "Viewer WH_KEYBOARD_LL installed on dedicated thread (PID={my_pid}, TID={tid}, hmod=0x{hmod:X}, hhook=0x{hook:X}, elevated={elevated}, raw_kbd_removed={raw_kbd_removed}, raw_devs={raw_devs})"
                 );
                 spawn_live_hook_probe(generation, false);
 
@@ -6625,8 +6676,11 @@ mod win_ll_hook {
 
         // Primary architecture (SDL2 / Moonlight / CrossDesk): install `WH_KEYBOARD_LL` directly
         // on the `winit` UI thread (which already owns `hwnd` and pumps Win32 messages continuously).
+        // Always ensure keyboard Raw Input is unregistered first so `WH_KEYBOARD_LL` is never
+        // silently bypassed when this viewport window is foreground.
         unsafe {
             let ui_tid = GetCurrentThreadId();
+            let (raw_kbd_removed, raw_devs) = unregister_keyboard_raw_input();
             let (hook, hmod, err) = install_ll_hook_handle(true);
             if hook != 0 {
                 let generation = HOOK_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
@@ -6640,7 +6694,7 @@ mod win_ll_hook {
                 snapshot_pre_grab_keys();
                 let elevated = is_process_elevated_win32();
                 tracing::info!(
-                    "Viewer WH_KEYBOARD_LL installed on UI thread (PID={my_pid}, TID={ui_tid}, hwnd=0x{hwnd:X}, hmod=0x{hmod:X}, hhook=0x{hook:X}, elevated={elevated})"
+                    "Viewer WH_KEYBOARD_LL installed on UI thread (PID={my_pid}, TID={ui_tid}, hwnd=0x{hwnd:X}, hmod=0x{hmod:X}, hhook=0x{hook:X}, elevated={elevated}, raw_kbd_removed={raw_kbd_removed}, raw_devs={raw_devs})"
                 );
                 spawn_live_hook_probe(generation, true);
                 return;
