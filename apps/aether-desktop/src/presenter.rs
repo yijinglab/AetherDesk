@@ -2265,8 +2265,11 @@ pub async fn serve_authenticated_peer(
                 Err(err) => {
                     if attempt == 24 {
                         tracing::error!(
-                            "failed to open DXGI monitor capture after retries: {err:#}"
+                            "failed to open monitor capture after retries: {err:#}"
                         );
+                        let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                            text: format!("告警: 被控端屏幕采集启动失败（{err}）"),
+                        });
                         stop_cap.store(true, Ordering::Relaxed);
                         return;
                     }
@@ -2325,9 +2328,10 @@ pub async fn serve_authenticated_peer(
         let mut known_shapes: VecDeque<[u8; 32]> = VecDeque::with_capacity(CURSOR_SHAPE_CACHE_CAPACITY);
 
         let mut consecutive_poll_errors: u32 = 0;
+        let mut last_capture_max_dims: (u32, u32) = (0, 0);
 
         while !stop_cap.load(Ordering::Relaxed) && conn_cap.close_reason().is_none() {
-            let (switch_mon, req_vdd_toggle, req_vdd_mode, req_vdd_dpi, viewer_max_w) = {
+            let (switch_mon, req_vdd_toggle, req_vdd_mode, req_vdd_dpi, viewer_max_w, viewer_max_h) = {
                 let mut g = cfg_cap.lock();
                 (
                     g.switch_monitor.take(),
@@ -2335,8 +2339,16 @@ pub async fn serve_authenticated_peer(
                     g.pending_vdd_mode.take(),
                     g.pending_vdd_dpi.take(),
                     g.max_output.0,
+                    g.max_output.1,
                 )
             };
+            if (viewer_max_w, viewer_max_h) != last_capture_max_dims
+                && viewer_max_w >= 320
+                && viewer_max_h >= 240
+            {
+                last_capture_max_dims = (viewer_max_w, viewer_max_h);
+                capturer.set_capture_max_dimensions(viewer_max_w, viewer_max_h);
+            }
             if let Some((enable_vdd, toggle_mode)) = req_vdd_toggle {
                 if session_display.is_none() {
                     session_display = vdd_ctrl.acquire_session_display(false, toggle_mode).ok();
@@ -3894,6 +3906,18 @@ pub async fn serve_authenticated_peer(
                         if let Some(cap_at) = pending_capture_ts.pop_front() {
                             frame_captured_at = Some(cap_at);
                         }
+                        if live_encode_calls > 6 && !pending.is_keyframe {
+                            if let Some(hw_us) = encoder.last_hw_gpu_encode_us() {
+                                encode_latency_ewma_us = if encode_latency_ewma_us == 0 {
+                                    hw_us
+                                } else {
+                                    encode_latency_ewma_us
+                                        .saturating_mul(3)
+                                        .saturating_add(hw_us)
+                                        / 4
+                                };
+                            }
+                        }
                         let fresh = enc_epoch.elapsed().as_micros() as u32;
                         last_ts_us = fresh;
                         fresh
@@ -4046,12 +4070,37 @@ pub async fn serve_authenticated_peer(
                     };
                     #[cfg(target_os = "windows")]
                     let enc_elapsed_us = enc_start.elapsed().as_micros() as u32;
-                    #[cfg(not(target_os = "windows"))]
+                    #[cfg(target_os = "macos")]
                     let enc_start = Instant::now();
-                    #[cfg(not(target_os = "windows"))]
+                    #[cfg(target_os = "macos")]
+                    let encoded = if let Some(mac_pb) = desktop.mac_pixel_buffer.clone() {
+                        let input = aether_codec::MacPixelBufferInput {
+                            pixel_buffer: mac_pb.as_cv_pixel_buffer(),
+                            width: mac_pb.width,
+                            height: mac_pb.height,
+                            bt709: mac_pb.bt709,
+                        };
+                        encoder.encode_mac_pixel_buffer_or_fallback(&input, || {
+                            desktop
+                                .ensure_bgra_bytes()
+                                .map(|b| &b[..])
+                                .map_err(|e| aether_codec::CodecError::Hardware(e.to_string()))
+                        })?
+                    } else {
+                        let (w, h) = (desktop.width, desktop.height);
+                        let bgra = desktop.ensure_bgra_bytes()?;
+                        encoder.encode_bgra(w, h, bgra)?
+                    };
+                    #[cfg(target_os = "macos")]
+                    let enc_elapsed_us = encoder
+                        .last_hw_gpu_encode_us()
+                        .unwrap_or_else(|| enc_start.elapsed().as_micros() as u32);
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                    let enc_start = Instant::now();
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                     let encoded =
                         encoder.encode_bgra(desktop.width, desktop.height, &desktop.bgra_bytes)?;
-                    #[cfg(not(target_os = "windows"))]
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                     let enc_elapsed_us = enc_start.elapsed().as_micros() as u32;
                     if let Some(reject_reason) = encoder.take_yuv444_rejection() {
                         shared_cfg.lock().yuv444 = false;

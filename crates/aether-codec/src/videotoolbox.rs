@@ -4,8 +4,11 @@
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
 use crate::{ChromaMode, DecodedYuvPlanes, VideoCodec};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 type OSStatus = i32;
 type CFTypeRef = *const c_void;
@@ -16,6 +19,7 @@ type CFMutableDictionaryRef = *mut c_void;
 type CFArrayRef = *const c_void;
 type CFNumberRef = *const c_void;
 type CVPixelBufferRef = *mut c_void;
+type CVPixelBufferPoolRef = *mut c_void;
 type CVImageBufferRef = *mut c_void;
 type CMVideoFormatDescriptionRef = *const c_void;
 type CMBlockBufferRef = *mut c_void;
@@ -29,6 +33,7 @@ const K_CM_VIDEO_CODEC_TYPE_HEVC: u32 = 0x6876_6331; // 'hvc1'
 const K_CV_PIXEL_FORMAT_420V: u32 = 0x3432_3076; // '420v' NV12 video range
 const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
 const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
 
 #[repr(C)]
@@ -86,6 +91,7 @@ extern "C" {
     static kCFBooleanFalse: CFTypeRef;
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
+    static kCFTypeArrayCallBacks: c_void;
 
     fn CFDictionaryCreateMutable(
         allocator: CFAllocatorRef,
@@ -100,6 +106,12 @@ extern "C" {
         the_type: isize,
         value_ptr: *const c_void,
     ) -> CFNumberRef;
+    fn CFArrayCreate(
+        allocator: CFAllocatorRef,
+        values: *const *const c_void,
+        num_values: isize,
+        call_backs: *const c_void,
+    ) -> CFArrayRef;
     fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
     fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> CFTypeRef;
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
@@ -111,7 +123,12 @@ extern "C" {
 #[link(name = "CoreVideo", kind = "framework")]
 extern "C" {
     static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
+    static kCVPixelBufferWidthKey: CFStringRef;
+    static kCVPixelBufferHeightKey: CFStringRef;
     static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
+    static kCVImageBufferColorPrimaries_ITU_R_709_2: CFStringRef;
+    static kCVImageBufferTransferFunction_ITU_R_709_2: CFStringRef;
+    static kCVImageBufferYCbCrMatrix_ITU_R_709_2: CFStringRef;
 
     fn CVPixelBufferCreate(
         allocator: CFAllocatorRef,
@@ -121,6 +138,11 @@ extern "C" {
         pixel_buffer_attributes: CFDictionaryRef,
         pixel_buffer_out: *mut CVPixelBufferRef,
     ) -> i32;
+    fn CVPixelBufferPoolCreatePixelBuffer(
+        allocator: CFAllocatorRef,
+        pixel_buffer_pool: CVPixelBufferPoolRef,
+        pixel_buffer_out: *mut CVPixelBufferRef,
+    ) -> i32;
     fn CVPixelBufferLockBaseAddress(pb: CVPixelBufferRef, lock_flags: u64) -> i32;
     fn CVPixelBufferUnlockBaseAddress(pb: CVPixelBufferRef, unlock_flags: u64) -> i32;
     fn CVPixelBufferGetWidth(pb: CVPixelBufferRef) -> usize;
@@ -128,6 +150,7 @@ extern "C" {
     fn CVPixelBufferGetPlaneCount(pb: CVPixelBufferRef) -> usize;
     fn CVPixelBufferGetBaseAddressOfPlane(pb: CVPixelBufferRef, plane_index: usize) -> *mut c_void;
     fn CVPixelBufferGetBytesPerRowOfPlane(pb: CVPixelBufferRef, plane_index: usize) -> usize;
+    fn CVPixelBufferRetain(pb: CVPixelBufferRef) -> CVPixelBufferRef;
     fn CVPixelBufferRelease(pb: CVPixelBufferRef);
 }
 
@@ -214,11 +237,20 @@ extern "C" {
     static kVTVideoEncoderSpecification_EnableLowLatencyRateControl: CFStringRef;
     static kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder: CFStringRef;
     static kVTCompressionPropertyKey_RealTime: CFStringRef;
+    static kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: CFStringRef;
     static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
     static kVTCompressionPropertyKey_MaxFrameDelayCount: CFStringRef;
+    static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
+    static kVTProfileLevel_H264_High_AutoLevel: CFStringRef;
+    static kVTProfileLevel_HEVC_Main_AutoLevel: CFStringRef;
     static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
+    static kVTCompressionPropertyKey_DataRateLimits: CFStringRef;
     static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
     static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
+    static kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: CFStringRef;
+    static kVTCompressionPropertyKey_ColorPrimaries: CFStringRef;
+    static kVTCompressionPropertyKey_TransferFunction: CFStringRef;
+    static kVTCompressionPropertyKey_YCbCrMatrix: CFStringRef;
     static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
 
     fn VTIsHardwareDecodeSupported(codec_type: u32) -> u8;
@@ -259,6 +291,9 @@ extern "C" {
         compression_session_out: *mut VTCompressionSessionRef,
     ) -> OSStatus;
     fn VTCompressionSessionPrepareToEncodeFrames(session: VTCompressionSessionRef) -> OSStatus;
+    fn VTCompressionSessionGetPixelBufferPool(
+        session: VTCompressionSessionRef,
+    ) -> CVPixelBufferPoolRef;
     fn VTCompressionSessionEncodeFrame(
         session: VTCompressionSessionRef,
         image_buffer: CVImageBufferRef,
@@ -329,6 +364,71 @@ unsafe fn make_cf_i64(val: i64) -> CFNumberRef {
     )
 }
 
+unsafe fn make_cf_f64(val: f64) -> CFNumberRef {
+    CFNumberCreate(
+        kCFAllocatorDefault,
+        K_CF_NUMBER_FLOAT64_TYPE,
+        (&val as *const f64) as *const c_void,
+    )
+}
+
+/// Retained `CVPixelBufferRef` held by `ScreenEncoder` for zero-copy static-screen IDR
+/// re-encoding (`reencode_last_frame`) without copying pixels into CPU RAM.
+pub(crate) struct RetainedCvPixelBuffer {
+    pb: CVPixelBufferRef,
+    width: u32,
+    height: u32,
+    bt709: bool,
+}
+
+unsafe impl Send for RetainedCvPixelBuffer {}
+unsafe impl Sync for RetainedCvPixelBuffer {}
+
+impl RetainedCvPixelBuffer {
+    /// Safety: `pb` must be a valid non-null `CVPixelBufferRef`.
+    pub(crate) unsafe fn retain(
+        pb: *mut c_void,
+        width: u32,
+        height: u32,
+        bt709: bool,
+    ) -> Option<Self> {
+        if pb.is_null() {
+            return None;
+        }
+        let retained = CVPixelBufferRetain(pb as CVPixelBufferRef);
+        if retained.is_null() {
+            return None;
+        }
+        Some(Self {
+            pb: retained,
+            width,
+            height,
+            bt709,
+        })
+    }
+
+    pub(crate) fn as_ptr(&self) -> *mut c_void {
+        self.pb
+    }
+
+    pub(crate) fn dims(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub(crate) fn bt709(&self) -> bool {
+        self.bt709
+    }
+}
+
+impl Drop for RetainedCvPixelBuffer {
+    fn drop(&mut self) {
+        if !self.pb.is_null() {
+            unsafe { CVPixelBufferRelease(self.pb) };
+            self.pb = ptr::null_mut();
+        }
+    }
+}
+
 /// Splits an Annex-B bitstream (`00 00 01` or `00 00 00 01`) into raw NAL payloads (without start codes).
 fn split_annexb_nals(data: &[u8]) -> Vec<&[u8]> {
     let mut starts = Vec::new();
@@ -393,45 +493,54 @@ unsafe extern "C" fn vt_decode_output_cb(
     let w = CVPixelBufferGetWidth(pb);
     let h = CVPixelBufferGetHeight(pb);
     let planes = CVPixelBufferGetPlaneCount(pb);
-    if w >= 2 && h >= 2 && planes >= 2 {
+    let even_w = w & !1;
+    let even_h = h & !1;
+    if even_w >= 2 && even_h >= 2 && planes >= 2 {
         let y_ptr = CVPixelBufferGetBaseAddressOfPlane(pb, 0) as *const u8;
         let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(pb, 1) as *const u8;
         let y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
         let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-        if !y_ptr.is_null() && !uv_ptr.is_null() && y_stride >= w && uv_stride >= w {
-            let cw = w / 2;
-            let ch = h / 2;
+        if !y_ptr.is_null() && !uv_ptr.is_null() && y_stride >= even_w && uv_stride >= even_w {
+            let ch = even_h / 2;
             let mut out = slot.recycle.take().unwrap_or_else(|| DecodedYuvPlanes {
                 width: 0,
                 height: 0,
-                chroma: ChromaMode::I420,
+                chroma: ChromaMode::Nv12,
                 bt709: slot.bt709,
                 y_plane: Vec::new(),
                 u_plane: Vec::new(),
                 v_plane: Vec::new(),
             });
-            out.y_plane.resize(w * h, 0);
-            out.u_plane.resize(cw * ch, 0);
-            out.v_plane.resize(cw * ch, 0);
-            for row in 0..h {
-                ptr::copy_nonoverlapping(
-                    y_ptr.add(row * y_stride),
-                    out.y_plane.as_mut_ptr().add(row * w),
-                    w,
-                );
-            }
-            for row in 0..ch {
-                let src_row = std::slice::from_raw_parts(uv_ptr.add(row * uv_stride), cw * 2);
-                let u_dst = &mut out.u_plane[row * cw..(row + 1) * cw];
-                let v_dst = &mut out.v_plane[row * cw..(row + 1) * cw];
-                for x in 0..cw {
-                    u_dst[x] = src_row[x * 2];
-                    v_dst[x] = src_row[x * 2 + 1];
+            // Emit native semi-planar NV12 directly (matching NVDEC/VPL/AMF/MF and `aether-render`'s
+            // R8Unorm + Rg8Unorm GPU shader), eliminating per-frame scalar UV deinterleaving on Intel Macs.
+            out.y_plane.resize(even_w * even_h, 0);
+            out.u_plane.resize(even_w * ch, 0);
+            out.v_plane.clear();
+            if y_stride == even_w {
+                ptr::copy_nonoverlapping(y_ptr, out.y_plane.as_mut_ptr(), even_w * even_h);
+            } else {
+                for row in 0..even_h {
+                    ptr::copy_nonoverlapping(
+                        y_ptr.add(row * y_stride),
+                        out.y_plane.as_mut_ptr().add(row * even_w),
+                        even_w,
+                    );
                 }
             }
-            out.width = w as u32;
-            out.height = h as u32;
-            out.chroma = ChromaMode::I420;
+            if uv_stride == even_w {
+                ptr::copy_nonoverlapping(uv_ptr, out.u_plane.as_mut_ptr(), even_w * ch);
+            } else {
+                for row in 0..ch {
+                    ptr::copy_nonoverlapping(
+                        uv_ptr.add(row * uv_stride),
+                        out.u_plane.as_mut_ptr().add(row * even_w),
+                        even_w,
+                    );
+                }
+            }
+            out.width = even_w as u32;
+            out.height = even_h as u32;
+            out.chroma = ChromaMode::Nv12;
             out.bt709 = slot.bt709;
             slot.output = Some(out);
         }
@@ -472,11 +581,9 @@ impl VtDecoder {
                 VideoCodec::H264 => K_CM_VIDEO_CODEC_TYPE_H264,
             }) != 0
         };
-        if codec == VideoCodec::Hevc && !hw_reported {
-            return Err(
-                "macOS VideoToolbox hardware HEVC decode unsupported on this Mac".to_string(),
-            );
-        }
+        // Do not reject HEVC early solely because `VTIsHardwareDecodeSupported` transiently
+        // returns 0 during Intel dual-GPU switching; `rebuild_format_and_session` probes real HW
+        // acceleration and updates `self.using_hw` from the live decompression session.
         Ok(Self {
             codec,
             session: ptr::null_mut(),
@@ -819,28 +926,32 @@ impl Drop for VtDecoder {
     }
 }
 
-struct EncodeOutputSlot {
-    codec: VideoCodec,
-    packet: Option<(Vec<u8>, bool)>,
-    last_status: OSStatus,
+struct VtEncodedPacket {
+    data: Vec<u8>,
+    is_keyframe: bool,
+    gpu_encode_us: u32,
 }
 
-unsafe extern "C" fn vt_encode_output_cb(
-    output_callback_ref_con: *mut c_void,
-    _source_frame_ref_con: *mut c_void,
-    status: OSStatus,
-    _info_flags: u32,
-    sample_buffer: CMSampleBufferRef,
-) {
-    if output_callback_ref_con.is_null() {
-        return;
-    }
-    let slot = &mut *(output_callback_ref_con as *mut EncodeOutputSlot);
-    slot.last_status = status;
-    if status != 0 || sample_buffer.is_null() {
-        return;
-    }
+struct EncodeQueueState {
+    packets: VecDeque<VtEncodedPacket>,
+    pending_submits: VecDeque<Instant>,
+    in_flight: usize,
+    last_status: OSStatus,
+    last_gpu_encode_us: u32,
+    pframe_gpu_ewma_us: u32,
+    pframe_samples: u32,
+}
 
+struct EncodeCallbackContext {
+    codec: VideoCodec,
+    state: Mutex<EncodeQueueState>,
+    cv: Condvar,
+}
+
+unsafe fn extract_annexb_packet(
+    codec: VideoCodec,
+    sample_buffer: CMSampleBufferRef,
+) -> Option<(Vec<u8>, bool)> {
     let mut is_keyframe = true;
     let attachments = CMSampleBufferGetSampleAttachmentsArray(sample_buffer, 0);
     if !attachments.is_null() && CFArrayGetCount(attachments) > 0 {
@@ -855,15 +966,15 @@ unsafe extern "C" fn vt_encode_output_cb(
 
     let data_buf = CMSampleBufferGetDataBuffer(sample_buffer);
     if data_buf.is_null() {
-        return;
+        return None;
     }
     let total_len = CMBlockBufferGetDataLength(data_buf);
     if total_len == 0 {
-        return;
+        return None;
     }
     let mut raw = vec![0u8; total_len];
     if CMBlockBufferCopyDataBytes(data_buf, 0, total_len, raw.as_mut_ptr() as *mut c_void) != 0 {
-        return;
+        return None;
     }
 
     let mut annexb = Vec::with_capacity(total_len + 256);
@@ -872,7 +983,7 @@ unsafe extern "C" fn vt_encode_output_cb(
         if !fdesc.is_null() {
             let mut count: usize = 0;
             let mut nal_hdr_len: i32 = 4;
-            match slot.codec {
+            match codec {
                 VideoCodec::H264 => {
                     let _ = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
                         fdesc,
@@ -946,9 +1057,67 @@ unsafe extern "C" fn vt_encode_output_cb(
         pos += nal_len;
     }
 
-    if !annexb.is_empty() {
-        slot.packet = Some((annexb, is_keyframe));
+    if annexb.is_empty() {
+        None
+    } else {
+        Some((annexb, is_keyframe))
     }
+}
+
+unsafe extern "C" fn vt_encode_output_cb(
+    output_callback_ref_con: *mut c_void,
+    _source_frame_ref_con: *mut c_void,
+    status: OSStatus,
+    _info_flags: u32,
+    sample_buffer: CMSampleBufferRef,
+) {
+    if output_callback_ref_con.is_null() {
+        return;
+    }
+    let ctx = &*(output_callback_ref_con as *const Arc<EncodeCallbackContext>);
+    // Extract bitstream outside the queue lock so the submit thread never blocks on memcpy.
+    let extracted = if status == 0 && !sample_buffer.is_null() {
+        extract_annexb_packet(ctx.codec, sample_buffer)
+    } else {
+        None
+    };
+
+    let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu_encode_us = st
+        .pending_submits
+        .pop_front()
+        .map(|t| t.elapsed().as_micros().min(u32::MAX as u128) as u32)
+        .unwrap_or(0);
+    st.in_flight = st.in_flight.saturating_sub(1);
+
+    if status != 0 {
+        st.last_status = status;
+    } else if let Some((data, is_keyframe)) = extracted {
+        if gpu_encode_us > 0 {
+            st.last_gpu_encode_us = gpu_encode_us;
+            if !is_keyframe {
+                st.pframe_samples = st.pframe_samples.saturating_add(1);
+                st.pframe_gpu_ewma_us = if st.pframe_gpu_ewma_us == 0 {
+                    gpu_encode_us
+                } else {
+                    (st.pframe_gpu_ewma_us.saturating_mul(3) + gpu_encode_us) / 4
+                };
+            }
+        }
+        if st.packets.len() >= 4 {
+            if let Some(pos) = st.packets.iter().position(|p| !p.is_keyframe) {
+                st.packets.remove(pos);
+            } else {
+                st.packets.pop_front();
+            }
+        }
+        st.packets.push_back(VtEncodedPacket {
+            data,
+            is_keyframe,
+            gpu_encode_us,
+        });
+    }
+    ctx.cv.notify_all();
 }
 
 pub struct VtEncoder {
@@ -958,24 +1127,86 @@ pub struct VtEncoder {
     fps: u32,
     using_hw: bool,
     low_latency_rc: bool,
+    bt709: bool,
     session: VTCompressionSessionRef,
-    output_slot: Box<EncodeOutputSlot>,
+    ctx: Arc<EncodeCallbackContext>,
+    cb_refcon: *mut c_void,
     frame_idx: i64,
-    epoch: std::time::Instant,
+    epoch: Instant,
     last_pts_us: i64,
 }
 
 unsafe impl Send for VtEncoder {}
 
 impl VtEncoder {
+    unsafe fn apply_rate_properties(
+        session: VTCompressionSessionRef,
+        bitrate_kbps: u32,
+        fps: u32,
+        low_latency_rc: bool,
+    ) {
+        let bps = i64::from(bitrate_kbps.max(500)) * 1000;
+        let br_cf = make_cf_i64(bps);
+        if !br_cf.is_null() {
+            let _ = VTSessionSetProperty(
+                session as VTSessionRef,
+                kVTCompressionPropertyKey_AverageBitRate,
+                br_cf,
+            );
+            CFRelease(br_cf);
+        }
+        // Cap 1-second burst bitrate at 1.5x AverageBitRate (bytes/sec) when standard rate control
+        // is active (Intel QuickSync / Apple T2 / AMD without LL-RC) to prevent IDR spikes from
+        // choking LAN/WAN queues. Apple Silicon LL-RC manages strict burst pacing internally.
+        if !low_latency_rc {
+            let peak_bytes_per_sec = ((bps as f64) / 8.0) * 1.5;
+            let bytes_cf = make_cf_f64(peak_bytes_per_sec);
+            let secs_cf = make_cf_f64(1.0);
+            if !bytes_cf.is_null() && !secs_cf.is_null() {
+                let vals = [bytes_cf as *const c_void, secs_cf as *const c_void];
+                let arr = CFArrayCreate(
+                    kCFAllocatorDefault,
+                    vals.as_ptr(),
+                    2,
+                    &kCFTypeArrayCallBacks,
+                );
+                if !arr.is_null() {
+                    let _ = VTSessionSetProperty(
+                        session as VTSessionRef,
+                        kVTCompressionPropertyKey_DataRateLimits,
+                        arr as CFTypeRef,
+                    );
+                    CFRelease(arr as CFTypeRef);
+                }
+            }
+            if !bytes_cf.is_null() {
+                CFRelease(bytes_cf);
+            }
+            if !secs_cf.is_null() {
+                CFRelease(secs_cf);
+            }
+        }
+        let fps_cf = make_cf_i32(fps.max(15) as i32);
+        if !fps_cf.is_null() {
+            let _ = VTSessionSetProperty(
+                session as VTSessionRef,
+                kVTCompressionPropertyKey_ExpectedFrameRate,
+                fps_cf,
+            );
+            CFRelease(fps_cf);
+        }
+    }
+
     unsafe fn try_create_session(
         width: u32,
         height: u32,
         bitrate_kbps: u32,
         fps: u32,
+        codec: VideoCodec,
         codec_type: u32,
-        output_slot_ptr: *mut EncodeOutputSlot,
+        cb_refcon: *mut c_void,
         enable_low_latency_rc: bool,
+        bt709: bool,
     ) -> Result<(VTCompressionSessionRef, bool), OSStatus> {
         let spec = make_cf_dict();
         if !spec.is_null() {
@@ -995,10 +1226,18 @@ impl VtEncoder {
 
         let src_attrs = make_cf_dict();
         let fmt_num = make_cf_i32(K_CV_PIXEL_FORMAT_420V as i32);
+        let w_num = make_cf_i32(width as i32);
+        let h_num = make_cf_i32(height as i32);
         let iosurf_dict = make_cf_dict();
         if !src_attrs.is_null() {
             if !fmt_num.is_null() {
                 CFDictionarySetValue(src_attrs, kCVPixelBufferPixelFormatTypeKey, fmt_num);
+            }
+            if !w_num.is_null() {
+                CFDictionarySetValue(src_attrs, kCVPixelBufferWidthKey, w_num);
+            }
+            if !h_num.is_null() {
+                CFDictionarySetValue(src_attrs, kCVPixelBufferHeightKey, h_num);
             }
             if !iosurf_dict.is_null() {
                 CFDictionarySetValue(
@@ -1019,11 +1258,17 @@ impl VtEncoder {
             src_attrs as CFDictionaryRef,
             kCFAllocatorDefault,
             vt_encode_output_cb,
-            output_slot_ptr as *mut c_void,
+            cb_refcon,
             &mut session,
         );
         if !iosurf_dict.is_null() {
             CFRelease(iosurf_dict as CFTypeRef);
+        }
+        if !h_num.is_null() {
+            CFRelease(h_num);
+        }
+        if !w_num.is_null() {
+            CFRelease(w_num);
         }
         if !fmt_num.is_null() {
             CFRelease(fmt_num);
@@ -1043,10 +1288,26 @@ impl VtEncoder {
             kVTCompressionPropertyKey_RealTime,
             kCFBooleanTrue,
         );
+        // Critical on Intel Macs (QuickSync / Apple T2 / AMD): select the fastest real-time
+        // hardware usage preset instead of multi-pass quality lookahead.
+        let _ = VTSessionSetProperty(
+            session as VTSessionRef,
+            kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+            kCFBooleanTrue,
+        );
         let _ = VTSessionSetProperty(
             session as VTSessionRef,
             kVTCompressionPropertyKey_AllowFrameReordering,
             kCFBooleanFalse,
+        );
+        let profile = match codec {
+            VideoCodec::Hevc => kVTProfileLevel_HEVC_Main_AutoLevel,
+            VideoCodec::H264 => kVTProfileLevel_H264_High_AutoLevel,
+        };
+        let _ = VTSessionSetProperty(
+            session as VTSessionRef,
+            kVTCompressionPropertyKey_ProfileLevel,
+            profile,
         );
         let max_delay = make_cf_i32(1);
         if !max_delay.is_null() {
@@ -1066,25 +1327,33 @@ impl VtEncoder {
             );
             CFRelease(max_gop);
         }
-        let bps = i64::from(bitrate_kbps.max(500)) * 1000;
-        let br_cf = make_cf_i64(bps);
-        if !br_cf.is_null() {
+        let max_gop_dur = make_cf_f64(120.0);
+        if !max_gop_dur.is_null() {
             let _ = VTSessionSetProperty(
                 session as VTSessionRef,
-                kVTCompressionPropertyKey_AverageBitRate,
-                br_cf,
+                kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+                max_gop_dur,
             );
-            CFRelease(br_cf);
+            CFRelease(max_gop_dur);
         }
-        let fps_cf = make_cf_i32(fps.max(15) as i32);
-        if !fps_cf.is_null() {
+        if bt709 {
             let _ = VTSessionSetProperty(
                 session as VTSessionRef,
-                kVTCompressionPropertyKey_ExpectedFrameRate,
-                fps_cf,
+                kVTCompressionPropertyKey_ColorPrimaries,
+                kCVImageBufferColorPrimaries_ITU_R_709_2,
             );
-            CFRelease(fps_cf);
+            let _ = VTSessionSetProperty(
+                session as VTSessionRef,
+                kVTCompressionPropertyKey_TransferFunction,
+                kCVImageBufferTransferFunction_ITU_R_709_2,
+            );
+            let _ = VTSessionSetProperty(
+                session as VTSessionRef,
+                kVTCompressionPropertyKey_YCbCrMatrix,
+                kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            );
         }
+        Self::apply_rate_properties(session, bitrate_kbps, fps, enable_low_latency_rc);
 
         let prep = VTCompressionSessionPrepareToEncodeFrames(session);
         if prep != 0 {
@@ -1107,16 +1376,35 @@ impl VtEncoder {
         fps: u32,
         codec: VideoCodec,
     ) -> Result<Self, String> {
+        Self::new_with_colorspace(width, height, bitrate_kbps, fps, codec, false)
+    }
+
+    pub fn new_with_colorspace(
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        fps: u32,
+        codec: VideoCodec,
+        bt709: bool,
+    ) -> Result<Self, String> {
         let codec_type = match codec {
             VideoCodec::Hevc => K_CM_VIDEO_CODEC_TYPE_HEVC,
             VideoCodec::H264 => K_CM_VIDEO_CODEC_TYPE_H264,
         };
-        let mut output_slot = Box::new(EncodeOutputSlot {
+        let ctx = Arc::new(EncodeCallbackContext {
             codec,
-            packet: None,
-            last_status: 0,
+            state: Mutex::new(EncodeQueueState {
+                packets: VecDeque::with_capacity(4),
+                pending_submits: VecDeque::with_capacity(4),
+                in_flight: 0,
+                last_status: 0,
+                last_gpu_encode_us: 0,
+                pframe_gpu_ewma_us: 0,
+                pframe_samples: 0,
+            }),
+            cv: Condvar::new(),
         });
-        let slot_ptr: *mut EncodeOutputSlot = &mut *output_slot;
+        let cb_refcon = Box::into_raw(Box::new(Arc::clone(&ctx))) as *mut c_void;
 
         unsafe {
             // On Intel Macs (`x86_64`), Intel QuickSync / Apple T2 / AMD Radeon Pro encoders
@@ -1124,90 +1412,108 @@ impl VtEncoder {
             // (`kVTCouldNotFindVideoEncoderErr`) or silently drop to CPU software encoding.
             // Prefer LL-RC on Apple Silicon (`aarch64`) with automatic fallback, and skip LL-RC
             // on `x86_64` so hardware acceleration opens cleanly on the first attempt.
-            let (session, using_hw, low_latency_rc) = if cfg!(target_arch = "aarch64") {
-                match Self::try_create_session(
-                    width,
-                    height,
-                    bitrate_kbps,
-                    fps,
-                    codec_type,
-                    slot_ptr,
-                    true,
-                ) {
-                    Ok((sess, true)) => (sess, true, true),
-                    Ok((sess, false)) => {
-                        match Self::try_create_session(
-                            width,
-                            height,
-                            bitrate_kbps,
-                            fps,
-                            codec_type,
-                            slot_ptr,
-                            false,
-                        ) {
-                            Ok((sess2, true)) => {
-                                VTCompressionSessionInvalidate(sess);
-                                CFRelease(sess as CFTypeRef);
-                                (sess2, true, false)
+            let open_session: Result<(VTCompressionSessionRef, bool, bool), String> =
+                if cfg!(target_arch = "aarch64") {
+                    match Self::try_create_session(
+                        width,
+                        height,
+                        bitrate_kbps,
+                        fps,
+                        codec,
+                        codec_type,
+                        cb_refcon,
+                        true,
+                        bt709,
+                    ) {
+                        Ok((sess, true)) => Ok((sess, true, true)),
+                        Ok((sess, false)) => {
+                            match Self::try_create_session(
+                                width,
+                                height,
+                                bitrate_kbps,
+                                fps,
+                                codec,
+                                codec_type,
+                                cb_refcon,
+                                false,
+                                bt709,
+                            ) {
+                                Ok((sess2, true)) => {
+                                    VTCompressionSessionInvalidate(sess);
+                                    CFRelease(sess as CFTypeRef);
+                                    Ok((sess2, true, false))
+                                }
+                                Ok((sess2, false)) => {
+                                    VTCompressionSessionInvalidate(sess2);
+                                    CFRelease(sess2 as CFTypeRef);
+                                    Ok((sess, false, true))
+                                }
+                                Err(_) => Ok((sess, false, true)),
                             }
-                            Ok((sess2, false)) => {
-                                VTCompressionSessionInvalidate(sess2);
-                                CFRelease(sess2 as CFTypeRef);
-                                (sess, false, true)
-                            }
-                            Err(_) => (sess, false, true),
+                        }
+                        Err(ll_err) => {
+                            tracing::debug!(
+                                "VideoToolbox {} LL-RC session returned OSStatus={ll_err}; retrying standard HW session",
+                                codec.label()
+                            );
+                            Self::try_create_session(
+                                width,
+                                height,
+                                bitrate_kbps,
+                                fps,
+                                codec,
+                                codec_type,
+                                cb_refcon,
+                                false,
+                                bt709,
+                            )
+                            .map(|(sess, hw)| (sess, hw, false))
+                            .map_err(|st| {
+                                format!(
+                                    "VTCompressionSessionCreate({}) failed (ll_rc={ll_err}, std={st})",
+                                    codec.label()
+                                )
+                            })
                         }
                     }
-                    Err(ll_err) => {
-                        tracing::debug!(
-                            "VideoToolbox {} LL-RC session returned OSStatus={ll_err}; retrying standard HW session",
-                            codec.label()
-                        );
-                        let (sess, hw) = Self::try_create_session(
-                            width,
-                            height,
-                            bitrate_kbps,
-                            fps,
-                            codec_type,
-                            slot_ptr,
-                            false,
-                        )
-                        .map_err(|st| {
-                            format!(
-                                "VTCompressionSessionCreate({}) failed (ll_rc={ll_err}, std={st})",
-                                codec.label()
-                            )
-                        })?;
-                        (sess, hw, false)
-                    }
-                }
-            } else {
-                let (sess, hw) = Self::try_create_session(
-                    width,
-                    height,
-                    bitrate_kbps,
-                    fps,
-                    codec_type,
-                    slot_ptr,
-                    false,
-                )
-                .map_err(|st| {
-                    format!(
-                        "VTCompressionSessionCreate({}) failed on Intel Mac (OSStatus={st})",
-                        codec.label()
+                } else {
+                    Self::try_create_session(
+                        width,
+                        height,
+                        bitrate_kbps,
+                        fps,
+                        codec,
+                        codec_type,
+                        cb_refcon,
+                        false,
+                        bt709,
                     )
-                })?;
-                (sess, hw, false)
+                    .map(|(sess, hw)| (sess, hw, false))
+                    .map_err(|st| {
+                        format!(
+                            "VTCompressionSessionCreate({}) failed on Intel Mac (OSStatus={st})",
+                            codec.label()
+                        )
+                    })
+                };
+
+            let (session, using_hw, low_latency_rc) = match open_session {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = Box::from_raw(cb_refcon as *mut Arc<EncodeCallbackContext>);
+                    return Err(err);
+                }
             };
 
             tracing::info!(
-                "macOS VideoToolbox {} encoder ready ({}x{} @ {}fps, using_hw={}, ll_rc={})",
+                "macOS VideoToolbox {} encoder ready ({}x{} @ {}fps, using_hw={}, ll_rc={}, bt709={})",
                 codec.label(),
                 width,
                 height,
                 fps.max(15),
                 using_hw,
-                low_latency_rc
+                low_latency_rc,
+                bt709
             );
 
             Ok(Self {
@@ -1217,10 +1523,12 @@ impl VtEncoder {
                 fps: fps.max(15),
                 using_hw,
                 low_latency_rc,
+                bt709,
                 session,
-                output_slot,
+                ctx,
+                cb_refcon,
                 frame_idx: 0,
-                epoch: std::time::Instant::now(),
+                epoch: Instant::now(),
                 last_pts_us: 0,
             })
         }
@@ -1228,6 +1536,10 @@ impl VtEncoder {
 
     pub fn is_hardware_accelerated(&self) -> bool {
         self.using_hw
+    }
+
+    pub fn bt709(&self) -> bool {
+        self.bt709
     }
 
     pub fn name(&self) -> &'static str {
@@ -1244,28 +1556,210 @@ impl VtEncoder {
     pub fn set_rate(&mut self, bitrate_kbps: u32, fps: u32) {
         self.fps = fps.max(15);
         unsafe {
-            let bps = i64::from(bitrate_kbps.max(500)) * 1000;
-            let br_cf = make_cf_i64(bps);
-            if !br_cf.is_null() {
-                let _ = VTSessionSetProperty(
-                    self.session as VTSessionRef,
-                    kVTCompressionPropertyKey_AverageBitRate,
-                    br_cf,
-                );
-                CFRelease(br_cf);
-            }
-            let fps_cf = make_cf_i32(self.fps as i32);
-            if !fps_cf.is_null() {
-                let _ = VTSessionSetProperty(
-                    self.session as VTSessionRef,
-                    kVTCompressionPropertyKey_ExpectedFrameRate,
-                    fps_cf,
-                );
-                CFRelease(fps_cf);
-            }
+            Self::apply_rate_properties(self.session, bitrate_kbps, self.fps, self.low_latency_rc);
         }
     }
 
+    pub fn has_pending_output(&self) -> bool {
+        let st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight > 0 || !st.packets.is_empty()
+    }
+
+    pub fn last_gpu_encode_us(&self) -> u32 {
+        let st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_gpu_encode_us
+    }
+
+    /// Returns `(ewma_us, sample_count)` of steady-state P-frame wall-clock GPU encode latency.
+    pub fn pframe_gpu_stats(&self) -> (u32, u32) {
+        let st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.pframe_gpu_ewma_us, st.pframe_samples)
+    }
+
+    pub fn poll_pending(&mut self) -> Result<Option<(Vec<u8>, bool)>, String> {
+        let mut st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.last_status != 0 {
+            let err = st.last_status;
+            st.last_status = 0;
+            return Err(format!(
+                "VideoToolbox encode callback failed (OSStatus={err})"
+            ));
+        }
+        Ok(st.packets.pop_front().map(|p| (p.data, p.is_keyframe)))
+    }
+
+    unsafe fn submit_pixel_buffer_inner(
+        &mut self,
+        pb: CVPixelBufferRef,
+        force_keyframe: bool,
+        release_pb_after_submit: bool,
+        wait_timeout: Duration,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        if pb.is_null() {
+            return Err("null CVPixelBuffer passed to VideoToolbox encoder".into());
+        }
+
+        // Backpressure: allow up to 2–3 pipelined frames on GPU without unbounded latency buildup.
+        {
+            let mut st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.last_status != 0 {
+                let err = st.last_status;
+                st.last_status = 0;
+                if release_pb_after_submit {
+                    CVPixelBufferRelease(pb);
+                }
+                return Err(format!(
+                    "VideoToolbox encode callback failed (OSStatus={err})"
+                ));
+            }
+            if st.in_flight >= 3 && st.packets.is_empty() {
+                let deadline = Instant::now() + Duration::from_millis(25);
+                while st.in_flight >= 3 && st.packets.is_empty() && st.last_status == 0 {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let (guard, timeout_res) = self
+                        .ctx
+                        .cv
+                        .wait_timeout(st, deadline.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = guard;
+                    if timeout_res.timed_out() {
+                        break;
+                    }
+                }
+                if st.last_status != 0 {
+                    let err = st.last_status;
+                    st.last_status = 0;
+                    if release_pb_after_submit {
+                        CVPixelBufferRelease(pb);
+                    }
+                    return Err(format!(
+                        "VideoToolbox encode callback failed (OSStatus={err})"
+                    ));
+                }
+            }
+            st.pending_submits.push_back(Instant::now());
+            st.in_flight = st.in_flight.saturating_add(1);
+        }
+
+        let frame_props = if force_keyframe {
+            let d = make_cf_dict();
+            if !d.is_null() {
+                CFDictionarySetValue(d, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
+            }
+            d
+        } else {
+            ptr::null_mut()
+        };
+
+        self.frame_idx += 1;
+        let raw_us = self.epoch.elapsed().as_micros() as i64;
+        let pts_us = raw_us.max(self.last_pts_us.saturating_add(1));
+        self.last_pts_us = pts_us;
+        let pts = CMTime {
+            value: pts_us,
+            timescale: 1_000_000,
+            flags: 1,
+            epoch: 0,
+        };
+        let dur = CMTime {
+            value: (1_000_000 / i64::from(self.fps.max(15))).max(1),
+            timescale: 1_000_000,
+            flags: 1,
+            epoch: 0,
+        };
+        let mut info_flags = 0u32;
+        let enc_st = VTCompressionSessionEncodeFrame(
+            self.session,
+            pb as CVImageBufferRef,
+            pts,
+            dur,
+            frame_props as CFDictionaryRef,
+            ptr::null_mut(),
+            &mut info_flags,
+        );
+        if !frame_props.is_null() {
+            CFRelease(frame_props as CFTypeRef);
+        }
+        if release_pb_after_submit {
+            CVPixelBufferRelease(pb);
+        }
+
+        if enc_st != 0 {
+            let mut st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = st.pending_submits.pop_back();
+            st.in_flight = st.in_flight.saturating_sub(1);
+            return Err(format!(
+                "VTCompressionSessionEncodeFrame failed (OSStatus={enc_st})"
+            ));
+        }
+
+        // Never call `VTCompressionSessionCompleteFrames` per frame — flushing drains and resets
+        // Intel QuickSync / Apple T2 / AMD hardware pipelines (+35–65 ms/frame). Instead harvest
+        // asynchronously via the output callback Condvar.
+        let mut st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.last_status != 0 {
+            let err = st.last_status;
+            st.last_status = 0;
+            return Err(format!(
+                "VideoToolbox encode callback failed (OSStatus={err})"
+            ));
+        }
+        if let Some(pkt) = st.packets.pop_front() {
+            return Ok(Some((pkt.data, pkt.is_keyframe)));
+        }
+        if !wait_timeout.is_zero() && st.in_flight > 0 {
+            let deadline = Instant::now() + wait_timeout;
+            while st.packets.is_empty() && st.last_status == 0 && st.in_flight > 0 {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (guard, timeout_res) = self
+                    .ctx
+                    .cv
+                    .wait_timeout(st, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                st = guard;
+                if timeout_res.timed_out() {
+                    break;
+                }
+            }
+            if st.last_status != 0 {
+                let err = st.last_status;
+                st.last_status = 0;
+                return Err(format!(
+                    "VideoToolbox encode callback failed (OSStatus={err})"
+                ));
+            }
+            if let Some(pkt) = st.packets.pop_front() {
+                return Ok(Some((pkt.data, pkt.is_keyframe)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Zero-copy async submit of a GPU-resident `CVPixelBufferRef` directly from ScreenCaptureKit.
+    /// Returns immediately if a completed packet is ready (or arrives within 3 ms), otherwise
+    /// returns `Ok(None)` so the caller pipelines the next frame and drains via `poll_pending()`.
+    pub unsafe fn encode_cv_pixel_buffer_async(
+        &mut self,
+        pb: *mut c_void,
+        force_keyframe: bool,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+        self.submit_pixel_buffer_inner(
+            pb as CVPixelBufferRef,
+            force_keyframe,
+            false,
+            Duration::from_millis(3),
+        )
+    }
+
+    /// CPU NV12 fallback path (CoreGraphics capture / unit tests). Reuses VideoToolbox's internal
+    /// `CVPixelBufferPool` instead of allocating a fresh kernel IOSurface every frame, and waits
+    /// on the async callback Condvar without draining the hardware pipeline via `CompleteFrames`.
     pub fn encode_nv12(
         &mut self,
         nv12: &[u8],
@@ -1279,36 +1773,40 @@ impl VtEncoder {
             return Err("NV12 buffer too small for VideoToolbox".into());
         }
 
-        self.output_slot.packet = None;
-        self.output_slot.last_status = 0;
-
         unsafe {
-            let pb_attrs = make_cf_dict();
-            let iosurf_dict = make_cf_dict();
-            if !pb_attrs.is_null() && !iosurf_dict.is_null() {
-                CFDictionarySetValue(
-                    pb_attrs,
-                    kCVPixelBufferIOSurfacePropertiesKey,
-                    iosurf_dict as CFTypeRef,
-                );
-            }
             let mut pb: CVPixelBufferRef = ptr::null_mut();
-            let pb_st = CVPixelBufferCreate(
-                kCFAllocatorDefault,
-                w,
-                h,
-                K_CV_PIXEL_FORMAT_420V,
-                pb_attrs as CFDictionaryRef,
-                &mut pb,
-            );
-            if !iosurf_dict.is_null() {
-                CFRelease(iosurf_dict as CFTypeRef);
-            }
-            if !pb_attrs.is_null() {
-                CFRelease(pb_attrs as CFTypeRef);
+            let pool = VTCompressionSessionGetPixelBufferPool(self.session);
+            let mut pb_st = -1;
+            if !pool.is_null() {
+                pb_st = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &mut pb);
             }
             if pb_st != 0 || pb.is_null() {
-                return Err(format!("CVPixelBufferCreate failed (CVReturn={pb_st})"));
+                let pb_attrs = make_cf_dict();
+                let iosurf_dict = make_cf_dict();
+                if !pb_attrs.is_null() && !iosurf_dict.is_null() {
+                    CFDictionarySetValue(
+                        pb_attrs,
+                        kCVPixelBufferIOSurfacePropertiesKey,
+                        iosurf_dict as CFTypeRef,
+                    );
+                }
+                pb_st = CVPixelBufferCreate(
+                    kCFAllocatorDefault,
+                    w,
+                    h,
+                    K_CV_PIXEL_FORMAT_420V,
+                    pb_attrs as CFDictionaryRef,
+                    &mut pb,
+                );
+                if !iosurf_dict.is_null() {
+                    CFRelease(iosurf_dict as CFTypeRef);
+                }
+                if !pb_attrs.is_null() {
+                    CFRelease(pb_attrs as CFTypeRef);
+                }
+                if pb_st != 0 || pb.is_null() {
+                    return Err(format!("CVPixelBufferCreate failed (CVReturn={pb_st})"));
+                }
             }
 
             if CVPixelBufferLockBaseAddress(pb, 0) != 0 {
@@ -1320,85 +1818,39 @@ impl VtEncoder {
             let stride_y = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
             let stride_uv = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
             if !dst_y.is_null() && !dst_uv.is_null() && stride_y >= w && stride_uv >= w {
-                for row in 0..h {
-                    ptr::copy_nonoverlapping(
-                        nv12.as_ptr().add(row * w),
-                        dst_y.add(row * stride_y),
-                        w,
-                    );
+                if stride_y == w {
+                    ptr::copy_nonoverlapping(nv12.as_ptr(), dst_y, y_len);
+                } else {
+                    for row in 0..h {
+                        ptr::copy_nonoverlapping(
+                            nv12.as_ptr().add(row * w),
+                            dst_y.add(row * stride_y),
+                            w,
+                        );
+                    }
                 }
                 let src_uv = nv12.as_ptr().add(y_len);
-                for row in 0..(h / 2) {
-                    ptr::copy_nonoverlapping(
-                        src_uv.add(row * w),
-                        dst_uv.add(row * stride_uv),
-                        w,
-                    );
+                if stride_uv == w {
+                    ptr::copy_nonoverlapping(src_uv, dst_uv, uv_len);
+                } else {
+                    for row in 0..(h / 2) {
+                        ptr::copy_nonoverlapping(
+                            src_uv.add(row * w),
+                            dst_uv.add(row * stride_uv),
+                            w,
+                        );
+                    }
                 }
             }
             let _ = CVPixelBufferUnlockBaseAddress(pb, 0);
 
-            let frame_props = if force_keyframe {
-                let d = make_cf_dict();
-                if !d.is_null() {
-                    CFDictionarySetValue(d, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
-                }
-                d
-            } else {
-                ptr::null_mut()
-            };
-
-            self.frame_idx += 1;
-            let raw_us = self.epoch.elapsed().as_micros() as i64;
-            let pts_us = raw_us.max(self.last_pts_us.saturating_add(1));
-            self.last_pts_us = pts_us;
-            let pts = CMTime {
-                value: pts_us,
-                timescale: 1_000_000,
-                flags: 1,
-                epoch: 0,
-            };
-            let dur = CMTime {
-                value: (1_000_000 / i64::from(self.fps.max(15))).max(1),
-                timescale: 1_000_000,
-                flags: 1,
-                epoch: 0,
-            };
-            let mut info_flags = 0u32;
-            let enc_st = VTCompressionSessionEncodeFrame(
-                self.session,
-                pb as CVImageBufferRef,
-                pts,
-                dur,
-                frame_props as CFDictionaryRef,
-                ptr::null_mut(),
-                &mut info_flags,
-            );
-            if !frame_props.is_null() {
-                CFRelease(frame_props as CFTypeRef);
-            }
-            CVPixelBufferRelease(pb);
-
-            if enc_st != 0 {
-                return Err(format!(
-                    "VTCompressionSessionEncodeFrame failed (OSStatus={enc_st})"
-                ));
-            }
-            let comp_st = VTCompressionSessionCompleteFrames(self.session, K_CM_TIME_INVALID);
-            if comp_st != 0 {
-                return Err(format!(
-                    "VTCompressionSessionCompleteFrames failed (OSStatus={comp_st})"
-                ));
-            }
-            if self.output_slot.last_status != 0 {
-                return Err(format!(
-                    "VideoToolbox encode callback failed (OSStatus={})",
-                    self.output_slot.last_status
-                ));
-            }
+            self.submit_pixel_buffer_inner(
+                pb,
+                force_keyframe,
+                true,
+                Duration::from_millis(500),
+            )
         }
-
-        Ok(self.output_slot.packet.take())
     }
 }
 
@@ -1406,9 +1858,15 @@ impl Drop for VtEncoder {
     fn drop(&mut self) {
         unsafe {
             if !self.session.is_null() {
+                // `VTCompressionSessionInvalidate` synchronously waits for any active output
+                // callback to finish before returning, guaranteeing `cb_refcon` is safe to drop.
                 VTCompressionSessionInvalidate(self.session);
                 CFRelease(self.session as CFTypeRef);
                 self.session = ptr::null_mut();
+            }
+            if !self.cb_refcon.is_null() {
+                let _ = Box::from_raw(self.cb_refcon as *mut Arc<EncodeCallbackContext>);
+                self.cb_refcon = ptr::null_mut();
             }
         }
     }

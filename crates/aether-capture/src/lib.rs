@@ -14,6 +14,8 @@ mod linux_capture;
 
 #[cfg(target_os = "windows")]
 pub use win_dxgi::GpuDesktopTexture;
+#[cfg(target_os = "macos")]
+pub use mac_capture::MacPixelBuffer;
 
 #[derive(Debug, Clone)]
 pub struct CursorShapeData {
@@ -41,6 +43,8 @@ pub struct CapturedDesktopFrame {
     pub bgra_bytes: Bytes,
     #[cfg(target_os = "windows")]
     pub gpu_texture: Option<GpuDesktopTexture>,
+    #[cfg(target_os = "macos")]
+    pub mac_pixel_buffer: Option<MacPixelBuffer>,
     pub captured_at: Instant,
     pub timestamp_us: u64,
     /// Fraction (`1..=1000` permille) of the desktop surface modified on this frame (`<= 12`
@@ -49,13 +53,20 @@ pub struct CapturedDesktopFrame {
 }
 
 impl CapturedDesktopFrame {
-    /// Returns tightly packed CPU BGRA bytes (`width * height * 4`), performing a lazy D3D11
-    /// staging readback only when a CPU encoder (`YUV 4:4:4` tiles or `OpenH264`) needs them.
+    /// Returns tightly packed CPU BGRA bytes (`width * height * 4`), performing a lazy GPU
+    /// readback only when a CPU encoder (`YUV 4:4:4` tiles or `OpenH264`) needs them.
     pub fn ensure_bgra_bytes(&mut self) -> anyhow::Result<&Bytes> {
         #[cfg(target_os = "windows")]
         if self.bgra_bytes.is_empty() {
             if let Some(gpu) = &self.gpu_texture {
                 self.bgra_bytes = gpu.read_bgra_bytes(self.width, self.height)?;
+                self.stride = (self.width as usize) * 4;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if self.bgra_bytes.is_empty() {
+            if let Some(pb) = &self.mac_pixel_buffer {
+                self.bgra_bytes = pb.read_bgra_bytes()?;
                 self.stride = (self.width as usize) * 4;
             }
         }
@@ -335,6 +346,19 @@ impl DesktopCapturer {
         #[cfg(target_os = "windows")]
         {
             self.inner.request_cursor_shape_refresh();
+        }
+    }
+
+    /// Hints the capture backend to scale frames in GPU hardware to fit within `(max_w, max_h)`
+    /// (zero CPU cost on macOS `ScreenCaptureKit` via `SCStream.updateConfiguration:`).
+    pub fn set_capture_max_dimensions(&mut self, max_w: u32, max_h: u32) {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.set_target_max_dimensions(max_w, max_h);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (max_w, max_h);
         }
     }
 
