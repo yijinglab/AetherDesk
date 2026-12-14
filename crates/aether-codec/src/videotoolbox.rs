@@ -1259,7 +1259,9 @@ impl VtEncoder {
         // Use clean `AverageBitRate` + `ExpectedFrameRate` without tight `DataRateLimits`:
         // on Intel Macs (QuickSync / Apple T2), strict 1.5x `DataRateLimits` triggers
         // `kVTEncodeInfo_FrameDropped` and collapses stream bitrate to ~300 kbps on bursty scenes.
-        let bps = i64::from(bitrate_kbps.max(500)) * 1000;
+        // Clamp to 150 Mbps so extreme LAN ABR ceilings (e.g. 1000 Mbps) never overflow
+        // VideoToolbox's internal 32-bit VBV rate-control arithmetic.
+        let bps = i64::from(bitrate_kbps.clamp(500, 150_000)) * 1000;
         let br_cf = make_cf_i64(bps);
         if !br_cf.is_null() {
             let _ = VTSessionSetProperty(
@@ -1269,7 +1271,7 @@ impl VtEncoder {
             );
             CFRelease(br_cf);
         }
-        let fps_cf = make_cf_i32(fps.max(15) as i32);
+        let fps_cf = make_cf_i32(fps.clamp(15, 120) as i32);
         if !fps_cf.is_null() {
             let _ = VTSessionSetProperty(
                 session as VTSessionRef,
@@ -1466,7 +1468,7 @@ impl VtEncoder {
             // drops to a slow CPU software compressor on Intel/dual-GPU Macs; only relax to
             // `EnableHardwareAcceleratedVideoEncoder` if strict HW fails.
             let attempts: &[(bool, bool)] = if cfg!(target_arch = "aarch64") {
-                &[(true, true), (true, false), (false, false)]
+                &[(true, true), (true, false), (false, true), (false, false)]
             } else {
                 &[(true, false), (false, false)]
             };
@@ -1777,7 +1779,7 @@ impl VtEncoder {
         }
 
         if flush_on_timeout && timed_out_in_flight {
-            let _ = VTCompressionSessionCompleteFrames(self.session, pts);
+            let _ = VTCompressionSessionCompleteFrames(self.session, K_CM_TIME_INVALID);
             let mut st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.last_status != 0 {
                 let err = st.last_status;
@@ -1900,7 +1902,7 @@ impl VtEncoder {
                 pb,
                 force_keyframe,
                 true,
-                Duration::from_millis(25),
+                Duration::from_millis(60),
                 true,
             )
         }
