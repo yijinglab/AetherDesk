@@ -4,6 +4,7 @@ pub mod display;
 pub mod dpi;
 pub mod gpu;
 pub mod host;
+pub mod installer;
 #[cfg(target_os = "linux")]
 pub mod niri;
 #[cfg(target_os = "macos")]
@@ -16,6 +17,7 @@ pub use display::{DisplayEntry, DisplayOwner, ThirdPartyVdd, VddDisplayInfo};
 pub use gpu::PhysicalGpuInfo;
 pub use host::HostDisplayPlan;
 pub use pipe::{PipeCommand, VDD_PIPE_NAME};
+pub use pnp::VddDeviceState;
 
 use std::{
     fmt,
@@ -621,6 +623,58 @@ impl SessionDisplay {
         self.device_name = fallback.clone();
         Ok(fallback)
     }
+
+    /// Dynamically provisions a session-owned `MttVDD` virtual display when a connected host's
+    /// physical monitor turns out to be powered off or disconnected (e.g., HDMI fake-online with
+    /// 0 frames, or DisplayPort unplugged mid-session). On session disconnect (`Drop`), the
+    /// virtual display is torn down (`count=0`) and the `MttVDD` PnP device is disabled at rest.
+    pub fn enable_headless_fallback_display(
+        &mut self,
+        initial_mode: VddResolution,
+    ) -> Result<VddDisplayInfo, VddError> {
+        if let Some(existing_dev) = self.owned_vdd_device_name().map(str::to_string) {
+            if let Some((w, h, hz)) = display::current_mode(&existing_dev) {
+                return Ok(VddDisplayInfo {
+                    device_name: existing_dev,
+                    device_string: "Virtual Display Driver".into(),
+                    width: w,
+                    height: h,
+                    refresh_hz: hz.max(60),
+                    is_primary: false,
+                });
+            }
+        }
+
+        let _lock = lifecycle_lock();
+        let pre_snap = display::capture_topology_snapshot();
+        let vdd = {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = host::write_owner_marker();
+                macos::create_virtual_display(initial_mode)?
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = host::write_owner_marker();
+                niri::create_virtual_output(initial_mode)?
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                let has_non_mtt = host::has_active_non_mtt_display(&pre_snap.active_displays);
+                self.controller
+                    .provision_owned_vdd_locked(initial_mode, has_non_mtt)?
+            }
+        };
+        if self.saved_primary_snap.is_none() {
+            self.saved_primary_snap = Some(pre_snap);
+        }
+        self.plan = HostDisplayPlan::CreateMtt;
+        self.owned = true;
+        self.owned_vdd_device = Some(vdd.device_name.clone());
+        self.device_name = Some(vdd.device_name.clone());
+        self.base_mtt_count = 1;
+        Ok(vdd)
+    }
 }
 
 impl Drop for SessionDisplay {
@@ -769,9 +823,21 @@ impl VddController {
         count: u32,
         pre_snap: Option<&display::PreTopologySnapshot>,
     ) -> Result<(), VddError> {
+        let should_disable_at_rest = count == 0
+            && !host::keep_resident_from_env()
+            && (host::is_managed_by_aether() || host::owner_marker_present());
+
+        let _ = xml::ensure_safe_iddcx_in_file(&self.settings_path);
+        xml::set_monitor_count_in_file(&self.settings_path, count)?;
+
+        let dev_state = pnp::query_vdd_device_state();
+        if count == 0 && dev_state == VddDeviceState::InstalledDisabled {
+            tracing::debug!("MttVDD PnP device already disabled at rest; skipping wake/restart");
+            return Ok(());
+        }
+
         let before_mtt_cnt = display::list_vdd_displays().len();
         let is_shrinking = (count as usize) < before_mtt_cnt;
-        xml::set_monitor_count_in_file(&self.settings_path, count)?;
         let apply_preserve = || {
             if let Some(snap) = pre_snap {
                 let _ = display::ensure_preserved_extend_in_ccd(snap, count);
@@ -779,6 +845,33 @@ impl VddController {
                 let _ = display::activate_vdd_in_ccd(true);
             }
         };
+
+        // Layer 2 (on-demand wake): if AetherDesk left MttVDD soft-disabled at rest, enable it
+        // now — it immediately reads `<count>{count}</count>` from `vdd_settings.xml`.
+        if count > 0 && dev_state == VddDeviceState::InstalledDisabled {
+            tracing::info!(
+                "MttVDD PnP device is dormant (disabled at rest); enabling on-demand for count={count}"
+            );
+            pnp::enable_vdd_device()?;
+            std::thread::sleep(Duration::from_millis(380));
+            let live_after_enable = display::list_displays();
+            let pre_ok = pre_snap
+                .map(|s| display::all_pre_non_mtt_attached(s, &live_after_enable))
+                .unwrap_or(true);
+            let mtt_cnt = live_after_enable
+                .iter()
+                .filter(|d| d.attached && d.owner == DisplayOwner::Mtt)
+                .count();
+            if display_count_converged(before_mtt_cnt, mtt_cnt, count, pre_ok) {
+                tracing::info!(
+                    "MttVDD converged {before_mtt_cnt} -> {mtt_cnt} (target={count}) immediately after on-demand PnP enable"
+                );
+                return Ok(());
+            }
+            apply_preserve();
+            return Ok(());
+        }
+
         if pipe::send_command(&PipeCommand::SetDisplayCount(count), false).is_ok() {
             // Give MttVDD IddCx monitor arrival/departure a brief head start before poking CCD.
             std::thread::sleep(Duration::from_millis(150));
@@ -804,6 +897,17 @@ impl VddController {
                     tracing::info!(
                         "MttVDD display count converged {before_mtt_cnt} -> {mtt_cnt} (target={count}) via named pipe (Screen 1 preserved)"
                     );
+                    if should_disable_at_rest {
+                        match pnp::disable_vdd_device() {
+                            Ok(true) => tracing::info!(
+                                "MttVDD PnP device soft-disabled at rest (CONFIGFLAG_DISABLED)"
+                            ),
+                            Ok(false) => {}
+                            Err(err) => tracing::warn!(
+                                "failed to soft-disable MttVDD at rest (count=0 already persisted): {err}"
+                            ),
+                        }
+                    }
                     return Ok(());
                 }
                 tries += 1;
@@ -816,6 +920,27 @@ impl VddController {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+
+        // Layer 3: when shrinking to 0 on an AetherDesk-managed driver, soft-disable the PnP
+        // device instead of restarting it so it never stays active at rest or across reboot.
+        if should_disable_at_rest {
+            if let Err(err) = pnp::disable_vdd_device() {
+                tracing::warn!("MttVDD soft-disable fallback failed ({err}); restarting device");
+                pnp::restart_vdd_device()?;
+            } else {
+                tracing::info!("MttVDD PnP device soft-disabled at rest (CONFIGFLAG_DISABLED)");
+            }
+            std::thread::sleep(Duration::from_millis(240));
+            let live_after_pnp = display::list_displays();
+            let pre_ok = pre_snap
+                .map(|s| display::all_pre_non_mtt_attached(s, &live_after_pnp))
+                .unwrap_or(true);
+            if !pre_ok {
+                apply_preserve();
+            }
+            return Ok(());
+        }
+
         pnp::restart_vdd_device()?;
         std::thread::sleep(Duration::from_millis(320));
         let live_after_pnp = display::list_displays();
@@ -1289,20 +1414,104 @@ impl VddController {
     /// Host-start self check: unplugs an MTT display left behind by a crashed AetherDesk session
     /// (stale ownership marker whose recorded PID is no longer alive). Returns `true` if cleaned.
     pub fn cleanup_stale_owned_display(&self) -> bool {
-        if !host::has_stale_owner_marker() || host::keep_resident_from_env() {
+        if host::keep_resident_from_env() {
+            return false;
+        }
+        let stale_owner = host::has_stale_owner_marker();
+        let managed_awake = host::is_managed_by_aether()
+            && !host::owner_marker_present()
+            && pnp::query_vdd_device_state() == VddDeviceState::InstalledEnabled;
+        if !stale_owner && !managed_awake {
             return false;
         }
         let _lock = lifecycle_lock();
-        let residue = !display::list_vdd_displays().is_empty();
+        let residue = !display::list_vdd_displays().is_empty() || managed_awake;
         if residue {
-            tracing::info!("removing virtual display left by a previous AetherDesk session");
+            tracing::info!(
+                "cleaning stale/awake AetherDesk MttVDD state (stale_owner={stale_owner}, managed_awake={managed_awake})"
+            );
             if let Err(err) = self.set_display_count(0) {
                 tracing::warn!("stale virtual display cleanup failed: {err}");
-                return false;
+                let _ = pnp::disable_vdd_device();
             }
         }
-        host::clear_owner_marker();
+        if stale_owner {
+            host::clear_owner_marker();
+        }
         residue
+    }
+
+    /// Layers 3 & 4 zero-boot-risk guard invoked on OS shutdown (`PRESHUTDOWN` / `WM_ENDSESSION`)
+    /// and pre-Winlogon boot (`--vdd-boot-guard` / `AetherDeskSvc` startup).
+    ///
+    /// Strictly respects third-party/user-owned `MttVDD` setups: only acts when AetherDesk's
+    /// managed-driver marker or session ownership marker is present (and `AETHER_VDD_KEEP_RESIDENT`
+    /// is not set).
+    pub fn force_dormant_for_shutdown_or_boot(&self, is_boot_guard: bool) -> bool {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = is_boot_guard;
+            false
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if host::keep_resident_from_env() {
+                return false;
+            }
+            let managed = host::is_managed_by_aether();
+            let owned = if is_boot_guard {
+                host::has_stale_owner_marker()
+            } else {
+                host::owner_marker_present()
+            };
+            if !managed && !owned {
+                return false;
+            }
+            let _lock = lifecycle_lock();
+            if self.settings_path.exists() {
+                let _ = xml::ensure_safe_iddcx_in_file(&self.settings_path);
+                let _ = xml::set_monitor_count_in_file(&self.settings_path, 0);
+            }
+            let mut acted = false;
+            if pnp::query_vdd_device_state() == VddDeviceState::InstalledEnabled {
+                if !is_boot_guard {
+                    let _ = pipe::send_command(&PipeCommand::SetDisplayCount(0), false);
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                match pnp::disable_vdd_device() {
+                    Ok(true) => {
+                        acted = true;
+                        tracing::info!(
+                            "VDD {} guard disabled MttVDD PnP device (CONFIGFLAG_DISABLED)",
+                            if is_boot_guard { "boot" } else { "shutdown" }
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            "VDD {} guard failed to disable MttVDD: {err}",
+                            if is_boot_guard { "boot" } else { "shutdown" }
+                        );
+                    }
+                }
+            }
+            if owned {
+                host::clear_owner_marker();
+                acted = true;
+            }
+            if is_boot_guard && acted {
+                let live = display::list_displays();
+                let has_physical = live.iter().any(|d| d.owner == DisplayOwner::Physical);
+                let any_non_mtt_attached = host::has_active_non_mtt_display(&live);
+                if has_physical && !any_non_mtt_attached {
+                    tracing::info!(
+                        "VDD boot guard: physical monitor present but detached; refreshing CCD topology for Winlogon"
+                    );
+                    let _ = display::ensure_extend_topology();
+                }
+            }
+            acted
+        }
     }
 
     /// Manual (CLI) resize of the first active MTT display, snapped to an advertised mode.

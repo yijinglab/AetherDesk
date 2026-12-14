@@ -192,6 +192,54 @@ pub fn clear_owner_marker() {
     let _ = std::fs::remove_file(owner_marker_path());
 }
 
+/// `%ProgramData%\AetherDesk\vdd_managed.marker` (overridable via `AETHER_VDD_MANAGED_MARKER`).
+/// Present whenever AetherDesk installed or manages `MttVDD` under the zero-boot-risk dormant
+/// policy (PnP device disabled at rest whenever no remote session actively uses a virtual display).
+pub fn managed_marker_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("AETHER_VDD_MANAGED_MARKER").filter(|s| !s.is_empty()) {
+        return PathBuf::from(p);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("ProgramData")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("AetherDesk")
+            .join("vdd_managed.marker")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|s| !s.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local").join("share"))
+            })
+            .unwrap_or_else(std::env::temp_dir)
+            .join("aetherdesk")
+            .join("vdd_managed.marker")
+    }
+}
+
+pub fn write_managed_marker() -> std::io::Result<()> {
+    let path = managed_marker_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, "managed_by=AetherDesk\ndormant_policy=disable_at_rest\n")
+}
+
+pub fn is_managed_by_aether() -> bool {
+    managed_marker_path().exists()
+}
+
+pub fn clear_managed_marker() {
+    let _ = std::fs::remove_file(managed_marker_path());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -45,14 +45,26 @@ mod win_impl {
     };
 
     const SERVICE_NAME_STR: &str = "AetherDeskSvc";
+    const SERVICE_ACCEPT_PRESHUTDOWN: u32 = 0x0000_0100;
+    const SERVICE_CONTROL_PRESHUTDOWN: u32 = 0x0000_000F;
+    const WM_QUERYENDSESSION: u32 = 0x0011;
+    const WM_ENDSESSION: u32 = 0x0016;
     const WM_TRAY_CALLBACK: u32 = WM_APP + 42;
     const WM_WAKE_EXISTING: u32 = WM_APP + 43;
     const WM_SHUTDOWN_TRAY: u32 = WM_APP + 44;
     const CMD_SHOW_WINDOW: usize = 1001;
     const CMD_QUIT_APP: usize = 1002;
+    const HKEY_CURRENT_USER: isize = (0x8000_0001u32 as i32) as isize;
     const HKEY_LOCAL_MACHINE: isize = (0x8000_0002u32 as i32) as isize;
+    const KEY_READ: u32 = 0x0002_0019;
     const KEY_WRITE: u32 = 0x0002_0006;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
     const REG_DWORD: u32 = 4;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const AUTOSTART_RUN_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    const AUTOSTART_VALUE_NAME: &str = "AetherDesk";
     const SDDL_REVISION_1: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
@@ -89,6 +101,21 @@ mod win_impl {
             phk_result: *mut isize,
             lpdw_disposition: *mut u32,
         ) -> i32;
+        fn RegOpenKeyExW(
+            h_key: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            h_key: isize,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
         fn RegSetValueExW(
             h_key: isize,
             lp_value_name: *const u16,
@@ -97,6 +124,7 @@ mod win_impl {
             lp_data: *const u8,
             cb_data: u32,
         ) -> i32;
+        fn RegDeleteValueW(h_key: isize, lp_value_name: *const u16) -> i32;
         fn RegCloseKey(h_key: isize) -> i32;
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
             string_security_descriptor: *const u16,
@@ -917,6 +945,19 @@ mod win_impl {
                 }
                 LRESULT(0)
             }
+            WM_QUERYENDSESSION => {
+                // Layer 3 zero-boot-risk guard: ensure any AetherDesk-managed MttVDD virtual
+                // display is set to count=0 and soft-disabled BEFORE Windows reboots/shuts down.
+                let _ = aether_vdd::VddController::new().force_dormant_for_shutdown_or_boot(false);
+                LRESULT(1)
+            }
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    let _ =
+                        aether_vdd::VddController::new().force_dormant_for_shutdown_or_boot(false);
+                }
+                LRESULT(0)
+            }
             WM_SHUTDOWN_TRAY => {
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
@@ -1018,6 +1059,103 @@ mod win_impl {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from("C:\\ProgramData"))
             .join("AetherDesk")
+    }
+
+    pub fn is_autostart_enabled() -> bool {
+        let sub_w = wide_null(AUTOSTART_RUN_SUBKEY);
+        let val_w = wide_null(AUTOSTART_VALUE_NAME);
+        unsafe {
+            let mut hkey: isize = 0;
+            if RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0
+                || hkey == 0
+            {
+                return false;
+            }
+            let mut reg_type: u32 = 0;
+            let mut buf = [0u16; 520];
+            let mut cb_data = (buf.len() * 2) as u32;
+            let rc = RegQueryValueExW(
+                hkey,
+                val_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut cb_data,
+            );
+            let _ = RegCloseKey(hkey);
+            if rc != 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) || cb_data < 4 {
+                return false;
+            }
+            let u16_len = (cb_data as usize / 2).min(buf.len());
+            let end = buf[..u16_len]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(u16_len);
+            !String::from_utf16_lossy(&buf[..end]).trim().is_empty()
+        }
+    }
+
+    pub fn set_autostart_enabled(enable: bool) -> anyhow::Result<()> {
+        let sub_w = wide_null(AUTOSTART_RUN_SUBKEY);
+        let val_w = wide_null(AUTOSTART_VALUE_NAME);
+        if enable {
+            let exe = std::env::current_exe()?;
+            let cmd = format!("\"{}\" --autostart", exe.display());
+            let data_w = wide_null(&cmd);
+            unsafe {
+                let mut hkey: isize = 0;
+                let rc = RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    sub_w.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    KEY_WRITE,
+                    std::ptr::null(),
+                    &mut hkey,
+                    std::ptr::null_mut(),
+                );
+                if rc != 0 || hkey == 0 {
+                    anyhow::bail!("打开开机自启注册表项失败 (错误码 {rc})");
+                }
+                let set_rc = RegSetValueExW(
+                    hkey,
+                    val_w.as_ptr(),
+                    0,
+                    REG_SZ,
+                    data_w.as_ptr() as *const u8,
+                    (data_w.len() * 2) as u32,
+                );
+                let _ = RegCloseKey(hkey);
+                if set_rc != 0 {
+                    anyhow::bail!("写入开机自启注册表值失败 (错误码 {set_rc})");
+                }
+            }
+            Ok(())
+        } else {
+            unsafe {
+                let mut hkey: isize = 0;
+                let rc = RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    sub_w.as_ptr(),
+                    0,
+                    KEY_SET_VALUE,
+                    &mut hkey,
+                );
+                if rc == ERROR_FILE_NOT_FOUND {
+                    return Ok(());
+                }
+                if rc != 0 || hkey == 0 {
+                    anyhow::bail!("打开开机自启注册表项失败 (错误码 {rc})");
+                }
+                let del_rc = RegDeleteValueW(hkey, val_w.as_ptr());
+                let _ = RegCloseKey(hkey);
+                if del_rc != 0 && del_rc != ERROR_FILE_NOT_FOUND {
+                    anyhow::bail!("删除开机自启注册表值失败 (错误码 {del_rc})");
+                }
+            }
+            Ok(())
+        }
     }
 
     pub fn install_and_start_service() -> anyhow::Result<()> {
@@ -1336,6 +1474,9 @@ mod win_impl {
         };
         STATUS_HANDLE = handle;
         report_service_status(SERVICE_START_PENDING, 0, 3000);
+        // Layer 4 zero-boot-risk guard: disable any AetherDesk-managed MttVDD before Winlogon
+        // even if the previous boot ended in hard power loss or BSOD.
+        let _ = aether_vdd::VddController::new().force_dormant_for_shutdown_or_boot(true);
         ensure_shared_programdata_acl(&shared_programdata_dir());
         ensure_software_sas_policy();
         report_service_status(SERVICE_RUNNING, 0, 0);
@@ -1376,11 +1517,16 @@ mod win_impl {
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
 
+        // Layer 3 zero-boot-risk guard: before and after terminating `--headless-host`, enforce
+        // `<count>0</count>` + `pnputil /disable-device` so reboot/shutdown can never boot into
+        // an active virtual display black screen.
+        let _ = aether_vdd::VddController::new().force_dormant_for_shutdown_or_boot(false);
         if let Some(h) = child_handle.take() {
             let _ = TerminateProcess(h, 0);
             let _ = WaitForSingleObject(h, 1500);
             let _ = CloseHandle(h);
         }
+        let _ = aether_vdd::VddController::new().force_dormant_for_shutdown_or_boot(false);
         report_service_status(SERVICE_STOPPED, 0, 0);
     }
 
@@ -1391,9 +1537,9 @@ mod win_impl {
         _context: *mut c_void,
     ) -> u32 {
         match control {
-            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN | SERVICE_CONTROL_PRESHUTDOWN => {
                 SERVICE_STOPPED_FLAG.store(true, Ordering::Relaxed);
-                report_service_status(SERVICE_STOP_PENDING, 0, 3000);
+                report_service_status(SERVICE_STOP_PENDING, 0, 5000);
             }
             SERVICE_CONTROL_SESSIONCHANGE | SERVICE_CONTROL_INTERROGATE => {}
             _ => {}
@@ -1410,6 +1556,7 @@ mod win_impl {
             dwCurrentState: state,
             dwControlsAccepted: SERVICE_ACCEPT_STOP
                 | SERVICE_ACCEPT_SHUTDOWN
+                | SERVICE_ACCEPT_PRESHUTDOWN
                 | SERVICE_ACCEPT_SESSIONCHANGE,
             dwWin32ExitCode: exit_code,
             dwServiceSpecificExitCode: 0,
@@ -1551,6 +1698,125 @@ mod win_impl {
             })
     }
 
+    #[cfg(target_os = "linux")]
+    fn xdg_autostart_desktop_path() -> Option<PathBuf> {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
+            return Some(PathBuf::from(xdg).join("autostart").join("aetherdesk.desktop"));
+        }
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| {
+                PathBuf::from(h)
+                    .join(".config")
+                    .join("autostart")
+                    .join("aetherdesk.desktop")
+            })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn write_macos_launch_agent() -> anyhow::Result<()> {
+        let exe = std::env::current_exe()?;
+        let exe_escaped = aether_vdd::xml::escape_xml_text(&exe.to_string_lossy());
+        let Some(plist_path) = launch_agent_plist_path() else {
+            anyhow::bail!("无法确定 macOS LaunchAgents 目录");
+        };
+        if let Some(parent) = plist_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.yijinglab.aetherdesk</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe_escaped}</string>
+        <string>--autostart</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+"#
+        );
+        std::fs::write(&plist_path, plist)?;
+        Ok(())
+    }
+
+    pub fn is_autostart_enabled() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            launch_agent_plist_path().is_some_and(|p| p.exists())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            xdg_autostart_desktop_path().is_some_and(|p| p.exists())
+                || systemd_user_unit_path().is_some_and(|p| p.exists())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
+    pub fn set_autostart_enabled(enable: bool) -> anyhow::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            if enable {
+                write_macos_launch_agent()?;
+            } else if let Some(plist_path) = launch_agent_plist_path() {
+                if plist_path.exists() {
+                    let _ = std::fs::remove_file(plist_path);
+                }
+            }
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if enable {
+                let exe = std::env::current_exe()?;
+                let Some(desktop_path) = xdg_autostart_desktop_path() else {
+                    anyhow::bail!("无法确定 XDG autostart 目录");
+                };
+                if let Some(parent) = desktop_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let desktop = format!(
+                    "[Desktop Entry]\nType=Application\nName=AetherDesk\nComment=AetherDesk Remote Desktop\nExec=\"{}\" --autostart\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+                    exe.display()
+                );
+                std::fs::write(&desktop_path, desktop)?;
+            } else {
+                if let Some(desktop_path) = xdg_autostart_desktop_path() {
+                    if desktop_path.exists() {
+                        let _ = std::fs::remove_file(desktop_path);
+                    }
+                }
+                if let Some(unit_path) = systemd_user_unit_path() {
+                    if unit_path.exists() {
+                        let _ = Command::new("systemctl")
+                            .args(["--user", "disable", "aetherdesk.service"])
+                            .status();
+                        let _ = std::fs::remove_file(unit_path);
+                        let _ = Command::new("systemctl")
+                            .args(["--user", "daemon-reload"])
+                            .status();
+                    }
+                }
+            }
+            return Ok(());
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = enable;
+            anyhow::bail!("当前平台暂不支持开机自启配置")
+        }
+    }
+
     pub fn platform_service_ui_strings() -> (bool, String, String, String) {
         #[cfg(target_os = "macos")]
         {
@@ -1651,33 +1917,7 @@ mod win_impl {
             } else if !screen_ok {
                 aether_input::open_macos_screen_recording_settings();
             }
-            let exe = std::env::current_exe()?;
-            if let Some(plist_path) = launch_agent_plist_path() {
-                if let Some(parent) = plist_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let plist = format!(
-                    r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.yijinglab.aetherdesk</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{}</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <false/>
-</dict>
-</plist>
-"#,
-                    exe.display()
-                );
-                std::fs::write(&plist_path, plist)?;
-            }
+            write_macos_launch_agent()?;
             return Ok(());
         }
         #[cfg(target_os = "linux")]
@@ -1860,11 +2100,12 @@ pub use win_impl::platform_service_ui_strings;
 pub use win_impl::{
     bring_main_window_to_front, configure_main_window_chrome, ensure_service_updated_and_running,
     ensure_shared_programdata_acl, ensure_software_sas_policy, install_and_start_service,
-    installed_service_exe_matches_current, is_gui_instance_running, is_service_installed,
-    is_service_running, notify_existing_instance_to_show, prompt_console_manual_approval,
-    run_windows_service_dispatcher, shutdown_system_tray, signal_force_quit_to_viewer_windows,
-    spawn_system_tray, stop_service_if_running, terminate_all_other_aether_processes,
-    uninstall_service, wait_for_previous_tray_exit,
+    installed_service_exe_matches_current, is_autostart_enabled, is_gui_instance_running,
+    is_service_installed, is_service_running, notify_existing_instance_to_show,
+    prompt_console_manual_approval, run_windows_service_dispatcher, set_autostart_enabled,
+    shutdown_system_tray, signal_force_quit_to_viewer_windows, spawn_system_tray,
+    stop_service_if_running, terminate_all_other_aether_processes, uninstall_service,
+    wait_for_previous_tray_exit,
 };
 
 #[cfg(test)]

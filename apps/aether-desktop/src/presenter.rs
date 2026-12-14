@@ -2200,6 +2200,9 @@ pub async fn serve_authenticated_peer(
 
     let cap_handle = std::thread::spawn(move || {
         let _mmcss = MmcssGuard::games();
+        // Wake DPMS-sleeping Windows displays immediately on connect and hold DisplayRequired +
+        // SystemRequired for the duration of the session so Windows never blanks mid-control.
+        let _display_wake_guard = aether_capture::DisplayWakeGuard::activate();
         let vdd_ctrl = VddController::new();
         let force_vdd = std::env::var("AETHER_VDD_FORCE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -2239,9 +2242,24 @@ pub async fn serve_authenticated_peer(
             Err(err) => {
                 if DesktopCapturer::physical_monitor_count() == 0 || force_vdd {
                     tracing::warn!("failed to bring up Virtual-Display-Driver: {err}");
-                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
-                        text: format!("Headless VDD unavailable: {err}"),
-                    });
+                    let msg = if cfg!(target_os = "windows") {
+                        if !aether_input::is_process_elevated()
+                            && matches!(
+                                aether_vdd::pnp::query_vdd_device_state(),
+                                aether_vdd::VddDeviceState::InstalledDisabled
+                                    | aether_vdd::VddDeviceState::InstalledEnabled
+                            )
+                        {
+                            format!(
+                                "告警: 被控端显示器已关闭/无信号，自动启用虚拟屏需要管理员权限或后台服务（{err}）"
+                            )
+                        } else {
+                            "告警: 被控端显示器已关闭/无信号且未安装虚拟屏驱动，请在被控端「设置 → 虚拟显示器驱动」一键安全安装后重试".to_string()
+                        }
+                    } else {
+                        format!("告警: 无显示器虚拟屏启动失败（{err}）")
+                    };
+                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice { text: msg });
                 }
             }
         }
@@ -2267,9 +2285,14 @@ pub async fn serve_authenticated_peer(
                         tracing::error!(
                             "failed to open monitor capture after retries: {err:#}"
                         );
-                        let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
-                            text: format!("告警: 被控端屏幕采集启动失败（{err}）"),
-                        });
+                        let notice = if cfg!(target_os = "windows")
+                            && DesktopCapturer::physical_monitor_count() == 0
+                        {
+                            "告警: 被控端当前无可用显示输出（显示器可能已关闭），请在被控端「设置 → 虚拟显示器驱动」一键安全安装后重试".to_string()
+                        } else {
+                            format!("告警: 被控端屏幕采集启动失败（{err}）")
+                        };
+                        let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice { text: notice });
                         stop_cap.store(true, Ordering::Relaxed);
                         return;
                     }
@@ -2329,6 +2352,7 @@ pub async fn serve_authenticated_peer(
 
         let mut consecutive_poll_errors: u32 = 0;
         let mut last_capture_max_dims: (u32, u32) = (0, 0);
+        let mut auto_vdd_fallback_attempted = false;
 
         while !stop_cap.load(Ordering::Relaxed) && conn_cap.close_reason().is_none() {
             let (switch_mon, req_vdd_toggle, req_vdd_mode, req_vdd_dpi, viewer_max_w, viewer_max_h) = {
@@ -2815,6 +2839,150 @@ pub async fn serve_authenticated_peer(
                     if next_tick.frame.is_some() {
                         tick.frame = next_tick.frame;
                         break;
+                    }
+                }
+            }
+
+            if capturer.display_appears_powered_off() && !auto_vdd_fallback_attempted {
+                auto_vdd_fallback_attempted = true;
+                capturer.clear_display_powered_off_flag();
+                let already_owned_vdd = session_display
+                    .as_ref()
+                    .is_some_and(|s| s.is_device_owned_vdd(capturer.device_name()));
+                if !already_owned_vdd {
+                    tracing::warn!(
+                        "Captured display appears powered off or disconnected; attempting dynamic virtual display takeover"
+                    );
+                    let fallback_mode = if viewer_max_w >= 640
+                        && viewer_max_w <= 3840
+                        && viewer_max_h >= 480
+                        && viewer_max_h <= 2160
+                    {
+                        VddResolution::clamped(
+                            viewer_max_w.min(2560),
+                            viewer_max_h.min(1440),
+                            60,
+                        )
+                    } else {
+                        init_mode
+                    };
+                    let takeover_res = if let Some(ref mut sess) = session_display {
+                        sess.enable_headless_fallback_display(fallback_mode)
+                    } else {
+                        match vdd_ctrl.acquire_session_display(true, fallback_mode) {
+                            Ok(sess) => {
+                                let dev = sess.device_name.clone().unwrap_or_default();
+                                let (w, h, hz) = aether_vdd::display::current_mode(&dev)
+                                    .unwrap_or((
+                                        fallback_mode.width,
+                                        fallback_mode.height,
+                                        fallback_mode.refresh_hz,
+                                    ));
+                                session_display = Some(sess);
+                                Ok(aether_vdd::VddDisplayInfo {
+                                    device_name: dev,
+                                    device_string: "Virtual Display Driver".into(),
+                                    width: w,
+                                    height: h,
+                                    refresh_hz: hz.max(60),
+                                    is_primary: true,
+                                })
+                            }
+                            Err(err) => Err(err),
+                        }
+                    };
+                    match takeover_res {
+                        Ok(vdd_info) => {
+                            let applied = VddResolution::clamped(
+                                vdd_info.width,
+                                vdd_info.height,
+                                vdd_info.refresh_hz,
+                            );
+                            last_applied_vdd_mode = Some(applied);
+                            for _ in 0..25 {
+                                if DesktopCapturer::find_monitor_index_by_device_name(
+                                    &vdd_info.device_name,
+                                )
+                                .is_some()
+                                {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                            let mut switch_err = None;
+                            for retry in 0..6 {
+                                match capturer.switch_device(&vdd_info.device_name) {
+                                    Ok(()) => {
+                                        switch_err = None;
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        switch_err = Some(e);
+                                        if retry < 5 {
+                                            std::thread::sleep(Duration::from_millis(120));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(err) = switch_err {
+                                tracing::warn!(
+                                    "dynamic VDD takeover created {} but DXGI switch failed: {err:#}",
+                                    vdd_info.device_name
+                                );
+                                let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                                    text: format!("告警: 已创建关屏虚拟屏但切换抓屏失败（{err}）"),
+                                });
+                            } else {
+                                slot_producer.clear();
+                                let idx = capturer.monitor_index();
+                                mon_cap.store(idx, Ordering::Relaxed);
+                                let rect = capturer.desktop_rect();
+                                last_published_rect = rect;
+                                *rect_cap.lock() = Some(rect);
+                                aether_input::warp_cursor_to_rect_center(rect);
+                                capturer.notify_cursor_warped();
+                                {
+                                    let mut g = cfg_cap.lock();
+                                    g.capture_epoch = g.capture_epoch.wrapping_add(1);
+                                    g.force_keyframe = true;
+                                }
+                                last_cursor_pos = None;
+                                last_shape_hash = [0u8; 32];
+                                capturer.request_cursor_shape_refresh();
+                                publish_topology(&capturer, &session_display);
+                                let (w, h) = capturer.dimensions();
+                                tracing::info!(
+                                    "Dynamic monitor-off virtual display takeover succeeded on {} ({w}x{h})",
+                                    vdd_info.device_name
+                                );
+                                let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                                    text: format!(
+                                        "检测到被控端物理显示器已关闭，已自动切换至虚拟屏 ({w}x{h})，断开后自动禁用还原"
+                                    ),
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "dynamic monitor-off virtual display takeover unavailable: {err}"
+                            );
+                            let msg = if cfg!(target_os = "windows") {
+                                if !aether_input::is_process_elevated()
+                                    && matches!(
+                                        aether_vdd::pnp::query_vdd_device_state(),
+                                        aether_vdd::VddDeviceState::InstalledDisabled
+                                            | aether_vdd::VddDeviceState::InstalledEnabled
+                                    )
+                                {
+                                    "告警: 被控端显示器已关闭/无信号，自动启用虚拟屏需要管理员权限或后台服务（请在被控端设置中启用系统服务）".to_string()
+                                } else {
+                                    "告警: 被控端显示器已关闭/无信号且未安装虚拟屏驱动，请在被控端「设置 → 虚拟显示器驱动」一键安全安装后重试".to_string()
+                                }
+                            } else {
+                                format!("告警: 被控端显示器已关闭/无信号，自动虚拟屏接管失败（{err}）")
+                            };
+                            let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice { text: msg });
+                        }
                     }
                 }
             }

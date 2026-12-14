@@ -13,7 +13,20 @@ mod mac_capture;
 mod linux_capture;
 
 #[cfg(target_os = "windows")]
-pub use win_dxgi::GpuDesktopTexture;
+pub use win_dxgi::{pulse_display_wake, DisplayWakeGuard, GpuDesktopTexture};
+#[cfg(not(target_os = "windows"))]
+pub struct DisplayWakeGuard;
+
+#[cfg(not(target_os = "windows"))]
+impl DisplayWakeGuard {
+    pub fn activate() -> Self {
+        Self
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn pulse_display_wake() {}
+
 #[cfg(target_os = "macos")]
 pub use mac_capture::MacPixelBuffer;
 
@@ -369,6 +382,30 @@ impl DesktopCapturer {
         #[cfg(target_os = "windows")]
         {
             self.inner.notify_cursor_warped();
+        }
+    }
+
+    /// Returns `true` when the active output appears physically powered off or disconnected
+    /// (Windows: 0 active DXGI outputs, or DXGI produced 0 frames after a wake pulse and GDI
+    /// BitBlt returned no live non-black pixels). Callers can use this to dynamically attach a
+    /// dormant virtual display for the remainder of the session.
+    pub fn display_appears_powered_off(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.display_appears_powered_off()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    /// Clears the one-shot monitor-off flag after the caller has handled (or logged unavailability
+    /// for) virtual display takeover.
+    pub fn clear_display_powered_off_flag(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.clear_display_powered_off_flag();
         }
     }
 }

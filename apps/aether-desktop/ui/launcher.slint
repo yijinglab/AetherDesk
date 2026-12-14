@@ -443,7 +443,13 @@ export component MainWindow inherits Window {
     in property <string> service-desc-text: "安装 Windows 服务后可在锁屏界面与 UAC 弹窗下保持完整键鼠控制。";
     in property <string> service-action-text: "";
     in property <bool> unattended-enabled: false;
+    in-out property <bool> autostart-enabled: false;
     in-out property <bool> minimize-to-tray: true;
+    in property <bool> vdd-card-visible: false;
+    in property <bool> vdd-installed: false;
+    in property <bool> vdd-busy: false;
+    in property <string> vdd-badge-text: "未安装";
+    in property <string> vdd-desc-text: "安装官方签名 MttVDD 虚拟屏驱动后，即使被控端物理显示器关闭或未接屏幕，也能自动接管画面。AetherDesk 采用 5 层防黑屏保护：平时禁用休眠、断开与关机自动关闭、开机自检守护，不影响重启登录。";
     in-out property <string> unattended-passcode-input: "";
     in-out property <string> trust-pubkey-input: "";
     in-out property <string> trust-alias-input: "";
@@ -522,7 +528,10 @@ export component MainWindow inherits Window {
     callback add-trusted-peer(string, string);
     callback revoke-trusted-peer(string);
     callback toggle-service-install();
+    callback toggle-autostart(bool);
     callback toggle-minimize-to-tray(bool);
+    callback install-vdd-driver();
+    callback uninstall-vdd-driver();
     callback select-known-peer(string);
     callback toggle-peer-favorite(string, bool);
     callback update-peer-alias(string, string);
@@ -2459,6 +2468,15 @@ export component MainWindow inherits Window {
 
                                     HorizontalLayout {
                                         alignment: space-between;
+                                        Text { text: "开机自动启动"; font-size: 12px; color: root.text-primary; vertical-alignment: center; }
+                                        ToggleSwitch {
+                                            checked <=> root.autostart-enabled;
+                                            dark-mode: root.dark-mode;
+                                            toggled(v) => { root.toggle-autostart(v); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        alignment: space-between;
                                         Text { text: "关闭窗口时最小化到系统托盘"; font-size: 12px; color: root.text-primary; vertical-alignment: center; }
                                         ToggleSwitch {
                                             checked <=> root.minimize-to-tray;
@@ -2481,6 +2499,88 @@ export component MainWindow inherits Window {
                                             checked <=> root.yuv444-enabled;
                                             dark-mode: root.dark-mode;
                                         }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Windows-only Zero-Boot-Risk Virtual Display Driver Card (Monitor-Off Takeover)
+                        if root.vdd-card-visible : Rectangle {
+                            background: root.bg-card;
+                            border-color: root.border-col;
+                            border-width: 1px;
+                            border-radius: 14px;
+                            drop-shadow-blur: 14px;
+                            drop-shadow-offset-y: 3px;
+                            drop-shadow-color: root.shadow-card;
+
+                            VerticalLayout {
+                                padding: 18px;
+                                spacing: 10px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    spacing: 12px;
+
+                                    Text {
+                                        text: "虚拟显示器驱动（关屏远控）";
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        color: root.text-primary;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Rectangle {
+                                        background: root.vdd-installed ? root.emerald-soft : root.bg-subtle;
+                                        border-radius: 10px;
+                                        height: 22px;
+                                        HorizontalLayout {
+                                            padding-left: 9px;
+                                            padding-right: 9px;
+                                            Text {
+                                                text: root.vdd-busy ? "处理中..." : root.vdd-badge-text;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: root.vdd-installed ? root.emerald : root.text-muted;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: root.vdd-desc-text;
+                                    font-size: 12px;
+                                    color: root.text-muted;
+                                    wrap: word-wrap;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: start;
+
+                                    if !root.vdd-installed : PrimaryButton {
+                                        height: 34px;
+                                        text: root.vdd-busy ? "正在下载并安全安装..." : "一键安全安装驱动";
+                                        enabled: !root.vdd-busy;
+                                        clicked => { root.install-vdd-driver(); }
+                                    }
+
+                                    if root.vdd-installed : GhostButton {
+                                        height: 34px;
+                                        text: root.vdd-busy ? "处理中..." : "重新安装 / 修复";
+                                        dark-mode: root.dark-mode;
+                                        enabled: !root.vdd-busy;
+                                        clicked => { root.install-vdd-driver(); }
+                                    }
+
+                                    if root.vdd-installed : GhostButton {
+                                        height: 34px;
+                                        text: "完全卸载驱动";
+                                        dark-mode: root.dark-mode;
+                                        enabled: !root.vdd-busy;
+                                        text-color-override: #dc2626;
+                                        clicked => { root.uninstall-vdd-driver(); }
                                     }
                                 }
                             }

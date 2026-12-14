@@ -65,6 +65,197 @@ const GDI_DXGI_RECOVERY_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 const GDI_DESKTOP_RECHECK_INTERVAL: Duration = Duration::from_millis(250);
 const GDI_SRCCOPY_CAPTUREBLT: u32 = 0x00CC_0020 | 0x4000_0000;
 
+const MONITOR_OFF_WAKE_PULSE_DELAY: Duration = Duration::from_millis(600);
+const MONITOR_OFF_PROBE_DELAY: Duration = Duration::from_millis(1600);
+const MONITOR_OFF_GDI_HOLD_LIMIT: Duration = Duration::from_millis(2400);
+const ZERO_OUTPUTS_OFF_GRACE: Duration = Duration::from_millis(500);
+
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+const POWER_REQUEST_CONTEXT_VERSION: u32 = 0;
+const POWER_REQUEST_CONTEXT_SIMPLE_STRING: u32 = 0x0000_0001;
+const POWER_REQUEST_DISPLAY_REQUIRED: i32 = 0;
+const POWER_REQUEST_SYSTEM_REQUIRED: i32 = 1;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct PowerReasonDetailed {
+    localized_reason_module: isize,
+    localized_reason_id: u32,
+    reason_string_count: u32,
+    reason_strings: *const *const u16,
+}
+
+#[repr(C)]
+union PowerReasonUnion {
+    detailed: PowerReasonDetailed,
+    simple_reason_string: *const u16,
+}
+
+#[repr(C)]
+struct PowerReasonContext {
+    version: u32,
+    flags: u32,
+    reason: PowerReasonUnion,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct WinMouseInput {
+    dx: i32,
+    dy: i32,
+    mouse_data: u32,
+    dw_flags: u32,
+    time: u32,
+    dw_extra_info: usize,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct WinInput {
+    r#type: u32,
+    mi: WinMouseInput,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<WinInput>() == 40);
+
+/// Sends a zero-displacement mouse wake pulse (`MOUSEEVENTF_MOVE` with `dx=0, dy=0`) and
+/// refreshes Windows display power state so a DPMS-sleeping monitor exits standby without shifting
+/// the user's cursor.
+pub fn pulse_display_wake() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SendInput(c_inputs: u32, p_inputs: *const WinInput, cb_size: i32) -> u32;
+    }
+    const INPUT_MOUSE: u32 = 0;
+    const MOUSEEVENTF_MOVE: u32 = 0x0001;
+    unsafe {
+        let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        let input = WinInput {
+            r#type: INPUT_MOUSE,
+            mi: WinMouseInput {
+                dx: 0,
+                dy: 0,
+                mouse_data: 0,
+                dw_flags: MOUSEEVENTF_MOVE,
+                time: 0,
+                dw_extra_info: 0,
+            },
+        };
+        let _ = SendInput(1, &input, std::mem::size_of::<WinInput>() as i32);
+    }
+}
+
+/// RAII Windows display/system power request guard held for the lifetime of an active remote
+/// desktop capture session. Wakes monitors out of DPMS sleep on connect and prevents Windows from
+/// turning off the display or entering standby mid-session; automatically releases on disconnect.
+pub struct DisplayWakeGuard {
+    power_req: isize,
+    display_held: bool,
+    system_held: bool,
+}
+
+// The underlying kernel handle is released once on Drop and never mutated concurrently.
+unsafe impl Send for DisplayWakeGuard {}
+
+impl DisplayWakeGuard {
+    pub fn activate() -> Self {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn PowerCreateRequest(context: *const PowerReasonContext) -> isize;
+            fn PowerSetRequest(power_request: isize, request_type: i32) -> i32;
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+        let reason_w: Vec<u16> = "AetherDesk remote desktop session active\0"
+            .encode_utf16()
+            .collect();
+        let ctx = PowerReasonContext {
+            version: POWER_REQUEST_CONTEXT_VERSION,
+            flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            reason: PowerReasonUnion {
+                simple_reason_string: reason_w.as_ptr(),
+            },
+        };
+        let mut power_req = 0isize;
+        let mut display_held = false;
+        let mut system_held = false;
+        unsafe {
+            let h = PowerCreateRequest(&ctx);
+            if h != 0 && h != -1 {
+                power_req = h;
+                display_held = PowerSetRequest(h, POWER_REQUEST_DISPLAY_REQUIRED) != 0;
+                system_held = PowerSetRequest(h, POWER_REQUEST_SYSTEM_REQUIRED) != 0;
+            }
+            let _ = SetThreadExecutionState(
+                ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED,
+            );
+        }
+        pulse_display_wake();
+        tracing::info!(
+            "Windows DisplayWakeGuard activated (power_req={}, display={}, system={})",
+            power_req != 0,
+            display_held,
+            system_held
+        );
+        Self {
+            power_req,
+            display_held,
+            system_held,
+        }
+    }
+}
+
+impl Drop for DisplayWakeGuard {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn PowerClearRequest(power_request: isize, request_type: i32) -> i32;
+            fn CloseHandle(h_object: isize) -> i32;
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+        unsafe {
+            let _ = SetThreadExecutionState(ES_CONTINUOUS);
+            if self.power_req != 0 && self.power_req != -1 {
+                if self.display_held {
+                    let _ = PowerClearRequest(self.power_req, POWER_REQUEST_DISPLAY_REQUIRED);
+                }
+                if self.system_held {
+                    let _ = PowerClearRequest(self.power_req, POWER_REQUEST_SYSTEM_REQUIRED);
+                }
+                let _ = CloseHandle(self.power_req);
+            }
+        }
+        tracing::debug!("Windows DisplayWakeGuard released");
+    }
+}
+
+/// Fast vectorized check for whether a 32-bpp BGRA frame contains any non-black RGB pixel.
+/// Used to distinguish a real motionless desktop (GDI captures wallpaper/taskbar) from a
+/// physically powered-off HDMI monitor where DWM has no active scanout surface (all-zero RGB).
+fn has_non_black_rgb_pixels(bgra: &[u8]) -> bool {
+    const RGB_MASK_TWO_PIXELS: u64 = 0x00FF_FFFF_00FF_FFFF;
+    let chunks = bgra.chunks_exact(8);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let word = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        if (word & RGB_MASK_TWO_PIXELS) != 0 {
+            return true;
+        }
+    }
+    for px in rem.chunks_exact(4) {
+        if (px[0] | px[1] | px[2]) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Persistent zero-allocation GDI `BitBlt` -> `D3D11_USAGE_STAGING` fallback surface used
 /// seamlessly whenever Windows DWM's 4-process `IDXGIOutputDuplication` cap or a third-party
 /// remote desktop app (`UU远程` / `ToDesk` / `RustDesk` / `Parsec` / `Sunshine` / `OBS`) makes
@@ -497,6 +688,10 @@ pub struct DxgiCapturer {
     /// app hot-plugs a virtual screen, so every re-acquire re-resolves the index by name.
     bound_name: Option<String>,
     bound_missing_since: Option<Instant>,
+    initial_wake_pulsed: bool,
+    initial_gdi_probed: bool,
+    zero_outputs_since: Option<Instant>,
+    display_appears_powered_off: bool,
 }
 
 fn output_desc_device_name(
@@ -538,6 +733,14 @@ impl DxgiCapturer {
 
     pub fn desktop_switch_generation(&self) -> u64 {
         self.desktop_switch_generation
+    }
+
+    pub fn display_appears_powered_off(&self) -> bool {
+        self.display_appears_powered_off
+    }
+
+    pub fn clear_display_powered_off_flag(&mut self) {
+        self.display_appears_powered_off = false;
     }
 
     /// Switches capture to `target_monitor_index`, reusing the existing `ID3D11Device` whenever
@@ -590,6 +793,10 @@ impl DxgiCapturer {
                                 self.bound_name = new_bound_name;
                                 self.bound_missing_since = None;
                                 self.has_captured_initial = false;
+                                self.initial_wake_pulsed = false;
+                                self.initial_gdi_probed = false;
+                                self.zero_outputs_since = None;
+                                self.display_appears_powered_off = false;
                                 self.canvas_tex = None;
                                 self.canvas_dims = (0, 0);
                                 self.canvas_valid = false;
@@ -632,6 +839,11 @@ impl DxgiCapturer {
                                 self.height = h;
                                 self.desktop_rect = rect;
                                 self.has_captured_initial = false;
+                                self.initial_wake_pulsed = false;
+                                self.initial_gdi_probed = false;
+                                self.zero_outputs_since = None;
+                                self.display_appears_powered_off = false;
+                                self.dupl_opened_at = Instant::now();
                                 self.canvas_tex = None;
                                 self.canvas_dims = (0, 0);
                                 self.canvas_valid = false;
@@ -725,6 +937,10 @@ impl DxgiCapturer {
             last_reacquire_summary_at: Instant::now(),
             bound_name,
             bound_missing_since: None,
+            initial_wake_pulsed: false,
+            initial_gdi_probed: false,
+            zero_outputs_since: None,
+            display_appears_powered_off: false,
         })
     }
 
@@ -1039,6 +1255,11 @@ impl DxgiCapturer {
         // resolution!), while skipping it on periodic 5s same-desktop virtual-display refreshes.
         self.needs_static_refresh = !self.has_captured_initial || geometry_changed || desktop_switched;
         self.dupl_opened_at = Instant::now();
+        self.zero_outputs_since = None;
+        if !self.has_captured_initial {
+            self.initial_wake_pulsed = false;
+            self.initial_gdi_probed = false;
+        }
         self.reacquire_generation = self.reacquire_generation.saturating_add(1);
         if desktop_switched {
             self.desktop_switch_generation = self.desktop_switch_generation.saturating_add(1);
@@ -1134,12 +1355,17 @@ impl DxgiCapturer {
             }
 
             let Some(target_idx) = self.resolve_target_index() else {
+                self.check_zero_outputs_powered_off();
                 std::thread::sleep(Duration::from_millis(25));
                 return Ok(());
             };
             let (adapter1, output1) = match Self::find_monitor_output(target_idx) {
-                Ok(pair) => pair,
+                Ok(pair) => {
+                    self.zero_outputs_since = None;
+                    pair
+                }
                 Err(err) => {
+                    self.check_zero_outputs_powered_off();
                     tracing::debug!(
                         "display output temporarily unavailable during mode switch: {err:#}"
                     );
@@ -1240,6 +1466,98 @@ impl DxgiCapturer {
         }
     }
 
+    fn check_zero_outputs_powered_off(&mut self) {
+        if enumerate_physical_monitor_count() == 0 {
+            let since = *self.zero_outputs_since.get_or_insert_with(Instant::now);
+            if !self.display_appears_powered_off && since.elapsed() >= ZERO_OUTPUTS_OFF_GRACE {
+                self.display_appears_powered_off = true;
+                tracing::warn!(
+                    "0 active DXGI display outputs for {:?} (monitor powered off or unplugged); flagging virtual display takeover",
+                    since.elapsed()
+                );
+            }
+        } else {
+            self.zero_outputs_since = None;
+        }
+    }
+
+    /// Performs a single non-destructive GDI `BitBlt` probe when DXGI has emitted 0 frames for
+    /// >1.6s after connect. If GDI captures a real non-black desktop (static screen on a live
+    /// monitor), returns that frame so we never trigger a false-positive virtual display switch;
+    /// if GDI fails or returns an all-black image, returns `None` to confirm monitor-off.
+    fn try_probe_initial_gdi_frame(&mut self) -> Option<CapturedDesktopFrame> {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetDC(h_wnd: isize) -> isize;
+            fn ReleaseDC(h_wnd: isize, h_dc: isize) -> i32;
+        }
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn BitBlt(
+                hdc: isize,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                hdc_src: isize,
+                x1: i32,
+                y1: i32,
+                rop: u32,
+            ) -> i32;
+        }
+        let w = self.width;
+        let h = self.height;
+        if w == 0 || h == 0 || !self.gdi_fallback.ensure_dib(w, h) {
+            return None;
+        }
+        let blt_ok = unsafe {
+            let screen_dc = GetDC(0);
+            if screen_dc == 0 {
+                false
+            } else {
+                let ok = BitBlt(
+                    self.gdi_fallback.mem_dc,
+                    0,
+                    0,
+                    w as i32,
+                    h as i32,
+                    screen_dc,
+                    self.desktop_rect.0,
+                    self.desktop_rect.1,
+                    GDI_SRCCOPY_CAPTUREBLT,
+                ) != 0;
+                let _ = ReleaseDC(0, screen_dc);
+                ok
+            }
+        };
+        if !blt_ok {
+            self.gdi_fallback.release_gdi_surface();
+            return None;
+        }
+        let stride = (w as usize) * 4;
+        let byte_len = stride * (h as usize);
+        let dib_slice =
+            unsafe { std::slice::from_raw_parts(self.gdi_fallback.bits_ptr, byte_len) };
+        if !has_non_black_rgb_pixels(dib_slice) {
+            self.gdi_fallback.release_gdi_surface();
+            return None;
+        }
+        let digest = *blake3::hash(dib_slice).as_bytes();
+        self.gdi_fallback.last_digest = Some(digest);
+        let captured_at = Instant::now();
+        let timestamp_us = captured_at.duration_since(self.epoch).as_micros() as u64;
+        let frame = unsafe { self.upload_gdi_dib_to_gpu_frame(w, h, captured_at, timestamp_us) };
+        self.gdi_fallback.release_gdi_surface();
+        self.has_captured_initial = true;
+        self.needs_static_refresh = false;
+        self.display_appears_powered_off = false;
+        self.zero_outputs_since = None;
+        tracing::info!(
+            "DXGI initial static desktop recovered via one-shot GDI BitBlt probe ({w}x{h})"
+        );
+        Some(frame)
+    }
+
     /// Captures the active monitor via GDI `BitBlt(SRCCOPY | CAPTUREBLT)` into a persistent
     /// 32-bpp DIBSection and uploads changed frames into `self.gpu_ring` (`B8G8R8A8_UNORM`) so
     /// downstream NVENC / AMF / oneVPL hardware encoders keep running at up to 60 FPS with near-0
@@ -1277,6 +1595,7 @@ impl DxgiCapturer {
 
         if self.gdi_fallback.last_desktop_check_at.elapsed() >= GDI_DESKTOP_RECHECK_INTERVAL {
             self.gdi_fallback.last_desktop_check_at = now;
+            self.check_zero_outputs_powered_off();
             if let Some(d) = Self::rebind_thread_to_input_desktop() {
                 if !d.is_empty() && d != self.attached_desktop_name {
                     self.attached_desktop_name = d;
@@ -1392,6 +1711,16 @@ impl DxgiCapturer {
             }
         };
         if !blt_ok {
+            if !self.has_captured_initial
+                && !self.display_appears_powered_off
+                && self.dupl_opened_at.elapsed() >= MONITOR_OFF_PROBE_DELAY
+            {
+                self.display_appears_powered_off = true;
+                tracing::warn!(
+                    "GDI fallback BitBlt failed for {:?} on initial connect (monitor powered off / no signal); flagging virtual display takeover",
+                    self.dupl_opened_at.elapsed()
+                );
+            }
             self.gdi_fallback.consecutive_blt_failures =
                 self.gdi_fallback.consecutive_blt_failures.saturating_add(1);
             if self.gdi_fallback.consecutive_blt_failures >= 15 {
@@ -1416,11 +1745,34 @@ impl DxgiCapturer {
 
         let stride = (w as usize) * 4;
         let byte_len = stride * (h as usize);
-        let digest = {
+        let (digest, has_live_pixels) = {
             let dib_slice =
                 unsafe { std::slice::from_raw_parts(self.gdi_fallback.bits_ptr, byte_len) };
-            *blake3::hash(dib_slice).as_bytes()
+            (
+                *blake3::hash(dib_slice).as_bytes(),
+                has_non_black_rgb_pixels(dib_slice),
+            )
         };
+        if !self.has_captured_initial && !has_live_pixels {
+            let elapsed = self.dupl_opened_at.elapsed();
+            if !self.initial_wake_pulsed && elapsed >= MONITOR_OFF_WAKE_PULSE_DELAY {
+                self.initial_wake_pulsed = true;
+                pulse_display_wake();
+            }
+            if !self.display_appears_powered_off && elapsed >= MONITOR_OFF_PROBE_DELAY {
+                self.display_appears_powered_off = true;
+                tracing::warn!(
+                    "GDI fallback captured only black pixels for {:?} (monitor powered off / no signal); flagging virtual display takeover",
+                    elapsed
+                );
+            }
+            if elapsed < MONITOR_OFF_GDI_HOLD_LIMIT {
+                return Ok(CaptureTick {
+                    frame: None,
+                    cursor,
+                });
+            }
+        }
         if self.has_captured_initial
             && !self.needs_static_refresh
             && self.gdi_fallback.last_digest == Some(digest)
@@ -1438,6 +1790,10 @@ impl DxgiCapturer {
         let frame = unsafe { self.upload_gdi_dib_to_gpu_frame(w, h, captured_at, timestamp_us) };
         self.has_captured_initial = true;
         self.needs_static_refresh = false;
+        if has_live_pixels {
+            self.display_appears_powered_off = false;
+            self.zero_outputs_since = None;
+        }
         Ok(CaptureTick {
             frame: Some(frame),
             cursor,
@@ -1735,6 +2091,30 @@ impl DxgiCapturer {
                         }
                         _ => None,
                     };
+                    if !self.has_captured_initial {
+                        let elapsed = self.dupl_opened_at.elapsed();
+                        if !self.initial_wake_pulsed && elapsed >= MONITOR_OFF_WAKE_PULSE_DELAY {
+                            self.initial_wake_pulsed = true;
+                            tracing::info!(
+                                "DXGI initial frame still waiting after {:?}; pulsing Windows display wake",
+                                elapsed
+                            );
+                            pulse_display_wake();
+                        } else if !self.initial_gdi_probed && elapsed >= MONITOR_OFF_PROBE_DELAY {
+                            self.initial_gdi_probed = true;
+                            if let Some(probe_frame) = self.try_probe_initial_gdi_frame() {
+                                return Ok(CaptureTick {
+                                    frame: Some(probe_frame),
+                                    cursor,
+                                });
+                            }
+                            self.display_appears_powered_off = true;
+                            tracing::warn!(
+                                "DXGI produced 0 frames after {:?} and GDI probe saw no live pixels (monitor powered off / disconnected); flagging virtual display takeover",
+                                elapsed
+                            );
+                        }
+                    }
                     return Ok(CaptureTick {
                         frame: None,
                         cursor,
@@ -1912,6 +2292,10 @@ impl DxgiCapturer {
                         Ok(captured) => {
                             self.has_captured_initial = true;
                             self.needs_static_refresh = false;
+                            self.display_appears_powered_off = false;
+                            self.zero_outputs_since = None;
+                            self.initial_wake_pulsed = false;
+                            self.initial_gdi_probed = false;
                             if captured.width != self.width || captured.height != self.height {
                                 self.width = captured.width;
                                 self.height = captured.height;

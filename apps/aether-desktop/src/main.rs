@@ -1617,6 +1617,7 @@ fn setup_tray_and_m2_callbacks(
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(w) = u.upgrade() {
                     let _ = w.show();
+                    service_tray::configure_main_window_chrome();
                     service_tray::bring_main_window_to_front();
                 }
             });
@@ -1648,6 +1649,37 @@ fn setup_tray_and_m2_callbacks(
         } else {
             let _ = slint::quit_event_loop();
             slint::CloseRequestResponse::HideWindow
+        }
+    });
+
+    let ui_auto = ui.as_weak();
+    ui.on_toggle_autostart(move |enabled| {
+        match service_tray::set_autostart_enabled(enabled) {
+            Ok(()) => {
+                if let Some(w) = ui_auto.upgrade() {
+                    w.set_autostart_enabled(service_tray::is_autostart_enabled());
+                    let (svc_inst, badge, desc, action) =
+                        service_tray::platform_service_ui_strings();
+                    w.set_service_installed(svc_inst);
+                    w.set_service_badge_text(badge.into());
+                    w.set_service_desc_text(desc.into());
+                    w.set_service_action_text(action.into());
+                    w.set_status_text(
+                        if enabled {
+                            "已开启开机自动启动（重启后自动静默待机）"
+                        } else {
+                            "已关闭开机自动启动"
+                        }
+                        .into(),
+                    );
+                }
+            }
+            Err(err) => {
+                if let Some(w) = ui_auto.upgrade() {
+                    w.set_autostart_enabled(service_tray::is_autostart_enabled());
+                    w.set_status_text(format!("开机自启配置失败: {err}").into());
+                }
+            }
         }
     });
 
@@ -1777,6 +1809,7 @@ fn setup_peer_and_service_callbacks(
             w.set_service_badge_text(badge.into());
             w.set_service_desc_text(desc.into());
             w.set_service_action_text(action.into());
+            w.set_autostart_enabled(service_tray::is_autostart_enabled());
             match res {
                 Ok(()) => {
                     #[cfg(target_os = "windows")]
@@ -1880,6 +1913,32 @@ fn main() -> anyhow::Result<()> {
         return aether_input::run_windows_clipboard_helper_stdio();
     }
 
+    // Layer 4 pre-Winlogon boot guard: invoked by `AetherDeskVddBootGuard` (`SYSTEM` / `ONSTART`)
+    // to force any AetherDesk-managed MttVDD virtual display dormant before the login screen renders.
+    #[cfg(target_os = "windows")]
+    if std::env::args().any(|a| a == "--vdd-boot-guard") {
+        let _ = aether_vdd::VddController::new().force_dormant_for_shutdown_or_boot(true);
+        return Ok(());
+    }
+
+    // Elevated helper CLI paths for one-click safe MttVDD install / uninstall from non-admin GUI.
+    #[cfg(target_os = "windows")]
+    if std::env::args().any(|a| a == "--install-vdd-driver") {
+        let rt_vdd = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let res = rt_vdd.block_on(download_and_install_official_mttvdd());
+        write_vdd_op_result(res.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
+        return res.map(|_| ());
+    }
+    #[cfg(target_os = "windows")]
+    if std::env::args().any(|a| a == "--uninstall-vdd-driver") {
+        let res = aether_vdd::installer::uninstall_mttvdd()
+            .map_err(|e| anyhow::anyhow!("{e}"));
+        write_vdd_op_result(res.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
+        return res;
+    }
+
     let _timer_guard = win_timer::HighResTimerGuard::enable_1ms();
     enable_per_monitor_dpi_awareness();
 
@@ -1951,21 +2010,29 @@ fn main() -> anyhow::Result<()> {
     }
 
     let after_update = std::env::args().any(|a| a == "--after-update");
+    let autostart_launch = std::env::args().any(|a| a == "--autostart");
     if after_update {
         service_tray::wait_for_previous_tray_exit(Duration::from_secs(3));
     }
 
-    // Automatically request Administrator elevation on Windows startup so Host `SendInput` never
-    // freezes due to UIPI when clicking elevated apps (Task Manager, proxies, terminals, installers).
-    // If the user declines the UAC prompt, fall through cleanly in non-admin mode without looping.
     // If AetherDesk is already running in the system tray, double-clicking the executable again
     // wakes the existing window to the foreground instead of launching a duplicate instance.
-    if !after_update && service_tray::notify_existing_instance_to_show() {
+    // On `--autostart`, exit quietly if an instance is already alive without popping a window.
+    if autostart_launch && service_tray::is_gui_instance_running() {
+        return Ok(());
+    }
+    if !after_update && !autostart_launch && service_tray::notify_existing_instance_to_show() {
         return Ok(());
     }
 
+    // Automatically request Administrator elevation on interactive Windows startup so Host
+    // `SendInput` never freezes due to UIPI when clicking elevated apps (skipped on `--autostart`
+    // so Windows boot never stalls on an unattended UAC dialog).
     #[cfg(target_os = "windows")]
-    if !is_process_elevated() && !std::env::args().any(|a| a == "--no-auto-elevate") {
+    if !is_process_elevated()
+        && !autostart_launch
+        && !std::env::args().any(|a| a == "--no-auto-elevate")
+    {
         let mut elevate_args = vec!["--no-auto-elevate"];
         if after_update {
             elevate_args.push("--after-update");
@@ -2055,7 +2122,14 @@ fn main() -> anyhow::Result<()> {
     ui.set_service_desc_text(svc_desc.into());
     ui.set_service_action_text(svc_action.into());
     ui.set_unattended_enabled(unattended_passcode.read().is_some());
+    ui.set_autostart_enabled(service_tray::is_autostart_enabled());
     ui.set_minimize_to_tray(minimize_to_tray.load(Ordering::Relaxed));
+    ui.set_vdd_card_visible(cfg!(target_os = "windows"));
+    let (vdd_inst, vdd_badge, vdd_desc) = vdd_ui_strings();
+    ui.set_vdd_installed(vdd_inst);
+    ui.set_vdd_badge_text(vdd_badge.into());
+    ui.set_vdd_desc_text(vdd_desc.into());
+    setup_vdd_driver_callbacks(&ui, rt.handle().clone());
     ui.set_local_short_code(format_short_code_pretty(identity.short_code()).into());
     ui.set_local_endpoint_id(hex::encode(identity.public_bytes()).into());
     ui.set_local_passcode(active_passcode.read().as_str().into());
@@ -3323,15 +3397,20 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Show main window immediately on startup, lock out maximize / double-click maximize, and
-    // apply seamless Light Win11 titlebar chrome; only pull Launcher to the very front when we are
-    // NOT immediately auto-relaunching remote viewport windows after self-update (otherwise the
-    // delayed 80ms foreground steal races with the newly opened `--internal-viewer` focus/hook!).
-    ui.show()?;
-    service_tray::configure_main_window_chrome();
+    // Show main window immediately on interactive startup, lock out maximize / double-click
+    // maximize, and apply seamless Light Win11 titlebar chrome. On Windows `--autostart` with
+    // `minimize_to_tray` enabled, stay silently in the system tray until clicked.
     let auto_relaunching_viewers = !pending_update_viewers.is_empty();
-    if !auto_relaunching_viewers {
-        service_tray::bring_main_window_to_front();
+    let start_hidden_in_tray = cfg!(target_os = "windows")
+        && autostart_launch
+        && minimize_to_tray.load(Ordering::Relaxed)
+        && !auto_relaunching_viewers;
+    if !start_hidden_in_tray {
+        ui.show()?;
+        service_tray::configure_main_window_chrome();
+        if !auto_relaunching_viewers {
+            service_tray::bring_main_window_to_front();
+        }
     }
     if auto_relaunching_viewers {
         let ui_relaunch = ui.as_weak();
@@ -3360,7 +3439,7 @@ fn main() -> anyhow::Result<()> {
                 }
             });
         });
-    } else {
+    } else if !start_hidden_in_tray {
         let ui_fg = ui.as_weak();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(80));
@@ -3417,4 +3496,255 @@ fn main() -> anyhow::Result<()> {
         }
     }
     std::process::exit(0);
+}
+
+#[cfg(target_os = "windows")]
+fn vdd_op_result_path() -> PathBuf {
+    app_data_dir(true).join("vdd_op_result.txt")
+}
+
+#[cfg(target_os = "windows")]
+fn write_vdd_op_result(res: Result<(), String>) {
+    let dir = app_data_dir(true);
+    service_tray::ensure_shared_programdata_acl(&dir);
+    let path = vdd_op_result_path();
+    let payload = match res {
+        Ok(()) => "OK".to_string(),
+        Err(msg) => format!("ERR:{msg}"),
+    };
+    let _ = std::fs::write(path, payload);
+}
+
+#[cfg(target_os = "windows")]
+async fn download_and_install_official_mttvdd(
+) -> anyhow::Result<aether_vdd::installer::VddInstallReport> {
+    use anyhow::Context;
+    let client = reqwest::Client::builder()
+        .user_agent(format!("AetherDesk/{}", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .context("创建 HTTPS 客户端失败")?;
+
+    let resp = client
+        .get(aether_vdd::installer::OFFICIAL_MTTVDD_ZIP_URL)
+        .send()
+        .await
+        .context("下载官方 MttVDD 驱动包失败（请检查网络连接 GitHub）")?;
+    if !resp.status().is_success() {
+        anyhow::bail!("下载官方 MttVDD 驱动包失败（HTTP {}）", resp.status());
+    }
+    let bytes = resp.bytes().await.context("读取驱动包数据失败")?.to_vec();
+    if bytes.len() != aether_vdd::installer::OFFICIAL_MTTVDD_ZIP_SIZE {
+        anyhow::bail!(
+            "安全校验拦截：驱动包字节长度异常（实际 {}，预期 {}）",
+            bytes.len(),
+            aether_vdd::installer::OFFICIAL_MTTVDD_ZIP_SIZE
+        );
+    }
+    let expected_sha =
+        aether_crypto::parse_sha256_digest(aether_vdd::installer::OFFICIAL_MTTVDD_ZIP_SHA256)
+            .context("内置驱动 SHA-256 常量无效")?;
+    let actual_sha = aether_crypto::sha256_digest(&bytes);
+    if !aether_crypto::constant_time_eq_32(&actual_sha, &expected_sha) {
+        anyhow::bail!("安全校验拦截：官方 MttVDD 驱动包 SHA-256 哈希不匹配");
+    }
+
+    let exe = std::env::current_exe().context("无法获取当前程序路径")?;
+    let report = tokio::task::spawn_blocking(move || {
+        aether_vdd::installer::install_mttvdd_from_verified_zip(&bytes, &exe)
+    })
+    .await
+    .context("驱动安装线程异常")??;
+    Ok(report)
+}
+
+fn vdd_ui_strings() -> (bool, String, String) {
+    #[cfg(target_os = "windows")]
+    {
+        match aether_vdd::pnp::query_vdd_device_state() {
+            aether_vdd::VddDeviceState::NotInstalled => (
+                false,
+                "未安装".to_string(),
+                "安装官方签名 MttVDD 虚拟屏驱动后，即使被控端物理显示器关闭或未接屏幕，也能自动唤醒并接管画面。AetherDesk 采用 5 层防黑屏保护：平时禁用休眠、断开与关机自动关闭、开机自检守护，不影响重启登录。".to_string(),
+            ),
+            aether_vdd::VddDeviceState::InstalledDisabled => (
+                true,
+                "已安装 · 休眠待机".to_string(),
+                "官方 MttVDD 虚拟屏驱动已就绪且当前处于安全休眠状态（平时不占用显示通道、不影响重启登录）。关屏远控或点击「+ 虚拟屏」时按需唤醒，断开/关机后自动禁用还原。".to_string(),
+            ),
+            aether_vdd::VddDeviceState::InstalledEnabled => (
+                true,
+                "已安装 · 运行中".to_string(),
+                "官方 MttVDD 虚拟屏驱动当前处于启用状态（正在提供虚拟显示支持）；断开连接或系统关机时将自动切换回安全休眠状态，也可点击下方完全卸载。".to_string(),
+            ),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        (false, String::new(), String::new())
+    }
+}
+
+fn setup_vdd_driver_callbacks(ui: &MainWindow, rt: tokio::runtime::Handle) {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = rt;
+        ui.on_install_vdd_driver(|| {});
+        ui.on_uninstall_vdd_driver(|| {});
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let ui_inst = ui.as_weak();
+        let rt_inst = rt.clone();
+        ui.on_install_vdd_driver(move || {
+            if let Some(w) = ui_inst.upgrade() {
+                if w.get_vdd_busy() {
+                    return;
+                }
+                w.set_vdd_busy(true);
+                w.set_status_text(
+                    "正在从 GitHub 下载官方签名 MttVDD 驱动并配置防黑屏休眠守护...".into(),
+                );
+            }
+            let ui_done = ui_inst.clone();
+            rt_inst.spawn(async move {
+                let outcome: Result<String, String> = if is_process_elevated() {
+                    match download_and_install_official_mttvdd().await {
+                        Ok(rep) => {
+                            let guard_note = if rep.boot_guard_registered {
+                                "开机守护已注册"
+                            } else {
+                                "休眠保护已生效"
+                            };
+                            Ok(format!(
+                                "已安全安装虚拟屏驱动 v{}（休眠待机 · {guard_note}，不影响重启登录）",
+                                aether_vdd::installer::OFFICIAL_MTTVDD_VERSION
+                            ))
+                        }
+                        Err(err) => Err(format!("安装虚拟屏驱动失败: {err:#}")),
+                    }
+                } else {
+                    let res_path = vdd_op_result_path();
+                    let _ = std::fs::remove_file(&res_path);
+                    match relaunch_as_admin_with_args(&["--install-vdd-driver"]) {
+                        Ok(true) => {
+                            let deadline = Instant::now() + Duration::from_secs(75);
+                            let mut parsed = None;
+                            while Instant::now() < deadline {
+                                if let Ok(raw) = std::fs::read_to_string(&res_path) {
+                                    let trimmed = raw.trim().to_string();
+                                    if !trimmed.is_empty() {
+                                        let _ = std::fs::remove_file(&res_path);
+                                        parsed = Some(trimmed);
+                                        break;
+                                    }
+                                }
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                            }
+                            match parsed {
+                                Some(s) if s == "OK" => Ok(format!(
+                                    "已安全安装虚拟屏驱动 v{}（休眠待机 · 开机守护已注册）",
+                                    aether_vdd::installer::OFFICIAL_MTTVDD_VERSION
+                                )),
+                                Some(s) => Err(format!(
+                                    "安装虚拟屏驱动失败: {}",
+                                    s.strip_prefix("ERR:").unwrap_or(&s)
+                                )),
+                                None => Err("等待提权安装虚拟屏驱动超时，请稍后刷新查看状态".into()),
+                            }
+                        }
+                        Ok(false) => Err("已取消管理员授权，未安装虚拟屏驱动".into()),
+                        Err(err) => Err(format!("请求管理员权限失败: {err}")),
+                    }
+                };
+                let (vdd_inst, vdd_badge, vdd_desc) = tokio::task::spawn_blocking(vdd_ui_strings)
+                    .await
+                    .unwrap_or_else(|_| (false, "未安装".into(), String::new()));
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = ui_done.upgrade() {
+                        w.set_vdd_busy(false);
+                        w.set_vdd_installed(vdd_inst);
+                        w.set_vdd_badge_text(vdd_badge.into());
+                        w.set_vdd_desc_text(vdd_desc.into());
+                        match outcome {
+                            Ok(msg) => w.set_status_text(msg.into()),
+                            Err(err) => w.set_status_text(err.into()),
+                        }
+                    }
+                });
+            });
+        });
+
+        let ui_uninst = ui.as_weak();
+        ui.on_uninstall_vdd_driver(move || {
+            if let Some(w) = ui_uninst.upgrade() {
+                if w.get_vdd_busy() {
+                    return;
+                }
+                w.set_vdd_busy(true);
+                w.set_status_text("正在彻底卸载 MttVDD 虚拟屏驱动并清理开机守护任务...".into());
+            }
+            let ui_done = ui_uninst.clone();
+            rt.spawn(async move {
+                let outcome: Result<String, String> = if is_process_elevated() {
+                    match tokio::task::spawn_blocking(aether_vdd::installer::uninstall_mttvdd).await
+                    {
+                        Ok(Ok(())) => Ok("已彻底卸载 MttVDD 虚拟屏驱动并清理所有配置与守护任务".into()),
+                        Ok(Err(err)) => Err(format!("卸载虚拟屏驱动失败: {err}")),
+                        Err(err) => Err(format!("卸载线程异常: {err}")),
+                    }
+                } else {
+                    let res_path = vdd_op_result_path();
+                    let _ = std::fs::remove_file(&res_path);
+                    match relaunch_as_admin_with_args(&["--uninstall-vdd-driver"]) {
+                        Ok(true) => {
+                            let deadline = Instant::now() + Duration::from_secs(45);
+                            let mut parsed = None;
+                            while Instant::now() < deadline {
+                                if let Ok(raw) = std::fs::read_to_string(&res_path) {
+                                    let trimmed = raw.trim().to_string();
+                                    if !trimmed.is_empty() {
+                                        let _ = std::fs::remove_file(&res_path);
+                                        parsed = Some(trimmed);
+                                        break;
+                                    }
+                                }
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                            match parsed {
+                                Some(s) if s == "OK" => {
+                                    Ok("已彻底卸载 MttVDD 虚拟屏驱动并清理所有配置与守护任务".into())
+                                }
+                                Some(s) => Err(format!(
+                                    "卸载虚拟屏驱动失败: {}",
+                                    s.strip_prefix("ERR:").unwrap_or(&s)
+                                )),
+                                None => Err("等待提权卸载虚拟屏驱动超时".into()),
+                            }
+                        }
+                        Ok(false) => Err("已取消管理员授权，未卸载虚拟屏驱动".into()),
+                        Err(err) => Err(format!("请求管理员权限失败: {err}")),
+                    }
+                };
+                let (vdd_inst, vdd_badge, vdd_desc) = tokio::task::spawn_blocking(vdd_ui_strings)
+                    .await
+                    .unwrap_or_else(|_| (false, "未安装".into(), String::new()));
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = ui_done.upgrade() {
+                        w.set_vdd_busy(false);
+                        w.set_vdd_installed(vdd_inst);
+                        w.set_vdd_badge_text(vdd_badge.into());
+                        w.set_vdd_desc_text(vdd_desc.into());
+                        match outcome {
+                            Ok(msg) => w.set_status_text(msg.into()),
+                            Err(err) => w.set_status_text(err.into()),
+                        }
+                    }
+                });
+            });
+        });
+    }
 }

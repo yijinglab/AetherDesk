@@ -680,6 +680,21 @@ pub fn disable_d3d12_swapchain(xml: &str) -> (String, bool) {
     }
 }
 
+/// Ensures `<D3D12SwapChain>false</D3D12SwapChain>` in `path` on disk (avoiding WDDM / D3D12
+/// boot and black-screen compatibility issues on older or hybrid GPUs).
+pub fn ensure_safe_iddcx_in_file(path: &Path) -> Result<bool, VddError> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let existing = std::fs::read_to_string(path)?;
+    let (updated, changed) = disable_d3d12_swapchain(&existing);
+    if changed {
+        std::fs::write(path, &updated)?;
+        sync_secondary_settings_files(path, &updated);
+    }
+    Ok(changed)
+}
+
 /// Writes `<monitors><count>N</count></monitors>` directly to `path`.
 pub fn set_monitor_count_in_file(path: &Path, count: u32) -> Result<(), VddError> {
     if !path.exists() {
