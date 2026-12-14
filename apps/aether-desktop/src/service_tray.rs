@@ -1569,7 +1569,7 @@ mod win_impl {
             } else {
                 "需辅助功能权限".to_string()
             };
-            let desc = "macOS 作为被控端需授权「屏幕录制」与「辅助功能」权限（主控端无需额外权限）；点击下方可引导授权并配置登录自启。".to_string();
+            let desc = "macOS 作为被控端需授权「屏幕录制」与「辅助功能」权限（主控端无需额外权限；更新版本后若列表已勾选但无法操控，请先点「-」移除再重新勾选）；点击下方可引导授权并配置登录自启。".to_string();
             let action = if ready && agent_ok {
                 "移除 macOS 登录自启".to_string()
             } else if ready {
@@ -1644,8 +1644,13 @@ mod win_impl {
     pub fn install_and_start_service() -> anyhow::Result<()> {
         #[cfg(target_os = "macos")]
         {
-            let _ = aether_input::is_macos_screen_recording_trusted(true);
-            let _ = aether_input::is_macos_accessibility_trusted(true);
+            let screen_ok = aether_input::is_macos_screen_recording_trusted(true);
+            let ax_ok = aether_input::is_macos_accessibility_trusted(true);
+            if !ax_ok {
+                aether_input::open_macos_accessibility_settings();
+            } else if !screen_ok {
+                aether_input::open_macos_screen_recording_settings();
+            }
             let exe = std::env::current_exe()?;
             if let Some(plist_path) = launch_agent_plist_path() {
                 if let Some(parent) = plist_path.parent() {

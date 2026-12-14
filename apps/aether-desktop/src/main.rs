@@ -10,9 +10,9 @@ use aether_crypto::{
     generate_6digit_passcode, DeviceIdentity, SavedPeerAuthStore, TrustedPeerStore,
     UnattendedPasscodeStore,
 };
-use aether_input::{
-    enable_per_monitor_dpi_awareness, is_process_elevated, relaunch_as_admin_with_args,
-};
+use aether_input::{enable_per_monitor_dpi_awareness, is_process_elevated};
+#[cfg(not(target_os = "macos"))]
+use aether_input::relaunch_as_admin_with_args;
 use aether_net::{
     AetherNode, IncomingApprovalRequest, KnownPeerStore, ManualApprovalDecision,
     ManualApprovalHandler,
@@ -2029,7 +2029,16 @@ fn main() -> anyhow::Result<()> {
             format!("已成功自动更新至最新版 v{}", env!("CARGO_PKG_VERSION")).into(),
         );
     }
-    ui.set_is_elevated(is_process_elevated());
+    #[cfg(target_os = "macos")]
+    {
+        ui.set_elevate_btn_text("授权键鼠控制".into());
+        ui.set_elevated_badge_text("控制权限就绪".into());
+        ui.set_is_elevated(aether_input::is_macos_accessibility_trusted(false));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ui.set_is_elevated(is_process_elevated());
+    }
     let (svc_inst, svc_badge, svc_desc, svc_action) = service_tray::platform_service_ui_strings();
     ui.set_service_installed(svc_inst);
     ui.set_service_badge_text(svc_badge.into());
@@ -2154,12 +2163,77 @@ fn main() -> anyhow::Result<()> {
         ipc_cmd.clone(),
     );
 
-    // 0. Optional one-click UAC elevation so Host can inject input into Administrator windows
-    ui.on_elevate_host(|| {
-        if let Ok(true) = relaunch_as_admin_with_args(&["--no-auto-elevate"]) {
-            std::process::exit(0);
-        }
-    });
+    // 0. Optional one-click UAC elevation (Windows) / Accessibility authorization (macOS)
+    {
+        #[cfg(target_os = "macos")]
+        let ui_elev = ui.as_weak();
+        ui.on_elevate_host(move || {
+            #[cfg(target_os = "macos")]
+            {
+                let trusted = aether_input::is_macos_accessibility_trusted(true);
+                if !trusted {
+                    aether_input::open_macos_accessibility_settings();
+                }
+                if let Some(w) = ui_elev.upgrade() {
+                    w.set_is_elevated(trusted);
+                    let (now_inst, badge, desc, action) =
+                        service_tray::platform_service_ui_strings();
+                    w.set_service_installed(now_inst);
+                    w.set_service_badge_text(badge.into());
+                    w.set_service_desc_text(desc.into());
+                    w.set_service_action_text(action.into());
+                    if trusted {
+                        w.set_status_text("macOS 辅助功能（键鼠控制）权限已就绪".into());
+                    } else {
+                        w.set_status_text(
+                            "请在「系统设置 → 安全性与隐私 → 辅助功能」勾选 AetherDesk（升级后若已勾选请先点「-」移除再重加）".into(),
+                        );
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if let Ok(true) = relaunch_as_admin_with_args(&["--no-auto-elevate"]) {
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let ui_mac_perm = ui.as_weak();
+        rt.spawn(async move {
+            let mut last_state = (
+                aether_input::is_macos_accessibility_trusted(false),
+                aether_input::is_macos_screen_recording_trusted(false),
+            );
+            loop {
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                let cur_state = (
+                    aether_input::is_macos_accessibility_trusted(false),
+                    aether_input::is_macos_screen_recording_trusted(false),
+                );
+                if cur_state != last_state {
+                    last_state = cur_state;
+                    let ui_c = ui_mac_perm.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = ui_c.upgrade() {
+                            w.set_is_elevated(cur_state.0);
+                            let (now_inst, badge, desc, action) =
+                                service_tray::platform_service_ui_strings();
+                            w.set_service_installed(now_inst);
+                            w.set_service_badge_text(badge.into());
+                            w.set_service_desc_text(desc.into());
+                            w.set_service_action_text(action.into());
+                            if cur_state.0 {
+                                w.set_status_text("macOS 辅助功能（键鼠控制）权限已生效".into());
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }
 
     // 1. Rotate 6-digit verification passcode & optional auto-rotate setting
     {

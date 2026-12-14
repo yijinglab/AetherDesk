@@ -1,0 +1,18 @@
+[package]
+name = "aether-release"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aether-release"
+path = "src/main.rs"
+
+[dependencies]
+aether-crypto = { path = "../../crates/aether-crypto" }
+aether-delta = { path = "../../crates/aether-delta", features = ["diff"] }
+aether-proto = { path = "../../crates/aether-proto" }
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+serde_json.workspace = true

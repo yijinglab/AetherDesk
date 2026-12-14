@@ -1710,6 +1710,29 @@ pub async fn serve_authenticated_peer(
             return;
         };
         tracing::info!("Host input injector ready (dedicated OS thread, full datagram + UniStream)");
+        #[cfg(target_os = "macos")]
+        {
+            let (ax_ok, post_ok) = aether_input::macos_input_permission_state();
+            if !post_ok {
+                let _ = aether_input::is_macos_accessibility_trusted(true);
+                let msg = format!(
+                    "macOS 被控端未授予「辅助功能/输入控制」权限（AX={ax_ok}, PostEvent={post_ok}），远程键鼠暂不可用：请在 Mac「系统设置 → 安全性与隐私 → 辅助功能」勾选 AetherDesk（升级后若已勾选，请先点「-」移除再重新添加勾选）"
+                );
+                tracing::warn!("{msg}");
+                let _ = notice_input.send(msg.clone());
+                let tx_ref = ctrl_tx_input_notice.clone();
+                rt_input.spawn(async move {
+                    let notice_msg = ControlMessage::HostNotice { text: msg };
+                    let _ = aether_net::write_control_msg_locked_bounded(
+                        &tx_ref,
+                        &notice_msg,
+                        Duration::from_millis(1200),
+                        Duration::from_millis(2500),
+                    )
+                    .await;
+                });
+            }
+        }
         let mut orderer = InputOrderer::new();
         let mut last_inject_warn = Instant::now() - Duration::from_secs(10);
         // Ghost-key & stuck-button safety tracker: auto-releases any held keys/mouse buttons

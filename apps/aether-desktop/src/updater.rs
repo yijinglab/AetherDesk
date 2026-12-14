@@ -1,13 +1,24 @@
 //! Hardened self-update engine:
-//! - Queries ONLY official GitHub TLS endpoints (`api.github.com` / `github.com`, HTTPS-only,
-//!   TLS 1.2+) to discover newer releases and obtain authoritative SHA-256 digests & exact sizes.
-//! - Rejects any update lacking an official cryptographic SHA-256 fingerprint or failing
-//!   constant-time SHA-256 verification, deep PE64/version-watermark validation, or Windows
-//!   Authenticode verification (when signed).
+//! - Discovers newer releases over official GitHub HTTPS (TLS 1.2+) and verifies Ed25519-signed
+//!   `release-manifest.json` + `release-manifest.json.sig` against the pinned official verifying
+//!   keys (`aether_crypto::OFFICIAL_RELEASE_VERIFY_KEYS`).
+//! - Supports pure-Rust binary differential updates (`AEPATCH1`: `bidiff` + Brotli) when the
+//!   installed executable's exact SHA-256 matches a signed manifest delta entry, automatically
+//!   falling back to verified full binary download on any mismatch or error.
+//! - Keeps transitional compatibility with legacy pre-signing releases (official GitHub HTTPS +
+//!   `SHA256SUMS.txt` + HTTP `Content-Length`/`Content-Range` header verification) while strictly
+//!   blocking any tampered or incomplete signed release (zero downgrade on signed releases).
+//! - Rejects any update failing constant-time SHA-256 verification, deep PE64/Mach-O/ELF64
+//!   version-watermark validation, or Windows Authenticode verification (when signed).
 //! - Keeps active remote sessions connected during the entire download & verification phase,
 //!   invoking `on_before_restart` only at 99% right before the TOCTOU-locked atomic binary swap.
 
-use aether_crypto::{constant_time_eq_32, parse_sha256_digest, sha256_digest, sha256_hex};
+use aether_crypto::{
+    constant_time_eq_32, is_safe_release_asset_name, parse_sha256_digest, sha256_digest,
+    sha256_hex, verify_official_release_manifest, ReleaseManifest,
+    DELTA_FORMAT_AEPATCH1_BIDIFF_BROTLI, RELEASE_MANIFEST_FILENAME,
+    RELEASE_MANIFEST_SIG_FILENAME,
+};
 use aether_input::{is_process_elevated, relaunch_as_admin_with_args};
 #[cfg(target_os = "windows")]
 use aether_proto::validate_aetherdesk_pe64_update;
@@ -21,7 +32,7 @@ use serde::Deserialize;
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -48,11 +59,24 @@ const GITHUB_RELEASE_ASSET_NAME: &str = "aether-desktop-linux-x64";
 const GITHUB_RELEASE_ASSET_NAME: &str = "aether-desktop";
 
 const GITHUB_SHA256SUMS_NAME: &str = "SHA256SUMS.txt";
+const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SIGNATURE_BYTES: usize = 16 * 1024;
 #[cfg(target_os = "windows")]
 const MIN_VALID_EXE_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(not(target_os = "windows"))]
 const MIN_VALID_EXE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_VALID_EXE_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct DeltaUpdatePlan {
+    pub from_version: String,
+    pub from_sha256: [u8; 32],
+    pub from_size: u64,
+    pub patch_asset: String,
+    pub patch_url: String,
+    pub patch_size: u64,
+    pub patch_sha256: [u8; 32],
+}
 
 #[derive(Debug, Clone)]
 pub struct ReleaseUpdateInfo {
@@ -62,6 +86,8 @@ pub struct ReleaseUpdateInfo {
     pub expected_size: u64,
     pub expected_sha256: [u8; 32],
     pub release_notes: String,
+    pub ed25519_verified: bool,
+    pub delta: Option<DeltaUpdatePlan>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -214,6 +240,115 @@ fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Option<[u8; 
     None
 }
 
+fn parse_content_length_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn parse_content_range_total(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())?;
+    let total = raw.trim().rsplit('/').next()?.trim();
+    if total == "*" {
+        return None;
+    }
+    total.parse::<u64>().ok()
+}
+
+fn response_declared_length(resp: &reqwest::Response) -> Option<u64> {
+    // Note: in `reqwest 0.12` + `hyper 1.x`, `Response::content_length()` reads
+    // `Body::size_hint().exact()`, which returns `Some(0)` on `HEAD` responses (empty body)
+    // even when the server sends a valid `Content-Length` header. Always inspect the HTTP
+    // `Content-Length` header first!
+    parse_content_length_header(resp.headers())
+        .or_else(|| resp.content_length().filter(|&n| n > 0))
+}
+
+async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    chunk_timeout: Duration,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some(cl) = response_declared_length(&resp) {
+        if cl > max_bytes as u64 {
+            anyhow::bail!("响应体大小 {cl} 超出允许上限 {max_bytes}");
+        }
+    }
+    let mut buf = Vec::new();
+    loop {
+        match tokio::time::timeout(chunk_timeout, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    anyhow::bail!("响应体流超出允许上限 {max_bytes}");
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => return Err(err.into()),
+            Err(_) => anyhow::bail!("读取响应体超时"),
+        }
+    }
+    Ok(buf)
+}
+
+fn mirror_download_candidates(canonical_url: &str) -> [(&'static str, String); 3] {
+    [
+        ("GitHub 官方源", canonical_url.to_string()),
+        ("国内加速源 1", format!("https://ghfast.top/{canonical_url}")),
+        ("国内加速源 2", format!("https://gh-proxy.com/{canonical_url}")),
+    ]
+}
+
+async fn fetch_official_asset_size(
+    client: &reqwest::Client,
+    asset_url: &str,
+) -> anyhow::Result<u64> {
+    let head_resp = client
+        .head(asset_url)
+        .send()
+        .await
+        .context("无法从 GitHub 官方源获取安装包大小元数据")?;
+    if !is_trusted_github_host(head_resp.url()) || !head_resp.status().is_success() {
+        anyhow::bail!(
+            "安全校验拦截：GitHub 官方安装包元数据不可信 (HTTP {})",
+            head_resp.status()
+        );
+    }
+
+    let mut raw_size = response_declared_length(&head_resp);
+
+    // Fallback: if a CDN omits `Content-Length` on `HEAD`, probe 1 byte via `Range: bytes=0-0`
+    // and read the exact total object size from `Content-Range: bytes 0-0/<total>`.
+    if raw_size.is_none_or(|n| n == 0) {
+        if let Ok(range_resp) = client
+            .get(asset_url)
+            .header(reqwest::header::RANGE, "bytes=0-0")
+            .send()
+            .await
+        {
+            if is_trusted_github_host(range_resp.url())
+                && (range_resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                    || range_resp.status().is_success())
+            {
+                raw_size = parse_content_range_total(range_resp.headers())
+                    .or_else(|| response_declared_length(&range_resp));
+            }
+        }
+    }
+
+    raw_size
+        .filter(|&n| n >= MIN_VALID_EXE_BYTES as u64 && n <= MAX_VALID_EXE_BYTES)
+        .with_context(|| {
+            format!(
+                "安全校验拦截：GitHub 官方安装包字节长度异常（收到 {:?}）",
+                raw_size
+            )
+        })
+}
+
 async fn fetch_official_sha256_and_size(
     client: &reqwest::Client,
     tag: &str,
@@ -239,23 +374,214 @@ async fn fetch_official_sha256_and_size(
         })?;
 
     let asset_url = canonical_asset_url(tag, GITHUB_RELEASE_ASSET_NAME);
-    let head_resp = client
-        .head(&asset_url)
-        .send()
-        .await
-        .context("无法从 GitHub 官方源获取安装包大小元数据")?;
-    if !is_trusted_github_host(head_resp.url()) || !head_resp.status().is_success() {
-        anyhow::bail!(
-            "安全校验拦截：GitHub 官方安装包元数据不可信 (HTTP {})",
-            head_resp.status()
-        );
-    }
-    let size = head_resp
-        .content_length()
-        .filter(|&n| n >= MIN_VALID_EXE_BYTES as u64 && n <= MAX_VALID_EXE_BYTES)
-        .context("安全校验拦截：GitHub 官方安装包字节长度异常")?;
+    let size = fetch_official_asset_size(client, &asset_url).await?;
 
     Ok((digest, size))
+}
+
+enum SignedManifestProbe {
+    /// Release contains a valid Ed25519-signed `release-manifest.json` + `.sig`.
+    Verified(ReleaseManifest),
+    /// Official GitHub confirmed 404 Not Found for BOTH manifest and signature (legacy release).
+    AbsentOnLegacyRelease,
+}
+
+async fn fetch_and_verify_signed_manifest(
+    client: &reqwest::Client,
+    tag: &str,
+) -> anyhow::Result<SignedManifestProbe> {
+    let manifest_url = canonical_asset_url(tag, RELEASE_MANIFEST_FILENAME);
+    let sig_url = canonical_asset_url(tag, RELEASE_MANIFEST_SIG_FILENAME);
+
+    let (m_res, s_res) = tokio::join!(
+        client.get(&manifest_url).send(),
+        client.get(&sig_url).send()
+    );
+
+    let mut official_confirmed_signed_present = false;
+    match (m_res, s_res) {
+        (Ok(m_resp), Ok(s_resp)) => {
+            let m_status = m_resp.status();
+            let s_status = s_resp.status();
+            let m_trusted = is_trusted_github_host(m_resp.url());
+            let s_trusted = is_trusted_github_host(s_resp.url());
+
+            if m_trusted
+                && s_trusted
+                && m_status == reqwest::StatusCode::NOT_FOUND
+                && s_status == reqwest::StatusCode::NOT_FOUND
+            {
+                return Ok(SignedManifestProbe::AbsentOnLegacyRelease);
+            }
+
+            if m_trusted && s_trusted && m_status.is_success() && s_status.is_success() {
+                let manifest_bytes =
+                    read_bounded_response_bytes(m_resp, MAX_MANIFEST_BYTES, Duration::from_secs(12))
+                        .await
+                        .context("安全校验拦截：读取官方发布清单失败")?;
+                let sig_bytes =
+                    read_bounded_response_bytes(s_resp, MAX_SIGNATURE_BYTES, Duration::from_secs(12))
+                        .await
+                        .context("安全校验拦截：读取官方 Ed25519 签名失败")?;
+                let verified =
+                    verify_official_release_manifest(&manifest_bytes, &sig_bytes, Some(tag))
+                        .map_err(|e| {
+                            anyhow::anyhow!("安全校验拦截：Ed25519 发布签名校验失败 ({e})")
+                        })?;
+                return Ok(SignedManifestProbe::Verified(verified));
+            }
+
+            // One file exists while its paired signature/manifest is missing -> block downgrade!
+            if (m_trusted && m_status.is_success()) ^ (s_trusted && s_status.is_success()) {
+                anyhow::bail!(
+                    "安全校验拦截：检测到发布清单与 Ed25519 签名文件不完整（manifest={}, sig={}），已拒绝降级校验",
+                    m_status,
+                    s_status
+                );
+            }
+        }
+        (Ok(r), Err(_)) | (Err(_), Ok(r)) => {
+            if is_trusted_github_host(r.url()) && r.status().is_success() {
+                official_confirmed_signed_present = true;
+            }
+        }
+        (Err(_), Err(_)) => {}
+    }
+
+    // Direct GitHub CDN unreachable/throttled: because Ed25519 signature verification is performed
+    // offline against our pinned public keys (and bound to `tag` + `yijinglab/AetherDesk`),
+    // mirrors can safely transport `release-manifest.json` + `.sig` without any trust in mirrors.
+    let manifest_mirrors = mirror_download_candidates(&manifest_url);
+    let sig_mirrors = mirror_download_candidates(&sig_url);
+    let mut saw_tampered_mirror = false;
+
+    for idx in 1..manifest_mirrors.len() {
+        let (label, m_url) = &manifest_mirrors[idx];
+        let (_, s_url) = &sig_mirrors[idx];
+        let (mr, sr) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(10), client.get(m_url).send()),
+            tokio::time::timeout(Duration::from_secs(10), client.get(s_url).send()),
+        );
+        let (Ok(Ok(m_resp)), Ok(Ok(s_resp))) = (mr, sr) else {
+            continue;
+        };
+        if !m_resp.status().is_success() || !s_resp.status().is_success() {
+            continue;
+        }
+        let Ok(manifest_bytes) =
+            read_bounded_response_bytes(m_resp, MAX_MANIFEST_BYTES, Duration::from_secs(10)).await
+        else {
+            continue;
+        };
+        let Ok(sig_bytes) =
+            read_bounded_response_bytes(s_resp, MAX_SIGNATURE_BYTES, Duration::from_secs(10)).await
+        else {
+            continue;
+        };
+        match verify_official_release_manifest(&manifest_bytes, &sig_bytes, Some(tag)) {
+            Ok(verified) => {
+                tracing::info!(
+                    "verified Ed25519 release manifest for {} via {label} (key_id={})",
+                    verified.version,
+                    verified.key_id
+                );
+                return Ok(SignedManifestProbe::Verified(verified));
+            }
+            Err(err) => {
+                saw_tampered_mirror = true;
+                tracing::warn!("rejected Ed25519 manifest from {label}: {err}");
+            }
+        }
+    }
+
+    if saw_tampered_mirror {
+        anyhow::bail!("安全校验拦截：镜像返回的发布清单未通过 Ed25519 签名校验");
+    }
+    if official_confirmed_signed_present {
+        anyhow::bail!("安全校验拦截：官方已发布签名清单但无法获取完整的 Ed25519 签名，已拒绝降级校验");
+    }
+
+    Ok(SignedManifestProbe::AbsentOnLegacyRelease)
+}
+
+fn read_current_executable_identity() -> Option<(u64, [u8; 32])> {
+    let exe = std::env::current_exe().ok()?;
+    let mut f = open_read_locked(&exe).ok()?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_VALID_EXE_BYTES {
+        return None;
+    }
+    Some((bytes.len() as u64, sha256_digest(&bytes)))
+}
+
+async fn resolve_delta_plan_for_manifest(
+    manifest: &ReleaseManifest,
+    tag: &str,
+    full_expected_size: u64,
+) -> Option<DeltaUpdatePlan> {
+    let has_platform_delta = manifest.deltas.iter().any(|d| {
+        d.target_asset.eq_ignore_ascii_case(GITHUB_RELEASE_ASSET_NAME)
+            && d.format == DELTA_FORMAT_AEPATCH1_BIDIFF_BROTLI
+    });
+    if !has_platform_delta {
+        return None;
+    }
+
+    let (base_size, base_sha256) =
+        tokio::task::spawn_blocking(read_current_executable_identity)
+            .await
+            .ok()??;
+
+    let delta = manifest.find_delta_for_base(GITHUB_RELEASE_ASSET_NAME, &base_sha256, base_size)?;
+    if delta.format != DELTA_FORMAT_AEPATCH1_BIDIFF_BROTLI {
+        return None;
+    }
+    if !is_safe_release_asset_name(&delta.patch_asset) {
+        return None;
+    }
+    if delta.patch_size == 0 || delta.patch_size >= full_expected_size {
+        return None;
+    }
+    let from_sha256 = parse_sha256_digest(&delta.from_sha256)?;
+    let patch_sha256 = parse_sha256_digest(&delta.patch_sha256)?;
+
+    Some(DeltaUpdatePlan {
+        from_version: delta.from_version.clone(),
+        from_sha256,
+        from_size: delta.from_size,
+        patch_asset: delta.patch_asset.clone(),
+        patch_url: canonical_asset_url(tag, &delta.patch_asset),
+        patch_size: delta.patch_size,
+        patch_sha256,
+    })
+}
+
+fn format_update_notes_with_security_badge(
+    base_notes: String,
+    expected_size: u64,
+    ed25519_verified: bool,
+    delta: Option<&DeltaUpdatePlan>,
+) -> String {
+    let full_mb = expected_size as f64 / (1024.0 * 1024.0);
+    let badge = match (ed25519_verified, delta) {
+        (true, Some(d)) => {
+            let patch_mb = d.patch_size as f64 / (1024.0 * 1024.0);
+            let saved_pct = 100u64.saturating_sub(
+                d.patch_size.saturating_mul(100) / expected_size.max(1),
+            );
+            format!(
+                "[Ed25519 签名已验证 · 差分更新 {patch_mb:.1} MB / 原包 {full_mb:.1} MB，省流 {saved_pct}%]"
+            )
+        }
+        (true, None) => format!("[Ed25519 签名已验证 · 全量更新 {full_mb:.1} MB]"),
+        (false, _) => format!("[GitHub 官方 SHA-256 校验 · 全量更新 {full_mb:.1} MB]"),
+    };
+    if base_notes.is_empty() {
+        badge
+    } else {
+        format!("{badge}\n{base_notes}")
+    }
 }
 
 /// Deletes leftover `.old*` / `.new*` binaries left behind after a previous self-update.
@@ -339,32 +665,88 @@ pub async fn check_latest_release() -> anyhow::Result<Option<ReleaseUpdateInfo>>
                         );
                     }
 
-                    let expected_sha256 = match asset
-                        .digest
-                        .as_deref()
-                        .and_then(parse_sha256_digest)
-                    {
-                        Some(d) => d,
-                        None => fetch_official_sha256_and_size(&client, &rel.tag_name)
-                            .await?
-                            .0,
-                    };
+                    let has_manifest_asset = rel.assets.iter().any(|a| {
+                        a.name.eq_ignore_ascii_case(RELEASE_MANIFEST_FILENAME)
+                            || a.name.eq_ignore_ascii_case(RELEASE_MANIFEST_SIG_FILENAME)
+                    });
+
+                    let (expected_size, expected_sha256, ed25519_verified, delta) =
+                        if has_manifest_asset {
+                            let SignedManifestProbe::Verified(manifest) =
+                                fetch_and_verify_signed_manifest(&client, &rel.tag_name).await?
+                            else {
+                                anyhow::bail!(
+                                    "安全校验拦截：发布包含签名清单资产但未能通过 Ed25519 验签"
+                                );
+                            };
+                            let (m_size, m_sha256) = manifest
+                                .find_asset(GITHUB_RELEASE_ASSET_NAME)
+                                .with_context(|| {
+                                    format!(
+                                        "安全校验拦截：签名清单中未包含 {GITHUB_RELEASE_ASSET_NAME}"
+                                    )
+                                })?;
+                            if m_size != asset.size {
+                                anyhow::bail!(
+                                    "安全校验拦截：签名清单大小 ({m_size}) 与 GitHub 资产大小 ({}) 不一致",
+                                    asset.size
+                                );
+                            }
+                            if let Some(api_digest) =
+                                asset.digest.as_deref().and_then(parse_sha256_digest)
+                            {
+                                if !constant_time_eq_32(&api_digest, &m_sha256) {
+                                    anyhow::bail!(
+                                        "安全校验拦截：签名清单 SHA-256 与 GitHub API 摘要不一致"
+                                    );
+                                }
+                            }
+                            let delta = resolve_delta_plan_for_manifest(
+                                &manifest,
+                                &rel.tag_name,
+                                m_size,
+                            )
+                            .await;
+                            (m_size, m_sha256, true, delta)
+                        } else {
+                            let digest = match asset
+                                .digest
+                                .as_deref()
+                                .and_then(parse_sha256_digest)
+                            {
+                                Some(d) => d,
+                                None => fetch_official_sha256_and_size(&client, &rel.tag_name)
+                                    .await?
+                                    .0,
+                            };
+                            (asset.size, digest, false, None)
+                        };
+
+                    let release_notes = format_update_notes_with_security_badge(
+                        summarize_release_notes(rel.body.as_deref()),
+                        expected_size,
+                        ed25519_verified,
+                        delta.as_ref(),
+                    );
 
                     return Ok(Some(ReleaseUpdateInfo {
                         current_version: current,
                         latest_version: rel.tag_name,
                         download_url: expected_url,
-                        expected_size: asset.size,
+                        expected_size,
                         expected_sha256,
-                        release_notes: summarize_release_notes(rel.body.as_deref()),
+                        release_notes,
+                        ed25519_verified,
+                        delta,
                     }));
                 }
             }
         }
     }
 
-    // Strategy 2: Direct HTTPS redirect on official `github.com` ONLY (never query third-party mirrors
-    // for version metadata or checksums!) + official `SHA256SUMS.txt` + `HEAD` Content-Length.
+    // Strategy 2: Direct HTTPS redirect on official `github.com` ONLY to discover the latest tag,
+    // then prefer Ed25519-signed `release-manifest.json` + `.sig` (falling back cleanly to
+    // official `SHA256SUMS.txt` + HTTP `Content-Length` header ONLY for legacy pre-signing tags).
     let resp = client
         .get(GITHUB_WEB_LATEST_URL)
         .send()
@@ -379,14 +761,47 @@ pub async fn check_latest_release() -> anyhow::Result<Option<ReleaseUpdateInfo>>
     if !is_newer_semver(&current, &tag) {
         return Ok(None);
     }
-    let (expected_sha256, expected_size) = fetch_official_sha256_and_size(&client, &tag).await?;
+
+    let (expected_sha256, expected_size, ed25519_verified, delta) =
+        match fetch_and_verify_signed_manifest(&client, &tag).await? {
+            SignedManifestProbe::Verified(manifest) => {
+                let (m_size, m_sha256) = manifest
+                    .find_asset(GITHUB_RELEASE_ASSET_NAME)
+                    .with_context(|| {
+                        format!(
+                            "安全校验拦截：Ed25519 签名清单中未包含 {GITHUB_RELEASE_ASSET_NAME}"
+                        )
+                    })?;
+                if m_size < MIN_VALID_EXE_BYTES as u64 || m_size > MAX_VALID_EXE_BYTES {
+                    anyhow::bail!(
+                        "安全校验拦截：签名清单安装包大小 {m_size} 字节超出合理范围"
+                    );
+                }
+                let delta = resolve_delta_plan_for_manifest(&manifest, &tag, m_size).await;
+                (m_sha256, m_size, true, delta)
+            }
+            SignedManifestProbe::AbsentOnLegacyRelease => {
+                let (sha, size) = fetch_official_sha256_and_size(&client, &tag).await?;
+                (sha, size, false, None)
+            }
+        };
+
+    let release_notes = format_update_notes_with_security_badge(
+        "包含最新性能优化、安全加固与稳定性修复。".to_string(),
+        expected_size,
+        ed25519_verified,
+        delta.as_ref(),
+    );
+
     Ok(Some(ReleaseUpdateInfo {
         current_version: current,
         latest_version: tag.clone(),
         download_url: canonical_asset_url(&tag, GITHUB_RELEASE_ASSET_NAME),
         expected_size,
         expected_sha256,
-        release_notes: "包含最新性能优化、安全加固与稳定性修复。".to_string(),
+        release_notes,
+        ed25519_verified,
+        delta,
     }))
 }
 
@@ -597,80 +1012,54 @@ fn verify_bytes_strictly(
     Ok(())
 }
 
-/// Downloads the updated executable (with optional mirror fallback strictly bound to the official
-/// GitHub SHA-256 digest & exact size), verifies cryptographic integrity + PE64/version watermark,
-/// stages it exclusively to disk, invokes `on_before_restart` ONLY after 100% verification passes
-/// (keeping active remote sessions connected during download!), and performs TOCTOU-safe atomic swap.
-pub async fn download_and_apply_update(
-    info: ReleaseUpdateInfo,
-    on_progress: impl Fn(i32, String) + Send + Sync + 'static,
-    on_before_restart: impl FnOnce(&str) + Send + 'static,
-) -> anyhow::Result<()> {
-    if !info.download_url.starts_with(CANONICAL_DOWNLOAD_PREFIX)
-        || !info.download_url.ends_with(GITHUB_RELEASE_ASSET_NAME)
-    {
-        anyhow::bail!("安全校验拦截：非法的更新包下载地址 ({})", info.download_url);
-    }
-    if info.expected_size < MIN_VALID_EXE_BYTES as u64 || info.expected_size > MAX_VALID_EXE_BYTES {
-        anyhow::bail!(
-            "安全校验拦截：官方安装包大小 {} 超出允许范围",
-            info.expected_size
-        );
-    }
-
-    // Mirrors are ONLY used as untrusted byte transport: every single downloaded byte is verified
-    // against the authoritative official GitHub TLS SHA-256 digest + exact byte length + PE64 watermark.
-    let candidates = [
-        ("GitHub 官方源", info.download_url.clone()),
-        ("国内加速源 1", format!("https://ghfast.top/{}", info.download_url)),
-        ("国内加速源 2", format!("https://gh-proxy.com/{}", info.download_url)),
-    ];
-    tracing::info!(
-        "starting verified self-update {} -> {} (size={}, sha256={:.16}..)",
-        info.current_version,
-        info.latest_version,
-        info.expected_size,
-        hex::encode(info.expected_sha256)
-    );
-
-    let client = build_http_client(10, None)?;
-    let mut verified_bytes: Option<Vec<u8>> = None;
-    let mut last_err = String::from("所有下载源均失败或未通过安全校验");
+async fn download_verified_payload(
+    client: &reqwest::Client,
+    canonical_url: &str,
+    expected_size: u64,
+    expected_sha256: &[u8; 32],
+    kind_label: &str,
+    pct_end: i32,
+    on_progress: &(impl Fn(i32, String) + Send + Sync),
+) -> anyhow::Result<Vec<u8>> {
+    let candidates = mirror_download_candidates(canonical_url);
+    let mut last_err = format!("所有下载源均失败或未通过 {kind_label} 安全校验");
 
     for (source_label, url) in &candidates {
-        on_progress(2, format!("正在连接 {source_label}（全程保持远控连接）..."));
+        on_progress(
+            2,
+            format!("正在连接 {source_label} 下载{kind_label}（全程保持远控连接）..."),
+        );
         let resp = match tokio::time::timeout(Duration::from_secs(15), client.get(url).send()).await
         {
             Ok(Ok(r)) if r.status().is_success() => r,
             Ok(Ok(r)) => {
                 last_err = format!("{source_label} 返回 HTTP {}", r.status());
-                tracing::warn!("self-update candidate failed: {last_err}");
+                tracing::warn!("self-update {kind_label} candidate failed: {last_err}");
                 continue;
             }
             Ok(Err(err)) => {
                 last_err = format!("{source_label} 连接失败: {err}");
-                tracing::warn!("self-update candidate failed: {last_err}");
+                tracing::warn!("self-update {kind_label} candidate failed: {last_err}");
                 continue;
             }
             Err(_) => {
                 last_err = format!("{source_label} 连接超时");
-                tracing::warn!("self-update candidate timed out: {source_label}");
+                tracing::warn!("self-update {kind_label} candidate timed out: {source_label}");
                 continue;
             }
         };
 
-        if let Some(cl) = resp.content_length().filter(|&n| n > 0) {
-            if cl != info.expected_size {
+        if let Some(cl) = response_declared_length(&resp).filter(|&n| n > 0) {
+            if cl != expected_size {
                 last_err = format!(
-                    "{source_label} 响应大小与官方不一致（响应 {cl}，官方 {}），已拒绝以防劫持",
-                    info.expected_size
+                    "{source_label} 响应大小与签名预期不一致（响应 {cl}，预期 {expected_size}），已拒绝以防劫持"
                 );
                 tracing::warn!("self-update anti-hijack rejected candidate: {last_err}");
                 continue;
             }
         }
 
-        let mut buf = Vec::with_capacity(info.expected_size as usize);
+        let mut buf = Vec::with_capacity(expected_size as usize);
         let mut resp = resp;
         let mut last_pct = 2i32;
         let mut stream_ok = true;
@@ -678,20 +1067,24 @@ pub async fn download_and_apply_update(
         loop {
             match tokio::time::timeout(Duration::from_secs(20), resp.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
-                    if (buf.len() as u64).saturating_add(chunk.len() as u64) > info.expected_size {
-                        last_err = format!("{source_label} 数据流超出官方大小上限，疑似劫持已中止");
+                    if (buf.len() as u64).saturating_add(chunk.len() as u64) > expected_size {
+                        last_err = format!("{source_label} 数据流超出签名大小上限，疑似劫持已中止");
                         tracing::warn!("self-update overflow rejected: {last_err}");
                         stream_ok = false;
                         break;
                     }
                     buf.extend_from_slice(&chunk);
-                    let pct = (((buf.len() as u64) * 94) / info.expected_size).clamp(3, 94) as i32;
+                    let pct = (((buf.len() as u64) * (pct_end as u64)) / expected_size.max(1))
+                        .clamp(3, pct_end as u64) as i32;
                     if pct > last_pct {
                         last_pct = pct;
                         let mb = buf.len() as f64 / (1024.0 * 1024.0);
+                        let total_mb = expected_size as f64 / (1024.0 * 1024.0);
                         on_progress(
                             pct,
-                            format!("正在从 {source_label} 下载 ({mb:.1} MB)..."),
+                            format!(
+                                "正在从 {source_label} 下载{kind_label} ({mb:.1} / {total_mb:.1} MB)..."
+                            ),
                         );
                     }
                 }
@@ -714,21 +1107,200 @@ pub async fn download_and_apply_update(
         if !stream_ok {
             continue;
         }
+        if buf.len() as u64 != expected_size {
+            last_err = format!(
+                "{source_label} 字节长度不匹配（收到 {}，预期 {expected_size}）",
+                buf.len()
+            );
+            tracing::warn!("self-update length mismatch: {last_err}");
+            continue;
+        }
+        let actual_sha256 = sha256_digest(&buf);
+        if !constant_time_eq_32(&actual_sha256, expected_sha256) {
+            last_err = format!(
+                "{source_label} SHA-256 指纹不匹配（实际 {:.16}..，预期 {:.16}..）",
+                hex::encode(actual_sha256),
+                hex::encode(expected_sha256)
+            );
+            tracing::warn!("self-update hash mismatch rejected: {last_err}");
+            continue;
+        }
+        return Ok(buf);
+    }
 
-        on_progress(96, "正在严格校验 SHA-256 指纹与 PE64 版本水印...".to_string());
-        match verify_bytes_strictly(&buf, &info.expected_sha256, info.expected_size, &info.latest_version) {
-            Ok(()) => {
-                verified_bytes = Some(buf);
-                break;
-            }
-            Err(err) => {
-                last_err = format!("{source_label} 安全校验未通过: {err}");
-                tracing::warn!("self-update cryptographic verification rejected: {last_err}");
+    anyhow::bail!("{last_err}")
+}
+
+/// Downloads the updated executable — preferring an Ed25519-verified differential patch when the
+/// installed executable matches a signed delta entry, and seamlessly falling back to full binary
+/// download otherwise. Verifies cryptographic integrity + PE64/Mach-O/ELF64 version watermark,
+/// stages exclusively to disk, invokes `on_before_restart` ONLY after 100% verification passes
+/// (keeping active remote sessions connected during download!), and performs TOCTOU-safe atomic swap.
+pub async fn download_and_apply_update(
+    info: ReleaseUpdateInfo,
+    on_progress: impl Fn(i32, String) + Send + Sync + 'static,
+    on_before_restart: impl FnOnce(&str) + Send + 'static,
+) -> anyhow::Result<()> {
+    if !info.download_url.starts_with(CANONICAL_DOWNLOAD_PREFIX)
+        || !info.download_url.ends_with(GITHUB_RELEASE_ASSET_NAME)
+    {
+        anyhow::bail!("安全校验拦截：非法的更新包下载地址 ({})", info.download_url);
+    }
+    if info.expected_size < MIN_VALID_EXE_BYTES as u64 || info.expected_size > MAX_VALID_EXE_BYTES {
+        anyhow::bail!(
+            "安全校验拦截：官方安装包大小 {} 超出允许范围",
+            info.expected_size
+        );
+    }
+
+    tracing::info!(
+        "starting verified self-update {} -> {} (size={}, sha256={:.16}.., ed25519={}, delta={})",
+        info.current_version,
+        info.latest_version,
+        info.expected_size,
+        hex::encode(info.expected_sha256),
+        info.ed25519_verified,
+        info.delta.is_some()
+    );
+
+    let client = build_http_client(10, None)?;
+    let mut verified_bytes: Option<Vec<u8>> = None;
+
+    // Fast path: Ed25519-signed differential update (AEPATCH1: bidiff + Brotli).
+    if info.ed25519_verified {
+        if let Some(delta) = info.delta.as_ref() {
+            if delta.patch_url.starts_with(CANONICAL_DOWNLOAD_PREFIX)
+                && is_safe_release_asset_name(&delta.patch_asset)
+                && delta.patch_size > 0
+                && delta.patch_size < info.expected_size
+            {
+                let patch_mb = delta.patch_size as f64 / (1024.0 * 1024.0);
+                let full_mb = info.expected_size as f64 / (1024.0 * 1024.0);
+                let saved_pct = 100u64.saturating_sub(
+                    delta.patch_size.saturating_mul(100) / info.expected_size.max(1),
+                );
+                on_progress(
+                    2,
+                    format!(
+                        "命中 Ed25519 签名差分包（{patch_mb:.1} MB / 原包 {full_mb:.1} MB，省流 {saved_pct}%）..."
+                    ),
+                );
+
+                match download_verified_payload(
+                    &client,
+                    &delta.patch_url,
+                    delta.patch_size,
+                    &delta.patch_sha256,
+                    "差分补丁",
+                    88,
+                    &on_progress,
+                )
+                .await
+                {
+                    Ok(patch_bytes) => {
+                        on_progress(
+                            91,
+                            "差分补丁校验通过，正在本地还原并校验新版可执行文件...".to_string(),
+                        );
+                        let expected_sha = info.expected_sha256;
+                        let expected_size = info.expected_size;
+                        let target_ver = info.latest_version.clone();
+                        let from_sha = delta.from_sha256;
+                        let from_size = delta.from_size;
+                        let patch_res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+                            let exe = std::env::current_exe()
+                                .context("cannot determine current_exe path for delta apply")?;
+                            let mut f = open_read_locked(&exe)
+                                .context("failed to read installed executable for delta apply")?;
+                            let mut old_bytes = Vec::with_capacity(from_size as usize);
+                            f.read_to_end(&mut old_bytes)?;
+                            if old_bytes.len() as u64 != from_size
+                                || !constant_time_eq_32(&sha256_digest(&old_bytes), &from_sha)
+                            {
+                                anyhow::bail!("本地程序哈希已变化，与差分基准不匹配");
+                            }
+                            let rebuilt =
+                                aether_delta::apply_patch(&old_bytes, &patch_bytes, MAX_VALID_EXE_BYTES)
+                                    .map_err(|e| anyhow::anyhow!("差分补丁还原失败: {e}"))?;
+                            verify_bytes_strictly(&rebuilt, &expected_sha, expected_size, &target_ver)?;
+                            Ok(rebuilt)
+                        })
+                        .await;
+
+                        match patch_res {
+                            Ok(Ok(rebuilt)) => {
+                                tracing::info!(
+                                    "differential update {} -> {} reconstructed & verified ({} byte patch -> {} byte executable)",
+                                    delta.from_version,
+                                    info.latest_version,
+                                    delta.patch_size,
+                                    rebuilt.len()
+                                );
+                                on_progress(
+                                    96,
+                                    "差分还原与 SHA-256 / 版本水印全套安全校验通过！".to_string(),
+                                );
+                                verified_bytes = Some(rebuilt);
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    "differential update patch/verify failed ({err}); falling back to full binary download"
+                                );
+                                on_progress(
+                                    3,
+                                    "差分还原回退：正在切换至全量安装包安全下载...".to_string(),
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "differential update worker panicked/cancelled ({err}); falling back to full binary download"
+                                );
+                                on_progress(
+                                    3,
+                                    "差分还原回退：正在切换至全量安装包安全下载...".to_string(),
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "differential patch download failed ({err}); falling back to full binary download"
+                        );
+                        on_progress(
+                            3,
+                            "差分包不可用，正在自动回退至全量安装包安全下载...".to_string(),
+                        );
+                    }
+                }
             }
         }
     }
 
-    let bytes = verified_bytes.ok_or_else(|| anyhow::anyhow!("{last_err}"))?;
+    // Fallback / default path: full binary download strictly bound to authoritative SHA-256 & exact size.
+    let bytes = match verified_bytes {
+        Some(b) => b,
+        None => {
+            let full_bytes = download_verified_payload(
+                &client,
+                &info.download_url,
+                info.expected_size,
+                &info.expected_sha256,
+                "全量更新包",
+                94,
+                &on_progress,
+            )
+            .await?;
+            on_progress(96, "正在严格校验 SHA-256 指纹与可执行文件版本水印...".to_string());
+            verify_bytes_strictly(
+                &full_bytes,
+                &info.expected_sha256,
+                info.expected_size,
+                &info.latest_version,
+            )
+            .context("安全校验未通过")?;
+            full_bytes
+        }
+    };
     on_progress(98, "校验通过，正在准备安全替换与无感重启...".to_string());
 
     let current_exe = std::env::current_exe().context("cannot determine current_exe path")?;
@@ -893,14 +1465,22 @@ pub fn apply_staged_binary_and_relaunch(
     drop(locked_staged);
     let _ = fs::remove_file(staged_path);
 
-    // On Apple Silicon (aarch64-apple-darwin), ad-hoc codesign the newly created executable inode
-    // right after SHA-256 verification so AMFI never SIGKILLs the relaunched binary.
+    // On macOS (especially Apple Silicon), preserve the CI ad-hoc signature bytes when already
+    // valid so subsequent updates keep an exact SHA-256 match for binary delta patches; only
+    // re-sign if `codesign --verify` reports an invalid signature.
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-"])
+        let already_valid = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict"])
             .arg(&current_exe)
-            .status();
+            .status()
+            .is_ok_and(|s| s.success());
+        if !already_valid {
+            let _ = Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&current_exe)
+                .status();
+        }
     }
 
     crate::service_tray::shutdown_system_tray();
@@ -914,4 +1494,53 @@ pub fn apply_staged_binary_and_relaunch(
         .with_context(|| format!("failed to relaunch {}", current_exe.display()))?;
 
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue, CONTENT_LENGTH, CONTENT_RANGE};
+
+    #[test]
+    fn test_parse_head_content_length_and_range_headers() {
+        let mut h = HeaderMap::new();
+        h.insert(CONTENT_LENGTH, HeaderValue::from_static("34630656"));
+        assert_eq!(parse_content_length_header(&h), Some(34_630_656));
+
+        let mut h_range = HeaderMap::new();
+        h_range.insert(
+            CONTENT_RANGE,
+            HeaderValue::from_static("bytes 0-0/34630656"),
+        );
+        assert_eq!(parse_content_range_total(&h_range), Some(34_630_656));
+
+        let mut h_star = HeaderMap::new();
+        h_star.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 0-0/*"));
+        assert_eq!(parse_content_range_total(&h_star), None);
+    }
+
+    #[test]
+    fn test_format_update_notes_badge() {
+        let delta = DeltaUpdatePlan {
+            from_version: "v0.2.133".into(),
+            from_sha256: [0x11; 32],
+            from_size: 34_600_000,
+            patch_asset: "aether-desktop.exe.from-v0.2.133.aetherpatch".into(),
+            patch_url: canonical_asset_url(
+                "v0.2.134",
+                "aether-desktop.exe.from-v0.2.133.aetherpatch",
+            ),
+            patch_size: 3_460_000,
+            patch_sha256: [0x22; 32],
+        };
+        let notes = format_update_notes_with_security_badge(
+            "修复若干问题".into(),
+            34_630_656,
+            true,
+            Some(&delta),
+        );
+        assert!(notes.contains("Ed25519 签名已验证"));
+        assert!(notes.contains("差分更新"));
+        assert!(notes.contains("修复若干问题"));
+    }
 }

@@ -1,0 +1,22 @@
+[package]
+name = "aether-delta"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+diff = ["dep:bidiff", "dep:brotli"]
+
+[dependencies]
+aether-crypto = { path = "../aether-crypto" }
+bipatch.workspace = true
+brotli-decompressor.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+bidiff = { workspace = true, optional = true }
+brotli = { workspace = true, optional = true }
+
+[dev-dependencies]
+bidiff.workspace = true
+brotli.workspace = true

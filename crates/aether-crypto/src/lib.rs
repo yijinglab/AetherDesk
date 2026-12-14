@@ -14,6 +14,17 @@ use std::{
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+pub mod release;
+pub use release::{
+    generate_release_signing_key, is_safe_release_asset_name, official_release_verify_keys,
+    parse_release_signing_key_hex, sign_release_manifest_bytes, verify_official_release_manifest,
+    verify_release_manifest_bytes, ReleaseAssetEntry, ReleaseDeltaEntry, ReleaseManifest,
+    ReleaseSignatureEnvelope, ReleaseVerifyKey, DELTA_FORMAT_AEPATCH1_BIDIFF_BROTLI,
+    OFFICIAL_RELEASE_REPO, OFFICIAL_RELEASE_VERIFY_KEYS, RELEASE_DEFAULT_KEY_ID,
+    RELEASE_MANIFEST_DOMAIN_V1, RELEASE_MANIFEST_FILENAME, RELEASE_MANIFEST_SCHEMA_V1,
+    RELEASE_MANIFEST_SIG_FILENAME,
+};
+
 #[derive(Debug, Error)]
 pub enum CryptoError {
     #[error("PAKE negotiation failed or malformed peer message")]
@@ -26,6 +37,8 @@ pub enum CryptoError {
     StorageIo(#[from] std::io::Error),
     #[error("key unseal failed: {0}")]
     UnsealFailed(String),
+    #[error("release signature verification failed: {0}")]
+    ReleaseVerificationFailed(String),
 }
 
 /// Persistent Ed25519 device identity protected at rest via Windows DPAPI on Windows hosts.

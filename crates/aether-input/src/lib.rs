@@ -14,7 +14,11 @@ mod linux_input;
 pub use win_clip_helper::run_windows_clipboard_helper_stdio;
 
 #[cfg(target_os = "macos")]
-pub use mac_input::{is_macos_accessibility_trusted, is_macos_screen_recording_trusted};
+pub use mac_input::{
+    is_macos_accessibility_trusted, is_macos_screen_recording_trusted,
+    macos_input_permission_state, open_macos_accessibility_settings,
+    open_macos_screen_recording_settings,
+};
 
 #[cfg(not(target_os = "macos"))]
 pub fn is_macos_accessibility_trusted(_prompt: bool) -> bool {
@@ -25,6 +29,17 @@ pub fn is_macos_accessibility_trusted(_prompt: bool) -> bool {
 pub fn is_macos_screen_recording_trusted(_prompt: bool) -> bool {
     true
 }
+
+#[cfg(not(target_os = "macos"))]
+pub fn macos_input_permission_state() -> (bool, bool) {
+    (true, true)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn open_macos_accessibility_settings() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn open_macos_screen_recording_settings() {}
 
 #[cfg(target_os = "linux")]
 pub use linux_input::check_linux_input_readiness;

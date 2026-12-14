@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 aether-proto = { path = "../../crates/aether-proto" }
 aether-crypto = { path = "../../crates/aether-crypto" }
+aether-delta = { path = "../../crates/aether-delta" }
 aether-signal = { path = "../../crates/aether-signal" }
 aether-net = { path = "../../crates/aether-net" }
 aether-media = { path = "../../crates/aether-media" }

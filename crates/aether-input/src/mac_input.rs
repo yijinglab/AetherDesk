@@ -21,6 +21,11 @@ type CFStringRef = *const c_void;
 type CFDictionaryRef = *const c_void;
 type CFMutableDictionaryRef = *mut c_void;
 type CGEventRef = *mut c_void;
+type CGEventSourceRef = *mut c_void;
+type CGEventSourceStateID = i32;
+
+const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: CGEventSourceStateID = 0;
+const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: CGEventSourceStateID = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -54,13 +59,18 @@ const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
 const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
 const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
 
 const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
 const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
 const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
 const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
+const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
+const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
 
+const K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT: u64 = 0x0001_0000;
 const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
 const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
 const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
@@ -86,6 +96,8 @@ extern "C" {
 extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
+    fn CGPreflightPostEventAccess() -> bool;
+    fn CGRequestPostEventAccess() -> bool;
     fn CGMainDisplayID() -> CGDirectDisplayID;
     fn CGGetActiveDisplayList(
         max_displays: u32,
@@ -94,6 +106,9 @@ extern "C" {
     ) -> CGError;
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> CGError;
+    fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> CGError;
+    fn CGEventSourceCreate(state_id: CGEventSourceStateID) -> CGEventSourceRef;
+    fn CGEventSourceSetLocalEventsSuppressionInterval(source: CGEventSourceRef, seconds: f64);
     fn CGEventCreate(source: *const c_void) -> CGEventRef;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventCreateMouseEvent(
@@ -115,6 +130,7 @@ extern "C" {
         wheel2: i32,
         wheel3: i32,
     ) -> CGEventRef;
+    fn CGEventSetType(event: CGEventRef, event_type: u32);
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: CGEventRef);
@@ -139,24 +155,53 @@ pub fn is_macos_screen_recording_trusted(prompt: bool) -> bool {
     }
 }
 
+/// Returns `(ax_trusted, post_event_trusted)` from macOS TCC:
+/// - `ax_trusted`: `AXIsProcessTrusted()` (`kTCCServiceAccessibility`)
+/// - `post_event_trusted`: `CGPreflightPostEventAccess()` (`kTCCServicePostEvent`, the exact
+///   WindowServer gate enforced on `CGEventPost(kCGHIDEventTap, ...)` since macOS 10.15).
+pub fn macos_input_permission_state() -> (bool, bool) {
+    unsafe { (AXIsProcessTrusted(), CGPreflightPostEventAccess()) }
+}
+
+pub fn open_macos_accessibility_settings() {
+    let _ = Command::new("/usr/bin/open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        .spawn();
+}
+
+pub fn open_macos_screen_recording_settings() {
+    let _ = Command::new("/usr/bin/open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        .spawn();
+}
+
 pub fn is_macos_accessibility_trusted(prompt: bool) -> bool {
     unsafe {
+        let (ax_ok, post_ok) = macos_input_permission_state();
+        if ax_ok && post_ok {
+            return true;
+        }
         if !prompt {
-            return AXIsProcessTrusted();
+            return false;
         }
-        let dict = CFDictionaryCreateMutable(
-            kCFAllocatorDefault,
-            0,
-            &kCFTypeDictionaryKeyCallBacks,
-            &kCFTypeDictionaryValueCallBacks,
-        );
-        if dict.is_null() {
-            return AXIsProcessTrusted();
+        if !post_ok {
+            let _ = CGRequestPostEventAccess();
         }
-        CFDictionarySetValue(dict, kAXTrustedCheckOptionPrompt, kCFBooleanTrue);
-        let trusted = AXIsProcessTrustedWithOptions(dict as CFDictionaryRef);
-        CFRelease(dict as CFTypeRef);
-        trusted
+        if !ax_ok {
+            let dict = CFDictionaryCreateMutable(
+                kCFAllocatorDefault,
+                0,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            );
+            if !dict.is_null() {
+                CFDictionarySetValue(dict, kAXTrustedCheckOptionPrompt, kCFBooleanTrue);
+                let _ = AXIsProcessTrustedWithOptions(dict as CFDictionaryRef);
+                CFRelease(dict as CFTypeRef);
+            }
+        }
+        let (ax_after, post_after) = macos_input_permission_state();
+        ax_after && post_after
     }
 }
 
@@ -169,6 +214,9 @@ pub fn warp_cursor_center_macos(rect: (i32, i32, i32, i32)) {
         };
         unsafe {
             let _ = CGWarpMouseCursorPosition(pt);
+            // Re-associate mouse movement with cursor immediately so macOS does not impose its
+            // default 250ms post-warp local-event suppression freeze.
+            let _ = CGAssociateMouseAndMouseCursorPosition(1);
         }
     }
 }
@@ -226,14 +274,15 @@ pub fn deliver_dropped_files_macos(
         std::thread::sleep(Duration::from_millis(45));
     }
     // Synthesize Cmd+V (kVK_ANSI_V = 0x09)
+    let src = tmp.event_source.as_ptr();
     unsafe {
-        let down = CGEventCreateKeyboardEvent(ptr::null(), 0x09, true);
+        let down = CGEventCreateKeyboardEvent(src, 0x09, true);
         if !down.is_null() {
             CGEventSetFlags(down, K_CG_EVENT_FLAG_MASK_COMMAND);
             CGEventPost(K_CG_HID_EVENT_TAP, down);
             CFRelease(down as CFTypeRef);
         }
-        let up = CGEventCreateKeyboardEvent(ptr::null(), 0x09, false);
+        let up = CGEventCreateKeyboardEvent(src, 0x09, false);
         if !up.is_null() {
             CGEventSetFlags(up, K_CG_EVENT_FLAG_MASK_COMMAND);
             CGEventPost(K_CG_HID_EVENT_TAP, up);
@@ -243,23 +292,124 @@ pub fn deliver_dropped_files_macos(
     "macOS 目标窗口".to_string()
 }
 
+struct EventSourceHandle(CGEventSourceRef);
+
+// CoreGraphics `CGEventSourceRef` is an immutable CF object once configured and safe to move
+// between threads when uniquely owned by `MacInjector`.
+unsafe impl Send for EventSourceHandle {}
+
+impl EventSourceHandle {
+    fn create() -> Self {
+        unsafe {
+            let mut src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE);
+            if src.is_null() {
+                src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE);
+            }
+            if !src.is_null() {
+                CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
+            }
+            Self(src)
+        }
+    }
+
+    fn as_ptr(&self) -> *const c_void {
+        self.0 as *const c_void
+    }
+}
+
+impl Drop for EventSourceHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CFRelease(self.0 as CFTypeRef);
+            }
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
 pub struct MacInjector {
+    event_source: EventSourceHandle,
     mod_flags: u64,
+    last_cursor_pos: Option<CGPoint>,
     last_click_at: Option<Instant>,
     last_click_pos: CGPoint,
     last_click_btn: Option<MouseButtonKind>,
     click_count: i64,
+    prompted_permission: bool,
+    last_perm_check: Option<Instant>,
+    cached_post_trusted: bool,
 }
 
 impl MacInjector {
     pub fn new() -> Self {
+        let (ax_ok, post_ok) = macos_input_permission_state();
+        tracing::info!(
+            "macOS InputInjector initialized: ax_trusted={ax_ok}, post_event_trusted={post_ok}"
+        );
+        unsafe {
+            let _ = CGAssociateMouseAndMouseCursorPosition(1);
+        }
         Self {
+            event_source: EventSourceHandle::create(),
             mod_flags: 0,
+            last_cursor_pos: None,
             last_click_at: None,
             last_click_pos: CGPoint::default(),
             last_click_btn: None,
             click_count: 1,
+            prompted_permission: false,
+            last_perm_check: Some(Instant::now()),
+            cached_post_trusted: ax_ok && post_ok,
         }
+    }
+
+    /// Re-checks `AXIsProcessTrusted()` + `CGPreflightPostEventAccess()` periodically so granting
+    /// Accessibility live in macOS System Settings takes effect without requiring a reconnect.
+    /// Returns an actionable diagnostic error when TCC has not granted control permission, while
+    /// callers still attempt `CGEventPost` so a stale macOS preflight cache never blocks live input.
+    fn check_post_event_permission(&mut self) -> anyhow::Result<()> {
+        let should_recheck = match self.last_perm_check {
+            None => true,
+            Some(ts) => {
+                let interval = if self.cached_post_trusted {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_millis(1200)
+                };
+                ts.elapsed() >= interval
+            }
+        };
+        if should_recheck {
+            let was_trusted = self.cached_post_trusted;
+            let (ax_ok, post_ok) = macos_input_permission_state();
+            let now_trusted = ax_ok && post_ok;
+            self.cached_post_trusted = now_trusted;
+            self.last_perm_check = Some(Instant::now());
+            if !was_trusted && now_trusted {
+                // Re-create the CGEventSource after TCC grant takes effect live.
+                self.event_source = EventSourceHandle::create();
+                tracing::info!(
+                    "macOS PostEvent/Accessibility permission granted live (ax={ax_ok}, post={post_ok})"
+                );
+            }
+        }
+        if self.cached_post_trusted {
+            return Ok(());
+        }
+        if !self.prompted_permission {
+            self.prompted_permission = true;
+            let _ = is_macos_accessibility_trusted(true);
+        }
+        let (ax_ok, post_ok) = macos_input_permission_state();
+        self.cached_post_trusted = ax_ok && post_ok;
+        if self.cached_post_trusted {
+            self.event_source = EventSourceHandle::create();
+            return Ok(());
+        }
+        anyhow::bail!(
+            "macOS 被控端缺少「辅助功能/输入控制」权限（AX={ax_ok}, PostEvent={post_ok}）：请在 Mac「系统设置 → 安全性与隐私 → 辅助功能」中勾选 AetherDesk；若升级后列表里已显示勾选，请先选中 AetherDesk 点「-」移除再重新添加勾选（或重启应用）"
+        )
     }
 
     fn resolve_point(
@@ -308,9 +458,16 @@ impl MacInjector {
         event: &InputEvent,
         held_buttons: &[MouseButtonKind],
     ) -> anyhow::Result<()> {
+        let perm_res = self.check_post_event_permission();
+        let source = self.event_source.as_ptr();
         match *event {
             InputEvent::MouseMove { norm_x, norm_y } => {
                 let pt = Self::resolve_point(monitor_index, monitor_rect, norm_x, norm_y);
+                let (dx, dy) = self
+                    .last_cursor_pos
+                    .map(|prev| ((pt.x - prev.x).round() as i64, (pt.y - prev.y).round() as i64))
+                    .unwrap_or((0, 0));
+                self.last_cursor_pos = Some(pt);
                 let (ev_type, btn) = if held_buttons.contains(&MouseButtonKind::Left) {
                     (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
                 } else if held_buttons.contains(&MouseButtonKind::Right) {
@@ -321,8 +478,10 @@ impl MacInjector {
                     (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
                 };
                 unsafe {
-                    let ev = CGEventCreateMouseEvent(ptr::null(), ev_type, pt, btn);
+                    let ev = CGEventCreateMouseEvent(source, ev_type, pt, btn);
                     if !ev.is_null() {
+                        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx);
+                        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy);
                         if self.mod_flags != 0 {
                             CGEventSetFlags(ev, self.mod_flags);
                         }
@@ -332,7 +491,7 @@ impl MacInjector {
                 }
             }
             InputEvent::MouseMoveRelative { dx, dy } => unsafe {
-                let cur_ev = CGEventCreate(ptr::null());
+                let cur_ev = CGEventCreate(source);
                 if !cur_ev.is_null() {
                     let cur = CGEventGetLocation(cur_ev);
                     CFRelease(cur_ev as CFTypeRef);
@@ -340,18 +499,16 @@ impl MacInjector {
                         x: cur.x + f64::from(dx),
                         y: cur.y + f64::from(dy),
                     };
+                    self.last_cursor_pos = Some(next);
                     let ev_type = if held_buttons.contains(&MouseButtonKind::Left) {
                         K_CG_EVENT_LEFT_MOUSE_DRAGGED
                     } else {
                         K_CG_EVENT_MOUSE_MOVED
                     };
-                    let ev = CGEventCreateMouseEvent(
-                        ptr::null(),
-                        ev_type,
-                        next,
-                        K_CG_MOUSE_BUTTON_LEFT,
-                    );
+                    let ev = CGEventCreateMouseEvent(source, ev_type, next, K_CG_MOUSE_BUTTON_LEFT);
                     if !ev.is_null() {
+                        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, i64::from(dx));
+                        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, i64::from(dy));
                         CGEventPost(K_CG_HID_EVENT_TAP, ev);
                         CFRelease(ev as CFTypeRef);
                     }
@@ -364,6 +521,7 @@ impl MacInjector {
                 norm_y,
             } => {
                 let pt = Self::resolve_point(monitor_index, monitor_rect, norm_x, norm_y);
+                self.last_cursor_pos = Some(pt);
                 let (ev_type, cg_btn) = match (button, pressed) {
                     (MouseButtonKind::Left, true) => {
                         (K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_LEFT)
@@ -407,12 +565,17 @@ impl MacInjector {
                     self.last_click_btn = Some(button);
                 }
                 unsafe {
-                    let ev = CGEventCreateMouseEvent(ptr::null(), ev_type, pt, cg_btn);
+                    let ev = CGEventCreateMouseEvent(source, ev_type, pt, cg_btn);
                     if !ev.is_null() {
                         CGEventSetIntegerValueField(
                             ev,
                             K_CG_MOUSE_EVENT_CLICK_STATE,
                             self.click_count,
+                        );
+                        CGEventSetIntegerValueField(
+                            ev,
+                            K_CG_MOUSE_EVENT_BUTTON_NUMBER,
+                            i64::from(cg_btn),
                         );
                         if self.mod_flags != 0 {
                             CGEventSetFlags(ev, self.mod_flags);
@@ -438,7 +601,7 @@ impl MacInjector {
                 };
                 unsafe {
                     let ev = CGEventCreateScrollWheelEvent2(
-                        ptr::null(),
+                        source,
                         K_CG_SCROLL_EVENT_UNIT_PIXEL,
                         2,
                         dy,
@@ -470,10 +633,16 @@ impl MacInjector {
                         } else {
                             self.mod_flags &= !flag_bit;
                         }
+                    } else if vk == 0x39 && pressed {
+                        self.mod_flags ^= K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT;
                     }
+                    let is_modifier = flag_bit != 0 || vk == 0x39;
                     unsafe {
-                        let ev = CGEventCreateKeyboardEvent(ptr::null(), vk, pressed);
+                        let ev = CGEventCreateKeyboardEvent(source, vk, pressed);
                         if !ev.is_null() {
+                            if is_modifier {
+                                CGEventSetType(ev, K_CG_EVENT_FLAGS_CHANGED);
+                            }
                             CGEventSetFlags(ev, self.mod_flags);
                             CGEventPost(K_CG_HID_EVENT_TAP, ev);
                             CFRelease(ev as CFTypeRef);
@@ -482,7 +651,7 @@ impl MacInjector {
                 }
             }
         }
-        Ok(())
+        perm_res
     }
 }
 

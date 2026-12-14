@@ -59,12 +59,13 @@ jobs:
       - name: Enforce MIT license purity gate
         run: cargo deny check licenses
 
-      - name: Run headless core unit tests (Proto, Crypto, Signal, Media FEC, Codec, Net, Audio, Relay)
+      - name: Run headless core unit tests (Proto, Crypto, Delta, Signal, Media FEC, Codec, Net, Audio, Relay)
         run: |
           set -o pipefail
           if ! cargo test \
             -p aether-proto \
             -p aether-crypto \
+            -p aether-delta \
             -p aether-signal \
             -p aether-media \
             -p aether-codec \
@@ -92,11 +93,22 @@ jobs:
             exit 1
           fi
 
-      - name: Build static Linux x64 signal & relay servers (musl)
+      - name: Build static Linux x64 signal & relay servers and release signer tool (musl)
         run: |
           RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --profile release-relay --target x86_64-unknown-linux-musl -p aether-signal --bin aether-signal -p aether-relay --bin aether-relay
           cp target/x86_64-unknown-linux-musl/release-relay/aether-signal target/aether-signal-linux-x64
           cp target/x86_64-unknown-linux-musl/release-relay/aether-relay target/aether-relay-linux-x64
+          cargo build --release --target x86_64-unknown-linux-musl -p aether-release --bin aether-release
+          cp target/x86_64-unknown-linux-musl/release/aether-release target/aether-release-linux-x64
+          chmod 755 target/aether-release-linux-x64
+
+      - name: Upload CI-only Release Signing & Delta Tool
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-release-tool
+          retention-days: 7
+          if-no-files-found: error
+          path: target/aether-release-linux-x64
 
       - name: Upload Windows & Linux Server Release Artifacts
         uses: actions/upload-artifact@v4
@@ -195,6 +207,7 @@ jobs:
           if ! cargo test \
             -p aether-proto \
             -p aether-crypto \
+            -p aether-delta \
             -p aether-codec \
             -p aether-audio \
             -p aether-capture \
@@ -323,6 +336,7 @@ jobs:
           if ! cargo test \
             -p aether-proto \
             -p aether-crypto \
+            -p aether-delta \
             -p aether-codec \
             -p aether-audio \
             -p aether-input 2>&1 | tee test_macos.log; then
@@ -475,12 +489,97 @@ jobs:
         with:
           path: downloaded-artifacts
 
-      - name: Flatten release assets and generate unified SHA256SUMS.txt
+      - name: Flatten release assets, generate previous-version delta patches, and sign Ed25519 manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AETHER_RELEASE_SIGNING_KEY: ${{ secrets.AETHER_RELEASE_SIGNING_KEY }}
         run: |
-          mkdir -p release-out
+          set -euo pipefail
+          mkdir -p release-out tool-bin
+
+          # Keep the CI-only release tool strictly out of public GitHub Release assets.
+          mv downloaded-artifacts/aether-release-tool/aether-release-linux-x64 tool-bin/aether-release
+          rm -rf downloaded-artifacts/aether-release-tool
+          chmod 755 tool-bin/aether-release
+
           find downloaded-artifacts -type f -exec cp {} release-out/ \;
-          (cd release-out && LC_ALL=C sha256sum * | sort -k2) > SHA256SUMS.txt
-          mv SHA256SUMS.txt release-out/SHA256SUMS.txt
+
+          RELEASE_VERSION="${GITHUB_REF_NAME}"
+          PREV_TAG=""
+
+          # On formal semver tags (`vX.Y.Z`), fetch ONLY the immediately previous formal release's
+          # 4 desktop binaries so `aether-release` can build verified `.aetherpatch` binary deltas.
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]] && [ -n "${AETHER_RELEASE_SIGNING_KEY:-}" ]; then
+            PREV_TAG="$(
+              gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" | python3 -c '
+          import json, re, sys
+          cur_tag = sys.argv[1]
+          m_cur = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", cur_tag)
+          if not m_cur:
+              sys.exit(0)
+          cur_ver = tuple(int(x) for x in m_cur.groups())
+          candidates = []
+          for rel in json.load(sys.stdin):
+              if rel.get("draft") or rel.get("prerelease"):
+                  continue
+              tag = (rel.get("tag_name") or "").strip()
+              m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", tag)
+              if not m:
+                  continue
+              ver = tuple(int(x) for x in m.groups())
+              if ver < cur_ver:
+                  candidates.append((ver, tag))
+          if candidates:
+              candidates.sort()
+              print(candidates[-1][1])
+          ' "${RELEASE_VERSION}"
+            )"
+
+            if [ -n "${PREV_TAG}" ]; then
+              echo "Immediately previous formal release detected: ${PREV_TAG}"
+              mkdir -p prev-release
+              for asset in \
+                aether-desktop.exe \
+                aether-desktop-macos-arm64 \
+                aether-desktop-macos-x64 \
+                aether-desktop-linux-x64; do
+                gh release download "${PREV_TAG}" \
+                  --repo "${GITHUB_REPOSITORY}" \
+                  --dir prev-release \
+                  --pattern "${asset}" || echo "Note: ${asset} not found in ${PREV_TAG}; skipping delta for this target."
+              done
+              ls -lh prev-release/ || true
+            else
+              echo "No earlier formal semver release found; skipping delta patch generation."
+            fi
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "::warning title=ReleaseSigningSkipped::AETHER_RELEASE_SIGNING_KEY secret is not configured; publishing SHA256SUMS.txt only without Ed25519 signature or delta patches."
+          fi
+
+          PREV_ARGS=()
+          if [ -n "${PREV_TAG}" ] && [ -d prev-release ]; then
+            PREV_ARGS=(--prev-version "${PREV_TAG}" --prev-dir prev-release)
+          fi
+
+          tool-bin/aether-release package-release \
+            --release-dir release-out \
+            --version "${RELEASE_VERSION}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --key-id "v1-2026" \
+            "${PREV_ARGS[@]}" \
+            --delta-asset aether-desktop.exe \
+            --delta-asset aether-desktop-macos-arm64 \
+            --delta-asset aether-desktop-macos-x64 \
+            --delta-asset aether-desktop-linux-x64
+
+          if [ -f release-out/release-manifest.json ] && [ -f release-out/release-manifest.json.sig ]; then
+            tool-bin/aether-release verify-manifest \
+              --manifest release-out/release-manifest.json \
+              --sig release-out/release-manifest.json.sig \
+              --version "${RELEASE_VERSION}" \
+              --repo "${GITHUB_REPOSITORY}"
+          fi
+
           ls -lh release-out/
           cat release-out/SHA256SUMS.txt
 

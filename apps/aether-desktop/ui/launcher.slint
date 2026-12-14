@@ -426,7 +426,7 @@ export component MainWindow inherits Window {
     property <color> emerald-soft: root.dark-mode ? #064e3b : #ecfdf5;
 
     // Application data properties (100% compatible with main.rs)
-    in property <string> app-version: "v0.2.133";
+    in property <string> app-version: "v0.2.134";
     in property <string> local-short-code: "--- --- ---";
     in property <string> local-endpoint-id: "";
     in property <string> local-passcode: "------";
@@ -436,6 +436,8 @@ export component MainWindow inherits Window {
     in-out property <bool> confirm-disconnect-open: false;
     in-out property <bool> pending-quit-after-disconnect: false;
     in property <bool> is-elevated: false;
+    in property <string> elevate-btn-text: "管理员提权";
+    in property <string> elevated-badge-text: "管理员模式";
     in property <bool> service-installed: false;
     in property <string> service-badge-text: "";
     in property <string> service-desc-text: "安装 Windows 服务后可在锁屏界面与 UAC 弹窗下保持完整键鼠控制。";
@@ -707,7 +709,7 @@ export component MainWindow inherits Window {
                         alignment: end;
 
                         if !root.is-elevated : GhostButton {
-                            text: "管理员提权";
+                            text: root.elevate-btn-text;
                             dark-mode: root.dark-mode;
                             height: 30px;
                             y: (parent.height - self.height) / 2;
@@ -734,7 +736,7 @@ export component MainWindow inherits Window {
                                     y: (parent.height - self.height) / 2;
                                 }
                                 Text {
-                                    text: "管理员模式";
+                                    text: root.elevated-badge-text;
                                     font-size: 11.5px;
                                     font-weight: 600;
                                     color: root.emerald;

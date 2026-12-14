@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/aether-proto",
     "crates/aether-crypto",
+    "crates/aether-delta",
     "crates/aether-media",
     "crates/aether-signal",
     "crates/aether-ebpf-common",
@@ -17,11 +18,12 @@ members = [
     "crates/aether-viewer",
     "apps/aether-desktop",
     "apps/aether-cli",
+    "apps/aether-release",
 ]
 exclude = ["crates/aether-ebpf"]
 
 [workspace.package]
-version = "0.2.133"
+version = "0.2.134"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/yijinglab/AetherDesk"
@@ -53,6 +55,12 @@ blake3 = "1.5"
 rand = "0.8"
 zeroize = { version = "1.8", features = ["derive"] }
 hex = "0.4"
+
+# Pure-Rust binary differential updates (MIT / Apache-2.0 / BSD-3-Clause)
+bidiff = "1.0"
+bipatch = "1.0"
+brotli = "9.1"
+brotli-decompressor = "6.4"
 
 # P2P QUIC transport
 iroh = "1.5"
