@@ -355,10 +355,51 @@ pub fn ensure_resolution_pool_in_file(path: &Path, extra: VddResolution) -> Resu
     Ok(changed)
 }
 
-/// Generates a minimal, upstream-compatible `vdd_settings.xml` when none exists yet.
+/// Generates a complete `MttVDD v26.12.3`-compatible `vdd_settings.xml` with `initial` placed
+/// FIRST as the #1 preferred resolution and `<preferred_mode>` fallback (so Windows never defaults
+/// a fresh virtual display to 640x480 / 800x600 safe mode) and `<D3D12SwapChain>false</D3D12SwapChain>`.
 pub fn default_vdd_settings_xml(count: u32, gpu_name: &str, initial: VddResolution) -> String {
     let escaped_gpu = escape_xml_text(gpu_name);
-    let mut xml = format!(
+    let mut global_rates: Vec<u32> = vec![60, 90, 120, 144, 165, 240];
+    if initial.refresh_hz >= VddResolution::MIN_HZ && !global_rates.contains(&initial.refresh_hz) {
+        global_rates.push(initial.refresh_hz);
+        global_rates.sort_unstable();
+    }
+    let global_rates_xml: String = global_rates
+        .iter()
+        .map(|hz| format!("        <g_refresh_rate>{hz}</g_refresh_rate>\n"))
+        .collect();
+
+    let mut ordered_modes: Vec<VddResolution> = Vec::with_capacity(14);
+    ordered_modes.push(initial);
+    for &(w, h) in &[
+        (3840, 2160),
+        (2560, 1440),
+        (1920, 1080),
+        (2560, 1600),
+        (1920, 1200),
+        (3440, 1440),
+        (2880, 1800),
+        (2736, 1824),
+        (1600, 900),
+        (1366, 768),
+        (1280, 720),
+    ] {
+        if !ordered_modes.iter().any(|m| m.width == w && m.height == h) {
+            ordered_modes.push(VddResolution::clamped(w, h, 60));
+        }
+    }
+    let resolutions_xml: String = ordered_modes
+        .iter()
+        .map(|m| {
+            format!(
+                "        <resolution>\n            <width>{}</width>\n            <height>{}</height>\n            <refresh_rate>{}</refresh_rate>\n        </resolution>\n",
+                m.width, m.height, m.refresh_hz
+            )
+        })
+        .collect();
+
+    format!(
         r#"<?xml version='1.0' encoding='utf-8'?>
 <vdd_settings>
     <monitors>
@@ -368,67 +409,9 @@ pub fn default_vdd_settings_xml(count: u32, gpu_name: &str, initial: VddResoluti
         <friendlyname>{escaped_gpu}</friendlyname>
     </gpu>
     <global>
-        <g_refresh_rate>60</g_refresh_rate>
-        <g_refresh_rate>90</g_refresh_rate>
-        <g_refresh_rate>120</g_refresh_rate>
-    </global>
+{global_rates_xml}    </global>
     <resolutions>
-        <resolution>
-            <width>1920</width>
-            <height>1080</height>
-            <refresh_rate>60</refresh_rate>
-        </resolution>
-        <resolution>
-            <width>2560</width>
-            <height>1440</height>
-            <refresh_rate>60</refresh_rate>
-        </resolution>
-        <resolution>
-            <width>3840</width>
-            <height>2160</height>
-            <refresh_rate>60</refresh_rate>
-        </resolution>
-        <resolution>
-            <width>1600</width>
-            <height>900</height>
-            <refresh_rate>60</refresh_rate>
-        </resolution>
-        <resolution>
-            <width>1366</width>
-            <height>768</height>
-            <refresh_rate>60</refresh_rate>
-        </resolution>
-        <resolution>
-            <width>1280</width>
-            <height>720</height>
-            <refresh_rate>60</refresh_rate>
-        </resolution>
-        <resolution>
-            <width>1920</width>
-            <height>1200</height>
-            <refresh_rate>60</refresh_rate>
-        </resolution>
-        <resolution>
-            <width>2560</width>
-            <height>1600</height>
-            <refresh_rate>60</refresh_rate>
-        </resolution>
-        <resolution>
-            <width>2880</width>
-            <height>1800</height>
-            <refresh_rate>60</refresh_rate>
-        </resolution>
-        <resolution>
-            <width>3440</width>
-            <height>1440</height>
-            <refresh_rate>60</refresh_rate>
-        </resolution>
-    </resolutions>
-    <iddcx>
-        <D3D12SwapChain>false</D3D12SwapChain>
-        <VirtualI2c>false</VirtualI2c>
-        <StaticDesktopReencodeFrameCount>0</StaticDesktopReencodeFrameCount>
-    </iddcx>
+{resolutions_xml}    </resolutions>
     <logging>
         <SendLogsThroughPipe>true</SendLogsThroughPipe>
         <logging>false</logging>
@@ -446,13 +429,204 @@ pub fn default_vdd_settings_xml(count: u32, gpu_name: &str, initial: VddResoluti
         <AlphaCursorSupport>true</AlphaCursorSupport>
         <XorCursorSupportLevel>2</XorCursorSupportLevel>
     </cursor>
+    <edid>
+        <CustomEdid>false</CustomEdid>
+        <CustomDisplayId>false</CustomDisplayId>
+        <PreventSpoof>false</PreventSpoof>
+        <EdidCeaOverride>false</EdidCeaOverride>
+    </edid>
+    <iddcx>
+        <D3D12SwapChain>false</D3D12SwapChain>
+        <VirtualI2c>false</VirtualI2c>
+        <StaticDesktopReencodeFrameCount>0</StaticDesktopReencodeFrameCount>
+    </iddcx>
+    <edid_integration>
+        <enabled>false</enabled>
+        <auto_configure_from_edid>false</auto_configure_from_edid>
+        <edid_profile_path>EDID/monitor_profile.xml</edid_profile_path>
+        <override_manual_settings>false</override_manual_settings>
+        <fallback_on_error>true</fallback_on_error>
+    </edid_integration>
+    <auto_resolutions>
+        <enabled>false</enabled>
+        <source_priority>manual</source_priority>
+        <edid_mode_filtering>
+            <min_refresh_rate>24</min_refresh_rate>
+            <max_refresh_rate>240</max_refresh_rate>
+            <exclude_fractional_rates>false</exclude_fractional_rates>
+            <min_resolution_width>640</min_resolution_width>
+            <min_resolution_height>480</min_resolution_height>
+            <max_resolution_width>7680</max_resolution_width>
+            <max_resolution_height>4320</max_resolution_height>
+        </edid_mode_filtering>
+        <preferred_mode>
+            <use_edid_preferred>false</use_edid_preferred>
+            <fallback_width>{pref_w}</fallback_width>
+            <fallback_height>{pref_h}</fallback_height>
+            <fallback_refresh>{pref_hz}</fallback_refresh>
+        </preferred_mode>
+    </auto_resolutions>
+    <color_advanced>
+        <bit_depth_management>
+            <auto_select_from_color_space>false</auto_select_from_color_space>
+            <force_bit_depth>8</force_bit_depth>
+            <fp16_surface_support>true</fp16_surface_support>
+        </bit_depth_management>
+        <color_format_extended>
+            <sdr_white_level>80.0</sdr_white_level>
+        </color_format_extended>
+    </color_advanced>
 </vdd_settings>
-"#
-    );
-    if let Ok((updated, true)) = ensure_resolution(&xml, initial) {
-        xml = updated;
+"#,
+        pref_w = initial.width,
+        pref_h = initial.height,
+        pref_hz = initial.refresh_hz,
+    )
+}
+
+/// Ensures `preferred` is listed FIRST inside `<resolutions>`, ensures its refresh rate is in
+/// `<global>`, updates `<preferred_mode>` fallback fields if present, and keeps
+/// `<D3D12SwapChain>false</D3D12SwapChain>`.
+pub fn ensure_preferred_mode_first(
+    xml: &str,
+    preferred: VddResolution,
+) -> Result<(String, bool), VddError> {
+    let mut out = xml.to_string();
+    let mut changed = false;
+
+    // 1. Ensure preferred refresh rate + high refresh rates exist in <global>.
+    if let Some(glob_start) = out.find("<global>") {
+        if let Some(glob_end_rel) = out[glob_start..].find("</global>") {
+            let existing_rates = parse_global_refresh_rates(&out);
+            let mut missing = Vec::new();
+            for hz in [60u32, 90, 120, 144, 165, 240, preferred.refresh_hz] {
+                if hz >= VddResolution::MIN_HZ
+                    && !existing_rates.contains(&hz)
+                    && !missing.contains(&hz)
+                {
+                    missing.push(hz);
+                }
+            }
+            if !missing.is_empty() {
+                let insert_pos = glob_start + glob_end_rel;
+                let extra: String = missing
+                    .iter()
+                    .map(|hz| format!("        <g_refresh_rate>{hz}</g_refresh_rate>\n    "))
+                    .collect();
+                let mut next = String::with_capacity(out.len() + extra.len());
+                next.push_str(&out[..insert_pos]);
+                next.push_str(&extra);
+                next.push_str(&out[insert_pos..]);
+                out = next;
+                changed = true;
+            }
+        }
     }
-    xml
+
+    // 2. Check whether the very first <resolution> block already matches `preferred`.
+    let res_open = out
+        .find("<resolutions>")
+        .ok_or_else(|| VddError::XmlFormat("missing <resolutions> section".into()))?;
+    let res_body_start = res_open + "<resolutions>".len();
+    let res_close = out[res_body_start..]
+        .find("</resolutions>")
+        .map(|off| res_body_start + off)
+        .ok_or_else(|| VddError::XmlFormat("missing </resolutions> section".into()))?;
+    let body = &out[res_body_start..res_close];
+    let first_matches = body
+        .find("<resolution>")
+        .and_then(|s| {
+            let rest = &body[s + "<resolution>".len()..];
+            let e = rest.find("</resolution>")?;
+            let item = &rest[..e];
+            Some(
+                extract_tag_u32(item, "width") == Some(preferred.width)
+                    && extract_tag_u32(item, "height") == Some(preferred.height)
+                    && extract_tag_u32(item, "refresh_rate") == Some(preferred.refresh_hz),
+            )
+        })
+        .unwrap_or(false);
+
+    if !first_matches {
+        // Remove any existing duplicate of (preferred.width, preferred.height) before prepending.
+        let mut kept = String::with_capacity(body.len());
+        let mut cursor = body;
+        while let Some(s) = cursor.find("<resolution>") {
+            let after_open = &cursor[s + "<resolution>".len()..];
+            let Some(e) = after_open.find("</resolution>") else {
+                kept.push_str(cursor);
+                cursor = "";
+                break;
+            };
+            let item = &after_open[..e];
+            let is_dup = extract_tag_u32(item, "width") == Some(preferred.width)
+                && extract_tag_u32(item, "height") == Some(preferred.height);
+            let block_end = s + "<resolution>".len() + e + "</resolution>".len();
+            if is_dup {
+                let prefix = &cursor[..s];
+                if let Some(nl) = prefix.rfind('\n') {
+                    kept.push_str(&prefix[..nl]);
+                }
+            } else {
+                kept.push_str(&cursor[..block_end]);
+            }
+            cursor = &cursor[block_end..];
+        }
+        kept.push_str(cursor);
+
+        let entry = format!(
+            "\n        <resolution>\n            <width>{}</width>\n            <height>{}</height>\n            <refresh_rate>{}</refresh_rate>\n        </resolution>",
+            preferred.width, preferred.height, preferred.refresh_hz
+        );
+        let mut next = String::with_capacity(out.len() + entry.len());
+        next.push_str(&out[..res_body_start]);
+        next.push_str(&entry);
+        next.push_str(&kept);
+        next.push_str(&out[res_close..]);
+        out = next;
+        changed = true;
+    }
+
+    // 3. Keep <preferred_mode> fallback aligned when present in v26+ XML.
+    for (tag, val) in [
+        ("fallback_width", preferred.width.to_string()),
+        ("fallback_height", preferred.height.to_string()),
+        ("fallback_refresh", preferred.refresh_hz.to_string()),
+    ] {
+        if let Some((next, c)) = upsert_tag_in_section(&out, "preferred_mode", tag, &val, false) {
+            out = next;
+            changed |= c;
+        }
+    }
+
+    let (safe_xml, d3d_changed) = disable_d3d12_swapchain(&out);
+    out = safe_xml;
+    changed |= d3d_changed;
+
+    Ok((out, changed))
+}
+
+/// File variant of [`ensure_preferred_mode_first`].
+pub fn ensure_preferred_mode_first_in_file(
+    path: &Path,
+    preferred: VddResolution,
+) -> Result<bool, VddError> {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let xml = default_vdd_settings_xml(1, "default", preferred);
+        std::fs::write(path, &xml)?;
+        sync_secondary_settings_files(path, &xml);
+        return Ok(true);
+    }
+    let existing = std::fs::read_to_string(path)?;
+    let (updated, changed) = ensure_preferred_mode_first(&existing, preferred)?;
+    if changed {
+        std::fs::write(path, &updated)?;
+        sync_secondary_settings_files(path, &updated);
+    }
+    Ok(changed)
 }
 
 /// Ensures `mode` is saved in `path` on disk, creating the parent directory and a default file
@@ -886,5 +1060,27 @@ mod tests {
             parse_gpu_friendly_name(&updated).as_deref(),
             Some("Intel Iris &amp; Xe")
         );
+    }
+
+    #[test]
+    fn places_preferred_mode_first_and_updates_v26_fallback() {
+        let base = default_vdd_settings_xml(1, "default", VddResolution::clamped(1920, 1080, 60));
+        assert!(base.contains("<g_refresh_rate>144</g_refresh_rate>"));
+        assert!(base.contains("<fallback_width>1920</fallback_width>"));
+
+        let mode_4k144 = VddResolution::clamped(3840, 2160, 144);
+        let (updated, changed) = ensure_preferred_mode_first(&base, mode_4k144).unwrap();
+        assert!(changed);
+        let first_res_pos = updated.find("<resolution>").unwrap();
+        let first_3840_pos = updated.find("<width>3840</width>").unwrap();
+        let first_1920_pos = updated.find("<width>1920</width>").unwrap();
+        assert!(first_3840_pos > first_res_pos && first_3840_pos < first_1920_pos);
+        assert!(updated.contains("<fallback_width>3840</fallback_width>"));
+        assert!(updated.contains("<fallback_height>2160</fallback_height>"));
+        assert!(updated.contains("<fallback_refresh>144</fallback_refresh>"));
+        assert!(updated.contains("<D3D12SwapChain>false</D3D12SwapChain>"));
+
+        let (_, changed_again) = ensure_preferred_mode_first(&updated, mode_4k144).unwrap();
+        assert!(!changed_again);
     }
 }

@@ -393,10 +393,11 @@ component NavTabButton inherits Rectangle {
 export component MainWindow inherits Window {
     title: "AetherDesk";
     icon: @image-url("../assets/aetherdesk-256.png");
-    // Fixed studio-proportioned Launcher size: natively disables OS maximize button,
-    // edge resizing, and double-click titlebar maximize across Windows, macOS, and Linux.
-    width: 920px;
-    height: 620px;
+    // Studio-proportioned Launcher size (`preferred-*` allows Slint to fill 100% cleanly without
+    // leaving blank canvas if OS DPI transitions briefly resize the window; Win32 chrome locks
+    // exact DPI-scaled 920x620 dimensions and disables maximize/resize).
+    preferred-width: 920px;
+    preferred-height: 620px;
     background: root.bg-window;
 
     init => {
@@ -542,6 +543,8 @@ export component MainWindow inherits Window {
     // Full-Height Left Navigation Rail + Streamlined Top Status Header & Canvas
     // ========================================================================
     HorizontalLayout {
+        width: 100%;
+        height: 100%;
         spacing: 0px;
 
         // Left Navigation Rail (78px, brand emblem anchored at top)

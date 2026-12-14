@@ -240,6 +240,253 @@ pub fn clear_managed_marker() {
     let _ = std::fs::remove_file(managed_marker_path());
 }
 
+/// Persisted snapshot of the Host's real physical / primary monitor resolution, refresh rate, and
+/// Windows DPI scaling percentage (similar to NetEase UU Remote / Parsec). Used so an on-demand
+/// or monitor-off virtual display matches the user's real monitor 1:1 instead of falling back to
+/// low safe-mode resolutions or mismatched 100% scaling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostDisplayProfile {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    pub dpi_percent: u32,
+    pub source_device_name: String,
+}
+
+impl HostDisplayProfile {
+    pub fn resolution(&self) -> crate::VddResolution {
+        crate::VddResolution::clamped(self.width, self.height, self.refresh_hz)
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.width >= 1024
+            && self.width <= crate::VddResolution::MAX_WIDTH
+            && self.height >= 720
+            && self.height <= crate::VddResolution::MAX_HEIGHT
+    }
+}
+
+/// Standard Windows recommended DPI scale fallback when the host's exact live DPI cannot be read.
+pub fn default_dpi_for_resolution(width: u32) -> u32 {
+    if width >= 3840 {
+        150
+    } else if width >= 2560 {
+        125
+    } else {
+        100
+    }
+}
+
+/// `%ProgramData%\AetherDesk\host_display_profile.txt` (overridable via `AETHER_VDD_HOST_PROFILE_PATH`).
+pub fn host_display_profile_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("AETHER_VDD_HOST_PROFILE_PATH").filter(|s| !s.is_empty()) {
+        return PathBuf::from(p);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("ProgramData")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("AetherDesk")
+            .join("host_display_profile.txt")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|s| !s.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local").join("share"))
+            })
+            .unwrap_or_else(std::env::temp_dir)
+            .join("aetherdesk")
+            .join("host_display_profile.txt")
+    }
+}
+
+pub fn format_host_display_profile(p: &HostDisplayProfile) -> String {
+    format!(
+        "width={}\nheight={}\nrefresh_hz={}\ndpi_percent={}\nsource_device={}\n",
+        p.width,
+        p.height,
+        p.refresh_hz.clamp(crate::VddResolution::MIN_HZ, crate::VddResolution::MAX_HZ),
+        crate::dpi::snap_dpi_percent(p.dpi_percent),
+        p.source_device_name.replace(['\r', '\n'], ""),
+    )
+}
+
+pub fn parse_host_display_profile(raw: &str) -> Option<HostDisplayProfile> {
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut refresh_hz = 60u32;
+    let mut dpi_percent = 0u32;
+    let mut source_device_name = String::new();
+    for line in raw.lines() {
+        let Some((k, v)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        match k.trim() {
+            "width" => width = v.parse().unwrap_or(0),
+            "height" => height = v.parse().unwrap_or(0),
+            "refresh_hz" => refresh_hz = v.parse().unwrap_or(60),
+            "dpi_percent" => dpi_percent = v.parse().unwrap_or(0),
+            "source_device" => source_device_name = v.to_string(),
+            _ => {}
+        }
+    }
+    let profile = HostDisplayProfile {
+        width,
+        height,
+        refresh_hz: refresh_hz.clamp(crate::VddResolution::MIN_HZ, crate::VddResolution::MAX_HZ),
+        dpi_percent: if dpi_percent >= 100 {
+            crate::dpi::snap_dpi_percent(dpi_percent)
+        } else {
+            default_dpi_for_resolution(width)
+        },
+        source_device_name,
+    };
+    profile.is_valid().then_some(profile)
+}
+
+pub fn save_host_display_profile(profile: &HostDisplayProfile) -> std::io::Result<()> {
+    if !profile.is_valid() {
+        return Ok(());
+    }
+    let path = host_display_profile_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, format_host_display_profile(profile))
+}
+
+pub fn load_saved_host_display_profile() -> Option<HostDisplayProfile> {
+    let raw = std::fs::read_to_string(host_display_profile_path()).ok()?;
+    parse_host_display_profile(&raw)
+}
+
+/// Captures the currently active non-MTT host display (preferring Primary Physical > any Physical
+/// > Primary third-party display) along with its exact live DPI scaling percentage.
+pub fn capture_live_host_display_profile() -> Option<HostDisplayProfile> {
+    let displays = crate::display::list_displays();
+    let eligible: Vec<&DisplayEntry> = displays
+        .iter()
+        .filter(|d| {
+            d.attached
+                && d.owner != DisplayOwner::Mtt
+                && d.width >= 1024
+                && d.height >= 720
+        })
+        .collect();
+    let chosen = eligible
+        .iter()
+        .copied()
+        .find(|d| d.owner == DisplayOwner::Physical && d.is_primary)
+        .or_else(|| eligible.iter().copied().find(|d| d.owner == DisplayOwner::Physical))
+        .or_else(|| eligible.iter().copied().find(|d| d.is_primary))
+        .or_else(|| eligible.first().copied())?;
+    let dpi_percent = crate::dpi::get_dpi_percent(&chosen.device_name)
+        .unwrap_or_else(|_| default_dpi_for_resolution(chosen.width));
+    let profile = HostDisplayProfile {
+        width: chosen.width,
+        height: chosen.height,
+        refresh_hz: if chosen.refresh_hz >= crate::VddResolution::MIN_HZ {
+            chosen.refresh_hz
+        } else {
+            60
+        },
+        dpi_percent: crate::dpi::snap_dpi_percent(dpi_percent),
+        source_device_name: chosen.device_name.clone(),
+    };
+    profile.is_valid().then_some(profile)
+}
+
+/// Captures the host's live non-MTT display profile and persists it to disk so later monitor-off /
+/// headless virtual display sessions inherit the exact same resolution, refresh rate, and DPI.
+pub fn capture_and_save_host_display_profile() -> Option<HostDisplayProfile> {
+    let profile = capture_live_host_display_profile()?;
+    let _ = save_host_display_profile(&profile);
+    Some(profile)
+}
+
+/// Queries Windows Registry (`ENUM_REGISTRY_SETTINGS`) for any detached/powered-off non-MTT
+/// display's last recorded resolution & refresh rate (e.g. a 2K/4K monitor turned off before
+/// AetherDesk was ever started).
+pub fn probe_registry_physical_profile() -> Option<HostDisplayProfile> {
+    let displays = crate::display::list_displays();
+    let mut best: Option<HostDisplayProfile> = None;
+    for pass_physical_only in [true, false] {
+        for d in &displays {
+            if d.owner == DisplayOwner::Mtt {
+                continue;
+            }
+            if pass_physical_only && d.owner != DisplayOwner::Physical {
+                continue;
+            }
+            if let Some(mode) = crate::display::registry_saved_mode(&d.device_name) {
+                let area = u64::from(mode.width) * u64::from(mode.height);
+                let best_area = best
+                    .as_ref()
+                    .map(|b| u64::from(b.width) * u64::from(b.height))
+                    .unwrap_or(0);
+                if area > best_area {
+                    best = Some(HostDisplayProfile {
+                        width: mode.width,
+                        height: mode.height,
+                        refresh_hz: mode.refresh_hz,
+                        dpi_percent: default_dpi_for_resolution(mode.width),
+                        source_device_name: d.device_name.clone(),
+                    });
+                }
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    best
+}
+
+/// Resolves the ideal virtual display resolution, refresh rate, and DPI scale matching the Host's
+/// real monitor (UU Remote / Parsec behavior):
+/// 1. Live active non-MTT host monitor (e.g. fake-online HDMI monitor reporting real mode & DPI),
+/// 2. Persisted `host_display_profile.txt` captured while the physical monitor was on,
+/// 3. Windows Registry `ENUM_REGISTRY_SETTINGS` of detached physical displays,
+/// 4. Caller's `fallback_hint` (if `>= 1280x720`),
+/// 5. Safe `1920x1080@60Hz` @ `100%` DPI (never `640x480` / `800x600`).
+pub fn resolve_preferred_virtual_profile(
+    fallback_hint: Option<crate::VddResolution>,
+) -> HostDisplayProfile {
+    if let Some(live) = capture_and_save_host_display_profile() {
+        return live;
+    }
+    if let Some(saved) = load_saved_host_display_profile() {
+        return saved;
+    }
+    if let Some(reg) = probe_registry_physical_profile() {
+        return reg;
+    }
+    if let Some(hint) = fallback_hint.filter(|m| m.width >= 1280 && m.height >= 720) {
+        return HostDisplayProfile {
+            width: hint.width,
+            height: hint.height,
+            refresh_hz: hint.refresh_hz.max(60),
+            dpi_percent: default_dpi_for_resolution(hint.width),
+            source_device_name: String::new(),
+        };
+    }
+    HostDisplayProfile {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60,
+        dpi_percent: 100,
+        source_device_name: String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +570,21 @@ pid=4242
 
         let headless_mtt_only = [e(r"\.\DISPLAY51", MTT, true, true)];
         assert!(!has_active_non_mtt_display(&headless_mtt_only));
+    }
+
+    #[test]
+    fn host_display_profile_round_trips_and_rejects_safe_mode() {
+        let p = HostDisplayProfile {
+            width: 3840,
+            height: 2160,
+            refresh_hz: 144,
+            dpi_percent: 150,
+            source_device_name: r"\\.\DISPLAY1".into(),
+        };
+        let text = format_host_display_profile(&p);
+        assert_eq!(parse_host_display_profile(&text), Some(p));
+
+        let safe_mode = "width=800\nheight=600\nrefresh_hz=60\ndpi_percent=100\n";
+        assert_eq!(parse_host_display_profile(safe_mode), None);
     }
 }

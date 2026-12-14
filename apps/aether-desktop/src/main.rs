@@ -1119,6 +1119,7 @@ fn run_headless_service_host() -> anyhow::Result<()> {
     service_tray::ensure_shared_programdata_acl(&app_data_dir(true));
     service_tray::ensure_software_sas_policy();
     let _ = aether_vdd::VddController::new().cleanup_stale_owned_display();
+    let _ = aether_vdd::host::capture_and_save_host_display_profile();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -2052,6 +2053,7 @@ fn main() -> anyhow::Result<()> {
     std::thread::spawn(move || {
         updater::cleanup_stale_update_files(after_update);
         let _ = aether_vdd::VddController::new().cleanup_stale_owned_display();
+    let _ = aether_vdd::host::capture_and_save_host_display_profile();
     });
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -3664,6 +3666,7 @@ fn setup_vdd_driver_callbacks(ui: &MainWindow, rt: tokio::runtime::Handle) {
                     .await
                     .unwrap_or_else(|_| (false, "未安装".into(), String::new()));
                 let _ = slint::invoke_from_event_loop(move || {
+                    service_tray::configure_main_window_chrome();
                     if let Some(w) = ui_done.upgrade() {
                         w.set_vdd_busy(false);
                         w.set_vdd_installed(vdd_inst);
@@ -3733,6 +3736,7 @@ fn setup_vdd_driver_callbacks(ui: &MainWindow, rt: tokio::runtime::Handle) {
                     .await
                     .unwrap_or_else(|_| (false, "未安装".into(), String::new()));
                 let _ = slint::invoke_from_event_loop(move || {
+                    service_tray::configure_main_window_chrome();
                     if let Some(w) = ui_done.upgrade() {
                         w.set_vdd_busy(false);
                         w.set_vdd_installed(vdd_inst);

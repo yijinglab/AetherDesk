@@ -36,7 +36,7 @@ pub struct VddInstallReport {
 #[cfg(target_os = "windows")]
 mod imp {
     use super::*;
-    use crate::{host, pnp, xml, VddDeviceState, VddResolution};
+    use crate::{display, dpi, host, pnp, xml, VddDeviceState};
     use std::ffi::c_void;
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
@@ -676,11 +676,34 @@ mod imp {
             let dll_dst = install_dir.join("MttVDD.dll");
             let xml_dst = install_dir.join("vdd_settings.xml");
 
-            // Layer 1 (pre-registration): ALWAYS write count=0 + D3D12SwapChain=false BEFORE
-            // registering the PnP driver so WDDM never spawns a virtual display during install.
-            let dormant_xml =
-                xml::default_vdd_settings_xml(0, "default", VddResolution::clamped(1920, 1080, 60));
-            std::fs::write(&xml_dst, &dormant_xml)?;
+            // Snapshot the host's real physical/primary monitor (resolution, refresh rate, Primary
+            // status, AND live Windows DPI scale) BEFORE registering MttVDD so:
+            // 1. MttVDD's XML declares the host's exact resolution/refresh as its #1 preferred mode
+            //    (preventing Windows safe-mode 640x480 / 800x600 fallback), and
+            // 2. Screen 1 is immediately restored if Windows PnP nudged topology during binding.
+            let pre_snap = display::capture_topology_snapshot();
+            let pre_profile = host::capture_and_save_host_display_profile();
+            let pre_primary_was_primary = pre_profile
+                .as_ref()
+                .and_then(|p| {
+                    pre_snap
+                        .active_displays
+                        .iter()
+                        .find(|d| d.device_name.eq_ignore_ascii_case(&p.source_device_name))
+                        .map(|d| d.is_primary)
+                })
+                .unwrap_or(true);
+            let preferred_profile = pre_profile
+                .clone()
+                .unwrap_or_else(|| host::resolve_preferred_virtual_profile(None));
+            let preferred_mode = preferred_profile.resolution();
+
+            // Write full MttVDD v26.12.3 XML with `<count>1</count>` (MttVDD v26.12.3 treats
+            // `<count>0</count>` as invalid -> "Loading singular monitor" safe-mode fallback!),
+            // `<D3D12SwapChain>false</D3D12SwapChain>`, and the host's exact preferred mode FIRST.
+            // True 0-monitor dormancy at rest is enforced immediately via `pnputil /disable-device`.
+            let ready_xml = xml::default_vdd_settings_xml(1, "default", preferred_mode);
+            std::fs::write(&xml_dst, &ready_xml)?;
             set_vdd_registry_path(&install_dir)?;
 
             // Copy driver payload files (best-effort disable first if upgrading an existing install).
@@ -713,18 +736,59 @@ mod imp {
 
             let reboot_required = create_and_bind_root_vdd_device(&inf_dst)?;
 
-            // Re-enforce Layer 1 dormant state immediately after PnP binding.
-            std::fs::write(&xml_dst, &dormant_xml)?;
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            let _ = pnp::disable_vdd_device();
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            let mut disabled_at_rest =
-                pnp::query_vdd_device_state() == VddDeviceState::InstalledDisabled;
-            if !disabled_at_rest {
+            // Immediately enforce Layer 1 dormancy (`CONFIGFLAG_DISABLED`) right after PnP binding
+            // so MttVDD unloads before Windows can persist a scrambled multi-monitor topology.
+            std::fs::write(&xml_dst, &ready_xml)?;
+            let mut disabled_at_rest = false;
+            for attempt in 0..6 {
                 let _ = pnp::disable_vdd_device();
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                disabled_at_rest =
-                    pnp::query_vdd_device_state() == VddDeviceState::InstalledDisabled;
+                std::thread::sleep(std::time::Duration::from_millis(if attempt == 0 {
+                    120
+                } else {
+                    160
+                }));
+                if pnp::query_vdd_device_state() == VddDeviceState::InstalledDisabled {
+                    disabled_at_rest = true;
+                    break;
+                }
+            }
+
+            // Restore Screen 1's exact pre-install mode, Primary flag, and DPI if Windows PnP
+            // transiently altered them during driver binding (prevents post-install 640x480 / DPI jump).
+            if let Some(ref prof) = pre_profile {
+                std::thread::sleep(std::time::Duration::from_millis(220));
+                let live_after = display::list_displays();
+                if !display::all_pre_non_mtt_attached(&pre_snap, &live_after) {
+                    let _ = display::ensure_preserved_extend_in_ccd(&pre_snap, 0);
+                    std::thread::sleep(std::time::Duration::from_millis(180));
+                }
+                let live_now = display::list_displays();
+                if let Some(surv_pri) = display::find_surviving_primary_device(
+                    &live_now,
+                    Some(&prof.source_device_name),
+                    None,
+                ) {
+                    let orig_mode = prof.resolution();
+                    for retry in 0..4 {
+                        let _ = display::restore_display_mode_and_primary(
+                            &surv_pri,
+                            orig_mode,
+                            pre_primary_was_primary,
+                        );
+                        if display::current_mode(&surv_pri)
+                            .is_some_and(|(w, h, _)| w == orig_mode.width && h == orig_mode.height)
+                        {
+                            break;
+                        }
+                        if retry < 3 {
+                            std::thread::sleep(std::time::Duration::from_millis(160));
+                        }
+                    }
+                    let cur_dpi = dpi::get_dpi_percent(&surv_pri).ok();
+                    if cur_dpi != Some(prof.dpi_percent) {
+                        let _ = dpi::set_dpi_percent(&surv_pri, prof.dpi_percent);
+                    }
+                }
             }
 
             host::write_managed_marker()?;

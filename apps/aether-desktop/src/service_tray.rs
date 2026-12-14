@@ -216,6 +216,9 @@ mod win_impl {
             b_inherit_handle: i32,
             dw_process_id: u32,
         ) -> isize;
+        #[link_name = "GetModuleHandleW"]
+        fn GetModuleHandleWRaw(lp_module_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
     }
 
     #[link(name = "user32")]
@@ -367,16 +370,42 @@ mod win_impl {
 
     const MAIN_WINDOW_SUBCLASS_ID: usize = 0xAE74_E201;
     const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
     const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
     const WS_THICKFRAME: u32 = 0x0004_0000;
     const SWP_NOZORDER_RAW: u32 = 0x0004;
+    const SWP_NOACTIVATE_RAW: u32 = 0x0010;
     const SWP_FRAMECHANGED_RAW: u32 = 0x0020;
     const SWP_NOMOVE_RAW: u32 = 0x0002;
     const SWP_NOSIZE_RAW: u32 = 0x0001;
+    const WM_DISPLAYCHANGE_RAW: u32 = 0x007E;
     const WM_NCDESTROY_RAW: u32 = 0x0082;
+    const WM_DPICHANGED_RAW: u32 = 0x02E0;
+    const MONITOR_DEFAULTTONEAREST_RAW: u32 = 2;
+    const LAUNCHER_LOGICAL_WIDTH: i32 = 920;
+    const LAUNCHER_LOGICAL_HEIGHT: i32 = 620;
     const MF_BYCOMMAND_RAW: u32 = 0x0000_0000;
     const SC_SIZE_RAW: u32 = 0xF000;
     const SC_MAXIMIZE_RAW: u32 = 0xF030;
+    static ENFORCING_WINDOW_SIZE: AtomicBool = AtomicBool::new(false);
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct RawRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct RawMonitorInfo {
+        cb_size: u32,
+        rc_monitor: RawRect,
+        rc_work: RawRect,
+        dw_flags: u32,
+    }
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWA_BORDER_COLOR: u32 = 34;
@@ -405,6 +434,15 @@ mod win_impl {
         fn DeleteMenu(h_menu: isize, u_position: u32, u_flags: u32) -> i32;
         fn DrawMenuBar(h_wnd: isize) -> i32;
         fn IsZoomed(h_wnd: isize) -> i32;
+        fn GetWindowRect(h_wnd: isize, lp_rect: *mut RawRect) -> i32;
+        fn AdjustWindowRectEx(
+            lp_rect: *mut RawRect,
+            dw_style: u32,
+            b_menu: i32,
+            dw_ex_style: u32,
+        ) -> i32;
+        fn MonitorFromWindow(h_wnd: isize, dw_flags: u32) -> isize;
+        fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut RawMonitorInfo) -> i32;
         #[link_name = "SetWindowPos"]
         fn SetWindowPosRaw(
             h_wnd: isize,
@@ -448,6 +486,118 @@ mod win_impl {
         ) -> i32;
     }
 
+    unsafe fn get_dpi_for_window_dyn(hwnd: isize) -> u32 {
+        type GetDpiForWindowFn = unsafe extern "system" fn(isize) -> u32;
+        let mod_w = wide_null("user32.dll");
+        let hmod = GetModuleHandleWRaw(mod_w.as_ptr());
+        if !hmod.is_null() {
+            let p = GetProcAddress(hmod, b"GetDpiForWindow\0".as_ptr());
+            if !p.is_null() {
+                let f: GetDpiForWindowFn = std::mem::transmute(p);
+                let dpi = f(hwnd);
+                if (72..=480).contains(&dpi) {
+                    return dpi;
+                }
+            }
+        }
+        96
+    }
+
+    unsafe fn adjust_window_rect_for_dpi_dyn(
+        rc: &mut RawRect,
+        style: u32,
+        ex_style: u32,
+        dpi: u32,
+    ) {
+        type AdjustWindowRectExForDpiFn =
+            unsafe extern "system" fn(*mut RawRect, u32, i32, u32, u32) -> i32;
+        let mod_w = wide_null("user32.dll");
+        let hmod = GetModuleHandleWRaw(mod_w.as_ptr());
+        if !hmod.is_null() {
+            let p = GetProcAddress(hmod, b"AdjustWindowRectExForDpi\0".as_ptr());
+            if !p.is_null() {
+                let f: AdjustWindowRectExForDpiFn = std::mem::transmute(p);
+                if f(rc, style, 0, ex_style, dpi) != 0 {
+                    return;
+                }
+            }
+        }
+        let _ = AdjustWindowRectEx(rc, style, 0, ex_style);
+    }
+
+    /// Re-locks the fixed-size Launcher HWND to its exact DPI-scaled `920x620` logical client area
+    /// after `WM_DPICHANGED` or `WM_DISPLAYCHANGE` (virtual display plug/unplug), preventing the
+    /// Win32/Slint DPI-desync bug where the outer HWND stays 2x physical size with an empty void.
+    unsafe fn enforce_main_window_fixed_dpi_size(hwnd: isize, dpi_hint: Option<u32>) {
+        if hwnd == 0 || ENFORCING_WINDOW_SIZE.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let dpi = dpi_hint
+            .filter(|&d| (72..=480).contains(&d))
+            .unwrap_or_else(|| get_dpi_for_window_dyn(hwnd));
+        let client_w = ((LAUNCHER_LOGICAL_WIDTH as u64 * dpi as u64 + 48) / 96) as i32;
+        let client_h = ((LAUNCHER_LOGICAL_HEIGHT as u64 * dpi as u64 + 48) / 96) as i32;
+
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let mut target_rc = RawRect {
+            left: 0,
+            top: 0,
+            right: client_w,
+            bottom: client_h,
+        };
+        adjust_window_rect_for_dpi_dyn(&mut target_rc, style, ex_style, dpi);
+        let mut win_w = (target_rc.right - target_rc.left).max(320);
+        let mut win_h = (target_rc.bottom - target_rc.top).max(240);
+
+        let mut cur_rc = RawRect::default();
+        if GetWindowRect(hwnd, &mut cur_rc) != 0 {
+            let mut x = cur_rc.left;
+            let mut y = cur_rc.top;
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST_RAW);
+            if hmon != 0 {
+                let mut mi = RawMonitorInfo {
+                    cb_size: std::mem::size_of::<RawMonitorInfo>() as u32,
+                    rc_monitor: RawRect::default(),
+                    rc_work: RawRect::default(),
+                    dw_flags: 0,
+                };
+                if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                    let work_w = (mi.rc_work.right - mi.rc_work.left).max(320);
+                    let work_h = (mi.rc_work.bottom - mi.rc_work.top).max(240);
+                    if win_w > work_w {
+                        win_w = work_w;
+                    }
+                    if win_h > work_h {
+                        win_h = work_h;
+                    }
+                    let max_x = mi.rc_work.right.saturating_sub(win_w);
+                    let max_y = mi.rc_work.bottom.saturating_sub(win_h);
+                    x = x.clamp(mi.rc_work.left, max_x.max(mi.rc_work.left));
+                    y = y.clamp(mi.rc_work.top, max_y.max(mi.rc_work.top));
+                }
+            }
+            let cur_w = cur_rc.right - cur_rc.left;
+            let cur_h = cur_rc.bottom - cur_rc.top;
+            if (cur_w - win_w).abs() > 2
+                || (cur_h - win_h).abs() > 2
+                || x != cur_rc.left
+                || y != cur_rc.top
+            {
+                let _ = SetWindowPosRaw(
+                    hwnd,
+                    0,
+                    x,
+                    y,
+                    win_w,
+                    win_h,
+                    SWP_NOZORDER_RAW | SWP_NOACTIVATE_RAW,
+                );
+            }
+        }
+        ENFORCING_WINDOW_SIZE.store(false, Ordering::Release);
+    }
+
     unsafe extern "system" fn main_window_subclass_proc(
         hwnd: isize,
         u_msg: u32,
@@ -458,6 +608,17 @@ mod win_impl {
     ) -> isize {
         if super::should_block_main_window_msg(u_msg, w_param) {
             return 0;
+        }
+        if u_msg == WM_DPICHANGED_RAW {
+            let res = DefSubclassProc(hwnd, u_msg, w_param, l_param);
+            let new_dpi = (w_param & 0xFFFF) as u32;
+            enforce_main_window_fixed_dpi_size(hwnd, Some(new_dpi));
+            return res;
+        }
+        if u_msg == WM_DISPLAYCHANGE_RAW {
+            let res = DefSubclassProc(hwnd, u_msg, w_param, l_param);
+            enforce_main_window_fixed_dpi_size(hwnd, None);
+            return res;
         }
         if u_msg == WM_NCDESTROY_RAW {
             let _ = RemoveWindowSubclass(hwnd, main_window_subclass_proc, MAIN_WINDOW_SUBCLASS_ID);
@@ -503,12 +664,14 @@ mod win_impl {
             let _ = DrawMenuBar(raw);
         }
 
-        // 3. Install idempotent Win32 subclass blocking double-click maximize & Win+Up/Snap maximize.
+        // 3. Install idempotent Win32 subclass blocking double-click maximize & Win+Up/Snap maximize,
+        //    and re-lock exact DPI-scaled 920x620 logical dimensions across display/DPI transitions.
         if MAIN_SUBCLASS_HWND.load(Ordering::Acquire) != raw
             && SetWindowSubclass(raw, main_window_subclass_proc, MAIN_WINDOW_SUBCLASS_ID, 0) != 0
         {
             MAIN_SUBCLASS_HWND.store(raw, Ordering::Release);
         }
+        enforce_main_window_fixed_dpi_size(raw, None);
 
         // 4. Match Windows 11 native titlebar chrome to our refined Light UI header bar.
         let dark_off: u32 = 0;

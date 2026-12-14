@@ -163,12 +163,16 @@ mod win_dpi {
     }
 
     pub fn get_dpi_percent(device_name: &str) -> Result<u32, VddError> {
+        // Impersonate the active console user when running inside `AetherDeskSvc` (`SYSTEM`) so
+        // `DisplayConfigGetDeviceInfo(-3)` reads the user's real HKCU per-monitor DPI scale.
+        let _imp = crate::display::ConsoleImpersonationGuard::try_impersonate();
         let (adapter_id, source_id) = find_source_id_for_device(device_name)?;
         let (min_rel, cur_rel, _) = query_dpi_scale(adapter_id, source_id)?;
         Ok(relative_scale_to_percent(min_rel, cur_rel))
     }
 
     pub fn set_dpi_percent(device_name: &str, target_percent: u32) -> Result<u32, VddError> {
+        let _imp = crate::display::ConsoleImpersonationGuard::try_impersonate();
         let (adapter_id, source_id) = find_source_id_for_device(device_name)?;
         let (min_rel, _, max_rel) = query_dpi_scale(adapter_id, source_id)?;
         let scale_rel = target_percent_to_relative_scale(target_percent, min_rel, max_rel);

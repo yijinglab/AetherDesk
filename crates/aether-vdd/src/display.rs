@@ -241,6 +241,48 @@ pub fn current_mode(device_name: &str) -> Option<(u32, u32, u32)> {
         .map(|d| (d.width, d.height, d.refresh_hz))
 }
 
+/// Queries the last saved resolution & refresh rate recorded by Windows for `device_name`
+/// (`ENUM_REGISTRY_SETTINGS = -2`), which remains populated even when a physical DisplayPort or
+/// HDMI monitor is currently powered off or detached.
+#[cfg(target_os = "windows")]
+pub fn registry_saved_mode(device_name: &str) -> Option<VddResolution> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplaySettingsExW, DEVMODEW, ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE,
+    };
+    const ENUM_REGISTRY_SETTINGS_RAW: ENUM_DISPLAY_SETTINGS_MODE =
+        ENUM_DISPLAY_SETTINGS_MODE(0xFFFF_FFFE);
+
+    let wide_name: Vec<u16> = device_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut dm = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        EnumDisplaySettingsExW(
+            PCWSTR(wide_name.as_ptr()),
+            ENUM_REGISTRY_SETTINGS_RAW,
+            &mut dm,
+            ENUM_DISPLAY_SETTINGS_FLAGS(0),
+        )
+    }
+    .as_bool();
+    if !ok || dm.dmPelsWidth < 1024 || dm.dmPelsHeight < 720 {
+        return None;
+    }
+    let hz = if dm.dmDisplayFrequency >= 24 {
+        dm.dmDisplayFrequency
+    } else {
+        60
+    };
+    Some(VddResolution::clamped(dm.dmPelsWidth, dm.dmPelsHeight, hz))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn registry_saved_mode(_device_name: &str) -> Option<VddResolution> {
+    None
+}
+
 /// Returns the desktop coordinates `(x, y)` of `device_name` (`DEVMODEW.dmPosition`).
 #[cfg(target_os = "windows")]
 pub fn display_origin(device_name: &str) -> Option<(i32, i32)> {
@@ -565,12 +607,12 @@ mod win_ccd {
         fn RevertToSelf() -> i32;
     }
 
-    struct ConsoleImpersonationGuard {
+    pub(crate) struct ConsoleImpersonationGuard {
         token: *mut c_void,
     }
 
     impl ConsoleImpersonationGuard {
-        fn try_impersonate() -> Option<Self> {
+        pub(crate) fn try_impersonate() -> Option<Self> {
             unsafe {
                 let sid = WTSGetActiveConsoleSessionId();
                 if sid == 0xFFFF_FFFF {
@@ -1108,6 +1150,9 @@ mod win_ccd {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) use win_ccd::ConsoleImpersonationGuard;
+
 /// Switches multi-monitor Windows desktop topology to **Extend** (`SDC_TOPOLOGY_EXTEND | SDC_APPLY`)
 /// so a newly hot-plugged second virtual display is never trapped in `PC screen only` (detached)
 /// or `Duplicate` (resolution-locked to a 1080p physical screen).
@@ -1254,6 +1299,11 @@ pub fn apply_extended_display_mode(
         DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
     };
 
+    // When invoked from `AetherDeskSvc` (`NT AUTHORITY\SYSTEM`), impersonate the logged-in console
+    // user so `ChangeDisplaySettingsExW(..., CDS_UPDATEREGISTRY)` updates the user's real desktop
+    // mode instead of failing or writing into `HKEY_USERS\.DEFAULT`.
+    let _imp = ConsoleImpersonationGuard::try_impersonate();
+
     if let Some(pos_x) = extend_x {
         let wide_name: Vec<u16> = device_name
             .encode_utf16()
@@ -1333,6 +1383,8 @@ pub fn apply_display_mode(device_name: &str, mode: VddResolution) -> Result<(), 
         DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
         ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
     };
+
+    let _imp = ConsoleImpersonationGuard::try_impersonate();
 
     let wide_name: Vec<u16> = device_name
         .encode_utf16()
@@ -1419,6 +1471,8 @@ pub fn restore_display_mode_and_primary(
     };
 
     const CDS_SET_PRIMARY_FLAG: CDS_TYPE = CDS_TYPE(0x0000_0010);
+
+    let _imp = ConsoleImpersonationGuard::try_impersonate();
 
     let live = list_displays();
     let Some(entry) = live

@@ -15,7 +15,7 @@ pub mod xml;
 
 pub use display::{DisplayEntry, DisplayOwner, ThirdPartyVdd, VddDisplayInfo};
 pub use gpu::PhysicalGpuInfo;
-pub use host::HostDisplayPlan;
+pub use host::{HostDisplayPlan, HostDisplayProfile};
 pub use pipe::{PipeCommand, VDD_PIPE_NAME};
 pub use pnp::VddDeviceState;
 
@@ -828,7 +828,13 @@ impl VddController {
             && (host::is_managed_by_aether() || host::owner_marker_present());
 
         let _ = xml::ensure_safe_iddcx_in_file(&self.settings_path);
-        xml::set_monitor_count_in_file(&self.settings_path, count)?;
+        // Only persist `<count>0</count>` to XML for non-managed resident drivers; for AetherDesk's
+        // dormant-at-rest managed driver, keep valid `<count>1</count>` in XML (MttVDD v26.12.3
+        // treats XML `<count>0</count>` as invalid -> safe-mode fallback) and unload the driver via
+        // `pnputil /disable-device` (`CONFIGFLAG_DISABLED`).
+        if !should_disable_at_rest {
+            xml::set_monitor_count_in_file(&self.settings_path, count)?;
+        }
 
         let dev_state = pnp::query_vdd_device_state();
         if count == 0 && dev_state == VddDeviceState::InstalledDisabled {
@@ -1098,6 +1104,7 @@ impl VddController {
             if base_mtt_count == 0 {
                 let _ = self.ensure_physical_gpu_bound(false);
             }
+            let _ = xml::ensure_preferred_mode_first_in_file(&self.settings_path, initial_mode);
             xml::ensure_resolution_pool_in_file(&self.settings_path, initial_mode)?;
             let _ = xml::ensure_hardware_cursor_in_file(&self.settings_path);
             if base_mtt_count == 0 {
@@ -1329,9 +1336,22 @@ impl VddController {
         initial_mode: VddResolution,
         extend_with_existing: bool,
     ) -> Result<VddDisplayInfo, VddError> {
+        let preferred_profile = host::resolve_preferred_virtual_profile(Some(initial_mode));
+        let target_mode = preferred_profile.resolution();
+        let target_dpi = preferred_profile.dpi_percent;
+        tracing::info!(
+            "provisioning owned virtual display matching host profile {} @ {}% DPI (source={:?}, hint={initial_mode})",
+            target_mode,
+            target_dpi,
+            preferred_profile.source_device_name
+        );
+
         let created = (|| -> Result<VddDisplayInfo, VddError> {
             let _ = self.ensure_physical_gpu_bound(false);
-            xml::ensure_resolution_pool_in_file(&self.settings_path, initial_mode)?;
+            // Put the host's exact physical resolution & refresh rate FIRST in `<resolutions>` and
+            // `<preferred_mode>` BEFORE enabling MttVDD so IddCx advertises it as preferred mode #1.
+            let _ = xml::ensure_preferred_mode_first_in_file(&self.settings_path, target_mode);
+            xml::ensure_resolution_pool_in_file(&self.settings_path, target_mode)?;
             let _ = xml::ensure_hardware_cursor_in_file(&self.settings_path);
             // Marker first: if we crash mid-creation, the next host start still cleans up.
             host::write_owner_marker()?;
@@ -1379,22 +1399,124 @@ impl VddController {
                     info = refreshed;
                 }
             }
-            if let Some(snapped) = display::snap_to_supported_mode(&info.device_name, initial_mode)
+
+            // Wait up to 2.5s for Windows WDDM/IddCx to finish enumerating the virtual monitor's
+            // full mode table so we NEVER prematurely snap down to a boot-time 640x480 / 800x600
+            // fallback mode!
+            let mode_ready_deadline = Instant::now() + Duration::from_millis(2500);
+            while Instant::now() < mode_ready_deadline {
+                let modes = display::list_supported_modes(&info.device_name);
+                let has_exact = modes
+                    .iter()
+                    .any(|m| m.width == target_mode.width && m.height == target_mode.height);
+                let has_hd_pool = modes.len() >= 4
+                    && modes.iter().any(|m| m.width >= 1920 && m.height >= 1080);
+                if has_exact || has_hd_pool {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+
+            // Apply `target_mode` with retries and live `current_mode` verification, strictly
+            // filtering out legacy <1024x720 safe modes whenever normal modes are advertised.
+            for attempt in 0..6 {
+                let all_modes = display::list_supported_modes(&info.device_name);
+                let hd_modes: Vec<VddResolution> = all_modes
+                    .iter()
+                    .copied()
+                    .filter(|m| m.width >= 1024 && m.height >= 720)
+                    .collect();
+                let pool = if hd_modes.is_empty() {
+                    &all_modes
+                } else {
+                    &hd_modes
+                };
+                if let Some(snapped) = display::pick_nearest_mode(pool, target_mode) {
+                    match display::apply_display_mode(&info.device_name, snapped) {
+                        Ok(()) => {
+                            std::thread::sleep(Duration::from_millis(120));
+                            match display::current_mode(&info.device_name) {
+                                Some((cw, ch, chz))
+                                    if cw == snapped.width && ch == snapped.height =>
+                                {
+                                    info.width = cw;
+                                    info.height = ch;
+                                    info.refresh_hz =
+                                        if chz > 0 { chz } else { snapped.refresh_hz };
+                                    tracing::info!(
+                                        "verified owned virtual display {} at {}x{}@{}Hz (attempt={})",
+                                        info.device_name,
+                                        info.width,
+                                        info.height,
+                                        info.refresh_hz,
+                                        attempt + 1
+                                    );
+                                    break;
+                                }
+                                None => {
+                                    info.width = snapped.width;
+                                    info.height = snapped.height;
+                                    info.refresh_hz = snapped.refresh_hz;
+                                    break;
+                                }
+                                Some((cw, ch, chz)) => {
+                                    info.width = cw;
+                                    info.height = ch;
+                                    info.refresh_hz = chz;
+                                    tracing::warn!(
+                                        "owned virtual display {} reported {cw}x{ch}@{chz}Hz after applying {snapped} (attempt {}); retrying",
+                                        info.device_name,
+                                        attempt + 1
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "virtual display mode {snapped} on {} attempt {} failed: {err}",
+                                info.device_name,
+                                attempt + 1
+                            );
+                        }
+                    }
+                }
+                if attempt < 5 {
+                    std::thread::sleep(Duration::from_millis(180));
+                }
+            }
+
+            // Match the Host's exact Windows DPI scaling percentage (UU Remote parity) with
+            // retries so DisplayConfig registers the new virtual monitor's source ID cleanly.
+            let desired_dpi = if info.width == target_mode.width && info.height == target_mode.height
             {
-                match display::apply_display_mode(&info.device_name, snapped) {
-                    Ok(()) => {
-                        info.width = snapped.width;
-                        info.height = snapped.height;
-                        info.refresh_hz = snapped.refresh_hz;
+                target_dpi
+            } else {
+                host::default_dpi_for_resolution(info.width)
+            };
+            for dpi_attempt in 0..5 {
+                match dpi::set_dpi_percent(&info.device_name, desired_dpi) {
+                    Ok(applied_dpi) => {
+                        tracing::info!(
+                            "applied matching host DPI {}% to owned virtual display {} (attempt={})",
+                            applied_dpi,
+                            info.device_name,
+                            dpi_attempt + 1
+                        );
+                        break;
                     }
                     Err(err) => {
-                        tracing::warn!(
-                            "virtual display mode {snapped} on {} not applied: {err}",
-                            info.device_name
-                        );
+                        if dpi_attempt == 4 {
+                            tracing::warn!(
+                                "failed to apply matching DPI {desired_dpi}% to {}: {err}",
+                                info.device_name
+                            );
+                        } else {
+                            std::thread::sleep(Duration::from_millis(140));
+                        }
                     }
                 }
             }
+
             Ok(info)
         })();
 
@@ -1470,7 +1592,9 @@ impl VddController {
             let _lock = lifecycle_lock();
             if self.settings_path.exists() {
                 let _ = xml::ensure_safe_iddcx_in_file(&self.settings_path);
-                let _ = xml::set_monitor_count_in_file(&self.settings_path, 0);
+                if !managed {
+                    let _ = xml::set_monitor_count_in_file(&self.settings_path, 0);
+                }
             }
             let mut acted = false;
             if pnp::query_vdd_device_state() == VddDeviceState::InstalledEnabled {

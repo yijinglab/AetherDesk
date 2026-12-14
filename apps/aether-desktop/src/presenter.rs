@@ -2207,11 +2207,9 @@ pub async fn serve_authenticated_peer(
         let force_vdd = std::env::var("AETHER_VDD_FORCE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let init_mode = cfg_cap
-            .lock()
-            .pending_vdd_mode
-            .take()
-            .unwrap_or_else(|| VddResolution::clamped(1920, 1080, 60));
+        let pending_hint = cfg_cap.lock().pending_vdd_mode.take();
+        let init_mode = aether_vdd::host::resolve_preferred_virtual_profile(pending_hint)
+            .resolution();
         let mut session_display: Option<SessionDisplay> = None;
         let mut preferred_dev_name: Option<String> = None;
         let mut initial_monitor_idx: u32 = 0;
@@ -2232,9 +2230,10 @@ pub async fn serve_authenticated_peer(
                 }
                 if sess.has_owned_vdd() {
                     let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
-                        text: format!("Headless virtual display active ({init_mode})"),
+                        text: format!("已自动启用虚拟显示器 ({init_mode})"),
                     });
                 } else {
+                    let _ = aether_vdd::host::capture_and_save_host_display_profile();
                     tracing::info!("sharing existing display {:?} (plan={:?})", sess.device_name, sess.plan);
                 }
                 session_display = Some(sess);
@@ -2853,19 +2852,14 @@ pub async fn serve_authenticated_peer(
                     tracing::warn!(
                         "Captured display appears powered off or disconnected; attempting dynamic virtual display takeover"
                     );
-                    let fallback_mode = if viewer_max_w >= 640
+                    let viewer_hint = (viewer_max_w >= 1280
                         && viewer_max_w <= 3840
-                        && viewer_max_h >= 480
-                        && viewer_max_h <= 2160
-                    {
-                        VddResolution::clamped(
-                            viewer_max_w.min(2560),
-                            viewer_max_h.min(1440),
-                            60,
-                        )
-                    } else {
-                        init_mode
-                    };
+                        && viewer_max_h >= 720
+                        && viewer_max_h <= 2160)
+                        .then(|| VddResolution::clamped(viewer_max_w, viewer_max_h, 60));
+                    let fallback_profile =
+                        aether_vdd::host::resolve_preferred_virtual_profile(viewer_hint.or(Some(init_mode)));
+                    let fallback_mode = fallback_profile.resolution();
                     let takeover_res = if let Some(ref mut sess) = session_display {
                         sess.enable_headless_fallback_display(fallback_mode)
                     } else {
@@ -2949,15 +2943,40 @@ pub async fn serve_authenticated_peer(
                                 last_cursor_pos = None;
                                 last_shape_hash = [0u8; 32];
                                 capturer.request_cursor_shape_refresh();
+                                let (mut w, mut h) = capturer.dimensions();
+                                // If DXGI opened before WDDM flushed the new virtual display's
+                                // verified 2K/4K mode (transiently reporting 640x480 / 800x600),
+                                // re-open once after a brief settle so the stream matches full size.
+                                if (w != vdd_info.width || h != vdd_info.height)
+                                    && vdd_info.width >= 1024
+                                    && vdd_info.height >= 720
+                                {
+                                    std::thread::sleep(Duration::from_millis(240));
+                                    if capturer.switch_device(&vdd_info.device_name).is_ok() {
+                                        slot_producer.clear();
+                                        let idx2 = capturer.monitor_index();
+                                        mon_cap.store(idx2, Ordering::Relaxed);
+                                        let rect2 = capturer.desktop_rect();
+                                        last_published_rect = rect2;
+                                        *rect_cap.lock() = Some(rect2);
+                                        aether_input::warp_cursor_to_rect_center(rect2);
+                                        capturer.notify_cursor_warped();
+                                        let mut g = cfg_cap.lock();
+                                        g.capture_epoch = g.capture_epoch.wrapping_add(1);
+                                        g.force_keyframe = true;
+                                        (w, h) = capturer.dimensions();
+                                    }
+                                }
                                 publish_topology(&capturer, &session_display);
-                                let (w, h) = capturer.dimensions();
                                 tracing::info!(
-                                    "Dynamic monitor-off virtual display takeover succeeded on {} ({w}x{h})",
-                                    vdd_info.device_name
+                                    "Dynamic monitor-off virtual display takeover succeeded on {} ({w}x{h} @ {}% DPI)",
+                                    vdd_info.device_name,
+                                    fallback_profile.dpi_percent
                                 );
                                 let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
                                     text: format!(
-                                        "检测到被控端物理显示器已关闭，已自动切换至虚拟屏 ({w}x{h})，断开后自动禁用还原"
+                                        "检测到被控端物理显示器已关闭，已自动切换至虚拟屏 ({w}x{h} · {}% 缩放)，断开后自动禁用还原",
+                                        fallback_profile.dpi_percent
                                     ),
                                 });
                             }
