@@ -1242,6 +1242,8 @@ pub struct VtEncoder {
     cb_refcon: *mut c_void,
     frame_idx: i64,
     next_submit_id: usize,
+    last_submitted_id: usize,
+    last_flushed_submit_id: usize,
     epoch: Instant,
     last_pts_us: i64,
     last_pts: CMTime,
@@ -1365,17 +1367,29 @@ impl VtEncoder {
             kVTCompressionPropertyKey_ProfileLevel,
             profile,
         );
-        // CRITICAL: `MaxFrameDelayCount = 0` (NOT 1!) requests a zero-frame compression window
-        // so Intel QuickSync / T2 does NOT hold Frame N waiting 300-1000ms for Frame N+1 on
-        // damage-driven ScreenCaptureKit desktops!
-        let max_delay = make_cf_i32(0);
+        // On Apple Silicon, `MaxFrameDelayCount = 0` enforces zero-frame lookahead.
+        // On Intel Macs (`x86_64` QuickSync / AppleGVA / T2), `0` is frequently rejected or
+        // causes HEVC driver stalls; use `1` on Intel (and fall back to `1` if `0` fails).
+        let delay_val = if cfg!(target_arch = "aarch64") { 0 } else { 1 };
+        let max_delay = make_cf_i32(delay_val);
         if !max_delay.is_null() {
-            let _ = VTSessionSetProperty(
+            let md_st = VTSessionSetProperty(
                 session as VTSessionRef,
                 kVTCompressionPropertyKey_MaxFrameDelayCount,
                 max_delay,
             );
             CFRelease(max_delay);
+            if md_st != 0 && delay_val == 0 {
+                let fallback_delay = make_cf_i32(1);
+                if !fallback_delay.is_null() {
+                    let _ = VTSessionSetProperty(
+                        session as VTSessionRef,
+                        kVTCompressionPropertyKey_MaxFrameDelayCount,
+                        fallback_delay,
+                    );
+                    CFRelease(fallback_delay);
+                }
+            }
         }
         let max_gop = make_cf_i32(7200);
         if !max_gop.is_null() {
@@ -1464,14 +1478,11 @@ impl VtEncoder {
         let cb_refcon = Box::into_raw(Box::new(Arc::clone(&ctx))) as *mut c_void;
 
         unsafe {
-            // Try strict `RequireHardwareAcceleratedVideoEncoder` first so macOS never silently
-            // drops to a slow CPU software compressor on Intel/dual-GPU Macs; only relax to
-            // `EnableHardwareAcceleratedVideoEncoder` if strict HW fails.
-            let attempts: &[(bool, bool)] = if cfg!(target_arch = "aarch64") {
-                &[(true, true), (true, false), (false, true), (false, false)]
-            } else {
-                &[(true, false), (false, false)]
-            };
+            // Try strict `RequireHardwareAcceleratedVideoEncoder` + `EnableLowLatencyRateControl`
+            // first across both Intel (macOS 11.3+) and Apple Silicon; if unsupported by an older
+            // GPU driver, cleanly relax `ll_rc` and then `require_hw`.
+            let attempts: &[(bool, bool)] =
+                &[(true, true), (true, false), (false, true), (false, false)];
             let mut open_session: Result<(VTCompressionSessionRef, bool, bool), String> =
                 Err(format!("VTCompressionSessionCreate({}) failed", codec.label()));
             for &(req_hw, ll_rc) in attempts {
@@ -1532,6 +1543,8 @@ impl VtEncoder {
                 cb_refcon,
                 frame_idx: 0,
                 next_submit_id: 1,
+                last_submitted_id: 0,
+                last_flushed_submit_id: 0,
                 epoch: Instant::now(),
                 last_pts_us: 0,
                 last_pts: K_CM_TIME_INVALID,
@@ -1589,26 +1602,47 @@ impl VtEncoder {
             if let Some(pkt) = st.packets.pop_front() {
                 return Ok(Some((pkt.data, pkt.is_keyframe)));
             }
-            // Hybrid low-latency idle flush: during 30-60 FPS motion new frames arrive every
-            // 16-33 ms so we stay 100% pipelined without flushing; if a quiet/damage-driven
-            // desktop stops sending frames for >=22 ms while Intel QuickSync still holds a frame
-            // in its 1-frame lookahead window, flush strictly up to `self.last_pts` so frames
-            // NEVER sit 300-1200 ms waiting for the next click!
+            // Hard stall guard: if a submitted frame stays in-flight for >=600 ms with zero
+            // encoded output, declare the VideoToolbox session stalled so ScreenEncoder resets
+            // or steps down to H.264 HW instead of wedging at 0 FPS / 700ms+.
+            if st.in_flight > 0
+                && st
+                    .pending_submits
+                    .front()
+                    .is_some_and(|(_, ts)| ts.elapsed() >= Duration::from_millis(600))
+            {
+                return Err(
+                    "VideoToolbox hardware encoder stalled (>600ms without output)".into(),
+                );
+            }
+            // One-shot low-latency idle flush: during active 20-60 FPS motion frames arrive every
+            // 16-50 ms so we never call `CompleteFrames` mid-stream (avoiding Intel QuickSync/T2
+            // pipeline stalls and forced IDRs); if the desktop goes quiet for >=50 ms while a
+            // final frame is still held in lookahead, flush strictly once per submit_id.
             st.in_flight > 0
                 && self.last_pts.flags != 0
+                && self.last_submitted_id != 0
+                && self.last_flushed_submit_id != self.last_submitted_id
                 && self
                     .last_submit_at
-                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(22))
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(50))
         };
 
         if needs_idle_flush {
-            let _ = unsafe { VTCompressionSessionCompleteFrames(self.session, self.last_pts) };
+            self.last_flushed_submit_id = self.last_submitted_id;
+            let flush_st =
+                unsafe { VTCompressionSessionCompleteFrames(self.session, self.last_pts) };
             let mut st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.last_status != 0 {
                 let err = st.last_status;
                 st.last_status = 0;
                 return Err(format!(
                     "VideoToolbox encode callback failed (OSStatus={err})"
+                ));
+            }
+            if flush_st != 0 {
+                return Err(format!(
+                    "VTCompressionSessionCompleteFrames failed (OSStatus={flush_st})"
                 ));
             }
             return Ok(st.packets.pop_front().map(|p| (p.data, p.is_keyframe)));
@@ -1631,8 +1665,10 @@ impl VtEncoder {
         let submit_id = self.next_submit_id;
         self.next_submit_id = self.next_submit_id.wrapping_add(1).max(1);
 
-        // Backpressure: allow at most 2 pipelined frames in flight so Intel Mac never queues up
-        // multi-frame lag or starves ScreenCaptureKit's IOSurface pool.
+        // STRICT hard backpressure cap (`in_flight <= 2`): NEVER enqueue a 3rd+ frame into
+        // VideoToolbox while 2 frames are still in flight! Unbounded submits pin all 6-8
+        // ScreenCaptureKit IOSurfaces inside VideoToolbox on Intel Macs, causing 700ms queue
+        // lag AND starving SCStream's IOSurface pool straight down to 0 FPS.
         {
             let mut st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.last_status != 0 {
@@ -1672,6 +1708,30 @@ impl VtEncoder {
                         "VideoToolbox encode callback failed (OSStatus={err})"
                     ));
                 }
+                if st.in_flight >= 2 {
+                    if let Some(pkt) = st.packets.pop_front() {
+                        if release_pb_after_submit {
+                            CVPixelBufferRelease(pb);
+                        }
+                        return Ok(Some((pkt.data, pkt.is_keyframe)));
+                    }
+                    let stalled = st
+                        .pending_submits
+                        .front()
+                        .is_some_and(|(_, ts)| ts.elapsed() >= Duration::from_millis(600));
+                    if release_pb_after_submit {
+                        CVPixelBufferRelease(pb);
+                    }
+                    if stalled {
+                        return Err(
+                            "VideoToolbox encoder queue stalled (>600ms with 2+ frames in-flight)"
+                                .into(),
+                        );
+                    }
+                    // Drop this incoming frame cleanly without submitting so SCStream's IOSurface
+                    // returns immediately and encoder lag stays strictly <= 2 frames.
+                    return Ok(None);
+                }
             }
             st.pending_submits.push_back((submit_id, Instant::now()));
             st.in_flight = st.in_flight.saturating_add(1);
@@ -1704,6 +1764,7 @@ impl VtEncoder {
             epoch: 0,
         };
         self.last_pts = pts;
+        self.last_submitted_id = submit_id;
         self.last_submit_at = Some(Instant::now());
 
         let mut info_flags = 0u32;

@@ -1713,10 +1713,10 @@ pub async fn serve_authenticated_peer(
         #[cfg(target_os = "macos")]
         {
             let (ax_ok, post_ok) = aether_input::macos_input_permission_state();
-            if !post_ok {
+            if !ax_ok || !post_ok {
                 let _ = aether_input::is_macos_accessibility_trusted(true);
                 let msg = format!(
-                    "macOS 被控端未授予「辅助功能/输入控制」权限（AX={ax_ok}, PostEvent={post_ok}），远程键鼠暂不可用：请在 Mac「系统设置 → 安全性与隐私 → 辅助功能」勾选 AetherDesk（升级后若已勾选，请先点「-」移除再重新添加勾选）"
+                    "告警: macOS 被控端未授予「辅助功能/输入控制」权限（AX={ax_ok}, PostEvent={post_ok}），远程键鼠暂不可用：请在 Mac「系统设置 → 安全性与隐私 → 辅助功能」勾选 AetherDesk（升级后若已勾选，请先点「-」移除再重新添加勾选）"
                 );
                 tracing::warn!("{msg}");
                 let _ = notice_input.send(msg.clone());

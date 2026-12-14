@@ -64,11 +64,23 @@ const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
 const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
 const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
 const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
+const K_CG_MOUSE_EVENT_NUMBER: u32 = 0;
 const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
 const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
+const CLOCK_UPTIME_RAW: i32 = 8;
+
+#[link(name = "System")]
+extern "C" {
+    fn clock_gettime_nsec_np(clock_id: i32) -> u64;
+}
+
+#[inline]
+fn now_uptime_ns() -> u64 {
+    unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+}
 
 const K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT: u64 = 0x0001_0000;
 const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
@@ -131,6 +143,7 @@ extern "C" {
         wheel3: i32,
     ) -> CGEventRef;
     fn CGEventSetType(event: CGEventRef, event_type: u32);
+    fn CGEventSetTimestamp(event: CGEventRef, timestamp: u64);
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: CGEventRef);
@@ -278,12 +291,14 @@ pub fn deliver_dropped_files_macos(
     unsafe {
         let down = CGEventCreateKeyboardEvent(src, 0x09, true);
         if !down.is_null() {
+            CGEventSetTimestamp(down, now_uptime_ns());
             CGEventSetFlags(down, K_CG_EVENT_FLAG_MASK_COMMAND);
             CGEventPost(K_CG_HID_EVENT_TAP, down);
             CFRelease(down as CFTypeRef);
         }
         let up = CGEventCreateKeyboardEvent(src, 0x09, false);
         if !up.is_null() {
+            CGEventSetTimestamp(up, now_uptime_ns());
             CGEventSetFlags(up, K_CG_EVENT_FLAG_MASK_COMMAND);
             CGEventPost(K_CG_HID_EVENT_TAP, up);
             CFRelease(up as CFTypeRef);
@@ -336,6 +351,7 @@ pub struct MacInjector {
     last_click_pos: CGPoint,
     last_click_btn: Option<MouseButtonKind>,
     click_count: i64,
+    event_number: i64,
     prompted_permission: bool,
     last_perm_check: Option<Instant>,
     cached_post_trusted: bool,
@@ -358,6 +374,7 @@ impl MacInjector {
             last_click_pos: CGPoint::default(),
             last_click_btn: None,
             click_count: 1,
+            event_number: 1,
             prompted_permission: false,
             last_perm_check: Some(Instant::now()),
             cached_post_trusted: ax_ok && post_ok,
@@ -408,7 +425,7 @@ impl MacInjector {
             return Ok(());
         }
         anyhow::bail!(
-            "macOS 被控端缺少「辅助功能/输入控制」权限（AX={ax_ok}, PostEvent={post_ok}）：请在 Mac「系统设置 → 安全性与隐私 → 辅助功能」中勾选 AetherDesk；若升级后列表里已显示勾选，请先选中 AetherDesk 点「-」移除再重新添加勾选（或重启应用）"
+            "告警: macOS 被控端缺少「辅助功能/输入控制」权限（AX={ax_ok}, PostEvent={post_ok}）：请在 Mac「系统设置 → 安全性与隐私 → 辅助功能」勾选 AetherDesk；若升级后已显示勾选，请先点「-」移除再重新添加勾选"
         )
     }
 
@@ -480,6 +497,7 @@ impl MacInjector {
                 unsafe {
                     let ev = CGEventCreateMouseEvent(source, ev_type, pt, btn);
                     if !ev.is_null() {
+                        CGEventSetTimestamp(ev, now_uptime_ns());
                         CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx);
                         CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy);
                         if self.mod_flags != 0 {
@@ -507,6 +525,7 @@ impl MacInjector {
                     };
                     let ev = CGEventCreateMouseEvent(source, ev_type, next, K_CG_MOUSE_BUTTON_LEFT);
                     if !ev.is_null() {
+                        CGEventSetTimestamp(ev, now_uptime_ns());
                         CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, i64::from(dx));
                         CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, i64::from(dy));
                         CGEventPost(K_CG_HID_EVENT_TAP, ev);
@@ -560,6 +579,7 @@ impl MacInjector {
                     } else {
                         self.click_count = 1;
                     }
+                    self.event_number = self.event_number.wrapping_add(1).max(1);
                     self.last_click_at = Some(now);
                     self.last_click_pos = pt;
                     self.last_click_btn = Some(button);
@@ -567,6 +587,12 @@ impl MacInjector {
                 unsafe {
                     let ev = CGEventCreateMouseEvent(source, ev_type, pt, cg_btn);
                     if !ev.is_null() {
+                        CGEventSetTimestamp(ev, now_uptime_ns());
+                        CGEventSetIntegerValueField(
+                            ev,
+                            K_CG_MOUSE_EVENT_NUMBER,
+                            self.event_number,
+                        );
                         CGEventSetIntegerValueField(
                             ev,
                             K_CG_MOUSE_EVENT_CLICK_STATE,
@@ -609,6 +635,7 @@ impl MacInjector {
                         0,
                     );
                     if !ev.is_null() {
+                        CGEventSetTimestamp(ev, now_uptime_ns());
                         CGEventPost(K_CG_HID_EVENT_TAP, ev);
                         CFRelease(ev as CFTypeRef);
                     }
@@ -640,6 +667,7 @@ impl MacInjector {
                     unsafe {
                         let ev = CGEventCreateKeyboardEvent(source, vk, pressed);
                         if !ev.is_null() {
+                            CGEventSetTimestamp(ev, now_uptime_ns());
                             if is_modifier {
                                 CGEventSetType(ev, K_CG_EVENT_FLAGS_CHANGED);
                             }

@@ -334,6 +334,7 @@ extern "C" {
 }
 
 const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+const QOS_CLASS_UTILITY: u32 = 0x11;
 
 fn ensure_screencapturekit_loaded() -> bool {
     static LOADED: OnceLock<bool> = OnceLock::new();
@@ -418,7 +419,9 @@ pub fn find_monitor_index_by_name(name: &str) -> Option<u32> {
 struct SharedFrameSlot {
     mutex: Mutex<Option<CapturedDesktopFrame>>,
     cv: Condvar,
+    epoch: Instant,
     frames_received: AtomicU64,
+    last_frame_ms: AtomicU64,
     video_callbacks: AtomicU64,
     stream_stopped: AtomicBool,
     logged_first_frame: AtomicBool,
@@ -430,7 +433,9 @@ impl SharedFrameSlot {
         Arc::new(Self {
             mutex: Mutex::new(None),
             cv: Condvar::new(),
+            epoch: Instant::now(),
             frames_received: AtomicU64::new(0),
+            last_frame_ms: AtomicU64::new(0),
             video_callbacks: AtomicU64::new(0),
             stream_stopped: AtomicBool::new(false),
             logged_first_frame: AtomicBool::new(false),
@@ -440,15 +445,33 @@ impl SharedFrameSlot {
 
     fn push(&self, frame: CapturedDesktopFrame) {
         self.frames_received.fetch_add(1, Ordering::Release);
+        let now_ms = (self.epoch.elapsed().as_millis() as u64).max(1);
+        self.last_frame_ms.store(now_ms, Ordering::Release);
         let mut g = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
         *g = Some(frame);
         self.cv.notify_one();
+    }
+
+    fn last_frame_age(&self) -> Option<Duration> {
+        let last_ms = self.last_frame_ms.load(Ordering::Acquire);
+        if last_ms == 0 {
+            return None;
+        }
+        Some(
+            self.epoch
+                .elapsed()
+                .saturating_sub(Duration::from_millis(last_ms)),
+        )
     }
 
     fn mark_stopped(&self, err_desc: String) {
         *self.stop_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(err_desc);
         self.stream_stopped.store(true, Ordering::Release);
         self.cv.notify_all();
+    }
+
+    fn try_take(&self) -> Option<CapturedDesktopFrame> {
+        self.mutex.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 
     fn take_wait(&self, timeout: Duration) -> Option<CapturedDesktopFrame> {
@@ -953,8 +976,6 @@ struct ActiveScStream {
     stream: *mut Object,
     delegate: *mut Object,
     video_queue: DispatchQueueRef,
-    audio_queue: DispatchQueueRef,
-    has_audio: bool,
     use_nv12: bool,
     cap_w: u32,
     cap_h: u32,
@@ -984,11 +1005,39 @@ impl Drop for ActiveScStream {
                 dispatch_release(self.video_queue);
                 self.video_queue = ptr::null_mut();
             }
+            let _ = self.slot_raw;
+        }
+    }
+}
+
+/// Independent best-effort macOS 13+ ScreenCaptureKit system audio stream.
+/// Decoupled from the primary video `SCStream` so Intel CoreAudio tap clock stalls,
+/// audio TCC issues, or `updateConfiguration:` resolution switches can NEVER freeze video at 0 FPS!
+struct ActiveScAudioStream {
+    stream: *mut Object,
+    delegate: *mut Object,
+    audio_queue: DispatchQueueRef,
+}
+
+unsafe impl Send for ActiveScAudioStream {}
+
+impl Drop for ActiveScAudioStream {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.stream.is_null() {
+                let stop_block = ConcreteBlock::new(|_err: *mut Object| {}).copy();
+                let _: () = msg_send![self.stream, stopCaptureWithCompletionHandler: &*stop_block];
+                let _: () = msg_send![self.stream, release];
+                self.stream = ptr::null_mut();
+            }
+            if !self.delegate.is_null() {
+                let _: () = msg_send![self.delegate, release];
+                self.delegate = ptr::null_mut();
+            }
             if !self.audio_queue.is_null() {
                 dispatch_release(self.audio_queue);
                 self.audio_queue = ptr::null_mut();
             }
-            let _ = self.slot_raw;
         }
     }
 }
@@ -1049,9 +1098,10 @@ unsafe fn build_sc_stream_configuration(
         let _: () = msg_send![cfg, setColorSpaceName: kCGColorSpaceSRGB];
     }
     let _: () = msg_send![cfg, setShowsCursor: NO];
-    // Queue depth 8 (Apple's recommended max) keeps ScreenCaptureKit smoothly fed on Intel Macs
-    // while 1-2 CVPixelBuffers are in-flight inside VideoToolbox hardware encode.
-    let _: () = msg_send![cfg, setQueueDepth: 8isize];
+    // Queue depth 6 on Intel Macs avoids saturating WindowServer's compositor pool while keeping
+    // headroom for up to 2 in-flight VideoToolbox frames; Apple Silicon uses 8.
+    let q_depth: isize = if cfg!(target_arch = "aarch64") { 8 } else { 6 };
+    let _: () = msg_send![cfg, setQueueDepth: q_depth];
     let min_interval = CMTimeMake(1, 60);
     let _: () = msg_send![cfg, setMinimumFrameInterval: min_interval];
 
@@ -1072,13 +1122,86 @@ unsafe fn build_sc_stream_configuration(
     Ok((cfg, has_audio_capture == YES))
 }
 
-fn start_sc_stream_for_display(
+unsafe fn fetch_sc_display_retained(target_id: CGDirectDisplayID) -> anyhow::Result<*mut Object> {
+    let sync_state = Arc::new((Mutex::new(None::<Result<usize, String>>), Condvar::new()));
+    let sync_cb = sync_state.clone();
+    let handler = ConcreteBlock::new(move |content: *mut Object, err: *mut Object| {
+        let res = if !err.is_null() || content.is_null() {
+            let msg = if !err.is_null() {
+                nserror_description(err)
+            } else {
+                "null content".into()
+            };
+            Err(format!(
+                "SCShareableContent query failed ({msg}; check Screen Recording permission)"
+            ))
+        } else {
+            let displays_arr: *mut Object = msg_send![content, displays];
+            let count: usize = if displays_arr.is_null() {
+                0
+            } else {
+                msg_send![displays_arr, count]
+            };
+            let mut matched: *mut Object = ptr::null_mut();
+            let mut fallback_first: *mut Object = ptr::null_mut();
+            for i in 0..count {
+                let d: *mut Object = msg_send![displays_arr, objectAtIndex: i];
+                if !d.is_null() {
+                    let did: u32 = msg_send![d, displayID];
+                    if did == target_id {
+                        matched = d;
+                        break;
+                    }
+                    if fallback_first.is_null() {
+                        fallback_first = d;
+                    }
+                }
+            }
+            if matched.is_null() && (target_id == 0 || target_id == CGMainDisplayID()) {
+                matched = fallback_first;
+            }
+            if matched.is_null() {
+                Err(format!(
+                    "SCDisplay for displayID={target_id} not registered in ScreenCaptureKit yet"
+                ))
+            } else {
+                let _: *mut Object = msg_send![matched, retain];
+                Ok(matched as usize)
+            }
+        };
+        let (ref lock, ref cv) = *sync_cb;
+        let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *g = Some(res);
+        cv.notify_one();
+    })
+    .copy();
+
+    let cls = Class::get("SCShareableContent").context("SCShareableContent class missing")?;
+    let _: () = msg_send![cls, getShareableContentWithCompletionHandler: &*handler];
+
+    let (ref lock, ref cv) = *sync_state;
+    let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while g.is_none() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            anyhow::bail!("timed out waiting for SCShareableContent");
+        }
+        let (g2, _) = cv.wait_timeout(g, rem).unwrap_or_else(|p| p.into_inner());
+        g = g2;
+    }
+    match g.take().unwrap() {
+        Ok(p) => Ok(p as *mut Object),
+        Err(e) => anyhow::bail!("{e}"),
+    }
+}
+
+fn start_sc_video_stream_for_display(
     display: &MacDisplayInfo,
     cap_w: u32,
     cap_h: u32,
     slot: Arc<SharedFrameSlot>,
     use_nv12: bool,
-    request_audio: bool,
 ) -> anyhow::Result<ActiveScStream> {
     if !ensure_screencapturekit_loaded() {
         anyhow::bail!("ScreenCaptureKit.framework unavailable (requires macOS 12.3+)");
@@ -1089,82 +1212,7 @@ fn start_sc_stream_for_display(
             anyhow::bail!("macOS Screen Recording permission not granted yet");
         }
 
-        // Fetch SCShareableContent asynchronously and synchronize via Condvar.
-        let sync_state = Arc::new((Mutex::new(None::<Result<usize, String>>), Condvar::new()));
-        let sync_cb = sync_state.clone();
-        let target_id = display.id;
-        let handler = ConcreteBlock::new(move |content: *mut Object, err: *mut Object| {
-            let res = if !err.is_null() || content.is_null() {
-                let msg = if !err.is_null() {
-                    nserror_description(err)
-                } else {
-                    "null content".into()
-                };
-                Err(format!(
-                    "SCShareableContent query failed ({msg}; check Screen Recording permission)"
-                ))
-            } else {
-                let displays_arr: *mut Object = msg_send![content, displays];
-                let count: usize = if displays_arr.is_null() {
-                    0
-                } else {
-                    msg_send![displays_arr, count]
-                };
-                let mut matched: *mut Object = ptr::null_mut();
-                let mut fallback_first: *mut Object = ptr::null_mut();
-                for i in 0..count {
-                    let d: *mut Object = msg_send![displays_arr, objectAtIndex: i];
-                    if !d.is_null() {
-                        let did: u32 = msg_send![d, displayID];
-                        if did == target_id {
-                            matched = d;
-                            break;
-                        }
-                        if fallback_first.is_null() {
-                            fallback_first = d;
-                        }
-                    }
-                }
-                if matched.is_null() && (target_id == 0 || target_id == CGMainDisplayID()) {
-                    matched = fallback_first;
-                }
-                if matched.is_null() {
-                    Err(format!(
-                        "SCDisplay for displayID={target_id} not registered in ScreenCaptureKit yet"
-                    ))
-                } else {
-                    let _: *mut Object = msg_send![matched, retain];
-                    Ok(matched as usize)
-                }
-            };
-            let (ref lock, ref cv) = *sync_cb;
-            let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
-            *g = Some(res);
-            cv.notify_one();
-        })
-        .copy();
-
-        let cls = Class::get("SCShareableContent")
-            .context("SCShareableContent class missing")?;
-        let _: () = msg_send![cls, getShareableContentWithCompletionHandler: &*handler];
-
-        let sc_display_ptr = {
-            let (ref lock, ref cv) = *sync_state;
-            let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
-            let deadline = Instant::now() + Duration::from_secs(4);
-            while g.is_none() {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    anyhow::bail!("timed out waiting for SCShareableContent");
-                }
-                let (g2, _) = cv.wait_timeout(g, rem).unwrap_or_else(|p| p.into_inner());
-                g = g2;
-            }
-            match g.take().unwrap() {
-                Ok(p) => p as *mut Object,
-                Err(e) => anyhow::bail!("{e}"),
-            }
-        };
+        let sc_display_ptr = fetch_sc_display_retained(display.id)?;
 
         let empty_arr: *mut Object = msg_send![class!(NSArray), array];
         let filter_cls = Class::get("SCContentFilter").context("SCContentFilter missing")?;
@@ -1176,8 +1224,9 @@ fn start_sc_stream_for_display(
             anyhow::bail!("SCContentFilter initWithDisplay failed");
         }
 
-        let (cfg, has_audio_capture) =
-            build_sc_stream_configuration(cap_w, cap_h, use_nv12, request_audio)?;
+        // Primary video stream ALWAYS runs with `capturesAudio = NO` so Intel CoreAudio tap clock
+        // stalls or dynamic `updateConfiguration:` resizes can NEVER wedge video delivery at 0 FPS.
+        let (cfg, _) = build_sc_stream_configuration(cap_w, cap_h, use_nv12, false)?;
 
         let del_cls = sc_output_delegate_class();
         let del_alloc: *mut Object = msg_send![del_cls, alloc];
@@ -1201,8 +1250,6 @@ fn start_sc_stream_for_display(
             anyhow::bail!("SCStream initWithFilter failed");
         }
 
-        // Use dedicated user-interactive serial queue for video so Intel CPU scheduling or audio
-        // tap backpressure never delays screen frame delivery.
         let video_attr =
             dispatch_queue_attr_make_with_qos_class(ptr::null(), QOS_CLASS_USER_INTERACTIVE, 0);
         let video_queue = dispatch_queue_create(
@@ -1224,32 +1271,6 @@ fn start_sc_stream_for_display(
             let _: () = msg_send![delegate, release];
             dispatch_release(video_queue);
             anyhow::bail!("SCStream addStreamOutput(screen) failed: {err_str}");
-        }
-        let mut audio_queue: DispatchQueueRef = ptr::null_mut();
-        let mut audio_active = false;
-        if has_audio_capture {
-            let audio_attr =
-                dispatch_queue_attr_make_with_qos_class(ptr::null(), QOS_CLASS_USER_INTERACTIVE, 0);
-            audio_queue = dispatch_queue_create(
-                b"com.yijinglab.aetherdesk.scaudio\0".as_ptr() as *const c_char,
-                audio_attr,
-            );
-            let mut aud_err: *mut Object = ptr::null_mut();
-            let added_aud: BOOL = msg_send![
-                stream,
-                addStreamOutput: delegate
-                type: 1isize
-                sampleHandlerQueue: audio_queue
-                error: &mut aud_err
-            ];
-            if added_aud == YES {
-                audio_active = true;
-            } else {
-                tracing::warn!(
-                    "macOS SCStream audio output disabled ({}); continuing video-only",
-                    nserror_description(aud_err)
-                );
-            }
         }
 
         let start_sync = Arc::new((Mutex::new(None::<Result<(), String>>), Condvar::new()));
@@ -1291,9 +1312,6 @@ fn start_sc_stream_for_display(
                     (*delegate).set_ivar::<*mut c_void>("_slot", ptr::null_mut());
                     let _: () = msg_send![delegate, release];
                     dispatch_release(video_queue);
-                    if !audio_queue.is_null() {
-                        dispatch_release(audio_queue);
-                    }
                     anyhow::bail!("SCStream startCaptureWithCompletionHandler failed: {msg}");
                 }
             }
@@ -1301,20 +1319,17 @@ fn start_sc_stream_for_display(
 
         let disp_name = &display.name;
         tracing::info!(
-            "macOS ScreenCaptureKit active on {} ({}x{} px, fmt={}, audio={})",
+            "macOS ScreenCaptureKit video stream active on {} ({}x{} px, fmt={})",
             disp_name,
             cap_w,
             cap_h,
             if use_nv12 { "420v-NV12" } else { "BGRA" },
-            audio_active
         );
 
         Ok(ActiveScStream {
             stream,
             delegate,
             video_queue,
-            audio_queue,
-            has_audio: audio_active,
             use_nv12,
             cap_w,
             cap_h,
@@ -1324,35 +1339,166 @@ fn start_sc_stream_for_display(
     }
 }
 
-fn open_sc_with_audio_fallback(
+/// Starts a lightweight, isolated macOS 13+ system-audio `SCStream` (`64x64 @ 1 fps` minimal
+/// dummy video with ONLY `SCStreamOutputTypeAudio` attached) so audio faults never impact video.
+fn start_sc_audio_only_stream(display: &MacDisplayInfo) -> anyhow::Result<ActiveScAudioStream> {
+    if !ensure_screencapturekit_loaded() {
+        anyhow::bail!("ScreenCaptureKit unavailable");
+    }
+    unsafe {
+        if !CGPreflightScreenCaptureAccess() {
+            anyhow::bail!("Screen Recording permission not granted");
+        }
+        let cfg_cls = Class::get("SCStreamConfiguration").context("SCStreamConfiguration missing")?;
+        let cfg_alloc: *mut Object = msg_send![cfg_cls, alloc];
+        let cfg: *mut Object = msg_send![cfg_alloc, init];
+        if cfg.is_null() {
+            anyhow::bail!("SCStreamConfiguration init failed");
+        }
+        let has_audio: BOOL = msg_send![cfg, respondsToSelector: sel!(setCapturesAudio:)];
+        if has_audio != YES {
+            let _: () = msg_send![cfg, release];
+            anyhow::bail!("ScreenCaptureKit audio capture requires macOS 13+");
+        }
+        let _: () = msg_send![cfg, setWidth: 64usize];
+        let _: () = msg_send![cfg, setHeight: 64usize];
+        let _: () = msg_send![cfg, setPixelFormat: K_CV_PIXEL_FORMAT_BGRA];
+        let _: () = msg_send![cfg, setShowsCursor: NO];
+        let _: () = msg_send![cfg, setQueueDepth: 1isize];
+        let min_interval = CMTimeMake(1, 1);
+        let _: () = msg_send![cfg, setMinimumFrameInterval: min_interval];
+        let _: () = msg_send![cfg, setCapturesAudio: YES];
+        let _: () = msg_send![cfg, setSampleRate: 48_000isize];
+        let _: () = msg_send![cfg, setChannelCount: 2isize];
+        let has_excl: BOOL =
+            msg_send![cfg, respondsToSelector: sel!(setExcludesCurrentProcessAudio:)];
+        if has_excl == YES {
+            let _: () = msg_send![cfg, setExcludesCurrentProcessAudio: YES];
+        }
+
+        let sc_display_ptr = match fetch_sc_display_retained(display.id) {
+            Ok(d) => d,
+            Err(e) => {
+                let _: () = msg_send![cfg, release];
+                return Err(e);
+            }
+        };
+        let empty_arr: *mut Object = msg_send![class!(NSArray), array];
+        let filter_cls = Class::get("SCContentFilter").context("SCContentFilter missing")?;
+        let filter_alloc: *mut Object = msg_send![filter_cls, alloc];
+        let filter: *mut Object =
+            msg_send![filter_alloc, initWithDisplay: sc_display_ptr excludingWindows: empty_arr];
+        let _: () = msg_send![sc_display_ptr, release];
+        if filter.is_null() {
+            let _: () = msg_send![cfg, release];
+            anyhow::bail!("SCContentFilter initWithDisplay failed for audio stream");
+        }
+
+        let del_cls = sc_output_delegate_class();
+        let del_alloc: *mut Object = msg_send![del_cls, alloc];
+        let delegate: *mut Object = msg_send![del_alloc, init];
+        (*delegate).set_ivar::<*mut c_void>("_slot", ptr::null_mut());
+
+        let stream_cls = Class::get("SCStream").context("SCStream missing")?;
+        let stream_alloc: *mut Object = msg_send![stream_cls, alloc];
+        let stream: *mut Object = msg_send![
+            stream_alloc,
+            initWithFilter: filter
+            configuration: cfg
+            delegate: delegate
+        ];
+        let _: () = msg_send![filter, release];
+        let _: () = msg_send![cfg, release];
+        if stream.is_null() {
+            let _: () = msg_send![delegate, release];
+            anyhow::bail!("audio SCStream initWithFilter failed");
+        }
+
+        let audio_attr = dispatch_queue_attr_make_with_qos_class(ptr::null(), QOS_CLASS_UTILITY, 0);
+        let audio_queue = dispatch_queue_create(
+            b"com.yijinglab.aetherdesk.scaudio\0".as_ptr() as *const c_char,
+            audio_attr,
+        );
+        let mut aud_err: *mut Object = ptr::null_mut();
+        let added_aud: BOOL = msg_send![
+            stream,
+            addStreamOutput: delegate
+            type: 1isize
+            sampleHandlerQueue: audio_queue
+            error: &mut aud_err
+        ];
+        if added_aud != YES {
+            let err_str = nserror_description(aud_err);
+            let _: () = msg_send![stream, release];
+            let _: () = msg_send![delegate, release];
+            dispatch_release(audio_queue);
+            anyhow::bail!("audio SCStream addStreamOutput(audio) failed: {err_str}");
+        }
+
+        let start_sync = Arc::new((Mutex::new(None::<Result<(), String>>), Condvar::new()));
+        let start_cb = start_sync.clone();
+        let start_block = ConcreteBlock::new(move |err: *mut Object| {
+            let res = if err.is_null() {
+                Ok(())
+            } else {
+                Err(nserror_description(err))
+            };
+            let (ref lock, ref cv) = *start_cb;
+            let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+            *g = Some(res);
+            cv.notify_one();
+        })
+        .copy();
+        let _: () = msg_send![stream, startCaptureWithCompletionHandler: &*start_block];
+        {
+            let (ref lock, ref cv) = *start_sync;
+            let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while g.is_none() {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (g2, _) = cv.wait_timeout(g, rem).unwrap_or_else(|p| p.into_inner());
+                g = g2;
+            }
+            match g.take() {
+                Some(Ok(())) => {}
+                other => {
+                    let msg = match other {
+                        Some(Err(e)) => e,
+                        None => "timed out after 3s".into(),
+                        Some(Ok(())) => unreachable!(),
+                    };
+                    let _: () = msg_send![stream, release];
+                    let _: () = msg_send![delegate, release];
+                    dispatch_release(audio_queue);
+                    anyhow::bail!("audio SCStream startCapture failed: {msg}");
+                }
+            }
+        }
+
+        tracing::info!("macOS ScreenCaptureKit isolated system-audio stream active (48 kHz stereo)");
+        Ok(ActiveScAudioStream {
+            stream,
+            delegate,
+            audio_queue,
+        })
+    }
+}
+
+fn open_sc_video_only(
     display: &MacDisplayInfo,
     cap_w: u32,
     cap_h: u32,
     slot: Arc<SharedFrameSlot>,
 ) -> anyhow::Result<ActiveScStream> {
-    // 1) Preferred zero-copy GPU NV12 ('420v' BT.709) + system audio
-    match start_sc_stream_for_display(display, cap_w, cap_h, slot.clone(), true, true) {
-        Ok(s) => Ok(s),
-        Err(err_nv12_audio) => {
-            tracing::warn!(
-                "macOS SCStream (420v+audio) failed ({err_nv12_audio:#}); retrying BGRA+audio"
-            );
-            // 2) Zero-copy GPU BGRA + system audio (preserves audio if GPU rejected 420v)
-            match start_sc_stream_for_display(display, cap_w, cap_h, slot.clone(), false, true) {
-                Ok(s) => Ok(s),
-                Err(err_bgra_audio) => {
-                    tracing::warn!(
-                        "macOS SCStream (BGRA+audio) failed ({err_bgra_audio:#}); retrying 420v video-only"
-                    );
-                    // 3) Zero-copy GPU NV12 video-only -> BGRA video-only
-                    start_sc_stream_for_display(display, cap_w, cap_h, slot.clone(), true, false)
-                        .or_else(|_| {
-                            start_sc_stream_for_display(display, cap_w, cap_h, slot, false, false)
-                        })
-                }
-            }
-        }
-    }
+    start_sc_video_stream_for_display(display, cap_w, cap_h, slot.clone(), true).or_else(|err| {
+        tracing::warn!(
+            "macOS SCStream (420v-NV12 video-only) failed ({err:#}); retrying BGRA video-only"
+        );
+        start_sc_video_stream_for_display(display, cap_w, cap_h, slot, false)
+    })
 }
 
 pub struct MacCapturer {
@@ -1362,9 +1508,13 @@ pub struct MacCapturer {
     target_max: (u32, u32),
     slot: Arc<SharedFrameSlot>,
     stream: Option<ActiveScStream>,
+    audio_stream: Option<ActiveScAudioStream>,
     stream_started_at: Instant,
     seeded_initial_frame: bool,
-    retried_video_only: bool,
+    sc_recoveries: u32,
+    last_stall_probe_at: Instant,
+    last_stall_probe_hash: Option<u64>,
+    last_stall_probe_frame_count: u64,
     cg_fallback_active: bool,
     last_cg_poll_at: Instant,
     last_cg_hash: Option<u64>,
@@ -1400,7 +1550,7 @@ impl MacCapturer {
         let native_h = display.pixel_h;
         let slot = SharedFrameSlot::new();
         let (stream, cg_fallback_active) =
-            match open_sc_with_audio_fallback(&display, native_w, native_h, slot.clone()) {
+            match open_sc_video_only(&display, native_w, native_h, slot.clone()) {
                 Ok(s) => (Some(s), false),
                 Err(sc_err) => {
                     // Fall back to CoreGraphics display snapshot polling when ScreenCaptureKit fails
@@ -1418,6 +1568,15 @@ impl MacCapturer {
                     }
                 }
             };
+        let audio_stream = match start_sc_audio_only_stream(&display) {
+            Ok(a) => Some(a),
+            Err(err) => {
+                tracing::warn!(
+                    "macOS isolated SCStream system audio unavailable ({err:#}); continuing video-only"
+                );
+                None
+            }
+        };
         let now = Instant::now();
         Ok(Self {
             display,
@@ -1426,9 +1585,13 @@ impl MacCapturer {
             target_max: (native_w, native_h),
             slot,
             stream,
+            audio_stream,
             stream_started_at: now,
             seeded_initial_frame: cg_fallback_active,
-            retried_video_only: false,
+            sc_recoveries: 0,
+            last_stall_probe_at: now,
+            last_stall_probe_hash: None,
+            last_stall_probe_frame_count: 0,
             cg_fallback_active,
             last_cg_poll_at: now - Duration::from_secs(1),
             last_cg_hash: None,
@@ -1450,20 +1613,21 @@ impl MacCapturer {
         if active.cap_w == want_w && active.cap_h == want_h {
             return;
         }
+        let slot_upd = self.slot.clone();
         unsafe {
-            let Ok((cfg, _)) =
-                build_sc_stream_configuration(want_w, want_h, active.use_nv12, active.has_audio)
+            let Ok((cfg, _)) = build_sc_stream_configuration(want_w, want_h, active.use_nv12, false)
             else {
                 return;
             };
             let upd_block = ConcreteBlock::new(move |err: *mut Object| {
                 if !err.is_null() {
+                    let desc = nserror_description(err);
                     tracing::warn!(
-                        "macOS SCStream updateConfiguration({}x{}) failed: {}",
+                        "macOS SCStream updateConfiguration({}x{}) failed: {desc}; scheduling stream recovery",
                         want_w,
                         want_h,
-                        nserror_description(err)
                     );
+                    slot_upd.mark_stopped(format!("updateConfiguration({want_w}x{want_h}): {desc}"));
                 }
             })
             .copy();
@@ -1526,7 +1690,7 @@ impl MacCapturer {
         let (cap_w, cap_h) =
             compute_scaled_capture_dims(next.pixel_w, next.pixel_h, self.target_max.0, self.target_max.1);
         let slot = SharedFrameSlot::new();
-        let (stream, cg_fb) = match open_sc_with_audio_fallback(&next, cap_w, cap_h, slot.clone()) {
+        let (stream, cg_fb) = match open_sc_video_only(&next, cap_w, cap_h, slot.clone()) {
             Ok(s) => (Some(s), false),
             Err(sc_err) => {
                 if let Some(seed) =
@@ -1551,7 +1715,10 @@ impl MacCapturer {
         self.display.pixel_h = cap_h;
         self.stream_started_at = Instant::now();
         self.seeded_initial_frame = cg_fb;
-        self.retried_video_only = false;
+        self.sc_recoveries = 0;
+        self.last_stall_probe_at = Instant::now();
+        self.last_stall_probe_hash = None;
+        self.last_stall_probe_frame_count = 0;
         self.cg_fallback_active = cg_fb;
         self.last_cg_hash = None;
         self.reacquire_gen = self.reacquire_gen.wrapping_add(1);
@@ -1565,19 +1732,61 @@ impl MacCapturer {
         anyhow::bail!("macOS display {device_name} not active yet")
     }
 
+    fn restart_sc_video_or_fallback(&mut self, reason: &str) {
+        self.stream = None;
+        if self.sc_recoveries < 2 {
+            self.sc_recoveries += 1;
+            let (cap_w, cap_h) = compute_scaled_capture_dims(
+                self.native_w,
+                self.native_h,
+                self.target_max.0,
+                self.target_max.1,
+            );
+            let fresh_slot = SharedFrameSlot::new();
+            tracing::warn!(
+                "macOS SCStream recovery #{}/2 ({reason}); reopening video-only stream ({cap_w}x{cap_h})",
+                self.sc_recoveries
+            );
+            match open_sc_video_only(&self.display, cap_w, cap_h, fresh_slot.clone()) {
+                Ok(s) => {
+                    self.slot = fresh_slot;
+                    self.stream = Some(s);
+                    self.stream_started_at = Instant::now();
+                    self.last_stall_probe_at = Instant::now();
+                    self.last_stall_probe_hash = None;
+                    self.last_stall_probe_frame_count = 0;
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "macOS SCStream restart failed ({err:#}); activating CoreGraphics live fallback"
+                    );
+                }
+            }
+        } else {
+            tracing::warn!(
+                "macOS SCStream stalled repeatedly ({reason}); activating CoreGraphics 30 FPS live capture"
+            );
+        }
+        self.cg_fallback_active = true;
+    }
+
     pub fn poll_next(&mut self, timeout_ms: u32) -> anyhow::Result<CaptureTick> {
-        // Self-heal if ScreenCaptureKit stalls or stops with an error on Intel Macs:
-        // 1) After 250ms with 0 SCStream frames (static desktop or stalled tap), seed frame #1 via
-        //    CoreGraphics so the Viewer shows the desktop immediately instead of a blank window.
-        // 2) After 1.4s with 0 SCStream frames (or on `stream:didStopWithError:`), restart SCStream
-        //    in video-only mode (`setCapturesAudio: NO`) to bypass Intel audio-tap deadlocks.
-        // 3) If video-only SCStream still emits 0 frames after 1.6s or stops, promote CoreGraphics
-        //    live capture (30 FPS change-hashed) so video never stays at 0 FPS.
+        // Self-heal if ScreenCaptureKit stalls or stops on Intel Macs (even mid-session after
+        // initial frames!):
+        // 1) After 250 ms with 0 SCStream frames, seed frame #1 via CoreGraphics immediately.
+        // 2) On explicit `didStopWithError:` / `updateConfiguration:` failure / 3s 0-callback start,
+        //    reopen video-only SCStream (up to 2x) then promote CoreGraphics 30 FPS live capture.
+        // 3) Silent mid-session freeze watchdog: if SCStream emits 0 frames for >=2.0 s, take a
+        //    lightweight CoreGraphics hash probe; if 1.6 s later SCStream STILL emitted 0 frames
+        //    while desktop pixels CHANGED, deliver the fresh frame immediately and recover SCStream
+        //    (0 false positives on truly static desktops, guaranteed escape from 0 FPS freezes!).
         if !self.cg_fallback_active {
             let sc_frames = self.slot.frames_received.load(Ordering::Acquire);
             let cb_count = self.slot.video_callbacks.load(Ordering::Acquire);
             let sc_stopped = self.slot.stream_stopped.load(Ordering::Acquire);
             let elapsed = self.stream_started_at.elapsed();
+            let since_last_frame = self.slot.last_frame_age().unwrap_or(elapsed);
 
             if !self.seeded_initial_frame && sc_frames == 0 && elapsed >= Duration::from_millis(250)
             {
@@ -1604,75 +1813,54 @@ impl MacCapturer {
                 }
             }
 
-            // CRITICAL: ScreenCaptureKit is damage-driven and emits `SCFrameStatusIdle` callbacks
-            // (`cb_count > 0`, `pb == NULL`) when the desktop is still! Never kill a healthy live
-            // SCStream just because the screen stayed static for 1.4s — only recover when SCStream
-            // explicitly stopped OR delivered zero callbacks of any kind for 3 seconds.
-            let needs_recovery =
-                sc_stopped || (sc_frames == 0 && cb_count == 0 && elapsed >= Duration::from_secs(3));
-            if needs_recovery {
-                let had_audio = self.stream.as_ref().is_some_and(|s| s.has_audio);
+            if sc_stopped || (sc_frames == 0 && cb_count == 0 && elapsed >= Duration::from_secs(3)) {
                 let stop_err = self
                     .slot
                     .stop_error
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone();
-                if had_audio && !self.retried_video_only {
-                    self.retried_video_only = true;
-                    tracing::warn!(
-                        "macOS SCStream produced 0 frames (callbacks={cb_count}, stopped={sc_stopped}, err={stop_err:?}); restarting video-only without audio tap"
-                    );
-                    self.stream = None;
-                    let (cap_w, cap_h) = compute_scaled_capture_dims(
-                        self.native_w,
-                        self.native_h,
-                        self.target_max.0,
-                        self.target_max.1,
-                    );
-                    let fresh_slot = SharedFrameSlot::new();
-                    match start_sc_stream_for_display(
-                        &self.display,
-                        cap_w,
-                        cap_h,
-                        fresh_slot.clone(),
-                        true,
-                        false,
-                    )
-                    .or_else(|_| {
-                        start_sc_stream_for_display(
-                            &self.display,
-                            cap_w,
-                            cap_h,
-                            fresh_slot.clone(),
-                            false,
-                            false,
-                        )
-                    }) {
-                        Ok(s) => {
-                            self.slot = fresh_slot;
-                            self.stream = Some(s);
-                            self.stream_started_at = Instant::now();
+                self.restart_sc_video_or_fallback(&format!(
+                    "stopped={sc_stopped}, frames={sc_frames}, callbacks={cb_count}, err={stop_err:?}"
+                ));
+            } else if since_last_frame >= Duration::from_secs(2)
+                && self.last_stall_probe_at.elapsed() >= Duration::from_millis(1600)
+            {
+                self.last_stall_probe_at = Instant::now();
+                let probe_max_w = self.target_max.0.min(1920);
+                let probe_max_h = self.target_max.1.min(1200);
+                if let Some(mut img) =
+                    capture_display_cg_image(self.display.id, probe_max_w, probe_max_h)
+                {
+                    let h = fast_bgra_hash(&img.bgra_bytes);
+                    if self.last_stall_probe_frame_count != sc_frames
+                        || self.last_stall_probe_hash.is_none()
+                    {
+                        self.last_stall_probe_frame_count = sc_frames;
+                        self.last_stall_probe_hash = Some(h);
+                    } else if self.last_stall_probe_hash != Some(h) {
+                        self.last_stall_probe_hash = Some(h);
+                        self.last_cg_hash = Some(h);
+                        self.restart_sc_video_or_fallback(
+                            "silent 0 FPS freeze detected (desktop changed while SCStream emitted 0 frames)",
+                        );
+                        img.timestamp_us = self.started_at.elapsed().as_micros() as u64;
+                        if img.width != self.display.pixel_w || img.height != self.display.pixel_h {
+                            self.display.pixel_w = img.width;
+                            self.display.pixel_h = img.height;
                         }
-                        Err(err) => {
-                            tracing::warn!(
-                                "macOS video-only SCStream restart failed ({err:#}); activating CoreGraphics live fallback"
-                            );
-                            self.cg_fallback_active = true;
-                        }
+                        let cursor = self.sample_cursor();
+                        return Ok(CaptureTick {
+                            frame: Some(img),
+                            cursor,
+                        });
                     }
-                } else {
-                    tracing::warn!(
-                        "macOS SCStream yielded 0 frames after recovery (callbacks={cb_count}, stopped={sc_stopped}, err={stop_err:?}); switching to CoreGraphics live capture"
-                    );
-                    self.stream = None;
-                    self.cg_fallback_active = true;
                 }
             }
         }
 
         let mut frame = if self.cg_fallback_active {
-            if let Some(queued) = self.slot.take_wait(Duration::from_millis(1)) {
+            if let Some(queued) = self.slot.try_take() {
                 self.last_cg_poll_at = Instant::now();
                 self.last_cg_hash = Some(fast_bgra_hash(&queued.bgra_bytes));
                 Some(queued)
@@ -1694,9 +1882,11 @@ impl MacCapturer {
             } else {
                 None
             }
+        } else if timeout_ms == 0 {
+            self.slot.try_take()
         } else {
             self.slot
-                .take_wait(Duration::from_millis(u64::from(timeout_ms.clamp(1, 50))))
+                .take_wait(Duration::from_millis(u64::from(timeout_ms.min(50))))
         };
 
         if let Some(ref mut f) = frame {

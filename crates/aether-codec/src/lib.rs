@@ -859,6 +859,8 @@ pub struct ScreenEncoder {
     #[cfg(target_os = "macos")]
     vt_bt709: bool,
     #[cfg(target_os = "macos")]
+    vt_hevc_slow_streak: u8,
+    #[cfg(target_os = "macos")]
     last_mac_pb: Option<videotoolbox::RetainedCvPixelBuffer>,
     #[cfg(target_os = "macos")]
     last_mac_pb_at: Option<std::time::Instant>,
@@ -949,6 +951,8 @@ impl ScreenEncoder {
             vt_hw: None,
             #[cfg(target_os = "macos")]
             vt_bt709: false,
+            #[cfg(target_os = "macos")]
+            vt_hevc_slow_streak: 0,
             #[cfg(target_os = "macos")]
             last_mac_pb: None,
             #[cfg(target_os = "macos")]
@@ -1184,6 +1188,7 @@ impl ScreenEncoder {
         #[cfg(target_os = "macos")]
         {
             self.vt_hw = None;
+            self.vt_hevc_slow_streak = 0;
             if hevc {
                 self.hevc_failed = false;
             }
@@ -2551,6 +2556,7 @@ impl ScreenEncoder {
                     match enc_res {
                         Ok(Some((bitstream, is_keyframe))) => {
                             self.idr_submitted_since_drop |= force_idr;
+                            self.note_vt_output_health(is_keyframe);
                             return Ok(self.filter_hw_output(
                                 bitstream,
                                 is_keyframe,
@@ -2568,14 +2574,7 @@ impl ScreenEncoder {
                             return Ok(None);
                         }
                         Err(err) => {
-                            tracing::warn!(
-                                "macOS VideoToolbox encode failed ({err}); falling back to OpenH264"
-                            );
-                            self.vt_hw = None;
-                            self.last_mac_pb = None;
-                            self.last_mac_pb_at = None;
-                            self.hw_retry_after =
-                                Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                            self.handle_vt_encode_error("BGRA/NV12 encode", &err);
                             force_idr = true;
                         }
                     }
@@ -2933,11 +2932,7 @@ impl ScreenEncoder {
                             return Ok(None);
                         }
                         Err(err) => {
-                            tracing::warn!(
-                                "macOS VideoToolbox reencode failed ({err}); resetting session"
-                            );
-                            self.vt_hw = None;
-                            self.force_next_idr = true;
+                            self.handle_vt_encode_error("reencode", &err);
                             return Ok(None);
                         }
                     }
@@ -3029,6 +3024,7 @@ impl ScreenEncoder {
                 };
                 match polled {
                     Ok(Some((bitstream, is_keyframe))) => {
+                        self.note_vt_output_health(is_keyframe);
                         if let Some(pkt) =
                             self.filter_hw_output(bitstream, is_keyframe, w, h, bt709)
                         {
@@ -3037,15 +3033,72 @@ impl ScreenEncoder {
                     }
                     Ok(None) => return Ok(None),
                     Err(err) => {
-                        tracing::warn!("macOS VideoToolbox pending poll failed: {err}");
-                        self.vt_hw = None;
-                        self.force_next_idr = true;
+                        self.handle_vt_encode_error("pending poll", &err);
                         return Ok(None);
                     }
                 }
             }
         }
         Ok(None)
+    }
+
+    /// Monitors genuine steady-state non-IDR GPU encode time on macOS HEVC; if an older Intel
+    /// Mac's HEVC block sustains >=120 ms/frame across 6 consecutive P-frames, steps down cleanly
+    /// to VideoToolbox H.264 HW (5-12 ms / 60 FPS) without false-triggering on fast T2/AMD HEVC.
+    #[cfg(target_os = "macos")]
+    fn note_vt_output_health(&mut self, is_keyframe: bool) {
+        if self.active_codec != VideoCodec::Hevc || is_keyframe {
+            return;
+        }
+        let gpu_us = self
+            .vt_hw
+            .as_ref()
+            .map(videotoolbox::VtEncoder::last_gpu_encode_us)
+            .unwrap_or(0);
+        if gpu_us >= 120_000 {
+            self.vt_hevc_slow_streak = self.vt_hevc_slow_streak.saturating_add(1);
+            if self.vt_hevc_slow_streak >= 6 {
+                tracing::warn!(
+                    "macOS VideoToolbox HEVC sustained >=120ms/frame (last={}ms); stepping down to VideoToolbox H.264 HW",
+                    gpu_us / 1000
+                );
+                self.hevc_failed = true;
+                self.vt_hw = None;
+                self.vt_hevc_slow_streak = 0;
+                self.hw_retry_after = None;
+                self.force_next_idr = true;
+                self.discard_until_idr = true;
+            }
+        } else if gpu_us > 0 {
+            self.vt_hevc_slow_streak = 0;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn handle_vt_encode_error(&mut self, stage: &str, err: &str) {
+        if self.active_codec == VideoCodec::Hevc && !self.hevc_failed {
+            tracing::warn!(
+                "macOS VideoToolbox HEVC {stage} failed/stalled ({err}); stepping down immediately to VideoToolbox H.264 HW"
+            );
+            self.hevc_failed = true;
+            self.vt_hw = None;
+            self.vt_hevc_slow_streak = 0;
+            self.hw_retry_after = None;
+            self.force_next_idr = true;
+            self.discard_until_idr = true;
+            return;
+        }
+        tracing::warn!(
+            "macOS VideoToolbox {} {stage} failed ({err}); resetting session",
+            self.active_codec.label()
+        );
+        self.vt_hw = None;
+        self.vt_hevc_slow_streak = 0;
+        self.last_mac_pb = None;
+        self.last_mac_pb_at = None;
+        self.hw_retry_after = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        self.force_next_idr = true;
+        self.discard_until_idr = true;
     }
 
     #[cfg(target_os = "macos")]
@@ -3112,6 +3165,7 @@ impl ScreenEncoder {
                     self.h264_fps = self.target_fps;
                     self.h264_bitrate_kbps = self.target_bitrate_kbps;
                     self.vt_bt709 = bt709;
+                    self.vt_hevc_slow_streak = 0;
                     self.frames_since_reconfig = 0;
                     self.vt_hw = Some(enc);
                     return true;
@@ -3206,6 +3260,7 @@ impl ScreenEncoder {
             match enc_res {
                 Ok(Some((bitstream, is_keyframe))) => {
                     self.idr_submitted_since_drop |= force_idr;
+                    self.note_vt_output_health(is_keyframe);
                     if let Some(pkt) = self.filter_hw_output(
                         bitstream,
                         is_keyframe,
@@ -3226,15 +3281,13 @@ impl ScreenEncoder {
                     return Ok(None);
                 }
                 Err(err) => {
-                    tracing::warn!(
-                        "macOS VideoToolbox zero-copy encode failed ({err}); falling back to BGRA"
-                    );
-                    self.vt_hw = None;
-                    self.last_mac_pb = None;
-                    self.last_mac_pb_at = None;
-                    self.hw_retry_after =
-                        Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
-                    self.force_next_idr = true;
+                    let stepped_down_to_h264 = self.active_codec == VideoCodec::Hevc && !self.hevc_failed;
+                    self.handle_vt_encode_error("zero-copy encode", &err);
+                    if stepped_down_to_h264 {
+                        // Retry immediately on VideoToolbox H.264 HW on the next frame without
+                        // dropping to CPU BGRA/OpenH264.
+                        return Ok(None);
+                    }
                 }
             }
         }
