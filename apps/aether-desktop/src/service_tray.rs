@@ -378,9 +378,16 @@ mod win_impl {
     const SWP_FRAMECHANGED_RAW: u32 = 0x0020;
     const SWP_NOMOVE_RAW: u32 = 0x0002;
     const SWP_NOSIZE_RAW: u32 = 0x0001;
+    const WM_SIZE_RAW: u32 = 0x0005;
+    const WM_SHOWWINDOW_RAW: u32 = 0x0018;
     const WM_DISPLAYCHANGE_RAW: u32 = 0x007E;
     const WM_NCDESTROY_RAW: u32 = 0x0082;
     const WM_DPICHANGED_RAW: u32 = 0x02E0;
+    const SIZE_MINIMIZED_RAW: usize = 1;
+    const RDW_INVALIDATE_RAW: u32 = 0x0001;
+    const RDW_ALLCHILDREN_RAW: u32 = 0x0080;
+    const RDW_UPDATENOW_RAW: u32 = 0x0100;
+    const RDW_FRAME_RAW: u32 = 0x0400;
     const MONITOR_DEFAULTTONEAREST_RAW: u32 = 2;
     const LAUNCHER_LOGICAL_WIDTH: i32 = 920;
     const LAUNCHER_LOGICAL_HEIGHT: i32 = 620;
@@ -412,10 +419,13 @@ mod win_impl {
     const DWMWA_CAPTION_COLOR: u32 = 35;
     const DWMWA_TEXT_COLOR: u32 = 36;
     const DWMWCP_ROUND: u32 = 2;
-    // Pure white `#FFFFFF` caption, Slate-900 `#0F172A` text, Slate-300 `#CBD5E1` border (0x00BBGGRR)
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+    const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+    // Pure white `#FFFFFF` caption, Slate-900 `#0F172A` text (0x00BBGGRR); use native
+    // `DWMWA_COLOR_DEFAULT` instead of a custom RGB border color to avoid Windows 11 uDWM's
+    // orphaned `CWindowBorder` 1px ghost outline across tray-hide and virtual-display hot-plugs.
     const MAIN_CAPTION_COLOR_LIGHT: u32 = 0x00FF_FFFF;
     const MAIN_TEXT_COLOR_LIGHT: u32 = 0x002A_170F;
-    const MAIN_BORDER_COLOR_LIGHT: u32 = 0x00E1_D5CB;
 
     type MainSubclassProc = unsafe extern "system" fn(
         hwnd: isize,
@@ -434,6 +444,13 @@ mod win_impl {
         fn DeleteMenu(h_menu: isize, u_position: u32, u_flags: u32) -> i32;
         fn DrawMenuBar(h_wnd: isize) -> i32;
         fn IsZoomed(h_wnd: isize) -> i32;
+        fn IsIconic(h_wnd: isize) -> i32;
+        fn RedrawWindow(
+            h_wnd: isize,
+            lprc_update: *const c_void,
+            hrgn_update: isize,
+            flags: u32,
+        ) -> i32;
         fn GetWindowRect(h_wnd: isize, lp_rect: *mut RawRect) -> i32;
         fn AdjustWindowRectEx(
             lp_rect: *mut RawRect,
@@ -525,11 +542,27 @@ mod win_impl {
         let _ = AdjustWindowRectEx(rc, style, 0, ex_style);
     }
 
+    unsafe fn set_dwm_border_color(hwnd: isize, color: u32) {
+        if hwnd == 0 {
+            return;
+        }
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&color as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+
     /// Re-locks the fixed-size Launcher HWND to its exact DPI-scaled `920x620` logical client area
     /// after `WM_DPICHANGED` or `WM_DISPLAYCHANGE` (virtual display plug/unplug), preventing the
     /// Win32/Slint DPI-desync bug where the outer HWND stays 2x physical size with an empty void.
     unsafe fn enforce_main_window_fixed_dpi_size(hwnd: isize, dpi_hint: Option<u32>) {
-        if hwnd == 0 || ENFORCING_WINDOW_SIZE.swap(true, Ordering::AcqRel) {
+        if hwnd == 0
+            || !IsWindowVisible(HWND(hwnd as *mut c_void)).as_bool()
+            || IsIconic(hwnd) != 0
+            || ENFORCING_WINDOW_SIZE.swap(true, Ordering::AcqRel)
+        {
             return;
         }
         let dpi = dpi_hint
@@ -609,15 +642,48 @@ mod win_impl {
         if super::should_block_main_window_msg(u_msg, w_param) {
             return 0;
         }
+        if u_msg == WM_SHOWWINDOW_RAW {
+            if w_param == 0 {
+                // Explicitly tear down Windows 11 DWM's `CWindowBorder` visual before hiding to
+                // tray so virtual-display topology transitions can never orphan a 1px ghost frame.
+                set_dwm_border_color(hwnd, DWMWA_COLOR_NONE);
+                return DefSubclassProc(hwnd, u_msg, w_param, l_param);
+            }
+            let res = DefSubclassProc(hwnd, u_msg, w_param, l_param);
+            set_dwm_border_color(hwnd, DWMWA_COLOR_DEFAULT);
+            enforce_main_window_fixed_dpi_size(hwnd, None);
+            return res;
+        }
+        if u_msg == WM_SIZE_RAW {
+            if w_param == SIZE_MINIMIZED_RAW {
+                set_dwm_border_color(hwnd, DWMWA_COLOR_NONE);
+            } else if IsWindowVisible(HWND(hwnd as *mut c_void)).as_bool() {
+                set_dwm_border_color(hwnd, DWMWA_COLOR_DEFAULT);
+            }
+            return DefSubclassProc(hwnd, u_msg, w_param, l_param);
+        }
         if u_msg == WM_DPICHANGED_RAW {
             let res = DefSubclassProc(hwnd, u_msg, w_param, l_param);
-            let new_dpi = (w_param & 0xFFFF) as u32;
-            enforce_main_window_fixed_dpi_size(hwnd, Some(new_dpi));
+            if IsWindowVisible(HWND(hwnd as *mut c_void)).as_bool() && IsIconic(hwnd) == 0 {
+                let new_dpi = (w_param & 0xFFFF) as u32;
+                enforce_main_window_fixed_dpi_size(hwnd, Some(new_dpi));
+            }
             return res;
         }
         if u_msg == WM_DISPLAYCHANGE_RAW {
             let res = DefSubclassProc(hwnd, u_msg, w_param, l_param);
-            enforce_main_window_fixed_dpi_size(hwnd, None);
+            if !IsWindowVisible(HWND(hwnd as *mut c_void)).as_bool() || IsIconic(hwnd) != 0 {
+                set_dwm_border_color(hwnd, DWMWA_COLOR_NONE);
+            } else {
+                set_dwm_border_color(hwnd, DWMWA_COLOR_DEFAULT);
+                enforce_main_window_fixed_dpi_size(hwnd, None);
+                let _ = RedrawWindow(
+                    hwnd,
+                    std::ptr::null(),
+                    0,
+                    RDW_FRAME_RAW | RDW_INVALIDATE_RAW | RDW_ALLCHILDREN_RAW | RDW_UPDATENOW_RAW,
+                );
+            }
             return res;
         }
         if u_msg == WM_NCDESTROY_RAW {
@@ -702,13 +768,7 @@ mod win_impl {
             (&text_col as *const u32).cast::<c_void>(),
             std::mem::size_of::<u32>() as u32,
         );
-        let border_col: u32 = MAIN_BORDER_COLOR_LIGHT;
-        let _ = DwmSetWindowAttribute(
-            raw,
-            DWMWA_BORDER_COLOR,
-            (&border_col as *const u32).cast::<c_void>(),
-            std::mem::size_of::<u32>() as u32,
-        );
+        set_dwm_border_color(raw, DWMWA_COLOR_DEFAULT);
     }
 
     unsafe fn locate_main_hwnd() -> HWND {
@@ -730,7 +790,10 @@ mod win_impl {
     pub fn configure_main_window_chrome() {
         unsafe {
             let target = locate_main_hwnd();
-            if !target.0.is_null() {
+            if !target.0.is_null()
+                && IsWindowVisible(target).as_bool()
+                && IsIconic(target.0 as isize) == 0
+            {
                 apply_main_window_chrome(target);
             }
         }
@@ -936,8 +999,8 @@ mod win_impl {
             if target.0.is_null() {
                 return;
             }
-            apply_main_window_chrome(target);
             let _ = ShowWindow(target, SW_RESTORE);
+            apply_main_window_chrome(target);
             let fg = GetForegroundWindow();
             let fg_tid = if !fg.0.is_null() {
                 GetWindowThreadProcessId(fg, None)
