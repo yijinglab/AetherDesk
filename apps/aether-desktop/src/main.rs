@@ -1912,10 +1912,12 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Elevated handoff mode for replacing an executable in a UAC-protected folder
+    // Elevated handoff mode for replacing an executable in a UAC/root-protected folder
     {
         let args: Vec<String> = std::env::args().collect();
-        if let Some(pos) = args.iter().position(|a| a == "--apply-staged-update") {
+        let swap_only = args.iter().position(|a| a == "--apply-staged-update-only");
+        let swap_and_relaunch = args.iter().position(|a| a == "--apply-staged-update");
+        if let Some(pos) = swap_only.or(swap_and_relaunch) {
             let staged_arg = args
                 .get(pos + 1)
                 .ok_or_else(|| anyhow::anyhow!("missing staged update path"))?;
@@ -1931,6 +1933,14 @@ fn main() -> anyhow::Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("missing --target-version for staged update"))?;
             let expected_sha = aether_crypto::parse_sha256_digest(sha_arg)
                 .ok_or_else(|| anyhow::anyhow!("invalid --expected-sha256 hex digest"))?;
+            if swap_only.is_some() {
+                let _ = updater::install_staged_binary_only(
+                    Path::new(staged_arg.trim_matches('"')),
+                    &expected_sha,
+                    ver_arg,
+                )?;
+                return Ok(());
+            }
             service_tray::wait_for_previous_tray_exit(Duration::from_secs(3));
             return updater::apply_staged_binary_and_relaunch(
                 Path::new(staged_arg.trim_matches('"')),
@@ -3008,6 +3018,8 @@ fn main() -> anyhow::Result<()> {
                                 w.set_update_available(true);
                                 w.set_update_latest_version(latest_tag.clone().into());
                                 w.set_update_notes(notes.into());
+                                w.set_update_needs_password(false);
+                                w.set_update_password_input("".into());
                                 w.set_update_error("".into());
                                 w.set_update_modal_open(true);
                                 w.set_status_text(format!("发现新版本 {latest_tag}").into());
@@ -3049,9 +3061,61 @@ fn main() -> anyhow::Result<()> {
         });
     }
     {
+        ui.set_update_pkexec_available(cfg!(target_os = "linux"));
+        let pending_privileged_swap: Arc<Mutex<Option<updater::PendingPrivilegedSwap>>> =
+            Arc::new(Mutex::new(None));
+
+        fn prepare_before_restart(
+            sess_handoff: &Arc<Mutex<Option<ActiveHostSession>>>,
+            pass_handoff: &Arc<RwLock<String>>,
+            ipc_handoff: &GuiServiceCmdSync,
+            target_ver: &str,
+        ) {
+            let svc_active = service_tray::is_service_running();
+            let cur_pass = if svc_active {
+                read_json_file::<ServiceHostStatus>(&service_status_path())
+                    .map(|st| st.active_passcode.trim().to_string())
+                    .filter(|p| p.len() == 6 && p.chars().all(|ch| ch.is_ascii_digit()))
+                    .unwrap_or_else(|| pass_handoff.read().clone())
+            } else {
+                pass_handoff.read().clone()
+            };
+            save_one_time_update_passcode_lease(&cur_pass, target_ver);
+
+            let active_viewers = viewer_worker::drain_active_viewers_for_update_handoff();
+            save_one_time_update_viewer_lease(&active_viewers, target_ver);
+
+            if let Some(sess) = sess_handoff.lock().clone() {
+                sess.updating_restart.store(true, Ordering::Relaxed);
+                sess.stop_flag.store(true, Ordering::Relaxed);
+                let deadline = Instant::now() + Duration::from_millis(450);
+                while !sess.finished.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            if svc_active {
+                ipc_handoff.update(|c| {
+                    c.prepare_update_restart_seq =
+                        c.prepare_update_restart_seq.wrapping_add(1).max(1);
+                    c.active_passcode = cur_pass.clone();
+                });
+                std::thread::sleep(Duration::from_millis(250));
+                for _ in 0..10 {
+                    let banner_cleared =
+                        read_json_file::<ServiceHostStatus>(&service_status_path())
+                            .is_some_and(|st| st.active_sharing_banner.trim().is_empty());
+                    if banner_cleared {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+
         let rt_dl = rt.handle().clone();
         let ui_dl = ui.as_weak();
         let info_holder = latest_update_info.clone();
+        let swap_holder = pending_privileged_swap.clone();
         let sess_dl = active_session.clone();
         let pass_dl = active_passcode.clone();
         let ipc_dl = ipc_cmd.clone();
@@ -3064,12 +3128,18 @@ fn main() -> anyhow::Result<()> {
                     return;
                 }
                 w.set_update_downloading(true);
+                w.set_update_needs_password(false);
+                w.set_update_password_input("".into());
                 w.set_update_progress_pct(1);
                 w.set_update_status_detail("正在准备安全下载（更新期间保持远控连接）...".into());
                 w.set_update_error("".into());
             }
+            if let Some(old) = swap_holder.lock().take() {
+                let _ = std::fs::remove_file(&old.staged_path);
+            }
             let ui_prog = ui_dl.clone();
             let ui_done = ui_dl.clone();
+            let swap_store = swap_holder.clone();
             let sess_handoff = sess_dl.clone();
             let pass_handoff = pass_dl.clone();
             let ipc_handoff = ipc_dl.clone();
@@ -3086,65 +3156,136 @@ fn main() -> anyhow::Result<()> {
                         });
                     },
                     move |target_ver| {
-                        // Triggered ONLY at 99% after cryptographic SHA-256 + PE64 verification passes:
-                        // 1. Seal the exact active 6-digit temporary passcode (preferring `AetherDeskSvc`'s
-                        //    live passcode when the service is active) in a one-time DPAPI lease.
-                        let svc_active = service_tray::is_service_running();
-                        let cur_pass = if svc_active {
-                            read_json_file::<ServiceHostStatus>(&service_status_path())
-                                .map(|st| st.active_passcode.trim().to_string())
-                                .filter(|p| p.len() == 6 && p.chars().all(|ch| ch.is_ascii_digit()))
-                                .unwrap_or_else(|| pass_handoff.read().clone())
-                        } else {
-                            pass_handoff.read().clone()
-                        };
-                        save_one_time_update_passcode_lease(&cur_pass, target_ver);
-
-                        // 1b. Seal any currently open `--internal-viewer` remote control windows
-                        //     into a one-time DPAPI lease and close the stale pre-update child
-                        //     processes so the freshly launched binary automatically restores them
-                        //     with all new Viewer features immediately active!
-                        let active_viewers =
-                            viewer_worker::drain_active_viewers_for_update_handoff();
-                        save_one_time_update_viewer_lease(&active_viewers, target_ver);
-
-                        // 2. Gracefully notify any active remote Viewer with `DISCONNECT_REASON_HOST_UPDATING`
-                        //    so its remote window stays open and reconnects seamlessly in ~1-2s.
-                        if let Some(sess) = sess_handoff.lock().clone() {
-                            sess.updating_restart.store(true, Ordering::Relaxed);
-                            sess.stop_flag.store(true, Ordering::Relaxed);
-                            let deadline = Instant::now() + Duration::from_millis(450);
-                            while !sess.finished.load(Ordering::Acquire)
-                                && Instant::now() < deadline
-                            {
-                                std::thread::sleep(Duration::from_millis(20));
-                            }
-                        }
-                        if svc_active {
-                            ipc_handoff.update(|c| {
-                                c.prepare_update_restart_seq =
-                                    c.prepare_update_restart_seq.wrapping_add(1).max(1);
-                                c.active_passcode = cur_pass.clone();
-                            });
-                            // Give `AetherDeskSvc` time to poll `service_cmd.json` (100ms) and flush
-                            // `DISCONNECT_REASON_HOST_UPDATING` (up to 265ms) before `stop_service_if_running`.
-                            std::thread::sleep(Duration::from_millis(250));
-                            for _ in 0..10 {
-                                let banner_cleared =
-                                    read_json_file::<ServiceHostStatus>(&service_status_path())
-                                        .is_some_and(|st| st.active_sharing_banner.trim().is_empty());
-                                if banner_cleared {
-                                    break;
-                                }
-                                std::thread::sleep(Duration::from_millis(50));
-                            }
-                        }
+                        prepare_before_restart(
+                            &sess_handoff,
+                            &pass_handoff,
+                            &ipc_handoff,
+                            target_ver,
+                        );
                     },
                 )
                 .await;
+                match res {
+                    Ok(updater::UpdateApplyOutcome::Completed) => {}
+                    Ok(updater::UpdateApplyOutcome::NeedsAdminPassword(swap)) => {
+                        let prompt = format!(
+                            "替换 {} 需要管理员 (sudo) 密码（更新包已校验完成，授权后自动重启）",
+                            swap.target_exe.display()
+                        );
+                        *swap_store.lock() = Some(swap);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_done.upgrade() {
+                                w.set_update_downloading(false);
+                                w.set_update_needs_password(true);
+                                w.set_update_password_input("".into());
+                                w.set_update_password_prompt(prompt.into());
+                                w.set_update_error("".into());
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        let msg = format!("自动更新失败: {err:#}");
+                        tracing::warn!("{msg}");
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(w) = ui_done.upgrade() {
+                                w.set_update_downloading(false);
+                                w.set_update_error(msg.into());
+                            }
+                        });
+                    }
+                }
+            });
+        });
+
+        // Submit administrator password (`sudo -S`) for Linux/macOS protected-path self-update.
+        let rt_pwd = rt.handle().clone();
+        let ui_pwd = ui.as_weak();
+        let swap_pwd = pending_privileged_swap.clone();
+        let sess_pwd = active_session.clone();
+        let pass_pwd = active_passcode.clone();
+        let ipc_pwd = ipc_cmd.clone();
+        ui.on_submit_update_password(move |pwd_shared| {
+            let pwd = pwd_shared.to_string();
+            if pwd.is_empty() {
+                if let Some(w) = ui_pwd.upgrade() {
+                    w.set_update_error("请输入当前用户的 sudo 管理员密码".into());
+                }
+                return;
+            }
+            let Some(swap) = swap_pwd.lock().clone() else {
+                return;
+            };
+            if let Some(w) = ui_pwd.upgrade() {
+                if w.get_update_downloading() {
+                    return;
+                }
+                w.set_update_downloading(true);
+                w.set_update_progress_pct(99);
+                w.set_update_status_detail("正在验证管理员密码并安全替换程序...".into());
+                w.set_update_error("".into());
+                w.set_update_password_input("".into());
+            }
+            let ui_done = ui_pwd.clone();
+            let sess_h = sess_pwd.clone();
+            let pass_h = pass_pwd.clone();
+            let ipc_h = ipc_pwd.clone();
+            rt_pwd.spawn_blocking(move || {
+                let res = updater::apply_privileged_swap_unix(
+                    &swap,
+                    updater::UnixElevationMethod::SudoPassword(pwd),
+                    move |target_ver| {
+                        prepare_before_restart(&sess_h, &pass_h, &ipc_h, target_ver);
+                    },
+                );
                 if let Err(err) = res {
-                    let msg = format!("自动更新失败: {err:#}");
-                    tracing::warn!("{msg}");
+                    let msg = format!("{err:#}");
+                    tracing::warn!("privileged sudo self-update failed: {msg}");
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = ui_done.upgrade() {
+                            w.set_update_downloading(false);
+                            w.set_update_password_input("".into());
+                            w.set_update_error(msg.into());
+                        }
+                    });
+                }
+            });
+        });
+
+        // Optional native Polkit (`pkexec`) graphical dialog elevation on Linux.
+        let rt_pk = rt.handle().clone();
+        let ui_pk = ui.as_weak();
+        let swap_pk = pending_privileged_swap.clone();
+        let sess_pk = active_session.clone();
+        let pass_pk = active_passcode.clone();
+        let ipc_pk = ipc_cmd.clone();
+        ui.on_submit_update_pkexec(move || {
+            let Some(swap) = swap_pk.lock().clone() else {
+                return;
+            };
+            if let Some(w) = ui_pk.upgrade() {
+                if w.get_update_downloading() {
+                    return;
+                }
+                w.set_update_downloading(true);
+                w.set_update_progress_pct(99);
+                w.set_update_status_detail("正在等待系统 Polkit 弹窗授权...".into());
+                w.set_update_error("".into());
+            }
+            let ui_done = ui_pk.clone();
+            let sess_h = sess_pk.clone();
+            let pass_h = pass_pk.clone();
+            let ipc_h = ipc_pk.clone();
+            rt_pk.spawn_blocking(move || {
+                let res = updater::apply_privileged_swap_unix(
+                    &swap,
+                    updater::UnixElevationMethod::Pkexec,
+                    move |target_ver| {
+                        prepare_before_restart(&sess_h, &pass_h, &ipc_h, target_ver);
+                    },
+                );
+                if let Err(err) = res {
+                    let msg = format!("{err:#}");
+                    tracing::warn!("privileged pkexec self-update failed: {msg}");
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = ui_done.upgrade() {
                             w.set_update_downloading(false);
@@ -3153,6 +3294,21 @@ fn main() -> anyhow::Result<()> {
                     });
                 }
             });
+        });
+
+        // Cancel update modal and discard any staged binary cleanly.
+        let ui_cancel = ui.as_weak();
+        let swap_cancel = pending_privileged_swap.clone();
+        ui.on_cancel_update_modal(move || {
+            if let Some(old) = swap_cancel.lock().take() {
+                let _ = std::fs::remove_file(&old.staged_path);
+            }
+            if let Some(w) = ui_cancel.upgrade() {
+                w.set_update_needs_password(false);
+                w.set_update_password_input("".into());
+                w.set_update_error("".into());
+                w.set_update_modal_open(false);
+            }
         });
     }
     {

@@ -19,7 +19,9 @@ use aether_crypto::{
     DELTA_FORMAT_AEPATCH1_BIDIFF_BROTLI, RELEASE_MANIFEST_FILENAME,
     RELEASE_MANIFEST_SIG_FILENAME,
 };
-use aether_input::{is_process_elevated, relaunch_as_admin_with_args};
+use aether_input::is_process_elevated;
+#[cfg(target_os = "windows")]
+use aether_input::relaunch_as_admin_with_args;
 #[cfg(target_os = "windows")]
 use aether_proto::validate_aetherdesk_pe64_update;
 #[cfg(target_os = "macos")]
@@ -32,7 +34,7 @@ use serde::Deserialize;
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -1131,6 +1133,28 @@ async fn download_verified_payload(
     anyhow::bail!("{last_err}")
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingPrivilegedSwap {
+    pub staged_path: PathBuf,
+    pub target_exe: PathBuf,
+    pub expected_sha256: [u8; 32],
+    pub target_version: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateApplyOutcome {
+    Completed,
+    /// On Linux/macOS when `current_exe` sits in a root-owned directory (e.g. `/usr/bin/aether-desktop`),
+    /// the verified binary is staged safely in user space and awaits administrator password / Polkit elevation.
+    NeedsAdminPassword(PendingPrivilegedSwap),
+}
+
+#[derive(Debug, Clone)]
+pub enum UnixElevationMethod {
+    SudoPassword(String),
+    Pkexec,
+}
+
 /// Downloads the updated executable — preferring an Ed25519-verified differential patch when the
 /// installed executable matches a signed delta entry, and seamlessly falling back to full binary
 /// download otherwise. Verifies cryptographic integrity + PE64/Mach-O/ELF64 version watermark,
@@ -1140,7 +1164,7 @@ pub async fn download_and_apply_update(
     info: ReleaseUpdateInfo,
     on_progress: impl Fn(i32, String) + Send + Sync + 'static,
     on_before_restart: impl FnOnce(&str) + Send + 'static,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<UpdateApplyOutcome> {
     if !info.download_url.starts_with(CANONICAL_DOWNLOAD_PREFIX)
         || !info.download_url.ends_with(GITHUB_RELEASE_ASSET_NAME)
     {
@@ -1314,8 +1338,13 @@ pub async fn download_and_apply_update(
     let nonce_hex = hex::encode(&aether_crypto::generate_auth_nonce()[..8]);
     let primary_staged = exe_dir.join(format!("{exe_name}.new.{}.{nonce_hex}", std::process::id()));
 
-    let must_elevate_for_service =
-        crate::service_tray::is_service_installed() && !is_process_elevated();
+    // Only Windows `AetherDeskSvc` (LocalSystem) locks the executable and requires Administrator
+    // elevation even when the binary directory is writable; on Linux (`systemd --user`) and macOS
+    // (`LaunchAgent`) autostart units run as the current user, so elevation is needed ONLY when
+    // writing into `exe_dir` actually hits `PermissionDenied` (e.g. `/usr/bin/aether-desktop`).
+    let must_elevate_for_service = cfg!(target_os = "windows")
+        && crate::service_tray::is_service_installed()
+        && !is_process_elevated();
     let direct_write = if must_elevate_for_service {
         None
     } else {
@@ -1335,7 +1364,7 @@ pub async fn download_and_apply_update(
                 let _ = fs::remove_file(&primary_staged);
                 return Err(err);
             }
-            return Ok(());
+            return Ok(UpdateApplyOutcome::Completed);
         }
         Some(Err(err))
             if err.kind() != std::io::ErrorKind::PermissionDenied || is_process_elevated() =>
@@ -1345,46 +1374,202 @@ pub async fn download_and_apply_update(
         None | Some(Err(_)) => {}
     }
 
-    // Non-elevated GUI under a protected directory or with `AetherDeskSvc` installed:
-    // stage exclusively in %LOCALAPPDATA% and hand off SHA-256-pinned swap to elevated self.
+    // Non-elevated GUI under a protected directory (e.g. Windows Program Files / `AetherDeskSvc`,
+    // Linux `/usr/bin/aether-desktop`, or root-owned `/Applications`): stage exclusively in user
+    // data dir and hand off SHA-256-pinned atomic swap to elevated helper.
     let fallback_dir = crate::app_data_dir(false).join("update");
     let _ = fs::create_dir_all(&fallback_dir);
     let staged = fallback_dir.join(format!("{exe_name}.new.{}.{nonce_hex}", std::process::id()));
     write_exclusive_new(&staged, &bytes)
         .with_context(|| format!("failed to write staged binary {}", staged.display()))?;
-    let staged_quoted = format!("\"{}\"", staged.to_string_lossy());
     let sha_hex = hex::encode(info.expected_sha256);
 
-    on_progress(99, "正在保存会话密码并请求管理员权限完成替换...".to_string());
-    on_before_restart(&info.latest_version);
-    crate::service_tray::shutdown_system_tray();
-    if relaunch_as_admin_with_args(&[
-        "--apply-staged-update",
-        &staged_quoted,
-        "--expected-sha256",
-        &sha_hex,
-        "--target-version",
-        &info.latest_version,
-    ])? {
-        std::process::exit(0);
+    #[cfg(target_os = "windows")]
+    {
+        let staged_quoted = format!("\"{}\"", staged.to_string_lossy());
+        on_progress(99, "正在保存会话密码并请求管理员权限完成替换...".to_string());
+        on_before_restart(&info.latest_version);
+        crate::service_tray::shutdown_system_tray();
+        if relaunch_as_admin_with_args(&[
+            "--apply-staged-update",
+            &staged_quoted,
+            "--expected-sha256",
+            &sha_hex,
+            "--target-version",
+            &info.latest_version,
+        ])? {
+            std::process::exit(0);
+        }
+        let _ = fs::remove_file(&staged);
+        anyhow::bail!("需要管理员权限才能停止系统服务并替换程序")
     }
-    let _ = fs::remove_file(&staged);
-    anyhow::bail!("需要管理员权限才能停止系统服务并替换程序")
+
+    #[cfg(unix)]
+    {
+        use std::process::Stdio;
+        // Fast path: if passwordless/cached `sudo -n` is already active, perform root-only binary
+        // swap immediately and relaunch as the original non-root Wayland/X11/macOS desktop user!
+        let sudo_n_ok = Command::new("sudo")
+            .arg("-n")
+            .arg(&current_exe)
+            .arg("--apply-staged-update-only")
+            .arg(&staged)
+            .arg("--expected-sha256")
+            .arg(&sha_hex)
+            .arg("--target-version")
+            .arg(&info.latest_version)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if sudo_n_ok {
+            on_progress(99, "正在保存会话密码并通知对端自动重连...".to_string());
+            on_before_restart(&info.latest_version);
+            on_progress(100, "更新就绪，正在平滑重启至最新版...".to_string());
+            relaunch_updated_binary_as_current_user(&current_exe)?;
+            return Ok(UpdateApplyOutcome::Completed);
+        }
+
+        on_progress(98, "校验通过，请输入管理员密码以替换程序...".to_string());
+        Ok(UpdateApplyOutcome::NeedsAdminPassword(PendingPrivilegedSwap {
+            staged_path: staged,
+            target_exe: current_exe,
+            expected_sha256: info.expected_sha256,
+            target_version: info.latest_version,
+        }))
+    }
+
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        let _ = (sha_hex, on_before_restart);
+        let _ = fs::remove_file(&staged);
+        anyhow::bail!("当前目录无写入权限，无法自动替换程序")
+    }
 }
 
-/// TOCTOU-proof atomic swap:
-/// 1. Locks `staged_path` with `FILE_SHARE_READ` (denying concurrent local writes), reads bytes
-///    into memory, and strictly re-verifies SHA-256 + deep PE64 + version watermark + Authenticode.
-/// 2. Stops `AetherDeskSvc` cleanly if running.
-/// 3. Renames `current_exe` -> `backup_old`, writes the verified in-memory bytes directly into a
-///    brand-new exclusively-locked `current_exe` (`create_new`, `share_mode(0)`), and re-verifies
-///    the installed `current_exe`'s SHA-256 before spawning `--no-auto-elevate --after-update`
-///    (automatically rolling back to `backup_old` on any error or hash mismatch).
-pub fn apply_staged_binary_and_relaunch(
+#[cfg(unix)]
+fn relaunch_updated_binary_as_current_user(target_exe: &Path) -> anyhow::Result<()> {
+    crate::service_tray::terminate_all_other_aether_processes();
+    crate::service_tray::shutdown_system_tray();
+    Command::new(target_exe)
+        .arg("--after-update")
+        .spawn()
+        .with_context(|| format!("failed to relaunch {}", target_exe.display()))?;
+    std::process::exit(0);
+}
+
+/// Runs the root-only binary swap on Linux/macOS using either a user-entered `sudo` password
+/// (piped exclusively via stdin and zeroed immediately) or native `pkexec` Polkit dialog, then
+/// relaunches the updated binary under the ORIGINAL non-root user session (preserving
+/// `WAYLAND_DISPLAY`, `NIRI_SOCKET`, `DISPLAY`, `XDG_RUNTIME_DIR`, and user config!).
+pub fn apply_privileged_swap_unix(
+    swap: &PendingPrivilegedSwap,
+    method: UnixElevationMethod,
+    on_before_restart: impl FnOnce(&str),
+) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::process::Stdio;
+        let sha_hex = hex::encode(swap.expected_sha256);
+        let output = match method {
+            UnixElevationMethod::SudoPassword(mut password) => {
+                let mut child = Command::new("sudo")
+                    .env("LC_ALL", "C")
+                    .args(["-S", "-k", "-p", ""])
+                    .arg(&swap.target_exe)
+                    .arg("--apply-staged-update-only")
+                    .arg(&swap.staged_path)
+                    .arg("--expected-sha256")
+                    .arg(&sha_hex)
+                    .arg("--target-version")
+                    .arg(&swap.target_version)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .context("无法启动 sudo 命令，请确认系统已安装 sudo")?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(password.as_bytes());
+                    let _ = stdin.write_all(b"\n");
+                    let _ = stdin.flush();
+                }
+                // Immediately overwrite password bytes in memory.
+                unsafe {
+                    for b in password.as_bytes_mut() {
+                        std::ptr::write_volatile(b, 0);
+                    }
+                }
+                drop(password);
+                child
+                    .wait_with_output()
+                    .context("等待 sudo 执行更新替换失败")?
+            }
+            UnixElevationMethod::Pkexec => Command::new("pkexec")
+                .arg(&swap.target_exe)
+                .arg("--apply-staged-update-only")
+                .arg(&swap.staged_path)
+                .arg("--expected-sha256")
+                .arg(&sha_hex)
+                .arg("--target-version")
+                .arg(&swap.target_version)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .context("无法调用 pkexec（请直接在上方输入 sudo 密码完成更新）")?,
+        };
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let lower = stderr.to_ascii_lowercase();
+            if lower.contains("not in the sudoers") {
+                anyhow::bail!("当前用户不在 sudoers 列表中，无管理员替换权限");
+            }
+            if lower.contains("incorrect password")
+                || lower.contains("sorry, try again")
+                || lower.contains("authentication failure")
+                || lower.contains("no password was provided")
+                || lower.contains("password is required")
+                || stderr.contains("密码")
+                || stderr.contains("重试")
+            {
+                anyhow::bail!("管理员密码错误，请重新输入（更新包已校验保留，无需重新下载）");
+            }
+            if lower.contains("no authentication agent")
+                || lower.contains("dismissed")
+                || output.status.code() == Some(126)
+                || output.status.code() == Some(127)
+            {
+                anyhow::bail!(
+                    "系统弹窗授权不可用或已取消（如当前桌面未运行 Polkit 代理，请直接在上方输入 sudo 密码）"
+                );
+            }
+            if stderr.is_empty() {
+                anyhow::bail!("提权替换失败（退出码 {:?}）", output.status.code());
+            }
+            anyhow::bail!("提权替换失败: {stderr}");
+        }
+
+        on_before_restart(&swap.target_version);
+        relaunch_updated_binary_as_current_user(&swap.target_exe)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (swap, method, on_before_restart);
+        anyhow::bail!("privileged unix swap is only supported on Linux/macOS")
+    }
+}
+
+/// TOCTOU-proof atomic binary swap ONLY (without killing the caller or launching a GUI as root).
+/// Used directly by Linux/macOS `sudo` / `pkexec` (`--apply-staged-update-only`) and as the core
+/// step inside `apply_staged_binary_and_relaunch`.
+pub fn install_staged_binary_only(
     staged_path: &Path,
     expected_sha256: &[u8; 32],
     target_version: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<PathBuf> {
     let mut locked_staged = open_read_locked(staged_path)
         .with_context(|| format!("failed to open staged update {}", staged_path.display()))?;
     let mut staged_bytes = Vec::new();
@@ -1413,11 +1598,6 @@ pub fn apply_staged_binary_and_relaunch(
     if is_process_elevated() && crate::service_tray::is_service_installed() {
         crate::service_tray::stop_service_if_running();
     }
-    // Guarantee ZERO stale `aether-desktop.exe` processes (orphaned `--internal-viewer`,
-    // `--headless-host`, `--clipboard-helper`, or old Launchers) survive across self-update so
-    // `WH_KEYBOARD_LL` (Win / Alt+Tab) and `AetherDeskSvc` (`TokenUIAccess`) immediately run on
-    // the freshly installed binary without ever needing a manual Task Manager kill!
-    crate::service_tray::terminate_all_other_aether_processes();
 
     let mut backup_old = exe_dir.join(format!("{exe_name}.old"));
     if backup_old.exists() && fs::remove_file(&backup_old).is_err() {
@@ -1428,7 +1608,7 @@ pub fn apply_staged_binary_and_relaunch(
         backup_old = exe_dir.join(format!("{exe_name}.old.{ts}"));
     }
 
-    // On Windows NTFS, renaming a currently-running executable on the same volume is permitted.
+    // Renaming a currently-running executable on the same volume is permitted on Windows NTFS, Linux, and macOS.
     fs::rename(&current_exe, &backup_old).with_context(|| {
         format!(
             "failed to move current executable {} -> {}",
@@ -1442,7 +1622,20 @@ pub fn apply_staged_binary_and_relaunch(
         return Err(err).context("failed to write verified update into executable path (rolled back)");
     }
 
-    // Final post-install SHA-256 verification right before launching the new binary.
+    // Explicitly enforce `0o755` (`rwxr-xr-x`) on Unix regardless of root's `umask` (e.g. 0027/0077)
+    // so the original non-root desktop user can immediately execute the newly swapped binary.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = fs::set_permissions(&current_exe, fs::Permissions::from_mode(0o755)) {
+            let _ = fs::remove_file(&current_exe);
+            let _ = fs::rename(&backup_old, &current_exe);
+            return Err(err)
+                .context("failed to set 0755 permissions on updated executable (rolled back)");
+        }
+    }
+
+    // Final post-install SHA-256 verification right before committing.
     let post_verify = (|| -> anyhow::Result<()> {
         let mut f = open_read_locked(&current_exe)?;
         let mut installed = Vec::with_capacity(staged_bytes.len());
@@ -1464,6 +1657,12 @@ pub fn apply_staged_binary_and_relaunch(
 
     drop(locked_staged);
     let _ = fs::remove_file(staged_path);
+    // On Unix, unlinking the old backup while still running is safe and avoids leaving root-owned
+    // `.old` files behind in `/usr/bin`.
+    #[cfg(unix)]
+    {
+        let _ = fs::remove_file(&backup_old);
+    }
 
     // On macOS (especially Apple Silicon), preserve the CI ad-hoc signature bytes when already
     // valid so subsequent updates keep an exact SHA-256 match for binary delta patches; only
@@ -1482,6 +1681,20 @@ pub fn apply_staged_binary_and_relaunch(
                 .status();
         }
     }
+
+    Ok(current_exe)
+}
+
+/// TOCTOU-proof atomic swap + clean relaunch (used for direct writable updates and Windows UAC).
+pub fn apply_staged_binary_and_relaunch(
+    staged_path: &Path,
+    expected_sha256: &[u8; 32],
+    target_version: &str,
+) -> anyhow::Result<()> {
+    // Guarantee ZERO stale `aether-desktop` processes survive across self-update so hooks & services
+    // immediately run on the freshly installed binary.
+    crate::service_tray::terminate_all_other_aether_processes();
+    let current_exe = install_staged_binary_only(staged_path, expected_sha256, target_version)?;
 
     crate::service_tray::shutdown_system_tray();
 
