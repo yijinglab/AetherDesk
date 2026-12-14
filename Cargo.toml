@@ -23,7 +23,7 @@ members = [
 exclude = ["crates/aether-ebpf"]
 
 [workspace.package]
-version = "0.2.136"
+version = "0.2.137"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/yijinglab/AetherDesk"
