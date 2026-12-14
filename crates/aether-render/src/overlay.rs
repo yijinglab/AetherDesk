@@ -124,6 +124,7 @@ pub struct HitTarget {
 pub enum OverlayClick {
     Swallow,
     DragTitleBar,
+    FullscreenFab,
     MinimizeWindow,
     ToggleMaximizeWindow,
     TogglePopover(OverlayPopover),
@@ -164,6 +165,11 @@ pub struct OverlayState {
     pub status_details: StatusDetailsSnapshot,
     pub status_pill_x: u32,
     pub control_btn_right_x: u32,
+    /// Optional user-dragged top-left `(x, y)` physical pixel position of the fullscreen control pill.
+    pub fullscreen_fab_pos: Option<(u32, u32)>,
+    /// Last rendered `(x, y, w, h)` physical pixel rect of the fullscreen floating control pill.
+    pub fullscreen_fab_rect: (u32, u32, u32, u32),
+    pub fullscreen_fab_dragging: bool,
     pub hover_pos: Option<(u32, u32)>,
     pub resolution: StreamResolution,
     pub resolution_label: String,
@@ -214,6 +220,9 @@ impl Default for OverlayState {
             status_details: StatusDetailsSnapshot::default(),
             status_pill_x: 0,
             control_btn_right_x: 0,
+            fullscreen_fab_pos: None,
+            fullscreen_fab_rect: (0, 0, 0, 0),
+            fullscreen_fab_dragging: false,
             hover_pos: None,
             resolution: StreamResolution::Auto,
             resolution_label: "Auto".into(),
@@ -271,6 +280,21 @@ impl OverlayState {
 
     pub fn point_over_ui(&self, px: f64, py: f64) -> bool {
         self.hit_test(px, py).is_some()
+    }
+
+    /// Moves the fullscreen floating control capsule to `(x, y)` clamped cleanly inside the viewport.
+    pub fn set_fullscreen_fab_pos(&mut self, x: u32, y: u32) {
+        let (_, _, fw, fh) = self.fullscreen_fab_rect;
+        let s = (self.ui_scale_q as f32 / 100.0).clamp(1.0, 2.25);
+        let margin = sc(8, s);
+        let max_x = self.tex_w.saturating_sub(fw + margin).max(margin);
+        let max_y = self.tex_h.saturating_sub(fh + margin).max(margin);
+        let cx = x.clamp(margin, max_x);
+        let cy = y.clamp(margin, max_y);
+        if self.fullscreen_fab_pos != Some((cx, cy)) {
+            self.fullscreen_fab_pos = Some((cx, cy));
+            self.dirty = true;
+        }
     }
 }
 
@@ -1511,6 +1535,9 @@ fn draw_label(
 /// Public pure rasterizer entry point exercised by unit tests to verify top-bar controls,
 /// video-area click-through below `top_bar_height_px`, popovers, and disconnect modal blocking.
 pub fn rasterize_overlay_for_test(state: &mut OverlayState, w: u32, h: u32) {
+    state.tex_w = w;
+    state.tex_h = h;
+    state.ui_scale_q = 100;
     let mut pixels = vec![0u8; (w * h * 4) as usize];
     let mut te = TextEngine::default();
     rasterize_scene(&mut pixels, &mut te, w, h, 1.0, state);
@@ -1560,12 +1587,15 @@ fn rasterize_scene(
     let (pop_y, toast_y, drawer_top_y) = if state.is_fullscreen {
         let ctrl_open = state.open_popover == Some(OverlayPopover::Control);
         let (ctrl_tw, ctrl_th) = measure_text(te, "控制", f_md, TextWeight::Medium, false);
-        let pad_x = sc(12, s);
+        let pad_x = sc(10, s);
+        let grip_w = sc(7, s);
         let sig_w = sc(15, s);
         let sliders_w = sc(14, s);
         let chev_w = sc(8, s);
         let fab_h = sc(32, s).min(h.saturating_sub(4)).max(1);
         let fab_w = (pad_x
+            + grip_w
+            + sc(7, s)
             + sig_w
             + sc(8, s)
             + sliders_w
@@ -1575,14 +1605,24 @@ fn rasterize_scene(
             + chev_w
             + pad_x)
             .min(w.saturating_sub(sc(16, s)));
-        let fab_x = w.saturating_sub(fab_w + sc(14, s));
-        let fab_y = sc(10, s);
+        let margin = sc(8, s);
+        let max_x = w.saturating_sub(fab_w + margin).max(margin);
+        let max_y = h.saturating_sub(fab_h + margin).max(margin);
+        // Shift default position cleanly left of OS top-right caption buttons ([—][□][×] ~138-180px)
+        // so it never obscures close/maximize/minimize buttons, and honor user drag position.
+        let default_x = w.saturating_sub(fab_w + sc(185, s)).clamp(margin, max_x);
+        let default_y = sc(10, s).clamp(margin, max_y);
+        let (fab_x, fab_y) = match state.fullscreen_fab_pos {
+            Some((ux, uy)) => (ux.clamp(margin, max_x), uy.clamp(margin, max_y)),
+            None => (default_x, default_y),
+        };
         let fab_rad = fab_h / 2;
+        state.fullscreen_fab_rect = (fab_x, fab_y, fab_w, fab_h);
         state.control_btn_right_x = fab_x + fab_w;
         state.status_pill_x = fab_x + fab_w;
 
-        let fab_hov = rect_hovered(hover, fab_x, fab_y, fab_w, fab_h);
-        let (fab_bg, fab_bd, fab_fg, icon_col) = if ctrl_open {
+        let fab_hov = state.fullscreen_fab_dragging || rect_hovered(hover, fab_x, fab_y, fab_w, fab_h);
+        let (fab_bg, fab_bd, fab_fg, icon_col) = if ctrl_open || state.fullscreen_fab_dragging {
             (
                 [238, 242, 255, 226],
                 ACCENT_INDIGO_BORDER,
@@ -1609,31 +1649,43 @@ fn rasterize_scene(
             fab_bd,
         );
 
+        let fab_cy = fab_y as f32 + fab_h as f32 * 0.5;
+        let grip_col = if state.fullscreen_fab_dragging || ctrl_open {
+            ACCENT_INDIGO
+        } else if fab_hov {
+            TEXT_MUTED
+        } else {
+            TEXT_DISABLED
+        };
+        let grip_cx = (fab_x + pad_x) as f32 + grip_w as f32 * 0.5;
+        draw_icon_drag_grip(buf, w, h, grip_cx, fab_cy, s, grip_col);
+
+        let sig_x = fab_x + pad_x + grip_w + sc(7, s);
         let sig_col = signal_color(state.status_details.signal_level, state.hud_warn);
         draw_icon_signal_bars(
             buf,
             w,
             h,
-            fab_x + pad_x,
+            sig_x,
             fab_y + (fab_h.saturating_sub(sc(13, s))) / 2,
             s,
             state.status_details.signal_level,
             sig_col,
         );
-        let sliders_cx = (fab_x + pad_x + sig_w + sc(8, s)) as f32 + sliders_w as f32 * 0.5;
-        let fab_cy = fab_y as f32 + fab_h as f32 * 0.5;
+        let sliders_x = sig_x + sig_w + sc(8, s);
+        let sliders_cx = sliders_x as f32 + sliders_w as f32 * 0.5;
         draw_icon_sliders(buf, w, h, sliders_cx, fab_cy, s, icon_col);
         draw_label(
             buf,
             te,
             w,
             h,
-            fab_x + pad_x + sig_w + sc(8, s) + sliders_w + sc(6, s),
+            sliders_x + sliders_w + sc(6, s),
             fab_y + (fab_h.saturating_sub(ctrl_th)) / 2,
             ctrl_tw + sc(2, s),
             "控制",
             f_md,
-            if ctrl_open {
+            if ctrl_open || state.fullscreen_fab_dragging {
                 TextWeight::Semibold
             } else {
                 TextWeight::Medium
@@ -1656,10 +1708,10 @@ fn rasterize_scene(
             y: fab_y,
             w: fab_w,
             h: fab_h,
-            action: OverlayClick::TogglePopover(OverlayPopover::Control),
+            action: OverlayClick::FullscreenFab,
         });
 
-        (fab_y + fab_h + sc(8, s), sc(12, s), fab_y + fab_h + sc(4, s))
+        (fab_y + fab_h + sc(8, s), sc(12, s), sc(12, s))
     } else {
         // Windowed / Maximized Unified Single-Row Custom Titlebar & Control Bar (`40px` Linear Light)
         let top_bar_h = top_bar_height_px(s).min(h);
@@ -3087,21 +3139,35 @@ fn draw_status_details_popover(
     let pw = sc(376, s).min(w.saturating_sub(sc(16, s)));
     let row_h = sc(25, s);
     let has_note = d.active_note.as_deref().is_some_and(|n| !n.is_empty());
-    let ph = sc(48, s)
+    let ph = (sc(48, s)
         + (rows.len() as u32) * row_h
         + if has_note { sc(30, s) } else { 0 }
-        + sc(12, s);
-    let px = if state.is_fullscreen {
-        state
-            .status_pill_x
-            .saturating_sub(pw)
-            .min(w.saturating_sub(pw + sc(8, s)))
-            .max(sc(8, s))
+        + sc(12, s))
+    .min(h.saturating_sub(sc(16, s)).max(sc(180, s)));
+    let (px, py) = if state.is_fullscreen {
+        let (fx, fy, fw, _) = state.fullscreen_fab_rect;
+        let max_px = w.saturating_sub(pw + sc(8, s)).max(sc(8, s));
+        let aligned_x = if fx + fw / 2 < w / 2 {
+            fx
+        } else {
+            (fx + fw).saturating_sub(pw)
+        }
+        .clamp(sc(8, s), max_px);
+        let max_py = h.saturating_sub(ph + sc(8, s)).max(sc(8, s));
+        let aligned_y = if pop_y + ph + sc(8, s) <= h {
+            pop_y
+        } else {
+            fy.saturating_sub(ph + sc(8, s)).clamp(sc(8, s), max_py)
+        };
+        (aligned_x, aligned_y)
     } else {
-        state
-            .status_pill_x
-            .min(w.saturating_sub(pw + sc(8, s)))
-            .max(sc(8, s))
+        (
+            state
+                .status_pill_x
+                .min(w.saturating_sub(pw + sc(8, s)))
+                .max(sc(8, s)),
+            pop_y,
+        )
     };
     let rad = sc(14, s);
 
@@ -3111,7 +3177,7 @@ fn draw_status_details_popover(
         w,
         h,
         px,
-        pop_y,
+        py,
         pw,
         ph,
         rad,
@@ -3121,7 +3187,7 @@ fn draw_status_details_popover(
     );
     state.hits.push(HitTarget {
         x: px,
-        y: pop_y,
+        y: py,
         w: pw,
         h: ph,
         action: OverlayClick::Swallow,
@@ -3129,7 +3195,7 @@ fn draw_status_details_popover(
 
     let pad = sc(16, s);
     let inner_w = pw.saturating_sub(pad * 2);
-    let mut cy = pop_y + sc(13, s);
+    let mut cy = py + sc(13, s);
 
     let (_, title_h) = measure_text(te, "连接状态详情", f_lg, TextWeight::Bold, false);
     draw_label(
@@ -3363,16 +3429,35 @@ fn draw_control_popover(
         + sc(11, s) // Hairline divider
         + (sec_h + rh * 2 + sc(6, s)) // System shortcut ghost chips
         + sc(14, s);
-    let ph = raw_ph.min(h.saturating_sub(pop_y + sc(8, s)).max(sc(260, s)));
-
-    let px = if state.control_btn_right_x > 0 {
-        state
-            .control_btn_right_x
-            .saturating_sub(pw)
-            .min(w.saturating_sub(pw + sc(8, s)))
-            .max(sc(8, s))
+    let (ph, px, py) = if state.is_fullscreen {
+        let ph = raw_ph.min(h.saturating_sub(sc(16, s)).max(sc(220, s)));
+        let (fx, fy, fw, _) = state.fullscreen_fab_rect;
+        let max_px = w.saturating_sub(pw + sc(8, s)).max(sc(8, s));
+        let px = if fx + fw / 2 < w / 2 {
+            fx
+        } else {
+            (fx + fw).saturating_sub(pw)
+        }
+        .clamp(sc(8, s), max_px);
+        let max_py = h.saturating_sub(ph + sc(8, s)).max(sc(8, s));
+        let py = if pop_y + ph + sc(8, s) <= h {
+            pop_y
+        } else {
+            fy.saturating_sub(ph + sc(8, s)).clamp(sc(8, s), max_py)
+        };
+        (ph, px, py)
     } else {
-        w.saturating_sub(pw + sc(8, s)).max(sc(8, s))
+        let ph = raw_ph.min(h.saturating_sub(pop_y + sc(8, s)).max(sc(260, s)));
+        let px = if state.control_btn_right_x > 0 {
+            state
+                .control_btn_right_x
+                .saturating_sub(pw)
+                .min(w.saturating_sub(pw + sc(8, s)))
+                .max(sc(8, s))
+        } else {
+            w.saturating_sub(pw + sc(8, s)).max(sc(8, s))
+        };
+        (ph, px, pop_y)
     };
     let rad = sc(14, s);
     draw_glass_card(
@@ -3381,7 +3466,7 @@ fn draw_control_popover(
         w,
         h,
         px,
-        pop_y,
+        py,
         pw,
         ph,
         rad,
@@ -3391,13 +3476,13 @@ fn draw_control_popover(
     );
     state.hits.push(HitTarget {
         x: px,
-        y: pop_y,
+        y: py,
         w: pw,
         h: ph,
         action: OverlayClick::Swallow,
     });
 
-    let mut cy = pop_y + sc(14, s);
+    let mut cy = py + sc(14, s);
 
     // Header row: Bold "控制中心" + Live tabular telemetry status pill -> StatusDetails
     let (_, title_h) = measure_text(te, "控制中心", f_lg, TextWeight::Bold, false);
@@ -4951,6 +5036,18 @@ fn draw_icon_sliders(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c
     }
 }
 
+#[inline(never)]
+fn draw_icon_drag_grip(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c: [u8; 4]) {
+    let r = (1.15 * s).max(1.0);
+    let dx = 1.9 * s;
+    let dy = 3.4 * s;
+    for &ox in &[-dx, dx] {
+        for &oy in &[-dy, 0.0, dy] {
+            fill_circle_f(buf, w, h, cx + ox, cy + oy, r, c);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn draw_icon_speaker(
@@ -5368,12 +5465,14 @@ mod tests {
         };
         rasterize_overlay_for_test(&mut st, 1280, 720);
 
-        // Top bar must be completely absent in fullscreen: top-left, top-center, and canvas are 100% click-through
+        // Top bar must be completely absent in fullscreen, AND top-right OS close/max/min zone
+        // must remain 100% click-through (default pill sits shifted left of close buttons).
         for (x, y) in [
             (20.0, 12.0),
             (200.0, 18.0),
             (640.0, 18.0),
-            (960.0, 18.0),
+            (1160.0, 18.0),
+            (1260.0, 18.0),
             (640.0, 360.0),
         ] {
             assert!(
@@ -5382,18 +5481,28 @@ mod tests {
             );
         }
 
-        // Only the top-right floating control button exists
-        let (fx, fy) = find_target_center(&st, |a| {
-            matches!(a, OverlayClick::TogglePopover(OverlayPopover::Control))
-        })
-        .expect("top-right floating control button must exist in fullscreen");
-        assert!(fx > 1100.0 && fy < 55.0, "floating button out of top-right: ({fx}, {fy})");
-        assert!(matches!(
-            st.hit_test(fx, fy),
-            Some(OverlayClick::TogglePopover(OverlayPopover::Control))
-        ));
+        // Floating control capsule exists, shifted cleanly left of top-right close buttons, and is draggable
+        let (fx, fy) = find_target_center(&st, |a| matches!(a, OverlayClick::FullscreenFab))
+            .expect("floating control button must exist in fullscreen");
+        let (rx, ry, rw, rh) = st.fullscreen_fab_rect;
+        assert!(
+            rx + rw <= 1280 - 170 && fy < 55.0,
+            "floating button should sit left of top-right caption buttons: rect=({rx},{ry},{rw},{rh})"
+        );
+        assert!(matches!(st.hit_test(fx, fy), Some(OverlayClick::FullscreenFab)));
+
+        // Dragging the capsule moves and clamps it cleanly across the viewport
+        st.set_fullscreen_fab_pos(120, 620);
+        rasterize_overlay_for_test(&mut st, 1280, 720);
+        assert_eq!(st.fullscreen_fab_rect.0, 120);
+        assert_eq!(st.fullscreen_fab_rect.1, 620);
+        st.set_fullscreen_fab_pos(9999, 9999);
+        rasterize_overlay_for_test(&mut st, 1280, 720);
+        assert!(st.fullscreen_fab_rect.0 + st.fullscreen_fab_rect.2 <= 1280 - 8);
+        assert!(st.fullscreen_fab_rect.1 + st.fullscreen_fab_rect.3 <= 720 - 8);
 
         // Expanding the floating control menu exposes screens, status details, audio, files, exit fullscreen & disconnect
+        st.fullscreen_fab_pos = None;
         st.open_popover = Some(OverlayPopover::Control);
         rasterize_overlay_for_test(&mut st, 1280, 720);
         for check in [

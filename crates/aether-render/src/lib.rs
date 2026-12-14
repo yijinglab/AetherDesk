@@ -2764,6 +2764,14 @@ fn scale_cursor_proportional(
     (dst, canvas_u16, canvas_u16, hx, hy)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct FabDragState {
+    press_pos: PhysicalPosition<f64>,
+    start_fab_x: f64,
+    start_fab_y: f64,
+    moved: bool,
+}
+
 struct ViewportApp {
     window_title_prefix: String,
     initial_w: u32,
@@ -2815,6 +2823,8 @@ struct ViewportApp {
     disconnecting: bool,
     /// Tracks recent empty-titlebar click `(time, client_pos, window_outer_pos)` for double-click maximize.
     last_titlebar_click: Option<(Instant, PhysicalPosition<f64>, Option<PhysicalPosition<i32>>)>,
+    /// Tracks active press/drag on the fullscreen floating "控制" capsule.
+    fab_drag: Option<FabDragState>,
     /// Optional event-loop proxy used by the disconnect failsafe exit timer.
     proxy: Option<ViewportProxy>,
     /// Buffers any initial `UpdateToolbarState` event that arrives before `resumed()` builds `gpu`.
@@ -3074,6 +3084,7 @@ impl ViewportApp {
     }
 
     fn toggle_fullscreen(&mut self) {
+        self.fab_drag = None;
         let mut live_sz = None;
         if let Some(gpu) = &mut self.gpu {
             let next_fs = gpu.window.fullscreen().is_none();
@@ -3086,6 +3097,7 @@ impl ViewportApp {
             }
             gpu.overlay_state.is_fullscreen = next_fs;
             gpu.overlay_state.is_maximized = gpu.window.is_maximized();
+            gpu.overlay_state.fullscreen_fab_dragging = false;
             gpu.overlay_state.open_popover = None;
             gpu.overlay_state.hover_pos = None;
             gpu.overlay_state.dirty = true;
@@ -3211,6 +3223,11 @@ impl ViewportApp {
     }
 
     fn refresh_cursor_over_ui(&mut self, event_loop: &ActiveEventLoop) {
+        if self.fab_drag.as_ref().is_some_and(|d| d.moved) {
+            self.cursor_over_ui = true;
+            self.apply_native_cursor_icon(CursorIcon::Move);
+            return;
+        }
         let over_ui = match (&self.gpu, self.last_cursor_pos) {
             (Some(gpu), Some(pos)) if !self.relative_mouse => {
                 gpu.overlay_state.point_over_ui(pos.x, pos.y)
@@ -3371,7 +3388,7 @@ impl ViewportApp {
         use overlay::OverlayClick as C;
         self.release_forwarded_input();
         match click {
-            C::Swallow => {}
+            C::Swallow | C::FullscreenFab => {}
             C::DragTitleBar => {
                 if let Some(gpu) = &mut self.gpu {
                     if gpu.overlay_state.open_popover.is_some() {
@@ -4340,6 +4357,12 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             }
             WindowEvent::Focused(false) => {
                 self.window_focused = false;
+                if self.fab_drag.take().is_some() {
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.overlay_state.fullscreen_fab_dragging = false;
+                        gpu.overlay_state.dirty = true;
+                    }
+                }
                 self.wheel_accum_x = 0.0;
                 self.wheel_accum_y = 0.0;
                 #[cfg(target_os = "windows")]
@@ -4459,6 +4482,34 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.last_cursor_pos = Some(position);
+                if let Some(mut drag) = self.fab_drag {
+                    let dx = position.x - drag.press_pos.x;
+                    let dy = position.y - drag.press_pos.y;
+                    if !drag.moved && dx.hypot(dy) >= 5.0 {
+                        drag.moved = true;
+                        if let Some(gpu) = &mut self.gpu {
+                            gpu.overlay_state.open_popover = None;
+                            gpu.overlay_state.fullscreen_fab_dragging = true;
+                        }
+                    }
+                    self.fab_drag = Some(drag);
+                    if drag.moved {
+                        if let Some(gpu) = &mut self.gpu {
+                            let nx = (drag.start_fab_x + dx).round().max(0.0) as u32;
+                            let ny = (drag.start_fab_y + dy).round().max(0.0) as u32;
+                            gpu.overlay_state.set_fullscreen_fab_pos(nx, ny);
+                            gpu.overlay_state.hover_pos = Some((
+                                position.x.max(0.0).round() as u32,
+                                position.y.max(0.0).round() as u32,
+                            ));
+                            gpu.overlay_state.dirty = true;
+                            gpu.render_current();
+                        }
+                        self.cursor_over_ui = true;
+                        self.apply_native_cursor_icon(CursorIcon::Move);
+                    }
+                    return;
+                }
                 if self
                     .gpu
                     .as_ref()
@@ -4636,6 +4687,28 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     .as_ref()
                     .is_some_and(|g| g.overlay_state.confirm_disconnect_open);
                 if let Some(kind) = mapped {
+                    if !pressed && kind == MouseButtonKind::Left {
+                        if let Some(drag) = self.fab_drag.take() {
+                            if let Some(gpu) = &mut self.gpu {
+                                gpu.overlay_state.fullscreen_fab_dragging = false;
+                                gpu.overlay_state.dirty = true;
+                                if drag.moved {
+                                    gpu.render_current();
+                                }
+                            }
+                            if !drag.moved {
+                                self.handle_overlay_click(
+                                    event_loop,
+                                    overlay::OverlayClick::TogglePopover(
+                                        overlay::OverlayPopover::Control,
+                                    ),
+                                );
+                            } else {
+                                self.refresh_cursor_over_ui(event_loop);
+                            }
+                            return;
+                        }
+                    }
                     if pressed && kind == MouseButtonKind::Left && !self.relative_mouse {
                         if let Some(pos) = self.last_cursor_pos {
                             if !modal_open {
@@ -4651,6 +4724,19 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                                 .gpu
                                 .as_ref()
                                 .and_then(|g| g.overlay_state.hit_test(pos.x, pos.y));
+                            if let Some(overlay::OverlayClick::FullscreenFab) = click {
+                                self.release_forwarded_input();
+                                if let Some(gpu) = &self.gpu {
+                                    let (rx, ry, _, _) = gpu.overlay_state.fullscreen_fab_rect;
+                                    self.fab_drag = Some(FabDragState {
+                                        press_pos: pos,
+                                        start_fab_x: f64::from(rx),
+                                        start_fab_y: f64::from(ry),
+                                        moved: false,
+                                    });
+                                }
+                                return;
+                            }
                             if let Some(act) = click {
                                 self.handle_overlay_click(event_loop, act);
                                 return;
@@ -5056,6 +5142,7 @@ pub fn run_viewport_blocking(
         },
         disconnecting: false,
         last_titlebar_click: None,
+        fab_drag: None,
         proxy: sinks.proxy,
         pending_toolbar_event: None,
         wheel_accum_x: 0.0,
