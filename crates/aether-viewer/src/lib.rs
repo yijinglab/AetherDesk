@@ -178,11 +178,23 @@ fn plan_for_tier(
 }
 
 fn summarize_codec_short(enc_raw: &str, dec_raw: &str, yuv444: bool, hevc: bool) -> String {
-    let enc_u = enc_raw.to_ascii_uppercase();
+    // `HostTelemetry.encoder_label` prefixes `"cap 40.0M q0ms"` before `" | <backend>"`.
+    // Before the first frame is encoded, only `"cap ..."` is present; strip it so we never
+    // mislabel a pre-frame connection as `"H.264 (软编)"`.
+    let (enc_backend, has_cap_only) = if let Some((_, after)) = enc_raw.split_once('|') {
+        (after.trim(), false)
+    } else if enc_raw.trim_start().starts_with("cap ") {
+        ("", true)
+    } else {
+        (enc_raw.trim(), false)
+    };
+    let enc_u = enc_backend.to_ascii_uppercase();
     let vendor = if enc_u.contains("NVENC") || enc_u.contains("NVIDIA") {
         "NVENC"
     } else if enc_u.contains("AMF") || enc_u.contains("AMD") {
         "AMF"
+    } else if enc_u.contains("VIDEOTOOLBOX SW") {
+        "VideoToolbox 软编"
     } else if enc_u.contains("VIDEOTOOLBOX") {
         "VideoToolbox"
     } else if enc_u.contains("VAAPI") || enc_u.contains("VAH26") {
@@ -193,20 +205,22 @@ fn summarize_codec_short(enc_raw: &str, dec_raw: &str, yuv444: bool, hevc: bool)
         "D3D11"
     } else if enc_u.contains("OPENH264") {
         "OpenH264"
-    } else if !enc_raw.is_empty() {
+    } else if !enc_backend.is_empty() {
         "软编"
     } else {
         ""
     };
     let std_tag = if yuv444 {
         "YUV444"
-    } else if enc_u.contains("HEVC") || enc_u.contains("265") || (enc_raw.is_empty() && hevc) {
+    } else if enc_u.contains("HEVC") || enc_u.contains("265") || (enc_backend.is_empty() && hevc) {
         "HEVC"
     } else {
         "H.264"
     };
     let dec_u = dec_raw.to_ascii_uppercase();
-    let dec_tag = if dec_u.contains("D3D11")
+    let dec_tag = if dec_u.contains("VIDEOTOOLBOX SW") || dec_u.contains("OPENH264") {
+        "软解"
+    } else if dec_u.contains("D3D11")
         || dec_u.contains("DXVA")
         || dec_u.contains("HW")
         || dec_u.contains("NVDEC")
@@ -229,6 +243,7 @@ fn summarize_codec_short(enc_raw: &str, dec_raw: &str, yuv444: bool, hevc: bool)
         (false, false) => format!("{std_tag} ({vendor}/{dec_tag})"),
         (false, true) => format!("{std_tag} ({vendor})"),
         (true, false) => format!("{std_tag} ({dec_tag})"),
+        (true, true) if has_cap_only => format!("{std_tag} (等待首帧)"),
         (true, true) => std_tag.to_string(),
     }
 }
@@ -3156,7 +3171,20 @@ async fn run_viewer_streams(
                         }
                     }),
             };
-            let capture_text = if is_vdd {
+            let enc_upper = telemetry.encoder.to_ascii_uppercase();
+            let capture_text = if enc_upper.contains("VIDEOTOOLBOX") {
+                if live_mon_count > 1 {
+                    format!("macOS ScreenCaptureKit (屏幕 {}/{live_mon_count})", mon_idx + 1)
+                } else {
+                    "macOS ScreenCaptureKit + 硬件光标".to_string()
+                }
+            } else if enc_upper.contains("VAAPI") || enc_upper.contains("VAH26") {
+                if live_mon_count > 1 {
+                    format!("Linux 桌面采集 (屏幕 {}/{live_mon_count})", mon_idx + 1)
+                } else {
+                    "Linux 桌面采集 + 硬件光标".to_string()
+                }
+            } else if is_vdd {
                 "DXGI 虚拟扩展屏采集 + 硬件光标".to_string()
             } else if live_mon_count > 1 {
                 format!("DXGI 桌面复制 (屏幕 {}/{live_mon_count})", mon_idx + 1)
@@ -4250,6 +4278,37 @@ mod tests {
         assert_eq!(
             summarize_codec_short("OpenH264 (software)", "OpenH264 (software)", false, false),
             "H.264 (OpenH264/软解)"
+        );
+        assert_eq!(
+            summarize_codec_short("cap 40.0M q0ms", "", false, true),
+            "HEVC (等待首帧)"
+        );
+        assert_eq!(
+            summarize_codec_short(
+                "cap 40.0M q0ms | VideoToolbox HW (HEVC)",
+                "NVIDIA NVDEC Direct (HEVC HW)",
+                false,
+                true
+            ),
+            "HEVC (VideoToolbox/硬解)"
+        );
+        assert_eq!(
+            summarize_codec_short(
+                "cap 40.0M q0ms | NVENC Direct (H.264)",
+                "VideoToolbox HW (H.264)",
+                false,
+                false
+            ),
+            "H.264 (NVENC/硬解)"
+        );
+        assert_eq!(
+            summarize_codec_short(
+                "cap 40.0M q0ms | NVENC Direct (H.264)",
+                "VideoToolbox SW (H.264)",
+                false,
+                false
+            ),
+            "H.264 (NVENC/软解)"
         );
         let prefs = RuntimeToolbarPrefs::new(
             60,

@@ -9,10 +9,11 @@ use anyhow::Context;
 use block::ConcreteBlock;
 use bytes::Bytes;
 use objc::declare::ClassDecl;
-use objc::runtime::{Class, Object, Sel, BOOL, NO, YES};
+use objc::runtime::{Class, Object, Protocol, Sel, BOOL, NO, YES};
 use objc::{class, msg_send, sel, sel_impl};
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -119,6 +120,7 @@ extern "C" {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
+    static kCGColorSpaceSRGB: CFTypeRef;
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
     fn CGMainDisplayID() -> CGDirectDisplayID;
@@ -136,6 +138,22 @@ extern "C" {
     fn CGDisplayModeRelease(mode: CGDisplayModeRef);
     fn CGEventCreate(source: *const c_void) -> CGEventRef;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+    fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+    fn CGColorSpaceRelease(space: *mut c_void);
+    fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: *mut c_void,
+        bitmap_info: u32,
+    ) -> *mut c_void;
+    fn CGContextDrawImage(ctx: *mut c_void, rect: CGRect, image: *mut c_void);
+    fn CGContextRelease(ctx: *mut c_void);
+    fn CGImageGetWidth(image: *mut c_void) -> usize;
+    fn CGImageGetHeight(image: *mut c_void) -> usize;
+    fn CGImageRelease(image: *mut c_void);
 }
 
 #[link(name = "CoreVideo", kind = "framework")]
@@ -146,10 +164,15 @@ extern "C" {
     fn CVPixelBufferGetHeight(pb: CVPixelBufferRef) -> usize;
     fn CVPixelBufferGetBytesPerRow(pb: CVPixelBufferRef) -> usize;
     fn CVPixelBufferGetBaseAddress(pb: CVPixelBufferRef) -> *mut c_void;
+    fn CVPixelBufferGetPixelFormatType(pb: CVPixelBufferRef) -> u32;
+    fn CVPixelBufferGetPlaneCount(pb: CVPixelBufferRef) -> usize;
+    fn CVPixelBufferGetBaseAddressOfPlane(pb: CVPixelBufferRef, plane_index: usize) -> *mut c_void;
+    fn CVPixelBufferGetBytesPerRowOfPlane(pb: CVPixelBufferRef, plane_index: usize) -> usize;
 }
 
 #[link(name = "CoreMedia", kind = "framework")]
 extern "C" {
+    fn CMTimeMake(value: i64, timescale: i32) -> CMTime;
     fn CMSampleBufferGetImageBuffer(sbuf: CMSampleBufferRef) -> CVPixelBufferRef;
     fn CMSampleBufferGetFormatDescription(sbuf: CMSampleBufferRef) -> CMFormatDescriptionRef;
     fn CMAudioFormatDescriptionGetStreamBasicDescription(
@@ -256,6 +279,11 @@ pub fn find_monitor_index_by_name(name: &str) -> Option<u32> {
 struct SharedFrameSlot {
     mutex: Mutex<Option<CapturedDesktopFrame>>,
     cv: Condvar,
+    frames_received: AtomicU64,
+    video_callbacks: AtomicU64,
+    stream_stopped: AtomicBool,
+    logged_first_frame: AtomicBool,
+    stop_error: Mutex<Option<String>>,
 }
 
 impl SharedFrameSlot {
@@ -263,13 +291,25 @@ impl SharedFrameSlot {
         Arc::new(Self {
             mutex: Mutex::new(None),
             cv: Condvar::new(),
+            frames_received: AtomicU64::new(0),
+            video_callbacks: AtomicU64::new(0),
+            stream_stopped: AtomicBool::new(false),
+            logged_first_frame: AtomicBool::new(false),
+            stop_error: Mutex::new(None),
         })
     }
 
     fn push(&self, frame: CapturedDesktopFrame) {
+        self.frames_received.fetch_add(1, Ordering::Release);
         let mut g = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
         *g = Some(frame);
         self.cv.notify_one();
+    }
+
+    fn mark_stopped(&self, err_desc: String) {
+        *self.stop_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(err_desc);
+        self.stream_stopped.store(true, Ordering::Release);
+        self.cv.notify_all();
     }
 
     fn take_wait(&self, timeout: Duration) -> Option<CapturedDesktopFrame> {
@@ -285,6 +325,101 @@ impl SharedFrameSlot {
     }
 }
 
+unsafe fn nserror_description(err: *mut Object) -> String {
+    if err.is_null() {
+        return "unknown".into();
+    }
+    let code: isize = msg_send![err, code];
+    let desc: *mut Object = msg_send![err, localizedDescription];
+    if !desc.is_null() {
+        let cstr: *const c_char = msg_send![desc, UTF8String];
+        if !cstr.is_null() {
+            let s = CStr::from_ptr(cstr).to_string_lossy();
+            return format!("{s} (code={code})");
+        }
+    }
+    format!("NSError code={code}")
+}
+
+/// Runtime-resolved `CGDisplayCreateImage` fallback/initial-frame seeder. Using `dlsym` avoids
+/// SDK-15 deprecation link errors while remaining available across Intel & Apple Silicon macOS
+/// whenever `SCStream` is idle on a static desktop or stalls on hybrid Intel/AMD GPUs.
+fn capture_display_cg_image(display_id: CGDirectDisplayID) -> Option<CapturedDesktopFrame> {
+    type CgDisplayCreateImageFn = unsafe extern "C" fn(CGDirectDisplayID) -> *mut c_void;
+    static CG_CREATE_IMG: OnceLock<Option<CgDisplayCreateImageFn>> = OnceLock::new();
+    let func = *CG_CREATE_IMG.get_or_init(|| unsafe {
+        let sym = libc::dlsym(
+            libc::RTLD_DEFAULT,
+            b"CGDisplayCreateImage\0".as_ptr() as *const c_char,
+        );
+        if sym.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut c_void, CgDisplayCreateImageFn>(
+                sym,
+            ))
+        }
+    });
+    let create_fn = func?;
+
+    unsafe {
+        let img = create_fn(display_id);
+        if img.is_null() {
+            return None;
+        }
+        let raw_w = CGImageGetWidth(img);
+        let raw_h = CGImageGetHeight(img);
+        let w = (raw_w & !1).max(2);
+        let h = (raw_h & !1).max(2);
+        let row_bytes = w * 4;
+        let mut bgra = vec![0u8; row_bytes * h];
+        let cs = CGColorSpaceCreateDeviceRGB();
+        if cs.is_null() {
+            CGImageRelease(img);
+            return None;
+        }
+        // kCGBitmapByteOrder32Little (0x2000) | kCGImageAlphaPremultipliedFirst (0x0002)
+        // writes exact [B, G, R, A] bytes in little-endian memory.
+        const BGRA_BITMAP_INFO: u32 = 0x2000 | 0x0002;
+        let ctx = CGBitmapContextCreate(
+            bgra.as_mut_ptr() as *mut c_void,
+            w,
+            h,
+            8,
+            row_bytes,
+            cs,
+            BGRA_BITMAP_INFO,
+        );
+        CGColorSpaceRelease(cs);
+        if ctx.is_null() {
+            CGImageRelease(img);
+            return None;
+        }
+        CGContextDrawImage(
+            ctx,
+            CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: w as f64,
+                    height: h as f64,
+                },
+            },
+            img,
+        );
+        CGContextRelease(ctx);
+        CGImageRelease(img);
+        Some(CapturedDesktopFrame {
+            width: w as u32,
+            height: h as u32,
+            stride: row_bytes,
+            bgra_bytes: Bytes::from(bgra),
+            captured_at: Instant::now(),
+            timestamp_us: 0,
+            dirty_area_permille: 1000,
+        })
+    }
+}
+
 fn sc_output_delegate_class() -> &'static Class {
     static CLS: OnceLock<&'static Class> = OnceLock::new();
     CLS.get_or_init(|| {
@@ -293,6 +428,12 @@ fn sc_output_delegate_class() -> &'static Class {
         }
         let mut decl = ClassDecl::new("AetherScStreamOutput", class!(NSObject))
             .expect("register AetherScStreamOutput");
+        if let Some(proto) = Protocol::get("SCStreamOutput") {
+            let _ = decl.add_protocol(proto);
+        }
+        if let Some(proto) = Protocol::get("SCStreamDelegate") {
+            let _ = decl.add_protocol(proto);
+        }
         decl.add_ivar::<*mut c_void>("_slot");
         unsafe {
             decl.add_method(
@@ -300,9 +441,79 @@ fn sc_output_delegate_class() -> &'static Class {
                 handle_sc_sample_buffer
                     as extern "C" fn(&Object, Sel, *mut Object, CMSampleBufferRef, isize),
             );
+            decl.add_method(
+                sel!(stream:didStopWithError:),
+                handle_sc_did_stop_with_error
+                    as extern "C" fn(&Object, Sel, *mut Object, *mut Object),
+            );
         }
         decl.register()
     })
+}
+
+extern "C" fn handle_sc_did_stop_with_error(
+    this: &Object,
+    _cmd: Sel,
+    _stream: *mut Object,
+    error: *mut Object,
+) {
+    unsafe {
+        let desc = nserror_description(error);
+        tracing::warn!("macOS ScreenCaptureKit stream stopped with error: {desc}");
+        let slot_ptr: *mut c_void = *this.get_ivar("_slot");
+        if !slot_ptr.is_null() {
+            let slot = &*(slot_ptr as *const SharedFrameSlot);
+            slot.mark_stopped(desc);
+        }
+    }
+}
+
+unsafe fn extract_nv12_pixel_buffer_to_bgra(
+    pb: CVPixelBufferRef,
+    w: usize,
+    h: usize,
+    full_range: bool,
+) -> Option<Vec<u8>> {
+    let y_ptr = CVPixelBufferGetBaseAddressOfPlane(pb, 0) as *const u8;
+    let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(pb, 1) as *const u8;
+    let y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    if y_ptr.is_null() || uv_ptr.is_null() || y_stride < w || uv_stride < w {
+        return None;
+    }
+    let mut bgra = vec![0u8; w * h * 4];
+    for row in 0..h {
+        let y_row = std::slice::from_raw_parts(y_ptr.add(row * y_stride), w);
+        let uv_row = std::slice::from_raw_parts(uv_ptr.add((row / 2) * uv_stride), w);
+        let dst_row = &mut bgra[row * w * 4..(row + 1) * w * 4];
+        for col in 0..w {
+            let y_val = i32::from(y_row[col]);
+            let uv_idx = (col & !1).min(w.saturating_sub(2));
+            let u_val = i32::from(uv_row[uv_idx]) - 128;
+            let v_val = i32::from(uv_row[uv_idx + 1]) - 128;
+            let (r, g, b) = if full_range {
+                let y = y_val * 256;
+                (
+                    ((y + 359 * v_val) >> 8).clamp(0, 255) as u8,
+                    ((y - 88 * u_val - 183 * v_val) >> 8).clamp(0, 255) as u8,
+                    ((y + 454 * u_val) >> 8).clamp(0, 255) as u8,
+                )
+            } else {
+                let c = (y_val - 16).max(0) * 298;
+                (
+                    ((c + 409 * v_val + 128) >> 8).clamp(0, 255) as u8,
+                    ((c - 100 * u_val - 208 * v_val + 128) >> 8).clamp(0, 255) as u8,
+                    ((c + 516 * u_val + 128) >> 8).clamp(0, 255) as u8,
+                )
+            };
+            let o = col * 4;
+            dst_row[o] = b;
+            dst_row[o + 1] = g;
+            dst_row[o + 2] = r;
+            dst_row[o + 3] = 255;
+        }
+    }
+    Some(bgra)
 }
 
 extern "C" fn handle_sc_sample_buffer(
@@ -328,45 +539,107 @@ extern "C" fn handle_sc_sample_buffer(
         if slot_ptr.is_null() {
             return;
         }
+        let slot = &*(slot_ptr as *const SharedFrameSlot);
+        slot.video_callbacks.fetch_add(1, Ordering::Relaxed);
+
         let pb = CMSampleBufferGetImageBuffer(sample_buf);
         if pb.is_null() {
             // Idle status tick (SCFrameStatusIdle) with no pixel buffer -> emit nothing (0 kbps static!).
             return;
         }
-        if CVPixelBufferLockBaseAddress(pb, 1) != 0 {
+        let lock_rc = CVPixelBufferLockBaseAddress(pb, 1);
+        if lock_rc != 0 {
+            if !slot.logged_first_frame.swap(true, Ordering::AcqRel) {
+                tracing::warn!("macOS SCStream CVPixelBufferLockBaseAddress failed (rc={lock_rc})");
+            }
             return;
         }
         let w = CVPixelBufferGetWidth(pb);
         let h = CVPixelBufferGetHeight(pb);
-        let stride = CVPixelBufferGetBytesPerRow(pb);
-        let base = CVPixelBufferGetBaseAddress(pb) as *const u8;
-        let frame_opt = if !base.is_null() && w >= 2 && h >= 2 && stride >= w * 4 {
-            let row_bytes = w * 4;
-            let mut tight = vec![0u8; row_bytes * h];
-            for row in 0..h {
-                ptr::copy_nonoverlapping(
-                    base.add(row * stride),
-                    tight.as_mut_ptr().add(row * row_bytes),
-                    row_bytes,
-                );
+        let fourcc = CVPixelBufferGetPixelFormatType(pb);
+        let planes = CVPixelBufferGetPlaneCount(pb);
+        let frame_opt = if planes == 0 {
+            let stride = CVPixelBufferGetBytesPerRow(pb);
+            let base = CVPixelBufferGetBaseAddress(pb) as *const u8;
+            if !base.is_null() && w >= 2 && h >= 2 && stride >= w * 4 {
+                let row_bytes = w * 4;
+                let mut tight = vec![0u8; row_bytes * h];
+                for row in 0..h {
+                    ptr::copy_nonoverlapping(
+                        base.add(row * stride),
+                        tight.as_mut_ptr().add(row * row_bytes),
+                        row_bytes,
+                    );
+                }
+                if !slot.logged_first_frame.swap(true, Ordering::AcqRel) {
+                    tracing::info!(
+                        "macOS SCStream first video frame: {}x{} BGRA (fourcc=0x{:08X}, stride={})",
+                        w,
+                        h,
+                        fourcc,
+                        stride
+                    );
+                }
+                Some(CapturedDesktopFrame {
+                    width: w as u32,
+                    height: h as u32,
+                    stride: row_bytes,
+                    bgra_bytes: Bytes::from(tight),
+                    captured_at: Instant::now(),
+                    timestamp_us: 0,
+                    dirty_area_permille: 1000,
+                })
+            } else {
+                if !slot.logged_first_frame.swap(true, Ordering::AcqRel) {
+                    tracing::warn!(
+                        "macOS SCStream dropped unexpected non-planar buffer: {}x{} fourcc=0x{:08X} stride={} base_null={}",
+                        w,
+                        h,
+                        fourcc,
+                        stride,
+                        base.is_null()
+                    );
+                }
+                None
             }
-            let now = Instant::now();
-            Some(CapturedDesktopFrame {
-                width: w as u32,
-                height: h as u32,
-                stride: row_bytes,
-                bgra_bytes: Bytes::from(tight),
-                captured_at: now,
-                timestamp_us: 0,
-                dirty_area_permille: 1000,
+        } else if planes >= 2 && w >= 2 && h >= 2 && (fourcc == 0x3432_3076 || fourcc == 0x3432_3066)
+        {
+            let full_range = fourcc == 0x3432_3066; // '420f'
+            extract_nv12_pixel_buffer_to_bgra(pb, w, h, full_range).map(|tight| {
+                if !slot.logged_first_frame.swap(true, Ordering::AcqRel) {
+                    tracing::info!(
+                        "macOS SCStream first video frame: {}x{} NV12->BGRA (fourcc=0x{:08X}, planes={})",
+                        w,
+                        h,
+                        fourcc,
+                        planes
+                    );
+                }
+                CapturedDesktopFrame {
+                    width: w as u32,
+                    height: h as u32,
+                    stride: w * 4,
+                    bgra_bytes: Bytes::from(tight),
+                    captured_at: Instant::now(),
+                    timestamp_us: 0,
+                    dirty_area_permille: 1000,
+                }
             })
         } else {
+            if !slot.logged_first_frame.swap(true, Ordering::AcqRel) {
+                tracing::warn!(
+                    "macOS SCStream unsupported planar buffer: {}x{} fourcc=0x{:08X} planes={}",
+                    w,
+                    h,
+                    fourcc,
+                    planes
+                );
+            }
             None
         };
         let _ = CVPixelBufferUnlockBaseAddress(pb, 1);
 
         if let Some(frame) = frame_opt {
-            let slot = &*(slot_ptr as *const SharedFrameSlot);
             slot.push(frame);
         }
     }
@@ -462,7 +735,9 @@ unsafe fn handle_sc_audio_sample(sample_buf: CMSampleBufferRef) {
 struct ActiveScStream {
     stream: *mut Object,
     delegate: *mut Object,
-    queue: DispatchQueueRef,
+    video_queue: DispatchQueueRef,
+    audio_queue: DispatchQueueRef,
+    has_audio: bool,
     slot_raw: *const SharedFrameSlot,
     _slot_arc: Arc<SharedFrameSlot>,
 }
@@ -472,6 +747,9 @@ unsafe impl Send for ActiveScStream {}
 impl Drop for ActiveScStream {
     fn drop(&mut self) {
         unsafe {
+            if !self.delegate.is_null() {
+                (*self.delegate).set_ivar::<*mut c_void>("_slot", ptr::null_mut());
+            }
             if !self.stream.is_null() {
                 let stop_block = ConcreteBlock::new(|_err: *mut Object| {}).copy();
                 let _: () = msg_send![self.stream, stopCaptureWithCompletionHandler: &*stop_block];
@@ -479,13 +757,16 @@ impl Drop for ActiveScStream {
                 self.stream = ptr::null_mut();
             }
             if !self.delegate.is_null() {
-                (*self.delegate).set_ivar::<*mut c_void>("_slot", ptr::null_mut());
                 let _: () = msg_send![self.delegate, release];
                 self.delegate = ptr::null_mut();
             }
-            if !self.queue.is_null() {
-                dispatch_release(self.queue);
-                self.queue = ptr::null_mut();
+            if !self.video_queue.is_null() {
+                dispatch_release(self.video_queue);
+                self.video_queue = ptr::null_mut();
+            }
+            if !self.audio_queue.is_null() {
+                dispatch_release(self.audio_queue);
+                self.audio_queue = ptr::null_mut();
             }
             let _ = self.slot_raw;
         }
@@ -495,6 +776,7 @@ impl Drop for ActiveScStream {
 fn start_sc_stream_for_display(
     display: &MacDisplayInfo,
     slot: Arc<SharedFrameSlot>,
+    request_audio: bool,
 ) -> anyhow::Result<ActiveScStream> {
     if !ensure_screencapturekit_loaded() {
         anyhow::bail!("ScreenCaptureKit.framework unavailable (requires macOS 12.3+)");
@@ -511,7 +793,14 @@ fn start_sc_stream_for_display(
         let target_id = display.id;
         let handler = ConcreteBlock::new(move |content: *mut Object, err: *mut Object| {
             let res = if !err.is_null() || content.is_null() {
-                Err("SCShareableContent query failed (check Screen Recording permission)".into())
+                let msg = if !err.is_null() {
+                    nserror_description(err)
+                } else {
+                    "null content".into()
+                };
+                Err(format!(
+                    "SCShareableContent query failed ({msg}; check Screen Recording permission)"
+                ))
             } else {
                 let displays_arr: *mut Object = msg_send![content, displays];
                 let count: usize = if displays_arr.is_null() {
@@ -586,35 +875,24 @@ fn start_sc_stream_for_display(
         let _: () = msg_send![cfg, setWidth: display.pixel_w as usize];
         let _: () = msg_send![cfg, setHeight: display.pixel_h as usize];
         let _: () = msg_send![cfg, setPixelFormat: 0x4247_5241u32]; // 'BGRA'
+        let has_cs: BOOL = msg_send![cfg, respondsToSelector: sel!(setColorSpaceName:)];
+        if has_cs == YES {
+            let _: () = msg_send![cfg, setColorSpaceName: kCGColorSpaceSRGB];
+        }
         let _: () = msg_send![cfg, setShowsCursor: NO];
         let _: () = msg_send![cfg, setQueueDepth: 3isize];
-        let min_interval = CMTime {
-            value: 1,
-            timescale: 60,
-            flags: 1,
-            epoch: 0,
-        };
+        let min_interval = CMTimeMake(1, 60);
         let _: () = msg_send![cfg, setMinimumFrameInterval: min_interval];
 
-        let has_audio_capture: BOOL = msg_send![cfg, respondsToSelector: sel!(setCapturesAudio:)];
+        let has_audio_capture: BOOL = if request_audio {
+            msg_send![cfg, respondsToSelector: sel!(setCapturesAudio:)]
+        } else {
+            NO
+        };
         if has_audio_capture == YES {
             let _: () = msg_send![cfg, setCapturesAudio: YES];
             let _: () = msg_send![cfg, setSampleRate: 48_000isize];
             let _: () = msg_send![cfg, setChannelCount: 2isize];
-        }
-
-        let stream_cls = Class::get("SCStream").context("SCStream missing")?;
-        let stream_alloc: *mut Object = msg_send![stream_cls, alloc];
-        let stream: *mut Object = msg_send![
-            stream_alloc,
-            initWithFilter: filter
-            configuration: cfg
-            delegate: ptr::null_mut::<Object>()
-        ];
-        let _: () = msg_send![filter, release];
-        let _: () = msg_send![cfg, release];
-        if stream.is_null() {
-            anyhow::bail!("SCStream initWithFilter failed");
         }
 
         let del_cls = sc_output_delegate_class();
@@ -623,39 +901,80 @@ fn start_sc_stream_for_display(
         let slot_raw = Arc::as_ptr(&slot);
         (*delegate).set_ivar::<*mut c_void>("_slot", slot_raw as *mut c_void);
 
-        let queue = dispatch_queue_create(b"com.yijinglab.aetherdesk.scstream\0".as_ptr() as *const c_char, ptr::null());
+        let stream_cls = Class::get("SCStream").context("SCStream missing")?;
+        let stream_alloc: *mut Object = msg_send![stream_cls, alloc];
+        let stream: *mut Object = msg_send![
+            stream_alloc,
+            initWithFilter: filter
+            configuration: cfg
+            delegate: delegate
+        ];
+        let _: () = msg_send![filter, release];
+        let _: () = msg_send![cfg, release];
+        if stream.is_null() {
+            (*delegate).set_ivar::<*mut c_void>("_slot", ptr::null_mut());
+            let _: () = msg_send![delegate, release];
+            anyhow::bail!("SCStream initWithFilter failed");
+        }
+
+        // Use dedicated serial queues for video and audio so audio tap backpressure on Intel Macs
+        // can never block or starve screen frame callbacks.
+        let video_queue = dispatch_queue_create(
+            b"com.yijinglab.aetherdesk.scvideo\0".as_ptr() as *const c_char,
+            ptr::null(),
+        );
         let mut add_err: *mut Object = ptr::null_mut();
         let added_screen: BOOL = msg_send![
             stream,
             addStreamOutput: delegate
             type: 0isize
-            sampleHandlerQueue: queue
+            sampleHandlerQueue: video_queue
             error: &mut add_err
         ];
         if added_screen != YES {
+            let err_str = nserror_description(add_err);
             let _: () = msg_send![stream, release];
             (*delegate).set_ivar::<*mut c_void>("_slot", ptr::null_mut());
             let _: () = msg_send![delegate, release];
-            dispatch_release(queue);
-            anyhow::bail!("SCStream addStreamOutput(screen) failed");
+            dispatch_release(video_queue);
+            anyhow::bail!("SCStream addStreamOutput(screen) failed: {err_str}");
         }
+        let mut audio_queue: DispatchQueueRef = ptr::null_mut();
+        let mut audio_active = false;
         if has_audio_capture == YES {
+            audio_queue = dispatch_queue_create(
+                b"com.yijinglab.aetherdesk.scaudio\0".as_ptr() as *const c_char,
+                ptr::null(),
+            );
             let mut aud_err: *mut Object = ptr::null_mut();
-            let _: BOOL = msg_send![
+            let added_aud: BOOL = msg_send![
                 stream,
                 addStreamOutput: delegate
                 type: 1isize
-                sampleHandlerQueue: queue
+                sampleHandlerQueue: audio_queue
                 error: &mut aud_err
             ];
+            if added_aud == YES {
+                audio_active = true;
+            } else {
+                tracing::warn!(
+                    "macOS SCStream audio output disabled ({}); continuing video-only",
+                    nserror_description(aud_err)
+                );
+            }
         }
 
-        let start_sync = Arc::new((Mutex::new(None::<bool>), Condvar::new()));
+        let start_sync = Arc::new((Mutex::new(None::<Result<(), String>>), Condvar::new()));
         let start_cb = start_sync.clone();
         let start_block = ConcreteBlock::new(move |err: *mut Object| {
+            let res = if err.is_null() {
+                Ok(())
+            } else {
+                Err(nserror_description(err))
+            };
             let (ref lock, ref cv) = *start_cb;
             let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
-            *g = Some(err.is_null());
+            *g = Some(res);
             cv.notify_one();
         })
         .copy();
@@ -672,12 +991,23 @@ fn start_sc_stream_for_display(
                 let (g2, _) = cv.wait_timeout(g, rem).unwrap_or_else(|p| p.into_inner());
                 g = g2;
             }
-            if !g.unwrap_or(false) {
-                let _: () = msg_send![stream, release];
-                (*delegate).set_ivar::<*mut c_void>("_slot", ptr::null_mut());
-                let _: () = msg_send![delegate, release];
-                dispatch_release(queue);
-                anyhow::bail!("SCStream startCaptureWithCompletionHandler failed");
+            match g.take() {
+                Some(Ok(())) => {}
+                other => {
+                    let msg = match other {
+                        Some(Err(e)) => e,
+                        None => "timed out after 4s".into(),
+                        Some(Ok(())) => unreachable!(),
+                    };
+                    let _: () = msg_send![stream, release];
+                    (*delegate).set_ivar::<*mut c_void>("_slot", ptr::null_mut());
+                    let _: () = msg_send![delegate, release];
+                    dispatch_release(video_queue);
+                    if !audio_queue.is_null() {
+                        dispatch_release(audio_queue);
+                    }
+                    anyhow::bail!("SCStream startCaptureWithCompletionHandler failed: {msg}");
+                }
             }
         }
 
@@ -689,23 +1019,46 @@ fn start_sc_stream_for_display(
             disp_name,
             disp_w,
             disp_h,
-            has_audio_capture == YES
+            audio_active
         );
 
         Ok(ActiveScStream {
             stream,
             delegate,
-            queue,
+            video_queue,
+            audio_queue,
+            has_audio: audio_active,
             slot_raw,
             _slot_arc: slot,
         })
     }
 }
 
+fn open_sc_with_audio_fallback(
+    display: &MacDisplayInfo,
+    slot: Arc<SharedFrameSlot>,
+) -> anyhow::Result<ActiveScStream> {
+    match start_sc_stream_for_display(display, slot.clone(), true) {
+        Ok(s) => Ok(s),
+        Err(err_with_audio) => {
+            tracing::warn!(
+                "macOS SCStream with audio failed ({err_with_audio:#}); retrying video-only"
+            );
+            start_sc_stream_for_display(display, slot, false)
+        }
+    }
+}
+
 pub struct MacCapturer {
     display: MacDisplayInfo,
     slot: Arc<SharedFrameSlot>,
-    stream: ActiveScStream,
+    stream: Option<ActiveScStream>,
+    stream_started_at: Instant,
+    seeded_initial_frame: bool,
+    retried_video_only: bool,
+    cg_fallback_active: bool,
+    last_cg_poll_at: Instant,
+    last_cg_hash: Option<[u8; 32]>,
     reacquire_gen: u64,
     started_at: Instant,
     last_cursor_pos: Option<(i32, i32)>,
@@ -735,13 +1088,38 @@ impl MacCapturer {
 
     fn open_display(display: MacDisplayInfo) -> anyhow::Result<Self> {
         let slot = SharedFrameSlot::new();
-        let stream = start_sc_stream_for_display(&display, slot.clone())?;
+        let (stream, cg_fallback_active) = match open_sc_with_audio_fallback(&display, slot.clone())
+        {
+            Ok(s) => (Some(s), false),
+            Err(sc_err) => {
+                // Fall back to CoreGraphics display snapshot polling when ScreenCaptureKit fails
+                // on older/hybrid Intel GPUs instead of killing the entire remote session.
+                if let Some(seed) = capture_display_cg_image(display.id) {
+                    tracing::warn!(
+                        "macOS ScreenCaptureKit failed ({sc_err:#}); falling back to CoreGraphics display capture ({}x{})",
+                        seed.width,
+                        seed.height
+                    );
+                    slot.push(seed);
+                    (None, true)
+                } else {
+                    return Err(sc_err);
+                }
+            }
+        };
+        let now = Instant::now();
         Ok(Self {
             display,
             slot,
             stream,
+            stream_started_at: now,
+            seeded_initial_frame: cg_fallback_active,
+            retried_video_only: false,
+            cg_fallback_active,
+            last_cg_poll_at: now - Duration::from_secs(1),
+            last_cg_hash: None,
             reacquire_gen: 1,
-            started_at: Instant::now(),
+            started_at: now,
             last_cursor_pos: None,
         })
     }
@@ -783,10 +1161,28 @@ impl MacCapturer {
             return Ok(());
         }
         let slot = SharedFrameSlot::new();
-        let stream = start_sc_stream_for_display(&next, slot.clone())?;
+        let (stream, cg_fb) = match open_sc_with_audio_fallback(&next, slot.clone()) {
+            Ok(s) => (Some(s), false),
+            Err(sc_err) => {
+                if let Some(seed) = capture_display_cg_image(next.id) {
+                    tracing::warn!(
+                        "macOS SCStream switch failed ({sc_err:#}); using CoreGraphics fallback"
+                    );
+                    slot.push(seed);
+                    (None, true)
+                } else {
+                    return Err(sc_err);
+                }
+            }
+        };
         self.stream = stream;
         self.slot = slot;
         self.display = next;
+        self.stream_started_at = Instant::now();
+        self.seeded_initial_frame = cg_fb;
+        self.retried_video_only = false;
+        self.cg_fallback_active = cg_fb;
+        self.last_cg_hash = None;
         self.reacquire_gen = self.reacquire_gen.wrapping_add(1);
         Ok(())
     }
@@ -799,9 +1195,108 @@ impl MacCapturer {
     }
 
     pub fn poll_next(&mut self, timeout_ms: u32) -> anyhow::Result<CaptureTick> {
-        let mut frame = self
-            .slot
-            .take_wait(Duration::from_millis(u64::from(timeout_ms.clamp(1, 50))));
+        // Self-heal if ScreenCaptureKit stalls or stops with an error on Intel Macs:
+        // 1) After 250ms with 0 SCStream frames (static desktop or stalled tap), seed frame #1 via
+        //    CoreGraphics so the Viewer shows the desktop immediately instead of a blank window.
+        // 2) After 1.4s with 0 SCStream frames (or on `stream:didStopWithError:`), restart SCStream
+        //    in video-only mode (`setCapturesAudio: NO`) to bypass Intel audio-tap deadlocks.
+        // 3) If video-only SCStream still emits 0 frames after 1.6s or stops, promote CoreGraphics
+        //    live capture (30 FPS change-hashed) so video never stays at 0 FPS.
+        if !self.cg_fallback_active {
+            let sc_frames = self.slot.frames_received.load(Ordering::Acquire);
+            let sc_stopped = self.slot.stream_stopped.load(Ordering::Acquire);
+            let elapsed = self.stream_started_at.elapsed();
+
+            if !self.seeded_initial_frame && sc_frames == 0 && elapsed >= Duration::from_millis(250)
+            {
+                self.seeded_initial_frame = true;
+                if let Some(mut seed) = capture_display_cg_image(self.display.id) {
+                    seed.timestamp_us = self.started_at.elapsed().as_micros() as u64;
+                    if seed.width != self.display.pixel_w || seed.height != self.display.pixel_h {
+                        self.display.pixel_w = seed.width;
+                        self.display.pixel_h = seed.height;
+                    }
+                    self.last_cg_hash = Some(*blake3::hash(&seed.bgra_bytes).as_bytes());
+                    tracing::info!(
+                        "macOS seeded initial frame via CoreGraphics ({}x{}) while SCStream warms up",
+                        seed.width,
+                        seed.height
+                    );
+                    let cursor = self.sample_cursor();
+                    return Ok(CaptureTick {
+                        frame: Some(seed),
+                        cursor,
+                    });
+                }
+            }
+
+            let needs_recovery =
+                sc_stopped || (sc_frames == 0 && elapsed >= Duration::from_millis(1400));
+            if needs_recovery {
+                let had_audio = self.stream.as_ref().is_some_and(|s| s.has_audio);
+                let cb_count = self.slot.video_callbacks.load(Ordering::Relaxed);
+                let stop_err = self
+                    .slot
+                    .stop_error
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if had_audio && !self.retried_video_only {
+                    self.retried_video_only = true;
+                    tracing::warn!(
+                        "macOS SCStream produced 0 frames (callbacks={cb_count}, stopped={sc_stopped}, err={stop_err:?}); restarting video-only without audio tap"
+                    );
+                    self.stream = None;
+                    let fresh_slot = SharedFrameSlot::new();
+                    match start_sc_stream_for_display(&self.display, fresh_slot.clone(), false) {
+                        Ok(s) => {
+                            self.slot = fresh_slot;
+                            self.stream = Some(s);
+                            self.stream_started_at = Instant::now();
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "macOS video-only SCStream restart failed ({err:#}); activating CoreGraphics live fallback"
+                            );
+                            self.cg_fallback_active = true;
+                        }
+                    }
+                } else {
+                    tracing::warn!(
+                        "macOS SCStream yielded 0 frames after recovery (callbacks={cb_count}, stopped={sc_stopped}, err={stop_err:?}); switching to CoreGraphics live capture"
+                    );
+                    self.stream = None;
+                    self.cg_fallback_active = true;
+                }
+            }
+        }
+
+        let mut frame = if self.cg_fallback_active {
+            if let Some(queued) = self.slot.take_wait(Duration::from_millis(1)) {
+                self.last_cg_poll_at = Instant::now();
+                self.last_cg_hash = Some(*blake3::hash(&queued.bgra_bytes).as_bytes());
+                Some(queued)
+            } else if self.last_cg_poll_at.elapsed() >= Duration::from_millis(33) {
+                self.last_cg_poll_at = Instant::now();
+                if let Some(img) = capture_display_cg_image(self.display.id) {
+                    let h = *blake3::hash(&img.bgra_bytes).as_bytes();
+                    if self.last_cg_hash != Some(h) {
+                        self.last_cg_hash = Some(h);
+                        Some(img)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            self.slot
+                .take_wait(Duration::from_millis(u64::from(timeout_ms.clamp(1, 50))))
+        };
+
         if let Some(ref mut f) = frame {
             f.timestamp_us = self.started_at.elapsed().as_micros() as u64;
             if f.width != self.display.pixel_w || f.height != self.display.pixel_h {

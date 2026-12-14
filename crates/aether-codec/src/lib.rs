@@ -1289,7 +1289,43 @@ impl ScreenEncoder {
                 self.hevc_failed,
             )
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            if self.force_openh264 || !hardware_encoding_allowed() {
+                return Some(CodecTier::OpenH264Software);
+            }
+            if self.vt_hw.is_some() {
+                if self.hevc_requested && self.hevc_failed && self.active_codec == VideoCodec::H264
+                {
+                    return Some(CodecTier::AvcHardware);
+                }
+                return None;
+            }
+            if self.h264.is_some() {
+                Some(CodecTier::OpenH264Software)
+            } else {
+                None
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.force_openh264 || !hardware_encoding_allowed() {
+                return Some(CodecTier::OpenH264Software);
+            }
+            if self.gst_hw.is_some() {
+                if self.hevc_requested && self.hevc_failed && self.active_codec == VideoCodec::H264
+                {
+                    return Some(CodecTier::AvcHardware);
+                }
+                return None;
+            }
+            if self.h264.is_some() {
+                Some(CodecTier::OpenH264Software)
+            } else {
+                None
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             Some(CodecTier::OpenH264Software)
         }
@@ -2453,16 +2489,38 @@ impl ScreenEncoder {
                         u32::from(self.target_fps),
                         chosen_codec,
                     );
-                    if open_res.is_err() && chosen_codec == VideoCodec::Hevc {
-                        self.hevc_failed = true;
-                        chosen_codec = VideoCodec::H264;
-                        open_res = videotoolbox::VtEncoder::new(
+                    // On older Intel Macs without HEVC hardware silicon, VideoToolbox may fail or
+                    // open a CPU software HEVC session. Prefer H.264 hardware acceleration (Intel
+                    // QuickSync / AMD) over software HEVC while keeping native resolution.
+                    let should_try_h264 = chosen_codec == VideoCodec::Hevc
+                        && match &open_res {
+                            Err(_) => true,
+                            Ok(enc) => !enc.is_hardware_accelerated(),
+                        };
+                    if should_try_h264 {
+                        match videotoolbox::VtEncoder::new(
                             hw_w,
                             hw_h,
                             self.target_bitrate_kbps,
                             u32::from(self.target_fps),
-                            chosen_codec,
-                        );
+                            VideoCodec::H264,
+                        ) {
+                            Ok(h264_enc)
+                                if h264_enc.is_hardware_accelerated() || open_res.is_err() =>
+                            {
+                                self.hevc_failed = true;
+                                chosen_codec = VideoCodec::H264;
+                                open_res = Ok(h264_enc);
+                            }
+                            Ok(_) => {}
+                            Err(h264_err) => {
+                                if open_res.is_err() {
+                                    self.hevc_failed = true;
+                                    chosen_codec = VideoCodec::H264;
+                                    open_res = Err(h264_err);
+                                }
+                            }
+                        }
                     }
                     match open_res {
                         Ok(enc) => {
@@ -2476,7 +2534,7 @@ impl ScreenEncoder {
                             force_idr = true;
                         }
                         Err(err) => {
-                            tracing::debug!(
+                            tracing::warn!(
                                 "macOS VideoToolbox hardware encoder unavailable ({err}); using OpenH264"
                             );
                             self.hw_retry_after =
@@ -3225,11 +3283,19 @@ impl ScreenDecoder {
                         if let Some(vt) = self.vt_h264.as_mut() {
                             match vt.decode_into(packet, width, height, bt709, recycle) {
                                 Ok(Some(planes)) => {
+                                    let name = vt.name();
+                                    if self.backend != name {
+                                        self.backend = name.to_string();
+                                    }
                                     self.awaiting_keyframe = false;
                                     self.active_stream = Some(stream_sig);
                                     return Ok(Some(planes));
                                 }
                                 Ok(None) => {
+                                    let name = vt.name();
+                                    if self.backend != name {
+                                        self.backend = name.to_string();
+                                    }
                                     if is_keyframe {
                                         self.active_stream = Some(stream_sig);
                                     }
@@ -3395,11 +3461,19 @@ impl ScreenDecoder {
                     if let Some(vt) = self.vt_hevc.as_mut() {
                         match vt.decode_into(packet, width, height, bt709, recycle) {
                             Ok(Some(planes)) => {
+                                let name = vt.name();
+                                if self.backend != name {
+                                    self.backend = name.to_string();
+                                }
                                 self.awaiting_keyframe = false;
                                 self.active_stream = Some(stream_sig);
                                 return Ok(Some(planes));
                             }
                             Ok(None) => {
+                                let name = vt.name();
+                                if self.backend != name {
+                                    self.backend = name.to_string();
+                                }
                                 if is_keyframe {
                                     self.active_stream = Some(stream_sig);
                                 }
