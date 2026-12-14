@@ -3757,7 +3757,19 @@ pub async fn serve_authenticated_peer(
                     None
                 } else if let Some(desktop) = frame_slot.take_wait(slot_wait) {
                     last_encoded_epoch = state_snap.capture_epoch;
-                    last_desktop_frame = Some(desktop.clone());
+                    #[cfg(target_os = "macos")]
+                    {
+                        // Never pin a ScreenCaptureKit IOSurface inside `last_desktop_frame`:
+                        // doing so starves SCStream's finite IOSurface pool on Intel Macs.
+                        // Static re-encodes use `ScreenEncoder`'s standalone detached buffer.
+                        if desktop.mac_pixel_buffer.is_none() {
+                            last_desktop_frame = Some(desktop.clone());
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        last_desktop_frame = Some(desktop.clone());
+                    }
                     let now = Instant::now();
                     if is_motion_burst_frame(desktop.dirty_area_permille) {
                         if now.saturating_duration_since(last_motion_at) <= Duration::from_millis(150) {
@@ -3774,7 +3786,7 @@ pub async fn serve_authenticated_peer(
                     encoder.set_sharpness_boost(false);
                     Some(desktop)
                 } else if !epoch_switched && shared_cfg.lock().force_keyframe {
-                    if state_snap.yuv444 || codec_switch_pending {
+                    if (state_snap.yuv444 || codec_switch_pending) && last_desktop_frame.is_some() {
                         // On a completely static desktop where DXGI emits 0 new frames, a mid-session
                         // codec tier downgrade (`HEVC -> H.264 HW -> OpenH264 1080p`) tears down the
                         // old hardware encoder, so `reencode_last_frame()` has no initialized backend
@@ -4001,6 +4013,9 @@ pub async fn serve_authenticated_peer(
                     encoder.set_max_output(max_output.0, max_output.1);
                     applied_max_output = max_output;
 
+                    if !encoder.has_pending_hw_output() {
+                        pending_capture_ts.clear();
+                    }
                     if pending_capture_ts.len() >= 4 {
                         pending_capture_ts.pop_front();
                     }
@@ -4249,10 +4264,14 @@ pub async fn serve_authenticated_peer(
                             host_pipeline_ewma_us.saturating_mul(3).saturating_add(sample) / 4
                         };
                         if drained_async_output && !encoded.is_keyframe {
+                            let enc_sample = encoder.last_hw_gpu_encode_us().unwrap_or(sample);
                             encode_latency_ewma_us = if encode_latency_ewma_us == 0 {
-                                sample
+                                enc_sample
                             } else {
-                                encode_latency_ewma_us.saturating_mul(3).saturating_add(sample) / 4
+                                encode_latency_ewma_us
+                                    .saturating_mul(3)
+                                    .saturating_add(enc_sample)
+                                    / 4
                             };
                         }
                     }

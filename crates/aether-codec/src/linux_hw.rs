@@ -7,7 +7,7 @@
 #![allow(non_camel_case_types, dead_code)]
 
 use crate::{ChromaMode, DecodedYuvPlanes, VideoCodec};
-use std::ffi::{c_char, c_int, c_uint, c_void, CString};
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::path::Path;
 use std::ptr;
 use std::sync::OnceLock;
@@ -57,6 +57,15 @@ type GstAppSinkTryPullSampleFn =
 type GstObjectUnrefFn = unsafe extern "C" fn(obj: *mut c_void);
 type GstMiniObjectUnrefFn = unsafe extern "C" fn(mini_obj: *mut c_void);
 type GErrorFreeFn = unsafe extern "C" fn(err: *mut c_void);
+type GstUtilSetObjectArgFn =
+    unsafe extern "C" fn(object: *mut c_void, name: *const c_char, value: *const c_char);
+
+#[repr(C)]
+struct GError {
+    domain: u32,
+    code: c_int,
+    message: *const c_char,
+}
 
 struct GstApi {
     _gst_lib: *mut c_void,
@@ -80,6 +89,7 @@ struct GstApi {
     gst_object_unref: GstObjectUnrefFn,
     gst_mini_object_unref: GstMiniObjectUnrefFn,
     g_error_free: Option<GErrorFreeFn>,
+    gst_util_set_object_arg: Option<GstUtilSetObjectArgFn>,
 }
 
 unsafe impl Send for GstApi {}
@@ -123,6 +133,17 @@ impl GstApi {
                 None
             } else {
                 Some(std::mem::transmute::<*mut c_void, GErrorFreeFn>(g_error_free_ptr))
+            };
+            let set_arg_ptr = libc::dlsym(
+                gst_lib,
+                b"gst_util_set_object_arg\0".as_ptr() as *const c_char,
+            );
+            let gst_util_set_object_arg = if set_arg_ptr.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, GstUtilSetObjectArgFn>(
+                    set_arg_ptr,
+                ))
             };
             if !err.is_null() {
                 if let Some(free_fn) = g_error_free {
@@ -183,6 +204,7 @@ impl GstApi {
                     GstMiniObjectUnrefFn
                 ),
                 g_error_free,
+                gst_util_set_object_arg,
             })
         })
         .as_ref()
@@ -235,132 +257,186 @@ fn select_hw_decoder_element(api: &GstApi, codec: VideoCodec) -> Option<(&'stati
     None
 }
 
-fn select_hw_encoder_element(
+fn collect_hw_encoder_candidates(
     api: &GstApi,
     codec: VideoCodec,
     bitrate_kbps: u32,
-) -> Option<(Vec<String>, &'static str)> {
+) -> Vec<(String, &'static str)> {
     let br = bitrate_kbps.clamp(500, 120_000);
     let dri_ok = has_dri_render_node();
+    let mut out: Vec<(String, &'static str)> = Vec::new();
     match codec {
         VideoCodec::Hevc => {
             if api.has_factory("nvh265enc") {
-                return Some((
-                    vec![
-                        format!(
-                            "nvh265enc preset=low-latency-hq rc-mode=vbr bitrate={br} qp-min=18 qp-max=28 bframes=0 zerolatency=true gop-size=-1"
-                        ),
-                        format!(
-                            "nvh265enc preset=low-latency-hq rc-mode=cbr bitrate={br} bframes=0 zerolatency=true gop-size=-1"
-                        ),
-                        format!("nvh265enc bitrate={br} zerolatency=true"),
-                    ],
-                    "NVENC GStreamer (HEVC Low-Latency)",
+                let label = "NVENC GStreamer (HEVC Low-Latency)";
+                // NOTE: GStreamer `nvh265enc` only registers `bframes` when the GPU reports
+                // `NV_ENC_CAPS_NUM_MAX_BFRAMES > 0` (omitted on Pascal / older `gstnvh265enc`).
+                // `zerolatency=true` already forces 0 B-frames, so never pass `bframes=0` here!
+                out.push((
+                    format!(
+                        "nvh265enc name=enc preset=low-latency-hq rc-mode=vbr bitrate={br} qp-min=18 qp-max=28 zerolatency=true gop-size=-1"
+                    ),
+                    label,
                 ));
+                out.push((
+                    format!(
+                        "nvh265enc name=enc preset=low-latency-hq rc-mode=cbr bitrate={br} zerolatency=true gop-size=-1"
+                    ),
+                    label,
+                ));
+                out.push((
+                    format!("nvh265enc name=enc bitrate={br} zerolatency=true gop-size=-1"),
+                    label,
+                ));
+                out.push((
+                    format!("nvh265enc name=enc bitrate={br} zerolatency=true"),
+                    label,
+                ));
+                out.push((format!("nvh265enc name=enc bitrate={br}"), label));
             }
             if dri_ok && api.has_factory("vah265lpenc") {
-                return Some((
-                    vec![
-                        format!(
-                            "vah265lpenc target-usage=6 rate-control=vbr bitrate={br} min-qp=19 max-qp=28 b-frames=0 key-int-max=3600"
-                        ),
-                        format!(
-                            "vah265lpenc target-usage=6 rate-control=cbr bitrate={br} b-frames=0 key-int-max=3600"
-                        ),
-                        format!("vah265lpenc bitrate={br} key-int-max=3600"),
-                    ],
-                    "VAAPI Low-Power (HEVC)",
+                let label = "VAAPI Low-Power (HEVC)";
+                out.push((
+                    format!(
+                        "vah265lpenc name=enc target-usage=6 rate-control=vbr bitrate={br} min-qp=19 max-qp=28 b-frames=0 key-int-max=3600"
+                    ),
+                    label,
                 ));
+                out.push((
+                    format!(
+                        "vah265lpenc name=enc target-usage=6 rate-control=cbr bitrate={br} b-frames=0 key-int-max=3600"
+                    ),
+                    label,
+                ));
+                out.push((
+                    format!("vah265lpenc name=enc bitrate={br} key-int-max=3600"),
+                    label,
+                ));
+                out.push((format!("vah265lpenc name=enc bitrate={br}"), label));
             }
             if dri_ok && api.has_factory("vah265enc") {
-                return Some((
-                    vec![
-                        format!(
-                            "vah265enc target-usage=6 rate-control=vbr bitrate={br} min-qp=19 max-qp=28 b-frames=0 key-int-max=3600"
-                        ),
-                        format!(
-                            "vah265enc target-usage=6 rate-control=cbr bitrate={br} b-frames=0 key-int-max=3600"
-                        ),
-                        format!("vah265enc bitrate={br} key-int-max=3600"),
-                    ],
-                    "VAAPI Hardware (HEVC)",
+                let label = "VAAPI Hardware (HEVC)";
+                out.push((
+                    format!(
+                        "vah265enc name=enc target-usage=6 rate-control=vbr bitrate={br} min-qp=19 max-qp=28 b-frames=0 key-int-max=3600"
+                    ),
+                    label,
                 ));
+                out.push((
+                    format!(
+                        "vah265enc name=enc target-usage=6 rate-control=cbr bitrate={br} b-frames=0 key-int-max=3600"
+                    ),
+                    label,
+                ));
+                out.push((
+                    format!("vah265enc name=enc bitrate={br} key-int-max=3600"),
+                    label,
+                ));
+                out.push((format!("vah265enc name=enc bitrate={br}"), label));
             }
             if dri_ok && api.has_factory("vaapih265enc") {
-                return Some((
-                    vec![
-                        format!(
-                            "vaapih265enc rate-control=vbr bitrate={br} max-bframes=0 keyframe-period=3600"
-                        ),
-                        format!(
-                            "vaapih265enc rate-control=cbr bitrate={br} max-bframes=0 keyframe-period=3600"
-                        ),
-                        format!("vaapih265enc bitrate={br}"),
-                    ],
-                    "VAAPI Hardware (HEVC)",
+                let label = "VAAPI Hardware (HEVC)";
+                out.push((
+                    format!(
+                        "vaapih265enc name=enc rate-control=vbr bitrate={br} max-bframes=0 keyframe-period=3600"
+                    ),
+                    label,
                 ));
+                out.push((
+                    format!(
+                        "vaapih265enc name=enc rate-control=cbr bitrate={br} max-bframes=0 keyframe-period=3600"
+                    ),
+                    label,
+                ));
+                out.push((format!("vaapih265enc name=enc bitrate={br}"), label));
             }
         }
         VideoCodec::H264 => {
             if api.has_factory("nvh264enc") {
-                return Some((
-                    vec![
-                        format!(
-                            "nvh264enc preset=low-latency-hq rc-mode=vbr bitrate={br} qp-min=18 qp-max=28 bframes=0 zerolatency=true gop-size=-1"
-                        ),
-                        format!(
-                            "nvh264enc preset=low-latency-hq rc-mode=cbr bitrate={br} bframes=0 zerolatency=true gop-size=-1"
-                        ),
-                        format!("nvh264enc bitrate={br} zerolatency=true"),
-                    ],
-                    "NVENC GStreamer (H.264 Low-Latency)",
+                let label = "NVENC GStreamer (H.264 Low-Latency)";
+                out.push((
+                    format!(
+                        "nvh264enc name=enc preset=low-latency-hq rc-mode=vbr bitrate={br} qp-min=18 qp-max=28 bframes=0 zerolatency=true gop-size=-1"
+                    ),
+                    label,
                 ));
+                out.push((
+                    format!(
+                        "nvh264enc name=enc preset=low-latency-hq rc-mode=vbr bitrate={br} qp-min=18 qp-max=28 zerolatency=true gop-size=-1"
+                    ),
+                    label,
+                ));
+                out.push((
+                    format!(
+                        "nvh264enc name=enc preset=low-latency-hq rc-mode=cbr bitrate={br} zerolatency=true gop-size=-1"
+                    ),
+                    label,
+                ));
+                out.push((
+                    format!("nvh264enc name=enc bitrate={br} zerolatency=true"),
+                    label,
+                ));
+                out.push((format!("nvh264enc name=enc bitrate={br}"), label));
             }
             if dri_ok && api.has_factory("vah264lpenc") {
-                return Some((
-                    vec![
-                        format!(
-                            "vah264lpenc target-usage=6 rate-control=vbr bitrate={br} min-qp=19 max-qp=28 b-frames=0 key-int-max=3600"
-                        ),
-                        format!(
-                            "vah264lpenc target-usage=6 rate-control=cbr bitrate={br} b-frames=0 key-int-max=3600"
-                        ),
-                        format!("vah264lpenc bitrate={br} key-int-max=3600"),
-                    ],
-                    "VAAPI Low-Power (H.264)",
+                let label = "VAAPI Low-Power (H.264)";
+                out.push((
+                    format!(
+                        "vah264lpenc name=enc target-usage=6 rate-control=vbr bitrate={br} min-qp=19 max-qp=28 b-frames=0 key-int-max=3600"
+                    ),
+                    label,
                 ));
+                out.push((
+                    format!(
+                        "vah264lpenc name=enc target-usage=6 rate-control=cbr bitrate={br} b-frames=0 key-int-max=3600"
+                    ),
+                    label,
+                ));
+                out.push((
+                    format!("vah264lpenc name=enc bitrate={br} key-int-max=3600"),
+                    label,
+                ));
+                out.push((format!("vah264lpenc name=enc bitrate={br}"), label));
             }
             if dri_ok && api.has_factory("vah264enc") {
-                return Some((
-                    vec![
-                        format!(
-                            "vah264enc target-usage=6 rate-control=vbr bitrate={br} min-qp=19 max-qp=28 b-frames=0 key-int-max=3600"
-                        ),
-                        format!(
-                            "vah264enc target-usage=6 rate-control=cbr bitrate={br} b-frames=0 key-int-max=3600"
-                        ),
-                        format!("vah264enc bitrate={br} key-int-max=3600"),
-                    ],
-                    "VAAPI Hardware (H.264)",
+                let label = "VAAPI Hardware (H.264)";
+                out.push((
+                    format!(
+                        "vah264enc name=enc target-usage=6 rate-control=vbr bitrate={br} min-qp=19 max-qp=28 b-frames=0 key-int-max=3600"
+                    ),
+                    label,
                 ));
+                out.push((
+                    format!(
+                        "vah264enc name=enc target-usage=6 rate-control=cbr bitrate={br} b-frames=0 key-int-max=3600"
+                    ),
+                    label,
+                ));
+                out.push((
+                    format!("vah264enc name=enc bitrate={br} key-int-max=3600"),
+                    label,
+                ));
+                out.push((format!("vah264enc name=enc bitrate={br}"), label));
             }
             if dri_ok && api.has_factory("vaapih264enc") {
-                return Some((
-                    vec![
-                        format!(
-                            "vaapih264enc rate-control=vbr bitrate={br} max-bframes=0 keyframe-period=3600"
-                        ),
-                        format!(
-                            "vaapih264enc rate-control=cbr bitrate={br} max-bframes=0 keyframe-period=3600"
-                        ),
-                        format!("vaapih264enc bitrate={br}"),
-                    ],
-                    "VAAPI Hardware (H.264)",
+                let label = "VAAPI Hardware (H.264)";
+                out.push((
+                    format!(
+                        "vaapih264enc name=enc rate-control=vbr bitrate={br} max-bframes=0 keyframe-period=3600"
+                    ),
+                    label,
                 ));
+                out.push((
+                    format!(
+                        "vaapih264enc name=enc rate-control=cbr bitrate={br} max-bframes=0 keyframe-period=3600"
+                    ),
+                    label,
+                ));
+                out.push((format!("vaapih264enc name=enc bitrate={br}"), label));
             }
         }
     }
-    None
+    out
 }
 
 fn launch_pipeline(
@@ -372,9 +448,24 @@ fn launch_pipeline(
         let mut err: *mut c_void = ptr::null_mut();
         let pipeline = (api.gst_parse_launch)(c_desc.as_ptr(), &mut err);
         if !err.is_null() {
+            let err_msg = {
+                let ge = &*(err as *const GError);
+                if ge.message.is_null() {
+                    "unknown GError".to_string()
+                } else {
+                    CStr::from_ptr(ge.message).to_string_lossy().into_owned()
+                }
+            };
             if let Some(free_fn) = api.g_error_free {
                 free_fn(err);
             }
+            // CRITICAL: `gst_parse_launch` can return a NON-NULL partially-parsed broken
+            // pipeline (omitting an element with an unrecognized property like `bframes`!).
+            // Reject any pipeline that produced a parse `GError` so we try the next candidate!
+            if !pipeline.is_null() {
+                (api.gst_object_unref)(pipeline);
+            }
+            return Err(format!("gst_parse_launch failed ({err_msg}) for: {desc}"));
         }
         if pipeline.is_null() {
             return Err(format!("gst_parse_launch failed for: {desc}"));
@@ -603,6 +694,7 @@ pub struct GstHwEncoder {
     height: u32,
     pipeline: *mut c_void,
     appsrc: *mut c_void,
+    encoder: *mut c_void,
     appsink: *mut c_void,
     padded_nv12: Vec<u8>,
 }
@@ -618,8 +710,13 @@ impl GstHwEncoder {
         codec: VideoCodec,
     ) -> Result<Self, String> {
         let api = GstApi::load().ok_or_else(|| "libgstreamer-1.0.so.0 not installed".to_string())?;
-        let (stages, label) = select_hw_encoder_element(api, codec, bitrate_kbps)
-            .ok_or_else(|| format!("no Linux hardware {} GStreamer encoder found", codec.label()))?;
+        let candidates = collect_hw_encoder_candidates(api, codec, bitrate_kbps);
+        if candidates.is_empty() {
+            return Err(format!(
+                "no Linux hardware {} GStreamer encoder found",
+                codec.label()
+            ));
+        }
         let (parser, out_caps) = match codec {
             VideoCodec::Hevc => (
                 "h265parse config-interval=-1",
@@ -633,13 +730,13 @@ impl GstHwEncoder {
         let safe_fps = fps.clamp(15, 120);
         let mut last_err = String::new();
         let mut launched = None;
-        for stage in stages {
+        for (stage, label) in candidates {
             let desc = format!(
                 "appsrc name=src is-live=true do-timestamp=true format=time caps=video/x-raw,format=NV12,width={width},height={height},framerate={safe_fps}/1 ! {stage} ! {parser} ! {out_caps} ! appsink name=sink max-buffers=2 drop=false sync=false"
             );
             match launch_pipeline(api, &desc) {
                 Ok(handles) => {
-                    launched = Some(handles);
+                    launched = Some((handles, label));
                     break;
                 }
                 Err(e) => {
@@ -647,7 +744,10 @@ impl GstHwEncoder {
                 }
             }
         }
-        let (pipeline, appsrc, appsink) = launched.ok_or(last_err)?;
+        let ((pipeline, appsrc, appsink), label) = launched.ok_or(last_err)?;
+        let encoder = unsafe {
+            (api.gst_bin_get_by_name)(pipeline, b"enc\0".as_ptr() as *const c_char)
+        };
         Ok(Self {
             api,
             codec,
@@ -656,6 +756,7 @@ impl GstHwEncoder {
             height,
             pipeline,
             appsrc,
+            encoder,
             appsink,
             padded_nv12: Vec::new(),
         })
@@ -663,6 +764,29 @@ impl GstHwEncoder {
 
     pub fn name(&self) -> &'static str {
         self.label
+    }
+
+    /// Updates encoder target bitrate in-place via `gst_util_set_object_arg` so ABR adjustments
+    /// do NOT tear down and rebuild NVENC/VAAPI pipelines every few seconds.
+    pub fn set_bitrate(&mut self, bitrate_kbps: u32) -> bool {
+        if self.encoder.is_null() {
+            return false;
+        }
+        let Some(set_arg) = self.api.gst_util_set_object_arg else {
+            return false;
+        };
+        let br = bitrate_kbps.clamp(500, 120_000);
+        let Ok(val) = CString::new(br.to_string()) else {
+            return false;
+        };
+        unsafe {
+            set_arg(
+                self.encoder,
+                b"bitrate\0".as_ptr() as *const c_char,
+                val.as_ptr(),
+            );
+        }
+        true
     }
 
     pub fn encode_nv12(
@@ -744,6 +868,9 @@ impl Drop for GstHwEncoder {
         unsafe {
             let _ = (self.api.gst_element_set_state)(self.pipeline, GST_STATE_NULL);
             (self.api.gst_object_unref)(self.appsrc);
+            if !self.encoder.is_null() {
+                (self.api.gst_object_unref)(self.encoder);
+            }
             (self.api.gst_object_unref)(self.appsink);
             (self.api.gst_object_unref)(self.pipeline);
         }

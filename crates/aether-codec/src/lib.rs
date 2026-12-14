@@ -860,6 +860,8 @@ pub struct ScreenEncoder {
     vt_bt709: bool,
     #[cfg(target_os = "macos")]
     last_mac_pb: Option<videotoolbox::RetainedCvPixelBuffer>,
+    #[cfg(target_os = "macos")]
+    last_mac_pb_at: Option<std::time::Instant>,
     #[cfg(target_os = "linux")]
     gst_hw: Option<linux_hw::GstHwEncoder>,
     #[cfg(target_os = "linux")]
@@ -949,6 +951,8 @@ impl ScreenEncoder {
             vt_bt709: false,
             #[cfg(target_os = "macos")]
             last_mac_pb: None,
+            #[cfg(target_os = "macos")]
+            last_mac_pb_at: None,
             #[cfg(target_os = "linux")]
             gst_hw: None,
             #[cfg(target_os = "linux")]
@@ -1220,6 +1224,7 @@ impl ScreenEncoder {
         if force {
             self.vt_hw = None;
             self.last_mac_pb = None;
+            self.last_mac_pb_at = None;
         }
         #[cfg(target_os = "linux")]
         if force {
@@ -2568,6 +2573,7 @@ impl ScreenEncoder {
                             );
                             self.vt_hw = None;
                             self.last_mac_pb = None;
+                            self.last_mac_pb_at = None;
                             self.hw_retry_after =
                                 Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
                             force_idr = true;
@@ -2595,7 +2601,6 @@ impl ScreenEncoder {
                 if self.gst_hw.is_none()
                     || self.h264_dims != (hw_w, hw_h)
                     || self.active_codec != want_codec
-                    || self.significant_bitrate_shift()
                 {
                     self.gst_hw = None;
                     let mut chosen_codec = want_codec;
@@ -2606,16 +2611,21 @@ impl ScreenEncoder {
                         u32::from(self.target_fps),
                         chosen_codec,
                     );
-                    if open_res.is_err() && chosen_codec == VideoCodec::Hevc {
-                        self.hevc_failed = true;
-                        chosen_codec = VideoCodec::H264;
-                        open_res = linux_hw::GstHwEncoder::open(
-                            hw_w,
-                            hw_h,
-                            self.target_bitrate_kbps,
-                            u32::from(self.target_fps),
-                            chosen_codec,
-                        );
+                    if let Err(ref hevc_err) = open_res {
+                        if chosen_codec == VideoCodec::Hevc {
+                            tracing::warn!(
+                                "Linux VAAPI/NVENC HEVC unavailable ({hevc_err}); stepping down to H.264 HW"
+                            );
+                            self.hevc_failed = true;
+                            chosen_codec = VideoCodec::H264;
+                            open_res = linux_hw::GstHwEncoder::open(
+                                hw_w,
+                                hw_h,
+                                self.target_bitrate_kbps,
+                                u32::from(self.target_fps),
+                                chosen_codec,
+                            );
+                        }
                     }
                     match open_res {
                         Ok(enc) => {
@@ -2629,7 +2639,7 @@ impl ScreenEncoder {
                             force_idr = true;
                         }
                         Err(err) => {
-                            tracing::debug!(
+                            tracing::warn!(
                                 "Linux VAAPI/NVENC hardware encoder unavailable ({err}); using OpenH264"
                             );
                             self.hw_retry_after =
@@ -2637,6 +2647,13 @@ impl ScreenEncoder {
                         }
                     }
                 } else {
+                    if self.significant_bitrate_shift() {
+                        if let Some(gst) = self.gst_hw.as_mut() {
+                            if gst.set_bitrate(self.target_bitrate_kbps) {
+                                self.h264_bitrate_kbps = self.target_bitrate_kbps;
+                            }
+                        }
+                    }
                     self.frames_since_reconfig = self.frames_since_reconfig.saturating_add(1);
                 }
 
@@ -2684,13 +2701,16 @@ impl ScreenEncoder {
                                 self.gst_hw = None;
                                 self.gst_empty_submits = 0;
                                 if self.active_codec == VideoCodec::Hevc {
+                                    // Step down cleanly to H.264 HW on the next frame instead of
+                                    // encoding a spurious OpenH264 frame that clamps tier to 1080p!
                                     self.hevc_failed = true;
-                                } else {
-                                    self.hw_retry_after = Some(
-                                        std::time::Instant::now()
-                                            + std::time::Duration::from_secs(15),
-                                    );
+                                    self.force_next_idr = true;
+                                    return Ok(None);
                                 }
+                                self.hw_retry_after = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_secs(15),
+                                );
                                 force_idr = true;
                             } else {
                                 self.force_next_idr |= force_idr;
@@ -2699,10 +2719,16 @@ impl ScreenEncoder {
                         }
                         Err(err) => {
                             tracing::warn!(
-                                "Linux VAAPI/NVENC encode failed ({err}); falling back to OpenH264"
+                                "Linux VAAPI/NVENC {} encode failed ({err}); stepping down",
+                                self.active_codec.label()
                             );
                             self.gst_hw = None;
                             self.gst_empty_submits = 0;
+                            if self.active_codec == VideoCodec::Hevc {
+                                self.hevc_failed = true;
+                                self.force_next_idr = true;
+                                return Ok(None);
+                            }
                             self.hw_retry_after =
                                 Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
                             force_idr = true;
@@ -2863,48 +2889,57 @@ impl ScreenEncoder {
             }
         }
         #[cfg(target_os = "macos")]
-        if let Some(vt) = self.vt_hw.as_mut() {
-            if self.h264_dims.0 >= 2 && self.h264_dims.1 >= 2 {
-                let force_idr = std::mem::take(&mut self.force_next_idr);
-                let (w, h, bt709) = (self.h264_dims.0, self.h264_dims.1, self.vt_bt709);
-                let enc_res = if let Some(ref pb) = self.last_mac_pb {
-                    if pb.dims() == (w, h) && pb.bt709() == bt709 {
-                        unsafe { vt.encode_cv_pixel_buffer_async(pb.as_ptr(), force_idr) }
+        {
+            if self.vt_hw.is_none() && !self.force_openh264 && hardware_encoding_allowed() {
+                if let Some(ref pb) = self.last_mac_pb {
+                    let (pw, ph) = pb.dims();
+                    let pbt = pb.bt709();
+                    let _ = self.ensure_vt_encoder(pw, ph, pbt);
+                }
+            }
+            if let Some(vt) = self.vt_hw.as_mut() {
+                if self.h264_dims.0 >= 2 && self.h264_dims.1 >= 2 {
+                    let force_idr = std::mem::take(&mut self.force_next_idr);
+                    let (w, h, bt709) = (self.h264_dims.0, self.h264_dims.1, self.vt_bt709);
+                    let enc_res = if let Some(ref pb) = self.last_mac_pb {
+                        if pb.dims() == (w, h) && pb.bt709() == bt709 {
+                            unsafe { vt.encode_cv_pixel_buffer_async(pb.as_ptr(), force_idr) }
+                        } else if !self.nv12.is_empty() {
+                            vt.encode_nv12(&self.nv12, force_idr)
+                        } else {
+                            return Ok(None);
+                        }
                     } else if !self.nv12.is_empty() {
                         vt.encode_nv12(&self.nv12, force_idr)
                     } else {
                         return Ok(None);
-                    }
-                } else if !self.nv12.is_empty() {
-                    vt.encode_nv12(&self.nv12, force_idr)
-                } else {
-                    return Ok(None);
-                };
-                match enc_res {
-                    Ok(Some((bitstream, is_kf))) => {
-                        self.idr_submitted_since_drop |= force_idr;
-                        if let Some(pkt) =
-                            self.filter_hw_output(bitstream, is_kf, w, h, bt709)
-                        {
-                            return Ok(Some(pkt));
-                        }
-                        return self.poll_pending_encoded();
-                    }
-                    Ok(None) => {
-                        if self.has_pending_hw_output() {
+                    };
+                    match enc_res {
+                        Ok(Some((bitstream, is_kf))) => {
                             self.idr_submitted_since_drop |= force_idr;
-                        } else {
-                            self.force_next_idr |= force_idr;
+                            if let Some(pkt) =
+                                self.filter_hw_output(bitstream, is_kf, w, h, bt709)
+                            {
+                                return Ok(Some(pkt));
+                            }
+                            return self.poll_pending_encoded();
                         }
-                        return Ok(None);
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            "macOS VideoToolbox reencode failed ({err}); resetting session"
-                        );
-                        self.vt_hw = None;
-                        self.force_next_idr = true;
-                        return Ok(None);
+                        Ok(None) => {
+                            if self.has_pending_hw_output() {
+                                self.idr_submitted_since_drop |= force_idr;
+                            } else {
+                                self.force_next_idr |= force_idr;
+                            }
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "macOS VideoToolbox reencode failed ({err}); resetting session"
+                            );
+                            self.vt_hw = None;
+                            self.force_next_idr = true;
+                            return Ok(None);
+                        }
                     }
                 }
             }
@@ -3015,28 +3050,6 @@ impl ScreenEncoder {
 
     #[cfg(target_os = "macos")]
     fn ensure_vt_encoder(&mut self, hw_w: u32, hw_h: u32, bt709: bool) -> bool {
-        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-        if self.active_codec == VideoCodec::Hevc && !self.hevc_failed {
-            if let Some(vt) = self.vt_hw.as_ref() {
-                let (p_ewma_us, p_samples) = vt.pframe_gpu_stats();
-                // Some 2016-2019 Intel Macs (T2 / Gen9.5) route HEVC through slow silicon (>40 ms,
-                // <25 FPS) while QuickSync H.264 encodes at 120-240 FPS (<6 ms). Auto-stepdown
-                // smoothly to H.264 HW once steady-state P-frame GPU latency proves HEVC is slow.
-                if p_samples >= 15 && p_ewma_us > 38_000 {
-                    tracing::warn!(
-                        "Intel Mac VideoToolbox HEVC P-frame latency too slow ({:.1} ms over {} frames); stepping down to VideoToolbox H.264 HW",
-                        p_ewma_us as f64 / 1000.0,
-                        p_samples
-                    );
-                    self.hevc_failed = true;
-                    self.vt_hw = None;
-                    self.force_next_idr = true;
-                    self.discard_until_idr = true;
-                    self.idr_submitted_since_drop = false;
-                }
-            }
-        }
-
         let want_codec = if self.hevc_requested && !self.hevc_failed {
             VideoCodec::Hevc
         } else {
@@ -3161,14 +3174,29 @@ impl ScreenEncoder {
         }
 
         if self.vt_hw.is_some() {
-            self.last_mac_pb = unsafe {
-                videotoolbox::RetainedCvPixelBuffer::retain(
-                    input.pixel_buffer,
-                    hw_w,
-                    hw_h,
-                    input.bt709,
-                )
-            };
+            // Keep ZERO ScreenCaptureKit IOSurfaces pinned! Periodically refresh a standalone
+            // detached CVPixelBuffer copy (at most once per 500 ms or on IDR) for static-screen
+            // `reencode_last_frame()`, keeping 60 FPS motion 100% zero-copy without starving SCStream.
+            let refresh_detached = force_idr
+                || self.last_mac_pb.is_none()
+                || self
+                    .last_mac_pb
+                    .as_ref()
+                    .is_some_and(|p| p.dims() != (hw_w, hw_h) || p.bt709() != input.bt709)
+                || self
+                    .last_mac_pb_at
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500));
+            if refresh_detached {
+                self.last_mac_pb = unsafe {
+                    videotoolbox::RetainedCvPixelBuffer::copy_detached(
+                        input.pixel_buffer,
+                        hw_w,
+                        hw_h,
+                        input.bt709,
+                    )
+                };
+                self.last_mac_pb_at = Some(std::time::Instant::now());
+            }
             let enc_res = unsafe {
                 self.vt_hw
                     .as_mut()
@@ -3203,6 +3231,7 @@ impl ScreenEncoder {
                     );
                     self.vt_hw = None;
                     self.last_mac_pb = None;
+                    self.last_mac_pb_at = None;
                     self.hw_retry_after =
                         Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
                     self.force_next_idr = true;

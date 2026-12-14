@@ -321,9 +321,16 @@ extern "C" {
 
 #[link(name = "System")]
 extern "C" {
+    fn dispatch_queue_attr_make_with_qos_class(
+        attr: *const c_void,
+        qos_class: u32,
+        relative_priority: i32,
+    ) -> *const c_void;
     fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> DispatchQueueRef;
     fn dispatch_release(obj: DispatchQueueRef);
 }
+
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
 
 fn ensure_screencapturekit_loaded() -> bool {
     static LOADED: OnceLock<bool> = OnceLock::new();
@@ -470,10 +477,24 @@ unsafe fn nserror_description(err: *mut Object) -> String {
     format!("NSError code={code}")
 }
 
+fn fast_bgra_hash(bgra: &[u8]) -> u64 {
+    let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+    for chunk in bgra.chunks_exact(256).step_by(8) {
+        let v = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[128], chunk[129], chunk[130], chunk[131],
+        ]);
+        h = h.rotate_left(7) ^ v;
+    }
+    h
+}
+
 /// Runtime-resolved `CGDisplayCreateImage` fallback/initial-frame seeder. Using `dlsym` avoids
-/// SDK-15 deprecation link errors while remaining available across Intel & Apple Silicon macOS
-/// whenever `SCStream` is idle on a static desktop or stalls on hybrid Intel/AMD GPUs.
-fn capture_display_cg_image(display_id: CGDirectDisplayID) -> Option<CapturedDesktopFrame> {
+/// SDK-15 deprecation link errors while remaining available across Intel & Apple Silicon macOS.
+fn capture_display_cg_image(
+    display_id: CGDirectDisplayID,
+    max_w: u32,
+    max_h: u32,
+) -> Option<CapturedDesktopFrame> {
     type CgDisplayCreateImageFn = unsafe extern "C" fn(CGDirectDisplayID) -> *mut c_void;
     static CG_CREATE_IMG: OnceLock<Option<CgDisplayCreateImageFn>> = OnceLock::new();
     let func = *CG_CREATE_IMG.get_or_init(|| unsafe {
@@ -496,10 +517,11 @@ fn capture_display_cg_image(display_id: CGDirectDisplayID) -> Option<CapturedDes
         if img.is_null() {
             return None;
         }
-        let raw_w = CGImageGetWidth(img);
-        let raw_h = CGImageGetHeight(img);
-        let w = (raw_w & !1).max(2);
-        let h = (raw_h & !1).max(2);
+        let raw_w = (CGImageGetWidth(img) as u32 & !1).max(2);
+        let raw_h = (CGImageGetHeight(img) as u32 & !1).max(2);
+        let (tw, th) = compute_scaled_capture_dims(raw_w, raw_h, max_w, max_h);
+        let w = tw as usize;
+        let h = th as usize;
         let row_bytes = w * 4;
         let mut bgra = vec![0u8; row_bytes * h];
         let cs = CGColorSpaceCreateDeviceRGB();
@@ -924,10 +946,9 @@ unsafe fn build_sc_stream_configuration(
         let _: () = msg_send![cfg, setColorSpaceName: kCGColorSpaceSRGB];
     }
     let _: () = msg_send![cfg, setShowsCursor: NO];
-    // Queue depth 6 keeps ScreenCaptureKit smoothly fed while 1 retained last-frame surface
-    // (for zero-copy static IDR re-encoding) + 1 latest slot + 1-2 in-flight VideoToolbox frames
-    // are simultaneously resident on the GPU.
-    let _: () = msg_send![cfg, setQueueDepth: 6isize];
+    // Queue depth 8 (Apple's recommended max) keeps ScreenCaptureKit smoothly fed on Intel Macs
+    // while 1-2 CVPixelBuffers are in-flight inside VideoToolbox hardware encode.
+    let _: () = msg_send![cfg, setQueueDepth: 8isize];
     let min_interval = CMTimeMake(1, 60);
     let _: () = msg_send![cfg, setMinimumFrameInterval: min_interval];
 
@@ -1067,11 +1088,13 @@ fn start_sc_stream_for_display(
             anyhow::bail!("SCStream initWithFilter failed");
         }
 
-        // Use dedicated serial queues for video and audio so audio tap backpressure on Intel Macs
-        // can never block or starve screen frame callbacks.
+        // Use dedicated user-interactive serial queue for video so Intel CPU scheduling or audio
+        // tap backpressure never delays screen frame delivery.
+        let video_attr =
+            dispatch_queue_attr_make_with_qos_class(ptr::null(), QOS_CLASS_USER_INTERACTIVE, 0);
         let video_queue = dispatch_queue_create(
             b"com.yijinglab.aetherdesk.scvideo\0".as_ptr() as *const c_char,
-            ptr::null(),
+            video_attr,
         );
         let mut add_err: *mut Object = ptr::null_mut();
         let added_screen: BOOL = msg_send![
@@ -1226,7 +1249,7 @@ pub struct MacCapturer {
     retried_video_only: bool,
     cg_fallback_active: bool,
     last_cg_poll_at: Instant,
-    last_cg_hash: Option<[u8; 32]>,
+    last_cg_hash: Option<u64>,
     reacquire_gen: u64,
     started_at: Instant,
     last_cursor_pos: Option<(i32, i32)>,
@@ -1264,7 +1287,7 @@ impl MacCapturer {
                 Err(sc_err) => {
                     // Fall back to CoreGraphics display snapshot polling when ScreenCaptureKit fails
                     // on older/hybrid Intel GPUs instead of killing the entire remote session.
-                    if let Some(seed) = capture_display_cg_image(display.id) {
+                    if let Some(seed) = capture_display_cg_image(display.id, 1920, 1200) {
                         tracing::warn!(
                             "macOS ScreenCaptureKit failed ({sc_err:#}); falling back to CoreGraphics display capture ({}x{})",
                             seed.width,
@@ -1388,7 +1411,9 @@ impl MacCapturer {
         let (stream, cg_fb) = match open_sc_with_audio_fallback(&next, cap_w, cap_h, slot.clone()) {
             Ok(s) => (Some(s), false),
             Err(sc_err) => {
-                if let Some(seed) = capture_display_cg_image(next.id) {
+                if let Some(seed) =
+                    capture_display_cg_image(next.id, self.target_max.0, self.target_max.1)
+                {
                     tracing::warn!(
                         "macOS SCStream switch failed ({sc_err:#}); using CoreGraphics fallback"
                     );
@@ -1432,19 +1457,22 @@ impl MacCapturer {
         //    live capture (30 FPS change-hashed) so video never stays at 0 FPS.
         if !self.cg_fallback_active {
             let sc_frames = self.slot.frames_received.load(Ordering::Acquire);
+            let cb_count = self.slot.video_callbacks.load(Ordering::Acquire);
             let sc_stopped = self.slot.stream_stopped.load(Ordering::Acquire);
             let elapsed = self.stream_started_at.elapsed();
 
             if !self.seeded_initial_frame && sc_frames == 0 && elapsed >= Duration::from_millis(250)
             {
                 self.seeded_initial_frame = true;
-                if let Some(mut seed) = capture_display_cg_image(self.display.id) {
+                if let Some(mut seed) =
+                    capture_display_cg_image(self.display.id, self.target_max.0, self.target_max.1)
+                {
                     seed.timestamp_us = self.started_at.elapsed().as_micros() as u64;
                     if seed.width != self.display.pixel_w || seed.height != self.display.pixel_h {
                         self.display.pixel_w = seed.width;
                         self.display.pixel_h = seed.height;
                     }
-                    self.last_cg_hash = Some(*blake3::hash(&seed.bgra_bytes).as_bytes());
+                    self.last_cg_hash = Some(fast_bgra_hash(&seed.bgra_bytes));
                     tracing::info!(
                         "macOS seeded initial frame via CoreGraphics ({}x{}) while SCStream warms up",
                         seed.width,
@@ -1458,11 +1486,14 @@ impl MacCapturer {
                 }
             }
 
+            // CRITICAL: ScreenCaptureKit is damage-driven and emits `SCFrameStatusIdle` callbacks
+            // (`cb_count > 0`, `pb == NULL`) when the desktop is still! Never kill a healthy live
+            // SCStream just because the screen stayed static for 1.4s — only recover when SCStream
+            // explicitly stopped OR delivered zero callbacks of any kind for 3 seconds.
             let needs_recovery =
-                sc_stopped || (sc_frames == 0 && elapsed >= Duration::from_millis(1400));
+                sc_stopped || (sc_frames == 0 && cb_count == 0 && elapsed >= Duration::from_secs(3));
             if needs_recovery {
                 let had_audio = self.stream.as_ref().is_some_and(|s| s.has_audio);
-                let cb_count = self.slot.video_callbacks.load(Ordering::Relaxed);
                 let stop_err = self
                     .slot
                     .stop_error
@@ -1525,12 +1556,14 @@ impl MacCapturer {
         let mut frame = if self.cg_fallback_active {
             if let Some(queued) = self.slot.take_wait(Duration::from_millis(1)) {
                 self.last_cg_poll_at = Instant::now();
-                self.last_cg_hash = Some(*blake3::hash(&queued.bgra_bytes).as_bytes());
+                self.last_cg_hash = Some(fast_bgra_hash(&queued.bgra_bytes));
                 Some(queued)
             } else if self.last_cg_poll_at.elapsed() >= Duration::from_millis(33) {
                 self.last_cg_poll_at = Instant::now();
-                if let Some(img) = capture_display_cg_image(self.display.id) {
-                    let h = *blake3::hash(&img.bgra_bytes).as_bytes();
+                let cg_max_w = self.target_max.0.min(1920);
+                let cg_max_h = self.target_max.1.min(1200);
+                if let Some(img) = capture_display_cg_image(self.display.id, cg_max_w, cg_max_h) {
+                    let h = fast_bgra_hash(&img.bgra_bytes);
                     if self.last_cg_hash != Some(h) {
                         self.last_cg_hash = Some(h);
                         Some(img)
