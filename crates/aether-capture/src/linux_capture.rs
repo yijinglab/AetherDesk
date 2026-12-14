@@ -86,7 +86,17 @@ fn list_niri_displays() -> Option<Vec<LinuxDisplayInfo>> {
         return None;
     }
     let mut entries: Vec<NiriOutput> = map.into_values().collect();
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    // Keep physical outputs ahead of virtual outputs (matching `aether-vdd`) so Screen 1 always
+    // stays index 0 when creating or deleting virtual Screen 2.
+    entries.sort_by(|a, b| {
+        let is_virt = |n: &str| {
+            let l = n.to_ascii_lowercase();
+            l.starts_with("aethervdd") || l.starts_with("headless-") || l.starts_with("virtual")
+        };
+        is_virt(&a.name)
+            .cmp(&is_virt(&b.name))
+            .then_with(|| a.name.cmp(&b.name))
+    });
     let mut res = Vec::with_capacity(entries.len());
     for (idx, item) in entries.into_iter().enumerate() {
         let mode = item
@@ -563,11 +573,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlrState {
                 }
                 "wl_output" => {
                     let out = reg.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, name);
+                    let xdg_output = state
+                        .xdg_mgr
+                        .as_ref()
+                        .map(|m| m.get_xdg_output(&out, qh, name));
                     let idx = state.outputs.len();
                     state.outputs.push(WlOutputRecord {
                         global_name: name,
                         output: out,
-                        xdg_output: None,
+                        xdg_output,
                         name: format!("WL-{}", idx + 1),
                         x: 0,
                         y: 0,
@@ -579,6 +593,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlrState {
                 }
                 _ => {}
             }
+        } else if let wl_registry::Event::GlobalRemove { name } = event {
+            state.outputs.retain(|o| o.global_name != name);
         }
     }
 }
@@ -1021,7 +1037,33 @@ impl ExtImageCopyCapturer {
         }
     }
 
+    fn refresh_outputs(&mut self) {
+        let _ = self.queue.roundtrip(&mut self.state);
+        let qh = self.queue.handle();
+        if let Some(ref xdg_mgr) = self.state.xdg_mgr {
+            for rec in &mut self.state.outputs {
+                if rec.xdg_output.is_none() {
+                    rec.xdg_output = Some(xdg_mgr.get_xdg_output(&rec.output, &qh, rec.global_name));
+                }
+            }
+        }
+        let _ = self.queue.roundtrip(&mut self.state);
+        self.state.outputs.sort_by(|a, b| {
+            let is_virt = |n: &str| {
+                let l = n.to_ascii_lowercase();
+                l.starts_with("aethervdd") || l.starts_with("headless-") || l.starts_with("virtual")
+            };
+            is_virt(&a.name)
+                .cmp(&is_virt(&b.name))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        if !self.state.outputs.is_empty() && self.active_index >= self.state.outputs.len() {
+            self.active_index = 0;
+        }
+    }
+
     fn switch_index(&mut self, index: u32) -> anyhow::Result<()> {
+        self.refresh_outputs();
         if !self.state.outputs.is_empty() {
             let next = (index as usize).min(self.state.outputs.len() - 1);
             if next != self.active_index {
@@ -1033,16 +1075,18 @@ impl ExtImageCopyCapturer {
     }
 
     fn switch_name(&mut self, name: &str) -> anyhow::Result<()> {
-        if let Some(pos) = self
+        self.refresh_outputs();
+        let Some(pos) = self
             .state
             .outputs
             .iter()
             .position(|o| o.name.eq_ignore_ascii_case(name))
-        {
-            if pos != self.active_index {
-                self.active_index = pos;
-                self.recreate_session()?;
-            }
+        else {
+            anyhow::bail!("Wayland output {name} not registered yet");
+        };
+        if pos != self.active_index {
+            self.active_index = pos;
+            self.recreate_session()?;
         }
         Ok(())
     }
@@ -1267,7 +1311,33 @@ impl WlrCapturer {
         }
     }
 
+    fn refresh_outputs(&mut self) {
+        let _ = self.queue.roundtrip(&mut self.state);
+        let qh = self.queue.handle();
+        if let Some(ref xdg_mgr) = self.state.xdg_mgr {
+            for rec in &mut self.state.outputs {
+                if rec.xdg_output.is_none() {
+                    rec.xdg_output = Some(xdg_mgr.get_xdg_output(&rec.output, &qh, rec.global_name));
+                }
+            }
+        }
+        let _ = self.queue.roundtrip(&mut self.state);
+        self.state.outputs.sort_by(|a, b| {
+            let is_virt = |n: &str| {
+                let l = n.to_ascii_lowercase();
+                l.starts_with("aethervdd") || l.starts_with("headless-") || l.starts_with("virtual")
+            };
+            is_virt(&a.name)
+                .cmp(&is_virt(&b.name))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        if !self.state.outputs.is_empty() && self.active_index >= self.state.outputs.len() {
+            self.active_index = 0;
+        }
+    }
+
     fn switch_index(&mut self, index: u32) -> anyhow::Result<()> {
+        self.refresh_outputs();
         if !self.state.outputs.is_empty() {
             self.active_index = (index as usize).min(self.state.outputs.len() - 1);
             self.last_frame_hash = 0;
@@ -1276,15 +1346,17 @@ impl WlrCapturer {
     }
 
     fn switch_name(&mut self, name: &str) -> anyhow::Result<()> {
-        if let Some(pos) = self
+        self.refresh_outputs();
+        let Some(pos) = self
             .state
             .outputs
             .iter()
             .position(|o| o.name.eq_ignore_ascii_case(name))
-        {
-            self.active_index = pos;
-            self.last_frame_hash = 0;
-        }
+        else {
+            anyhow::bail!("Wayland output {name} not registered yet");
+        };
+        self.active_index = pos;
+        self.last_frame_hash = 0;
         Ok(())
     }
 
@@ -2475,7 +2547,34 @@ impl LinuxCapturer {
                 self.cached_index = info.index;
                 self.reacquire_gen = self.reacquire_gen.wrapping_add(1);
             }
-            _ => {}
+            LinuxCaptureBackend::X11(x11) => {
+                if let Some(fresh) = list_x11_displays() {
+                    if !fresh.is_empty() {
+                        x11.monitors = fresh;
+                    }
+                }
+                if let Some(pos) = x11
+                    .monitors
+                    .iter()
+                    .position(|m| m.name.eq_ignore_ascii_case(device_name))
+                {
+                    x11.active_index = pos;
+                } else if x11.monitors.len() >= 2 {
+                    x11.active_index = x11.monitors.len() - 1;
+                }
+                let info = x11.info();
+                self.cached_name = info.name;
+                self.cached_dims = (info.pixel_w, info.pixel_h);
+                self.cached_rect = (
+                    info.x,
+                    info.y,
+                    info.x + info.logical_w,
+                    info.y + info.logical_h,
+                );
+                self.cached_index = info.index;
+                self.reacquire_gen = self.reacquire_gen.wrapping_add(1);
+            }
+            LinuxCaptureBackend::Portal(_) => {}
         }
         Ok(())
     }

@@ -199,7 +199,12 @@ pub fn list_displays() -> Vec<DisplayEntry> {
     crate::niri::list_niri_displays()
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn list_displays() -> Vec<DisplayEntry> {
+    crate::macos::list_macos_displays()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 pub fn list_displays() -> Vec<DisplayEntry> {
     Vec::new()
 }
@@ -229,8 +234,11 @@ pub fn current_mode(device_name: &str) -> Option<(u32, u32, u32)> {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn current_mode(_device_name: &str) -> Option<(u32, u32, u32)> {
-    None
+pub fn current_mode(device_name: &str) -> Option<(u32, u32, u32)> {
+    list_displays()
+        .into_iter()
+        .find(|d| d.device_name.eq_ignore_ascii_case(device_name))
+        .map(|d| (d.width, d.height, d.refresh_hz))
 }
 
 /// Returns the desktop coordinates `(x, y)` of `device_name` (`DEVMODEW.dmPosition`).

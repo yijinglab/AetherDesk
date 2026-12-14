@@ -2351,7 +2351,15 @@ pub async fn serve_authenticated_peer(
             }
             if let Some((enable_vdd, toggle_mode)) = req_vdd_toggle {
                 if session_display.is_none() {
-                    session_display = vdd_ctrl.acquire_session_display(false, toggle_mode).ok();
+                    match vdd_ctrl.acquire_session_display(false, toggle_mode) {
+                        Ok(sess) => session_display = Some(sess),
+                        Err(err) => {
+                            tracing::warn!("acquire_session_display failed before VDD toggle: {err}");
+                            let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                                text: format!("新建虚拟第二屏失败: {err}"),
+                            });
+                        }
+                    }
                 }
                 if let Some(ref mut sess) = session_display {
                     if enable_vdd {
@@ -2462,7 +2470,9 @@ pub async fn serve_authenticated_peer(
                             }
                             Err(err) => {
                                 tracing::warn!("enable on-demand virtual display failed: {err}");
-                                let hint = if !aether_input::is_process_elevated() {
+                                let hint = if cfg!(target_os = "windows")
+                                    && !aether_input::is_process_elevated()
+                                {
                                     format!("新建虚拟第二屏需要被控端管理员权限 ({err})")
                                 } else {
                                     format!("新建虚拟第二屏失败: {err}")

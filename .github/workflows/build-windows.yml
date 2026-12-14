@@ -438,6 +438,10 @@ jobs:
               <true/>
               <key>NSScreenCaptureUsageDescription</key>
               <string>AetherDesk 需要「屏幕录制」权限以在被控模式下共享您的桌面画面与系统音频。</string>
+              <key>NSAudioCaptureUsageDescription</key>
+              <string>AetherDesk 需要「系统音频录制」权限以在被控模式下实时同步桌面声音。</string>
+              <key>NSMicrophoneUsageDescription</key>
+              <string>AetherDesk 需要音频采集权限以支持系统桌面声音传输。</string>
               <key>NSAppleEventsUsageDescription</key>
               <string>AetherDesk 需要系统辅助控制权限以响应远程键鼠输入。</string>
           </dict>

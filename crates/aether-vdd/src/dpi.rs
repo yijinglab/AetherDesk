@@ -210,7 +210,15 @@ pub fn set_dpi_percent(device_name: &str, target_percent: u32) -> Result<u32, Vd
     {
         win_dpi::set_dpi_percent(device_name, target_percent)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::apply_dpi(device_name, target_percent)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::niri::apply_output_dpi(device_name, target_percent)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (device_name, target_percent);
         Err(VddError::UnsupportedPlatform)

@@ -105,10 +105,12 @@ struct AudioBuffer {
 }
 
 #[repr(C)]
-struct AudioBufferList2 {
+struct AudioBufferListHeader {
     m_number_buffers: u32,
-    m_buffers: [AudioBuffer; 2],
+    m_buffers: [AudioBuffer; 1],
 }
+
+const K_CM_SAMPLE_BUFFER_FLAG_ABL_ASSURE_16BYTE_ALIGN: u32 = 1 << 0;
 
 #[link(name = "Foundation", kind = "framework")]
 extern "C" {}
@@ -302,6 +304,7 @@ impl MacPixelBuffer {
 #[link(name = "CoreMedia", kind = "framework")]
 extern "C" {
     fn CMTimeMake(value: i64, timescale: i32) -> CMTime;
+    fn CMSampleBufferGetNumSamples(sbuf: CMSampleBufferRef) -> isize;
     fn CMSampleBufferGetImageBuffer(sbuf: CMSampleBufferRef) -> CVPixelBufferRef;
     fn CMSampleBufferGetFormatDescription(sbuf: CMSampleBufferRef) -> CMFormatDescriptionRef;
     fn CMAudioFormatDescriptionGetStreamBasicDescription(
@@ -760,6 +763,12 @@ extern "C" fn handle_sc_sample_buffer(
 }
 
 unsafe fn handle_sc_audio_sample(sample_buf: CMSampleBufferRef) {
+    static LOGGED_FIRST_AUDIO: AtomicBool = AtomicBool::new(false);
+    static LOGGED_AUDIO_ERR: AtomicBool = AtomicBool::new(false);
+
+    if CMSampleBufferGetNumSamples(sample_buf) <= 0 {
+        return;
+    }
     let fdesc = CMSampleBufferGetFormatDescription(sample_buf);
     if fdesc.is_null() {
         return;
@@ -770,79 +779,173 @@ unsafe fn handle_sc_audio_sample(sample_buf: CMSampleBufferRef) {
     }
     let asbd = *asbd_ptr;
     const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
+    const K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER: u32 = 1 << 2;
     const K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED: u32 = 1 << 5;
-    if (asbd.m_format_flags & K_AUDIO_FORMAT_FLAG_IS_FLOAT) == 0 || asbd.m_bits_per_channel != 32 {
+    let is_float = (asbd.m_format_flags & K_AUDIO_FORMAT_FLAG_IS_FLOAT) != 0;
+    let is_signed_int = (asbd.m_format_flags & K_AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER) != 0;
+    let non_interleaved = (asbd.m_format_flags & K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED) != 0;
+    let src_rate = if asbd.m_sample_rate >= 8_000.0 && asbd.m_sample_rate <= 192_000.0 {
+        asbd.m_sample_rate.round() as u32
+    } else {
+        48_000
+    };
+    let bits = asbd.m_bits_per_channel;
+    let channels = asbd.m_channels_per_frame.clamp(1, 8) as usize;
+    if !((is_float && bits == 32) || (is_signed_int && (bits == 16 || bits == 32))) {
+        if !LOGGED_AUDIO_ERR.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                "macOS SCStream unsupported audio ASBD: rate={} ch={} bits={} flags=0x{:X}",
+                src_rate,
+                channels,
+                bits,
+                asbd.m_format_flags
+            );
+        }
         return;
     }
 
-    let mut abl = AudioBufferList2 {
-        m_number_buffers: 2,
-        m_buffers: [
-            AudioBuffer {
-                m_number_channels: 0,
-                m_data_byte_size: 0,
-                m_data: ptr::null_mut(),
-            };
-            2
-        ],
-    };
+    // Two-pass dynamic `AudioBufferList` sizing: MacBook Pro 4/6-speaker, HDMI, and aggregate
+    // devices can deliver >2 buffers; a hardcoded 2-buffer struct fails with `-12737` (ArrayTooSmall).
+    let mut needed_bytes: usize = 0;
+    let sz_st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sample_buf,
+        &mut needed_bytes,
+        ptr::null_mut(),
+        0,
+        ptr::null(),
+        ptr::null(),
+        K_CM_SAMPLE_BUFFER_FLAG_ABL_ASSURE_16BYTE_ALIGN,
+        ptr::null_mut(),
+    );
+    if sz_st != 0 || needed_bytes < std::mem::size_of::<AudioBufferListHeader>() {
+        if !LOGGED_AUDIO_ERR.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                "macOS SCStream audio buffer size query failed (OSStatus={sz_st}, needed={needed_bytes})"
+            );
+        }
+        return;
+    }
+
+    let words = (needed_bytes + 7) / 8;
+    let mut abl_storage = vec![0u64; words];
     let mut block_buf: CMBlockBufferRef = ptr::null_mut();
     let st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
         sample_buf,
         ptr::null_mut(),
-        (&mut abl as *mut AudioBufferList2) as *mut c_void,
-        std::mem::size_of::<AudioBufferList2>(),
+        abl_storage.as_mut_ptr() as *mut c_void,
+        words * 8,
         ptr::null(),
         ptr::null(),
-        0,
+        K_CM_SAMPLE_BUFFER_FLAG_ABL_ASSURE_16BYTE_ALIGN,
         &mut block_buf,
     );
     if st != 0 {
+        if !LOGGED_AUDIO_ERR.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                "macOS SCStream CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer failed (OSStatus={st}, needed={needed_bytes})"
+            );
+        }
         if !block_buf.is_null() {
             CFRelease(block_buf as CFTypeRef);
         }
         return;
     }
 
-    let non_interleaved = (asbd.m_format_flags & K_AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED) != 0;
-    if non_interleaved && abl.m_number_buffers >= 2 {
-        let b0 = abl.m_buffers[0];
-        let b1 = abl.m_buffers[1];
-        if !b0.m_data.is_null() && !b1.m_data.is_null() {
-            let n0 = (b0.m_data_byte_size as usize) / 4;
-            let n1 = (b1.m_data_byte_size as usize) / 4;
-            let frames = n0.min(n1);
-            if frames > 0 {
-                let left = std::slice::from_raw_parts(b0.m_data as *const f32, frames);
-                let right = std::slice::from_raw_parts(b1.m_data as *const f32, frames);
-                let mut interleaved = Vec::with_capacity(frames * 2);
-                for i in 0..frames {
-                    interleaved.push(left[i]);
-                    interleaved.push(right[i]);
+    let hdr = &*(abl_storage.as_ptr() as *const AudioBufferListHeader);
+    let num_bufs = hdr.m_number_buffers as usize;
+    let max_possible_bufs = (words * 8)
+        .saturating_sub(std::mem::offset_of!(AudioBufferListHeader, m_buffers))
+        / std::mem::size_of::<AudioBuffer>();
+    let usable_bufs = num_bufs.min(max_possible_bufs);
+    if usable_bufs == 0 {
+        if !block_buf.is_null() {
+            CFRelease(block_buf as CFTypeRef);
+        }
+        return;
+    }
+    let buffers = std::slice::from_raw_parts(hdr.m_buffers.as_ptr(), usable_bufs);
+
+    let read_sample_f32 = |data: *const u8, idx: usize| -> f32 {
+        if is_float {
+            let p = (data as *const f32).add(idx);
+            ptr::read_unaligned(p)
+        } else if bits == 16 {
+            let p = (data as *const i16).add(idx);
+            f32::from(ptr::read_unaligned(p)) / 32768.0
+        } else {
+            let p = (data as *const i32).add(idx);
+            (ptr::read_unaligned(p) as f64 / 2147483648.0) as f32
+        }
+    };
+    let bytes_per_sample = (bits as usize) / 8;
+
+    let mut interleaved_f32: Vec<f32> = Vec::new();
+    let effective_channels: u16;
+    if non_interleaved && usable_bufs >= 2 {
+        let ch_count = usable_bufs.min(8);
+        effective_channels = ch_count as u16;
+        let frames = buffers[..ch_count]
+            .iter()
+            .filter(|b| !b.m_data.is_null())
+            .map(|b| (b.m_data_byte_size as usize) / bytes_per_sample)
+            .min()
+            .unwrap_or(0);
+        if frames > 0 && buffers[..ch_count].iter().all(|b| !b.m_data.is_null()) {
+            interleaved_f32.reserve(frames * ch_count);
+            for f in 0..frames {
+                for b in &buffers[..ch_count] {
+                    interleaved_f32.push(read_sample_f32(b.m_data as *const u8, f));
                 }
-                aether_audio::push_macos_loopback_f32(&interleaved);
             }
         }
-    } else if abl.m_number_buffers >= 1 {
-        let b0 = abl.m_buffers[0];
-        if !b0.m_data.is_null() && b0.m_data_byte_size >= 8 {
-            let n = (b0.m_data_byte_size as usize) / 4;
-            let samples = std::slice::from_raw_parts(b0.m_data as *const f32, n);
-            if asbd.m_channels_per_frame == 2 {
-                aether_audio::push_macos_loopback_f32(samples);
-            } else if asbd.m_channels_per_frame == 1 {
-                let mut stereo = Vec::with_capacity(n * 2);
-                for &s in samples {
-                    stereo.push(s);
-                    stereo.push(s);
-                }
-                aether_audio::push_macos_loopback_f32(&stereo);
+    } else {
+        let b0 = buffers[0];
+        let b_ch = (b0.m_number_channels as usize).max(channels).min(8);
+        effective_channels = b_ch as u16;
+        if !b0.m_data.is_null() && b0.m_data_byte_size >= (bytes_per_sample * b_ch) as u32 {
+            let total_samples = (b0.m_data_byte_size as usize) / bytes_per_sample;
+            let aligned_samples = (total_samples / b_ch) * b_ch;
+            interleaved_f32.reserve(aligned_samples);
+            for i in 0..aligned_samples {
+                interleaved_f32.push(read_sample_f32(b0.m_data as *const u8, i));
             }
         }
     }
 
     if !block_buf.is_null() {
         CFRelease(block_buf as CFTypeRef);
+    }
+
+    if interleaved_f32.is_empty() {
+        return;
+    }
+
+    if !LOGGED_FIRST_AUDIO.swap(true, Ordering::AcqRel) {
+        let frames = interleaved_f32.len() / usize::from(effective_channels.max(1));
+        tracing::info!(
+            "macOS SCStream first audio buffer: {} Hz, {} ch ({}-bit {}, planar={}, frames={})",
+            src_rate,
+            effective_channels,
+            bits,
+            if is_float { "f32" } else { "pcm" },
+            non_interleaved,
+            frames
+        );
+    }
+
+    if src_rate == aether_audio::AUDIO_SAMPLE_RATE && effective_channels == 2 {
+        aether_audio::push_macos_loopback_f32(&interleaved_f32);
+    } else {
+        let mut stereo_48k = Vec::with_capacity(interleaved_f32.len());
+        aether_audio::convert_interleaved_to_stereo_48k(
+            &interleaved_f32,
+            src_rate,
+            effective_channels,
+            &mut stereo_48k,
+        );
+        if !stereo_48k.is_empty() {
+            aether_audio::push_macos_loopback_f32(&stereo_48k);
+        }
     }
 }
 
@@ -961,6 +1064,10 @@ unsafe fn build_sc_stream_configuration(
         let _: () = msg_send![cfg, setCapturesAudio: YES];
         let _: () = msg_send![cfg, setSampleRate: 48_000isize];
         let _: () = msg_send![cfg, setChannelCount: 2isize];
+        let has_excl: BOOL = msg_send![cfg, respondsToSelector: sel!(setExcludesCurrentProcessAudio:)];
+        if has_excl == YES {
+            let _: () = msg_send![cfg, setExcludesCurrentProcessAudio: YES];
+        }
     }
     Ok((cfg, has_audio_capture == YES))
 }
@@ -1004,6 +1111,7 @@ fn start_sc_stream_for_display(
                     msg_send![displays_arr, count]
                 };
                 let mut matched: *mut Object = ptr::null_mut();
+                let mut fallback_first: *mut Object = ptr::null_mut();
                 for i in 0..count {
                     let d: *mut Object = msg_send![displays_arr, objectAtIndex: i];
                     if !d.is_null() {
@@ -1012,13 +1120,18 @@ fn start_sc_stream_for_display(
                             matched = d;
                             break;
                         }
-                        if matched.is_null() {
-                            matched = d;
+                        if fallback_first.is_null() {
+                            fallback_first = d;
                         }
                     }
                 }
+                if matched.is_null() && (target_id == 0 || target_id == CGMainDisplayID()) {
+                    matched = fallback_first;
+                }
                 if matched.is_null() {
-                    Err("no SCDisplay returned by ScreenCaptureKit".into())
+                    Err(format!(
+                        "SCDisplay for displayID={target_id} not registered in ScreenCaptureKit yet"
+                    ))
                 } else {
                     let _: *mut Object = msg_send![matched, retain];
                     Ok(matched as usize)
@@ -1115,9 +1228,11 @@ fn start_sc_stream_for_display(
         let mut audio_queue: DispatchQueueRef = ptr::null_mut();
         let mut audio_active = false;
         if has_audio_capture {
+            let audio_attr =
+                dispatch_queue_attr_make_with_qos_class(ptr::null(), QOS_CLASS_USER_INTERACTIVE, 0);
             audio_queue = dispatch_queue_create(
                 b"com.yijinglab.aetherdesk.scaudio\0".as_ptr() as *const c_char,
-                ptr::null(),
+                audio_attr,
             );
             let mut aud_err: *mut Object = ptr::null_mut();
             let added_aud: BOOL = msg_send![
@@ -1215,22 +1330,25 @@ fn open_sc_with_audio_fallback(
     cap_h: u32,
     slot: Arc<SharedFrameSlot>,
 ) -> anyhow::Result<ActiveScStream> {
-    // 1) Preferred zero-copy GPU NV12 ('420v' BT.709) + audio
+    // 1) Preferred zero-copy GPU NV12 ('420v' BT.709) + system audio
     match start_sc_stream_for_display(display, cap_w, cap_h, slot.clone(), true, true) {
         Ok(s) => Ok(s),
         Err(err_nv12_audio) => {
             tracing::warn!(
-                "macOS SCStream (420v+audio) failed ({err_nv12_audio:#}); retrying 420v video-only"
+                "macOS SCStream (420v+audio) failed ({err_nv12_audio:#}); retrying BGRA+audio"
             );
-            // 2) Zero-copy GPU NV12 video-only
-            match start_sc_stream_for_display(display, cap_w, cap_h, slot.clone(), true, false) {
+            // 2) Zero-copy GPU BGRA + system audio (preserves audio if GPU rejected 420v)
+            match start_sc_stream_for_display(display, cap_w, cap_h, slot.clone(), false, true) {
                 Ok(s) => Ok(s),
-                Err(err_nv12) => {
+                Err(err_bgra_audio) => {
                     tracing::warn!(
-                        "macOS SCStream (420v) failed ({err_nv12:#}); retrying zero-copy BGRA video-only"
+                        "macOS SCStream (BGRA+audio) failed ({err_bgra_audio:#}); retrying 420v video-only"
                     );
-                    // 3) Zero-copy GPU BGRA fallback
-                    start_sc_stream_for_display(display, cap_w, cap_h, slot, false, false)
+                    // 3) Zero-copy GPU NV12 video-only -> BGRA video-only
+                    start_sc_stream_for_display(display, cap_w, cap_h, slot.clone(), true, false)
+                        .or_else(|_| {
+                            start_sc_stream_for_display(display, cap_w, cap_h, slot, false, false)
+                        })
                 }
             }
         }
@@ -1444,7 +1562,7 @@ impl MacCapturer {
         if let Some(idx) = find_monitor_index_by_name(device_name) {
             return self.switch_monitor_in_place(idx);
         }
-        Ok(())
+        anyhow::bail!("macOS display {device_name} not active yet")
     }
 
     pub fn poll_next(&mut self, timeout_ms: u32) -> anyhow::Result<CaptureTick> {

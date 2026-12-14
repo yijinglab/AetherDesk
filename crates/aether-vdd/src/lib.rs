@@ -6,6 +6,8 @@ pub mod gpu;
 pub mod host;
 #[cfg(target_os = "linux")]
 pub mod niri;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod pipe;
 pub mod pnp;
 pub mod xml;
@@ -303,8 +305,13 @@ impl SessionDisplay {
             return Err(VddError::ReadOnlyDisplay(dev));
         }
         #[cfg(target_os = "linux")]
-        if niri::is_niri_active() {
+        if niri::supports_virtual_output() {
             niri::apply_output_mode(&dev, requested)?;
+            return Ok((dev, requested));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos::apply_mode(&dev, requested)?;
             return Ok((dev, requested));
         }
         let mut last_err: Option<VddError> = None;
@@ -462,7 +469,17 @@ impl SessionDisplay {
                     saved_primary_was_primary,
                 )?
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
+            {
+                if base_mtt_count == 0 {
+                    let _ = host::write_owner_marker();
+                }
+                (
+                    macos::create_virtual_display(initial_mode)?,
+                    primary_dev_snapshot.clone(),
+                )
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 self.controller.provision_extended_second_vdd_locked(
                     initial_mode,
@@ -531,7 +548,15 @@ impl SessionDisplay {
             }
             false
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let used_niri = {
+            let _ = macos::remove_virtual_display(&sec_dev);
+            if restore_count == 0 && self.owned_vdd_device.is_none() {
+                host::clear_owner_marker();
+            }
+            true
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let used_niri = {
             self.controller
                 .set_display_count_preserving(restore_count, Some(&restore_snap))?;
@@ -631,6 +656,21 @@ impl Drop for SessionDisplay {
             if has_headless_primary {
                 if let Some(ref pri) = self.owned_vdd_device {
                     let _ = niri::remove_virtual_output(pri);
+                }
+            }
+            if restore_count == 0 {
+                host::clear_owner_marker();
+            }
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(ref sec) = self.second_vdd_device {
+                let _ = macos::remove_virtual_display(sec);
+            }
+            if has_headless_primary {
+                if let Some(ref pri) = self.owned_vdd_device {
+                    let _ = macos::remove_virtual_display(pri);
                 }
             }
             if restore_count == 0 {
@@ -889,10 +929,25 @@ impl VddController {
             return Ok(session);
         }
 
-        let vdd = self.provision_owned_vdd_locked(
-            initial_mode,
-            host::has_active_non_mtt_display(&displays),
-        )?;
+        let vdd = {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = host::write_owner_marker();
+                macos::create_virtual_display(initial_mode)?
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = host::write_owner_marker();
+                niri::create_virtual_output(initial_mode)?
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                self.provision_owned_vdd_locked(
+                    initial_mode,
+                    host::has_active_non_mtt_display(&displays),
+                )?
+            }
+        };
         session.device_name = Some(vdd.device_name.clone());
         session.primary_borrowed_device = Some(vdd.device_name.clone());
         session.owned_vdd_device = Some(vdd.device_name);
