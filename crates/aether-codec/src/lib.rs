@@ -4164,7 +4164,9 @@ mod tests {
         }
 
         let mut enc = ScreenEncoder::new(w, h, false);
+        enc.set_force_openh264(true);
         let mut dec = ScreenDecoder::new();
+        dec.set_force_openh264(true);
 
         let idr = enc.encode_bgra(w, h, &bgra).unwrap().expect("encoded frame");
         assert!(idr.is_keyframe);
@@ -4179,6 +4181,44 @@ mod tests {
         let pframe = enc.encode_bgra(w, h, &bgra).unwrap().expect("encoded frame");
         assert!(!pframe.is_keyframe);
         assert!(pframe.payload.len() < 4_096, "P-frame size was {}", pframe.payload.len());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_videotoolbox_encode_and_decode_roundtrip() {
+        let w = 1280u32;
+        let h = 720u32;
+        let mut bgra = vec![240u8; (w * h * 4) as usize];
+        for y in 100..500 {
+            for x in 200..900 {
+                let idx = ((y * w + x) * 4) as usize;
+                bgra[idx] = ((x * 3) & 0xFF) as u8;
+                bgra[idx + 1] = ((y * 5) & 0xFF) as u8;
+                bgra[idx + 2] = 48;
+            }
+        }
+        let mut enc = ScreenEncoder::new(w, h, false);
+        let mut dec = ScreenDecoder::new();
+        let idr = enc.encode_bgra(w, h, &bgra).unwrap().expect("vt idr");
+        assert!(idr.is_keyframe);
+        assert!(
+            enc.backend_name().contains("VideoToolbox"),
+            "expected VideoToolbox encoder, got {}",
+            enc.backend_name()
+        );
+        let decoded = dec.decode_packet(&idr.payload).unwrap().expect("vt decode idr");
+        assert_eq!(decoded.width, w);
+        assert_eq!(decoded.height, h);
+        assert!(
+            dec.backend_name().contains("VideoToolbox"),
+            "expected VideoToolbox decoder, got {}",
+            dec.backend_name()
+        );
+        let pframe = enc.encode_bgra(w, h, &bgra).unwrap().expect("vt pframe");
+        assert!(!pframe.is_keyframe);
+        let decoded_p = dec.decode_packet(&pframe.payload).unwrap().expect("vt decode pframe");
+        assert_eq!(decoded_p.width, w);
+        assert_eq!(decoded_p.height, h);
     }
 
     #[test]
