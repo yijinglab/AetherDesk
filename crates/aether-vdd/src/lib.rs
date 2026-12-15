@@ -728,7 +728,7 @@ impl SessionDisplay {
             #[cfg(target_os = "linux")]
             {
                 let _ = host::write_owner_marker();
-                niri::create_virtual_output(initial_mode)?
+                niri::create_virtual_output_headless(initial_mode)?
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             {
@@ -1175,7 +1175,7 @@ impl VddController {
             #[cfg(target_os = "linux")]
             {
                 let _ = host::write_owner_marker();
-                niri::create_virtual_output(initial_mode)?
+                niri::create_virtual_output_headless(initial_mode)?
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             {

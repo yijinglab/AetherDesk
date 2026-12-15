@@ -2958,7 +2958,7 @@ mod win_impl {
                 .is_err();
             let needs_vdd = !aether_vdd::niri::is_drm_vdd_helper_installed();
             if needs_uinput || needs_vdd {
-                let user = std::env::var("USER").unwrap_or_default();
+                let user = aether_vdd::niri::current_linux_username();
                 let uinput_script = concat!(
                     "set -e\n",
                     "printf 'KERNEL==\"uinput\", SUBSYSTEM==\"misc\", MODE=\"0660\", GROUP=\"input\", OPTIONS+=\"static_node=uinput\"\\n' > /etc/udev/rules.d/99-aetherdesk-uinput.rules\n",

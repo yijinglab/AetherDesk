@@ -2197,6 +2197,8 @@ pub async fn serve_authenticated_peer(
     let udp_fp_cap = udp_fastpath.clone();
     let last_input_cap = last_user_input_ms.clone();
     let wake_cap = capture_wake.clone();
+    let fatal_disconnect_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let fatal_cap = fatal_disconnect_reason.clone();
 
     let cap_handle = std::thread::spawn(move || -> Option<SessionDisplay> {
         let _mmcss = MmcssGuard::games();
@@ -2262,6 +2264,7 @@ pub async fn serve_authenticated_peer(
                     } else {
                         format!("告警: 无显示器虚拟屏启动失败（{err}）")
                     };
+                    *fatal_cap.lock() = Some(msg.clone());
                     let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice { text: msg });
                 }
             }
@@ -2304,7 +2307,17 @@ pub async fn serve_authenticated_peer(
                         } else {
                             format!("告警: 被控端屏幕采集启动失败（{err}）")
                         };
-                        let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice { text: notice });
+                        let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                            text: notice.clone(),
+                        });
+                        {
+                            let mut fg = fatal_cap.lock();
+                            if fg.is_none() {
+                                *fg = Some(notice);
+                            }
+                        }
+                        // Allow the async control writer to flush `HostNotice` before teardown.
+                        std::thread::sleep(Duration::from_millis(120));
                         stop_cap.store(true, Ordering::Relaxed);
                         return session_display;
                     }
@@ -4041,6 +4054,8 @@ pub async fn serve_authenticated_peer(
                     held_async_encoded = None;
                     pending_capture_ts.clear();
                     last_desktop_frame = None;
+                    encoder.request_keyframe();
+                    shared_cfg.lock().force_keyframe = true;
                 }
                 let want_hevc = state_snap.hevc && !state_snap.force_openh264;
                 let output_size_changed = applied_max_output != (0, 0)
@@ -4704,17 +4719,20 @@ pub async fn serve_authenticated_peer(
     file_accept_task.abort();
     cursor_ctrl_task.abort();
     let is_update_restart = updating_restart.load(Ordering::Relaxed);
-    let disconnect_reason = if is_update_restart {
-        aether_proto::DISCONNECT_REASON_HOST_UPDATING
+    let fatal_reason = fatal_disconnect_reason.lock().take();
+    let disconnect_reason: String = if is_update_restart {
+        aether_proto::DISCONNECT_REASON_HOST_UPDATING.to_string()
+    } else if let Some(reason) = fatal_reason {
+        reason
     } else if unexpected_transport_drop.load(Ordering::Relaxed) {
-        aether_proto::DISCONNECT_REASON_TRANSPORT_INTERRUPTED
+        aether_proto::DISCONNECT_REASON_TRANSPORT_INTERRUPTED.to_string()
     } else {
-        "host disconnected"
+        "host disconnected".to_string()
     };
     if conn.close_reason().is_none() {
         let tx_disc = ctrl_tx.clone();
-        let flush_ms = if is_update_restart { 220 } else { 80 };
-        let reason_owned = disconnect_reason.to_string();
+        let flush_ms = if is_update_restart { 220 } else { 120 };
+        let reason_owned = disconnect_reason.clone();
         let _ = tokio::time::timeout(Duration::from_millis(flush_ms), async move {
             let mut guard = tx_disc.lock().await;
             let _ = aether_net::write_control_msg(
@@ -4727,7 +4745,7 @@ pub async fn serve_authenticated_peer(
             let _ = guard.finish();
         })
         .await;
-        tokio::time::sleep(Duration::from_millis(if is_update_restart { 45 } else { 20 })).await;
+        tokio::time::sleep(Duration::from_millis(if is_update_restart { 45 } else { 30 })).await;
     }
     conn.close(1u32.into(), disconnect_reason.as_bytes());
     // Wait up to 6s for DXGI capture, hardware encoder, video pacer, input, and audio threads to

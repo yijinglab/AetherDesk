@@ -42,6 +42,9 @@ sudo tee /usr/local/lib/aetherdesk/drm-vdd-helper >/dev/null <<'AETHER_HELPER_EO
 #!/bin/sh
 set -eu
 ACTION="${1:-}"
+if [ "$ACTION" = "check" ]; then
+  exit 0
+fi
 CARD="${2:-}"
 CONN="${3:-}"
 EDID="${4:-}"
@@ -64,29 +67,63 @@ if [ "$ACTION" = "enable" ]; then
     dd if="$EDID" of="$EDID_NODE" bs=256 count=1 status=none 2>/dev/null || cat "$EDID" > "$EDID_NODE" 2>/dev/null || true
   fi
   printf 'on\n' > "$STATUS"
-  [ -e "$TRIG_NODE" ] && printf '1\n' > "$TRIG_NODE" 2>/dev/null || true
+  if [ -e "$TRIG_NODE" ]; then
+    printf '1\n' > "$TRIG_NODE" 2>/dev/null || true
+  elif command -v udevadm >/dev/null 2>&1; then
+    udevadm trigger --action=change --subsystem-match=drm --sysname-match="card${CARD}" 2>/dev/null || true
+  fi
 elif [ "$ACTION" = "disable" ]; then
   [ -e "$EDID_NODE" ] && printf 'reset' > "$EDID_NODE" 2>/dev/null || true
   printf 'detect\n' > "$STATUS"
-  [ -e "$TRIG_NODE" ] && printf '1\n' > "$TRIG_NODE" 2>/dev/null || true
+  if [ -e "$TRIG_NODE" ]; then
+    printf '1\n' > "$TRIG_NODE" 2>/dev/null || true
+  elif command -v udevadm >/dev/null 2>&1; then
+    udevadm trigger --action=change --subsystem-match=drm --sysname-match="card${CARD}" 2>/dev/null || true
+  fi
 else
   exit 2
 fi
 AETHER_HELPER_EOF
 sudo chmod 0755 /usr/local/lib/aetherdesk/drm-vdd-helper
 sudo chown root:root /usr/local/lib/aetherdesk/drm-vdd-helper
-{
-    echo '%input ALL=(root) NOPASSWD: /usr/local/lib/aetherdesk/drm-vdd-helper'
-    if [[ -n "$TARGET_USER" && "$TARGET_USER" != "root" && "$TARGET_USER" =~ ^[A-Za-z0-9._-]+$ ]]; then
-        echo "${TARGET_USER} ALL=(root) NOPASSWD: /usr/local/lib/aetherdesk/drm-vdd-helper"
+if [[ -d /etc/sudoers.d ]]; then
+    {
+        echo 'Defaults!/usr/local/lib/aetherdesk/drm-vdd-helper !requiretty'
+        echo '%input ALL=(root) NOPASSWD: /usr/local/lib/aetherdesk/drm-vdd-helper'
+        if [[ -n "$TARGET_USER" && "$TARGET_USER" != "root" && "$TARGET_USER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "${TARGET_USER} ALL=(root) NOPASSWD: /usr/local/lib/aetherdesk/drm-vdd-helper"
+        fi
+    } | sudo tee /etc/sudoers.d/aetherdesk-vdd.tmp >/dev/null
+    sudo chmod 0440 /etc/sudoers.d/aetherdesk-vdd.tmp
+    sudo chown root:root /etc/sudoers.d/aetherdesk-vdd.tmp
+    if command -v visudo >/dev/null 2>&1; then
+        sudo visudo -cf /etc/sudoers.d/aetherdesk-vdd.tmp >/dev/null
     fi
-} | sudo tee /etc/sudoers.d/aetherdesk-vdd.tmp >/dev/null
-sudo chmod 0440 /etc/sudoers.d/aetherdesk-vdd.tmp
-sudo chown root:root /etc/sudoers.d/aetherdesk-vdd.tmp
-if command -v visudo >/dev/null 2>&1; then
-    sudo visudo -cf /etc/sudoers.d/aetherdesk-vdd.tmp >/dev/null
+    sudo mv -f /etc/sudoers.d/aetherdesk-vdd.tmp /etc/sudoers.d/aetherdesk-vdd
 fi
-sudo mv -f /etc/sudoers.d/aetherdesk-vdd.tmp /etc/sudoers.d/aetherdesk-vdd
+if [[ -d /etc/polkit-1/rules.d ]]; then
+    SAFE_POLKIT_USER=""
+    if [[ -n "$TARGET_USER" && "$TARGET_USER" != "root" && "$TARGET_USER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        SAFE_POLKIT_USER="$TARGET_USER"
+    fi
+    {
+        echo 'polkit.addRule(function(action, subject) {'
+        echo '  if (action.id == "org.freedesktop.policykit.exec" &&'
+        echo '      action.lookup("program") == "/usr/local/lib/aetherdesk/drm-vdd-helper") {'
+        if [[ -n "$SAFE_POLKIT_USER" ]]; then
+            echo "    if (subject.user == \"${SAFE_POLKIT_USER}\" || subject.isInGroup(\"input\") || subject.isInGroup(\"wheel\")) {"
+        else
+            echo '    if (subject.isInGroup("input") || subject.isInGroup("wheel")) {'
+        fi
+        echo '      return polkit.Result.YES;'
+        echo '    }'
+        echo '  }'
+        echo '});'
+    } | sudo tee /etc/polkit-1/rules.d/49-aetherdesk-vdd.rules.tmp >/dev/null
+    sudo chmod 0644 /etc/polkit-1/rules.d/49-aetherdesk-vdd.rules.tmp
+    sudo chown root:root /etc/polkit-1/rules.d/49-aetherdesk-vdd.rules.tmp
+    sudo mv -f /etc/polkit-1/rules.d/49-aetherdesk-vdd.rules.tmp /etc/polkit-1/rules.d/49-aetherdesk-vdd.rules
+fi
 
 echo ""
 echo "AetherDesk installed successfully!"

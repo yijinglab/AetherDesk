@@ -2679,6 +2679,63 @@ impl ScreenEncoder {
                         .encode_nv12(&self.nv12, force_idr);
                     match enc_res {
                         Ok(Some((bitstream, is_keyframe))) => {
+                            if force_idr && !is_keyframe {
+                                // Hardware encoder ignored downstream `GstForceKeyUnit` (or
+                                // drained a stale pre-switch P-frame). Reopen the pipeline once
+                                // right now so the VERY FIRST frame after monitor switch / loss
+                                // recovery is guaranteed to be a genuine `VPS+SPS+PPS+IDR`!
+                                tracing::info!(
+                                    "Linux GStreamer {} returned non-IDR on keyframe request; reopening pipeline for clean IDR",
+                                    self.active_codec.label()
+                                );
+                                self.gst_hw = None;
+                                match linux_hw::GstHwEncoder::open(
+                                    hw_w,
+                                    hw_h,
+                                    self.target_bitrate_kbps,
+                                    u32::from(self.target_fps),
+                                    self.active_codec,
+                                ) {
+                                    Ok(mut fresh) => {
+                                        self.backend = fresh.name().to_string();
+                                        self.frames_since_reconfig = 0;
+                                        match fresh.encode_nv12(&self.nv12, true) {
+                                            Ok(Some((idr_bs, idr_kf))) => {
+                                                self.gst_hw = Some(fresh);
+                                                self.gst_empty_submits = 0;
+                                                self.idr_submitted_since_drop |= idr_kf;
+                                                if !idr_kf {
+                                                    self.force_next_idr = true;
+                                                }
+                                                return Ok(self.filter_hw_output(
+                                                    idr_bs, idr_kf, hw_w, hw_h, false,
+                                                ));
+                                            }
+                                            Ok(None) => {
+                                                self.gst_hw = Some(fresh);
+                                                self.force_next_idr = true;
+                                                return Ok(None);
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    "Linux GStreamer {} reopen encode failed ({err})",
+                                                    self.active_codec.label()
+                                                );
+                                                self.force_next_idr = true;
+                                                return Ok(None);
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            "Linux GStreamer {} reopen failed ({err})",
+                                            self.active_codec.label()
+                                        );
+                                        self.force_next_idr = true;
+                                        return Ok(None);
+                                    }
+                                }
+                            }
                             self.gst_empty_submits = 0;
                             self.idr_submitted_since_drop |= force_idr;
                             return Ok(self.filter_hw_output(
@@ -2940,13 +2997,59 @@ impl ScreenEncoder {
             }
         }
         #[cfg(target_os = "linux")]
-        if let Some(gst) = self.gst_hw.as_mut() {
-            if !self.nv12.is_empty() && self.h264_dims.0 >= 2 && self.h264_dims.1 >= 2 {
-                let force_idr = std::mem::take(&mut self.force_next_idr);
-                if let Ok(Some((bitstream, is_kf))) = gst.encode_nv12(&self.nv12, force_idr) {
-                    let (w, h) = self.h264_dims;
-                    return Ok(self.filter_hw_output(bitstream, is_kf, w, h, false));
+        if self.gst_hw.is_some()
+            && !self.nv12.is_empty()
+            && self.h264_dims.0 >= 2
+            && self.h264_dims.1 >= 2
+        {
+            let (w, h) = self.h264_dims;
+            let force_idr = std::mem::take(&mut self.force_next_idr);
+            let enc_res = self
+                .gst_hw
+                .as_mut()
+                .unwrap()
+                .encode_nv12(&self.nv12, force_idr);
+            if let Ok(Some((bitstream, is_kf))) = enc_res {
+                if force_idr && !is_kf {
+                    tracing::info!(
+                        "Linux GStreamer {} reencode returned non-IDR on keyframe request; reopening pipeline for clean IDR",
+                        self.active_codec.label()
+                    );
+                    self.gst_hw = None;
+                    if let Ok(mut fresh) = linux_hw::GstHwEncoder::open(
+                        w,
+                        h,
+                        self.target_bitrate_kbps,
+                        u32::from(self.target_fps),
+                        self.active_codec,
+                    ) {
+                        self.backend = fresh.name().to_string();
+                        self.frames_since_reconfig = 0;
+                        match fresh.encode_nv12(&self.nv12, true) {
+                            Ok(Some((idr_bs, idr_kf))) => {
+                                self.gst_hw = Some(fresh);
+                                if !idr_kf {
+                                    self.force_next_idr = true;
+                                }
+                                return Ok(self.filter_hw_output(idr_bs, idr_kf, w, h, false));
+                            }
+                            Ok(None) => {
+                                self.gst_hw = Some(fresh);
+                                self.force_next_idr = true;
+                                return Ok(None);
+                            }
+                            Err(_) => {
+                                self.force_next_idr = true;
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    self.force_next_idr = true;
+                    return Ok(None);
                 }
+                return Ok(self.filter_hw_output(bitstream, is_kf, w, h, false));
+            } else if force_idr {
+                self.force_next_idr = true;
             }
         }
         if self.h264.is_some() && self.h264_dims.0 >= 2 && self.h264_dims.1 >= 2 {

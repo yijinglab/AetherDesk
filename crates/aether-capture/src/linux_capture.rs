@@ -1168,6 +1168,11 @@ impl ExtImageCopyCapturer {
     }
 
     fn refresh_outputs(&mut self) {
+        let cur_global = self
+            .state
+            .outputs
+            .get(self.active_index)
+            .map(|o| o.global_name);
         let _ = self.queue.roundtrip(&mut self.state);
         let qh = self.queue.handle();
         if let Some(ref xdg_mgr) = self.state.xdg_mgr {
@@ -1184,6 +1189,11 @@ impl ExtImageCopyCapturer {
                 .cmp(&is_virtual_display_name(&b.name, &active_vdds))
                 .then_with(|| a.name.cmp(&b.name))
         });
+        if let Some(gid) = cur_global {
+            if let Some(pos) = self.state.outputs.iter().position(|o| o.global_name == gid) {
+                self.active_index = pos;
+            }
+        }
         if !self.state.outputs.is_empty() && self.active_index >= self.state.outputs.len() {
             self.active_index = 0;
         }
@@ -1191,12 +1201,22 @@ impl ExtImageCopyCapturer {
 
     fn switch_index(&mut self, index: u32) -> anyhow::Result<()> {
         self.refresh_outputs();
+        if (index as usize) >= self.state.outputs.len() {
+            if let Ok(fresh) = Self::open(index, None) {
+                if fresh.state.outputs.len() > self.state.outputs.len() {
+                    *self = fresh;
+                    return Ok(());
+                }
+            }
+        }
         if !self.state.outputs.is_empty() {
             let next = (index as usize).min(self.state.outputs.len() - 1);
-            if next != self.active_index {
+            if next != self.active_index || self.state.ext_stopped {
                 self.active_index = next;
                 self.recreate_session()?;
             }
+            self.last_frame_hash = 0;
+            self.last_emit_at = Instant::now() - Duration::from_secs(10);
         }
         Ok(())
     }
@@ -1213,6 +1233,8 @@ impl ExtImageCopyCapturer {
                 self.active_index = pos;
                 self.recreate_session()?;
             }
+            self.last_frame_hash = 0;
+            self.last_emit_at = Instant::now() - Duration::from_secs(10);
             self.frames_produced = 0;
             self.wake_pulsed = false;
             self.appears_powered_off = false;
@@ -1474,6 +1496,11 @@ impl WlrCapturer {
     }
 
     fn refresh_outputs(&mut self) {
+        let cur_global = self
+            .state
+            .outputs
+            .get(self.active_index)
+            .map(|o| o.global_name);
         let _ = self.queue.roundtrip(&mut self.state);
         let qh = self.queue.handle();
         if let Some(ref xdg_mgr) = self.state.xdg_mgr {
@@ -1490,6 +1517,11 @@ impl WlrCapturer {
                 .cmp(&is_virtual_display_name(&b.name, &active_vdds))
                 .then_with(|| a.name.cmp(&b.name))
         });
+        if let Some(gid) = cur_global {
+            if let Some(pos) = self.state.outputs.iter().position(|o| o.global_name == gid) {
+                self.active_index = pos;
+            }
+        }
         if !self.state.outputs.is_empty() && self.active_index >= self.state.outputs.len() {
             self.active_index = 0;
         }
@@ -1500,6 +1532,7 @@ impl WlrCapturer {
         if !self.state.outputs.is_empty() {
             self.active_index = (index as usize).min(self.state.outputs.len() - 1);
             self.last_frame_hash = 0;
+            self.last_emit_at = Instant::now() - Duration::from_secs(10);
         }
         Ok(())
     }
@@ -1514,6 +1547,7 @@ impl WlrCapturer {
         {
             self.active_index = pos;
             self.last_frame_hash = 0;
+            self.last_emit_at = Instant::now() - Duration::from_secs(10);
             self.frames_produced = 0;
             self.wake_pulsed = false;
             self.appears_powered_off = false;

@@ -642,6 +642,8 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     let shutdown_net = shutdown_flag.clone();
     let active_conn_for_exit: Arc<Mutex<Option<QuicConnection>>> = Arc::new(Mutex::new(None));
     let active_conn_net = active_conn_for_exit.clone();
+    let fatal_host_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let fatal_host_error_net = fatal_host_error.clone();
 
     let proxy_net = proxy.clone();
     let latest_net = latest_frame.clone();
@@ -931,6 +933,13 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
             cur_monitor = exit_state.monitor;
             cur_audio_muted = exit_state.audio_muted;
             reconnect_kind = exit_state.reconnect_reason;
+            if let Some(err_msg) = exit_state.fatal_host_error {
+                *fatal_host_error_net.lock() = Some(err_msg);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(2800)) => {}
+                    _ = action_rx.recv() => {}
+                }
+            }
             if reconnect_kind == ReconnectReason::None || shutdown_net.load(Ordering::Relaxed) {
                 let _ = proxy_net.send_event(ViewportEvent::CloseSession);
                 break;
@@ -959,6 +968,11 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         conn.close(1u32.into(), b"viewer closed");
     }
     net_handle.abort();
+    if res.is_ok() {
+        if let Some(host_err) = fatal_host_error.lock().take() {
+            return Err(anyhow::anyhow!("{host_err}"));
+        }
+    }
     res
 }
 struct DecodeQueueState {
@@ -1074,6 +1088,7 @@ struct SessionExitState {
     monitor: u8,
     audio_muted: bool,
     reconnect_reason: ReconnectReason,
+    fatal_host_error: Option<String>,
 }
 
 fn handle_file_overlay_action(
@@ -4063,6 +4078,24 @@ async fn run_viewer_streams(
         ReconnectReason::NetworkInterrupted
     };
 
+    let actionable_host_err = if user_disc {
+        None
+    } else {
+        host_disconnect_reason.as_ref().and_then(|r| {
+            let t = r.trim();
+            if t.is_empty()
+                || t == "host disconnected"
+                || t == "client disconnected"
+                || t == aether_proto::DISCONNECT_REASON_HOST_UPDATING
+                || t == aether_proto::DISCONNECT_REASON_TRANSPORT_INTERRUPTED
+            {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        })
+    };
+
     match reconnect_reason {
         ReconnectReason::HostUpdating => {
             let _ = proxy.send_event(ViewportEvent::SetOverlayStatus(Some(
@@ -4075,8 +4108,14 @@ async fn run_viewer_streams(
             )));
         }
         ReconnectReason::None => {
-            // Close the remote control window immediately on explicit user/peer disconnect.
-            let _ = proxy.send_event(ViewportEvent::CloseSession);
+            if let Some(ref err_msg) = actionable_host_err {
+                // Show the localized Host error banner and let the outer session loop record
+                // `fatal_host_error` BEFORE dispatching `CloseSession` (avoiding exit-race drops).
+                let _ = proxy.send_event(ViewportEvent::SetOverlayStatus(Some(err_msg.clone())));
+            } else {
+                // Close the remote control window immediately on explicit user/peer disconnect.
+                let _ = proxy.send_event(ViewportEvent::CloseSession);
+            }
         }
     }
 
@@ -4127,6 +4166,7 @@ async fn run_viewer_streams(
         monitor: mon_out,
         audio_muted: muted_out,
         reconnect_reason,
+        fatal_host_error: actionable_host_err,
     }
 }
 

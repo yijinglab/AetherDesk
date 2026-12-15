@@ -16,6 +16,7 @@ const GST_STATE_NULL: c_int = 1;
 const GST_STATE_PLAYING: c_int = 4;
 const GST_BUFFER_FLAG_DELTA_UNIT: c_uint = 1 << 13; // GST_BUFFER_FLAG_DELTA_UNIT (8192)
 const GST_EVENT_CUSTOM_DOWNSTREAM: c_int = (290 << 8) | 1 | 2; // downstream + serialized
+const GST_CLOCK_TIME_NONE: u64 = u64::MAX;
 
 type GstInitCheckFn =
     unsafe extern "C" fn(argc: *mut c_int, argv: *mut *mut *mut c_char, err: *mut *mut c_void) -> c_int;
@@ -59,6 +60,13 @@ type GstMiniObjectUnrefFn = unsafe extern "C" fn(mini_obj: *mut c_void);
 type GErrorFreeFn = unsafe extern "C" fn(err: *mut c_void);
 type GstUtilSetObjectArgFn =
     unsafe extern "C" fn(object: *mut c_void, name: *const c_char, value: *const c_char);
+type GstVideoEventNewDownstreamForceKeyUnitFn = unsafe extern "C" fn(
+    timestamp: u64,
+    stream_time: u64,
+    running_time: u64,
+    all_headers: c_int,
+    count: c_uint,
+) -> *mut c_void;
 
 #[repr(C)]
 struct GError {
@@ -70,6 +78,7 @@ struct GError {
 struct GstApi {
     _gst_lib: *mut c_void,
     _app_lib: *mut c_void,
+    _video_lib: *mut c_void,
     gst_init_check: GstInitCheckFn,
     gst_parse_launch: GstParseLaunchFn,
     gst_element_factory_find: GstElementFactoryFindFn,
@@ -90,6 +99,8 @@ struct GstApi {
     gst_mini_object_unref: GstMiniObjectUnrefFn,
     g_error_free: Option<GErrorFreeFn>,
     gst_util_set_object_arg: Option<GstUtilSetObjectArgFn>,
+    gst_video_event_new_downstream_force_key_unit:
+        Option<GstVideoEventNewDownstreamForceKeyUnitFn>,
 }
 
 unsafe impl Send for GstApi {}
@@ -113,6 +124,26 @@ impl GstApi {
             if app_lib.is_null() {
                 return None;
             }
+            let video_lib = libc::dlopen(
+                b"libgstvideo-1.0.so.0\0".as_ptr() as *const c_char,
+                libc::RTLD_NOW | libc::RTLD_LOCAL,
+            );
+            let gst_video_event_new_downstream_force_key_unit = if video_lib.is_null() {
+                None
+            } else {
+                let p = libc::dlsym(
+                    video_lib,
+                    b"gst_video_event_new_downstream_force_key_unit\0".as_ptr() as *const c_char,
+                );
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<
+                        *mut c_void,
+                        GstVideoEventNewDownstreamForceKeyUnitFn,
+                    >(p))
+                }
+            };
 
             macro_rules! sym {
                 ($lib:expr, $name:literal, $ty:ty) => {{
@@ -157,6 +188,7 @@ impl GstApi {
             Some(GstApi {
                 _gst_lib: gst_lib,
                 _app_lib: app_lib,
+                _video_lib: video_lib,
                 gst_init_check,
                 gst_parse_launch: sym!(gst_lib, "gst_parse_launch", GstParseLaunchFn),
                 gst_element_factory_find: sym!(
@@ -205,6 +237,7 @@ impl GstApi {
                 ),
                 g_error_free,
                 gst_util_set_object_arg,
+                gst_video_event_new_downstream_force_key_unit,
             })
         })
         .as_ref()
@@ -697,6 +730,7 @@ pub struct GstHwEncoder {
     encoder: *mut c_void,
     appsink: *mut c_void,
     padded_nv12: Vec<u8>,
+    fku_count: u32,
 }
 
 unsafe impl Send for GstHwEncoder {}
@@ -759,6 +793,7 @@ impl GstHwEncoder {
             encoder,
             appsink,
             padded_nv12: Vec::new(),
+            fku_count: 0,
         })
     }
 
@@ -795,14 +830,21 @@ impl GstHwEncoder {
         force_keyframe: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
         unsafe {
-            if force_keyframe {
-                let s = (self.api.gst_structure_new_empty)(
-                    b"GstForceKeyUnit\0".as_ptr() as *const c_char,
-                );
-                if !s.is_null() {
-                    let ev = (self.api.gst_event_new_custom)(GST_EVENT_CUSTOM_DOWNSTREAM, s);
+            if force_keyframe && !self.encoder.is_null() {
+                // Send an official `GstForceKeyUnit` (`all_headers = TRUE`) directly to the
+                // encoder element's sink pad (`self.encoder`, NEVER `self.appsrc` which has 0
+                // sink pads and silently discards downstream events in `GstBaseSrc`).
+                if let Some(new_fku) = self.api.gst_video_event_new_downstream_force_key_unit {
+                    self.fku_count = self.fku_count.wrapping_add(1).max(1);
+                    let ev = new_fku(
+                        GST_CLOCK_TIME_NONE,
+                        GST_CLOCK_TIME_NONE,
+                        GST_CLOCK_TIME_NONE,
+                        1,
+                        self.fku_count,
+                    );
                     if !ev.is_null() {
-                        let _ = (self.api.gst_element_send_event)(self.appsrc, ev);
+                        let _ = (self.api.gst_element_send_event)(self.encoder, ev);
                     }
                 }
             }
@@ -857,7 +899,12 @@ impl GstHwEncoder {
             );
             (self.api.gst_mini_object_unref)(sample);
 
-            let is_keyframe = detect_annexb_keyframe(&packet, self.codec) || force_keyframe;
+            // Strictly inspect the actual Annex-B NAL units (`IDR` / `IRAP`) rather than
+            // blindly trusting `force_keyframe`: if a hardware encoder ignored `GstForceKeyUnit`
+            // and emitted a delta P-frame, returning `is_keyframe = false` allows `ScreenEncoder`
+            // to immediately reopen the pipeline and emit a genuine `VPS+SPS+PPS+IDR` instead of
+            // feeding a reference-less P-frame (`#808080` gray mosaic) to the Viewer!
+            let is_keyframe = detect_annexb_keyframe(&packet, self.codec);
             Ok(Some((packet, is_keyframe)))
         }
     }

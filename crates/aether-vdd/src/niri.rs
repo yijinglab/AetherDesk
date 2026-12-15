@@ -124,19 +124,79 @@ fn is_process_root() -> bool {
         == Some(0)
 }
 
+/// Resolves the current non-root Linux username reliably even under `systemd --user` where
+/// `$USER` may be unset (`USER` -> `LOGNAME` -> `id -un`).
+pub fn current_linux_username() -> String {
+    let raw = std::env::var("USER")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("LOGNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            Command::new("id")
+                .arg("-un")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed == "root"
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return String::new();
+    }
+    trimmed.to_string()
+}
+
+fn probe_passwordless_helper_check() -> bool {
+    if !Path::new(DRM_VDD_HELPER_PATH).exists() {
+        return false;
+    }
+    // Exit `0` = updated helper's read-only `check` action succeeded as root;
+    // Exit `2` = legacy v0.2.145 helper launched as root and returned argument-validation exit 2
+    // (whereas `sudo -n` auth refusal exits `1` and `pkexec --disable-internal-agent` exits `127`).
+    if let Ok(out) = Command::new("sudo")
+        .args(["-n", DRM_VDD_HELPER_PATH, "check"])
+        .output()
+    {
+        if matches!(out.status.code(), Some(0) | Some(2)) {
+            return true;
+        }
+    }
+    if let Ok(out) = Command::new("pkexec")
+        .args(["--disable-internal-agent", DRM_VDD_HELPER_PATH, "check"])
+        .output()
+    {
+        if matches!(out.status.code(), Some(0) | Some(2)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` when the passwordless root helper `/usr/local/lib/aetherdesk/drm-vdd-helper`
-/// (plus `/etc/sudoers.d/aetherdesk-vdd`) is installed so monitor-off headless sessions can
-/// activate hardware-accelerated DRM virtual displays with ZERO interactive Polkit dialog.
+/// is installed AND genuinely executable without a password via `sudo -n` or Polkit rules.
+/// Note: never `stat("/etc/sudoers.d/...")` directly because `/etc/sudoers.d` is `0750 root:root`
+/// on Arch Linux (returning `EACCES` for non-root users even when properly configured!).
 pub fn is_drm_vdd_helper_installed() -> bool {
     if is_process_root() {
         return true;
     }
-    Path::new(DRM_VDD_HELPER_PATH).exists() && Path::new(DRM_VDD_SUDOERS_PATH).exists()
+    probe_passwordless_helper_check()
 }
 
 /// Self-contained POSIX shell snippet (run as root via `pkexec` or `sudo`, taking `$1` as the
-/// target username) that installs the strictly validated `/usr/local/lib/aetherdesk/drm-vdd-helper`
-/// and `/etc/sudoers.d/aetherdesk-vdd` for passwordless Linux hardware virtual displays.
+/// target username) that installs the strictly validated `/usr/local/lib/aetherdesk/drm-vdd-helper`,
+/// `/etc/sudoers.d/aetherdesk-vdd`, and `/etc/polkit-1/rules.d/49-aetherdesk-vdd.rules` for
+/// passwordless Linux hardware virtual displays (even with physical monitors off or unplugged).
 pub fn drm_vdd_helper_install_shell_snippet() -> &'static str {
     concat!(
         "install -d -m 0755 /usr/local/lib/aetherdesk\n",
@@ -144,6 +204,9 @@ pub fn drm_vdd_helper_install_shell_snippet() -> &'static str {
         "#!/bin/sh\n",
         "set -eu\n",
         "ACTION=\"${1:-}\"\n",
+        "if [ \"$ACTION\" = \"check\" ]; then\n",
+        "  exit 0\n",
+        "fi\n",
         "CARD=\"${2:-}\"\n",
         "CONN=\"${3:-}\"\n",
         "EDID=\"${4:-}\"\n",
@@ -166,27 +229,61 @@ pub fn drm_vdd_helper_install_shell_snippet() -> &'static str {
         "    dd if=\"$EDID\" of=\"$EDID_NODE\" bs=256 count=1 status=none 2>/dev/null || cat \"$EDID\" > \"$EDID_NODE\" 2>/dev/null || true\n",
         "  fi\n",
         "  printf 'on\\n' > \"$STATUS\"\n",
-        "  [ -e \"$TRIG_NODE\" ] && printf '1\\n' > \"$TRIG_NODE\" 2>/dev/null || true\n",
+        "  if [ -e \"$TRIG_NODE\" ]; then\n",
+        "    printf '1\\n' > \"$TRIG_NODE\" 2>/dev/null || true\n",
+        "  elif command -v udevadm >/dev/null 2>&1; then\n",
+        "    udevadm trigger --action=change --subsystem-match=drm --sysname-match=\"card${CARD}\" 2>/dev/null || true\n",
+        "  fi\n",
         "elif [ \"$ACTION\" = \"disable\" ]; then\n",
         "  [ -e \"$EDID_NODE\" ] && printf 'reset' > \"$EDID_NODE\" 2>/dev/null || true\n",
         "  printf 'detect\\n' > \"$STATUS\"\n",
-        "  [ -e \"$TRIG_NODE\" ] && printf '1\\n' > \"$TRIG_NODE\" 2>/dev/null || true\n",
+        "  if [ -e \"$TRIG_NODE\" ]; then\n",
+        "    printf '1\\n' > \"$TRIG_NODE\" 2>/dev/null || true\n",
+        "  elif command -v udevadm >/dev/null 2>&1; then\n",
+        "    udevadm trigger --action=change --subsystem-match=drm --sysname-match=\"card${CARD}\" 2>/dev/null || true\n",
+        "  fi\n",
         "else\n",
         "  exit 2\n",
         "fi\n",
         "AETHER_HELPER_EOF\n",
         "chmod 0755 /usr/local/lib/aetherdesk/drm-vdd-helper\n",
         "chown root:root /usr/local/lib/aetherdesk/drm-vdd-helper\n",
-        "{\n",
-        "  printf '%%input ALL=(root) NOPASSWD: /usr/local/lib/aetherdesk/drm-vdd-helper\\n'\n",
-        "  if [ -n \"$1\" ]; then\n",
-        "    case \"$1\" in *[!A-Za-z0-9._-]*) ;; *) printf '%s ALL=(root) NOPASSWD: /usr/local/lib/aetherdesk/drm-vdd-helper\\n' \"$1\" ;; esac\n",
+        "if [ -d /etc/sudoers.d ]; then\n",
+        "  {\n",
+        "    printf 'Defaults!/usr/local/lib/aetherdesk/drm-vdd-helper !requiretty\\n'\n",
+        "    printf '%%input ALL=(root) NOPASSWD: /usr/local/lib/aetherdesk/drm-vdd-helper\\n'\n",
+        "    if [ -n \"${1:-}\" ]; then\n",
+        "      case \"$1\" in *[!A-Za-z0-9._-]*) ;; *) printf '%s ALL=(root) NOPASSWD: /usr/local/lib/aetherdesk/drm-vdd-helper\\n' \"$1\" ;; esac\n",
+        "    fi\n",
+        "  } > /etc/sudoers.d/aetherdesk-vdd.tmp\n",
+        "  chmod 0440 /etc/sudoers.d/aetherdesk-vdd.tmp\n",
+        "  chown root:root /etc/sudoers.d/aetherdesk-vdd.tmp\n",
+        "  if command -v visudo >/dev/null 2>&1; then visudo -cf /etc/sudoers.d/aetherdesk-vdd.tmp >/dev/null; fi\n",
+        "  mv -f /etc/sudoers.d/aetherdesk-vdd.tmp /etc/sudoers.d/aetherdesk-vdd\n",
+        "fi\n",
+        "if [ -d /etc/polkit-1/rules.d ]; then\n",
+        "  SAFE_USER=\"\"\n",
+        "  if [ -n \"${1:-}\" ]; then\n",
+        "    case \"$1\" in *[!A-Za-z0-9._-]*) ;; *) SAFE_USER=\"$1\" ;; esac\n",
         "  fi\n",
-        "} > /etc/sudoers.d/aetherdesk-vdd.tmp\n",
-        "chmod 0440 /etc/sudoers.d/aetherdesk-vdd.tmp\n",
-        "chown root:root /etc/sudoers.d/aetherdesk-vdd.tmp\n",
-        "if command -v visudo >/dev/null 2>&1; then visudo -cf /etc/sudoers.d/aetherdesk-vdd.tmp >/dev/null; fi\n",
-        "mv -f /etc/sudoers.d/aetherdesk-vdd.tmp /etc/sudoers.d/aetherdesk-vdd\n"
+        "  {\n",
+        "    printf 'polkit.addRule(function(action, subject) {\\n'\n",
+        "    printf '  if (action.id == \"org.freedesktop.policykit.exec\" &&\\n'\n",
+        "    printf '      action.lookup(\"program\") == \"/usr/local/lib/aetherdesk/drm-vdd-helper\") {\\n'\n",
+        "    if [ -n \"$SAFE_USER\" ]; then\n",
+        "      printf '    if (subject.user == \"%s\" || subject.isInGroup(\"input\") || subject.isInGroup(\"wheel\")) {\\n' \"$SAFE_USER\"\n",
+        "    else\n",
+        "      printf '    if (subject.isInGroup(\"input\") || subject.isInGroup(\"wheel\")) {\\n'\n",
+        "    fi\n",
+        "    printf '      return polkit.Result.YES;\\n'\n",
+        "    printf '    }\\n'\n",
+        "    printf '  }\\n'\n",
+        "    printf '});\\n'\n",
+        "  } > /etc/polkit-1/rules.d/49-aetherdesk-vdd.rules.tmp\n",
+        "  chmod 0644 /etc/polkit-1/rules.d/49-aetherdesk-vdd.rules.tmp\n",
+        "  chown root:root /etc/polkit-1/rules.d/49-aetherdesk-vdd.rules.tmp\n",
+        "  mv -f /etc/polkit-1/rules.d/49-aetherdesk-vdd.rules.tmp /etc/polkit-1/rules.d/49-aetherdesk-vdd.rules\n",
+        "fi\n"
     )
 }
 
@@ -730,7 +827,7 @@ fn find_drm_virtual_candidates(pre_names: &[String]) -> Vec<DrmConnectorCandidat
         .map(|p| p.source_device_name)
         .filter(|s| !s.is_empty());
 
-    let mut raw_conns: Vec<(u32, String, String, String)> = Vec::new();
+    let mut all_conns: Vec<(u32, String, String, String)> = Vec::new();
     let mut connected_cards: Vec<u32> = Vec::new();
 
     for entry in entries.flatten() {
@@ -755,23 +852,48 @@ fn find_drm_virtual_candidates(pre_names: &[String]) -> Vec<DrmConnectorCandidat
         if status == "connected" && !connected_cards.contains(&card_num) {
             connected_cards.push(card_num);
         }
-        if status == "disconnected"
-            && is_allowed_drm_virtual_connector(conn)
-            && !pre_names.iter().any(|p| p.eq_ignore_ascii_case(conn))
-        {
-            raw_conns.push((card_num, conn.to_string(), driver, status));
-        }
+        all_conns.push((card_num, conn.to_string(), driver, status));
     }
 
-    let primary_card = connected_cards.first().copied().or_else(|| {
-        raw_conns
+    // Sort deterministically by `(card_num, connector)` so multi-GPU hosts never depend on
+    // filesystem `read_dir` order when all physical monitors are powered off or unplugged.
+    all_conns.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    connected_cards.sort_unstable();
+    connected_cards.dedup();
+
+    let saved_phys_card = saved_phys.as_deref().and_then(|phys| {
+        all_conns
             .iter()
-            .find(|(_, _, drv, _)| is_hardware_gpu_driver(drv))
+            .find(|(_, conn, drv, _)| {
+                conn.eq_ignore_ascii_case(phys) && is_hardware_gpu_driver(drv)
+            })
             .map(|(c, _, _, _)| *c)
     });
 
-    let mut cands: Vec<DrmConnectorCandidate> = raw_conns
+    let primary_card = connected_cards
+        .first()
+        .copied()
+        .or(saved_phys_card)
+        .or_else(|| {
+            all_conns
+                .iter()
+                .find(|(_, _, drv, _)| drv == "nvidia")
+                .map(|(c, _, _, _)| *c)
+        })
+        .or_else(|| {
+            all_conns
+                .iter()
+                .find(|(_, _, drv, _)| is_hardware_gpu_driver(drv))
+                .map(|(c, _, _, _)| *c)
+        });
+
+    let mut cands: Vec<DrmConnectorCandidate> = all_conns
         .into_iter()
+        .filter(|(_, conn, _, status)| {
+            status == "disconnected"
+                && is_allowed_drm_virtual_connector(conn)
+                && !pre_names.iter().any(|p| p.eq_ignore_ascii_case(conn))
+        })
         .map(|(card_num, connector, driver, _)| {
             let is_saved_physical = saved_phys
                 .as_deref()
@@ -819,7 +941,8 @@ fn invoke_drm_vdd_helper(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    // 1. Fast path: passwordless root helper installed via Settings one-click setup / install-linux.sh
+    // 1. Fast path: passwordless root helper installed via Settings one-click setup, first
+    //    `[+ 虚拟屏]` authorization, or `install-linux.sh` (`sudo -n` or Polkit rule).
     if Path::new(DRM_VDD_HELPER_PATH).exists() {
         let mut cmd = if is_process_root() {
             Command::new(DRM_VDD_HELPER_PATH)
@@ -840,39 +963,72 @@ fn invoke_drm_vdd_helper(
                 return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
             }
         }
+        // Secondary passwordless fast path via Polkit rule (`--disable-internal-agent` never blocks
+        // or pops a dialog on a powered-off monitor!).
+        if !is_process_root() {
+            let mut pk = Command::new("pkexec");
+            pk.args(["--disable-internal-agent", DRM_VDD_HELPER_PATH, action, &card_s, connector]);
+            if !edid_s.is_empty() {
+                pk.arg(&edid_s);
+            }
+            if let Ok(out) = pk.output() {
+                if out.status.success() {
+                    return Ok(());
+                }
+            }
+        }
     }
 
-    // 2. Direct fallback shell script via `sudo -n` or interactive `pkexec` (when a display is ON).
-    let script = if action == "enable" {
-        format!(
-            r#"set -eu
-STATUS="/sys/class/drm/card{card_num}-{connector}/status"
-[ -e "$STATUS" ] || exit 3
-if ! mountpoint -q /sys/kernel/debug 2>/dev/null; then
-  mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
-fi
-EDID_NODE="/sys/kernel/debug/dri/{card_num}/{connector}/edid_override"
-TRIG_NODE="/sys/kernel/debug/dri/{card_num}/{connector}/trigger_hotplug"
-if [ -n "{edid_s}" ] && [ -f "{edid_s}" ] && [ -e "$EDID_NODE" ]; then
-  dd if="{edid_s}" of="$EDID_NODE" bs=256 count=1 status=none 2>/dev/null || cat "{edid_s}" > "$EDID_NODE" 2>/dev/null || true
-fi
-printf 'on\n' > "$STATUS"
-[ -e "$TRIG_NODE" ] && printf '1\n' > "$TRIG_NODE" 2>/dev/null || true
-"#
-        )
+    // 2. One-shot interactive fallback (when a display is ON): install the permanent passwordless
+    //    `drm-vdd-helper` + sudoers + Polkit rules AND execute the requested action in ONE single
+    //    `pkexec` prompt so future `[+ 虚拟屏]` clicks AND monitor-off / cable-unplugged connects
+    //    succeed automatically with zero password dialogs!
+    let install_snippet = drm_vdd_helper_install_shell_snippet();
+    let exec_line = if edid_s.is_empty() {
+        format!("{DRM_VDD_HELPER_PATH} {action} {card_num} {connector}\n")
     } else {
-        format!(
-            r#"set -eu
-STATUS="/sys/class/drm/card{card_num}-{connector}/status"
-EDID_NODE="/sys/kernel/debug/dri/{card_num}/{connector}/edid_override"
-TRIG_NODE="/sys/kernel/debug/dri/{card_num}/{connector}/trigger_hotplug"
-[ -e "$EDID_NODE" ] && printf 'reset' > "$EDID_NODE" 2>/dev/null || true
-[ -e "$STATUS" ] && printf 'detect\n' > "$STATUS"
-[ -e "$TRIG_NODE" ] && printf '1\n' > "$TRIG_NODE" 2>/dev/null || true
-"#
-        )
+        format!("{DRM_VDD_HELPER_PATH} {action} {card_num} {connector} '{edid_s}'\n")
     };
-    run_privileged_shell(&script, allow_interactive_pkexec).map(|_| ())
+    let combined_script = format!("set -eu\n{install_snippet}{exec_line}");
+    let user = current_linux_username();
+    if is_process_root() {
+        let out = Command::new("sh")
+            .args(["-c", &combined_script, "_", &user])
+            .output()
+            .map_err(|e| format!("sh failed: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    if let Ok(out) = Command::new("sudo")
+        .args(["-n", "sh", "-c", &combined_script, "_", &user])
+        .output()
+    {
+        if out.status.success() {
+            return Ok(());
+        }
+    }
+    if !allow_interactive_pkexec {
+        return Err(
+            "无物理显示器亮屏，无法弹出 Polkit 密码框；请亮屏后在被控端「设置 → 后台服务」点击「一键配置」一次（或先在亮屏状态下点一次「+ 虚拟屏」授权）以启用关屏免密硬件虚拟屏"
+                .into(),
+        );
+    }
+    let out = Command::new("pkexec")
+        .args(["sh", "-c", &combined_script, "_", &user])
+        .output()
+        .map_err(|e| format!("无法调用 pkexec ({e})"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            format!("pkexec exited with {}", out.status)
+        } else {
+            err
+        })
+    }
 }
 
 fn write_temp_edid_file(connector: &str, mode: VddResolution) -> Result<PathBuf, VddError> {
@@ -892,6 +1048,13 @@ fn wait_for_compositor_output_active(
 ) -> Option<(u32, u32, u32)> {
     let deadline = Instant::now() + timeout;
     let mut woke_niri = false;
+    if is_niri_active() {
+        // Ensure Niri's `monitors_active` flag is ON so newly hot-plugged DRM outputs immediately
+        // schedule a redraw (`tty.rs:1587`) even when the session previously had 0 powered monitors!
+        let _ = Command::new("niri")
+            .args(["msg", "action", "power-on-monitors"])
+            .status();
+    }
     while Instant::now() < deadline {
         if is_niri_active() {
             if let Some(raw) = query_niri_outputs_raw()
@@ -899,6 +1062,9 @@ fn wait_for_compositor_output_active(
                 .find(|o| o.name.eq_ignore_ascii_case(expected_name))
             {
                 if raw.is_active_wl_output() {
+                    let _ = Command::new("niri")
+                        .args(["msg", "action", "power-on-monitors"])
+                        .status();
                     let mode = raw
                         .current_mode
                         .and_then(|idx| raw.modes.get(idx))
@@ -919,6 +1085,9 @@ fn wait_for_compositor_output_active(
                 }
                 if !woke_niri {
                     woke_niri = true;
+                    let _ = Command::new("niri")
+                        .args(["msg", "action", "power-on-monitors"])
+                        .status();
                     let _ = Command::new("niri")
                         .args(["msg", "output", expected_name, "on"])
                         .status();
@@ -964,16 +1133,25 @@ fn try_create_drm_forced_virtual_display(
     }
 
     // Avoid prompting `pkexec` repeatedly: if only interactive `pkexec` is available, try at most
-    // the top candidate; if root / `drm-vdd-helper` / `sudo -n` is available, try up to 4 ports.
-    let passwordless = is_drm_vdd_helper_installed()
+    // the top candidate; if root / `drm-vdd-helper` / `sudo -n` is available, try up to 6 ports
+    // (covering all spare HDMI/DP ports plus last-resort saved physical connector fallback).
+    let mut passwordless = is_drm_vdd_helper_installed()
         || Command::new("sudo")
             .args(["-n", "true"])
             .status()
             .is_ok_and(|s| s.success());
-    let max_tries = if passwordless { 4 } else { 1 };
+    let wait_timeout = if allow_interactive_pkexec {
+        Duration::from_millis(3200)
+    } else {
+        // Cold-waking a 0-display NVIDIA GPU + Niri DRM modeset can take 1.5-3.5s.
+        Duration::from_millis(4500)
+    };
     let mut last_err = String::new();
 
-    for cand in candidates.into_iter().take(max_tries) {
+    for (attempt_idx, cand) in candidates.into_iter().take(6).enumerate() {
+        if attempt_idx >= 1 && !passwordless {
+            break;
+        }
         let edid_path = write_temp_edid_file(&cand.connector, mode)?;
         tracing::info!(
             "Linux DRM virtual display: enabling {} on card{} (driver={}, mode={mode})",
@@ -986,7 +1164,7 @@ fn try_create_drm_forced_virtual_display(
             cand.card_num,
             &cand.connector,
             Some(&edid_path),
-            allow_interactive_pkexec,
+            allow_interactive_pkexec && attempt_idx == 0,
         );
         let _ = std::fs::remove_file(&edid_path);
         if let Err(err) = enable_res {
@@ -996,9 +1174,12 @@ fn try_create_drm_forced_virtual_display(
             }
             continue;
         }
+        if !passwordless {
+            passwordless = is_drm_vdd_helper_installed();
+        }
 
         if let Some((aw, ah, ahz)) =
-            wait_for_compositor_output_active(&cand.connector, Duration::from_millis(3200))
+            wait_for_compositor_output_active(&cand.connector, wait_timeout)
         {
             active_linux_vdds()
                 .lock()
@@ -1362,15 +1543,30 @@ fn try_create_x11_xrandr_virtual(
 }
 
 pub fn create_virtual_output(mode: VddResolution) -> Result<VddDisplayInfo, VddError> {
-    create_virtual_output_excluding(mode, &[])
+    create_virtual_output_with_policy(mode, &[], true)
+}
+
+/// Strictly non-interactive virtual display creation for monitor-off / cable-unplugged / fake-online
+/// HDMI recovery: NEVER invokes an interactive `pkexec` dialog on a black screen (which would hang
+/// the capture thread indefinitely).
+pub fn create_virtual_output_headless(mode: VddResolution) -> Result<VddDisplayInfo, VddError> {
+    create_virtual_output_with_policy(mode, &[], false)
 }
 
 pub fn create_virtual_output_excluding(
     mode: VddResolution,
     existing_names: &[String],
 ) -> Result<VddDisplayInfo, VddError> {
+    create_virtual_output_with_policy(mode, existing_names, true)
+}
+
+fn create_virtual_output_with_policy(
+    mode: VddResolution,
+    existing_names: &[String],
+    allow_interactive_if_visible: bool,
+) -> Result<VddDisplayInfo, VddError> {
     let live_displays = list_niri_displays();
-    let has_visible_display = !live_displays.is_empty();
+    let has_visible_display = allow_interactive_if_visible && !live_displays.is_empty();
     let mut pre_names: Vec<String> = live_displays
         .into_iter()
         .map(|d| d.device_name)
