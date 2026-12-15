@@ -1212,10 +1212,10 @@ mod win_impl {
                         }
                     }
                     CMD_QUIT_APP => {
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
                         if let Some(ref cb) = TRAY_QUIT_CB {
                             cb();
                         }
-                        PostQuitMessage(0);
                     }
                     _ => {}
                 }

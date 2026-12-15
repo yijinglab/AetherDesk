@@ -1639,9 +1639,13 @@ fn setup_tray_and_m2_callbacks(
             let u = ui_quit.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(w) = u.upgrade() {
-                    let _ = w.hide();
+                    let _ = w.show();
+                    service_tray::configure_main_window_chrome();
+                    service_tray::bring_main_window_to_front();
+                    w.set_confirm_quit_open(true);
+                } else {
+                    let _ = slint::quit_event_loop();
                 }
-                let _ = slint::quit_event_loop();
             });
         },
     );
@@ -1652,13 +1656,8 @@ fn setup_tray_and_m2_callbacks(
         if min_flag.load(Ordering::Relaxed) && service_tray::is_system_tray_available() {
             slint::CloseRequestResponse::HideWindow
         } else if let Some(w) = ui_close.upgrade() {
-            if !w.get_active_sharing_banner().is_empty() {
-                w.set_pending_quit_after_disconnect(true);
-                w.set_confirm_disconnect_open(true);
-                return slint::CloseRequestResponse::KeepWindowShown;
-            }
-            let _ = slint::quit_event_loop();
-            slint::CloseRequestResponse::HideWindow
+            w.set_confirm_quit_open(true);
+            slint::CloseRequestResponse::KeepWindowShown
         } else {
             let _ = slint::quit_event_loop();
             slint::CloseRequestResponse::HideWindow
@@ -1668,9 +1667,17 @@ fn setup_tray_and_m2_callbacks(
     let ui_quit_btn = ui.as_weak();
     ui.on_request_quit_app(move || {
         if let Some(w) = ui_quit_btn.upgrade() {
+            w.set_confirm_quit_open(true);
+        }
+    });
+
+    let ui_quit_confirm = ui.as_weak();
+    ui.on_confirm_quit_app(move || {
+        if let Some(w) = ui_quit_confirm.upgrade() {
+            w.set_confirm_quit_open(false);
             if !w.get_active_sharing_banner().is_empty() {
                 w.set_pending_quit_after_disconnect(true);
-                w.set_confirm_disconnect_open(true);
+                w.invoke_disconnect_active_sharing();
                 return;
             }
             let _ = w.hide();

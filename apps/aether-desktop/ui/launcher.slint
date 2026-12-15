@@ -427,7 +427,7 @@ export component MainWindow inherits Window {
     property <color> emerald-soft: root.dark-mode ? #064e3b : #ecfdf5;
 
     // Application data properties (100% compatible with main.rs)
-    in property <string> app-version: "v0.2.142";
+    in property <string> app-version: "v0.2.143";
     in property <string> local-short-code: "--- --- ---";
     in property <string> local-endpoint-id: "";
     in property <string> local-passcode: "------";
@@ -436,6 +436,7 @@ export component MainWindow inherits Window {
     in property <string> active-sharing-banner: "";
     in-out property <bool> confirm-disconnect-open: false;
     in-out property <bool> pending-quit-after-disconnect: false;
+    in-out property <bool> confirm-quit-open: false;
     in property <bool> is-elevated: false;
     in property <string> elevate-btn-text: "管理员提权";
     in property <string> elevated-badge-text: "管理员模式";
@@ -532,6 +533,7 @@ export component MainWindow inherits Window {
     callback toggle-autostart(bool);
     callback toggle-minimize-to-tray(bool);
     callback request-quit-app();
+    callback confirm-quit-app();
     callback install-vdd-driver();
     callback uninstall-vdd-driver();
     callback select-known-peer(string);
@@ -2674,6 +2676,104 @@ export component MainWindow inherits Window {
                         font-size: 11px;
                         vertical-alignment: center;
                         overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+
+    // App Quit Confirmation Modal (prevents accidental single-click exit from sidebar, close button, or tray)
+    if root.confirm-quit-open : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: #0f172a30;
+
+        TouchArea {}
+
+        Rectangle {
+            width: 392px;
+            height: 176px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 16px;
+            background: root.bg-card;
+            border-width: 1px;
+            border-color: root.border-col;
+            drop-shadow-blur: 28px;
+            drop-shadow-offset-y: 10px;
+            drop-shadow-color: #0f172a28;
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 10px;
+                alignment: space-between;
+
+                VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "确认退出 AetherDesk？";
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: root.text-primary;
+                    }
+                    Text {
+                        text: root.active-sharing-banner != ""
+                            ? "当前正在进行远程桌面共享，退出将立即断开所有远控连接并停止被控待机。"
+                            : "退出后将停止本机远控待机，并关闭所有已打开的远程控制窗口。";
+                        font-size: 12.5px;
+                        color: root.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+
+                    GhostButton {
+                        text: "取消";
+                        dark-mode: root.dark-mode;
+                        width: 88px;
+                        height: 34px;
+                        clicked => {
+                            root.confirm-quit-open = false;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 96px;
+                        height: 34px;
+                        border-radius: 8px;
+                        background: quit-ok-ta.pressed
+                            ? #be123c
+                            : quit-ok-ta.has-hover
+                                ? #f43f5e
+                                : #e11d48;
+                        drop-shadow-blur: 10px;
+                        drop-shadow-offset-y: 3px;
+                        drop-shadow-color: #e11d482b;
+                        animate background { duration: 120ms; }
+
+                        quit-ok-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.confirm-quit-open = false;
+                                root.confirm-quit-app();
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            Text {
+                                text: "确认退出";
+                                color: #ffffff;
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                horizontal-alignment: center;
+                            }
+                        }
                     }
                 }
             }
