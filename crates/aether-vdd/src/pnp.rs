@@ -204,6 +204,64 @@ fn query_devnode_disabled_cfgmgr32(instance_id: &str) -> Option<bool> {
     result
 }
 
+/// Disables a Windows PnP devnode directly via `cfgmgr32.dll::CM_Disable_DevNode` (first polite,
+/// then absolute with UI suppressed) so an AetherDesk virtual display can be cleanly disabled even
+/// if `pnputil /disable-device` returned exit code 3010 (`ERROR_SUCCESS_REBOOT_REQUIRED`) during
+/// a transient WDDM/DXGI handle release race.
+#[cfg(target_os = "windows")]
+fn disable_devnode_cfgmgr32(instance_id: &str) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> isize;
+        fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
+        fn FreeLibrary(h_lib_module: isize) -> i32;
+    }
+    type LocateFn = unsafe extern "system" fn(*mut u32, *const u16, u32) -> u32;
+    type DisableFn = unsafe extern "system" fn(u32, u32) -> u32;
+
+    const CR_SUCCESS: u32 = 0;
+    const CM_LOCATE_DEVNODE_NORMAL: u32 = 0;
+    const CM_DISABLE_POLITE: u32 = 0x0000_0000;
+    const CM_DISABLE_ABSOLUTE: u32 = 0x0000_0001;
+    const CM_DISABLE_UI_NOT_OK: u32 = 0x0000_0004;
+
+    let dll_w: Vec<u16> = "cfgmgr32.dll\0".encode_utf16().collect();
+    let hmod = unsafe { LoadLibraryW(dll_w.as_ptr()) };
+    if hmod == 0 {
+        return false;
+    }
+    let ok = unsafe {
+        let p_loc = GetProcAddress(hmod, b"CM_Locate_DevNodeW\0".as_ptr());
+        let p_dis = GetProcAddress(hmod, b"CM_Disable_DevNode\0".as_ptr());
+        if p_loc.is_null() || p_dis.is_null() {
+            false
+        } else {
+            let locate: LocateFn = std::mem::transmute(p_loc);
+            let disable: DisableFn = std::mem::transmute(p_dis);
+            let id_w: Vec<u16> = instance_id
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut devinst: u32 = 0;
+            if locate(&mut devinst, id_w.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS {
+                let cr1 = disable(devinst, CM_DISABLE_POLITE | CM_DISABLE_UI_NOT_OK);
+                if cr1 == CR_SUCCESS {
+                    true
+                } else {
+                    disable(devinst, CM_DISABLE_ABSOLUTE | CM_DISABLE_UI_NOT_OK) == CR_SUCCESS
+                }
+            } else {
+                false
+            }
+        }
+    };
+    unsafe {
+        let _ = FreeLibrary(hmod);
+    }
+    ok
+}
+
 #[cfg(target_os = "windows")]
 pub fn find_all_vdd_instance_ids() -> Result<Vec<String>, VddError> {
     use std::os::windows::process::CommandExt;
@@ -299,24 +357,50 @@ pub fn disable_vdd_device() -> Result<bool, VddError> {
     let mut any_ok = false;
     let mut last_err = None;
     for instance_id in ids {
-        match Command::new("pnputil")
-            .args(["/disable-device", &instance_id])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            Ok(out) if out.status.success() => {
-                any_ok = true;
+        if query_devnode_disabled_cfgmgr32(&instance_id) == Some(true) {
+            any_ok = true;
+            continue;
+        }
+        let mut disabled_ok = false;
+        for attempt in 0..3 {
+            match Command::new("pnputil")
+                .args(["/disable-device", &instance_id])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    if query_devnode_disabled_cfgmgr32(&instance_id).unwrap_or(true) {
+                        disabled_ok = true;
+                        break;
+                    }
+                }
+                Ok(out) => {
+                    let code = out.status.code().unwrap_or(-1);
+                    last_err = Some(format!(
+                        "pnputil /disable-device {} exited {code}: {}",
+                        instance_id,
+                        String::from_utf8_lossy(&out.stdout).trim()
+                    ));
+                }
+                Err(e) => {
+                    last_err = Some(format!("pnputil /disable-device {instance_id} failed: {e}"));
+                }
             }
-            Ok(out) => {
-                last_err = Some(format!(
-                    "pnputil /disable-device {} failed: {}",
-                    instance_id,
-                    String::from_utf8_lossy(&out.stdout).trim()
-                ));
+
+            if disable_devnode_cfgmgr32(&instance_id) {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                if query_devnode_disabled_cfgmgr32(&instance_id).unwrap_or(true) {
+                    disabled_ok = true;
+                    break;
+                }
             }
-            Err(e) => {
-                last_err = Some(format!("pnputil /disable-device {instance_id} failed: {e}"));
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(260));
             }
+        }
+        if disabled_ok {
+            any_ok = true;
         }
     }
     if any_ok {

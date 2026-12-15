@@ -38,10 +38,10 @@ mod win_impl {
         DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
         GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsWindowVisible,
         LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, ASFW_ANY, CW_USEDEFAULT,
-        HWND_NOTOPMOST, HWND_TOPMOST, IDI_APPLICATION, MF_STRING, MSG, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, ASFW_ANY, HWND_NOTOPMOST,
+        HWND_TOPMOST, IDI_APPLICATION, MF_STRING, MSG, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY,
+        WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
     };
 
     const SERVICE_NAME_STR: &str = "AetherDeskSvc";
@@ -224,6 +224,7 @@ mod win_impl {
     #[link(name = "user32")]
     extern "system" {
         fn GetWindowTextW(h_wnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn GetClassNameW(h_wnd: *mut c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
     }
 
     #[link(name = "wtsapi32")]
@@ -559,6 +560,7 @@ mod win_impl {
     /// Win32/Slint DPI-desync bug where the outer HWND stays 2x physical size with an empty void.
     unsafe fn enforce_main_window_fixed_dpi_size(hwnd: isize, dpi_hint: Option<u32>) {
         if hwnd == 0
+            || !is_real_main_launcher_hwnd(HWND(hwnd as *mut c_void))
             || !IsWindowVisible(HWND(hwnd as *mut c_void)).as_bool()
             || IsIconic(hwnd) != 0
             || ENFORCING_WINDOW_SIZE.swap(true, Ordering::AcqRel)
@@ -698,9 +700,38 @@ mod win_impl {
         DefSubclassProc(hwnd, u_msg, w_param, l_param)
     }
 
+    unsafe fn is_real_main_launcher_hwnd(hwnd: HWND) -> bool {
+        let raw = hwnd.0 as isize;
+        if raw == 0 || raw == TRAY_HWND.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != GetCurrentProcessId() {
+            return false;
+        }
+        let mut title_buf = [0u16; 128];
+        let tlen = GetWindowTextW(hwnd.0, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        let title = if tlen > 0 {
+            String::from_utf16_lossy(&title_buf[..tlen as usize])
+        } else {
+            String::new()
+        };
+        let mut cls_buf = [0u16; 128];
+        let clen = GetClassNameW(hwnd.0, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        let class_name = if clen > 0 {
+            String::from_utf16_lossy(&cls_buf[..clen as usize])
+        } else {
+            String::new()
+        };
+        let style = GetWindowLongW(raw, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(raw, GWL_EXSTYLE) as u32;
+        super::is_main_launcher_window_candidate(&title, &class_name, style, ex_style)
+    }
+
     unsafe fn apply_main_window_chrome(target: HWND) {
         let raw = target.0 as isize;
-        if raw == 0 {
+        if raw == 0 || !is_real_main_launcher_hwnd(target) {
             return;
         }
         // 1. Strip maximize button and resize border styles so the Launcher stays cleanly fixed.
@@ -715,7 +746,11 @@ mod win_impl {
                 0,
                 0,
                 0,
-                SWP_NOMOVE_RAW | SWP_NOSIZE_RAW | SWP_NOZORDER_RAW | SWP_FRAMECHANGED_RAW,
+                SWP_NOMOVE_RAW
+                    | SWP_NOSIZE_RAW
+                    | SWP_NOZORDER_RAW
+                    | SWP_NOACTIVATE_RAW
+                    | SWP_FRAMECHANGED_RAW,
             );
         }
         if IsZoomed(raw) != 0 {
@@ -771,18 +806,25 @@ mod win_impl {
         set_dwm_border_color(raw, DWMWA_COLOR_DEFAULT);
     }
 
+    struct MainHwndSearch {
+        visible: HWND,
+        fallback: HWND,
+    }
+
     unsafe fn locate_main_hwnd() -> HWND {
-        let mut target = HWND(std::ptr::null_mut());
+        let mut search = MainHwndSearch {
+            visible: HWND(std::ptr::null_mut()),
+            fallback: HWND(std::ptr::null_mut()),
+        };
         let _ = EnumWindows(
             Some(find_main_hwnd_proc),
-            LPARAM(&mut target as *mut HWND as isize),
+            LPARAM(&mut search as *mut MainHwndSearch as isize),
         );
-        if target.0.is_null() {
-            if let Ok(found) = FindWindowW(PCWSTR::null(), w!("AetherDesk")) {
-                target = found;
-            }
+        if !search.visible.0.is_null() {
+            search.visible
+        } else {
+            search.fallback
         }
-        target
     }
 
     /// Disables the maximize button, double-click titlebar maximize, Aero-Snap maximize, and
@@ -979,14 +1021,15 @@ mod win_impl {
     }
 
     unsafe extern "system" fn find_main_hwnd_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let mut pid: u32 = 0;
-        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == GetCurrentProcessId()
-            && hwnd.0 as isize != TRAY_HWND.load(Ordering::Relaxed)
-            && IsWindowVisible(hwnd).as_bool()
-        {
-            *(lparam.0 as *mut HWND) = hwnd;
-            return BOOL(0);
+        if is_real_main_launcher_hwnd(hwnd) {
+            let search = &mut *(lparam.0 as *mut MainHwndSearch);
+            if IsWindowVisible(hwnd).as_bool() {
+                search.visible = hwnd;
+                return BOOL(0);
+            }
+            if search.fallback.0.is_null() {
+                search.fallback = hwnd;
+            }
         }
         BOOL(1)
     }
@@ -999,7 +1042,10 @@ mod win_impl {
             if target.0.is_null() {
                 return;
             }
-            let _ = ShowWindow(target, SW_RESTORE);
+            let raw = target.0 as isize;
+            if !IsWindowVisible(target).as_bool() || IsIconic(raw) != 0 || IsZoomed(raw) != 0 {
+                let _ = ShowWindow(target, SW_RESTORE);
+            }
             apply_main_window_chrome(target);
             let fg = GetForegroundWindow();
             let fg_tid = if !fg.0.is_null() {
@@ -1067,11 +1113,11 @@ mod win_impl {
                 Default::default(),
                 class_name,
                 w!("AetherDesk Tray"),
-                WS_OVERLAPPEDWINDOW,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                100,
-                100,
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
                 None,
                 None,
                 hinst,
@@ -2310,6 +2356,40 @@ pub(crate) fn should_block_main_window_msg(u_msg: u32, w_param: usize) -> bool {
     false
 }
 
+/// Returns `true` ONLY for the real Slint `MainWindow` top-level window (never `winit`'s
+/// invisible `WS_VISIBLE | WS_POPUP` + `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW |
+/// WS_EX_NOACTIVATE` `"Winit Thread Event Target"` helper window, never `AetherDeskTrayWindow`,
+/// and never IME/tooltip helper windows).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_main_launcher_window_candidate(
+    title: &str,
+    class_name: &str,
+    style: u32,
+    ex_style: u32,
+) -> bool {
+    const WS_CAPTION_MASK: u32 = 0x00C0_0000;
+    const HELPER_EX_MASK: u32 = 0x0000_0020 // WS_EX_TRANSPARENT
+        | 0x0000_0080                       // WS_EX_TOOLWINDOW
+        | 0x0008_0000                       // WS_EX_LAYERED
+        | 0x0800_0000; // WS_EX_NOACTIVATE
+
+    if title != "AetherDesk" && title != "Slint Window" {
+        return false;
+    }
+    if class_name.eq_ignore_ascii_case("AetherDeskTrayWindow")
+        || class_name.contains("Event Target")
+    {
+        return false;
+    }
+    if (style & WS_CAPTION_MASK) != WS_CAPTION_MASK {
+        return false;
+    }
+    if (ex_style & HELPER_EX_MASK) != 0 {
+        return false;
+    }
+    true
+}
+
 /// Returns `true` for executable filenames belonging to AetherDesk (`aether-desktop.exe`,
 /// `aether-desktop.exe.old*`, `aether-desktop.exe.new*`).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -2336,7 +2416,61 @@ pub use win_impl::{
 
 #[cfg(test)]
 mod tests {
-    use super::{is_aether_desktop_image_name, should_block_main_window_msg};
+    use super::{
+        is_aether_desktop_image_name, is_main_launcher_window_candidate,
+        should_block_main_window_msg,
+    };
+
+    #[test]
+    fn rejects_winit_thread_event_target_and_matches_real_launcher_only() {
+        const WS_VISIBLE: u32 = 0x1000_0000;
+        const WS_POPUP: u32 = 0x8000_0000;
+        const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+        const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
+        const WS_THICKFRAME: u32 = 0x0004_0000;
+        const WINIT_HELPER_EX: u32 = 0x0800_0000 | 0x0000_0020 | 0x0008_0000 | 0x0000_0080;
+
+        // Exact winit 0.30 `create_event_target_window()` properties that previously triggered
+        // the 920x620 transparent 1px rounded ghost border at (0, 0):
+        assert!(!is_main_launcher_window_candidate(
+            "",
+            "Winit Thread Event Target",
+            WS_VISIBLE | WS_POPUP,
+            WINIT_HELPER_EX,
+        ));
+        // Even if a popup/layered helper ever had the AetherDesk title, reject it.
+        assert!(!is_main_launcher_window_candidate(
+            "AetherDesk",
+            "Window Class",
+            WS_VISIBLE | WS_POPUP,
+            WINIT_HELPER_EX,
+        ));
+        assert!(!is_main_launcher_window_candidate(
+            "AetherDesk Tray",
+            "AetherDeskTrayWindow",
+            0,
+            0,
+        ));
+        // Real Slint MainWindow before and after stripping WS_MAXIMIZEBOX | WS_THICKFRAME:
+        assert!(is_main_launcher_window_candidate(
+            "AetherDesk",
+            "Window Class",
+            WS_VISIBLE | WS_OVERLAPPEDWINDOW,
+            0x0000_0100,
+        ));
+        assert!(is_main_launcher_window_candidate(
+            "AetherDesk",
+            "Window Class",
+            WS_VISIBLE | (WS_OVERLAPPEDWINDOW & !(WS_MAXIMIZEBOX | WS_THICKFRAME)),
+            0x0000_0100,
+        ));
+        assert!(is_main_launcher_window_candidate(
+            "Slint Window",
+            "Window Class",
+            WS_VISIBLE | WS_OVERLAPPEDWINDOW,
+            0,
+        ));
+    }
 
     #[test]
     fn matches_aether_desktop_and_staged_update_images_only() {

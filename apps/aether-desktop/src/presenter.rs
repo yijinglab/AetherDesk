@@ -2198,7 +2198,7 @@ pub async fn serve_authenticated_peer(
     let last_input_cap = last_user_input_ms.clone();
     let wake_cap = capture_wake.clone();
 
-    let cap_handle = std::thread::spawn(move || {
+    let cap_handle = std::thread::spawn(move || -> Option<SessionDisplay> {
         let _mmcss = MmcssGuard::games();
         // Wake DPMS-sleeping Windows displays immediately on connect and hold DisplayRequired +
         // SystemRequired for the duration of the session so Windows never blanks mid-control.
@@ -2266,7 +2266,7 @@ pub async fn serve_authenticated_peer(
         let mut capturer = None;
         for attempt in 0..25 {
             if stop_cap.load(Ordering::Relaxed) {
-                return;
+                return session_display;
             }
             let open_res = if let Some(ref dev_name) = preferred_dev_name {
                 DesktopCapturer::open_device(dev_name)
@@ -2293,7 +2293,7 @@ pub async fn serve_authenticated_peer(
                         };
                         let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice { text: notice });
                         stop_cap.store(true, Ordering::Relaxed);
-                        return;
+                        return session_display;
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
@@ -2301,7 +2301,7 @@ pub async fn serve_authenticated_peer(
         }
         let Some(mut capturer) = capturer else {
             stop_cap.store(true, Ordering::Relaxed);
-            return;
+            return session_display;
         };
         let resolved_init_idx = capturer.monitor_index();
         mon_cap.store(resolved_init_idx, Ordering::Relaxed);
@@ -2316,6 +2316,7 @@ pub async fn serve_authenticated_peer(
         *rect_cap.lock() = Some(last_published_rect);
         let mut last_topology_mon_count = DesktopCapturer::monitor_count().max(1);
         let mut last_topology_check_at = Instant::now();
+        let mut phys_return_streak: u8 = 0;
 
         let publish_topology = |cap: &DesktopCapturer, sess: &Option<SessionDisplay>| {
             let has_sec_vdd = sess.as_ref().is_some_and(SessionDisplay::has_second_vdd);
@@ -3034,10 +3035,94 @@ pub async fn serve_authenticated_peer(
                 last_topology_check_at = Instant::now();
             } else if last_topology_check_at.elapsed() >= Duration::from_secs(1) {
                 last_topology_check_at = Instant::now();
-                let live_mon_count = DesktopCapturer::monitor_count().max(1);
-                if live_mon_count != last_topology_mon_count {
-                    last_topology_mon_count = live_mon_count;
-                    publish_topology(&capturer, &session_display);
+                let should_relinquish = session_display
+                    .as_ref()
+                    .is_some_and(SessionDisplay::should_relinquish_headless_vdd_to_physical);
+                if should_relinquish {
+                    phys_return_streak = phys_return_streak.saturating_add(1);
+                    if phys_return_streak >= 2 {
+                        phys_return_streak = 0;
+                        // Phase 1: Re-activate the newly powered-on physical monitor in Windows CCD
+                        // and promote it to Primary (0, 0), then switch DXGI capture onto it so all
+                        // WDDM/DXGI handles on MttVDD are released BEFORE disabling MttVDD.
+                        if let Some(phys_dev) =
+                            aether_vdd::display::ensure_physical_display_active_and_primary()
+                        {
+                            for _ in 0..15 {
+                                if DesktopCapturer::find_monitor_index_by_device_name(&phys_dev)
+                                    .is_some()
+                                {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                            let _ = capturer
+                                .switch_device(&phys_dev)
+                                .or_else(|_| capturer.switch_monitor(0));
+                            slot_producer.clear();
+                            // Give the encoder thread a brief moment to drop its last MttVDD VRAM texture.
+                            std::thread::sleep(Duration::from_millis(180));
+                            if let Some(ref mut sess) = session_display {
+                                if let Err(err) = sess.finish_relinquish_headless_vdd(&phys_dev) {
+                                    tracing::warn!(
+                                        "failed to unload monitor-off MttVDD after physical display {} returned: {err}",
+                                        phys_dev
+                                    );
+                                }
+                            }
+                            for _ in 0..12 {
+                                if DesktopCapturer::find_monitor_index_by_device_name(&phys_dev)
+                                    .is_some()
+                                {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                            let _ = capturer
+                                .switch_device(&phys_dev)
+                                .or_else(|_| capturer.switch_monitor(0));
+                            slot_producer.clear();
+                            last_applied_vdd_mode = None;
+                            auto_vdd_fallback_attempted = false;
+                            let idx = capturer.monitor_index();
+                            mon_cap.store(idx, Ordering::Relaxed);
+                            let rect = capturer.desktop_rect();
+                            last_published_rect = rect;
+                            *rect_cap.lock() = Some(rect);
+                            aether_input::warp_cursor_to_rect_center(rect);
+                            capturer.notify_cursor_warped();
+                            {
+                                let mut g = cfg_cap.lock();
+                                g.capture_epoch = g.capture_epoch.wrapping_add(1);
+                                g.force_keyframe = true;
+                            }
+                            last_cursor_pos = None;
+                            last_shape_hash = [0u8; 32];
+                            capturer.request_cursor_shape_refresh();
+                            last_topology_mon_count = DesktopCapturer::monitor_count().max(1);
+                            publish_topology(&capturer, &session_display);
+                            let (w, h) = capturer.dimensions();
+                            tracing::info!(
+                                "physical monitor {} turned ON; unloaded monitor-off MttVDD and switched stream to physical display ({w}x{h})",
+                                phys_dev
+                            );
+                            let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                                text: format!(
+                                    "检测到被控端物理显示器已开启，已自动卸载虚拟屏并切回物理显示器 ({w}x{h})"
+                                ),
+                            });
+                        }
+                    }
+                } else {
+                    phys_return_streak = 0;
+                    if session_display.as_ref().is_some_and(SessionDisplay::has_second_vdd) {
+                        let _ = aether_vdd::display::ensure_physical_primary_if_present();
+                    }
+                    let live_mon_count = DesktopCapturer::monitor_count().max(1);
+                    if live_mon_count != last_topology_mon_count {
+                        last_topology_mon_count = live_mon_count;
+                        publish_topology(&capturer, &session_display);
+                    }
                 }
             }
 
@@ -3127,6 +3212,12 @@ pub async fn serve_authenticated_peer(
             }
         }
         stop_cap.store(true, Ordering::Relaxed);
+        // Explicitly release DXGI OutputDuplication + any queued GPU texture BEFORE returning
+        // `session_display` so `serve_host_session` can disable MttVDD AFTER `enc_handle` exits
+        // with zero open WDDM/D3D11 handles (preventing pnputil exit code 3010 reboot-required).
+        slot_producer.clear();
+        drop(capturer);
+        session_display
     });
 
     // 3b. Decoupled Stage-2 (Pure GPU CSC + Hardware Encode) -> Stage-3 (RS-FEC + Micro-Paced
@@ -4616,24 +4707,25 @@ pub async fn serve_authenticated_peer(
         tokio::time::sleep(Duration::from_millis(if is_update_restart { 45 } else { 20 })).await;
     }
     conn.close(1u32.into(), disconnect_reason.as_bytes());
-    // Wait up to 3s (strictly under `main.rs`'s 4s handoff timeout) for DXGI capture, hardware
-    // encoder, video pacer, input, and audio threads to exit cleanly so a stalled GPU driver call
-    // can NEVER wedge `prev.finished` and block/overlap reconnects forever.
+    // Wait up to 6s for DXGI capture, hardware encoder, video pacer, input, and audio threads to
+    // exit cleanly, and ONLY THEN drop `SessionDisplay` (disabling MttVDD after every D3D11/DXGI
+    // GPU handle has been released so `pnputil /disable-device` never stalls with exit code 3010!).
     let join_res = tokio::time::timeout(
-        Duration::from_secs(3),
+        Duration::from_secs(6),
         tokio::task::spawn_blocking(move || {
-            let _ = cap_handle.join();
+            let held_session_display = cap_handle.join().ok().flatten();
             let _ = enc_handle.join();
             let _ = pacer_handle.join();
             let _ = input_handle.join();
             if let Some(h) = audio_handle {
                 let _ = h.join();
             }
+            drop(held_session_display);
         }),
     )
     .await;
     if join_res.is_err() {
-        tracing::warn!("host session worker thread join exceeded 3s; detaching stalled worker to avoid reconnect deadlock");
+        tracing::warn!("host session worker thread join exceeded 6s; detaching stalled worker to avoid reconnect deadlock");
     }
     let clean_user_disconnect =
         !is_update_restart && !unexpected_transport_drop.load(Ordering::Relaxed);

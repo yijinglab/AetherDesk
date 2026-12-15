@@ -497,6 +497,55 @@ pub fn find_surviving_primary_device(
     attached.first().map(|d| d.device_name.clone())
 }
 
+/// Snapshot of real physical monitor presence captured when a session spins up an automatic
+/// monitor-off `MttVDD` virtual display. Comparing live displays/CCD targets against this baseline
+/// distinguishes a physical monitor that was genuinely powered back ON from a pre-existing
+/// fake-online HDMI output that stayed `attached=true` while powered off.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PhysicalMonitorSnapshot {
+    pub attached_physical_devices: Vec<String>,
+    pub available_physical_ccd_targets: Vec<(i32, u32, u32)>,
+}
+
+pub fn capture_physical_monitor_snapshot() -> PhysicalMonitorSnapshot {
+    let attached_physical_devices = list_displays()
+        .into_iter()
+        .filter(|d| d.attached && d.width > 0 && d.height > 0 && d.owner == DisplayOwner::Physical)
+        .map(|d| d.device_name)
+        .collect();
+    let available_physical_ccd_targets = list_available_physical_ccd_targets();
+    PhysicalMonitorSnapshot {
+        attached_physical_devices,
+        available_physical_ccd_targets,
+    }
+}
+
+/// Returns `true` iff a real `DisplayOwner::Physical` monitor (attached in GDI or reporting
+/// `targetAvailable == true` in Windows CCD `QDC_ALL_PATHS`) has appeared that was NOT present
+/// in `baseline`.
+pub fn has_newly_returned_physical_monitor(
+    baseline: &PhysicalMonitorSnapshot,
+    live_displays: &[DisplayEntry],
+    live_ccd_targets: &[(i32, u32, u32)],
+) -> bool {
+    let has_new_gdi = live_displays.iter().any(|d| {
+        d.attached
+            && d.width > 0
+            && d.height > 0
+            && d.owner == DisplayOwner::Physical
+            && !baseline
+                .attached_physical_devices
+                .iter()
+                .any(|old| old.eq_ignore_ascii_case(&d.device_name))
+    });
+    if has_new_gdi {
+        return true;
+    }
+    live_ccd_targets
+        .iter()
+        .any(|t| !baseline.available_physical_ccd_targets.contains(t))
+}
+
 /// Snapshot of active GDI + CCD display targets captured right BEFORE hot-plugging or unplugging
 /// an extended virtual display, guaranteeing Screen 1 is never detached or replaced by Windows PnP.
 #[derive(Debug, Clone, Default)]
@@ -572,6 +621,7 @@ mod win_ccd {
 
     const DISPLAYCONFIG_PATH_ACTIVE_FLAG: u32 = 0x0000_0001;
     const DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL: u32 = 0xFFFF_FFFF;
+    const SDC_TOPOLOGY_INTERNAL: u32 = 0x0000_0001;
     const SDC_TOPOLOGY_EXTEND: u32 = 0x0000_0004;
     const SDC_USE_SUPPLIED_DISPLAY_CONFIG: u32 = 0x0000_0020;
     const SDC_APPLY: u32 = 0x0000_0080;
@@ -718,6 +768,276 @@ mod win_ccd {
             }
         }
         false
+    }
+
+    fn is_virtual_ccd_path(path: &DISPLAYCONFIG_PATH_INFO) -> bool {
+        if is_mtt_ccd_path(path) {
+            return true;
+        }
+        let mut adapter = DISPLAYCONFIG_ADAPTER_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: 0,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut adapter.header) } == 0 {
+            let lower = utf16_cstr_to_string(&adapter.adapterDevicePath).to_ascii_lowercase();
+            if THIRD_PARTY_VDD_KEYWORDS
+                .iter()
+                .any(|(needle, _)| lower.contains(needle))
+            {
+                return true;
+            }
+            if lower.contains(r"root#") && !lower.contains("basicdisplay") {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn list_available_physical_ccd_targets() -> Vec<(i32, u32, u32)> {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        let ok = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut path_count, &mut mode_count)
+                == ERROR_SUCCESS
+        };
+        if !ok || path_count == 0 {
+            return Vec::new();
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        let queried = unsafe {
+            QueryDisplayConfig(
+                QDC_ALL_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            ) == ERROR_SUCCESS
+        };
+        if !queried {
+            return Vec::new();
+        }
+        paths.truncate(path_count as usize);
+        let mut out = Vec::new();
+        for p in &paths {
+            if !p.targetInfo.targetAvailable.as_bool() || is_virtual_ccd_path(p) {
+                continue;
+            }
+            let key = (
+                p.targetInfo.adapterId.HighPart,
+                p.targetInfo.adapterId.LowPart,
+                p.targetInfo.id,
+            );
+            if !out.contains(&key) {
+                out.push(key);
+            }
+        }
+        out
+    }
+
+    /// Re-activates every connected real physical monitor (`targetAvailable == true`) in Windows
+    /// CCD (excluding MttVDD paths) and promotes the physical monitor back to Primary `(0, 0)` so
+    /// desktop apps, UAC, Winlogon, and `Ctrl+Alt+Del` always render on the real physical screen
+    /// instead of black-screening onto an invisible virtual display.
+    pub fn ensure_physical_display_active_and_primary() -> Option<String> {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        let ok = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut path_count, &mut mode_count)
+                == ERROR_SUCCESS
+        };
+        if ok && path_count > 0 {
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+            let queried = unsafe {
+                QueryDisplayConfig(
+                    QDC_ALL_PATHS,
+                    &mut path_count,
+                    paths.as_mut_ptr(),
+                    &mut mode_count,
+                    modes.as_mut_ptr(),
+                    None,
+                ) == ERROR_SUCCESS
+            };
+            if queried {
+                paths.truncate(path_count as usize);
+                modes.truncate(mode_count as usize);
+
+                let target_key = |p: &DISPLAYCONFIG_PATH_INFO| {
+                    (
+                        p.targetInfo.adapterId.HighPart,
+                        p.targetInfo.adapterId.LowPart,
+                        p.targetInfo.id,
+                    )
+                };
+
+                let mut desired: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
+                let mut desired_was_active: Vec<bool> = Vec::new();
+                let mut needs_apply = false;
+
+                // Collect all available physical monitor paths (prefer already-active entries first).
+                for pass_active in [true, false] {
+                    for p in &paths {
+                        let is_act = (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) != 0;
+                        if is_act != pass_active {
+                            continue;
+                        }
+                        if !p.targetInfo.targetAvailable.as_bool() || is_virtual_ccd_path(p) {
+                            continue;
+                        }
+                        if desired.iter().any(|d| target_key(d) == target_key(p)) {
+                            continue;
+                        }
+                        if !is_act {
+                            needs_apply = true;
+                        }
+                        desired.push(*p);
+                        desired_was_active.push(is_act);
+                    }
+                }
+
+                let mtt_still_active = paths
+                    .iter()
+                    .any(|p| (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) != 0 && is_mtt_ccd_path(p));
+                if mtt_still_active && !desired.is_empty() {
+                    needs_apply = true;
+                }
+
+                if !desired.is_empty() && needs_apply {
+                    let mut used_sources: Vec<((i32, u32), u32)> = Vec::with_capacity(desired.len());
+                    let modes_len = modes.len() as u32;
+                    let mut any_kept_mode = false;
+                    for (idx, p) in desired.iter_mut().enumerate() {
+                        let akey = (
+                            p.sourceInfo.adapterId.HighPart,
+                            p.sourceInfo.adapterId.LowPart,
+                        );
+                        let cur_sid = p.sourceInfo.id;
+                        let chosen_sid = if !used_sources.contains(&(akey, cur_sid)) {
+                            cur_sid
+                        } else {
+                            (0u32..16)
+                                .find(|&sid| !used_sources.contains(&(akey, sid)))
+                                .unwrap_or(cur_sid)
+                        };
+                        let sid_changed = chosen_sid != cur_sid;
+                        used_sources.push((akey, chosen_sid));
+                        p.sourceInfo.id = chosen_sid;
+                        p.flags |= DISPLAYCONFIG_PATH_ACTIVE_FLAG;
+
+                        let src_mode_idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx };
+                        let tgt_mode_idx = unsafe { p.targetInfo.Anonymous.modeInfoIdx };
+                        let keep_existing = desired_was_active[idx]
+                            && !sid_changed
+                            && src_mode_idx < modes_len
+                            && (tgt_mode_idx < modes_len
+                                || tgt_mode_idx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL);
+                        if keep_existing {
+                            any_kept_mode = true;
+                        } else {
+                            p.sourceInfo.Anonymous.modeInfoIdx =
+                                DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+                            p.targetInfo.Anonymous.modeInfoIdx =
+                                DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+                        }
+                    }
+
+                    // Persist the healthy physical-only topology back to Windows' CCD database,
+                    // erasing any stale virtual-only state.
+                    let sdc_flags = SDC_APPLY
+                        | SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                        | SDC_ALLOW_CHANGES
+                        | SDC_SAVE_TO_DATABASE;
+                    let rc = if any_kept_mode && !modes.is_empty() {
+                        let r = call_set_display_config_with_modes(
+                            desired.len() as u32,
+                            desired.as_ptr() as *const c_void,
+                            modes.len() as u32,
+                            modes.as_ptr() as *const c_void,
+                            sdc_flags,
+                        );
+                        if r != 0 {
+                            for p in &mut desired {
+                                p.sourceInfo.Anonymous.modeInfoIdx =
+                                    DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+                                p.targetInfo.Anonymous.modeInfoIdx =
+                                    DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+                            }
+                            call_set_display_config(
+                                desired.len() as u32,
+                                desired.as_ptr() as *const c_void,
+                                sdc_flags,
+                            )
+                        } else {
+                            0
+                        }
+                    } else {
+                        call_set_display_config(
+                            desired.len() as u32,
+                            desired.as_ptr() as *const c_void,
+                            sdc_flags,
+                        )
+                    };
+                    if rc == 0 {
+                        tracing::info!(
+                            "re-activated {} physical monitor path(s) via CCD SetDisplayConfig (dropped MttVDD={mtt_still_active})",
+                            desired.len()
+                        );
+                    } else {
+                        tracing::warn!(
+                            "CCD physical monitor reactivation returned {rc}; trying topology fallback"
+                        );
+                        if call_set_display_config(
+                            0,
+                            std::ptr::null(),
+                            SDC_TOPOLOGY_EXTEND | SDC_APPLY,
+                        ) != 0
+                        {
+                            let _ = call_set_display_config(
+                                0,
+                                std::ptr::null(),
+                                SDC_TOPOLOGY_INTERNAL | SDC_APPLY,
+                            );
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(220));
+                }
+            }
+        }
+
+        // Verify an attached Physical monitor exists and strictly owns Primary `(0, 0)`.
+        let live = list_displays();
+        let phys = live
+            .iter()
+            .find(|d| {
+                d.attached && d.width > 0 && d.height > 0 && d.owner == DisplayOwner::Physical && d.is_primary
+            })
+            .or_else(|| {
+                live.iter().find(|d| {
+                    d.attached && d.width > 0 && d.height > 0 && d.owner == DisplayOwner::Physical
+                })
+            })?;
+        let origin = display_origin(&phys.device_name);
+        if !phys.is_primary || origin != Some((0, 0)) {
+            let expected = crate::host::load_saved_host_display_profile()
+                .filter(|p| {
+                    p.source_device_name.is_empty()
+                        || p.source_device_name.eq_ignore_ascii_case(&phys.device_name)
+                })
+                .map(|p| p.resolution())
+                .or_else(|| registry_saved_mode(&phys.device_name))
+                .unwrap_or_else(|| {
+                    VddResolution::clamped(phys.width, phys.height, phys.refresh_hz.max(60))
+                });
+            let _ = restore_display_mode_and_primary(&phys.device_name, expected, true);
+        }
+        Some(phys.device_name.clone())
     }
 
     pub fn ensure_extend_topology() -> bool {
@@ -969,10 +1289,12 @@ mod win_ccd {
             }
         }
 
-        let sdc_flags = SDC_APPLY
-            | SDC_USE_SUPPLIED_DISPLAY_CONFIG
-            | SDC_ALLOW_CHANGES
-            | SDC_SAVE_TO_DATABASE;
+        // Only persist back to Windows' CCD database when shrinking MttVDD back to 0 (restoring
+        // real displays); temporary virtual-screen layouts must NEVER overwrite the OS database.
+        let mut sdc_flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+        if target_mtt_count == 0 {
+            sdc_flags |= SDC_SAVE_TO_DATABASE;
+        }
         let rc = if any_kept_mode && !modes.is_empty() {
             let r = call_set_display_config_with_modes(
                 desired.len() as u32,
@@ -1096,10 +1418,10 @@ mod win_ccd {
             vdd_path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
             desired.push(vdd_path);
 
-            let sdc_flags = SDC_APPLY
-                | SDC_USE_SUPPLIED_DISPLAY_CONFIG
-                | SDC_ALLOW_CHANGES
-                | SDC_SAVE_TO_DATABASE;
+            // NEVER pass `SDC_SAVE_TO_DATABASE` when activating a temporary session virtual display:
+            // persisting a virtual-only layout into Windows' CCD topology DB causes Windows to keep
+            // the physical monitor detached or secondary when the user later powers the monitor on!
+            let sdc_flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
             let rc = if extend_with_existing && !modes.is_empty() {
                 let r = call_set_display_config_with_modes(
                     desired.len() as u32,
@@ -1152,6 +1474,54 @@ mod win_ccd {
 
 #[cfg(target_os = "windows")]
 pub(crate) use win_ccd::ConsoleImpersonationGuard;
+
+/// Lists all currently connected real physical monitor targets reporting `targetAvailable == true`
+/// in Windows CCD (`QDC_ALL_PATHS`), even if Windows has not attached them to the desktop yet.
+#[cfg(target_os = "windows")]
+pub fn list_available_physical_ccd_targets() -> Vec<(i32, u32, u32)> {
+    win_ccd::list_available_physical_ccd_targets()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn list_available_physical_ccd_targets() -> Vec<(i32, u32, u32)> {
+    Vec::new()
+}
+
+/// Ensures every connected real physical monitor is ACTIVE in Windows CCD (excluding MttVDD) and
+/// owns Primary `(0, 0)` so Windows desktop, UAC, Winlogon, and `Ctrl+Alt+Del` never render onto
+/// an invisible virtual screen. Returns the active physical GDI device name when present.
+#[cfg(target_os = "windows")]
+pub fn ensure_physical_display_active_and_primary() -> Option<String> {
+    win_ccd::ensure_physical_display_active_and_primary()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_physical_display_active_and_primary() -> Option<String> {
+    list_displays()
+        .into_iter()
+        .find(|d| d.attached && d.width > 0 && d.height > 0 && d.owner == DisplayOwner::Physical)
+        .map(|d| d.device_name)
+}
+
+/// While an extended virtual screen (`+ 虚拟屏`) coexists with a real physical monitor, verifies
+/// that the physical monitor still owns Primary `(0, 0)` (preventing `Ctrl+Alt+Del` black screen).
+pub fn ensure_physical_primary_if_present() -> bool {
+    let live = list_displays();
+    let Some(phys) = live
+        .iter()
+        .find(|d| d.attached && d.width > 0 && d.height > 0 && d.owner == DisplayOwner::Physical)
+    else {
+        return false;
+    };
+    let mtt_stole_primary = live
+        .iter()
+        .any(|d| d.attached && d.owner == DisplayOwner::Mtt && d.is_primary);
+    if phys.is_primary && !mtt_stole_primary {
+        return true;
+    }
+    let expected = VddResolution::clamped(phys.width, phys.height, phys.refresh_hz.max(60));
+    restore_display_mode_and_primary(&phys.device_name, expected, true)
+}
 
 /// Switches multi-monitor Windows desktop topology to **Extend** (`SDC_TOPOLOGY_EXTEND | SDC_APPLY`)
 /// so a newly hot-plugged second virtual display is never trapped in `PC screen only` (detached)
@@ -1788,5 +2158,43 @@ mod tests {
                 .as_deref(),
             Some(r"\\.\DISPLAY52")
         );
+    }
+
+    #[test]
+    fn detects_newly_returned_physical_monitor_without_false_triggering_fake_online_hdmi() {
+        // Case 1: DisplayPort monitor was off at VDD takeover (empty baseline).
+        let empty_base = PhysicalMonitorSnapshot::default();
+        let mtt_only = vec![mk_entry(r"\\.\DISPLAY2", DisplayOwner::Mtt, true, 2560, 1440)];
+        assert!(!has_newly_returned_physical_monitor(&empty_base, &mtt_only, &[]));
+
+        // User powers physical monitor ON -> CCD reports targetAvailable even before GDI attaches!
+        assert!(has_newly_returned_physical_monitor(
+            &empty_base,
+            &mtt_only,
+            &[(0, 100, 1)]
+        ));
+        // Or GDI attaches it as secondary:
+        let with_phys = vec![
+            mk_entry(r"\\.\DISPLAY2", DisplayOwner::Mtt, true, 2560, 1440),
+            mk_entry(r"\\.\DISPLAY1", DisplayOwner::Physical, false, 2560, 1440),
+        ];
+        assert!(has_newly_returned_physical_monitor(&empty_base, &with_phys, &[]));
+
+        // Case 2: Fake-online HDMI monitor was ALREADY attached & available at takeover.
+        let hdmi_base = PhysicalMonitorSnapshot {
+            attached_physical_devices: vec![r"\\.\DISPLAY1".into()],
+            available_physical_ccd_targets: vec![(0, 100, 1)],
+        };
+        assert!(!has_newly_returned_physical_monitor(
+            &hdmi_base,
+            &with_phys,
+            &[(0, 100, 1)]
+        ));
+        // Plugging in a second real monitor still triggers!
+        assert!(has_newly_returned_physical_monitor(
+            &hdmi_base,
+            &with_phys,
+            &[(0, 100, 1), (0, 100, 2)]
+        ));
     }
 }

@@ -161,6 +161,9 @@ pub struct SessionDisplay {
     saved_primary_was_primary: bool,
     /// Pre-creation topology snapshot (containing ONLY Screen 1, never Screen 2) used on teardown.
     saved_primary_snap: Option<display::PreTopologySnapshot>,
+    /// Physical monitor presence captured at the moment a headless/monitor-off `MttVDD` display
+    /// took over, so we can unambiguously detect when the user powers a physical monitor back ON.
+    physical_baseline: display::PhysicalMonitorSnapshot,
     owned: bool,
     keep_resident: bool,
 }
@@ -243,6 +246,73 @@ impl SessionDisplay {
             && self.owned
             && self.owned_vdd_device.is_some()
             && self.second_vdd_device.is_none()
+    }
+
+    /// Returns `true` when this session automatically created a monitor-off `MttVDD` display AND a
+    /// real physical monitor that was absent at takeover has now powered ON / reconnected.
+    pub fn should_relinquish_headless_vdd_to_physical(&self) -> bool {
+        if !self.is_headless_single_vdd() || self.keep_resident {
+            return false;
+        }
+        let live_displays = display::list_displays();
+        let live_ccd = display::list_available_physical_ccd_targets();
+        display::has_newly_returned_physical_monitor(&self.physical_baseline, &live_displays, &live_ccd)
+    }
+
+    /// Completes Phase 2 of automatic physical-monitor handback AFTER the caller has switched
+    /// `DesktopCapturer` off MttVDD onto `physical_device` (releasing DXGI handles): disables
+    /// `MttVDD` cleanly, clears `vdd_owner.txt`, re-verifies the physical monitor is Primary
+    /// `(0, 0)`, and converts this session into a read-only physical borrow.
+    pub fn finish_relinquish_headless_vdd(&mut self, physical_device: &str) -> Result<(), VddError> {
+        if !self.is_headless_single_vdd() {
+            return Ok(());
+        }
+        let _lock = lifecycle_lock();
+        tracing::info!(
+            "physical monitor {} returned online; unloading monitor-off MttVDD ({:?})",
+            physical_device,
+            self.owned_vdd_device
+        );
+        #[cfg(target_os = "linux")]
+        if niri::supports_virtual_output() {
+            if let Some(ref pri) = self.owned_vdd_device {
+                let _ = niri::remove_virtual_output(pri);
+            }
+            host::clear_owner_marker();
+        } else {
+            self.controller.set_display_count_preserving(0, None)?;
+            host::clear_owner_marker();
+            let _ = display::ensure_physical_display_active_and_primary();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(ref pri) = self.owned_vdd_device {
+                let _ = macos::remove_virtual_display(pri);
+            }
+            host::clear_owner_marker();
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            self.controller.set_display_count_preserving(0, None)?;
+            host::clear_owner_marker();
+            let _ = display::ensure_physical_display_active_and_primary();
+        }
+
+        let _ = host::capture_and_save_host_display_profile();
+        self.plan = HostDisplayPlan::Borrow {
+            device_name: physical_device.to_string(),
+            owner: DisplayOwner::Physical,
+        };
+        self.device_name = Some(physical_device.to_string());
+        self.primary_borrowed_device = Some(physical_device.to_string());
+        self.owned_vdd_device = None;
+        self.second_vdd_device = None;
+        self.base_mtt_count = 0;
+        self.saved_primary_snap = None;
+        self.saved_primary_mode = None;
+        self.physical_baseline = display::capture_physical_monitor_snapshot();
+        self.owned = false;
+        Ok(())
     }
 
     fn resolve_modifiable_device<'a>(&'a self, preferred: Option<&'a str>) -> Result<&'a str, VddError> {
@@ -647,6 +717,7 @@ impl SessionDisplay {
 
         let _lock = lifecycle_lock();
         let pre_snap = display::capture_topology_snapshot();
+        let phys_baseline = display::capture_physical_monitor_snapshot();
         let vdd = {
             #[cfg(target_os = "macos")]
             {
@@ -673,6 +744,7 @@ impl SessionDisplay {
         self.owned_vdd_device = Some(vdd.device_name.clone());
         self.device_name = Some(vdd.device_name.clone());
         self.base_mtt_count = 1;
+        self.physical_baseline = phys_baseline;
         Ok(vdd)
     }
 }
@@ -838,7 +910,35 @@ impl VddController {
 
         let dev_state = pnp::query_vdd_device_state();
         if count == 0 && dev_state == VddDeviceState::InstalledDisabled {
-            tracing::debug!("MttVDD PnP device already disabled at rest; skipping wake/restart");
+            tracing::debug!("MttVDD PnP device already disabled at rest; verifying physical primary");
+            let _ = display::ensure_physical_display_active_and_primary();
+            return Ok(());
+        }
+
+        // Fast-path Layer 3 teardown: when shrinking to 0 on an AetherDesk-managed/owned driver,
+        // skip the legacy `SETDISPLAYCOUNT 0` named-pipe wait (MttVDD v26.12.3 ignores count=0 and
+        // would stall 1500ms!) and soft-disable the PnP device directly with `pnputil` + `cfgmgr32`,
+        // then immediately restore any connected physical monitor back to Active + Primary (0, 0).
+        if should_disable_at_rest {
+            if let Err(err) = pnp::disable_vdd_device() {
+                tracing::warn!("MttVDD fast soft-disable failed ({err}); attempting pipe + restart fallback");
+                let _ = pipe::send_command(&PipeCommand::SetDisplayCount(0), false);
+                std::thread::sleep(Duration::from_millis(160));
+                if pnp::disable_vdd_device().is_err() {
+                    let _ = xml::set_monitor_count_in_file(&self.settings_path, 0);
+                    pnp::restart_vdd_device()?;
+                }
+            } else {
+                tracing::info!("MttVDD PnP device soft-disabled at rest (CONFIGFLAG_DISABLED)");
+            }
+            std::thread::sleep(Duration::from_millis(240));
+            let _ = display::ensure_physical_display_active_and_primary();
+            if let Some(snap) = pre_snap {
+                let live_after_pnp = display::list_displays();
+                if !display::all_pre_non_mtt_attached(snap, &live_after_pnp) {
+                    let _ = display::ensure_preserved_extend_in_ccd(snap, 0);
+                }
+            }
             return Ok(());
         }
 
@@ -1017,6 +1117,7 @@ impl VddController {
         initial_mode: VddResolution,
     ) -> Result<SessionDisplay, VddError> {
         let _lock = lifecycle_lock();
+        let phys_baseline = display::capture_physical_monitor_snapshot();
         let plan = host::plan_host_display(&display::list_displays(), force_mtt);
         let keep_resident = host::keep_resident_from_env();
         let displays = display::list_displays();
@@ -1031,25 +1132,29 @@ impl VddController {
             saved_primary_mode: None,
             saved_primary_was_primary: true,
             saved_primary_snap: None,
+            physical_baseline: phys_baseline,
             owned: false,
             keep_resident,
         };
 
         if let HostDisplayPlan::Borrow { device_name, owner } = plan {
-            // An active MTT display is ours only if our marker survived (crash residue or
-            // AETHER_VDD_KEEP_RESIDENT); otherwise another app owns it and we never touch it.
-            // Either way, it serves as Screen 1 (`primary_borrowed_device`), NOT as the optional
-            // extended second virtual screen (`second_vdd_device = None`), so `+ 虚拟屏` always
-            // creates a genuine second screen alongside Screen 1!
-            let adopted_mtt = owner == DisplayOwner::Mtt && host::owner_marker_present();
+            // An active MTT display is ours if our ownership marker OR managed-driver marker is
+            // present (so crash/restart residue is ALWAYS adopted and torn down cleanly on
+            // physical-monitor return or session disconnect); otherwise another app owns it.
+            let adopted_mtt = owner == DisplayOwner::Mtt
+                && (host::owner_marker_present() || host::is_managed_by_aether());
             session.owned = adopted_mtt;
             session.primary_borrowed_device = Some(device_name.clone());
             if adopted_mtt {
+                let _ = host::write_owner_marker();
                 if xml::ensure_hardware_cursor_in_file(&self.settings_path).unwrap_or(false) {
                     let _ = pnp::restart_vdd_device();
                 }
                 session.owned_vdd_device = Some(device_name.clone());
                 session.base_mtt_count = 1;
+                if !host::has_active_non_mtt_display(&displays) {
+                    session.plan = HostDisplayPlan::CreateMtt;
+                }
             } else if owner == DisplayOwner::Mtt {
                 session.base_mtt_count = displays
                     .iter()
@@ -1560,7 +1665,62 @@ impl VddController {
         if stale_owner {
             host::clear_owner_marker();
         }
+        if residue {
+            let _ = display::ensure_physical_display_active_and_primary();
+        }
         residue
+    }
+
+    /// Lightweight idle watchdog called when NO remote session is active in this process:
+    /// checks in-process GDI (`list_vdd_displays`, <0.2ms, zero `pnputil` spawn when idle) and
+    /// immediately unloads any lingering AetherDesk-managed `MttVDD` display + restores the
+    /// physical monitor as Active & Primary `(0, 0)`. Never interferes with another live
+    /// AetherDesk process (e.g. `AetherDeskSvc --headless-host`) actively holding `vdd_owner.txt`.
+    pub fn reclaim_idle_managed_vdd(&self) -> bool {
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if host::keep_resident_from_env() {
+                return false;
+            }
+            let managed = host::is_managed_by_aether();
+            let marker_present = host::owner_marker_present();
+            let stale_owner = host::has_stale_owner_marker();
+            let own_pid_marker =
+                marker_present && host::read_owner_marker_pid() == Some(std::process::id());
+            if marker_present && !stale_owner && !own_pid_marker {
+                // Another live AetherDesk process (e.g. SYSTEM service) owns an active VDD session.
+                return false;
+            }
+            if !managed && !stale_owner && !own_pid_marker {
+                return false;
+            }
+            let active_vdd = !display::list_vdd_displays().is_empty();
+            if !active_vdd && !stale_owner && !own_pid_marker {
+                return false;
+            }
+            let _lock = lifecycle_lock();
+            // Re-check under lock to avoid racing with a newly starting session.
+            if host::owner_marker_present()
+                && !host::has_stale_owner_marker()
+                && host::read_owner_marker_pid() != Some(std::process::id())
+            {
+                return false;
+            }
+            tracing::warn!(
+                "idle VDD guard detected active/lingering MttVDD while no session is running (active_vdd={active_vdd}, stale_owner={stale_owner}, own_pid_marker={own_pid_marker}); disabling MttVDD and restoring physical display"
+            );
+            if let Err(err) = self.set_display_count_preserving(0, None) {
+                tracing::warn!("idle VDD guard set_display_count(0) failed: {err}");
+                let _ = pnp::disable_vdd_device();
+                let _ = display::ensure_physical_display_active_and_primary();
+            }
+            host::clear_owner_marker();
+            true
+        }
     }
 
     /// Layers 3 & 4 zero-boot-risk guard invoked on OS shutdown (`PRESHUTDOWN` / `WM_ENDSESSION`)
@@ -1623,16 +1783,8 @@ impl VddController {
                 host::clear_owner_marker();
                 acted = true;
             }
-            if is_boot_guard && acted {
-                let live = display::list_displays();
-                let has_physical = live.iter().any(|d| d.owner == DisplayOwner::Physical);
-                let any_non_mtt_attached = host::has_active_non_mtt_display(&live);
-                if has_physical && !any_non_mtt_attached {
-                    tracing::info!(
-                        "VDD boot guard: physical monitor present but detached; refreshing CCD topology for Winlogon"
-                    );
-                    let _ = display::ensure_extend_topology();
-                }
+            if acted {
+                let _ = display::ensure_physical_display_active_and_primary();
             }
             acted
         }
@@ -1752,6 +1904,7 @@ mod tests {
             saved_primary_mode: Some(VddResolution::clamped(1920, 1080, 60)),
             saved_primary_was_primary: true,
             saved_primary_snap: None,
+            physical_baseline: display::PhysicalMonitorSnapshot::default(),
             owned: true,
             keep_resident: true,
         };

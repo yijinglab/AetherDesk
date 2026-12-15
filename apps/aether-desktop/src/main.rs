@@ -1239,10 +1239,22 @@ fn run_headless_service_host() -> anyhow::Result<()> {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(100));
             let mut ticks: u64 = 0;
+            let idle_vdd_reclaim_busy = Arc::new(AtomicBool::new(false));
             loop {
                 tick.tick().await;
                 ticks = ticks.wrapping_add(1);
                 let mut status_dirty = ticks % 10 == 0;
+
+                if ticks % 30 == 0
+                    && sess_ipc.lock().is_none()
+                    && !idle_vdd_reclaim_busy.swap(true, Ordering::AcqRel)
+                {
+                    let busy_flag = idle_vdd_reclaim_busy.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = aether_vdd::VddController::new().reclaim_idle_managed_vdd();
+                        busy_flag.store(false, Ordering::Release);
+                    });
+                }
 
                 if let Some(cmd) = read_json_file::<ServiceHostCommand>(&service_cmd_path()) {
                     if cmd.cmd_seq != last_cmd_seq {
@@ -2098,6 +2110,22 @@ fn main() -> anyhow::Result<()> {
     let require_manual_approval = Arc::new(AtomicBool::new(require_manual_approval_initial));
     let minimize_to_tray = Arc::new(AtomicBool::new(load_saved_minimize_to_tray()));
     let active_session: Arc<Mutex<Option<ActiveHostSession>>> = Arc::new(Mutex::new(None));
+    #[cfg(target_os = "windows")]
+    {
+        let sess_idle_vdd = active_session.clone();
+        rt.spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(3));
+            loop {
+                tick.tick().await;
+                if sess_idle_vdd.lock().is_none() && !service_tray::is_service_running() {
+                    let _ = tokio::task::spawn_blocking(|| {
+                        let _ = aether_vdd::VddController::new().reclaim_idle_managed_vdd();
+                    })
+                    .await;
+                }
+            }
+        });
+    }
     let session_seq = Arc::new(AtomicU64::new(0));
     let shared_node: Arc<RwLock<Option<AetherNode>>> = Arc::new(RwLock::new(None));
 
@@ -3465,10 +3493,14 @@ fn main() -> anyhow::Result<()> {
 
     if let Some(sess) = active_session.lock().clone() {
         sess.stop_flag.store(true, Ordering::Relaxed);
-        let deadline = Instant::now() + Duration::from_millis(450);
+        let deadline = Instant::now() + Duration::from_millis(3500);
         while !sess.finished.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = aether_vdd::VddController::new().reclaim_idle_managed_vdd();
     }
     if let Some(node) = shared_node.write().take() {
         let _ = rt.block_on(tokio::time::timeout(
