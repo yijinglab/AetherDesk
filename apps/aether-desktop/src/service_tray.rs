@@ -2283,8 +2283,15 @@ mod win_impl {
             else {
                 return false;
             };
-            proxy
+            if proxy
                 .call::<_, _, ()>("RegisterStatusNotifierItem", &(bus_name,))
+                .await
+                .is_ok()
+            {
+                return true;
+            }
+            proxy
+                .call::<_, _, ()>("RegisterStatusNotifierItem", &("/StatusNotifierItem",))
                 .await
                 .is_ok()
         }
@@ -2367,7 +2374,7 @@ mod win_impl {
         use objc::declare::ClassDecl;
         use objc::runtime::{Class, Object, Sel, BOOL, NO, YES};
         use objc::{class, msg_send, sel, sel_impl};
-        use std::ffi::{c_void, CString};
+        use std::ffi::{c_char, c_void, CString};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex, OnceLock};
 
@@ -2375,6 +2382,17 @@ mod win_impl {
         extern "C" {}
         #[link(name = "Foundation", kind = "framework")]
         extern "C" {}
+
+        #[link(name = "objc")]
+        extern "C" {
+            fn object_getClass(obj: *const Object) -> *mut Class;
+            fn class_addMethod(
+                cls: *mut Class,
+                name: Sel,
+                imp: *const c_void,
+                types: *const c_char,
+            ) -> BOOL;
+        }
 
         #[repr(C)]
         #[derive(Clone, Copy, Debug)]
@@ -2393,6 +2411,7 @@ mod win_impl {
         static MAC_QUIT_CB: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
         static MAC_STATUS_ITEM: AtomicUsize = AtomicUsize::new(0);
         static MAC_TRAY_TARGET: AtomicUsize = AtomicUsize::new(0);
+        static DOCK_REOPEN_HOOKED_CLS: AtomicUsize = AtomicUsize::new(0);
 
         unsafe fn nsstring(s: &str) -> *mut Object {
             let c = CString::new(s).unwrap_or_else(|_| CString::new("").unwrap());
@@ -2411,6 +2430,69 @@ mod win_impl {
             let cb = MAC_QUIT_CB.lock().ok().and_then(|g| g.clone());
             if let Some(f) = cb {
                 f();
+            }
+        }
+
+        extern "C" fn handle_app_reopen(
+            _this: &Object,
+            _cmd: Sel,
+            _sender: *mut Object,
+            _has_visible_windows: BOOL,
+        ) -> BOOL {
+            bring_to_front();
+            let cb = MAC_SHOW_CB.lock().ok().and_then(|g| g.clone());
+            if let Some(f) = cb {
+                f();
+            }
+            YES
+        }
+
+        /// Dynamically attaches `applicationShouldHandleReopen:hasVisibleWindows:` onto `winit`'s
+        /// existing `WinitApplicationDelegate` class without replacing `[NSApp delegate]`, then
+        /// re-binds the exact same delegate so AppKit refreshes its optional-selector bitmask.
+        /// Clicking the macOS Dock icon after closing the window with the red `×` button then
+        /// immediately restores and focuses AetherDesk's main window.
+        pub fn install_dock_reopen_hook() {
+            unsafe {
+                let is_main: BOOL = msg_send![class!(NSThread), isMainThread];
+                if is_main != YES {
+                    return;
+                }
+                let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+                if app.is_null() {
+                    return;
+                }
+                let del: *mut Object = msg_send![app, delegate];
+                if del.is_null() {
+                    return;
+                }
+                let del_cls: *mut Class = object_getClass(del);
+                if del_cls.is_null() {
+                    return;
+                }
+                let cls_addr = del_cls as usize;
+                if DOCK_REOPEN_HOOKED_CLS.load(Ordering::Acquire) == cls_addr {
+                    return;
+                }
+                #[cfg(target_arch = "aarch64")]
+                let types = b"B@:@B\0".as_ptr() as *const c_char;
+                #[cfg(not(target_arch = "aarch64"))]
+                let types = b"c@:@c\0".as_ptr() as *const c_char;
+                let _ = class_addMethod(
+                    del_cls,
+                    sel!(applicationShouldHandleReopen:hasVisibleWindows:),
+                    handle_app_reopen
+                        as extern "C" fn(&Object, Sel, *mut Object, BOOL) -> BOOL
+                        as *const c_void,
+                    types,
+                );
+                // Re-set the exact same delegate (retained across nil) so NSApplication rebuilds
+                // its internal `_delegateFlags` cache and starts delivering Dock reopen clicks.
+                let _: *mut Object = msg_send![del, retain];
+                let _: () = msg_send![app, setDelegate: std::ptr::null_mut::<Object>()];
+                let _: () = msg_send![app, setDelegate: del];
+                let _: () = msg_send![del, release];
+                DOCK_REOPEN_HOOKED_CLS.store(cls_addr, Ordering::Release);
             }
         }
 
@@ -2525,16 +2607,41 @@ mod win_impl {
 
                 let _: () = msg_send![item, setMenu: menu];
                 let _: () = msg_send![menu, release];
+                install_dock_reopen_hook();
                 let _: () = msg_send![pool, drain];
                 TRAY_AVAILABLE.store(true, Ordering::Release);
             }
         }
 
         pub fn bring_to_front() {
+            install_dock_reopen_hook();
             unsafe {
+                let is_main: BOOL = msg_send![class!(NSThread), isMainThread];
+                if is_main != YES {
+                    return;
+                }
                 let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
                 if !app.is_null() {
+                    // Keep standard Regular activation policy so the Dock icon stays visible.
+                    let cur_policy: isize = msg_send![app, activationPolicy];
+                    if cur_policy != 0 {
+                        let _: BOOL = msg_send![app, setActivationPolicy: 0isize];
+                    }
                     let _: () = msg_send![app, activateIgnoringOtherApps: YES];
+                    // Deminiaturize any minimized app window when restoring from Dock or menu bar.
+                    let windows: *mut Object = msg_send![app, windows];
+                    if !windows.is_null() {
+                        let count: usize = msg_send![windows, count];
+                        for idx in 0..count {
+                            let win: *mut Object = msg_send![windows, objectAtIndex: idx];
+                            if !win.is_null() {
+                                let mini: BOOL = msg_send![win, isMiniaturized];
+                                if mini == YES {
+                                    let _: () = msg_send![win, deminiaturize: std::ptr::null_mut::<Object>()];
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2967,7 +3074,10 @@ mod win_impl {
         #[cfg(target_os = "macos")]
         macos_tray::bring_to_front();
     }
-    pub fn configure_main_window_chrome() {}
+    pub fn configure_main_window_chrome() {
+        #[cfg(target_os = "macos")]
+        macos_tray::install_dock_reopen_hook();
+    }
     pub fn signal_force_quit_to_viewer_windows(known_pids: &[u32]) -> Vec<u32> {
         known_pids.to_vec()
     }

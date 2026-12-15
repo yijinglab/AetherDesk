@@ -798,7 +798,7 @@ fn load_saved_minimize_to_tray() -> bool {
     std::fs::read_to_string(minimize_tray_settings_path())
         .ok()
         .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-        .unwrap_or(cfg!(target_os = "windows"))
+        .unwrap_or(true)
 }
 
 fn save_minimize_to_tray(enabled: bool) {
@@ -1653,7 +1653,16 @@ fn setup_tray_and_m2_callbacks(
     let min_flag = minimize_to_tray.clone();
     let ui_close = ui.as_weak();
     ui.window().on_close_requested(move || {
-        if min_flag.load(Ordering::Relaxed) && service_tray::is_system_tray_available() {
+        // On macOS, clicking the top-left red traffic-light close button ALWAYS hides only the
+        // window (never quitting the app) while preserving both the Dock icon and top menu bar
+        // status icon for instant restore, matching native macOS conventions.
+        // On Windows & Linux, `minimize_to_tray` defaults to `true` so clicking `×` hides the
+        // window into the system tray / status bar (Waybar / KDE / GNOME / Windows tray) without
+        // exiting or disconnecting active sessions.
+        if cfg!(target_os = "macos") {
+            service_tray::configure_main_window_chrome();
+            slint::CloseRequestResponse::HideWindow
+        } else if min_flag.load(Ordering::Relaxed) && service_tray::is_system_tray_available() {
             slint::CloseRequestResponse::HideWindow
         } else if let Some(w) = ui_close.upgrade() {
             w.set_confirm_quit_open(true);
