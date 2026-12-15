@@ -1,23 +1,32 @@
 //! Linux multi-backend virtual display lifecycle & output discovery for Arch Linux / Ubuntu:
-//! 1. Native Wayland compositor virtual outputs:
+//! 1. Native Wayland compositor virtual outputs (ZERO root):
 //!    - `niri` (`niri msg [action] create-virtual-output` / `output <name> on|mode|scale|off`)
 //!    - `Hyprland` (`hyprctl output create headless` / `keyword monitor` / `output remove`)
 //!    - `Sway` (`swaymsg create_output` / `output <name> mode|scale|unplug`)
-//! 2. Linux kernel `vkms` (Virtual Kernel Modesetting — ConfigFS on Linux 6.15+ or `modprobe vkms`)
-//!    so upstream Arch Linux `niri`, KDE Plasma, and GNOME can hot-plug a real DRM `Virtual-*`
-//!    output on demand.
-//! 3. X11 `xrandr` disconnected-connector virtual output fallback.
+//! 2. Primary hardware GPU unused DRM connector takeover (`edid_override` + `status=on`):
+//!    - Works on real NVIDIA (`nvidia-drm`), AMD (`amdgpu`), and Intel (`i915`/`xe`) GPUs with
+//!      100% native hardware rendering + NVENC/VAAPI and ZERO cross-GPU `vkms` DMA-buf failures!
+//!    - Supports passwordless unattended monitor-off activation via the strictly validated root
+//!      helper `/usr/local/lib/aetherdesk/drm-vdd-helper` (installed once in Settings or
+//!      `install-linux.sh`), and prefers spare ports so turning the physical monitor back ON
+//!      automatically restores physical display and cleanly resets the virtual connector.
+//! 3. Linux kernel `vkms` (Virtual Kernel Modesetting) fallback for AMD/Intel/VM hosts with strict
+//!    compositor `logical.is_some()` verification (never returns a zombie `Virtual-1` with no
+//!    `wl_output`).
+//! 4. X11 `xrandr` disconnected-connector virtual output fallback.
 
 use crate::display::{DisplayEntry, DisplayOwner, VddDisplayInfo};
 use crate::{VddError, VddResolution};
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const NIRI_VIRTUAL_OUTPUT_NAME: &str = "AetherVDD-1";
+pub const DRM_VDD_HELPER_PATH: &str = "/usr/local/lib/aetherdesk/drm-vdd-helper";
+pub const DRM_VDD_SUDOERS_PATH: &str = "/etc/sudoers.d/aetherdesk-vdd";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NiriVirtualCli {
@@ -34,6 +43,7 @@ enum CreatedLinuxVdd {
     NiriDormantVirtual,
     Hyprland,
     Sway,
+    DrmForcedConnector { card_num: u32, connector: String },
     VkmsConfigFs(String),
     VkmsModule,
     X11Randr { mode_name: String },
@@ -42,6 +52,44 @@ enum CreatedLinuxVdd {
 fn active_linux_vdds() -> &'static Mutex<HashMap<String, CreatedLinuxVdd>> {
     static MAP: OnceLock<Mutex<HashMap<String, CreatedLinuxVdd>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn active_vdd_state_path() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("share"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("aetherdesk").join("linux_active_vdd.txt")
+}
+
+fn persist_active_vdd_state() {
+    let map = active_linux_vdds()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let path = active_vdd_state_path();
+    if map.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut lines = Vec::with_capacity(map.len());
+    for (name, kind) in map.iter() {
+        match kind {
+            CreatedLinuxVdd::DrmForcedConnector {
+                card_num,
+                connector,
+            } => lines.push(format!("drm:{card_num}:{connector}")),
+            _ => lines.push(format!("name:{name}")),
+        }
+    }
+    let _ = std::fs::write(&path, lines.join("\n") + "\n");
 }
 
 pub fn is_niri_active() -> bool {
@@ -65,6 +113,81 @@ fn is_wayland_active() -> bool {
 
 fn is_x11_active() -> bool {
     !is_wayland_active() && std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+fn is_process_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
+        == Some(0)
+}
+
+/// Returns `true` when the passwordless root helper `/usr/local/lib/aetherdesk/drm-vdd-helper`
+/// (plus `/etc/sudoers.d/aetherdesk-vdd`) is installed so monitor-off headless sessions can
+/// activate hardware-accelerated DRM virtual displays with ZERO interactive Polkit dialog.
+pub fn is_drm_vdd_helper_installed() -> bool {
+    if is_process_root() {
+        return true;
+    }
+    Path::new(DRM_VDD_HELPER_PATH).exists() && Path::new(DRM_VDD_SUDOERS_PATH).exists()
+}
+
+/// Self-contained POSIX shell snippet (run as root via `pkexec` or `sudo`, taking `$1` as the
+/// target username) that installs the strictly validated `/usr/local/lib/aetherdesk/drm-vdd-helper`
+/// and `/etc/sudoers.d/aetherdesk-vdd` for passwordless Linux hardware virtual displays.
+pub fn drm_vdd_helper_install_shell_snippet() -> &'static str {
+    concat!(
+        "install -d -m 0755 /usr/local/lib/aetherdesk\n",
+        "cat <<'AETHER_HELPER_EOF' > /usr/local/lib/aetherdesk/drm-vdd-helper\n",
+        "#!/bin/sh\n",
+        "set -eu\n",
+        "ACTION=\"${1:-}\"\n",
+        "CARD=\"${2:-}\"\n",
+        "CONN=\"${3:-}\"\n",
+        "EDID=\"${4:-}\"\n",
+        "case \"$CARD\" in ''|*[!0-9]*) exit 2 ;; esac\n",
+        "case \"$CONN\" in *[!A-Za-z0-9-]*) exit 2 ;; esac\n",
+        "case \"$CONN\" in HDMI-A-[0-9]*|DP-[0-9]*|DVI-D-[0-9]*|DVI-I-[0-9]*|VGA-[0-9]*) ;; *) exit 2 ;; esac\n",
+        "if [ -n \"$EDID\" ]; then\n",
+        "  case \"$EDID\" in /tmp/aetherdesk-edid-*.bin) ;; *) exit 2 ;; esac\n",
+        "  case \"$EDID\" in *..*|*[!A-Za-z0-9_./-]*) exit 2 ;; esac\n",
+        "fi\n",
+        "STATUS=\"/sys/class/drm/card${CARD}-${CONN}/status\"\n",
+        "[ -e \"$STATUS\" ] || exit 3\n",
+        "if ! mountpoint -q /sys/kernel/debug 2>/dev/null; then\n",
+        "  mount -t debugfs none /sys/kernel/debug 2>/dev/null || true\n",
+        "fi\n",
+        "EDID_NODE=\"/sys/kernel/debug/dri/${CARD}/${CONN}/edid_override\"\n",
+        "TRIG_NODE=\"/sys/kernel/debug/dri/${CARD}/${CONN}/trigger_hotplug\"\n",
+        "if [ \"$ACTION\" = \"enable\" ]; then\n",
+        "  if [ -n \"$EDID\" ] && [ -f \"$EDID\" ] && [ -e \"$EDID_NODE\" ]; then\n",
+        "    dd if=\"$EDID\" of=\"$EDID_NODE\" bs=256 count=1 status=none 2>/dev/null || cat \"$EDID\" > \"$EDID_NODE\" 2>/dev/null || true\n",
+        "  fi\n",
+        "  printf 'on\\n' > \"$STATUS\"\n",
+        "  [ -e \"$TRIG_NODE\" ] && printf '1\\n' > \"$TRIG_NODE\" 2>/dev/null || true\n",
+        "elif [ \"$ACTION\" = \"disable\" ]; then\n",
+        "  [ -e \"$EDID_NODE\" ] && printf 'reset' > \"$EDID_NODE\" 2>/dev/null || true\n",
+        "  printf 'detect\\n' > \"$STATUS\"\n",
+        "  [ -e \"$TRIG_NODE\" ] && printf '1\\n' > \"$TRIG_NODE\" 2>/dev/null || true\n",
+        "else\n",
+        "  exit 2\n",
+        "fi\n",
+        "AETHER_HELPER_EOF\n",
+        "chmod 0755 /usr/local/lib/aetherdesk/drm-vdd-helper\n",
+        "chown root:root /usr/local/lib/aetherdesk/drm-vdd-helper\n",
+        "{\n",
+        "  printf '%%input ALL=(root) NOPASSWD: /usr/local/lib/aetherdesk/drm-vdd-helper\\n'\n",
+        "  if [ -n \"$1\" ]; then\n",
+        "    case \"$1\" in *[!A-Za-z0-9._-]*) ;; *) printf '%s ALL=(root) NOPASSWD: /usr/local/lib/aetherdesk/drm-vdd-helper\\n' \"$1\" ;; esac\n",
+        "  fi\n",
+        "} > /etc/sudoers.d/aetherdesk-vdd.tmp\n",
+        "chmod 0440 /etc/sudoers.d/aetherdesk-vdd.tmp\n",
+        "chown root:root /etc/sudoers.d/aetherdesk-vdd.tmp\n",
+        "if command -v visudo >/dev/null 2>&1; then visudo -cf /etc/sudoers.d/aetherdesk-vdd.tmp >/dev/null; fi\n",
+        "mv -f /etc/sudoers.d/aetherdesk-vdd.tmp /etc/sudoers.d/aetherdesk-vdd\n"
+    )
 }
 
 fn niri_virtual_cli() -> NiriVirtualCli {
@@ -102,10 +225,18 @@ fn is_virtual_output_name(name: &str) -> bool {
         || lower.starts_with("virtual")
 }
 
+fn is_aether_virtual_model(model: &str) -> bool {
+    model.trim().eq_ignore_ascii_case("AetherDesk")
+}
+
 /// Returns `true` whenever a Linux display backend can attempt virtual screen creation
-/// (native compositor IPC, kernel `vkms`, or X11 `xrandr`).
+/// (native compositor IPC, real-GPU DRM forced connector, kernel `vkms`, or X11 `xrandr`).
 pub fn supports_virtual_output() -> bool {
-    is_niri_active() || is_hyprland_active() || is_sway_active() || is_wayland_active() || is_x11_active()
+    is_niri_active()
+        || is_hyprland_active()
+        || is_sway_active()
+        || is_wayland_active()
+        || is_x11_active()
 }
 
 #[derive(Deserialize)]
@@ -127,6 +258,18 @@ struct NiriOutput {
     modes: Vec<NiriMode>,
     #[serde(default)]
     current_mode: Option<usize>,
+    #[serde(default)]
+    logical: Option<serde_json::Value>,
+}
+
+impl NiriOutput {
+    /// True only when Niri actually initialized a DRM/Wayland output surface and registered a
+    /// `wl_output` global (`current_mode` AND `logical` are both present). Outputs whose DRM
+    /// compositor creation failed (such as `vkms` `Virtual-1` on NVIDIA primary GPUs) still appear
+    /// in `niri msg --json outputs` with `logical: null` and MUST NOT be treated as active!
+    fn is_active_wl_output(&self) -> bool {
+        self.current_mode.is_some() && self.logical.is_some()
+    }
 }
 
 fn query_niri_outputs_raw() -> Vec<NiriOutput> {
@@ -177,8 +320,10 @@ fn list_hyprland_displays() -> Vec<DisplayEntry> {
         .cloned()
         .collect::<Vec<_>>();
     items.sort_by(|a, b| {
-        let av = is_virtual_output_name(&a.name) || owned.iter().any(|k| k.eq_ignore_ascii_case(&a.name));
-        let bv = is_virtual_output_name(&b.name) || owned.iter().any(|k| k.eq_ignore_ascii_case(&b.name));
+        let av = is_virtual_output_name(&a.name)
+            || owned.iter().any(|k| k.eq_ignore_ascii_case(&a.name));
+        let bv = is_virtual_output_name(&b.name)
+            || owned.iter().any(|k| k.eq_ignore_ascii_case(&b.name));
         av.cmp(&bv).then_with(|| a.name.cmp(&b.name))
     });
     items
@@ -261,8 +406,10 @@ fn list_sway_displays() -> Vec<DisplayEntry> {
         .cloned()
         .collect::<Vec<_>>();
     items.sort_by(|a, b| {
-        let av = is_virtual_output_name(&a.name) || owned.iter().any(|k| k.eq_ignore_ascii_case(&a.name));
-        let bv = is_virtual_output_name(&b.name) || owned.iter().any(|k| k.eq_ignore_ascii_case(&b.name));
+        let av = is_virtual_output_name(&a.name)
+            || owned.iter().any(|k| k.eq_ignore_ascii_case(&a.name));
+        let bv = is_virtual_output_name(&b.name)
+            || owned.iter().any(|k| k.eq_ignore_ascii_case(&b.name));
         av.cmp(&bv).then_with(|| a.name.cmp(&b.name))
     });
     items
@@ -397,14 +544,16 @@ pub fn list_niri_displays() -> Vec<DisplayEntry> {
         // always stays at index 0 when adding or deleting the second virtual screen.
         items.sort_by(|a, b| {
             let av = is_virtual_output_name(&a.name)
+                || is_aether_virtual_model(&a.model)
                 || owned.iter().any(|k| k.eq_ignore_ascii_case(&a.name));
             let bv = is_virtual_output_name(&b.name)
+                || is_aether_virtual_model(&b.model)
                 || owned.iter().any(|k| k.eq_ignore_ascii_case(&b.name));
             av.cmp(&bv).then_with(|| a.name.cmp(&b.name))
         });
         return items
             .into_iter()
-            .filter(|o| o.current_mode.is_some())
+            .filter(NiriOutput::is_active_wl_output)
             .enumerate()
             .map(|(i, o)| {
                 let mode = o
@@ -424,6 +573,7 @@ pub fn list_niri_displays() -> Vec<DisplayEntry> {
                     })
                     .unwrap_or((1920, 1080, 60));
                 let is_aether_vdd = is_virtual_output_name(&o.name)
+                    || is_aether_virtual_model(&o.model)
                     || owned.iter().any(|k| k.eq_ignore_ascii_case(&o.name));
                 DisplayEntry {
                     device_name: o.name,
@@ -470,14 +620,8 @@ pub fn list_niri_displays() -> Vec<DisplayEntry> {
     Vec::new()
 }
 
-fn run_privileged_shell(script: &str) -> Result<String, String> {
-    let is_root = Command::new("id")
-        .arg("-u")
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
-        == Some(0);
-    if is_root {
+fn run_privileged_shell(script: &str, allow_interactive_pkexec: bool) -> Result<String, String> {
+    if is_process_root() {
         let out = Command::new("sh")
             .args(["-c", script])
             .output()
@@ -487,7 +631,7 @@ fn run_privileged_shell(script: &str) -> Result<String, String> {
         }
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    // Try passwordless sudo first if configured, then native Arch/Wayland Polkit (`pkexec`).
+    // Try passwordless sudo first if configured.
     if let Ok(out) = Command::new("sudo")
         .args(["-n", "sh", "-c", script])
         .output()
@@ -495,6 +639,12 @@ fn run_privileged_shell(script: &str) -> Result<String, String> {
         if out.status.success() {
             return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
         }
+    }
+    if !allow_interactive_pkexec {
+        return Err(
+            "无物理显示器亮屏，无法弹出 Polkit 密码框；请亮屏后在被控端「设置 → 后台服务」点击「一键配置」一次（或执行 install-linux.sh）以启用关屏免密硬件虚拟屏"
+                .into(),
+        );
     }
     let out = Command::new("pkexec")
         .args(["sh", "-c", script])
@@ -512,23 +662,448 @@ fn run_privileged_shell(script: &str) -> Result<String, String> {
     }
 }
 
+// ============================================================================
+// Tier 2: Real Primary Hardware GPU Unused DRM Connector Takeover
+// (`edid_override` + `/sys/class/drm/cardN-CONN/status = on`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct DrmConnectorCandidate {
+    card_num: u32,
+    connector: String,
+    driver: String,
+    is_primary_card: bool,
+    is_saved_physical: bool,
+}
+
+fn read_drm_card_driver(card_num: u32) -> String {
+    let uevent_path = format!("/sys/class/drm/card{card_num}/device/uevent");
+    if let Ok(text) = std::fs::read_to_string(&uevent_path) {
+        for line in text.lines() {
+            if let Some(drv) = line.strip_prefix("DRIVER=") {
+                return drv.trim().to_ascii_lowercase();
+            }
+        }
+    }
+    String::new()
+}
+
+fn is_allowed_drm_virtual_connector(conn: &str) -> bool {
+    let valid_chars = conn
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !valid_chars {
+        return false;
+    }
+    let prefixes = ["HDMI-A-", "DP-", "DVI-D-", "DVI-I-", "VGA-"];
+    prefixes.iter().any(|p| {
+        conn.strip_prefix(p)
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn connector_kind_priority(conn: &str) -> u8 {
+    // Prefer HDMI-A (zero DP AUX link-training quirks on NVIDIA NVKMS), then DP, then DVI/VGA.
+    if conn.starts_with("HDMI-A-") {
+        0
+    } else if conn.starts_with("DP-") {
+        1
+    } else if conn.starts_with("DVI-") {
+        2
+    } else {
+        3
+    }
+}
+
+fn is_hardware_gpu_driver(driver: &str) -> bool {
+    matches!(
+        driver,
+        "nvidia" | "amdgpu" | "i915" | "xe" | "nouveau" | "radeon" | "virtio-pci" | "vmwgfx"
+    )
+}
+
+fn find_drm_virtual_candidates(pre_names: &[String]) -> Vec<DrmConnectorCandidate> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return Vec::new();
+    };
+    let saved_phys = crate::host::load_saved_host_display_profile()
+        .map(|p| p.source_device_name)
+        .filter(|s| !s.is_empty());
+
+    let mut raw_conns: Vec<(u32, String, String, String)> = Vec::new();
+    let mut connected_cards: Vec<u32> = Vec::new();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix("card") else {
+            continue;
+        };
+        let Some((card_str, conn)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(card_num) = card_str.parse::<u32>() else {
+            continue;
+        };
+        let driver = read_drm_card_driver(card_num);
+        if driver == "vkms" || driver == "vgem" || driver == "simpledrm" {
+            continue;
+        }
+        let status = std::fs::read_to_string(entry.path().join("status"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if status == "connected" && !connected_cards.contains(&card_num) {
+            connected_cards.push(card_num);
+        }
+        if status == "disconnected"
+            && is_allowed_drm_virtual_connector(conn)
+            && !pre_names.iter().any(|p| p.eq_ignore_ascii_case(conn))
+        {
+            raw_conns.push((card_num, conn.to_string(), driver, status));
+        }
+    }
+
+    let primary_card = connected_cards.first().copied().or_else(|| {
+        raw_conns
+            .iter()
+            .find(|(_, _, drv, _)| is_hardware_gpu_driver(drv))
+            .map(|(c, _, _, _)| *c)
+    });
+
+    let mut cands: Vec<DrmConnectorCandidate> = raw_conns
+        .into_iter()
+        .map(|(card_num, connector, driver, _)| {
+            let is_saved_physical = saved_phys
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(&connector));
+            DrmConnectorCandidate {
+                card_num,
+                connector,
+                driver,
+                is_primary_card: primary_card == Some(card_num),
+                is_saved_physical,
+            }
+        })
+        .collect();
+
+    cands.sort_by(|a, b| {
+        // 1. Primary hardware GPU card first (same render node as Niri/Wayland!)
+        b.is_primary_card
+            .cmp(&a.is_primary_card)
+            // 2. Known hardware GPU driver first
+            .then_with(|| is_hardware_gpu_driver(&b.driver).cmp(&is_hardware_gpu_driver(&a.driver)))
+            // 3. Spare ports NOT equal to the user's known physical monitor first (so physical
+            //    monitor stays in `detect` mode and auto-recovers the instant it powers back ON!)
+            .then_with(|| a.is_saved_physical.cmp(&b.is_saved_physical))
+            // 4. HDMI-A before DP before DVI
+            .then_with(|| {
+                connector_kind_priority(&a.connector).cmp(&connector_kind_priority(&b.connector))
+            })
+            .then_with(|| a.connector.cmp(&b.connector))
+    });
+    cands
+}
+
+fn invoke_drm_vdd_helper(
+    action: &str,
+    card_num: u32,
+    connector: &str,
+    edid_path: Option<&Path>,
+    allow_interactive_pkexec: bool,
+) -> Result<(), String> {
+    if !is_allowed_drm_virtual_connector(connector) {
+        return Err(format!("invalid DRM connector name: {connector}"));
+    }
+    let card_s = card_num.to_string();
+    let edid_s = edid_path
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    // 1. Fast path: passwordless root helper installed via Settings one-click setup / install-linux.sh
+    if Path::new(DRM_VDD_HELPER_PATH).exists() {
+        let mut cmd = if is_process_root() {
+            Command::new(DRM_VDD_HELPER_PATH)
+        } else {
+            let mut c = Command::new("sudo");
+            c.args(["-n", DRM_VDD_HELPER_PATH]);
+            c
+        };
+        cmd.args([action, &card_s, connector]);
+        if !edid_s.is_empty() {
+            cmd.arg(&edid_s);
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                return Ok(());
+            }
+            if is_process_root() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+        }
+    }
+
+    // 2. Direct fallback shell script via `sudo -n` or interactive `pkexec` (when a display is ON).
+    let script = if action == "enable" {
+        format!(
+            r#"set -eu
+STATUS="/sys/class/drm/card{card_num}-{connector}/status"
+[ -e "$STATUS" ] || exit 3
+if ! mountpoint -q /sys/kernel/debug 2>/dev/null; then
+  mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+fi
+EDID_NODE="/sys/kernel/debug/dri/{card_num}/{connector}/edid_override"
+TRIG_NODE="/sys/kernel/debug/dri/{card_num}/{connector}/trigger_hotplug"
+if [ -n "{edid_s}" ] && [ -f "{edid_s}" ] && [ -e "$EDID_NODE" ]; then
+  dd if="{edid_s}" of="$EDID_NODE" bs=256 count=1 status=none 2>/dev/null || cat "{edid_s}" > "$EDID_NODE" 2>/dev/null || true
+fi
+printf 'on\n' > "$STATUS"
+[ -e "$TRIG_NODE" ] && printf '1\n' > "$TRIG_NODE" 2>/dev/null || true
+"#
+        )
+    } else {
+        format!(
+            r#"set -eu
+STATUS="/sys/class/drm/card{card_num}-{connector}/status"
+EDID_NODE="/sys/kernel/debug/dri/{card_num}/{connector}/edid_override"
+TRIG_NODE="/sys/kernel/debug/dri/{card_num}/{connector}/trigger_hotplug"
+[ -e "$EDID_NODE" ] && printf 'reset' > "$EDID_NODE" 2>/dev/null || true
+[ -e "$STATUS" ] && printf 'detect\n' > "$STATUS"
+[ -e "$TRIG_NODE" ] && printf '1\n' > "$TRIG_NODE" 2>/dev/null || true
+"#
+        )
+    };
+    run_privileged_shell(&script, allow_interactive_pkexec).map(|_| ())
+}
+
+fn write_temp_edid_file(connector: &str, mode: VddResolution) -> Result<PathBuf, VddError> {
+    let bytes = crate::edid::build_edid_256(mode);
+    let path = PathBuf::from(format!(
+        "/tmp/aetherdesk-edid-{}-{connector}.bin",
+        std::process::id()
+    ));
+    std::fs::write(&path, bytes)
+        .map_err(|e| VddError::DisplayModeFailed(format!("failed to write temp EDID: {e}")))?;
+    Ok(path)
+}
+
+fn wait_for_compositor_output_active(
+    expected_name: &str,
+    timeout: Duration,
+) -> Option<(u32, u32, u32)> {
+    let deadline = Instant::now() + timeout;
+    let mut woke_niri = false;
+    while Instant::now() < deadline {
+        if is_niri_active() {
+            if let Some(raw) = query_niri_outputs_raw()
+                .into_iter()
+                .find(|o| o.name.eq_ignore_ascii_case(expected_name))
+            {
+                if raw.is_active_wl_output() {
+                    let mode = raw
+                        .current_mode
+                        .and_then(|idx| raw.modes.get(idx))
+                        .or_else(|| raw.modes.first());
+                    let (w, h, hz) = mode
+                        .map(|m| {
+                            let hz = if m.refresh_rate > 1000 {
+                                (m.refresh_rate + 500) / 1000
+                            } else if m.refresh_rate > 0 {
+                                m.refresh_rate
+                            } else {
+                                60
+                            };
+                            (m.width, m.height, hz)
+                        })
+                        .unwrap_or((1920, 1080, 60));
+                    return Some((w, h, hz));
+                }
+                if !woke_niri {
+                    woke_niri = true;
+                    let _ = Command::new("niri")
+                        .args(["msg", "output", expected_name, "on"])
+                        .status();
+                }
+            }
+        } else if let Some(d) = list_niri_displays()
+            .into_iter()
+            .find(|d| d.device_name.eq_ignore_ascii_case(expected_name))
+        {
+            return Some((d.width, d.height, d.refresh_hz));
+        } else {
+            // Generic Wayland compositor (GNOME/KDE): verify DRM sysfs connector became enabled.
+            if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name().to_string_lossy().into_owned();
+                    if fname.ends_with(&format!("-{expected_name}")) {
+                        let st = std::fs::read_to_string(entry.path().join("status"))
+                            .unwrap_or_default();
+                        let en = std::fs::read_to_string(entry.path().join("enabled"))
+                            .unwrap_or_default();
+                        if st.trim() == "connected" && en.trim() == "enabled" {
+                            return Some((1920, 1080, 60));
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    None
+}
+
+fn try_create_drm_forced_virtual_display(
+    mode: VddResolution,
+    pre_names: &[String],
+    allow_interactive_pkexec: bool,
+) -> Result<VddDisplayInfo, VddError> {
+    let candidates = find_drm_virtual_candidates(pre_names);
+    if candidates.is_empty() {
+        return Err(VddError::DisplayModeFailed(
+            "未在主显卡上找到空闲 DRM 显示接口（HDMI/DP）".into(),
+        ));
+    }
+
+    // Avoid prompting `pkexec` repeatedly: if only interactive `pkexec` is available, try at most
+    // the top candidate; if root / `drm-vdd-helper` / `sudo -n` is available, try up to 4 ports.
+    let passwordless = is_drm_vdd_helper_installed()
+        || Command::new("sudo")
+            .args(["-n", "true"])
+            .status()
+            .is_ok_and(|s| s.success());
+    let max_tries = if passwordless { 4 } else { 1 };
+    let mut last_err = String::new();
+
+    for cand in candidates.into_iter().take(max_tries) {
+        let edid_path = write_temp_edid_file(&cand.connector, mode)?;
+        tracing::info!(
+            "Linux DRM virtual display: enabling {} on card{} (driver={}, mode={mode})",
+            cand.connector,
+            cand.card_num,
+            cand.driver
+        );
+        let enable_res = invoke_drm_vdd_helper(
+            "enable",
+            cand.card_num,
+            &cand.connector,
+            Some(&edid_path),
+            allow_interactive_pkexec,
+        );
+        let _ = std::fs::remove_file(&edid_path);
+        if let Err(err) = enable_res {
+            last_err = err;
+            if !passwordless {
+                break;
+            }
+            continue;
+        }
+
+        if let Some((aw, ah, ahz)) =
+            wait_for_compositor_output_active(&cand.connector, Duration::from_millis(3200))
+        {
+            active_linux_vdds()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    cand.connector.clone(),
+                    CreatedLinuxVdd::DrmForcedConnector {
+                        card_num: cand.card_num,
+                        connector: cand.connector.clone(),
+                    },
+                );
+            persist_active_vdd_state();
+
+            if aw != mode.width || ah != mode.height {
+                let _ = apply_output_mode(&cand.connector, mode);
+                std::thread::sleep(Duration::from_millis(160));
+            }
+            let (fw, fh, fhz) = list_niri_displays()
+                .into_iter()
+                .find(|d| d.device_name.eq_ignore_ascii_case(&cand.connector))
+                .map(|d| (d.width, d.height, d.refresh_hz))
+                .unwrap_or((aw, ah, ahz));
+            tracing::info!(
+                "Linux DRM hardware virtual display active on {} ({fw}x{fh}@{fhz}Hz)",
+                cand.connector
+            );
+            return Ok(VddDisplayInfo {
+                device_name: cand.connector,
+                device_string: "Linux GPU Hardware Virtual Display".into(),
+                width: fw,
+                height: fh,
+                refresh_hz: fhz,
+                is_primary: false,
+            });
+        }
+
+        tracing::warn!(
+            "Linux DRM forced connector card{}-{} did not activate as a Wayland output; rolling back",
+            cand.card_num,
+            cand.connector
+        );
+        let _ = invoke_drm_vdd_helper("disable", cand.card_num, &cand.connector, None, false);
+        last_err = format!(
+            "显卡接口 {} 已尝试热插拔，但合成器未激活该输出",
+            cand.connector
+        );
+    }
+
+    Err(VddError::DisplayModeFailed(if last_err.is_empty() {
+        "主显卡空闲接口虚拟屏激活失败".into()
+    } else {
+        last_err
+    }))
+}
+
+/// Cleans up any stale Linux forced DRM connectors recorded by a crashed previous AetherDesk run.
+pub fn cleanup_stale_drm_forced_connectors() -> bool {
+    let path = active_vdd_state_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let mut cleaned = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("drm:") {
+            if let Some((card_s, conn)) = rest.split_once(':') {
+                if let Ok(card_num) = card_s.parse::<u32>() {
+                    if invoke_drm_vdd_helper("disable", card_num, conn, None, false).is_ok() {
+                        tracing::info!(
+                            "cleaned stale Linux DRM virtual connector card{card_num}-{conn}"
+                        );
+                        cleaned = true;
+                    }
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    cleaned
+}
+
+// ============================================================================
+// Tier 3: Kernel `vkms` Fallback (AMD/Intel/VM hosts — strictly verified!)
+// ============================================================================
+
 fn try_create_vkms_virtual_display(
     mode: VddResolution,
     pre_names: &[String],
+    allow_interactive_pkexec: bool,
 ) -> Result<VddDisplayInfo, VddError> {
     let inst_name = (1u32..=8)
         .map(|n| format!("aether-vdd-{n}"))
         .find(|n| !Path::new(&format!("/sys/kernel/config/vkms/{n}")).exists())
         .unwrap_or_else(|| "aether-vdd-1".to_string());
 
-    // Script creates a Linux 6.15+ VKMS ConfigFS virtual DRM connector when supported, or falls
-    // back to loading the standard `vkms` kernel module (which exposes `Virtual-1`).
+    // Load `vkms` with `create_default_dev=0` on Linux 6.15+ so ConfigFS doesn't collide with a
+    // duplicate default `Virtual-1` card; fall back to plain `modprobe vkms` on older kernels.
     let setup_script = format!(
         r#"set -e
 if ! mountpoint -q /sys/kernel/config 2>/dev/null; then
   mount -t configfs none /sys/kernel/config 2>/dev/null || true
 fi
-modprobe vkms
+if [ ! -d /sys/module/vkms ]; then
+  modprobe vkms create_default_dev=0 2>/dev/null || modprobe vkms
+fi
 if [ -d /sys/kernel/config/vkms ]; then
   DEV="/sys/kernel/config/vkms/{inst_name}"
   if [ -d "$DEV" ]; then
@@ -551,7 +1126,6 @@ fi
 "#
     );
 
-    // If ConfigFS directory is already writable by current user (e.g. via udev rule), skip pkexec!
     let vkms_mode = if Path::new("/sys/kernel/config/vkms").exists()
         && std::fs::create_dir(format!("/sys/kernel/config/vkms/{inst_name}")).is_ok()
     {
@@ -567,9 +1141,9 @@ fi
         }
         String::from_utf8_lossy(&out.stdout).into_owned()
     } else {
-        run_privileged_shell(&setup_script).map_err(|e| {
+        run_privileged_shell(&setup_script, allow_interactive_pkexec).map_err(|e| {
             VddError::DisplayModeFailed(format!(
-                "Arch Linux 创建虚拟屏需要加载内核 vkms 驱动 ({e})；若未运行 Polkit 弹窗代理，请先执行一次 `sudo modprobe vkms` 或升级支持 `create-virtual-output` 的 Niri"
+                "Arch Linux 创建虚拟屏需要加载内核驱动 ({e})"
             ))
         })?
     };
@@ -580,25 +1154,33 @@ fi
         CreatedLinuxVdd::VkmsModule
     };
 
-    // Wait up to 3.0s for the compositor (Niri / Hyprland / Sway / Wayland) to hot-plug the new
-    // `Virtual-*` DRM output.
+    // Wait up to 3.0s for the compositor to GENUINELY activate the new `Virtual-*` output as a
+    // live Wayland `wl_output` (`current_mode.is_some() && logical.is_some()` on Niri!). Never
+    // return a zombie `Virtual-1` whose DRM compositor creation failed (e.g. NVIDIA + vkms).
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut found_name: Option<String> = None;
+    let mut woke_names: Vec<String> = Vec::new();
     while Instant::now() < deadline {
         if is_niri_active() {
-            // Also wake up any newly attached output that Niri registered as `off`.
             for raw in query_niri_outputs_raw() {
-                if !pre_names
+                if pre_names
                     .iter()
                     .any(|p| p.eq_ignore_ascii_case(&raw.name))
                 {
-                    if raw.current_mode.is_none() {
-                        let _ = Command::new("niri")
-                            .args(["msg", "output", &raw.name, "on"])
-                            .status();
-                    }
+                    continue;
+                }
+                if raw.is_active_wl_output() {
                     found_name = Some(raw.name);
                     break;
+                }
+                if !woke_names
+                    .iter()
+                    .any(|w| w.eq_ignore_ascii_case(&raw.name))
+                {
+                    woke_names.push(raw.name.clone());
+                    let _ = Command::new("niri")
+                        .args(["msg", "output", &raw.name, "on"])
+                        .status();
                 }
             }
         } else {
@@ -620,7 +1202,7 @@ fi
     let Some(dev_name) = found_name else {
         let _ = teardown_vkms_backend(&backend_tag);
         return Err(VddError::Timeout(
-            "内核 vkms 已加载，但合成器未热插拔出 Virtual 输出（Niri 需支持二次 DRM 节点或使用支持 create-virtual-output 的版本）".into(),
+            "内核 vkms 未被合成器激活为可用 Wayland 输出（NVIDIA 主显卡与软件 vkms 无法跨卡渲染；请在被控端「设置 → 后台服务」点击「一键配置」以启用主显卡空闲 HDMI/DP 硬件虚拟屏）".into(),
         ));
     };
 
@@ -628,6 +1210,7 @@ fi
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(dev_name.clone(), backend_tag);
+    persist_active_vdd_state();
 
     let _ = apply_output_mode(&dev_name, mode);
     std::thread::sleep(Duration::from_millis(160));
@@ -666,12 +1249,12 @@ fi"#
                 {
                     return Ok(());
                 }
-                let _ = run_privileged_shell(&script);
+                let _ = run_privileged_shell(&script, false);
             }
             Ok(())
         }
         CreatedLinuxVdd::VkmsModule => {
-            let _ = run_privileged_shell("modprobe -r vkms 2>/dev/null || true");
+            let _ = run_privileged_shell("modprobe -r vkms 2>/dev/null || true", false);
             Ok(())
         }
         _ => Ok(()),
@@ -766,6 +1349,7 @@ fn try_create_x11_xrandr_virtual(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(conn.clone(), CreatedLinuxVdd::X11Randr { mode_name });
+    persist_active_vdd_state();
     std::thread::sleep(Duration::from_millis(160));
     Ok(VddDisplayInfo {
         device_name: conn,
@@ -785,7 +1369,9 @@ pub fn create_virtual_output_excluding(
     mode: VddResolution,
     existing_names: &[String],
 ) -> Result<VddDisplayInfo, VddError> {
-    let mut pre_names: Vec<String> = list_niri_displays()
+    let live_displays = list_niri_displays();
+    let has_visible_display = !live_displays.is_empty();
+    let mut pre_names: Vec<String> = live_displays
         .into_iter()
         .map(|d| d.device_name)
         .collect();
@@ -823,48 +1409,59 @@ pub fn create_virtual_output_excluding(
                 .status()
                 .map_err(|e| VddError::DisplayModeFailed(format!("failed to invoke niri msg: {e}")))?;
             if status.success() {
-                active_linux_vdds()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(out_name.clone(), CreatedLinuxVdd::NiriNative(cli));
-                std::thread::sleep(Duration::from_millis(180));
-                return Ok(VddDisplayInfo {
-                    device_name: out_name,
-                    device_string: "Niri Virtual Display".to_string(),
-                    width: mode.width,
-                    height: mode.height,
-                    refresh_hz: mode.refresh_hz,
-                    is_primary: false,
-                });
-            }
-        }
-        // Check if a dormant (turned-off) `Virtual-*` output already exists in Niri (e.g. from
-        // `vkms` loaded at boot) -> wake it instantly with ZERO root privilege!
-        for raw in query_niri_outputs_raw() {
-            if raw.current_mode.is_none() && is_virtual_output_name(&raw.name) {
-                let st = Command::new("niri")
-                    .args(["msg", "output", &raw.name, "on"])
-                    .status();
-                if st.is_ok_and(|s| s.success()) {
+                if let Some((aw, ah, ahz)) =
+                    wait_for_compositor_output_active(&out_name, Duration::from_millis(2000))
+                {
                     active_linux_vdds()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(raw.name.clone(), CreatedLinuxVdd::NiriDormantVirtual);
-                    let _ = apply_output_mode(&raw.name, mode);
-                    std::thread::sleep(Duration::from_millis(160));
-                    let (aw, ah, ahz) = list_niri_displays()
-                        .into_iter()
-                        .find(|d| d.device_name.eq_ignore_ascii_case(&raw.name))
-                        .map(|d| (d.width, d.height, d.refresh_hz))
-                        .unwrap_or((mode.width, mode.height, mode.refresh_hz));
+                        .insert(out_name.clone(), CreatedLinuxVdd::NiriNative(cli));
+                    persist_active_vdd_state();
                     return Ok(VddDisplayInfo {
-                        device_name: raw.name,
-                        device_string: "Niri Virtual Display".into(),
+                        device_name: out_name,
+                        device_string: "Niri Virtual Display".to_string(),
                         width: aw,
                         height: ah,
                         refresh_hz: ahz,
                         is_primary: false,
                     });
+                }
+            }
+        }
+        // Check if a dormant (turned-off) `Virtual-*` or AetherDesk EDID output already exists in
+        // Niri -> wake it with ZERO root privilege and verify it becomes an active `wl_output`!
+        for raw in query_niri_outputs_raw() {
+            if !raw.is_active_wl_output()
+                && (is_virtual_output_name(&raw.name) || is_aether_virtual_model(&raw.model))
+            {
+                let st = Command::new("niri")
+                    .args(["msg", "output", &raw.name, "on"])
+                    .status();
+                if st.is_ok_and(|s| s.success()) {
+                    if let Some((aw, ah, ahz)) =
+                        wait_for_compositor_output_active(&raw.name, Duration::from_millis(1200))
+                    {
+                        active_linux_vdds()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(raw.name.clone(), CreatedLinuxVdd::NiriDormantVirtual);
+                        persist_active_vdd_state();
+                        let _ = apply_output_mode(&raw.name, mode);
+                        std::thread::sleep(Duration::from_millis(160));
+                        let (fw, fh, fhz) = list_niri_displays()
+                            .into_iter()
+                            .find(|d| d.device_name.eq_ignore_ascii_case(&raw.name))
+                            .map(|d| (d.width, d.height, d.refresh_hz))
+                            .unwrap_or((aw, ah, ahz));
+                        return Ok(VddDisplayInfo {
+                            device_name: raw.name,
+                            device_string: "Niri Virtual Display".into(),
+                            width: fw,
+                            height: fh,
+                            refresh_hz: fhz,
+                            is_primary: false,
+                        });
+                    }
                 }
             }
         }
@@ -881,7 +1478,10 @@ pub fn create_virtual_output_excluding(
             .status()
             .map_err(|e| VddError::DisplayModeFailed(format!("hyprctl failed: {e}")))?;
         if st.success() {
-            let rule = format!("{out_name},{}x{}@{},auto,1", mode.width, mode.height, mode.refresh_hz);
+            let rule = format!(
+                "{out_name},{}x{}@{},auto,1",
+                mode.width, mode.height, mode.refresh_hz
+            );
             let _ = Command::new("hyprctl")
                 .args(["keyword", "monitor", &rule])
                 .status();
@@ -889,6 +1489,7 @@ pub fn create_virtual_output_excluding(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(out_name.clone(), CreatedLinuxVdd::Hyprland);
+            persist_active_vdd_state();
             std::thread::sleep(Duration::from_millis(180));
             return Ok(VddDisplayInfo {
                 device_name: out_name,
@@ -919,6 +1520,7 @@ pub fn create_virtual_output_excluding(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(name.clone(), CreatedLinuxVdd::Sway);
+                persist_active_vdd_state();
                 let _ = apply_output_mode(&name, mode);
                 std::thread::sleep(Duration::from_millis(120));
                 return Ok(VddDisplayInfo {
@@ -933,9 +1535,31 @@ pub fn create_virtual_output_excluding(
         }
     }
 
-    // 4. Wayland kernel `vkms` fallback (upstream Arch Linux Niri / KDE / GNOME)
+    // 4. Primary Hardware GPU Unused DRM Connector Takeover (`edid_override` + `status=on`):
+    // Works natively on NVIDIA (`nvidia-drm`), AMD (`amdgpu`), and Intel (`i915`/`xe`) on the
+    // compositor's own primary GPU with zero cross-GPU VKMS failures!
     if is_wayland_active() {
-        return try_create_vkms_virtual_display(mode, &pre_names);
+        match try_create_drm_forced_virtual_display(mode, &pre_names, has_visible_display) {
+            Ok(info) => return Ok(info),
+            Err(drm_err) => {
+                tracing::warn!(
+                    "Linux primary-GPU DRM forced connector virtual display failed ({drm_err}); checking vkms fallback"
+                );
+                // Only fall back to `vkms` if we are NOT blocked solely on missing passwordless
+                // elevation during monitor-off headless mode (or if primary GPU isn't NVIDIA).
+                let is_nvidia_only = find_drm_virtual_candidates(&[])
+                    .first()
+                    .is_some_and(|c| c.driver == "nvidia");
+                if !is_nvidia_only {
+                    if let Ok(vkms_info) =
+                        try_create_vkms_virtual_display(mode, &pre_names, has_visible_display)
+                    {
+                        return Ok(vkms_info);
+                    }
+                }
+                return Err(drm_err);
+            }
+        }
     }
 
     // 5. X11 `xrandr` fallback
@@ -948,23 +1572,99 @@ pub fn create_virtual_output_excluding(
     ))
 }
 
+fn find_matching_niri_mode_string(device_name: &str, mode: VddResolution) -> Option<String> {
+    let raw = query_niri_outputs_raw()
+        .into_iter()
+        .find(|o| o.name.eq_ignore_ascii_case(device_name))?;
+    let target_mhz = mode.refresh_hz.saturating_mul(1000);
+    let best = raw
+        .modes
+        .iter()
+        .filter(|m| m.width == mode.width && m.height == mode.height)
+        .min_by_key(|m| {
+            let m_mhz = if m.refresh_rate > 1000 {
+                m.refresh_rate
+            } else {
+                m.refresh_rate.saturating_mul(1000)
+            };
+            m_mhz.abs_diff(target_mhz)
+        })?;
+    if best.refresh_rate > 1000 {
+        Some(format!(
+            "{}x{}@{:.3}",
+            best.width,
+            best.height,
+            best.refresh_rate as f64 / 1000.0
+        ))
+    } else if best.refresh_rate > 0 {
+        Some(format!("{}x{}@{}", best.width, best.height, best.refresh_rate))
+    } else {
+        Some(format!("{}x{}", best.width, best.height))
+    }
+}
+
 pub fn apply_output_mode(device_name: &str, mode: VddResolution) -> Result<(), VddError> {
     let mode_arg = format!("{}x{}@{}", mode.width, mode.height, mode.refresh_hz);
+    let drm_tag = active_linux_vdds()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(device_name)
+        .cloned();
+
     if is_niri_active() {
-        // Try `--custom` first (required for arbitrary resolutions on VKMS / Virtual-* outputs),
-        // then standard advertised `mode`.
-        let custom_ok = Command::new("niri")
-            .args(["msg", "output", device_name, "mode", "--custom", &mode_arg])
-            .status()
-            .is_ok_and(|s| s.success());
-        if custom_ok {
-            return Ok(());
+        // 1. Prefer an exact advertised mode from `niri msg --json outputs` (standard DRM/EDID).
+        if let Some(exact) = find_matching_niri_mode_string(device_name, mode) {
+            if Command::new("niri")
+                .args(["msg", "output", device_name, "mode", &exact])
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                return Ok(());
+            }
         }
-        let status = Command::new("niri")
+        // 2. For our forced DRM connector, update the EDID override dynamically so arbitrary
+        //    resolutions (e.g. 2560x1600 or 3840x2160) become native Preferred DTD #1!
+        if let Some(CreatedLinuxVdd::DrmForcedConnector {
+            card_num,
+            connector,
+        }) = drm_tag
+        {
+            if let Ok(edid_path) = write_temp_edid_file(&connector, mode) {
+                let res = invoke_drm_vdd_helper(
+                    "enable",
+                    card_num,
+                    &connector,
+                    Some(&edid_path),
+                    false,
+                );
+                let _ = std::fs::remove_file(&edid_path);
+                if res.is_ok() {
+                    std::thread::sleep(Duration::from_millis(220));
+                    if let Some(exact) = find_matching_niri_mode_string(device_name, mode) {
+                        if Command::new("niri")
+                            .args(["msg", "output", device_name, "mode", &exact])
+                            .status()
+                            .is_ok_and(|s| s.success())
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        // 3. Fall back to plain `mode` then `--custom`.
+        if Command::new("niri")
             .args(["msg", "output", device_name, "mode", &mode_arg])
             .status()
-            .map_err(|e| VddError::DisplayModeFailed(format!("niri output mode failed: {e}")))?;
-        if status.success() {
+            .is_ok_and(|s| s.success())
+        {
+            return Ok(());
+        }
+        if Command::new("niri")
+            .args(["msg", "output", device_name, "mode", "--custom", &mode_arg])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
             return Ok(());
         }
         return Err(VddError::DisplayModeFailed(format!(
@@ -1043,6 +1743,7 @@ pub fn remove_virtual_output(device_name: &str) -> Result<(), VddError> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(device_name);
+    persist_active_vdd_state();
     match tag {
         Some(CreatedLinuxVdd::NiriNative(cli)) => {
             let mut args = vec!["msg"];
@@ -1066,6 +1767,23 @@ pub fn remove_virtual_output(device_name: &str) -> Result<(), VddError> {
             let _ = Command::new("swaymsg")
                 .args(["output", device_name, "unplug"])
                 .status();
+        }
+        Some(CreatedLinuxVdd::DrmForcedConnector {
+            card_num,
+            connector,
+        }) => {
+            if is_niri_active() {
+                let _ = Command::new("niri")
+                    .args(["msg", "output", &connector, "off"])
+                    .status();
+            }
+            if let Err(err) =
+                invoke_drm_vdd_helper("disable", card_num, &connector, None, false)
+            {
+                tracing::warn!(
+                    "failed to reset Linux DRM virtual connector card{card_num}-{connector}: {err}"
+                );
+            }
         }
         Some(vkms @ (CreatedLinuxVdd::VkmsConfigFs(_) | CreatedLinuxVdd::VkmsModule)) => {
             if is_niri_active() {
@@ -1114,4 +1832,44 @@ pub fn remove_virtual_output(device_name: &str) -> Result<(), VddError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_drm_connector_names_strictly() {
+        assert!(is_allowed_drm_virtual_connector("HDMI-A-1"));
+        assert!(is_allowed_drm_virtual_connector("HDMI-A-2"));
+        assert!(is_allowed_drm_virtual_connector("DP-1"));
+        assert!(is_allowed_drm_virtual_connector("DP-3"));
+        assert!(is_allowed_drm_virtual_connector("DVI-D-1"));
+        assert!(!is_allowed_drm_virtual_connector("eDP-1"));
+        assert!(!is_allowed_drm_virtual_connector("Virtual-1"));
+        assert!(!is_allowed_drm_virtual_connector("DP-1;rm -rf /"));
+        assert!(!is_allowed_drm_virtual_connector("../DP-1"));
+        assert!(!is_allowed_drm_virtual_connector("DP-"));
+    }
+
+    #[test]
+    fn niri_output_requires_both_current_mode_and_logical_to_be_active() {
+        let zombie: NiriOutput = serde_json::from_str(
+            r#"{"name":"Virtual-1","modes":[{"width":1024,"height":768,"refresh_rate":60000}],"current_mode":null,"logical":null}"#,
+        )
+        .unwrap();
+        assert!(!zombie.is_active_wl_output());
+
+        let half: NiriOutput = serde_json::from_str(
+            r#"{"name":"Virtual-1","modes":[{"width":1920,"height":1080,"refresh_rate":60000}],"current_mode":0,"logical":null}"#,
+        )
+        .unwrap();
+        assert!(!half.is_active_wl_output());
+
+        let active: NiriOutput = serde_json::from_str(
+            r#"{"name":"DP-1","modes":[{"width":2560,"height":1440,"refresh_rate":60000}],"current_mode":0,"logical":{"x":1920,"y":0,"width":2560,"height":1440}}"#,
+        )
+        .unwrap();
+        assert!(active.is_active_wl_output());
+    }
 }

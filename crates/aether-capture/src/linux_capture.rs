@@ -61,9 +61,91 @@ struct NiriLogical {
     height: u32,
 }
 
+pub struct DisplayWakeGuard;
+
+impl DisplayWakeGuard {
+    pub fn activate() -> Self {
+        pulse_display_wake();
+        Self
+    }
+}
+
+/// Wakes DPMS-sleeping Linux Wayland/X11 displays (`niri msg action power-on-monitors`,
+/// `hyprctl dispatch dpms on`, `swaymsg 'output * power on'`, or `xset dpms force on`) so remote
+/// connections immediately receive compositor frames without waiting for local physical input.
+pub fn pulse_display_wake() {
+    if std::env::var_os("NIRI_SOCKET").is_some_and(|v| !v.is_empty()) {
+        let _ = Command::new("niri")
+            .args(["msg", "action", "power-on-monitors"])
+            .status();
+        return;
+    }
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty()) {
+        let _ = Command::new("hyprctl")
+            .args(["dispatch", "dpms", "on"])
+            .status();
+        return;
+    }
+    if std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty()) {
+        let _ = Command::new("swaymsg")
+            .args(["output", "*", "power", "on"])
+            .status();
+        return;
+    }
+    if std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+    {
+        let _ = Command::new("xset")
+            .args(["dpms", "force", "on"])
+            .status();
+    }
+}
+
+fn load_active_vdd_names() -> Vec<String> {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("share"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    let path = base.join("aetherdesk").join("linux_active_vdd.txt");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("drm:") {
+            if let Some((_, conn)) = rest.split_once(':') {
+                if !conn.is_empty() {
+                    out.push(conn.to_string());
+                }
+            }
+        } else if let Some(name) = t.strip_prefix("name:") {
+            if !name.is_empty() {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn is_virtual_display_name(name: &str, active_vdds: &[String]) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.starts_with("aethervdd")
+        || l.starts_with("headless-")
+        || l.starts_with("virtual")
+        || active_vdds.iter().any(|v| v.eq_ignore_ascii_case(name))
+}
+
 #[derive(Deserialize)]
 struct NiriOutput {
     name: String,
+    #[serde(default)]
+    model: String,
     #[serde(default)]
     modes: Vec<NiriMode>,
     #[serde(default)]
@@ -82,20 +164,22 @@ fn list_niri_displays() -> Option<Vec<LinuxDisplayInfo>> {
         return None;
     }
     let map: HashMap<String, NiriOutput> = serde_json::from_slice(&out.stdout).ok()?;
-    if map.is_empty() {
-        return None;
-    }
-    let mut entries: Vec<NiriOutput> = map.into_values().collect();
+    let active_vdds = load_active_vdd_names();
+    // Strictly filter to outputs Niri actually enabled and mapped as a Wayland `wl_output`
+    // (`current_mode.is_some() && logical.is_some()`). Never treat unmapped/failed DRM outputs
+    // (such as a dead `vkms` `Virtual-1` on NVIDIA) or `off` monitors as capturable displays!
+    let mut entries: Vec<NiriOutput> = map
+        .into_values()
+        .filter(|o| o.current_mode.is_some() && o.logical.is_some())
+        .collect();
     // Keep physical outputs ahead of virtual outputs (matching `aether-vdd`) so Screen 1 always
     // stays index 0 when creating or deleting virtual Screen 2.
     entries.sort_by(|a, b| {
-        let is_virt = |n: &str| {
-            let l = n.to_ascii_lowercase();
-            l.starts_with("aethervdd") || l.starts_with("headless-") || l.starts_with("virtual")
-        };
-        is_virt(&a.name)
-            .cmp(&is_virt(&b.name))
-            .then_with(|| a.name.cmp(&b.name))
+        let av = is_virtual_display_name(&a.name, &active_vdds)
+            || a.model.trim().eq_ignore_ascii_case("AetherDesk");
+        let bv = is_virtual_display_name(&b.name, &active_vdds)
+            || b.model.trim().eq_ignore_ascii_case("AetherDesk");
+        av.cmp(&bv).then_with(|| a.name.cmp(&b.name))
     });
     let mut res = Vec::with_capacity(entries.len());
     for (idx, item) in entries.into_iter().enumerate() {
@@ -173,17 +257,41 @@ fn list_x11_displays() -> Option<Vec<LinuxDisplayInfo>> {
     }
 }
 
+/// Returns the real count of currently active Wayland/Niri/X11 displays (`0` when all physical
+/// monitors are powered off or disconnected, without fabricating a fake fallback display).
+pub fn active_output_count() -> u8 {
+    if let Some(niri) = list_niri_displays() {
+        return niri.len().min(u8::MAX as usize) as u8;
+    }
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("NIRI_SOCKET").is_some_and(|v| !v.is_empty());
+    if is_wayland {
+        return probe_wayland_outputs()
+            .map(|wl| wl.len().min(u8::MAX as usize) as u8)
+            .unwrap_or(0);
+    }
+    list_x11_displays()
+        .map(|x| x.len().min(u8::MAX as usize) as u8)
+        .unwrap_or(0)
+}
+
 pub fn list_displays() -> Vec<LinuxDisplayInfo> {
     if let Some(niri) = list_niri_displays() {
-        return niri;
+        if !niri.is_empty() {
+            return niri;
+        }
     }
     if let Ok(wl) = probe_wayland_outputs() {
         if !wl.is_empty() {
             return wl;
         }
     }
-    if let Some(x11) = list_x11_displays() {
-        return x11;
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("NIRI_SOCKET").is_some_and(|v| !v.is_empty());
+    if !is_wayland {
+        if let Some(x11) = list_x11_displays() {
+            return x11;
+        }
     }
     vec![LinuxDisplayInfo {
         index: 0,
@@ -831,7 +939,12 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for WlrState 
     }
 }
 
-fn connect_wlr_state() -> anyhow::Result<(Connection, EventQueue<WlrState>, WlrState)> {
+fn connect_wlr_state() -> anyhow::Result<(
+    Connection,
+    EventQueue<WlrState>,
+    wl_registry::WlRegistry,
+    WlrState,
+)> {
     let conn = Connection::connect_to_env().context("connect Wayland display")?;
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();
@@ -858,21 +971,29 @@ fn connect_wlr_state() -> anyhow::Result<(Connection, EventQueue<WlrState>, WlrS
         ext_stopped: false,
         ext_failure_reason: None,
     };
-    let _reg = display.get_registry(&qh, ());
+    let registry = display.get_registry(&qh, ());
     queue.roundtrip(&mut state)?;
     if let Some(ref xdg) = state.xdg_mgr {
         for o in &mut state.outputs {
-            o.xdg_output = Some(xdg.get_xdg_output(&o.output, &qh, o.global_name));
+            if o.xdg_output.is_none() {
+                o.xdg_output = Some(xdg.get_xdg_output(&o.output, &qh, o.global_name));
+            }
         }
     }
     queue.roundtrip(&mut state)?;
-    state.outputs.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok((conn, queue, state))
+    let active_vdds = load_active_vdd_names();
+    state.outputs.sort_by(|a, b| {
+        is_virtual_display_name(&a.name, &active_vdds)
+            .cmp(&is_virtual_display_name(&b.name, &active_vdds))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok((conn, queue, registry, state))
 }
 
 struct ExtImageCopyCapturer {
     conn: Connection,
     queue: EventQueue<WlrState>,
+    _registry: wl_registry::WlRegistry,
     state: WlrState,
     active_index: usize,
     source: Option<ext_image_capture_source_v1::ExtImageCaptureSourceV1>,
@@ -880,8 +1001,12 @@ struct ExtImageCopyCapturer {
     pending_frame: Option<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1>,
     pending_since: Option<Instant>,
     started_at: Instant,
+    opened_at: Instant,
     last_frame_hash: u64,
     last_emit_at: Instant,
+    frames_produced: u64,
+    wake_pulsed: bool,
+    appears_powered_off: bool,
 }
 
 impl Drop for ExtImageCopyCapturer {
@@ -901,7 +1026,7 @@ impl Drop for ExtImageCopyCapturer {
 
 impl ExtImageCopyCapturer {
     fn open(monitor_index: u32, preferred_name: Option<&str>) -> anyhow::Result<Self> {
-        let (conn, queue, state) = connect_wlr_state()?;
+        let (conn, queue, registry, state) = connect_wlr_state()?;
         if state.ext_capture_mgr.is_none() || state.ext_source_mgr.is_none() || state.shm.is_none() {
             anyhow::bail!("compositor does not advertise ext-image-copy-capture-v1");
         }
@@ -914,6 +1039,7 @@ impl ExtImageCopyCapturer {
         let mut cap = Self {
             conn,
             queue,
+            _registry: registry,
             state,
             active_index,
             source: None,
@@ -921,8 +1047,12 @@ impl ExtImageCopyCapturer {
             pending_frame: None,
             pending_since: None,
             started_at: Instant::now(),
+            opened_at: Instant::now(),
             last_frame_hash: 0,
             last_emit_at: Instant::now() - Duration::from_secs(10),
+            frames_produced: 0,
+            wake_pulsed: false,
+            appears_powered_off: false,
         };
         cap.recreate_session()?;
         let info = cap.info();
@@ -1048,13 +1178,10 @@ impl ExtImageCopyCapturer {
             }
         }
         let _ = self.queue.roundtrip(&mut self.state);
+        let active_vdds = load_active_vdd_names();
         self.state.outputs.sort_by(|a, b| {
-            let is_virt = |n: &str| {
-                let l = n.to_ascii_lowercase();
-                l.starts_with("aethervdd") || l.starts_with("headless-") || l.starts_with("virtual")
-            };
-            is_virt(&a.name)
-                .cmp(&is_virt(&b.name))
+            is_virtual_display_name(&a.name, &active_vdds)
+                .cmp(&is_virtual_display_name(&b.name, &active_vdds))
                 .then_with(|| a.name.cmp(&b.name))
         });
         if !self.state.outputs.is_empty() && self.active_index >= self.state.outputs.len() {
@@ -1076,19 +1203,31 @@ impl ExtImageCopyCapturer {
 
     fn switch_name(&mut self, name: &str) -> anyhow::Result<()> {
         self.refresh_outputs();
-        let Some(pos) = self
+        if let Some(pos) = self
             .state
             .outputs
             .iter()
             .position(|o| o.name.eq_ignore_ascii_case(name))
-        else {
-            anyhow::bail!("Wayland output {name} not registered yet");
-        };
-        if pos != self.active_index {
-            self.active_index = pos;
-            self.recreate_session()?;
+        {
+            if pos != self.active_index || self.state.ext_stopped {
+                self.active_index = pos;
+                self.recreate_session()?;
+            }
+            self.frames_produced = 0;
+            self.wake_pulsed = false;
+            self.appears_powered_off = false;
+            self.opened_at = Instant::now();
+            return Ok(());
         }
-        Ok(())
+        // Re-open a fresh Wayland connection + registry in case a hot-plugged output arrived on
+        // a newly bound global not yet visible on the existing connection.
+        if let Ok(fresh) = Self::open(0, Some(name)) {
+            if fresh.info().name.eq_ignore_ascii_case(name) {
+                *self = fresh;
+                return Ok(());
+            }
+        }
+        anyhow::bail!("Wayland output {name} not registered yet");
     }
 
     fn poll_next(&mut self, timeout_ms: u32) -> anyhow::Result<CaptureTick> {
@@ -1148,6 +1287,7 @@ impl ExtImageCopyCapturer {
             }
             self.pending_since = None;
             let _ = self.conn.flush();
+            self.appears_powered_off = true;
             anyhow::bail!("ext-image-copy-capture session stopped");
         }
 
@@ -1162,6 +1302,7 @@ impl ExtImageCopyCapturer {
                 self.state.ext_constraints_dirty = true;
                 let _ = self.queue.roundtrip(&mut self.state);
             } else if reason == Some(ext_image_copy_capture_frame_v1::FailureReason::Stopped) {
+                self.appears_powered_off = true;
                 anyhow::bail!("ext-image-copy-capture frame stopped");
             }
             return Ok(CaptureTick {
@@ -1182,6 +1323,15 @@ impl ExtImageCopyCapturer {
                 }
                 self.pending_since = None;
                 let _ = self.conn.flush();
+            }
+            if self.frames_produced == 0 {
+                let elapsed = self.opened_at.elapsed();
+                if !self.wake_pulsed && elapsed >= Duration::from_millis(1200) {
+                    self.wake_pulsed = true;
+                    pulse_display_wake();
+                } else if self.wake_pulsed && elapsed >= Duration::from_millis(3200) {
+                    self.appears_powered_off = true;
+                }
             }
             return Ok(CaptureTick {
                 frame: None,
@@ -1221,6 +1371,8 @@ impl ExtImageCopyCapturer {
         }
         self.last_frame_hash = quick_hash;
         self.last_emit_at = Instant::now();
+        self.frames_produced = self.frames_produced.saturating_add(1);
+        self.appears_powered_off = false;
         self.state.outputs[self.active_index].pixel_w = even_w;
         self.state.outputs[self.active_index].pixel_h = even_h;
 
@@ -1240,7 +1392,7 @@ impl ExtImageCopyCapturer {
 }
 
 fn probe_wayland_outputs() -> anyhow::Result<Vec<LinuxDisplayInfo>> {
-    let (_conn, _queue, state) = connect_wlr_state()?;
+    let (_conn, _queue, _reg, state) = connect_wlr_state()?;
     Ok(state
         .outputs
         .iter()
@@ -1261,16 +1413,21 @@ fn probe_wayland_outputs() -> anyhow::Result<Vec<LinuxDisplayInfo>> {
 struct WlrCapturer {
     _conn: Connection,
     queue: EventQueue<WlrState>,
+    _registry: wl_registry::WlRegistry,
     state: WlrState,
     active_index: usize,
     started_at: Instant,
+    opened_at: Instant,
     last_frame_hash: u64,
     last_emit_at: Instant,
+    frames_produced: u64,
+    wake_pulsed: bool,
+    appears_powered_off: bool,
 }
 
 impl WlrCapturer {
     fn open(monitor_index: u32, preferred_name: Option<&str>) -> anyhow::Result<Self> {
-        let (conn, queue, state) = connect_wlr_state()?;
+        let (conn, queue, registry, state) = connect_wlr_state()?;
         if state.screencopy_mgr.is_none() || state.shm.is_none() {
             anyhow::bail!("compositor does not advertise zwlr_screencopy_manager_v1");
         }
@@ -1289,11 +1446,16 @@ impl WlrCapturer {
         Ok(Self {
             _conn: conn,
             queue,
+            _registry: registry,
             state,
             active_index,
             started_at: Instant::now(),
+            opened_at: Instant::now(),
             last_frame_hash: 0,
             last_emit_at: Instant::now() - Duration::from_secs(1),
+            frames_produced: 0,
+            wake_pulsed: false,
+            appears_powered_off: false,
         })
     }
 
@@ -1322,13 +1484,10 @@ impl WlrCapturer {
             }
         }
         let _ = self.queue.roundtrip(&mut self.state);
+        let active_vdds = load_active_vdd_names();
         self.state.outputs.sort_by(|a, b| {
-            let is_virt = |n: &str| {
-                let l = n.to_ascii_lowercase();
-                l.starts_with("aethervdd") || l.starts_with("headless-") || l.starts_with("virtual")
-            };
-            is_virt(&a.name)
-                .cmp(&is_virt(&b.name))
+            is_virtual_display_name(&a.name, &active_vdds)
+                .cmp(&is_virtual_display_name(&b.name, &active_vdds))
                 .then_with(|| a.name.cmp(&b.name))
         });
         if !self.state.outputs.is_empty() && self.active_index >= self.state.outputs.len() {
@@ -1347,17 +1506,27 @@ impl WlrCapturer {
 
     fn switch_name(&mut self, name: &str) -> anyhow::Result<()> {
         self.refresh_outputs();
-        let Some(pos) = self
+        if let Some(pos) = self
             .state
             .outputs
             .iter()
             .position(|o| o.name.eq_ignore_ascii_case(name))
-        else {
-            anyhow::bail!("Wayland output {name} not registered yet");
-        };
-        self.active_index = pos;
-        self.last_frame_hash = 0;
-        Ok(())
+        {
+            self.active_index = pos;
+            self.last_frame_hash = 0;
+            self.frames_produced = 0;
+            self.wake_pulsed = false;
+            self.appears_powered_off = false;
+            self.opened_at = Instant::now();
+            return Ok(());
+        }
+        if let Ok(fresh) = Self::open(0, Some(name)) {
+            if fresh.info().name.eq_ignore_ascii_case(name) {
+                *self = fresh;
+                return Ok(());
+            }
+        }
+        anyhow::bail!("Wayland output {name} not registered yet");
     }
 
     fn poll_next(&mut self, timeout_ms: u32) -> anyhow::Result<CaptureTick> {
@@ -1388,6 +1557,15 @@ impl WlrCapturer {
         let _ = self._conn.flush();
 
         if !self.state.frame_ready || self.state.frame_failed {
+            if self.frames_produced == 0 {
+                let elapsed = self.opened_at.elapsed();
+                if !self.wake_pulsed && elapsed >= Duration::from_millis(1200) {
+                    self.wake_pulsed = true;
+                    pulse_display_wake();
+                } else if self.wake_pulsed && elapsed >= Duration::from_millis(3200) {
+                    self.appears_powered_off = true;
+                }
+            }
             return Ok(CaptureTick {
                 frame: None,
                 cursor: None,
@@ -1419,6 +1597,8 @@ impl WlrCapturer {
         }
         self.last_frame_hash = quick_hash;
         self.last_emit_at = Instant::now();
+        self.frames_produced = self.frames_produced.saturating_add(1);
+        self.appears_powered_off = false;
         self.state.outputs[self.active_index].pixel_w = even_w;
         self.state.outputs[self.active_index].pixel_h = even_h;
 
@@ -2404,6 +2584,17 @@ impl LinuxCapturer {
                 }
             };
 
+            // If both native Wayland capture protocols report 0 `wl_output`s (all physical
+            // monitors powered off or disconnected), fail fast rather than blocking 20+ seconds
+            // on an invisible `xdg-desktop-portal` ScreenCast picker dialog!
+            if ext_err.contains("no Wayland wl_output found")
+                || wlr_err.contains("no Wayland wl_output found")
+            {
+                anyhow::bail!(
+                    "no Wayland wl_output found (all monitors powered off or disconnected)"
+                );
+            }
+
             // 2. Universal Wayland xdg-desktop-portal ScreenCast + PipeWire (Niri / GNOME / KDE).
             match PortalPipewireCapturer::open() {
                 Ok(portal) => {
@@ -2577,6 +2768,26 @@ impl LinuxCapturer {
             LinuxCaptureBackend::Portal(_) => {}
         }
         Ok(())
+    }
+
+    pub fn display_appears_powered_off(&self) -> bool {
+        match &self.backend {
+            LinuxCaptureBackend::ExtImageCopy(ext) => ext.appears_powered_off,
+            LinuxCaptureBackend::Wlr(wlr) => wlr.appears_powered_off,
+            LinuxCaptureBackend::Portal(_) | LinuxCaptureBackend::X11(_) => false,
+        }
+    }
+
+    pub fn clear_display_powered_off_flag(&mut self) {
+        match &mut self.backend {
+            LinuxCaptureBackend::ExtImageCopy(ext) => {
+                ext.appears_powered_off = false;
+            }
+            LinuxCaptureBackend::Wlr(wlr) => {
+                wlr.appears_powered_off = false;
+            }
+            LinuxCaptureBackend::Portal(_) | LinuxCaptureBackend::X11(_) => {}
+        }
     }
 
     pub fn poll_next(&mut self, timeout_ms: u32) -> anyhow::Result<CaptureTick> {

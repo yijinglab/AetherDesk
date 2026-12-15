@@ -2,6 +2,7 @@
 
 pub mod display;
 pub mod dpi;
+pub mod edid;
 pub mod gpu;
 pub mod host;
 pub mod installer;
@@ -1645,6 +1646,12 @@ impl VddController {
             return false;
         }
         let stale_owner = host::has_stale_owner_marker();
+        #[cfg(target_os = "linux")]
+        if stale_owner {
+            let cleaned = niri::cleanup_stale_drm_forced_connectors();
+            host::clear_owner_marker();
+            return cleaned;
+        }
         let managed_awake = host::is_managed_by_aether()
             && !host::owner_marker_present()
             && pnp::query_vdd_device_state() == VddDeviceState::InstalledEnabled;

@@ -14,17 +14,19 @@ mod linux_capture;
 
 #[cfg(target_os = "windows")]
 pub use win_dxgi::{pulse_display_wake, DisplayWakeGuard, GpuDesktopTexture};
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+pub use linux_capture::{pulse_display_wake, DisplayWakeGuard};
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub struct DisplayWakeGuard;
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 impl DisplayWakeGuard {
     pub fn activate() -> Self {
         Self
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn pulse_display_wake() {}
 
 #[cfg(target_os = "macos")]
@@ -222,7 +224,7 @@ impl DesktopCapturer {
         }
     }
 
-    /// Returns the actual number of DXGI display outputs (`0` on a headless host with no monitor).
+    /// Returns the actual number of active display outputs (`0` on a headless host with no monitor).
     pub fn physical_monitor_count() -> u8 {
         #[cfg(target_os = "windows")]
         {
@@ -234,7 +236,7 @@ impl DesktopCapturer {
         }
         #[cfg(target_os = "linux")]
         {
-            linux_capture::monitor_count()
+            linux_capture::active_output_count()
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
@@ -390,11 +392,11 @@ impl DesktopCapturer {
     /// BitBlt returned no live non-black pixels). Callers can use this to dynamically attach a
     /// dormant virtual display for the remainder of the session.
     pub fn display_appears_powered_off(&self) -> bool {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             self.inner.display_appears_powered_off()
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             false
         }
@@ -403,7 +405,7 @@ impl DesktopCapturer {
     /// Clears the one-shot monitor-off flag after the caller has handled (or logged unavailability
     /// for) virtual display takeover.
     pub fn clear_display_powered_off_flag(&mut self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             self.inner.clear_display_powered_off_flag();
         }

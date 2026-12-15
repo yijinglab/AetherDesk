@@ -2255,6 +2255,10 @@ pub async fn serve_authenticated_peer(
                         } else {
                             "告警: 被控端显示器已关闭/无信号且未安装虚拟屏驱动，请在被控端「设置 → 虚拟显示器驱动」一键安全安装后重试".to_string()
                         }
+                    } else if cfg!(target_os = "linux") {
+                        format!(
+                            "告警: Linux 被控端显示器已关闭/无信号，自动虚拟屏接管失败（{err}）"
+                        )
                     } else {
                         format!("告警: 无显示器虚拟屏启动失败（{err}）")
                     };
@@ -2280,7 +2284,12 @@ pub async fn serve_authenticated_peer(
                     break;
                 }
                 Err(err) => {
-                    if attempt == 24 {
+                    if attempt == 24
+                        || (cfg!(target_os = "linux")
+                            && attempt >= 4
+                            && DesktopCapturer::physical_monitor_count() == 0
+                            && session_display.is_none())
+                    {
                         tracing::error!(
                             "failed to open monitor capture after retries: {err:#}"
                         );
@@ -2288,6 +2297,10 @@ pub async fn serve_authenticated_peer(
                             && DesktopCapturer::physical_monitor_count() == 0
                         {
                             "告警: 被控端当前无可用显示输出（显示器可能已关闭），请在被控端「设置 → 虚拟显示器驱动」一键安全安装后重试".to_string()
+                        } else if cfg!(target_os = "linux")
+                            && DesktopCapturer::physical_monitor_count() == 0
+                        {
+                            "告警: 被控端当前无可用显示输出（物理屏已关闭），请亮屏后在被控端「设置 → 后台服务」点击「一键配置」以启用关屏免密硬件虚拟屏".to_string()
                         } else {
                             format!("告警: 被控端屏幕采集启动失败（{err}）")
                         };
@@ -2807,15 +2820,25 @@ pub async fn serve_authenticated_peer(
                     tick
                 }
                 Err(err) => {
-                    consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
-                    tracing::warn!(
-                        "DXGI poll_next error ({consecutive_poll_errors}/25): {err:#}"
-                    );
-                    if consecutive_poll_errors >= 25 {
-                        break;
+                    if capturer.display_appears_powered_off() && !auto_vdd_fallback_attempted {
+                        tracing::warn!(
+                            "capture stream stopped ({err:#}); falling through to monitor-off virtual display takeover"
+                        );
+                        aether_capture::CaptureTick {
+                            frame: None,
+                            cursor: None,
+                        }
+                    } else {
+                        consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
+                        tracing::warn!(
+                            "capture poll_next error ({consecutive_poll_errors}/25): {err:#}"
+                        );
+                        if consecutive_poll_errors >= 25 {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                        continue;
                     }
-                    std::thread::sleep(Duration::from_millis(25));
-                    continue;
                 }
             };
             if tick.frame.is_none() && tick.cursor.is_some() {

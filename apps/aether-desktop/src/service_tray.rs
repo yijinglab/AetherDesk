@@ -2846,18 +2846,22 @@ mod win_impl {
         {
             let (input_ok, input_label) = aether_input::check_linux_input_readiness();
             let unit_ok = systemd_user_unit_path().is_some_and(|p| p.exists());
-            let badge = if unit_ok && input_ok {
-                format!("{input_label} · 自启")
+            let vdd_ok = aether_vdd::niri::is_drm_vdd_helper_installed();
+            let ready = unit_ok && input_ok && vdd_ok;
+            let badge = if ready {
+                format!("{input_label} · 关屏虚拟屏 · 自启")
+            } else if unit_ok && input_ok {
+                format!("{input_label} · 需配虚拟屏")
             } else {
                 input_label
             };
-            let desc = "配置 /dev/uinput 权限规则与 systemd 用户服务后，可在 Ubuntu 及 Arch Linux (Wayland + Niri) 下实现免弹窗无人值守远控。".to_string();
-            let action = if unit_ok && input_ok {
+            let desc = "配置 /dev/uinput 权限、主显卡空闲接口关屏免密虚拟屏助手及 systemd 用户服务后，可在 Ubuntu 及 Arch Linux (Wayland + Niri) 下实现关屏直连、免弹窗新建虚拟屏与无人值守远控。".to_string();
+            let action = if ready {
                 "卸载 systemd 用户服务".to_string()
             } else {
-                "一键配置 uinput 权限与后台服务".to_string()
+                "一键配置权限、关屏虚拟屏与后台服务".to_string()
             };
-            return (unit_ok && input_ok, badge, desc, action);
+            return (ready, badge, desc, action);
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
@@ -2948,27 +2952,31 @@ mod win_impl {
                     .args(["--user", "enable", "aetherdesk.service"])
                     .status();
             }
-            if std::fs::OpenOptions::new()
+            let needs_uinput = std::fs::OpenOptions::new()
                 .write(true)
                 .open("/dev/uinput")
-                .is_err()
-            {
+                .is_err();
+            let needs_vdd = !aether_vdd::niri::is_drm_vdd_helper_installed();
+            if needs_uinput || needs_vdd {
                 let user = std::env::var("USER").unwrap_or_default();
-                let script = concat!(
-                    "printf 'KERNEL==\"uinput\", SUBSYSTEM==\"misc\", MODE=\"0660\", GROUP=\"input\", OPTIONS+=\"static_node=uinput\"\\n' > /etc/udev/rules.d/99-aetherdesk-uinput.rules",
-                    " && groupadd -f input",
-                    " && ([ -z \"$1\" ] || usermod -aG input \"$1\")",
-                    " && (modprobe uinput || true)",
-                    " && udevadm control --reload-rules",
-                    " && udevadm trigger /dev/uinput || true",
-                    " && ([ -e /dev/uinput ] && chgrp input /dev/uinput && chmod 0660 /dev/uinput || true)"
+                let uinput_script = concat!(
+                    "set -e\n",
+                    "printf 'KERNEL==\"uinput\", SUBSYSTEM==\"misc\", MODE=\"0660\", GROUP=\"input\", OPTIONS+=\"static_node=uinput\"\\n' > /etc/udev/rules.d/99-aetherdesk-uinput.rules\n",
+                    "groupadd -f input\n",
+                    "[ -z \"$1\" ] || usermod -aG input \"$1\"\n",
+                    "modprobe uinput || true\n",
+                    "udevadm control --reload-rules\n",
+                    "udevadm trigger /dev/uinput || true\n",
+                    "if [ -e /dev/uinput ]; then chgrp input /dev/uinput && chmod 0660 /dev/uinput || true; fi\n"
                 );
+                let vdd_script = aether_vdd::niri::drm_vdd_helper_install_shell_snippet();
+                let script = format!("{uinput_script}{vdd_script}");
                 let st = Command::new("pkexec")
-                    .args(["sh", "-c", script, "_", &user])
+                    .args(["sh", "-c", &script, "_", &user])
                     .status();
                 if !st.is_ok_and(|s| s.success()) {
                     anyhow::bail!(
-                        "未能通过 pkexec 写入 /etc/udev/rules.d/99-aetherdesk-uinput.rules（请手动执行 sudo install-linux.sh）"
+                        "未能通过 pkexec 完成 Linux 权限与关屏虚拟屏配置（请手动执行 sudo install-linux.sh）"
                     );
                 }
             }
@@ -3023,7 +3031,8 @@ mod win_impl {
         {
             let (input_ok, _) = aether_input::check_linux_input_readiness();
             let unit_ok = systemd_user_unit_path().is_some_and(|p| p.exists());
-            input_ok && unit_ok
+            let vdd_ok = aether_vdd::niri::is_drm_vdd_helper_installed();
+            input_ok && unit_ok && vdd_ok
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {

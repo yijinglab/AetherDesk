@@ -36,6 +36,58 @@ if [[ -e /dev/uinput ]]; then
     sudo chmod 0660 /dev/uinput || true
 fi
 
+echo "==> Installing passwordless Linux DRM hardware virtual display helper (monitor-off & +VDD support)..."
+sudo install -d -m 0755 /usr/local/lib/aetherdesk
+sudo tee /usr/local/lib/aetherdesk/drm-vdd-helper >/dev/null <<'AETHER_HELPER_EOF'
+#!/bin/sh
+set -eu
+ACTION="${1:-}"
+CARD="${2:-}"
+CONN="${3:-}"
+EDID="${4:-}"
+case "$CARD" in ''|*[!0-9]*) exit 2 ;; esac
+case "$CONN" in *[!A-Za-z0-9-]*) exit 2 ;; esac
+case "$CONN" in HDMI-A-[0-9]*|DP-[0-9]*|DVI-D-[0-9]*|DVI-I-[0-9]*|VGA-[0-9]*) ;; *) exit 2 ;; esac
+if [ -n "$EDID" ]; then
+  case "$EDID" in /tmp/aetherdesk-edid-*.bin) ;; *) exit 2 ;; esac
+  case "$EDID" in *..*|*[!A-Za-z0-9_./-]*) exit 2 ;; esac
+fi
+STATUS="/sys/class/drm/card${CARD}-${CONN}/status"
+[ -e "$STATUS" ] || exit 3
+if ! mountpoint -q /sys/kernel/debug 2>/dev/null; then
+  mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+fi
+EDID_NODE="/sys/kernel/debug/dri/${CARD}/${CONN}/edid_override"
+TRIG_NODE="/sys/kernel/debug/dri/${CARD}/${CONN}/trigger_hotplug"
+if [ "$ACTION" = "enable" ]; then
+  if [ -n "$EDID" ] && [ -f "$EDID" ] && [ -e "$EDID_NODE" ]; then
+    dd if="$EDID" of="$EDID_NODE" bs=256 count=1 status=none 2>/dev/null || cat "$EDID" > "$EDID_NODE" 2>/dev/null || true
+  fi
+  printf 'on\n' > "$STATUS"
+  [ -e "$TRIG_NODE" ] && printf '1\n' > "$TRIG_NODE" 2>/dev/null || true
+elif [ "$ACTION" = "disable" ]; then
+  [ -e "$EDID_NODE" ] && printf 'reset' > "$EDID_NODE" 2>/dev/null || true
+  printf 'detect\n' > "$STATUS"
+  [ -e "$TRIG_NODE" ] && printf '1\n' > "$TRIG_NODE" 2>/dev/null || true
+else
+  exit 2
+fi
+AETHER_HELPER_EOF
+sudo chmod 0755 /usr/local/lib/aetherdesk/drm-vdd-helper
+sudo chown root:root /usr/local/lib/aetherdesk/drm-vdd-helper
+{
+    echo '%input ALL=(root) NOPASSWD: /usr/local/lib/aetherdesk/drm-vdd-helper'
+    if [[ -n "$TARGET_USER" && "$TARGET_USER" != "root" && "$TARGET_USER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        echo "${TARGET_USER} ALL=(root) NOPASSWD: /usr/local/lib/aetherdesk/drm-vdd-helper"
+    fi
+} | sudo tee /etc/sudoers.d/aetherdesk-vdd.tmp >/dev/null
+sudo chmod 0440 /etc/sudoers.d/aetherdesk-vdd.tmp
+sudo chown root:root /etc/sudoers.d/aetherdesk-vdd.tmp
+if command -v visudo >/dev/null 2>&1; then
+    sudo visudo -cf /etc/sudoers.d/aetherdesk-vdd.tmp >/dev/null
+fi
+sudo mv -f /etc/sudoers.d/aetherdesk-vdd.tmp /etc/sudoers.d/aetherdesk-vdd
+
 echo ""
 echo "AetherDesk installed successfully!"
 echo "Recommended runtime packages for hardware HEVC/H.264 (VAAPI/NVDEC) & PipeWire audio/portal:"
