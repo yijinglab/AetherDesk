@@ -819,6 +819,32 @@ fn open_read_locked(path: &Path) -> std::io::Result<fs::File> {
     fs::File::open(path)
 }
 
+/// Returns `true` ONLY when the current process actually holds OS-level root/Administrator
+/// privileges capable of replacing binaries inside protected system directories (e.g. `/usr/bin`,
+/// `/Applications`, `Program Files`).
+///
+/// Unlike `aether_input::is_process_elevated()` (which returns `true` on Linux so the UI hides
+/// Windows-only UAC elevation prompts), this checks `geteuid() == 0` on Linux/macOS so non-root
+/// desktop users hitting `EACCES` in `/usr/bin` cleanly enter the `sudo` / `pkexec` prompt flow.
+fn is_process_privileged_for_update() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        is_process_elevated()
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+fn should_fallback_to_privileged_swap(err_kind: std::io::ErrorKind, privileged: bool) -> bool {
+    err_kind == std::io::ErrorKind::PermissionDenied && !privileged
+}
+
 #[cfg(target_os = "windows")]
 fn write_exclusive_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -1367,7 +1393,10 @@ pub async fn download_and_apply_update(
             return Ok(UpdateApplyOutcome::Completed);
         }
         Some(Err(err))
-            if err.kind() != std::io::ErrorKind::PermissionDenied || is_process_elevated() =>
+            if !should_fallback_to_privileged_swap(
+                err.kind(),
+                is_process_privileged_for_update(),
+            ) =>
         {
             return Err(err).context("failed to stage downloaded executable");
         }
@@ -1595,6 +1624,7 @@ pub fn install_staged_binary_only(
         .and_then(|n| n.to_str())
         .unwrap_or(GITHUB_RELEASE_ASSET_NAME);
 
+    #[cfg(target_os = "windows")]
     if is_process_elevated() && crate::service_tray::is_service_installed() {
         crate::service_tray::stop_service_if_running();
     }
@@ -1699,6 +1729,7 @@ pub fn apply_staged_binary_and_relaunch(
     crate::service_tray::shutdown_system_tray();
 
     let mut cmd = Command::new(&current_exe);
+    #[cfg(target_os = "windows")]
     if is_process_elevated() {
         cmd.arg("--no-auto-elevate");
     }
@@ -1755,5 +1786,28 @@ mod tests {
         assert!(notes.contains("Ed25519 签名已验证"));
         assert!(notes.contains("差分更新"));
         assert!(notes.contains("修复若干问题"));
+    }
+
+    #[test]
+    fn test_privileged_swap_fallback_on_permission_denied_for_non_root() {
+        assert!(should_fallback_to_privileged_swap(
+            std::io::ErrorKind::PermissionDenied,
+            false
+        ));
+        assert!(!should_fallback_to_privileged_swap(
+            std::io::ErrorKind::PermissionDenied,
+            true
+        ));
+        assert!(!should_fallback_to_privileged_swap(
+            std::io::ErrorKind::NotFound,
+            false
+        ));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(
+                is_process_privileged_for_update(),
+                unsafe { libc::geteuid() == 0 }
+            );
+        }
     }
 }
