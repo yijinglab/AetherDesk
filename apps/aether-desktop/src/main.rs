@@ -1649,7 +1649,7 @@ fn setup_tray_and_m2_callbacks(
     let min_flag = minimize_to_tray.clone();
     let ui_close = ui.as_weak();
     ui.window().on_close_requested(move || {
-        if min_flag.load(Ordering::Relaxed) {
+        if min_flag.load(Ordering::Relaxed) && service_tray::is_system_tray_available() {
             slint::CloseRequestResponse::HideWindow
         } else if let Some(w) = ui_close.upgrade() {
             if !w.get_active_sharing_banner().is_empty() {
@@ -1663,6 +1663,19 @@ fn setup_tray_and_m2_callbacks(
             let _ = slint::quit_event_loop();
             slint::CloseRequestResponse::HideWindow
         }
+    });
+
+    let ui_quit_btn = ui.as_weak();
+    ui.on_request_quit_app(move || {
+        if let Some(w) = ui_quit_btn.upgrade() {
+            if !w.get_active_sharing_banner().is_empty() {
+                w.set_pending_quit_after_disconnect(true);
+                w.set_confirm_disconnect_open(true);
+                return;
+            }
+            let _ = w.hide();
+        }
+        let _ = slint::quit_event_loop();
     });
 
     let ui_auto = ui.as_weak();

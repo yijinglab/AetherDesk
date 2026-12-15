@@ -310,6 +310,10 @@ mod win_impl {
         }
     }
 
+    pub fn is_system_tray_available() -> bool {
+        true
+    }
+
     /// Displays a native Windows desktop confirmation modal via `WTSSendMessageW` in the active
     /// console session when `AetherDeskSvc` receives a connection while the GUI Launcher is closed.
     /// Returns `Some(true)` on Yes (`IDYES = 6`), `Some(false)` on No (`IDNO = 7`), or `None` on timeout/error.
@@ -1937,9 +1941,623 @@ mod win_impl {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
 
     static LISTENER_STOP: AtomicBool = AtomicBool::new(false);
+    static TRAY_AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/aetherdesk-256.png");
+
+    #[cfg(target_os = "linux")]
+    mod linux_tray {
+        use super::{LISTENER_STOP, TRAY_AVAILABLE, TRAY_ICON_PNG};
+        use std::collections::HashMap;
+        use std::io::Cursor;
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use zbus::zvariant::{Array, Dict, OwnedObjectPath, OwnedValue, Str, StructureBuilder, Value};
+
+        fn decode_tray_icon_pixmaps() -> Vec<(i32, i32, Vec<u8>)> {
+            let mut decoder = png::Decoder::new(Cursor::new(TRAY_ICON_PNG));
+            decoder.set_transformations(
+                png::Transformations::EXPAND | png::Transformations::STRIP_16,
+            );
+            let Ok(mut reader) = decoder.read_info() else {
+                return Vec::new();
+            };
+            let (width, height) = reader.info().size();
+            let Some(buf_size) = reader.output_buffer_size() else {
+                return Vec::new();
+            };
+            let mut raw = vec![0u8; buf_size];
+            let Ok(info) = reader.next_frame(&mut raw) else {
+                return Vec::new();
+            };
+            let slice = &raw[..info.buffer_size()];
+            let pixels = (width as usize).saturating_mul(height as usize);
+            let rgba: Vec<u8> = match info.color_type {
+                png::ColorType::Rgba if slice.len() >= pixels * 4 => slice[..pixels * 4].to_vec(),
+                png::ColorType::Rgb if slice.len() >= pixels * 3 => {
+                    let mut out = Vec::with_capacity(pixels * 4);
+                    for px in slice[..pixels * 3].chunks_exact(3) {
+                        out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                    }
+                    out
+                }
+                _ => return Vec::new(),
+            };
+            let mut out = Vec::new();
+            for &size in &[32usize, 64usize] {
+                let argb = super::super::downsample_rgba_to_argb_be(
+                    &rgba,
+                    width as usize,
+                    height as usize,
+                    size,
+                );
+                if !argb.is_empty() {
+                    out.push((size as i32, size as i32, argb));
+                }
+            }
+            out
+        }
+
+        struct AetherSni {
+            icon_pixmaps: Vec<(i32, i32, Vec<u8>)>,
+            on_show: Arc<dyn Fn() + Send + Sync>,
+        }
+
+        #[zbus::interface(name = "org.kde.StatusNotifierItem")]
+        impl AetherSni {
+            #[zbus(property)]
+            fn category(&self) -> String {
+                "ApplicationStatus".to_string()
+            }
+
+            #[zbus(property)]
+            fn id(&self) -> String {
+                "aetherdesk".to_string()
+            }
+
+            #[zbus(property)]
+            fn title(&self) -> String {
+                "AetherDesk".to_string()
+            }
+
+            #[zbus(property)]
+            fn status(&self) -> String {
+                "Active".to_string()
+            }
+
+            #[zbus(property)]
+            fn window_id(&self) -> u32 {
+                0
+            }
+
+            #[zbus(property)]
+            fn icon_name(&self) -> String {
+                String::new()
+            }
+
+            #[zbus(property)]
+            fn icon_theme_path(&self) -> String {
+                String::new()
+            }
+
+            #[zbus(property)]
+            fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+                self.icon_pixmaps.clone()
+            }
+
+            #[zbus(property)]
+            fn overlay_icon_name(&self) -> String {
+                String::new()
+            }
+
+            #[zbus(property)]
+            fn overlay_icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+                Vec::new()
+            }
+
+            #[zbus(property)]
+            fn attention_icon_name(&self) -> String {
+                String::new()
+            }
+
+            #[zbus(property)]
+            fn attention_icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+                Vec::new()
+            }
+
+            #[zbus(property)]
+            fn attention_movie_name(&self) -> String {
+                String::new()
+            }
+
+            #[zbus(property)]
+            fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
+                (
+                    String::new(),
+                    Vec::new(),
+                    "AetherDesk".to_string(),
+                    format!("AetherDesk v{} - 远程桌面", env!("CARGO_PKG_VERSION")),
+                )
+            }
+
+            #[zbus(property)]
+            fn item_is_menu(&self) -> bool {
+                false
+            }
+
+            #[zbus(property)]
+            fn menu(&self) -> OwnedObjectPath {
+                OwnedObjectPath::try_from("/MenuBar").expect("static dbusmenu object path")
+            }
+
+            fn activate(&self, _x: i32, _y: i32) {
+                (self.on_show)();
+            }
+
+            fn secondary_activate(&self, _x: i32, _y: i32) {
+                (self.on_show)();
+            }
+
+            fn context_menu(&self, _x: i32, _y: i32) {}
+
+            fn scroll(&self, _delta: i32, _orientation: &str) {}
+        }
+
+        struct AetherDbusMenu {
+            on_show: Arc<dyn Fn() + Send + Sync>,
+            on_quit: Arc<dyn Fn() + Send + Sync>,
+        }
+
+        impl AetherDbusMenu {
+            fn item_props(id: i32) -> HashMap<String, OwnedValue> {
+                let mut m = HashMap::new();
+                match id {
+                    0 => {
+                        m.insert(
+                            "children-display".to_string(),
+                            OwnedValue::from(Str::from("submenu")),
+                        );
+                    }
+                    1 => {
+                        m.insert(
+                            "label".to_string(),
+                            OwnedValue::from(Str::from("打开 AetherDesk")),
+                        );
+                        m.insert("enabled".to_string(), OwnedValue::from(true));
+                        m.insert("visible".to_string(), OwnedValue::from(true));
+                    }
+                    2 => {
+                        m.insert(
+                            "type".to_string(),
+                            OwnedValue::from(Str::from("separator")),
+                        );
+                        m.insert("visible".to_string(), OwnedValue::from(true));
+                    }
+                    3 => {
+                        m.insert(
+                            "label".to_string(),
+                            OwnedValue::from(Str::from("退出 AetherDesk（断开连接）")),
+                        );
+                        m.insert("enabled".to_string(), OwnedValue::from(true));
+                        m.insert("visible".to_string(), OwnedValue::from(true));
+                    }
+                    _ => {}
+                }
+                m
+            }
+
+            fn pack_node(
+                id: i32,
+                props: HashMap<String, OwnedValue>,
+                children: Vec<OwnedValue>,
+            ) -> OwnedValue {
+                let st = StructureBuilder::new()
+                    .append_field(Value::I32(id))
+                    .append_field(Value::Dict(Dict::from(props)))
+                    .append_field(Value::Array(Array::from(children)))
+                    .build();
+                OwnedValue::try_from(st).expect("valid dbusmenu layout node")
+            }
+
+            fn handle_event(&self, id: i32, event_id: &str) {
+                if event_id == "clicked" {
+                    match id {
+                        1 => (self.on_show)(),
+                        3 => (self.on_quit)(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        #[zbus::interface(name = "com.canonical.dbusmenu")]
+        impl AetherDbusMenu {
+            #[zbus(property)]
+            fn version(&self) -> u32 {
+                3
+            }
+
+            #[zbus(property)]
+            fn text_direction(&self) -> String {
+                "ltr".to_string()
+            }
+
+            #[zbus(property)]
+            fn status(&self) -> String {
+                "normal".to_string()
+            }
+
+            #[zbus(property)]
+            fn icon_theme_path(&self) -> Vec<String> {
+                Vec::new()
+            }
+
+            fn get_layout(
+                &self,
+                parent_id: i32,
+                recursion_depth: i32,
+                _property_names: Vec<String>,
+            ) -> (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) {
+                let children = if parent_id == 0 && recursion_depth != 0 {
+                    vec![
+                        Self::pack_node(1, Self::item_props(1), Vec::new()),
+                        Self::pack_node(2, Self::item_props(2), Vec::new()),
+                        Self::pack_node(3, Self::item_props(3), Vec::new()),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                (1u32, (parent_id, Self::item_props(parent_id), children))
+            }
+
+            fn get_group_properties(
+                &self,
+                ids: Vec<i32>,
+                _property_names: Vec<String>,
+            ) -> Vec<(i32, HashMap<String, OwnedValue>)> {
+                ids.into_iter()
+                    .map(|id| (id, Self::item_props(id)))
+                    .collect()
+            }
+
+            fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedValue> {
+                Self::item_props(id)
+                    .remove(&name)
+                    .ok_or_else(|| zbus::fdo::Error::InvalidArgs(format!("unknown property {name}")))
+            }
+
+            fn about_to_show(&self, _id: i32) -> bool {
+                false
+            }
+
+            fn about_to_show_group(&self, _ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
+                (Vec::new(), Vec::new())
+            }
+
+            fn event(&self, id: i32, event_id: String, _data: OwnedValue, _timestamp: u32) {
+                self.handle_event(id, &event_id);
+            }
+
+            fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> Vec<i32> {
+                for (id, event_id, _, _) in events {
+                    self.handle_event(id, &event_id);
+                }
+                Vec::new()
+            }
+        }
+
+        async fn query_watcher_owner(conn: &zbus::Connection) -> Option<(String, &'static str)> {
+            let dbus = zbus::Proxy::new(
+                conn,
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+            )
+            .await
+            .ok()?;
+            for dest in [
+                "org.kde.StatusNotifierWatcher",
+                "org.freedesktop.StatusNotifierWatcher",
+            ] {
+                if let Ok(owner) = dbus.call::<_, _, String>("GetNameOwner", &(dest,)).await {
+                    if !owner.is_empty() {
+                        return Some((owner, dest));
+                    }
+                }
+            }
+            None
+        }
+
+        async fn register_with_watcher(
+            conn: &zbus::Connection,
+            dest: &str,
+            bus_name: &str,
+        ) -> bool {
+            let Ok(proxy) = zbus::Proxy::new(conn, dest, "/StatusNotifierWatcher", dest).await
+            else {
+                return false;
+            };
+            proxy
+                .call::<_, _, ()>("RegisterStatusNotifierItem", &(bus_name,))
+                .await
+                .is_ok()
+        }
+
+        pub fn spawn(
+            on_show: Arc<dyn Fn() + Send + Sync>,
+            on_quit: Arc<dyn Fn() + Send + Sync>,
+        ) {
+            std::thread::Builder::new()
+                .name("aether-linux-tray".into())
+                .spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        return;
+                    };
+                    rt.block_on(async move {
+                        let bus_name =
+                            format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
+                        let sni = AetherSni {
+                            icon_pixmaps: decode_tray_icon_pixmaps(),
+                            on_show: on_show.clone(),
+                        };
+                        let menu = AetherDbusMenu { on_show, on_quit };
+                        let Ok(builder) = zbus::connection::Builder::session() else {
+                            tracing::debug!("Linux tray: D-Bus session bus unavailable");
+                            return;
+                        };
+                        let Ok(builder) = builder.name(bus_name.as_str()) else {
+                            return;
+                        };
+                        let Ok(builder) = builder.serve_at("/StatusNotifierItem", sni) else {
+                            return;
+                        };
+                        let Ok(builder) = builder.serve_at("/MenuBar", menu) else {
+                            return;
+                        };
+                        let Ok(conn) = builder.build().await else {
+                            tracing::debug!("Linux tray: failed to connect to session D-Bus");
+                            return;
+                        };
+
+                        let mut last_watcher_owner: Option<String> = None;
+                        let mut ticks: u32 = 0;
+                        while !LISTENER_STOP.load(Ordering::Acquire) {
+                            if ticks % 15 == 0 {
+                                match query_watcher_owner(&conn).await {
+                                    Some((owner, dest)) => {
+                                        if last_watcher_owner.as_deref() != Some(owner.as_str()) {
+                                            if register_with_watcher(&conn, dest, &bus_name).await {
+                                                tracing::info!(
+                                                    "Linux system tray registered via {dest} ({bus_name})"
+                                                );
+                                                last_watcher_owner = Some(owner);
+                                                TRAY_AVAILABLE.store(true, Ordering::Release);
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        last_watcher_owner = None;
+                                        TRAY_AVAILABLE.store(false, Ordering::Release);
+                                    }
+                                }
+                            }
+                            ticks = ticks.wrapping_add(1);
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                        TRAY_AVAILABLE.store(false, Ordering::Release);
+                    });
+                })
+                .ok();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(unexpected_cfgs)]
+    mod macos_tray {
+        use super::{TRAY_AVAILABLE, TRAY_ICON_PNG};
+        use objc::declare::ClassDecl;
+        use objc::runtime::{Class, Object, Sel, BOOL, NO, YES};
+        use objc::{class, msg_send, sel, sel_impl};
+        use std::ffi::{c_void, CString};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex, OnceLock};
+
+        #[link(name = "AppKit", kind = "framework")]
+        extern "C" {}
+        #[link(name = "Foundation", kind = "framework")]
+        extern "C" {}
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug)]
+        struct CGSize {
+            width: f64,
+            height: f64,
+        }
+
+        unsafe impl objc::Encode for CGSize {
+            fn encode() -> objc::Encoding {
+                unsafe { objc::Encoding::from_str("{CGSize=dd}") }
+            }
+        }
+
+        static MAC_SHOW_CB: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+        static MAC_QUIT_CB: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+        static MAC_STATUS_ITEM: AtomicUsize = AtomicUsize::new(0);
+        static MAC_TRAY_TARGET: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe fn nsstring(s: &str) -> *mut Object {
+            let c = CString::new(s).unwrap_or_else(|_| CString::new("").unwrap());
+            msg_send![class!(NSString), stringWithUTF8String: c.as_ptr()]
+        }
+
+        extern "C" fn handle_show_window(_this: &Object, _cmd: Sel, _sender: *mut Object) {
+            bring_to_front();
+            let cb = MAC_SHOW_CB.lock().ok().and_then(|g| g.clone());
+            if let Some(f) = cb {
+                f();
+            }
+        }
+
+        extern "C" fn handle_quit_app(_this: &Object, _cmd: Sel, _sender: *mut Object) {
+            let cb = MAC_QUIT_CB.lock().ok().and_then(|g| g.clone());
+            if let Some(f) = cb {
+                f();
+            }
+        }
+
+        fn tray_target_class() -> &'static Class {
+            static CLS: OnceLock<&'static Class> = OnceLock::new();
+            CLS.get_or_init(|| {
+                if let Some(existing) = Class::get("AetherDeskMacTrayTarget") {
+                    return existing;
+                }
+                let mut decl = ClassDecl::new("AetherDeskMacTrayTarget", class!(NSObject))
+                    .expect("register AetherDeskMacTrayTarget");
+                unsafe {
+                    decl.add_method(
+                        sel!(aetherShowWindow:),
+                        handle_show_window as extern "C" fn(&Object, Sel, *mut Object),
+                    );
+                    decl.add_method(
+                        sel!(aetherQuitApp:),
+                        handle_quit_app as extern "C" fn(&Object, Sel, *mut Object),
+                    );
+                }
+                decl.register()
+            })
+        }
+
+        pub fn init(
+            on_show: Arc<dyn Fn() + Send + Sync>,
+            on_quit: Arc<dyn Fn() + Send + Sync>,
+        ) {
+            if let Ok(mut g) = MAC_SHOW_CB.lock() {
+                *g = Some(on_show);
+            }
+            if let Ok(mut g) = MAC_QUIT_CB.lock() {
+                *g = Some(on_quit);
+            }
+            if MAC_STATUS_ITEM.load(Ordering::Acquire) != 0 {
+                TRAY_AVAILABLE.store(true, Ordering::Release);
+                return;
+            }
+            unsafe {
+                let pool: *mut Object = msg_send![class!(NSAutoreleasePool), new];
+                let _: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+
+                let status_bar: *mut Object = msg_send![class!(NSStatusBar), systemStatusBar];
+                if status_bar.is_null() {
+                    let _: () = msg_send![pool, drain];
+                    return;
+                }
+                let item: *mut Object = msg_send![status_bar, statusItemWithLength: -1.0f64];
+                if item.is_null() {
+                    let _: () = msg_send![pool, drain];
+                    return;
+                }
+                let _: *mut Object = msg_send![item, retain];
+                MAC_STATUS_ITEM.store(item as usize, Ordering::Release);
+
+                let button: *mut Object = msg_send![item, button];
+                if !button.is_null() {
+                    let data: *mut Object = msg_send![
+                        class!(NSData),
+                        dataWithBytes: TRAY_ICON_PNG.as_ptr() as *const c_void
+                        length: TRAY_ICON_PNG.len()
+                    ];
+                    let img_alloc: *mut Object = msg_send![class!(NSImage), alloc];
+                    let img: *mut Object = msg_send![img_alloc, initWithData: data];
+                    if !img.is_null() {
+                        let _: () = msg_send![img, setSize: CGSize { width: 18.0, height: 18.0 }];
+                        let _: () = msg_send![img, setTemplate: NO];
+                        let _: () = msg_send![button, setImage: img];
+                        let _: () = msg_send![img, release];
+                    } else {
+                        let _: () = msg_send![button, setTitle: nsstring("AD")];
+                    }
+                    let tip = format!(
+                        "AetherDesk v{} - Remote Desktop",
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    let _: () = msg_send![button, setToolTip: nsstring(&tip)];
+                }
+
+                let target_cls = tray_target_class();
+                let target: *mut Object = msg_send![target_cls, new];
+                MAC_TRAY_TARGET.store(target as usize, Ordering::Release);
+
+                let menu_alloc: *mut Object = msg_send![class!(NSMenu), alloc];
+                let menu: *mut Object = msg_send![menu_alloc, initWithTitle: nsstring("AetherDesk")];
+
+                let show_alloc: *mut Object = msg_send![class!(NSMenuItem), alloc];
+                let show_item: *mut Object = msg_send![
+                    show_alloc,
+                    initWithTitle: nsstring("打开 AetherDesk")
+                    action: sel!(aetherShowWindow:)
+                    keyEquivalent: nsstring("")
+                ];
+                let _: () = msg_send![show_item, setTarget: target];
+                let _: () = msg_send![menu, addItem: show_item];
+                let _: () = msg_send![show_item, release];
+
+                let sep: *mut Object = msg_send![class!(NSMenuItem), separatorItem];
+                let _: () = msg_send![menu, addItem: sep];
+
+                let quit_alloc: *mut Object = msg_send![class!(NSMenuItem), alloc];
+                let quit_item: *mut Object = msg_send![
+                    quit_alloc,
+                    initWithTitle: nsstring("退出 AetherDesk（断开连接）")
+                    action: sel!(aetherQuitApp:)
+                    keyEquivalent: nsstring("q")
+                ];
+                let _: () = msg_send![quit_item, setTarget: target];
+                let _: () = msg_send![menu, addItem: quit_item];
+                let _: () = msg_send![quit_item, release];
+
+                let _: () = msg_send![item, setMenu: menu];
+                let _: () = msg_send![menu, release];
+                let _: () = msg_send![pool, drain];
+                TRAY_AVAILABLE.store(true, Ordering::Release);
+            }
+        }
+
+        pub fn bring_to_front() {
+            unsafe {
+                let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+                if !app.is_null() {
+                    let _: () = msg_send![app, activateIgnoringOtherApps: YES];
+                }
+            }
+        }
+
+        pub fn shutdown() {
+            TRAY_AVAILABLE.store(false, Ordering::Release);
+            let item_ptr = MAC_STATUS_ITEM.swap(0, Ordering::AcqRel) as *mut Object;
+            let target_ptr = MAC_TRAY_TARGET.swap(0, Ordering::AcqRel) as *mut Object;
+            unsafe {
+                let is_main: BOOL = msg_send![class!(NSThread), isMainThread];
+                if is_main == YES && !item_ptr.is_null() {
+                    let bar: *mut Object = msg_send![class!(NSStatusBar), systemStatusBar];
+                    if !bar.is_null() {
+                        let _: () = msg_send![bar, removeStatusItem: item_ptr];
+                    }
+                    let _: () = msg_send![item_ptr, release];
+                }
+                if !target_ptr.is_null() {
+                    let _: () = msg_send![target_ptr, release];
+                }
+            }
+        }
+    }
 
     fn single_instance_sock_path() -> PathBuf {
         crate::app_data_dir(false).join("gui_instance.sock")
@@ -2142,9 +2760,21 @@ mod win_impl {
 
     pub fn spawn_system_tray(
         on_show: impl Fn() + Send + Sync + 'static,
-        _on_quit: impl Fn() + Send + Sync + 'static,
+        on_quit: impl Fn() + Send + Sync + 'static,
     ) {
         LISTENER_STOP.store(false, Ordering::Release);
+        let on_show: Arc<dyn Fn() + Send + Sync> = Arc::new(on_show);
+        let on_quit: Arc<dyn Fn() + Send + Sync> = Arc::new(on_quit);
+
+        #[cfg(target_os = "linux")]
+        linux_tray::spawn(on_show.clone(), on_quit.clone());
+
+        #[cfg(target_os = "macos")]
+        macos_tray::init(on_show.clone(), on_quit.clone());
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = &on_quit;
+
         let sock_path = single_instance_sock_path();
         if let Some(parent) = sock_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -2303,6 +2933,9 @@ mod win_impl {
     pub fn is_gui_instance_running() -> bool {
         UnixStream::connect(single_instance_sock_path()).is_ok()
     }
+    pub fn is_system_tray_available() -> bool {
+        TRAY_AVAILABLE.load(Ordering::Acquire)
+    }
     pub fn prompt_console_manual_approval(
         _caller_code_pretty: &str,
         _auth_method_zh: &str,
@@ -2324,16 +2957,69 @@ mod win_impl {
     }
     pub fn shutdown_system_tray() {
         LISTENER_STOP.store(true, Ordering::Release);
+        #[cfg(target_os = "macos")]
+        macos_tray::shutdown();
         let _ = std::fs::remove_file(single_instance_sock_path());
     }
     pub fn wait_for_previous_tray_exit(_max_wait: std::time::Duration) {}
     pub fn stop_service_if_running() {}
-    pub fn bring_main_window_to_front() {}
+    pub fn bring_main_window_to_front() {
+        #[cfg(target_os = "macos")]
+        macos_tray::bring_to_front();
+    }
     pub fn configure_main_window_chrome() {}
     pub fn signal_force_quit_to_viewer_windows(known_pids: &[u32]) -> Vec<u32> {
         known_pids.to_vec()
     }
     pub fn terminate_all_other_aether_processes() {}
+}
+
+/// Box-downsamples an RGBA8 image into a square `dst_size x dst_size` network-byte-order ARGB32
+/// (`[A, R, G, B]`) pixmap as required by Linux `org.kde.StatusNotifierItem.IconPixmap`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn downsample_rgba_to_argb_be(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_size: usize,
+) -> Vec<u8> {
+    if src_w == 0 || src_h == 0 || dst_size == 0 || src.len() < src_w * src_h * 4 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; dst_size * dst_size * 4];
+    for dy in 0..dst_size {
+        let y0 = dy * src_h / dst_size;
+        let y1 = ((dy + 1) * src_h / dst_size).max(y0 + 1).min(src_h);
+        for dx in 0..dst_size {
+            let x0 = dx * src_w / dst_size;
+            let x1 = ((dx + 1) * src_w / dst_size).max(x0 + 1).min(src_w);
+            let mut sum_a = 0u64;
+            let mut sum_r = 0u64;
+            let mut sum_g = 0u64;
+            let mut sum_b = 0u64;
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let i = (sy * src_w + sx) * 4;
+                    let a = u64::from(src[i + 3]);
+                    sum_a += a;
+                    sum_r += u64::from(src[i]) * a;
+                    sum_g += u64::from(src[i + 1]) * a;
+                    sum_b += u64::from(src[i + 2]) * a;
+                    count += 1;
+                }
+            }
+            let oi = (dy * dst_size + dx) * 4;
+            let avg_a = (sum_a / count.max(1)).min(255) as u8;
+            out[oi] = avg_a;
+            if sum_a > 0 {
+                out[oi + 1] = (sum_r / sum_a).min(255) as u8;
+                out[oi + 2] = (sum_g / sum_a).min(255) as u8;
+                out[oi + 3] = (sum_b / sum_a).min(255) as u8;
+            }
+        }
+    }
+    out
 }
 
 /// Returns `true` for Win32 window messages that attempt to maximize or edge-resize the fixed-size
@@ -2407,7 +3093,8 @@ pub use win_impl::{
     bring_main_window_to_front, configure_main_window_chrome, ensure_service_updated_and_running,
     ensure_shared_programdata_acl, ensure_software_sas_policy, install_and_start_service,
     installed_service_exe_matches_current, is_autostart_enabled, is_gui_instance_running,
-    is_service_installed, is_service_running, notify_existing_instance_to_show,
+    is_service_installed, is_service_running, is_system_tray_available,
+    notify_existing_instance_to_show,
     prompt_console_manual_approval, run_windows_service_dispatcher, set_autostart_enabled,
     shutdown_system_tray, signal_force_quit_to_viewer_windows, spawn_system_tray,
     stop_service_if_running, terminate_all_other_aether_processes, uninstall_service,
@@ -2417,9 +3104,20 @@ pub use win_impl::{
 #[cfg(test)]
 mod tests {
     use super::{
-        is_aether_desktop_image_name, is_main_launcher_window_candidate,
-        should_block_main_window_msg,
+        downsample_rgba_to_argb_be, is_aether_desktop_image_name,
+        is_main_launcher_window_candidate, should_block_main_window_msg,
     };
+
+    #[test]
+    fn converts_rgba_to_big_endian_argb32_tray_pixmap() {
+        // 2x2 solid RGBA (#112233, alpha 0xFF) -> 1x1 big-endian ARGB32 [0xFF, 0x11, 0x22, 0x33].
+        let src = [
+            0x11, 0x22, 0x33, 0xFF, 0x11, 0x22, 0x33, 0xFF,
+            0x11, 0x22, 0x33, 0xFF, 0x11, 0x22, 0x33, 0xFF,
+        ];
+        assert_eq!(downsample_rgba_to_argb_be(&src, 2, 2, 1), vec![0xFF, 0x11, 0x22, 0x33]);
+        assert!(downsample_rgba_to_argb_be(&[], 2, 2, 1).is_empty());
+    }
 
     #[test]
     fn rejects_winit_thread_event_target_and_matches_real_launcher_only() {
