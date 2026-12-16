@@ -124,6 +124,7 @@ fn annexb_nal_starts(data: &[u8], codec: VideoCodec) -> Vec<(u8, usize)> {
                 let nal_type = match codec {
                     VideoCodec::H264 => header & 0x1F,
                     VideoCodec::Hevc => (header >> 1) & 0x3F,
+                    VideoCodec::Av1 => 0,
                 };
                 out.push((nal_type, i));
             }
@@ -144,6 +145,7 @@ fn extract_parameter_sets(data: &[u8], codec: VideoCodec) -> Vec<u8> {
         let is_parameter_set = match codec {
             VideoCodec::H264 => nal_type == 7 || nal_type == 8,
             VideoCodec::Hevc => matches!(nal_type, 32 | 33 | 34),
+            VideoCodec::Av1 => false,
         };
         if is_parameter_set {
             let end = starts.get(idx + 1).map_or(data.len(), |&(_, s)| s);
@@ -319,11 +321,13 @@ impl MfH264Encoder {
             guidMajorType: MFMediaType_Video,
             guidSubtype: MFVideoFormat_NV12,
         };
+        const MF_VIDEO_FORMAT_AV1: GUID = GUID::from_u128(0x31305641_0000_0010_8000_00aa00389b71);
         let output = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
             guidSubtype: match codec {
                 VideoCodec::H264 => MFVideoFormat_H264,
                 VideoCodec::Hevc => MFVideoFormat_HEVC,
+                VideoCodec::Av1 => MF_VIDEO_FORMAT_AV1,
             },
         };
         // Include MFT_ENUM_FLAG_ASYNCMFT so Intel QSV hardware MFTs are always discovered.
@@ -466,9 +470,11 @@ impl MfH264Encoder {
 
         // Encoders require the output type before the input type. Prefer High -> Main -> Base profile
         // for H.264 (CABAC + 8x8 transform keeps crisp text) and Main for HEVC, with 0 B-frames.
+        const MF_VIDEO_FORMAT_AV1: GUID = GUID::from_u128(0x31305641_0000_0010_8000_00aa00389b71);
         let out_format = match codec {
             VideoCodec::H264 => MFVideoFormat_H264,
             VideoCodec::Hevc => MFVideoFormat_HEVC,
+            VideoCodec::Av1 => MF_VIDEO_FORMAT_AV1,
         };
         let out_type = Self::video_type(&out_format, width, height, fps)?;
         out_type
@@ -517,6 +523,9 @@ impl MfH264Encoder {
                     let _ = out_type.DeleteItem(&MF_MT_MPEG2_PROFILE);
                     set_ok = transform.SetOutputType(0, &out_type, 0).is_ok();
                 }
+            }
+            VideoCodec::Av1 => {
+                set_ok = transform.SetOutputType(0, &out_type, 0).is_ok();
             }
         }
         if !set_ok {
@@ -1172,15 +1181,25 @@ impl MfH264Encoder {
             return Ok(());
         }
 
-        let nals = annexb_nal_starts(&bytes, self.codec);
-        let has_idr = nals.iter().any(|&(t, _)| match self.codec {
-            VideoCodec::H264 => t == 5,
-            VideoCodec::Hevc => matches!(t, 19 | 20 | 21),
-        });
-        let has_param_sets = nals.iter().any(|&(t, _)| match self.codec {
-            VideoCodec::H264 => t == 7,
-            VideoCodec::Hevc => t == 33,
-        });
+        let (has_idr, has_param_sets) = if self.codec == VideoCodec::Av1 {
+            (
+                crate::av1_obu::is_av1_keyframe(&bytes),
+                crate::av1_obu::has_av1_sequence_header(&bytes),
+            )
+        } else {
+            let nals = annexb_nal_starts(&bytes, self.codec);
+            let idr = nals.iter().any(|&(t, _)| match self.codec {
+                VideoCodec::H264 => t == 5,
+                VideoCodec::Hevc => matches!(t, 19 | 20 | 21),
+                VideoCodec::Av1 => false,
+            });
+            let ps = nals.iter().any(|&(t, _)| match self.codec {
+                VideoCodec::H264 => t == 7,
+                VideoCodec::Hevc => t == 33,
+                VideoCodec::Av1 => false,
+            });
+            (idr, ps)
+        };
         let clean_point = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
         let keyframe = has_idr || clean_point;
 

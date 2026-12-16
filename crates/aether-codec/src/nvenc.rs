@@ -245,12 +245,14 @@ fn configure_low_latency_config(
     plan: &RatePlan,
     idr_scale: u8,
     yuv444: bool,
+    enable_intra_refresh: bool,
 ) {
     cfg.version = NV_ENC_CONFIG_VER;
     cfg.profile_guid = match codec {
         VideoCodec::H264 => NV_ENC_H264_PROFILE_HIGH_GUID,
         VideoCodec::Hevc if yuv444 => NV_ENC_HEVC_PROFILE_FREXT_GUID,
         VideoCodec::Hevc => NV_ENC_HEVC_PROFILE_MAIN_GUID,
+        VideoCodec::Av1 => NV_ENC_HEVC_PROFILE_MAIN_GUID,
     };
     cfg.gop_length = NVENC_INFINITE_GOPLENGTH;
     cfg.frame_interval_p = 1; // IPP (no B-frames)
@@ -274,10 +276,14 @@ fn configure_low_latency_config(
                 h.chroma_format_idc = 1;
                 h.entropy_coding_mode = NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
                 h.adaptive_transform_mode = NV_ENC_H264_ADAPTIVE_TRANSFORM_ENABLE;
-                // repeatSPSPPS = 1 (bit 12); clear disableSPSPPS (7), buffering/picTiming SEI (4, 5),
-                // enableIntraRefresh (10).
-                h.bitfields =
-                    (h.bitfields | (1 << 12)) & !((1 << 4) | (1 << 5) | (1 << 7) | (1 << 10));
+                // repeatSPSPPS = 1 (bit 12); clear disableSPSPPS (7), buffering/picTiming SEI (4, 5).
+                // Enable on-demand gradual Intra-Refresh (bit 10) with period = 0 (only fires when
+                // `force_intra_refresh_with_frame_cnt > 0` is stamped on a frame).
+                let ir_bit = if enable_intra_refresh { 1u32 << 10 } else { 0 };
+                h.bitfields = (h.bitfields | (1 << 12) | ir_bit)
+                    & !((1 << 4) | (1 << 5) | (1 << 7) | if enable_intra_refresh { 0 } else { 1 << 10 });
+                h.intra_refresh_period = 0;
+                h.intra_refresh_cnt = if enable_intra_refresh { 15 } else { 0 };
                 set_bt709_vui(&mut h.h264_vui_parameters, false);
             }
             VideoCodec::Hevc => {
@@ -291,13 +297,18 @@ fn configure_low_latency_config(
                 h.slice_mode_data = 0;
                 let chroma_idc: u32 = if yuv444 { 3 } else { 1 };
                 // repeatSPSPPS = 1 (bit 7), chromaFormatIDC (bits 9..10), pixelBitDepthMinus8 = 0 (11..13);
-                // clear SEI (2, 3), disableSPSPPS (6), enableIntraRefresh (8).
+                // clear SEI (2, 3), disableSPSPPS (6); toggle on-demand enableIntraRefresh (bit 8).
+                let ir_bit = if enable_intra_refresh { 1u32 << 8 } else { 0 };
                 h.bitfields = (h.bitfields
                     & !((1 << 2) | (1 << 3) | (1 << 6) | (1 << 8) | (0b11 << 9) | (0b111 << 11)))
                     | (1 << 7)
+                    | ir_bit
                     | (chroma_idc << 9);
+                h.intra_refresh_period = 0;
+                h.intra_refresh_cnt = if enable_intra_refresh { 15 } else { 0 };
                 set_bt709_vui(&mut h.hevc_vui_parameters, yuv444);
             }
+            VideoCodec::Av1 => {}
         }
     }
 }
@@ -323,6 +334,8 @@ pub struct NvencEncoder {
     /// Latched when the driver rejects live VBV buffer resize so subsequent `reconfigure_rate`
     /// calls skip redundant double `nvEncReconfigureEncoder` driver round-trips under D3D11 lock.
     vbv_locked: bool,
+    intra_refresh_supported: bool,
+    pending_intra_refresh_frames: u32,
     frame_idx: u32,
     epoch: std::time::Instant,
     last_pts_100ns: u64,
@@ -344,6 +357,9 @@ impl NvencEncoder {
         profile: NvencProfile,
         yuv444: bool,
     ) -> Result<Self, String> {
+        if codec == VideoCodec::Av1 {
+            return Err("NVENC 11.1 does not expose AV1; delegating to MF/AMF/VPL AV1".into());
+        }
         if yuv444 && codec != VideoCodec::Hevc {
             return Err("NVENC hardware 4:4:4 encoding requires HEVC".into());
         }
@@ -445,6 +461,7 @@ impl NvencEncoder {
         let codec_guid: NvGuid = match codec {
             VideoCodec::H264 => NV_ENC_CODEC_H264_GUID,
             VideoCodec::Hevc => NV_ENC_CODEC_HEVC_GUID,
+            VideoCodec::Av1 => return Err("NVENC 11.1 does not expose AV1".into()),
         };
 
         // Quality: use ultra-fast NVENC P2 at >=2560x1440 or 4:4:4 (1.5-3 ms 4K encode time with
@@ -502,7 +519,15 @@ impl NvencEncoder {
         let bitrate_bps = (u64::from(bitrate_kbps) * 1_000).min(800_000_000) as u32;
         let plan = RatePlan::new(profile, bitrate_bps, fps, width, height, false);
         let mut encode_config = Box::new(preset_cfg.preset_cfg);
-        configure_low_latency_config(&mut encode_config, codec, &plan, idr_scale, yuv444);
+        let mut intra_refresh_supported = profile == NvencProfile::Quality;
+        configure_low_latency_config(
+            &mut encode_config,
+            codec,
+            &plan,
+            idr_scale,
+            yuv444,
+            intra_refresh_supported,
+        );
 
         let mut init_params = NvEncInitializeParams {
             version: NV_ENC_INITIALIZE_PARAMS_VER,
@@ -527,6 +552,25 @@ impl NvencEncoder {
         };
 
         let mut st = unsafe { init_enc(session.encoder, &mut init_params) };
+        if st != NV_ENC_SUCCESS && intra_refresh_supported {
+            // Older GPU/driver branches that reject `enableIntraRefresh`: gracefully disable it.
+            intra_refresh_supported = false;
+            unsafe {
+                match codec {
+                    VideoCodec::H264 => {
+                        encode_config.encode_codec_config.h264_config.bitfields &= !(1 << 10);
+                        encode_config.encode_codec_config.h264_config.intra_refresh_cnt = 0;
+                    }
+                    VideoCodec::Hevc => {
+                        encode_config.encode_codec_config.hevc_config.bitfields &= !(1 << 8);
+                        encode_config.encode_codec_config.hevc_config.intra_refresh_cnt = 0;
+                    }
+                    VideoCodec::Av1 => {}
+                }
+            }
+            init_params.encode_config = encode_config.as_mut();
+            st = unsafe { init_enc(session.encoder, &mut init_params) };
+        }
         if st != NV_ENC_SUCCESS
             && (encode_config.rc_params.cb_qp_index_offset != 0
                 || encode_config.rc_params.cr_qp_index_offset != 0)
@@ -585,10 +629,22 @@ impl NvencEncoder {
             sharpness_boost: false,
             micro_dirty: false,
             vbv_locked: false,
+            intra_refresh_supported,
+            pending_intra_refresh_frames: 0,
             frame_idx: 0,
             epoch: std::time::Instant::now(),
             last_pts_100ns: 0,
         })
+    }
+
+    /// Queues an on-demand hardware gradual Intra-Refresh wave spanning `wave_frames` frames.
+    /// Returns `false` if this GPU/profile initialized without Intra-Refresh support.
+    pub fn request_intra_refresh(&mut self, wave_frames: u16) -> bool {
+        if !self.intra_refresh_supported {
+            return false;
+        }
+        self.pending_intra_refresh_frames = u32::from(wave_frames.clamp(5, 60));
+        true
     }
 
     pub fn is_yuv444(&self) -> bool {
@@ -1083,6 +1139,25 @@ impl NvencEncoder {
             picture_type: NV_ENC_PIC_TYPE_P,
             ..Default::default()
         };
+        if !force_keyframe && self.pending_intra_refresh_frames > 0 {
+            let cnt = self.pending_intra_refresh_frames;
+            self.pending_intra_refresh_frames = 0;
+            unsafe {
+                match self.codec {
+                    VideoCodec::H264 => {
+                        pic.codec_pic_params.h264_pic_params.force_intra_refresh_with_frame_cnt =
+                            cnt;
+                    }
+                    VideoCodec::Hevc => {
+                        pic.codec_pic_params.hevc_pic_params.force_intra_refresh_with_frame_cnt =
+                            cnt;
+                    }
+                    VideoCodec::Av1 => {}
+                }
+            }
+        } else if force_keyframe {
+            self.pending_intra_refresh_frames = 0;
+        }
 
         let st = unsafe { encode_fn(self.session.encoder, &mut pic) };
         if st == NV_ENC_ERR_NEED_MORE_INPUT {

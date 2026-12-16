@@ -1,8 +1,9 @@
 use aether_audio::ViewerAudioHandle;
 use aether_codec::{
-    clamp_max_dims_for_tier, is_hardware_decoding_allowed, is_keyframe_packet, packet_video_codec,
-    CodecError, CodecNegotiator, CodecPreference, CodecTier, ScreenDecoder, StreamPlan,
-    StreamResolution, TierDegradeTransition, MAX_STREAM_DIMS,
+    clamp_max_dims_for_tier, decide_weak_net_recovery, is_hardware_decoding_allowed,
+    is_keyframe_packet, packet_video_codec, CodecError, CodecNegotiator, CodecPreference,
+    CodecTier, ScreenDecoder, StreamPlan, StreamResolution, TierDegradeTransition,
+    WeakNetRecoveryAction, MAX_STREAM_DIMS,
 };
 use aether_crypto::DeviceIdentity;
 use aether_input::{clipboard_staging_root, ClipboardBridge, ClipboardItem};
@@ -14,9 +15,10 @@ use aether_net::{
 use aether_proto::{
     normalize_short_code, summarize_target_label, ControlMessage, InputEvent,
     ReceiverFeedbackDatagram, TerminalStreamMsg, VideoShardHeader, CAP_AUDIO_CONTROL,
-    CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION,
-    CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_DRAG_DROP_FILES, CAP_FILE_RESUME,
-    CAP_FILE_TRANSFER, CAP_P2P_UDP_PUNCH, CAP_PRIVACY_SCREEN, CAP_REMOTE_TERMINAL, CAP_VIEW_ONLY_CONTROL,
+    CAP_AUDIO_STREAM, CAP_AV1_CODEC, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC,
+    CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_DRAG_DROP_FILES,
+    CAP_FILE_RESUME, CAP_FILE_TRANSFER, CAP_INTRA_REFRESH, CAP_P2P_UDP_PUNCH, CAP_PRIVACY_SCREEN,
+    CAP_REMOTE_TERMINAL, CAP_VIEW_ONLY_CONTROL,
     CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FLAG_SYNTHETIC,
 };
 use aether_render::{
@@ -307,6 +309,8 @@ fn summarize_codec_short(enc_raw: &str, dec_raw: &str, yuv444: bool, hevc: bool)
     };
     let std_tag = if yuv444 {
         "YUV444"
+    } else if enc_u.contains("AV1") {
+        "AV1"
     } else if enc_u.contains("HEVC") || enc_u.contains("265") || (enc_backend.is_empty() && hevc) {
         "HEVC"
     } else {
@@ -577,8 +581,9 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     let fluid_motion = config.fluid_motion;
     let local_hw_yuv444 = ScreenDecoder::hevc_444_available();
     let effective_yuv444 = config.yuv444 && local_hw_yuv444;
-    let (init_negotiator, codec_note) = CodecNegotiator::from_capabilities(
+    let (init_negotiator, codec_note) = CodecNegotiator::from_capabilities_with_av1(
         config.codec,
+        ScreenDecoder::av1_available(),
         ScreenDecoder::hevc_available(),
         is_hardware_decoding_allowed(),
     );
@@ -618,7 +623,9 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         | CAP_REMOTE_TERMINAL
         | CAP_PRIVACY_SCREEN
         | CAP_VIEW_ONLY_CONTROL
-        | CAP_FILE_RESUME;
+        | CAP_FILE_RESUME
+        | CAP_INTRA_REFRESH
+        | CAP_AV1_CODEC;
     if local_hw_yuv444 {
         requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
     }
@@ -963,7 +970,15 @@ async fn dial_viewer_with_legacy_fallback(
                     return Err(err);
                 }
             };
-            let start_tier = neg.lock().active_tier();
+            let mut start_tier = neg.lock().active_tier();
+            if start_tier.uses_av1() && (s.granted_caps & CAP_AV1_CODEC) == 0 {
+                // Connecting to an older Host without AV1 capability -> smoothly step down to HEVC.
+                let _ = neg.lock().on_host_reported_tier(
+                    CodecTier::HevcHardware,
+                    "host does not advertise CAP_AV1_CODEC",
+                );
+                start_tier = neg.lock().active_tier();
+            }
             let est_window = estimate_initial_viewport_size(s.desktop_width, s.desktop_height);
             let plan = plan_for_tier(
                 resolution,
@@ -973,6 +988,10 @@ async fn dial_viewer_with_legacy_fallback(
                 start_tier,
             );
             let setup_res: anyhow::Result<u8> = async {
+                if (s.granted_caps & CAP_AV1_CODEC) != 0 && start_tier.uses_av1() {
+                    s.send_control(&ControlMessage::ConfigureAv1 { enabled: true })
+                        .await?;
+                }
                 if (s.granted_caps & CAP_CODEC_NEGOTIATION) != 0
                     && start_tier > CodecTier::HevcHardware
                 {
@@ -987,7 +1006,7 @@ async fn dial_viewer_with_legacy_fallback(
                     fps,
                     bitrate_mbps,
                     effective_yuv444,
-                    start_tier.uses_hevc(),
+                    start_tier.uses_hevc() || start_tier.uses_av1(),
                     fluid_motion,
                 ) {
                     if start_tier.clamps_to_1080p()
@@ -1081,7 +1100,14 @@ async fn dial_reconnect_once(
             return Err(err);
         }
     };
-    let cur_tier = neg_net.lock().active_tier();
+    let mut cur_tier = neg_net.lock().active_tier();
+    if cur_tier.uses_av1() && (s.granted_caps & CAP_AV1_CODEC) == 0 {
+        let _ = neg_net.lock().on_host_reported_tier(
+            CodecTier::HevcHardware,
+            "host does not advertise CAP_AV1_CODEC",
+        );
+        cur_tier = neg_net.lock().active_tier();
+    }
     let plan = plan_for_tier(
         dial_res,
         (s.desktop_width, s.desktop_height),
@@ -1090,6 +1116,10 @@ async fn dial_reconnect_once(
         cur_tier,
     );
     let setup_res: anyhow::Result<u8> = async {
+        if (s.granted_caps & CAP_AV1_CODEC) != 0 && cur_tier.uses_av1() {
+            s.send_control(&ControlMessage::ConfigureAv1 { enabled: true })
+                .await?;
+        }
         if (s.granted_caps & CAP_CODEC_NEGOTIATION) != 0 && cur_tier > CodecTier::HevcHardware {
             s.send_control(&ControlMessage::RequestCodecTier {
                 tier: cur_tier.to_u8(),
@@ -1102,7 +1132,7 @@ async fn dial_reconnect_once(
             fps,
             bitrate_mbps,
             effective_yuv444,
-            cur_tier.uses_hevc(),
+            cur_tier.uses_hevc() || cur_tier.uses_av1(),
             fluid_motion,
         ) {
             if cur_tier.clamps_to_1080p()
@@ -1698,8 +1728,9 @@ impl PreparedSessionDial {
         let fluid_motion = config.fluid_motion;
         let local_hw_yuv444 = ScreenDecoder::hevc_444_available();
         let effective_yuv444 = config.yuv444 && local_hw_yuv444;
-        let (init_negotiator, codec_note) = CodecNegotiator::from_capabilities(
+        let (init_negotiator, codec_note) = CodecNegotiator::from_capabilities_with_av1(
             config.codec,
+            ScreenDecoder::av1_available(),
             ScreenDecoder::hevc_available(),
             is_hardware_decoding_allowed(),
         );
@@ -1730,7 +1761,9 @@ impl PreparedSessionDial {
             | CAP_REMOTE_TERMINAL
             | CAP_PRIVACY_SCREEN
             | CAP_VIEW_ONLY_CONTROL
-            | CAP_FILE_RESUME;
+            | CAP_FILE_RESUME
+            | CAP_INTRA_REFRESH
+            | CAP_AV1_CODEC;
         if local_hw_yuv444 {
             requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
         }
@@ -5297,6 +5330,7 @@ async fn run_viewer_streams(
         };
 
         let mut last_reliable_fb_at = Instant::now() - Duration::from_secs(1);
+        let mut last_intra_refresh_at = Instant::now() - Duration::from_secs(2);
 
         loop {
             tokio::select! {
@@ -5360,6 +5394,22 @@ async fn run_viewer_streams(
                             tracing::warn!("viewer feedback control write stalled/failed; closing connection for recovery");
                             conn_hud.close(2u32.into(), b"ctrl_write_stalled");
                             break;
+                        }
+                        if !req_kf
+                            && (granted_caps & CAP_INTRA_REFRESH) != 0
+                            && last_intra_refresh_at.elapsed() >= Duration::from_millis(250)
+                        {
+                            if let WeakNetRecoveryAction::IntraRefresh { wave_frames } =
+                                decide_weak_net_recovery(loss_pm, false, true, 20)
+                            {
+                                last_intra_refresh_at = Instant::now();
+                                let _ = aether_net::write_control_msg_bounded(
+                                    &mut ctrl_tx,
+                                    &ControlMessage::RequestIntraRefresh { wave_frames },
+                                    Duration::from_millis(1200),
+                                )
+                                .await;
+                            }
                         }
                     }
                 }

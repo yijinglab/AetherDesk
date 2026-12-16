@@ -265,6 +265,11 @@ fn has_dri_render_node() -> bool {
 
 fn select_hw_decoder_element(api: &GstApi, codec: VideoCodec) -> Option<(&'static str, &'static str)> {
     let candidates: &[(&'static str, &'static str)] = match codec {
+        VideoCodec::Av1 => &[
+            ("nvav1dec", "NVDEC GStreamer (AV1)"),
+            ("vaav1dec", "VAAPI Hardware (AV1)"),
+            ("v4l2slav1dec", "V4L2 Hardware (AV1)"),
+        ],
         VideoCodec::Hevc => &[
             ("nvh265dec", "NVDEC GStreamer (HEVC)"),
             ("vah265dec", "VAAPI Hardware (HEVC)"),
@@ -299,6 +304,33 @@ fn collect_hw_encoder_candidates(
     let dri_ok = has_dri_render_node();
     let mut out: Vec<(String, &'static str)> = Vec::new();
     match codec {
+        VideoCodec::Av1 => {
+            if api.has_factory("nvav1enc") {
+                let label = "NVENC GStreamer (AV1 Low-Latency)";
+                out.push((
+                    format!("nvav1enc name=enc rc-mode=vbr bitrate={br} zerolatency=true gop-size=-1"),
+                    label,
+                ));
+                out.push((format!("nvav1enc name=enc bitrate={br} zerolatency=true"), label));
+                out.push((format!("nvav1enc name=enc bitrate={br}"), label));
+            }
+            if dri_ok && api.has_factory("vaav1lpenc") {
+                let label = "VAAPI Low-Power (AV1)";
+                out.push((
+                    format!("vaav1lpenc name=enc target-usage=6 rate-control=vbr bitrate={br} key-int-max=3600"),
+                    label,
+                ));
+                out.push((format!("vaav1lpenc name=enc bitrate={br}"), label));
+            }
+            if dri_ok && api.has_factory("vaav1enc") {
+                let label = "VAAPI Hardware (AV1)";
+                out.push((
+                    format!("vaav1enc name=enc target-usage=6 rate-control=vbr bitrate={br} key-int-max=3600"),
+                    label,
+                ));
+                out.push((format!("vaav1enc name=enc bitrate={br}"), label));
+            }
+        }
         VideoCodec::Hevc => {
             if api.has_factory("nvh265enc") {
                 let label = "NVENC GStreamer (HEVC Low-Latency)";
@@ -557,6 +589,12 @@ impl GstHwDecoder {
         GstApi::load().is_some_and(|api| select_hw_decoder_element(api, VideoCodec::Hevc).is_some())
     }
 
+    pub fn av1_available() -> bool {
+        GstApi::load().is_some_and(|api| {
+            api.has_factory("av1parse") && select_hw_decoder_element(api, VideoCodec::Av1).is_some()
+        })
+    }
+
     pub fn h264_available() -> bool {
         GstApi::load().is_some_and(|api| select_hw_decoder_element(api, VideoCodec::H264).is_some())
     }
@@ -570,6 +608,7 @@ impl GstHwDecoder {
             )
         })?;
         let (caps_in, parser) = match codec {
+            VideoCodec::Av1 => ("video/x-av1,stream-format=obu-stream,alignment=tu", "av1parse"),
             VideoCodec::Hevc => ("video/x-h265,stream-format=byte-stream,alignment=au", "h265parse"),
             VideoCodec::H264 => ("video/x-h264,stream-format=byte-stream,alignment=au", "h264parse"),
         };
@@ -661,7 +700,9 @@ impl GstHwDecoder {
                 y_plane: Vec::new(),
                 u_plane: Vec::new(),
                 v_plane: Vec::new(),
+                gpu_surface: None,
             });
+            out.gpu_surface = None;
             out.y_plane.resize(y_tight, 0);
             out.u_plane.resize(uv_tight, 0);
             out.v_plane.resize(uv_tight, 0);
@@ -752,6 +793,10 @@ impl GstHwEncoder {
             ));
         }
         let (parser, out_caps) = match codec {
+            VideoCodec::Av1 => (
+                "av1parse",
+                "video/x-av1,stream-format=obu-stream,alignment=tu",
+            ),
             VideoCodec::Hevc => (
                 "h265parse config-interval=-1",
                 "video/x-h265,stream-format=byte-stream,alignment=au",
@@ -925,6 +970,9 @@ impl Drop for GstHwEncoder {
 }
 
 fn detect_annexb_keyframe(bitstream: &[u8], codec: VideoCodec) -> bool {
+    if codec == VideoCodec::Av1 {
+        return crate::av1_obu::is_av1_keyframe(bitstream);
+    }
     let mut i = 0usize;
     while i + 4 <= bitstream.len() {
         let hdr_off = if bitstream[i] == 0 && bitstream[i + 1] == 0 && bitstream[i + 2] == 1 {
@@ -955,6 +1003,7 @@ fn detect_annexb_keyframe(bitstream: &[u8], codec: VideoCodec) -> bool {
                             return true;
                         }
                     }
+                    VideoCodec::Av1 => {}
                 }
             }
             i = off;

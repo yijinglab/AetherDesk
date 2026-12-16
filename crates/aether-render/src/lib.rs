@@ -1,3 +1,4 @@
+pub mod gpu_zero_copy;
 pub mod overlay;
 pub mod terminal_extras;
 pub mod terminal_fonts;
@@ -1593,6 +1594,7 @@ struct GpuVideoState {
     tex_y: wgpu::Texture,
     tex_uv_or_u: wgpu::Texture,
     tex_v: wgpu::Texture,
+    zero_copy_uploader: gpu_zero_copy::GpuZeroCopyUploader,
     bind_group: wgpu::BindGroup,
     bind_group_nearest: wgpu::BindGroup,
     use_nearest: bool,
@@ -1917,6 +1919,7 @@ impl GpuVideoState {
             tex_y,
             tex_uv_or_u,
             tex_v,
+            zero_copy_uploader: gpu_zero_copy::GpuZeroCopyUploader::new(),
             bind_group,
             bind_group_nearest,
             use_nearest: rect.integer_scale,
@@ -2271,42 +2274,13 @@ impl GpuVideoState {
             self.refresh_uniforms();
         }
 
-        write_plane(&self.queue, &self.tex_y, frame.width, frame.height, 1, &frame.y_plane);
-        match frame.chroma {
-            ChromaMode::Nv12 => {
-                write_plane(
-                    &self.queue,
-                    &self.tex_uv_or_u,
-                    frame.width / 2,
-                    frame.height / 2,
-                    2,
-                    &frame.u_plane,
-                );
-            }
-            ChromaMode::I420 => {
-                let (cw, ch) = (frame.width / 2, frame.height / 2);
-                write_plane(&self.queue, &self.tex_uv_or_u, cw, ch, 1, &frame.u_plane);
-                write_plane(&self.queue, &self.tex_v, cw, ch, 1, &frame.v_plane);
-            }
-            ChromaMode::Yuv444 => {
-                write_plane(
-                    &self.queue,
-                    &self.tex_uv_or_u,
-                    frame.width,
-                    frame.height,
-                    1,
-                    &frame.u_plane,
-                );
-                write_plane(
-                    &self.queue,
-                    &self.tex_v,
-                    frame.width,
-                    frame.height,
-                    1,
-                    &frame.v_plane,
-                );
-            }
-        }
+        let _used_zero_copy = self.zero_copy_uploader.upload_frame(
+            &self.queue,
+            &self.tex_y,
+            &self.tex_uv_or_u,
+            &self.tex_v,
+            frame,
+        );
 
         self.has_first_frame = true;
         if self.active_terminal_id.is_none() {
@@ -2548,39 +2522,6 @@ fn create_plane_2d(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
-}
-
-fn write_plane(
-    queue: &wgpu::Queue,
-    tex: &wgpu::Texture,
-    width: u32,
-    height: u32,
-    bytes_per_texel: u32,
-    data: &[u8],
-) {
-    let expected = (width * height * bytes_per_texel) as usize;
-    if data.len() < expected || width == 0 || height == 0 {
-        return;
-    }
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        &data[..expected],
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(width * bytes_per_texel),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
 }
 
 fn fit_present_rect(surf_w: u32, surf_h: u32, vid_w: u32, vid_h: u32) -> PresentRect {

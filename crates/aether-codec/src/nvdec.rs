@@ -218,7 +218,9 @@ unsafe fn map_and_copy_decoded_frame(
             y_plane: Vec::new(),
             u_plane: Vec::new(),
             v_plane: Vec::new(),
+            gpu_surface: None,
         });
+        out.gpu_surface = None;
         out.width = state.width;
         out.height = state.height;
         out.chroma = ChromaMode::Yuv444;
@@ -287,7 +289,9 @@ unsafe fn map_and_copy_decoded_frame(
         y_plane: Vec::new(),
         u_plane: Vec::new(),
         v_plane: Vec::new(),
+        gpu_surface: None,
     });
+    out.gpu_surface = None;
     out.width = state.width;
     out.height = state.height;
     out.chroma = ChromaMode::Nv12;
@@ -416,6 +420,11 @@ impl NvdecDecoder {
         *AVAIL.get_or_init(|| Self::new(VideoCodec::Hevc).is_ok())
     }
 
+    pub fn av1_available() -> bool {
+        static AVAIL: OnceLock<bool> = OnceLock::new();
+        *AVAIL.get_or_init(|| Self::new(VideoCodec::Av1).is_ok())
+    }
+
     /// Returns `true` iff a local NVIDIA GPU natively supports hardware HEVC 4:4:4 (`YUV444`)
     /// decoding with planar `CUDA_VIDEO_SURFACE_YUV444` output via `cuvidGetDecoderCaps`.
     pub fn hevc_444_available() -> bool {
@@ -482,6 +491,7 @@ impl NvdecDecoder {
         let cuda_codec = match codec {
             VideoCodec::H264 => CUDA_VIDEO_CODEC_H264,
             VideoCodec::Hevc => CUDA_VIDEO_CODEC_HEVC,
+            VideoCodec::Av1 => CUDA_VIDEO_CODEC_AV1,
         };
         let mut count: i32 = 1;
         if let Some(get_count) = api.cuDeviceGetCount {
@@ -593,6 +603,7 @@ impl NvdecDecoder {
                 CodecType: match codec {
                     VideoCodec::H264 => CUDA_VIDEO_CODEC_H264,
                     VideoCodec::Hevc => CUDA_VIDEO_CODEC_HEVC,
+                    VideoCodec::Av1 => CUDA_VIDEO_CODEC_AV1,
                 },
                 ulMaxNumDecodeSurfaces: 20,
                 ulClockRate: 10_000_000,

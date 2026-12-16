@@ -30,6 +30,7 @@ type VTSessionRef = *mut c_void;
 
 const K_CM_VIDEO_CODEC_TYPE_H264: u32 = 0x6176_6331; // 'avc1'
 const K_CM_VIDEO_CODEC_TYPE_HEVC: u32 = 0x6876_6331; // 'hvc1'
+const K_CM_VIDEO_CODEC_TYPE_AV1: u32 = 0x6176_3031; // 'av01'
 const K_CV_PIXEL_FORMAT_420V: u32 = 0x3432_3076; // '420v' NV12 video range
 const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 const K_CF_NUMBER_SINT64_TYPE: isize = 4;
@@ -591,14 +592,44 @@ unsafe extern "C" fn vt_decode_output_cb(
         return;
     }
     let pb = image_buffer as CVPixelBufferRef;
-    if CVPixelBufferLockBaseAddress(pb, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) != 0 {
-        return;
-    }
     let w = CVPixelBufferGetWidth(pb);
     let h = CVPixelBufferGetHeight(pb);
     let planes = CVPixelBufferGetPlaneCount(pb);
     let even_w = w & !1;
     let even_h = h & !1;
+    // Fast-path macOS Viewer GPU Zero-Copy: retain the VideoToolbox IOSurface-backed
+    // `CVPixelBuffer` directly and pass it to `aether-render` with ZERO `Vec<u8>` CPU copy!
+    if even_w >= 2 && even_h >= 2 && planes >= 2 && crate::gpu_surface::gpu_zero_copy_allowed() {
+        if let Some(surf) = crate::gpu_surface::GpuDecodedSurface::from_mac_cv_pixel_buffer(
+            pb,
+            even_w as u32,
+            even_h as u32,
+        ) {
+            let mut out = slot.recycle.take().unwrap_or_else(|| DecodedYuvPlanes {
+                width: 0,
+                height: 0,
+                chroma: ChromaMode::Nv12,
+                bt709: slot.bt709,
+                y_plane: Vec::new(),
+                u_plane: Vec::new(),
+                v_plane: Vec::new(),
+                gpu_surface: None,
+            });
+            out.width = even_w as u32;
+            out.height = even_h as u32;
+            out.chroma = ChromaMode::Nv12;
+            out.bt709 = slot.bt709;
+            out.y_plane.clear();
+            out.u_plane.clear();
+            out.v_plane.clear();
+            out.gpu_surface = Some(surf);
+            slot.output = Some(out);
+            return;
+        }
+    }
+    if CVPixelBufferLockBaseAddress(pb, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) != 0 {
+        return;
+    }
     if even_w >= 2 && even_h >= 2 && planes >= 2 {
         let y_ptr = CVPixelBufferGetBaseAddressOfPlane(pb, 0) as *const u8;
         let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(pb, 1) as *const u8;
@@ -614,7 +645,9 @@ unsafe extern "C" fn vt_decode_output_cb(
                 y_plane: Vec::new(),
                 u_plane: Vec::new(),
                 v_plane: Vec::new(),
+                gpu_surface: None,
             });
+            out.gpu_surface = None;
             // Emit native semi-planar NV12 directly (matching NVDEC/VPL/AMF/MF and `aether-render`'s
             // R8Unorm + Rg8Unorm GPU shader), eliminating per-frame scalar UV deinterleaving on Intel Macs.
             out.y_plane.resize(even_w * even_h, 0);
@@ -671,6 +704,10 @@ impl VtDecoder {
         unsafe { VTIsHardwareDecodeSupported(K_CM_VIDEO_CODEC_TYPE_HEVC) != 0 }
     }
 
+    pub fn av1_available() -> bool {
+        unsafe { VTIsHardwareDecodeSupported(K_CM_VIDEO_CODEC_TYPE_AV1) != 0 }
+    }
+
     pub fn h264_available() -> bool {
         // VideoToolbox H.264 is always present on macOS 12.3+ (Intel QuickSync / AMD UVD /
         // Apple Media Engine) and handles High-Profile CABAC streams that OpenH264 cannot decode,
@@ -679,8 +716,12 @@ impl VtDecoder {
     }
 
     pub fn new(codec: VideoCodec) -> Result<Self, String> {
+        if codec == VideoCodec::Av1 {
+            return Err("macOS VideoToolbox AV1 decode requires av1C box framing; stepping down to HEVC".into());
+        }
         let hw_reported = unsafe {
             VTIsHardwareDecodeSupported(match codec {
+                VideoCodec::Av1 => K_CM_VIDEO_CODEC_TYPE_AV1,
                 VideoCodec::Hevc => K_CM_VIDEO_CODEC_TYPE_HEVC,
                 VideoCodec::H264 => K_CM_VIDEO_CODEC_TYPE_H264,
             }) != 0
@@ -703,6 +744,8 @@ impl VtDecoder {
 
     pub fn name(&self) -> &'static str {
         match (self.codec, self.using_hw) {
+            (VideoCodec::Av1, true) => "VideoToolbox HW (AV1)",
+            (VideoCodec::Av1, false) => "VideoToolbox SW (AV1)",
             (VideoCodec::Hevc, true) => "VideoToolbox HW (HEVC)",
             (VideoCodec::Hevc, false) => "VideoToolbox SW (HEVC)",
             (VideoCodec::H264, true) => "VideoToolbox HW (H.264)",
@@ -744,6 +787,9 @@ impl VtDecoder {
                         ptr::null(),
                         &mut new_desc,
                     )
+                }
+                VideoCodec::Av1 => {
+                    return Err("VideoToolbox AV1 decode not enabled".into());
                 }
             };
             if status != 0 || new_desc.is_null() {
@@ -918,6 +964,7 @@ impl VtDecoder {
                         continue; // AUD
                     }
                 }
+                VideoCodec::Av1 => {}
             }
             self.avcc_buf
                 .extend_from_slice(&(nal.len() as u32).to_be_bytes());
@@ -1142,6 +1189,7 @@ unsafe fn extract_annexb_packet(
                         }
                     }
                 }
+                VideoCodec::Av1 => {}
             }
         }
     }
@@ -1361,6 +1409,7 @@ impl VtEncoder {
         let profile = match codec {
             VideoCodec::Hevc => kVTProfileLevel_HEVC_Main_AutoLevel,
             VideoCodec::H264 => kVTProfileLevel_H264_High_AutoLevel,
+            VideoCodec::Av1 => kVTProfileLevel_HEVC_Main_AutoLevel,
         };
         let _ = VTSessionSetProperty(
             session as VTSessionRef,
@@ -1461,6 +1510,7 @@ impl VtEncoder {
         bt709: bool,
     ) -> Result<Self, String> {
         let codec_type = match codec {
+            VideoCodec::Av1 => return Err("macOS VideoToolbox does not support hardware AV1 encoding".into()),
             VideoCodec::Hevc => K_CM_VIDEO_CODEC_TYPE_HEVC,
             VideoCodec::H264 => K_CM_VIDEO_CODEC_TYPE_H264,
         };
@@ -1563,6 +1613,7 @@ impl VtEncoder {
 
     pub fn name(&self) -> &'static str {
         match (self.codec, self.using_hw, self.low_latency_rc) {
+            (VideoCodec::Av1, _, _) => "VideoToolbox (AV1)",
             (VideoCodec::Hevc, true, true) => "VideoToolbox HW (HEVC Low-Latency)",
             (VideoCodec::Hevc, true, false) => "VideoToolbox HW (HEVC)",
             (VideoCodec::Hevc, false, _) => "VideoToolbox SW (HEVC)",

@@ -33,6 +33,8 @@ pub const FLAG_YUV444: u8 = 0b0000_0100;
 /// DXGI capture. Its capture timestamp is stale, so receivers must not feed it into the
 /// queuing-delay estimator that drives ABR.
 pub const FLAG_SYNTHETIC: u8 = 0b0000_1000;
+/// Shard carries an AV1 OBU video access unit (negotiated when both peers expose `CAP_AV1_CODEC`).
+pub const FLAG_CODEC_AV1: u8 = 0b0001_0000;
 pub const VIDEO_HEADER_LEN: usize = 20;
 pub const CURSOR_POS_DATAGRAM_LEN: usize = 14;
 pub const AUDIO_HEADER_LEN: usize = 11;
@@ -696,6 +698,17 @@ pub enum ControlMessage {
     /// mouse, wheel, and Ctrl+Alt+Del input while active. Sent only when `CAP_VIEW_ONLY_CONTROL`
     /// is granted; appended last to preserve bincode variant discriminants.
     SetViewOnlyMode {
+        enabled: bool,
+    },
+    /// Viewer requests a gradual Intra-Refresh wave spreading intra macroblocks/CTUs across
+    /// `wave_frames` consecutive P-frames to heal minor packet loss without a 10x IDR burst.
+    /// Sent only when `CAP_INTRA_REFRESH` is granted; appended last to preserve wire tags.
+    RequestIntraRefresh {
+        wave_frames: u16,
+    },
+    /// Viewer informs Host whether hardware AV1 decoding is enabled & available locally.
+    /// Sent only when `CAP_AV1_CODEC` is granted; appended last to preserve wire tags.
+    ConfigureAv1 {
         enabled: bool,
     },
 }
@@ -2435,6 +2448,21 @@ mod tests {
             ControlMessage::SetViewOnlyMode { enabled } => assert!(enabled),
             other => panic!("unexpected control message: {other:?}"),
         }
+
+        let ir = ControlMessage::RequestIntraRefresh { wave_frames: 15 };
+        let wire_ir = ir.encode_framed().unwrap();
+        match ControlMessage::decode_payload(&wire_ir[4..]).unwrap() {
+            ControlMessage::RequestIntraRefresh { wave_frames } => assert_eq!(wave_frames, 15),
+            other => panic!("unexpected control message: {other:?}"),
+        }
+
+        let av1 = ControlMessage::ConfigureAv1 { enabled: true };
+        let wire_av1 = av1.encode_framed().unwrap();
+        match ControlMessage::decode_payload(&wire_av1[4..]).unwrap() {
+            ControlMessage::ConfigureAv1 { enabled } => assert!(enabled),
+            other => panic!("unexpected control message: {other:?}"),
+        }
+        assert_eq!(FLAG_CODEC_AV1, 0b0001_0000);
 
         // Resumable file & recursive directory transfer frame roundtrip
         let pr = FileTransferFrame::PullRequestResumable {

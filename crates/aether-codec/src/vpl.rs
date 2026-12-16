@@ -416,6 +416,7 @@ fn extract_parameter_sets_from_annexb(data: &[u8], codec: VideoCodec) -> Vec<u8>
         let keep = match codec {
             VideoCodec::Hevc => matches!((hdr >> 1) & 0x3F, 32 | 33 | 34),
             VideoCodec::H264 => matches!(hdr & 0x1F, 7 | 8),
+            VideoCodec::Av1 => false,
         };
         if keep {
             out.extend_from_slice(&data[sc_pos..end_pos]);
@@ -460,6 +461,7 @@ fn ensure_keyframe_parameter_sets(
                     _ => {}
                 }
             }
+            VideoCodec::Av1 => return,
         }
     }
     if has_vps && has_sps && has_pps {
@@ -476,12 +478,16 @@ fn ensure_keyframe_parameter_sets(
 }
 
 fn is_annexb_keyframe(data: &[u8], codec: VideoCodec) -> bool {
+    if codec == VideoCodec::Av1 {
+        return crate::av1_obu::is_av1_keyframe(data);
+    }
     for (_, hdr_pos, _) in scan_annexb_nals(data) {
         let hdr = data[hdr_pos];
         let is_idr = match codec {
             VideoCodec::H264 => (hdr & 0x1F) == 5,
             // Cover all 6 ITU-T H.265 Table 7-1 IRAP NAL types (BLA 16..=18, IDR 19..=20, CRA 21).
             VideoCodec::Hevc => matches!((hdr >> 1) & 0x3F, 16..=21),
+            VideoCodec::Av1 => false,
         };
         if is_idr {
             return true;
@@ -615,11 +621,11 @@ impl VplEncoder {
             // Intel HEVC VDENC uses 32x32 CTUs on Gen11/Gen12/Xe: align both surface width and
             // height to 32 pixels for HEVC (16 for AVC) while `CropW x CropH` signals exact size.
             let default_surf_w = match codec {
-                VideoCodec::Hevc => align32(width),
+                VideoCodec::Av1 | VideoCodec::Hevc => align32(width),
                 VideoCodec::H264 => align16(width),
             };
             let default_surf_h = match codec {
-                VideoCodec::Hevc => align32(height),
+                VideoCodec::Av1 | VideoCodec::Hevc => align32(height),
                 VideoCodec::H264 => align16(height),
             };
 
@@ -1192,10 +1198,12 @@ impl VplEncoder {
             let info = &mut par.u.mfx;
             info.LowPower = low_power;
             info.CodecId = match codec {
+                VideoCodec::Av1 => MFX_CODEC_AV1,
                 VideoCodec::Hevc => MFX_CODEC_HEVC,
                 VideoCodec::H264 => MFX_CODEC_AVC,
             };
             info.CodecProfile = match codec {
+                VideoCodec::Av1 => MFX_PROFILE_AV1_MAIN,
                 VideoCodec::Hevc => MFX_PROFILE_HEVC_MAIN,
                 VideoCodec::H264 => MFX_PROFILE_AVC_HIGH,
             };
@@ -1209,7 +1217,7 @@ impl VplEncoder {
             // HEVC IdrInterval=1 makes every I-frame an IDR (0 on HEVC only makes frame 0 IDR!).
             info.IdrInterval = match codec {
                 VideoCodec::H264 => 0,
-                VideoCodec::Hevc => 1,
+                VideoCodec::Hevc | VideoCodec::Av1 => 1,
             };
             info.RateControlMethod = MFX_RATECONTROL_VBR;
             info.NumRefFrame = 1;
@@ -1495,6 +1503,12 @@ impl VplDecoder {
         *AVAIL.get_or_init(|| Self::probe_codec_hardware(VideoCodec::Hevc))
     }
 
+    /// Probes whether the local Intel GPU hardware supports AV1 (`MFX_CODEC_AV1`) decoding.
+    pub fn av1_available() -> bool {
+        static AVAIL: OnceLock<bool> = OnceLock::new();
+        *AVAIL.get_or_init(|| Self::probe_codec_hardware(VideoCodec::Av1))
+    }
+
     fn probe_codec_hardware(codec: VideoCodec) -> bool {
         let Ok(dec) = Self::new(codec) else {
             return false;
@@ -1504,10 +1518,12 @@ impl VplDecoder {
             query_in.AsyncDepth = 1;
             query_in.IOPattern = MFX_IOPATTERN_OUT_SYSTEM_MEMORY;
             query_in.u.mfx.CodecId = match codec {
+                VideoCodec::Av1 => MFX_CODEC_AV1,
                 VideoCodec::Hevc => MFX_CODEC_HEVC,
                 VideoCodec::H264 => MFX_CODEC_AVC,
             };
             query_in.u.mfx.CodecProfile = match codec {
+                VideoCodec::Av1 => MFX_PROFILE_AV1_MAIN,
                 VideoCodec::Hevc => MFX_PROFILE_HEVC_MAIN,
                 VideoCodec::H264 => MFX_PROFILE_AVC_HIGH,
             };
@@ -1607,6 +1623,7 @@ impl VplDecoder {
         }
 
         let codec_id = match self.codec {
+            VideoCodec::Av1 => MFX_CODEC_AV1,
             VideoCodec::Hevc => MFX_CODEC_HEVC,
             VideoCodec::H264 => MFX_CODEC_AVC,
         };
@@ -1632,11 +1649,11 @@ impl VplDecoder {
         }
 
         let min_surf_w = match self.codec {
-            VideoCodec::Hevc => align32(req_w.max(16)),
+            VideoCodec::Av1 | VideoCodec::Hevc => align32(req_w.max(16)),
             VideoCodec::H264 => align16(req_w.max(16)),
         };
         let min_surf_h = match self.codec {
-            VideoCodec::Hevc => align32(req_h.max(16)),
+            VideoCodec::Av1 | VideoCodec::Hevc => align32(req_h.max(16)),
             VideoCodec::H264 => align16(req_h.max(16)),
         };
         par.AsyncDepth = 1;
@@ -1830,7 +1847,9 @@ impl VplDecoder {
             y_plane: Vec::new(),
             u_plane: Vec::new(),
             v_plane: Vec::new(),
+            gpu_surface: None,
         });
+        out.gpu_surface = None;
         out.width = w as u32;
         out.height = h as u32;
         out.chroma = ChromaMode::Nv12;
@@ -1876,6 +1895,7 @@ impl VplDecoder {
             }
 
             let codec_id = match self.codec {
+                VideoCodec::Av1 => MFX_CODEC_AV1,
                 VideoCodec::Hevc => MFX_CODEC_HEVC,
                 VideoCodec::H264 => MFX_CODEC_AVC,
             };

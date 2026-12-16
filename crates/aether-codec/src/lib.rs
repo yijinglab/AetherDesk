@@ -13,16 +13,20 @@ mod d3d11_csc;
 mod mf_h264;
 #[cfg(target_os = "windows")]
 mod mf_h264_dec;
+pub mod av1_obu;
 pub mod dump;
+pub mod gpu_surface;
 pub mod h264_sps;
 pub mod negotiation;
 pub mod nv12_layout;
 pub mod rate_plan;
 
+pub use gpu_surface::{GpuDecodedSurface, LockedNv12View, StridedNv12Buffer};
 pub use negotiation::{
-    clamp_max_dims_for_tier, CodecNegotiator, CodecTier, HostHwHealthTracker,
-    HwDecodeEmptyOutcome, HwDecodeSlotTracker, TierDegradeTransition, CODEC_PROBE_TIMEOUT,
-    HOST_HW_MAX_OPEN_FAILURES, HW_DECODE_MAX_EMPTY_STREAK, OPENH264_FALLBACK_MAX_DIMS,
+    clamp_max_dims_for_tier, decide_weak_net_recovery, CodecNegotiator, CodecTier,
+    HostHwHealthTracker, HwDecodeEmptyOutcome, HwDecodeSlotTracker, TierDegradeTransition,
+    WeakNetRecoveryAction, CODEC_PROBE_TIMEOUT, HOST_HW_MAX_OPEN_FAILURES,
+    HW_DECODE_MAX_EMPTY_STREAK, OPENH264_FALLBACK_MAX_DIMS,
 };
 #[cfg(target_os = "windows")]
 mod amf;
@@ -313,6 +317,14 @@ impl HwEncoder {
         }
     }
 
+    fn request_intra_refresh(&mut self, wave_frames: u16) -> bool {
+        match self {
+            Self::Nvenc(n) => n.request_intra_refresh(wave_frames),
+            Self::Amf(a) => a.request_intra_refresh(wave_frames),
+            Self::Vpl(_) | Self::Mf(_) => false,
+        }
+    }
+
     fn set_idr_boost(&mut self, factor: u32) {
         match self {
             Self::Nvenc(n) => n.set_idr_boost(factor),
@@ -425,6 +437,7 @@ impl HwEncoder {
 const CODEC_TAG_H264_I420: u8 = 0x26;
 const CODEC_TAG_HEVC_I420: u8 = 0x27;
 const CODEC_TAG_HEVC_YUV444: u8 = 0x28;
+const CODEC_TAG_AV1_I420: u8 = 0x29;
 const CODEC_TAG_TILE_YUV444: u8 = 0x44;
 const CODEC_FLAG_KEYFRAME: u8 = 0x01;
 /// Set when 4:2:0 H.264 luma/chroma use BT.709 studio coefficients (`D3D11VideoProcessor`).
@@ -437,6 +450,7 @@ const TILE_DIM: usize = 32;
 pub enum VideoCodec {
     H264,
     Hevc,
+    Av1,
 }
 
 impl VideoCodec {
@@ -444,19 +458,21 @@ impl VideoCodec {
         match self {
             Self::H264 => "H.264",
             Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
         }
     }
 }
 
 /// Viewer-side codec choice: `Auto` uses H.265/HEVC when the local hardware decoder supports it
-/// (best quality per bit), `H264` forces H.264, `Hevc` requests H.265. The Host still falls back to
-/// H.264 when it has no hardware HEVC encoder.
+/// (best compatibility/quality balance), `H264` forces H.264, `Hevc` requests H.265, and `Av1`
+/// requests hardware AV1 (auto-stepping down to HEVC -> H.264 -> OpenH264 if unavailable).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CodecPreference {
     #[default]
     Auto,
     H264,
     Hevc,
+    Av1,
 }
 
 impl CodecPreference {
@@ -465,15 +481,17 @@ impl CodecPreference {
             "" | "auto" => Some(Self::Auto),
             "h264" | "h.264" | "avc" => Some(Self::H264),
             "h265" | "h.265" | "hevc" => Some(Self::Hevc),
+            "av1" | "av01" => Some(Self::Av1),
             _ => None,
         }
     }
 
-    /// Launcher combo-box index: `0` Auto, `1` H.264, `2` H.265.
+    /// Launcher combo-box index: `0` Auto, `1` H.264, `2` H.265, `3` AV1.
     pub fn from_index(index: i32) -> Self {
         match index {
             1 => Self::H264,
             2 => Self::Hevc,
+            3 => Self::Av1,
             _ => Self::Auto,
         }
     }
@@ -483,15 +501,25 @@ impl CodecPreference {
             Self::Auto => "auto",
             Self::H264 => "h264",
             Self::Hevc => "h265",
+            Self::Av1 => "av1",
         }
     }
 
     /// Resolves whether to request HEVC from the Host, plus a user-facing note when HEVC could not
-    /// be used because this machine lacks an HEVC decoder. In `Auto` mode the fallback to H.264 is
-    /// otherwise silent, which hides the ~2x bitrate-efficiency loss, so it is reported too.
+    /// be used because this machine lacks an HEVC decoder.
     pub fn resolve_hevc(self) -> (bool, Option<&'static str>) {
         match self {
             Self::H264 => (false, None),
+            Self::Av1 => {
+                if ScreenDecoder::av1_available() || ScreenDecoder::hevc_available() {
+                    (true, None)
+                } else {
+                    (
+                        false,
+                        Some("No AV1/H.265 decoder on this PC, using H.264"),
+                    )
+                }
+            }
             Self::Auto => {
                 if ScreenDecoder::hevc_available() {
                     (true, None)
@@ -522,11 +550,12 @@ pub fn is_keyframe_packet(packet: &[u8]) -> bool {
     packet.len() >= CODEC_HEADER_LEN && (packet[1] & CODEC_FLAG_KEYFRAME) != 0
 }
 
-/// Inspects the 1-byte packet tag to identify `H.264` or `HEVC` (`None` for YUV444 tiles or invalid).
+/// Inspects the 1-byte packet tag to identify `H.264`, `HEVC`, or `AV1` (`None` for YUV444 tiles or invalid).
 pub fn packet_video_codec(packet: &[u8]) -> Option<VideoCodec> {
     match *packet.first()? {
         CODEC_TAG_H264_I420 => Some(VideoCodec::H264),
         CODEC_TAG_HEVC_I420 | CODEC_TAG_HEVC_YUV444 => Some(VideoCodec::Hevc),
+        CODEC_TAG_AV1_I420 => Some(VideoCodec::Av1),
         _ => None,
     }
 }
@@ -603,6 +632,27 @@ pub struct DecodedYuvPlanes {
     pub u_plane: Vec<u8>,
     /// Planar `V` (`I420`/`Yuv444`), or empty when `chroma == ChromaMode::Nv12`.
     pub v_plane: Vec<u8>,
+    /// Optional native GPU zero-copy NV12 surface (`IOSurface`/`CVPixelBuffer` on macOS,
+    /// `ID3D11Texture2D` staging ring on Windows, or 256-byte-aligned strided NV12).
+    /// When `Some`, `y_plane`/`u_plane` may be empty to avoid intermediate CPU copies.
+    pub gpu_surface: Option<std::sync::Arc<gpu_surface::GpuDecodedSurface>>,
+}
+
+impl DecodedYuvPlanes {
+    /// Materializes tightly packed `y_plane`/`u_plane` from `gpu_surface` if needed by a CPU path.
+    pub fn materialize_cpu_planes(&mut self) -> bool {
+        if !self.y_plane.is_empty() {
+            return true;
+        }
+        if let Some(ref surf) = self.gpu_surface {
+            if surf.copy_into_tight_nv12(&mut self.y_plane, &mut self.u_plane) {
+                self.v_plane.clear();
+                self.chroma = ChromaMode::Nv12;
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Default H.264 output limit: follows the Host's native resolution up to [`MAX_STREAM_DIMS`].
@@ -819,6 +869,7 @@ pub struct ScreenEncoder {
     /// Human-readable name of the H.264 backend in use.
     backend: String,
     /// Viewer-requested codec; `active_codec` reflects what the hardware actually opened.
+    av1_requested: bool,
     hevc_requested: bool,
     active_codec: VideoCodec,
     /// Latched when peer negotiation degrades to Tier-2 `OpenH264Software` (Constrained Baseline
@@ -844,6 +895,8 @@ pub struct ScreenEncoder {
     /// fresh IDR keyframe actually emerges.
     discard_until_idr: bool,
     idr_submitted_since_drop: bool,
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    av1_failed: bool,
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     hevc_failed: bool,
     /// GPU `BGRA -> NV12` scaler and color-space converter (`ID3D11VideoProcessor`).
@@ -930,6 +983,7 @@ impl ScreenEncoder {
             i420_u: Vec::new(),
             i420_v: Vec::new(),
             backend: String::new(),
+            av1_requested: false,
             hevc_requested: false,
             active_codec: VideoCodec::H264,
             force_openh264: false,
@@ -945,6 +999,8 @@ impl ScreenEncoder {
             micro_dirty: false,
             discard_until_idr: true,
             idr_submitted_since_drop: false,
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+            av1_failed: false,
             #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             hevc_failed: false,
             #[cfg(target_os = "windows")]
@@ -1043,6 +1099,22 @@ impl ScreenEncoder {
 
     pub fn request_keyframe(&mut self) {
         self.force_next_idr = true;
+    }
+
+    /// Requests an on-demand hardware gradual Intra-Refresh wave spanning `wave_frames` P-frames.
+    /// Returns `true` when the active hardware encoder natively scheduled the wave; returns `false`
+    /// (without touching `force_next_idr`) when the backend does not support Intra-Refresh so the
+    /// caller can decide whether to fall back to a full IDR.
+    pub fn request_intra_refresh(&mut self, wave_frames: u16) -> bool {
+        if self.yuv444 && !self.hw_yuv444_active {
+            return false;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(hw) = self.hw.as_mut() {
+            return hw.request_intra_refresh(wave_frames);
+        }
+        let _ = wave_frames;
+        false
     }
 
     /// Notifies the encoder that an already-encoded frame was dropped locally (e.g. send buffer
@@ -1175,6 +1247,43 @@ impl ScreenEncoder {
         }
     }
 
+    /// Enables or disables hardware AV1 encoding requested by the Viewer (`ConfigureAv1`).
+    pub fn set_av1(&mut self, enabled: bool) {
+        if self.av1_requested == enabled {
+            return;
+        }
+        self.av1_requested = enabled;
+        self.force_next_idr = true;
+        self.discard_until_idr = true;
+        self.idr_submitted_since_drop = false;
+        #[cfg(target_os = "windows")]
+        {
+            self.hw = None;
+            self.hw_yuv444_active = false;
+            self.last_d3d11_surface = None;
+            self.consecutive_empty_hw_submits = 0;
+            self.last_hw_output_at = None;
+            if enabled {
+                self.av1_failed = false;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.vt_hw = None;
+            if enabled {
+                self.av1_failed = false;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.gst_hw = None;
+            self.gst_empty_submits = 0;
+            if enabled {
+                self.av1_failed = false;
+            }
+        }
+    }
+
     /// Selects the codec requested by the Viewer. Reopens the hardware encoder on change.
     pub fn set_codec(&mut self, hevc: bool) {
         if self.hevc_requested == hevc {
@@ -1222,6 +1331,7 @@ impl ScreenEncoder {
         }
         self.force_openh264 = force;
         if force {
+            self.av1_requested = false;
             self.hevc_requested = false;
             self.active_codec = VideoCodec::H264;
         }
@@ -1315,6 +1425,8 @@ impl ScreenEncoder {
         {
             if self.force_openh264 || self.hw.is_none() {
                 Some(CodecTier::OpenH264Software)
+            } else if self.active_codec == VideoCodec::Av1 {
+                Some(CodecTier::Av1Hardware)
             } else if self.active_codec == VideoCodec::Hevc {
                 Some(CodecTier::HevcHardware)
             } else {
@@ -1325,6 +1437,8 @@ impl ScreenEncoder {
         {
             if self.force_openh264 || self.vt_hw.is_none() {
                 Some(CodecTier::OpenH264Software)
+            } else if self.active_codec == VideoCodec::Av1 {
+                Some(CodecTier::Av1Hardware)
             } else if self.active_codec == VideoCodec::Hevc {
                 Some(CodecTier::HevcHardware)
             } else {
@@ -1335,6 +1449,8 @@ impl ScreenEncoder {
         {
             if self.force_openh264 || self.gst_hw.is_none() {
                 Some(CodecTier::OpenH264Software)
+            } else if self.active_codec == VideoCodec::Av1 {
+                Some(CodecTier::Av1Hardware)
             } else if self.active_codec == VideoCodec::Hevc {
                 Some(CodecTier::HevcHardware)
             } else {
@@ -1357,12 +1473,18 @@ impl ScreenEncoder {
         }
         #[cfg(target_os = "windows")]
         {
-            self.hw_health.permanent_tier_floor(
+            if let Some(floor) = self.hw_health.permanent_tier_floor(
                 self.force_openh264,
                 hardware_encoding_allowed(),
                 self.hevc_requested,
                 self.hevc_failed,
-            )
+            ) {
+                return Some(floor);
+            }
+            if self.av1_requested && self.av1_failed && self.active_codec == VideoCodec::Hevc {
+                return Some(CodecTier::HevcHardware);
+            }
+            None
         }
         #[cfg(target_os = "macos")]
         {
@@ -1373,6 +1495,9 @@ impl ScreenEncoder {
                 if self.hevc_requested && self.hevc_failed && self.active_codec == VideoCodec::H264
                 {
                     return Some(CodecTier::AvcHardware);
+                }
+                if self.av1_requested && self.av1_failed && self.active_codec == VideoCodec::Hevc {
+                    return Some(CodecTier::HevcHardware);
                 }
                 return None;
             }
@@ -1391,6 +1516,9 @@ impl ScreenEncoder {
                 if self.hevc_requested && self.hevc_failed && self.active_codec == VideoCodec::H264
                 {
                     return Some(CodecTier::AvcHardware);
+                }
+                if self.av1_requested && self.av1_failed && self.active_codec == VideoCodec::Hevc {
+                    return Some(CodecTier::HevcHardware);
                 }
                 return None;
             }
@@ -1539,6 +1667,7 @@ impl ScreenEncoder {
             self.last_d3d11_surface = None;
             self.hw_retry_after = None;
             self.gpu_csc_failed = false;
+            self.av1_failed = false;
             self.hevc_failed = false;
             self.nvenc_failed_device_key = None;
             self.amf_failed_device_key = None;
@@ -1630,7 +1759,9 @@ impl ScreenEncoder {
             .as_ref()
             .map_or((enc_w, enc_h), |c| c.dst_dims());
         let dev_key = input.device.as_raw() as usize;
-        let mut used_codec = if self.hevc_requested && !self.hevc_failed {
+        let mut used_codec = if self.av1_requested && !self.av1_failed && !self.yuv444 {
+            VideoCodec::Av1
+        } else if self.hevc_requested && !self.hevc_failed {
             VideoCodec::Hevc
         } else {
             VideoCodec::H264
@@ -1700,7 +1831,10 @@ impl ScreenEncoder {
         self.hw = None;
         self.hw_yuv444_active = false;
         self.last_d3d11_surface = None;
-        if nvenc_allowed() && self.nvenc_failed_device_key != Some(dev_key) {
+        if nvenc_allowed()
+            && self.nvenc_failed_device_key != Some(dev_key)
+            && used_codec != VideoCodec::Av1
+        {
             let mut nv_res = open_nvenc_with_fallback(
                 &input.device,
                 enc_w,
@@ -1811,6 +1945,27 @@ impl ScreenEncoder {
                 u32::from(self.target_fps),
                 used_codec,
             );
+            if amf_res.is_err() && used_codec == VideoCodec::Av1 {
+                tracing::warn!(
+                    "AMD AMF Direct AV1 unavailable ({}); stepping down to HEVC",
+                    amf_res.as_ref().err().map(String::as_str).unwrap_or_default()
+                );
+                self.av1_failed = true;
+                used_codec = if self.hevc_requested && !self.hevc_failed {
+                    VideoCodec::Hevc
+                } else {
+                    VideoCodec::H264
+                };
+                amf_res = amf::AmfEncoder::new_d3d11(
+                    &input.device,
+                    &input.context,
+                    enc_w,
+                    enc_h,
+                    self.target_bitrate_kbps,
+                    u32::from(self.target_fps),
+                    used_codec,
+                );
+            }
             if amf_res.is_err() && used_codec == VideoCodec::Hevc {
                 if let Ok(enc_h264) = amf::AmfEncoder::new_d3d11(
                     &input.device,
@@ -1876,6 +2031,27 @@ impl ScreenEncoder {
                 u32::from(self.target_fps),
                 used_codec,
             );
+            if vpl_res.is_err() && used_codec == VideoCodec::Av1 {
+                tracing::warn!(
+                    "Intel oneVPL Direct AV1 unavailable ({}); stepping down to HEVC",
+                    vpl_res.as_ref().err().map(String::as_str).unwrap_or_default()
+                );
+                self.av1_failed = true;
+                used_codec = if self.hevc_requested && !self.hevc_failed {
+                    VideoCodec::Hevc
+                } else {
+                    VideoCodec::H264
+                };
+                vpl_res = vpl::VplEncoder::new_d3d11(
+                    &input.device,
+                    &input.context,
+                    enc_w,
+                    enc_h,
+                    self.target_bitrate_kbps,
+                    u32::from(self.target_fps),
+                    used_codec,
+                );
+            }
             if vpl_res.is_err() && used_codec == VideoCodec::Hevc {
                 if let Ok(enc_h264) = vpl::VplEncoder::new_d3d11(
                     &input.device,
@@ -1980,6 +2156,26 @@ impl ScreenEncoder {
             true,
             used_codec,
         );
+        if open_result.is_err() && used_codec == VideoCodec::Av1 {
+            if let Err(err) = &open_result {
+                tracing::warn!("hardware AV1 MFT encoder unavailable, falling back to HEVC: {err}");
+            }
+            self.av1_failed = true;
+            used_codec = if self.hevc_requested && !self.hevc_failed {
+                VideoCodec::Hevc
+            } else {
+                VideoCodec::H264
+            };
+            open_result = mf_h264::MfH264Encoder::new_with_d3d11(
+                enc_w,
+                enc_h,
+                self.target_bitrate_kbps,
+                u32::from(self.target_fps),
+                Some((&input.device, input.adapter_luid)),
+                true,
+                used_codec,
+            );
+        }
         if open_result.is_err() && used_codec == VideoCodec::Hevc {
             if let Err(err) = &open_result {
                 tracing::warn!("hardware HEVC encoder unavailable, falling back to H.264: {err}");
@@ -2659,7 +2855,9 @@ impl ScreenEncoder {
                     .is_none_or(|until| std::time::Instant::now() >= until);
             if hw_allowed {
                 self.hw_retry_after = None;
-                let want_codec = if self.hevc_requested && !self.hevc_failed {
+                let want_codec = if self.av1_requested && !self.av1_failed {
+                    VideoCodec::Av1
+                } else if self.hevc_requested && !self.hevc_failed {
                     VideoCodec::Hevc
                 } else {
                     VideoCodec::H264
@@ -2677,6 +2875,26 @@ impl ScreenEncoder {
                         u32::from(self.target_fps),
                         chosen_codec,
                     );
+                    if let Err(ref av1_err) = open_res {
+                        if chosen_codec == VideoCodec::Av1 {
+                            tracing::warn!(
+                                "Linux VAAPI/NVENC AV1 unavailable ({av1_err}); stepping down to HEVC/H.264 HW"
+                            );
+                            self.av1_failed = true;
+                            chosen_codec = if self.hevc_requested && !self.hevc_failed {
+                                VideoCodec::Hevc
+                            } else {
+                                VideoCodec::H264
+                            };
+                            open_res = linux_hw::GstHwEncoder::open(
+                                hw_w,
+                                hw_h,
+                                self.target_bitrate_kbps,
+                                u32::from(self.target_fps),
+                                chosen_codec,
+                            );
+                        }
+                    }
                     if let Err(ref hevc_err) = open_res {
                         if chosen_codec == VideoCodec::Hevc {
                             tracing::warn!(
@@ -3279,6 +3497,9 @@ impl ScreenEncoder {
 
     #[cfg(target_os = "macos")]
     fn ensure_vt_encoder(&mut self, hw_w: u32, hw_h: u32, bt709: bool) -> bool {
+        if self.av1_requested {
+            self.av1_failed = true;
+        }
         let want_codec = if self.hevc_requested && !self.hevc_failed {
             VideoCodec::Hevc
         } else {
@@ -3583,6 +3804,7 @@ fn wrap_h264_packet(
         VideoCodec::H264 => CODEC_TAG_H264_I420,
         VideoCodec::Hevc if is_yuv444 => CODEC_TAG_HEVC_YUV444,
         VideoCodec::Hevc => CODEC_TAG_HEVC_I420,
+        VideoCodec::Av1 => CODEC_TAG_AV1_I420,
     });
     out.push(flags);
     out.extend_from_slice(&width.to_be_bytes());
@@ -3604,6 +3826,7 @@ pub struct ScreenDecoder {
     force_openh264: bool,
     h264_hw_degrade_reason: Option<String>,
     hevc_degrade_reason: Option<String>,
+    av1_degrade_reason: Option<String>,
     #[cfg(target_os = "windows")]
     hw: Option<HwDecoder>,
     #[cfg(target_os = "windows")]
@@ -3613,9 +3836,15 @@ pub struct ScreenDecoder {
     #[cfg(target_os = "windows")]
     hevc_failed: bool,
     #[cfg(target_os = "windows")]
+    hw_av1: Option<HwDecoder>,
+    #[cfg(target_os = "windows")]
+    av1_failed: bool,
+    #[cfg(target_os = "windows")]
     h264_tracker: HwDecodeSlotTracker,
     #[cfg(target_os = "windows")]
     hevc_tracker: HwDecodeSlotTracker,
+    #[cfg(target_os = "windows")]
+    av1_tracker: HwDecodeSlotTracker,
     #[cfg(target_os = "macos")]
     vt_h264: Option<videotoolbox::VtDecoder>,
     #[cfg(target_os = "macos")]
@@ -3629,9 +3858,13 @@ pub struct ScreenDecoder {
     #[cfg(target_os = "linux")]
     gst_hevc: Option<linux_hw::GstHwDecoder>,
     #[cfg(target_os = "linux")]
+    gst_av1: Option<linux_hw::GstHwDecoder>,
+    #[cfg(target_os = "linux")]
     gst_h264_failed: bool,
     #[cfg(target_os = "linux")]
     gst_hevc_failed: bool,
+    #[cfg(target_os = "linux")]
+    gst_av1_failed: bool,
     /// Set after switching decoders mid-stream: P-frames are refused until the next keyframe.
     awaiting_keyframe: bool,
     active_stream: Option<(u8, u32, u32)>,
@@ -3656,6 +3889,7 @@ impl ScreenDecoder {
             force_openh264: false,
             h264_hw_degrade_reason: None,
             hevc_degrade_reason: None,
+            av1_degrade_reason: None,
             #[cfg(target_os = "windows")]
             hw: None,
             #[cfg(target_os = "windows")]
@@ -3665,9 +3899,15 @@ impl ScreenDecoder {
             #[cfg(target_os = "windows")]
             hevc_failed: false,
             #[cfg(target_os = "windows")]
+            hw_av1: None,
+            #[cfg(target_os = "windows")]
+            av1_failed: false,
+            #[cfg(target_os = "windows")]
             h264_tracker: HwDecodeSlotTracker::default(),
             #[cfg(target_os = "windows")]
             hevc_tracker: HwDecodeSlotTracker::default(),
+            #[cfg(target_os = "windows")]
+            av1_tracker: HwDecodeSlotTracker::default(),
             #[cfg(target_os = "macos")]
             vt_h264: None,
             #[cfg(target_os = "macos")]
@@ -3681,9 +3921,13 @@ impl ScreenDecoder {
             #[cfg(target_os = "linux")]
             gst_hevc: None,
             #[cfg(target_os = "linux")]
+            gst_av1: None,
+            #[cfg(target_os = "linux")]
             gst_h264_failed: false,
             #[cfg(target_os = "linux")]
             gst_hevc_failed: false,
+            #[cfg(target_os = "linux")]
+            gst_av1_failed: false,
             awaiting_keyframe: true,
             active_stream: None,
             backend: String::new(),
@@ -3707,8 +3951,10 @@ impl ScreenDecoder {
             {
                 self.hw = None;
                 self.hw_hevc = None;
+                self.hw_av1 = None;
                 self.hw_failed = true;
                 self.hevc_failed = true;
+                self.av1_failed = true;
             }
             #[cfg(target_os = "macos")]
             {
@@ -3721,8 +3967,10 @@ impl ScreenDecoder {
             {
                 self.gst_h264 = None;
                 self.gst_hevc = None;
+                self.gst_av1 = None;
                 self.gst_h264_failed = true;
                 self.gst_hevc_failed = true;
+                self.gst_av1_failed = true;
             }
         }
     }
@@ -3913,7 +4161,9 @@ impl ScreenDecoder {
                                     y_plane: Vec::new(),
                                     u_plane: Vec::new(),
                                     v_plane: Vec::new(),
+                                    gpu_surface: None,
                                 });
+                        out.gpu_surface = None;
                         copy_strided_plane_into(yuv.y(), sy, dw, dh, &mut out.y_plane);
                         copy_strided_plane_into(yuv.u(), su, dw / 2, dh / 2, &mut out.u_plane);
                         copy_strided_plane_into(yuv.v(), sv, dw / 2, dh / 2, &mut out.v_plane);
@@ -4064,6 +4314,86 @@ impl ScreenDecoder {
                     .unwrap_or_else(|| "no HEVC hardware decoder available".to_string());
                 Err(CodecError::CodecDegradeRequired(VideoCodec::Hevc, reason))
             }
+            CODEC_TAG_AV1_I420 => {
+                let stream_sig = (tag, width, height);
+                if !is_keyframe && (self.awaiting_keyframe || self.active_stream != Some(stream_sig))
+                {
+                    self.awaiting_keyframe = true;
+                    return Err(CodecError::NeedKeyframe);
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    if is_keyframe && self.active_stream != Some(stream_sig) {
+                        self.av1_tracker.on_stream_reset();
+                    }
+                    if let Some(result) = self.decode_mf_hardware(
+                        VideoCodec::Av1,
+                        packet,
+                        width,
+                        height,
+                        bt709,
+                        is_keyframe,
+                        recycle,
+                    ) {
+                        if matches!(&result, Ok(Some(_)))
+                            || (is_keyframe
+                                && matches!(&result, Ok(None))
+                                && !self.awaiting_keyframe)
+                        {
+                            self.active_stream = Some(stream_sig);
+                        }
+                        return result;
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if !self.force_openh264 && hardware_decoding_allowed() && !self.gst_av1_failed {
+                    let needs_reopen = self
+                        .gst_av1
+                        .as_ref()
+                        .is_none_or(|d| !d.matches_dims(width, height));
+                    if needs_reopen {
+                        self.gst_av1 = None;
+                        match linux_hw::GstHwDecoder::open(VideoCodec::Av1, width, height) {
+                            Ok(d) => {
+                                tracing::info!("AV1 decoder: {}", d.name());
+                                self.backend = d.name().to_string();
+                                self.gst_av1 = Some(d);
+                            }
+                            Err(err) => {
+                                self.gst_av1_failed = true;
+                                self.av1_degrade_reason = Some(err.clone());
+                                return Err(CodecError::CodecDegradeRequired(VideoCodec::Av1, err));
+                            }
+                        }
+                    }
+                    if let Some(gst) = self.gst_av1.as_mut() {
+                        match gst.decode_into(packet, width, height, bt709, recycle) {
+                            Ok(Some(planes)) => {
+                                self.awaiting_keyframe = false;
+                                self.active_stream = Some(stream_sig);
+                                return Ok(Some(planes));
+                            }
+                            Ok(None) => {
+                                if is_keyframe {
+                                    self.active_stream = Some(stream_sig);
+                                }
+                                return Ok(None);
+                            }
+                            Err(err) => {
+                                self.gst_av1 = None;
+                                self.gst_av1_failed = true;
+                                self.av1_degrade_reason = Some(err.clone());
+                                return Err(CodecError::CodecDegradeRequired(VideoCodec::Av1, err));
+                            }
+                        }
+                    }
+                }
+                let reason = self
+                    .av1_degrade_reason
+                    .clone()
+                    .unwrap_or_else(|| "no AV1 hardware decoder available".to_string());
+                Err(CodecError::CodecDegradeRequired(VideoCodec::Av1, reason))
+            }
             CODEC_TAG_TILE_YUV444 => {
                 if width != self.tile_w || height != self.tile_h {
                     if !is_keyframe {
@@ -4105,7 +4435,9 @@ impl ScreenDecoder {
                     y_plane: Vec::new(),
                     u_plane: Vec::new(),
                     v_plane: Vec::new(),
+                    gpu_surface: None,
                 });
+                out.gpu_surface = None;
                 out.width = width;
                 out.height = height;
                 out.chroma = ChromaMode::Yuv444;
@@ -4127,6 +4459,33 @@ impl ScreenDecoder {
     /// Name of the H.264 decoder currently in use (empty until the first H.264 packet).
     pub fn backend_name(&self) -> &str {
         &self.backend
+    }
+
+    /// Whether hardware AV1 decoding is available on this machine.
+    pub fn av1_available() -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            hardware_decoding_allowed()
+                && (nvdec::NvdecDecoder::av1_available()
+                    || (amf_allowed() && amf::AmfDecoder::av1_available())
+                    || (vpl_allowed() && vpl::VplDecoder::av1_available())
+                    || mf_h264_dec::MfH264Decoder::av1_available())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // Keep false until VideoToolbox av1C box framing is wired; VtDecoder::av1_available()
+            // probes Apple Silicon M3+ hardware readiness for diagnostics.
+            let _ = videotoolbox::VtDecoder::av1_available();
+            false
+        }
+        #[cfg(target_os = "linux")]
+        {
+            hardware_decoding_allowed() && linux_hw::GstHwDecoder::av1_available()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            false
+        }
     }
 
     /// Whether HEVC hardware decoding is available on this machine.
@@ -4234,6 +4593,11 @@ impl ScreenDecoder {
                 &mut self.hevc_failed,
                 &mut self.hevc_tracker,
             ),
+            VideoCodec::Av1 => (
+                &mut self.hw_av1,
+                &mut self.av1_failed,
+                &mut self.av1_tracker,
+            ),
         };
         if *failed {
             return None;
@@ -4255,6 +4619,13 @@ impl ScreenDecoder {
                     tracing::warn!("Hardware {} decoder unavailable: {err}", codec.label());
                     *failed = true;
                     match codec {
+                        VideoCodec::Av1 => {
+                            self.av1_degrade_reason = Some(err.clone());
+                            return Some(Err(CodecError::CodecDegradeRequired(
+                                VideoCodec::Av1,
+                                err,
+                            )));
+                        }
                         VideoCodec::Hevc => {
                             self.hevc_degrade_reason = Some(err.clone());
                             return Some(Err(CodecError::CodecDegradeRequired(
@@ -4359,6 +4730,13 @@ impl ScreenDecoder {
             *slot = None;
             *failed = true;
             match codec {
+                VideoCodec::Av1 => {
+                    self.av1_degrade_reason = Some(failure_err.clone());
+                    return Some(Err(CodecError::CodecDegradeRequired(
+                        VideoCodec::Av1,
+                        failure_err,
+                    )));
+                }
                 VideoCodec::Hevc => {
                     self.hevc_degrade_reason = Some(failure_err.clone());
                     return Some(Err(CodecError::CodecDegradeRequired(

@@ -26,6 +26,7 @@ pub type CUvideoctxlock = *mut c_void;
 pub type cudaVideoCodec = i32;
 pub const CUDA_VIDEO_CODEC_H264: cudaVideoCodec = 4;
 pub const CUDA_VIDEO_CODEC_HEVC: cudaVideoCodec = 8;
+pub const CUDA_VIDEO_CODEC_AV1: cudaVideoCodec = 11;
 
 pub type cudaVideoChromaFormat = i32;
 pub const CUDA_VIDEO_CHROMA_420: cudaVideoChromaFormat = 1;

@@ -201,6 +201,7 @@ pub struct AmfEncoder {
     last_emitted_at: Instant,
     ready_queue: VecDeque<(Vec<u8>, bool)>,
     pending_force_idr: bool,
+    intra_refresh_remaining: u16,
     idr_boost: u32,
     qp_cap_released: bool,
     sharpness_boost: bool,
@@ -275,6 +276,7 @@ impl AmfEncoder {
             }
 
             let comp_id = match codec {
+                VideoCodec::Av1 => wide_z("AMFVideoEncoder_AV1"),
                 VideoCodec::Hevc => wide_z("AMFVideoEncoderHW_HEVC"),
                 VideoCodec::H264 => wide_z("AMFVideoEncoderVCE_AVC"),
             };
@@ -295,6 +297,9 @@ impl AmfEncoder {
             }
 
             let label = match codec {
+                VideoCodec::Av1 => {
+                    "AMD AMF Direct (VRAM zero-copy, AV1 ULL)".to_string()
+                }
                 VideoCodec::Hevc => {
                     "AMD AMF Direct (VRAM zero-copy, HEVC High L5.2 ULL)".to_string()
                 }
@@ -322,6 +327,7 @@ impl AmfEncoder {
                 last_emitted_at: Instant::now(),
                 ready_queue: VecDeque::with_capacity(4),
                 pending_force_idr: true,
+                intra_refresh_remaining: 0,
                 idr_boost: 3,
                 qp_cap_released: false,
                 sharpness_boost: false,
@@ -374,7 +380,7 @@ impl AmfEncoder {
             self.height,
         ));
         match self.codec {
-            VideoCodec::Hevc => (bitrate_bps / 2).clamp(min_vbv.max(4_000_000), 80_000_000),
+            VideoCodec::Av1 | VideoCodec::Hevc => (bitrate_bps / 2).clamp(min_vbv.max(4_000_000), 80_000_000),
             // Polaris VCE 3.4 H.264 high-bitrate protection (FFmpeg #7591): above 30 Mbps, VCE 3.4's
             // fixed-point RC divider requires a >= 1.0s VBV buffer size to prevent bitrate inversion
             // and severe macroblock mosaic.
@@ -427,6 +433,36 @@ impl AmfEncoder {
         self.last_rate_update = Instant::now();
 
         match self.codec {
+            VideoCodec::Av1 => {
+                // AMD RDNA3+ AV1 hardware encoder (`AMFVideoEncoder_AV1`) low-latency profile.
+                let _ = try_set_prop(self.encoder, "Av1Usage", AMFVariantStruct::from_i64(2));
+                let _ = try_set_prop(self.encoder, "Av1QualityPreset", AMFVariantStruct::from_i64(30));
+                let _ = try_set_prop(self.encoder, "Av1RateControlMethod", AMFVariantStruct::from_i64(2));
+                set_prop(
+                    self.encoder,
+                    "Av1FrameSize",
+                    AMFVariantStruct::from_size(self.width as i32, self.height as i32),
+                );
+                set_prop(self.encoder, "Av1FrameRate", AMFVariantStruct::from_rate(enc_fps, 1));
+                set_prop(
+                    self.encoder,
+                    "Av1TargetBitrate",
+                    AMFVariantStruct::from_i64(bitrate_bps as i64),
+                );
+                let _ = try_set_prop(
+                    self.encoder,
+                    "Av1PeakBitrate",
+                    AMFVariantStruct::from_i64(peak_bps as i64),
+                );
+                let _ = try_set_prop(
+                    self.encoder,
+                    "Av1VBVBufferSize",
+                    AMFVariantStruct::from_i64(vbv_bits as i64),
+                );
+                let _ = try_set_prop(self.encoder, "Av1GOPSize", AMFVariantStruct::from_i64(600));
+                let _ = try_set_prop(self.encoder, "Av1HeaderInsertionMode", AMFVariantStruct::from_i64(2));
+                let _ = try_set_prop(self.encoder, "Av1QueryTimeout", AMFVariantStruct::from_i64(1));
+            }
             VideoCodec::Hevc => {
                 // Usage 2 = LOW_LATENCY MUST be preferred on AMD Polaris / VCE 3.4: `HevcUsage = 1`
                 // (`ULTRA_LOW_LATENCY`) locks `HevcProfileLevel` (at L4.1, breaking 4K 3840x2160!),
@@ -685,6 +721,39 @@ impl AmfEncoder {
         self.pending_force_idr = true;
     }
 
+    /// Triggers an on-demand AMD AMF gradual Intra-Refresh wave spanning `wave_frames` frames.
+    pub fn request_intra_refresh(&mut self, wave_frames: u16) -> bool {
+        let wave = wave_frames.clamp(5, 60);
+        let _lock = AmfD3d11Lock::acquire(self.multithread.as_ref());
+        let ok = unsafe {
+            match self.codec {
+                VideoCodec::H264 => {
+                    let total_mbs = ((self.width + 15) / 16) * ((self.height + 15) / 16);
+                    let per_slot = (total_mbs.div_ceil(u32::from(wave))).max(1) as i64;
+                    try_set_prop(
+                        self.encoder,
+                        "IntraRefreshMBsNumberPerSlot",
+                        AMFVariantStruct::from_i64(per_slot),
+                    )
+                }
+                VideoCodec::Hevc => {
+                    let total_ctus = ((self.width + 63) / 64) * ((self.height + 63) / 64);
+                    let per_slot = (total_ctus.div_ceil(u32::from(wave))).max(1) as i64;
+                    try_set_prop(
+                        self.encoder,
+                        "HevcIntraRefreshNumCTUsPerSlot",
+                        AMFVariantStruct::from_i64(per_slot),
+                    )
+                }
+                VideoCodec::Av1 => false,
+            }
+        };
+        if ok {
+            self.intra_refresh_remaining = wave;
+        }
+        ok
+    }
+
     pub fn set_idr_boost(&mut self, factor: u32) {
         let clamped = factor.clamp(1, 8);
         if self.idr_boost == clamped {
@@ -715,6 +784,10 @@ impl AmfEncoder {
         let _lock = AmfD3d11Lock::acquire(self.multithread.as_ref());
         unsafe {
             match self.codec {
+                VideoCodec::Av1 => {
+                    let _ = try_set_prop(self.encoder, "Av1MinQIndex_I", AMFVariantStruct::from_i64(20));
+                    let _ = try_set_prop(self.encoder, "Av1MaxQIndex_P", AMFVariantStruct::from_i64((max_qp_p * 5).min(220)));
+                }
                 VideoCodec::Hevc => {
                     let _ = try_set_prop(
                         self.encoder,
@@ -806,6 +879,25 @@ impl AmfEncoder {
         let _lock = AmfD3d11Lock::acquire(self.multithread.as_ref());
         unsafe {
             match self.codec {
+                VideoCodec::Av1 => {
+                    if fps_changed {
+                        let _ = try_set_prop(
+                            self.encoder,
+                            "Av1FrameRate",
+                            AMFVariantStruct::from_rate(enc_fps, 1),
+                        );
+                    }
+                    let _ = try_set_prop(
+                        self.encoder,
+                        "Av1TargetBitrate",
+                        AMFVariantStruct::from_i64(bitrate_bps as i64),
+                    );
+                    let _ = try_set_prop(
+                        self.encoder,
+                        "Av1PeakBitrate",
+                        AMFVariantStruct::from_i64(peak_bps as i64),
+                    );
+                }
                 VideoCodec::Hevc => {
                     if fps_changed {
                         set_prop(
@@ -964,6 +1056,18 @@ impl AmfEncoder {
 
                 if tag_idr {
                     match self.codec {
+                        VideoCodec::Av1 => {
+                            set_surface_prop(
+                                surface,
+                                "Av1ForceFrameType",
+                                AMFVariantStruct::from_i64(1),
+                            );
+                            set_surface_prop(
+                                surface,
+                                "Av1ForceInsertSequenceHeader",
+                                AMFVariantStruct::from_bool(true),
+                            );
+                        }
                         VideoCodec::Hevc => {
                             set_surface_prop(
                                 surface,
@@ -1043,6 +1147,28 @@ impl AmfEncoder {
             {
                 let _lock = AmfD3d11Lock::acquire(self.multithread.as_ref());
                 let _ = ((*(*surface).pVtbl).Release)(surface);
+                if self.intra_refresh_remaining > 0 {
+                    self.intra_refresh_remaining -= 1;
+                    if self.intra_refresh_remaining == 0 {
+                        match self.codec {
+                            VideoCodec::H264 => {
+                                let _ = try_set_prop(
+                                    self.encoder,
+                                    "IntraRefreshMBsNumberPerSlot",
+                                    AMFVariantStruct::from_i64(0),
+                                );
+                            }
+                            VideoCodec::Hevc => {
+                                let _ = try_set_prop(
+                                    self.encoder,
+                                    "HevcIntraRefreshNumCTUsPerSlot",
+                                    AMFVariantStruct::from_i64(0),
+                                );
+                            }
+                            VideoCodec::Av1 => {}
+                        }
+                    }
+                }
             }
 
             // 3. Adaptive 2-deep async VCN hardware pipeline harvest:
@@ -1287,12 +1413,22 @@ impl AmfDecoder {
         })
     }
 
+    pub fn av1_available() -> bool {
+        static AVAIL: OnceLock<bool> = OnceLock::new();
+        *AVAIL.get_or_init(|| {
+            std::thread::spawn(|| Self::new(VideoCodec::Av1).is_ok())
+                .join()
+                .unwrap_or(false)
+        })
+    }
+
     unsafe fn create_configured_component(
         context: *mut AMFContext,
         codec: VideoCodec,
     ) -> Result<*mut AMFComponent, String> {
         let rt = get_amf_runtime()?;
         let comp_id = match codec {
+            VideoCodec::Av1 => wide_z("AMFVideoDecoderHW_AV1"),
             VideoCodec::Hevc => wide_z("AMFVideoDecoderHW_H265_HEVC"),
             VideoCodec::H264 => wide_z("AMFVideoDecoderUVD_H264_AVC"),
         };
@@ -1856,7 +1992,9 @@ impl AmfDecoder {
             y_plane: Vec::new(),
             u_plane: Vec::new(),
             v_plane: Vec::new(),
+            gpu_surface: None,
         });
+        out.gpu_surface = None;
         copy_strided_plane_into(&src[..], pitch, w, h, &mut out.y_plane);
         copy_strided_plane_into(&src[uv_base..], pitch, w, ch, &mut out.u_plane);
         self.d3d_context.Unmap(&dst_res, 0);
@@ -2053,7 +2191,9 @@ impl AmfDecoder {
             y_plane: Vec::new(),
             u_plane: Vec::new(),
             v_plane: Vec::new(),
+            gpu_surface: None,
         });
+        out.gpu_surface = None;
         let y_start = y_off_y * y_pitch + y_off_x;
         let uv_start = uv_off_y * uv_pitch + uv_off_x;
         let y_bytes = (h - 1) * y_pitch + w;
@@ -2327,6 +2467,9 @@ impl AmfDecoder {
 }
 
 fn is_annexb_keyframe(data: &[u8], codec: VideoCodec) -> bool {
+    if codec == VideoCodec::Av1 {
+        return crate::av1_obu::is_av1_keyframe(data);
+    }
     let mut i = 0usize;
     while i + 4 <= data.len() {
         let code_len = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
@@ -2346,6 +2489,7 @@ fn is_annexb_keyframe(data: &[u8], codec: VideoCodec) -> bool {
             let is_idr = match codec {
                 VideoCodec::H264 => (hdr & 0x1F) == 5,
                 VideoCodec::Hevc => matches!((hdr >> 1) & 0x3F, 16..=21),
+                VideoCodec::Av1 => false,
             };
             if is_idr {
                 return true;
@@ -2387,6 +2531,7 @@ pub(crate) fn extract_annexb_extradata(data: &[u8], codec: VideoCodec) -> Vec<u8
         let keep = match codec {
             VideoCodec::Hevc => matches!((hdr >> 1) & 0x3F, 32 | 33 | 34),
             VideoCodec::H264 => matches!(hdr & 0x1F, 7 | 8),
+            VideoCodec::Av1 => false,
         };
         if keep {
             out.extend_from_slice(&data[sc_pos..end_pos]);

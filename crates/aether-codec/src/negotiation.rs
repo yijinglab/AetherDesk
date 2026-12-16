@@ -41,19 +41,35 @@ pub const HW_DECODE_MAX_EMPTY_STREAK: u8 = 12;
 /// generation before declaring hardware encoding permanently unavailable on that adapter.
 pub const HOST_HW_MAX_OPEN_FAILURES: u8 = 3;
 
-/// Monotonic 3-tier codec negotiation ladder (`0 < 1 < 2`).
+/// Monotonic 4-tier codec negotiation ladder (`Av1Hardware < HevcHardware < AvcHardware < OpenH264Software`).
+///
+/// Wire tags preserve full backward compatibility with v0.2.153 peers:
+/// `0 = HevcHardware`, `1 = AvcHardware`, `2 = OpenH264Software`, `3 = Av1Hardware`
+/// (only negotiated when both peers advertise `CAP_AV1_CODEC`).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecTier {
-    /// Tier 0: Hardware H.265 / HEVC encode + Hardware HEVC decode.
+    /// Tier 1 (default high-efficiency): Hardware H.265 / HEVC encode + decode.
     HevcHardware = 0,
-    /// Tier 1: Hardware H.264 / AVC (High/Main) encode + Hardware AVC decode.
+    /// Tier 2: Hardware H.264 / AVC (High/Main) encode + decode.
     AvcHardware = 1,
-    /// Tier 2: Cisco OpenH264 Constrained-Baseline (CAVLC) encode/decode clamped to <= 1080p.
+    /// Tier 3: Cisco OpenH264 Constrained-Baseline (CAVLC) encode/decode clamped to <= 1080p.
     OpenH264Software = 2,
+    /// Tier 0 (next-gen highest efficiency): Hardware AV1 encode + decode.
+    Av1Hardware = 3,
 }
 
 impl CodecTier {
+    /// Monotonic degradation rank (`0` = highest efficiency, `3` = safest software fallback).
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Av1Hardware => 0,
+            Self::HevcHardware => 1,
+            Self::AvcHardware => 2,
+            Self::OpenH264Software => 3,
+        }
+    }
+
     pub const fn to_u8(self) -> u8 {
         self as u8
     }
@@ -62,8 +78,13 @@ impl CodecTier {
         match raw {
             0 => Self::HevcHardware,
             1 => Self::AvcHardware,
+            3 => Self::Av1Hardware,
             _ => Self::OpenH264Software,
         }
+    }
+
+    pub const fn uses_av1(self) -> bool {
+        matches!(self, Self::Av1Hardware)
     }
 
     pub const fn uses_hevc(self) -> bool {
@@ -80,6 +101,7 @@ impl CodecTier {
 
     pub const fn next_lower(self) -> Option<Self> {
         match self {
+            Self::Av1Hardware => Some(Self::HevcHardware),
             Self::HevcHardware => Some(Self::AvcHardware),
             Self::AvcHardware => Some(Self::OpenH264Software),
             Self::OpenH264Software => None,
@@ -88,11 +110,59 @@ impl CodecTier {
 
     pub const fn short_label(self) -> &'static str {
         match self {
+            Self::Av1Hardware => "AV1硬解",
             Self::HevcHardware => "HEVC硬解",
             Self::AvcHardware => "H.264硬解",
             Self::OpenH264Software => "OpenH264软兜底(1080P)",
         }
     }
+}
+
+impl PartialOrd for CodecTier {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CodecTier {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+
+/// Weak-network recovery action selected between gradual Intra-Refresh wave vs. full IDR spike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeakNetRecoveryAction {
+    /// Link is clean or recovery cooldown is still active; no extra refresh needed.
+    None,
+    /// Spread intra macroblocks/CTUs across `wave_frames` consecutive P-frames to heal minor
+    /// packet loss without triggering a 10x IDR bitrate spike on Wi-Fi/WAN links.
+    IntraRefresh { wave_frames: u16 },
+    /// Decoder has lost reference state or loss is severe (`> 14%`); emit a full IDR keyframe.
+    FullIdr,
+}
+
+/// Pure deterministic weak-network recovery policy shared by Viewer feedback and headless tests.
+pub fn decide_weak_net_recovery(
+    loss_rate_permille: u16,
+    decoder_awaiting_keyframe: bool,
+    peer_supports_intra_refresh: bool,
+    frames_since_last_refresh: u32,
+) -> WeakNetRecoveryAction {
+    if decoder_awaiting_keyframe {
+        return WeakNetRecoveryAction::FullIdr;
+    }
+    if loss_rate_permille > 140 {
+        return WeakNetRecoveryAction::FullIdr;
+    }
+    if peer_supports_intra_refresh
+        && (15..=140).contains(&loss_rate_permille)
+        && frames_since_last_refresh >= 15
+    {
+        let wave_frames = if loss_rate_permille >= 60 { 10 } else { 15 };
+        return WeakNetRecoveryAction::IntraRefresh { wave_frames };
+    }
+    WeakNetRecoveryAction::None
 }
 
 /// Clamps `(max_w, max_h)` to [`OPENH264_FALLBACK_MAX_DIMS`] when `tier` is [`CodecTier::OpenH264Software`].
@@ -312,19 +382,32 @@ pub struct CodecNegotiator {
 }
 
 impl CodecNegotiator {
-    /// Initializes the negotiator from user preference and local hardware probe availability.
+    /// Initializes the negotiator from user preference and local hardware probe availability
+    /// (legacy 3-tier entrypoint assuming AV1 is not selected).
     pub fn from_capabilities(
         pref: CodecPreference,
         hevc_hw_available: bool,
         hw_decode_allowed: bool,
     ) -> (Self, Option<String>) {
+        Self::from_capabilities_with_av1(pref, false, hevc_hw_available, hw_decode_allowed)
+    }
+
+    /// Initializes the 4-tier negotiator (`AV1 -> HEVC -> H.264 -> OpenH264`) from user preference
+    /// and local hardware decoder probes.
+    pub fn from_capabilities_with_av1(
+        pref: CodecPreference,
+        av1_hw_available: bool,
+        hevc_hw_available: bool,
+        hw_decode_allowed: bool,
+    ) -> (Self, Option<String>) {
         let desired = match pref {
+            CodecPreference::Av1 => CodecTier::Av1Hardware,
             CodecPreference::Auto | CodecPreference::Hevc => CodecTier::HevcHardware,
             CodecPreference::H264 => CodecTier::AvcHardware,
         };
 
         if !hw_decode_allowed {
-            let badge = if desired == CodecTier::HevcHardware {
+            let badge = if matches!(desired, CodecTier::Av1Hardware | CodecTier::HevcHardware) {
                 Some("已降级OpenH264·1080P".to_string())
             } else {
                 Some("OpenH264·1080P兜底".to_string())
@@ -341,6 +424,35 @@ impl CodecNegotiator {
                     probe_started_at: None,
                 },
                 note,
+            );
+        }
+
+        if desired == CodecTier::Av1Hardware && !av1_hw_available {
+            if hevc_hw_available {
+                return (
+                    Self {
+                        initial_requested: desired,
+                        active_tier: CodecTier::HevcHardware,
+                        hud_badge: Some("AV1→HEVC降级".to_string()),
+                        keyframes_in_tier: 0,
+                        packets_in_tier: 0,
+                        decoded_in_tier: 0,
+                        probe_started_at: None,
+                    },
+                    Some("本机无可用 AV1 硬解，已自动协商为 HEVC 硬解".to_string()),
+                );
+            }
+            return (
+                Self {
+                    initial_requested: desired,
+                    active_tier: CodecTier::AvcHardware,
+                    hud_badge: Some("AV1→H.264降级".to_string()),
+                    keyframes_in_tier: 0,
+                    packets_in_tier: 0,
+                    decoded_in_tier: 0,
+                    probe_started_at: None,
+                },
+                Some("本机无可用 AV1/HEVC 硬解，已自动协商为 H.264 硬解".to_string()),
             );
         }
 
@@ -402,10 +514,12 @@ impl CodecNegotiator {
     pub fn on_frame_decoded(&mut self, packet_codec: Option<VideoCodec>) {
         if let Some(c) = packet_codec {
             // Ignore late/in-flight packets from a codec that doesn't match the tier we're probing.
-            if self.active_tier == CodecTier::HevcHardware && c != VideoCodec::Hevc {
-                return;
-            }
-            if self.active_tier != CodecTier::HevcHardware && c == VideoCodec::Hevc {
+            let expected = match self.active_tier {
+                CodecTier::Av1Hardware => VideoCodec::Av1,
+                CodecTier::HevcHardware => VideoCodec::Hevc,
+                CodecTier::AvcHardware | CodecTier::OpenH264Software => VideoCodec::H264,
+            };
+            if c != expected {
                 return;
             }
         }
@@ -413,7 +527,7 @@ impl CodecNegotiator {
         self.probe_started_at = None;
     }
 
-    /// Records an incoming H.265/H.264 packet attempt before or after decode and triggers probe
+    /// Records an incoming AV1/H.265/H.264 packet attempt before or after decode and triggers probe
     /// timeout degradation if hardware silently swallows keyframes/packets without producing images.
     pub fn on_packet_observed(
         &mut self,
@@ -426,6 +540,7 @@ impl CodecNegotiator {
             return None;
         }
         let matches_tier = match self.active_tier {
+            CodecTier::Av1Hardware => codec == VideoCodec::Av1,
             CodecTier::HevcHardware => codec == VideoCodec::Hevc,
             CodecTier::AvcHardware => codec == VideoCodec::H264,
             CodecTier::OpenH264Software => false,
@@ -462,10 +577,10 @@ impl CodecNegotiator {
         if elapsed >= CODEC_PROBE_TIMEOUT
             && (self.keyframes_in_tier >= 3 || self.packets_in_tier >= 36)
         {
-            let codec_lbl = if self.active_tier == CodecTier::HevcHardware {
-                VideoCodec::Hevc.label()
-            } else {
-                VideoCodec::H264.label()
+            let codec_lbl = match self.active_tier {
+                CodecTier::Av1Hardware => VideoCodec::Av1.label(),
+                CodecTier::HevcHardware => VideoCodec::Hevc.label(),
+                CodecTier::AvcHardware | CodecTier::OpenH264Software => VideoCodec::H264.label(),
             };
             let next = self.active_tier.next_lower()?;
             return self.apply_degrade(
@@ -485,6 +600,7 @@ impl CodecNegotiator {
         detail: &str,
     ) -> Option<TierDegradeTransition> {
         let target = match failed_codec {
+            VideoCodec::Av1 => CodecTier::HevcHardware,
             VideoCodec::Hevc => CodecTier::AvcHardware,
             VideoCodec::H264 => CodecTier::OpenH264Software,
         };
@@ -523,6 +639,14 @@ impl CodecNegotiator {
 
         let side = if from_host { "被控端" } else { "主控端" };
         let (badge, alert) = match (from, target) {
+            (CodecTier::Av1Hardware, CodecTier::HevcHardware) => (
+                "AV1→HEVC降级".to_string(),
+                format!("告警: {side} AV1 不可用({detail})，已自动降级 HEVC 硬解"),
+            ),
+            (CodecTier::Av1Hardware, CodecTier::AvcHardware) => (
+                "AV1→H.264降级".to_string(),
+                format!("告警: {side} AV1/HEVC 不可用({detail})，已自动降级 H.264 硬解"),
+            ),
             (CodecTier::HevcHardware, CodecTier::AvcHardware) => (
                 "HEVC→H.264降级".to_string(),
                 format!("告警: {side} HEVC 不可用({detail})，已自动降级 H.264 硬解"),
@@ -805,5 +929,76 @@ mod tests {
         tracker.prepare_clean_primary_reopen();
         tracker.record_backend_opened(0b0010);
         assert!(tracker.on_hard_fault(true));
+    }
+
+    #[test]
+    fn test_four_tier_av1_degradation_and_wire_tag_compatibility() {
+        // Wire compatibility check with v0.2.153 peers:
+        assert_eq!(CodecTier::HevcHardware.to_u8(), 0);
+        assert_eq!(CodecTier::AvcHardware.to_u8(), 1);
+        assert_eq!(CodecTier::OpenH264Software.to_u8(), 2);
+        assert_eq!(CodecTier::Av1Hardware.to_u8(), 3);
+        assert_eq!(CodecTier::from_u8(0), CodecTier::HevcHardware);
+        assert_eq!(CodecTier::from_u8(1), CodecTier::AvcHardware);
+        assert_eq!(CodecTier::from_u8(2), CodecTier::OpenH264Software);
+        assert_eq!(CodecTier::from_u8(3), CodecTier::Av1Hardware);
+        // Monotonic rank order: AV1 < HEVC < AVC < OpenH264
+        assert!(CodecTier::Av1Hardware < CodecTier::HevcHardware);
+        assert!(CodecTier::HevcHardware < CodecTier::AvcHardware);
+        assert!(CodecTier::AvcHardware < CodecTier::OpenH264Software);
+
+        let (mut neg, note) =
+            CodecNegotiator::from_capabilities_with_av1(CodecPreference::Av1, true, true, true);
+        assert!(note.is_none());
+        assert_eq!(neg.active_tier(), CodecTier::Av1Hardware);
+
+        let t0 = neg
+            .on_local_hw_failure(VideoCodec::Av1, "AV1 decoder rejected OBU")
+            .expect("must degrade AV1 -> HEVC");
+        assert_eq!((t0.from, t0.to), (CodecTier::Av1Hardware, CodecTier::HevcHardware));
+        assert_eq!(neg.hud_badge(), Some("AV1→HEVC降级"));
+
+        let t1 = neg
+            .on_local_hw_failure(VideoCodec::Hevc, "HEVC stall")
+            .expect("must degrade HEVC -> AVC");
+        assert_eq!((t1.from, t1.to), (CodecTier::HevcHardware, CodecTier::AvcHardware));
+
+        let t2 = neg
+            .on_local_hw_failure(VideoCodec::H264, "AVC stall")
+            .expect("must degrade AVC -> OpenH264");
+        assert_eq!((t2.from, t2.to), (CodecTier::AvcHardware, CodecTier::OpenH264Software));
+    }
+
+    #[test]
+    fn test_weak_net_intra_refresh_policy_prefers_wave_on_moderate_loss() {
+        // Clean link -> None
+        assert_eq!(
+            decide_weak_net_recovery(5, false, true, 60),
+            WeakNetRecoveryAction::None
+        );
+        // Moderate loss (4%) with Intra-Refresh support -> 15-frame wave
+        assert_eq!(
+            decide_weak_net_recovery(40, false, true, 20),
+            WeakNetRecoveryAction::IntraRefresh { wave_frames: 15 }
+        );
+        // Elevated loss (9%) with Intra-Refresh support -> faster 10-frame wave
+        assert_eq!(
+            decide_weak_net_recovery(90, false, true, 20),
+            WeakNetRecoveryAction::IntraRefresh { wave_frames: 10 }
+        );
+        // Cooldown prevents spamming waves back-to-back
+        assert_eq!(
+            decide_weak_net_recovery(40, false, true, 8),
+            WeakNetRecoveryAction::None
+        );
+        // Severe loss (>14%) or decoder missing reference -> FullIdr
+        assert_eq!(
+            decide_weak_net_recovery(180, false, true, 60),
+            WeakNetRecoveryAction::FullIdr
+        );
+        assert_eq!(
+            decide_weak_net_recovery(30, true, true, 60),
+            WeakNetRecoveryAction::FullIdr
+        );
     }
 }

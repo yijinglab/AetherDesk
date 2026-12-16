@@ -149,7 +149,8 @@ pub struct MfH264Decoder {
     multithread: Option<ID3D11Multithread>,
     manager: Option<IMFDXGIDeviceManager>,
     manager_dev_handle: Option<HANDLE>,
-    staging_nv12: Option<(ID3D11Texture2D, u32, u32)>,
+    staging_ring: [Option<(ID3D11Texture2D, u32, u32)>; 3],
+    staging_cursor: usize,
     is_hw_dxva: bool,
     name: String,
     provides_samples: bool,
@@ -187,10 +188,13 @@ impl MfH264Decoder {
         None
     }
 
-    unsafe fn open_fallback_hevc_decoder() -> Result<(IMFTransform, IMFActivate, Option<String>), String> {
+    unsafe fn open_fallback_subtype_decoder(
+        subtype: &GUID,
+        label: &str,
+    ) -> Result<(IMFTransform, IMFActivate, Option<String>), String> {
         let input = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
-            guidSubtype: MFVideoFormat_HEVC,
+            guidSubtype: *subtype,
         };
         let output = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
@@ -210,12 +214,12 @@ impl MfH264Decoder {
             &mut list,
             &mut count,
         )
-        .map_err(|e| hr_err("MFTEnumEx(HEVC decoder)", e))?;
+        .map_err(|e| hr_err(&format!("MFTEnumEx({label} decoder)"), e))?;
         if list.is_null() || count == 0 {
             if !list.is_null() {
                 CoTaskMemFree(Some(list as *const _));
             }
-            return Err("no registered HEVC decoder MFT found".into());
+            return Err(format!("no registered {label} decoder MFT found"));
         }
         let slots = std::slice::from_raw_parts_mut(list, count as usize);
         let mut activates = Vec::with_capacity(count as usize);
@@ -232,7 +236,7 @@ impl MfH264Decoder {
             }
             let _ = act.ShutdownObject();
         }
-        Err("registered HEVC decoder MFTs failed to activate".into())
+        Err(format!("registered {label} decoder MFTs failed to activate"))
     }
 
     /// Whether a genuine DXVA D3D11 hardware HEVC decoder MFT can be created. Cached per process.
@@ -242,6 +246,16 @@ impl MfH264Decoder {
             // Probe on a dedicated thread: `CoInitializeEx(MTA)` on winit's main STA thread would
             // break `OleInitialize` drag-and-drop with `RPC_E_CHANGED_MODE`.
             std::thread::spawn(|| Self::new_hardware_only(VideoCodec::Hevc).is_ok())
+                .join()
+                .unwrap_or(false)
+        })
+    }
+
+    /// Whether a genuine DXVA D3D11 hardware AV1 decoder MFT can be created. Cached per process.
+    pub fn av1_available() -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            std::thread::spawn(|| Self::new_hardware_only(VideoCodec::Av1).is_ok())
                 .join()
                 .unwrap_or(false)
         })
@@ -263,27 +277,43 @@ impl MfH264Decoder {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             ensure_media_foundation()?;
 
-            let clsid = match codec {
-                VideoCodec::H264 => &CLSID_MSH264DecoderMFT,
-                VideoCodec::Hevc => &CLSID_MSH265DecoderMFT,
-            };
+            const MF_VIDEO_FORMAT_AV1: GUID =
+                GUID::from_u128(0x31305641_0000_0010_8000_00aa00389b71);
             let (transform, activate, oem_name): (IMFTransform, Option<IMFActivate>, Option<String>) =
-                match CoCreateInstance(clsid, None, CLSCTX_INPROC_SERVER) {
-                    Ok(t) => (t, None, None),
-                    Err(ms_err) if codec == VideoCodec::Hevc => {
-                        let (t, act, fname) = Self::open_fallback_hevc_decoder().map_err(|fb_err| {
-                            format!(
-                                "{}; fallback MFT: {fb_err}",
-                                hr_err("create Microsoft HEVC decoder", ms_err)
-                            )
-                        })?;
+                match codec {
+                    VideoCodec::Av1 => {
+                        let (t, act, fname) =
+                            Self::open_fallback_subtype_decoder(&MF_VIDEO_FORMAT_AV1, "AV1")?;
                         (t, Some(act), fname)
                     }
-                    Err(e) => {
-                        return Err(hr_err(
-                            &format!("create Microsoft {} decoder", codec.label()),
-                            e,
-                        ));
+                    VideoCodec::H264 | VideoCodec::Hevc => {
+                        let clsid = match codec {
+                            VideoCodec::H264 => &CLSID_MSH264DecoderMFT,
+                            VideoCodec::Hevc => &CLSID_MSH265DecoderMFT,
+                            VideoCodec::Av1 => unreachable!(),
+                        };
+                        match CoCreateInstance(clsid, None, CLSCTX_INPROC_SERVER) {
+                            Ok(t) => (t, None, None),
+                            Err(ms_err) if codec == VideoCodec::Hevc => {
+                                let (t, act, fname) = Self::open_fallback_subtype_decoder(
+                                    &MFVideoFormat_HEVC,
+                                    "HEVC",
+                                )
+                                .map_err(|fb_err| {
+                                    format!(
+                                        "{}; fallback MFT: {fb_err}",
+                                        hr_err("create Microsoft HEVC decoder", ms_err)
+                                    )
+                                })?;
+                                (t, Some(act), fname)
+                            }
+                            Err(e) => {
+                                return Err(hr_err(
+                                    &format!("create Microsoft {} decoder", codec.label()),
+                                    e,
+                                ));
+                            }
+                        }
                     }
                 };
             let attrs = transform
@@ -357,6 +387,7 @@ impl MfH264Decoder {
                     &match codec {
                         VideoCodec::H264 => MFVideoFormat_H264,
                         VideoCodec::Hevc => MFVideoFormat_HEVC,
+                        VideoCodec::Av1 => MF_VIDEO_FORMAT_AV1,
                     },
                 )
                 .map_err(|e| hr_err("MF_MT_SUBTYPE", e))?;
@@ -384,7 +415,8 @@ impl MfH264Decoder {
                 multithread,
                 manager,
                 manager_dev_handle,
-                staging_nv12: None,
+                staging_ring: [None, None, None],
+                staging_cursor: 0,
                 is_hw_dxva,
                 name,
                 provides_samples: false,
@@ -779,8 +811,10 @@ impl MfH264Decoder {
             )));
         }
 
+        let slot_idx = self.staging_cursor % self.staging_ring.len();
+        self.staging_cursor = self.staging_cursor.wrapping_add(1);
         let need_staging = !matches!(
-            self.staging_nv12,
+            self.staging_ring[slot_idx],
             Some((_, sw, sh)) if sw == desc.Width && sh == desc.Height
         );
         let _lock = MfD3d11LockGuard::acquire(
@@ -789,7 +823,7 @@ impl MfH264Decoder {
             self.multithread.as_ref(),
         );
         if need_staging {
-            if self.staging_nv12.take().is_some() {
+            if self.staging_ring[slot_idx].take().is_some() {
                 ctx.Flush();
             }
             // Staging texture MUST match `(desc.Width, desc.Height)` 1:1 on Win11 24H2 `d3d11.dll`
@@ -814,9 +848,10 @@ impl MfH264Decoder {
                 tracing::debug!("DXVA NV12 staging CreateTexture2D failed ({e}); falling back to Lock2D");
                 return None;
             }
-            self.staging_nv12 = tex.map(|t| (t, desc.Width, desc.Height));
+            self.staging_ring[slot_idx] = tex.map(|t| (t, desc.Width, desc.Height));
         }
-        let (staging_tex, st_w, st_h) = self.staging_nv12.as_ref()?;
+        let (staging_tex, st_w, st_h) = self.staging_ring[slot_idx].as_ref()?;
+        let staging_tex_clone = staging_tex.clone();
         let (st_w, st_h) = (*st_w, *st_h);
         let dst_res: ID3D11Resource = match staging_tex.cast() {
             Ok(r) => r,
@@ -893,6 +928,72 @@ impl MfH264Decoder {
                 need_in_place_uv_shift = zero_uv_rows;
             }
         }
+        // Fast-path D3D11 Viewer GPU Zero-Copy: when no in-place UV shift repair is required and
+        // `AETHER_GPU_ZERO_COPY != 0`, verify non-zero canary samples directly on the mapped DX11
+        // staging slice and hand the `ID3D11Texture2D` straight to `aether-render` with ZERO `Vec<u8>`
+        // intermediate copy!
+        if need_in_place_uv_shift == 0 && crate::gpu_surface::gpu_zero_copy_allowed() {
+            let mut all_zero = true;
+            let step_y = (h / 8).max(1);
+            let step_x = (w / 8).max(1);
+            'canary: for ry in (0..h).step_by(step_y) {
+                let row_off = ry * pitch;
+                for rx in (0..w).step_by(step_x) {
+                    if src[row_off + rx] != 0 {
+                        all_zero = false;
+                        break 'canary;
+                    }
+                }
+            }
+            if all_zero {
+                let step_uv = (ch / 8).max(1);
+                'uv_canary: for ry in (0..ch).step_by(step_uv) {
+                    let row_off = uv_base + ry * pitch;
+                    for rx in (0..w).step_by(step_x) {
+                        if src[row_off + rx] != 0 {
+                            all_zero = false;
+                            break 'uv_canary;
+                        }
+                    }
+                }
+            }
+            ctx.Unmap(&dst_res, 0);
+            if all_zero {
+                return Some(Err(format!(
+                    "{} DXVA NV12 surface {w}x{h} returned poisoned all-zero YUV (driver green-screen guard)",
+                    self.name
+                )));
+            }
+            let surf = crate::gpu_surface::GpuDecodedSurface::from_win_d3d11_staging(
+                ctx.clone(),
+                self.multithread.clone(),
+                staging_tex_clone,
+                w as u32,
+                h as u32,
+                uv_base,
+                mapped_cap,
+            );
+            let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
+                width: 0,
+                height: 0,
+                chroma: ChromaMode::Nv12,
+                bt709,
+                y_plane: Vec::new(),
+                u_plane: Vec::new(),
+                v_plane: Vec::new(),
+                gpu_surface: None,
+            });
+            out.width = w as u32;
+            out.height = h as u32;
+            out.chroma = ChromaMode::Nv12;
+            out.bt709 = bt709;
+            out.y_plane.clear();
+            out.u_plane.clear();
+            out.v_plane.clear();
+            out.gpu_surface = Some(surf);
+            return Some(Ok(out));
+        }
+
         let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
             width: 0,
             height: 0,
@@ -901,7 +1002,9 @@ impl MfH264Decoder {
             y_plane: Vec::new(),
             u_plane: Vec::new(),
             v_plane: Vec::new(),
+            gpu_surface: None,
         });
+        out.gpu_surface = None;
         out.y_plane.resize(w * h, 0);
         if pitch == w {
             out.y_plane.copy_from_slice(&src[..w * h]);
@@ -1079,7 +1182,9 @@ impl MfH264Decoder {
             y_plane: Vec::new(),
             u_plane: Vec::new(),
             v_plane: Vec::new(),
+            gpu_surface: None,
         });
+        out.gpu_surface = None;
         out.y_plane.resize(w * h, 0);
         if pitch == w {
             out.y_plane.copy_from_slice(&src[..w * h]);

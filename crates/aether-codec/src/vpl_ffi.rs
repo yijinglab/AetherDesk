@@ -76,6 +76,7 @@ pub const MFX_IOPATTERN_OUT_SYSTEM_MEMORY: u16 = 0x0020;
 // FourCC & Codec IDs
 pub const MFX_CODEC_AVC: u32 = 0x2043_5641; // "AVC "
 pub const MFX_CODEC_HEVC: u32 = 0x4356_4548; // "HEVC"
+pub const MFX_CODEC_AV1: u32 = 0x3130_5641; // "AV01"
 pub const MFX_FOURCC_NV12: u32 = 0x3231_564E; // "NV12"
 pub const MFX_FOURCC_I420: u32 = 0x5655_5949; // "IYUV"
 
@@ -85,6 +86,7 @@ pub const MFX_PICSTRUCT_PROGRESSIVE: u16 = 1;
 pub const MFX_PROFILE_AVC_MAIN: u16 = 77;
 pub const MFX_PROFILE_AVC_HIGH: u16 = 100;
 pub const MFX_PROFILE_HEVC_MAIN: u16 = 1;
+pub const MFX_PROFILE_AV1_MAIN: u16 = 1;
 
 pub const MFX_TARGETUSAGE_BALANCED: u16 = 4;
 pub const MFX_TARGETUSAGE_BEST_SPEED: u16 = 7;

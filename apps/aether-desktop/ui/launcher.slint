@@ -2477,7 +2477,7 @@ export component MainWindow inherits Window {
                                             Text { text: "编码格式"; font-size: 11.5px; color: root.text-muted; }
                                             ComboBox {
                                                 height: 34px;
-                                                model: ["自动 (优先 HEVC)", "H.264 (AVC)", "H.265 (HEVC)"];
+                                                model: ["自动 (优先 HEVC)", "H.264 (AVC)", "H.265 (HEVC)", "AV1 (硬件优先)"];
                                                 current-index <=> root.stream-codec-index;
                                             }
                                         }

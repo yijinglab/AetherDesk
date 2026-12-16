@@ -134,11 +134,15 @@ struct SharedEncoderState {
     /// Excess of the latest send->ACK time over its windowed floor: how long the newest frame sat in
     /// queues on the path (0 when no measurement yet).
     ack_queue_us: u32,
+    /// Viewer requested AV1 (`ConfigureAv1`), masked by monotonic `min_locked_tier`.
+    av1: bool,
     /// Viewer requested HEVC (`ConfigureCodec`), masked by monotonic `min_locked_tier`.
     hevc: bool,
+    /// Pending gradual Intra-Refresh wave length (`Some(wave_frames)`) requested on mild packet loss.
+    pending_intra_refresh: Option<u16>,
     /// Latched when `RequestCodecTier` or Host HW failure degrades the session to Tier-2 OpenH264.
     force_openh264: bool,
-    /// Monotonic session codec tier floor (`0 = HevcHardware <= 1 = AvcHardware <= 2 = OpenH264Software`).
+    /// Monotonic session codec tier floor (`Av1Hardware <= HevcHardware <= AvcHardware <= OpenH264Software`).
     min_locked_tier: CodecTier,
     /// Largest stream size requested by the Viewer (`ControlMessage::StreamViewport`).
     max_output: (u32, u32),
@@ -328,9 +332,11 @@ pub async fn serve_authenticated_peer(
         ack_rtt_us: 0,
         min_ack_rtt_us: 0,
         ack_queue_us: 0,
+        av1: false,
         hevc: false,
+        pending_intra_refresh: None,
         force_openh264: false,
-        min_locked_tier: CodecTier::HevcHardware,
+        min_locked_tier: CodecTier::Av1Hardware,
         max_output: DEFAULT_MAX_OUTPUT,
         pending_vdd_mode: None,
         pending_vdd_toggle: None,
@@ -1309,11 +1315,29 @@ pub async fn serve_authenticated_peer(
                         .await;
                     });
                 }
+                ControlMessage::ConfigureAv1 { enabled } => {
+                    let mut guard = cfg_ctrl.lock();
+                    let allowed_av1 = enabled
+                        && !guard.force_openh264
+                        && guard.min_locked_tier == CodecTier::Av1Hardware;
+                    tracing::info!(
+                        "viewer AV1 codec request: enabled={enabled} -> effective_av1={allowed_av1} (floor={:?})",
+                        guard.min_locked_tier
+                    );
+                    if guard.av1 != allowed_av1 {
+                        guard.av1 = allowed_av1;
+                    }
+                    guard.force_keyframe = true;
+                }
+                ControlMessage::RequestIntraRefresh { wave_frames } => {
+                    let mut guard = cfg_ctrl.lock();
+                    guard.pending_intra_refresh = Some(wave_frames.clamp(5, 60));
+                }
                 ControlMessage::ConfigureCodec { hevc } => {
                     let mut guard = cfg_ctrl.lock();
                     let allowed_hevc = hevc
                         && !guard.force_openh264
-                        && guard.min_locked_tier == CodecTier::HevcHardware;
+                        && guard.min_locked_tier <= CodecTier::HevcHardware;
                     tracing::info!(
                         "viewer codec request: hevc={hevc} -> effective_hevc={allowed_hevc} (floor={:?})",
                         guard.min_locked_tier
@@ -1330,7 +1354,8 @@ pub async fn serve_authenticated_peer(
                         guard.min_locked_tier = req_tier;
                     }
                     let eff_tier = guard.min_locked_tier;
-                    guard.hevc = eff_tier.uses_hevc();
+                    guard.av1 = eff_tier.uses_av1();
+                    guard.hevc = eff_tier.uses_hevc() || eff_tier.uses_av1();
                     guard.force_openh264 = eff_tier.forces_openh264();
                     if eff_tier.clamps_to_1080p() {
                         guard.max_output = clamp_max_dims_for_tier(
@@ -1355,7 +1380,7 @@ pub async fn serve_authenticated_peer(
                 } => {
                     let (allow_yuv444, reject_reason) = if yuv444 {
                         let (ok, reason) = yuv444_ctrl.lock().clone();
-                        let tier_ok = cfg_ctrl.lock().min_locked_tier == CodecTier::HevcHardware;
+                        let tier_ok = cfg_ctrl.lock().min_locked_tier <= CodecTier::HevcHardware;
                         if ok && tier_ok {
                             (true, None)
                         } else {
@@ -3843,6 +3868,7 @@ pub async fn serve_authenticated_peer(
             // actually ran at ~46-51fps and DXGI frames were repeatedly overwritten.
             let mut next_due = Instant::now();
             let mut last_desktop_frame: Option<CapturedDesktopFrame> = None;
+            let mut applied_av1 = false;
             let mut applied_hevc = false;
             let mut applied_force_openh264 = false;
             let mut applied_max_output: (u32, u32) = (0, 0);
@@ -4385,6 +4411,7 @@ pub async fn serve_authenticated_peer(
                     encoder.request_keyframe();
                     shared_cfg.lock().force_keyframe = true;
                 }
+                let want_av1 = state_snap.av1 && !state_snap.force_openh264 && !state_snap.yuv444;
                 let want_hevc = state_snap.hevc && !state_snap.force_openh264;
                 let output_size_changed = applied_max_output != (0, 0)
                     && state_snap.max_output != applied_max_output;
@@ -4395,7 +4422,8 @@ pub async fn serve_authenticated_peer(
                     hw_fps_cap = 60;
                     draining = false;
                 }
-                let codec_switch_pending = want_hevc != applied_hevc
+                let codec_switch_pending = want_av1 != applied_av1
+                    || want_hevc != applied_hevc
                     || state_snap.force_openh264 != applied_force_openh264
                     || output_size_changed;
                 if output_size_changed {
@@ -4608,7 +4636,17 @@ pub async fn serve_authenticated_peer(
                     if post_idle_resume || post_idle_tcp_relay {
                         next_due = Instant::now();
                     }
-                    let (force_kf, yuv444, hevc, force_openh264, bitrate_kbps, fec_ratio, max_output) = {
+                    let (
+                        force_kf,
+                        pending_ir,
+                        yuv444,
+                        av1,
+                        hevc,
+                        force_openh264,
+                        bitrate_kbps,
+                        fec_ratio,
+                        max_output,
+                    ) = {
                         let mut g = shared_cfg.lock();
                         if post_idle_tcp_relay && g.auto_bitrate {
                             g.relay_idle_resumed = true;
@@ -4620,9 +4658,12 @@ pub async fn serve_authenticated_peer(
                         }
                         let fk = g.force_keyframe;
                         g.force_keyframe = false;
+                        let ir = g.pending_intra_refresh.take();
                         (
                             fk,
+                            ir,
                             g.yuv444,
+                            g.av1,
                             g.hevc,
                             g.force_openh264,
                             g.decision.target_bitrate_kbps,
@@ -4634,9 +4675,16 @@ pub async fn serve_authenticated_peer(
                     encoder.set_force_openh264(force_openh264);
                     if force_kf {
                         encoder.request_keyframe();
+                    } else if let Some(wave_frames) = pending_ir {
+                        if !encoder.request_intra_refresh(wave_frames) {
+                            encoder.request_keyframe();
+                        }
                     }
+                    let eff_av1 = av1 && !force_openh264 && !yuv444;
                     let eff_hevc = hevc && !force_openh264;
+                    encoder.set_av1(eff_av1);
                     encoder.set_codec(eff_hevc);
+                    applied_av1 = eff_av1;
                     applied_hevc = eff_hevc;
                     applied_force_openh264 = force_openh264;
                     // 5-tier IDR burst cap: 6x on L1 LAN, 4x on L2 IPv6, 3x on L3 P2P, 2x on L4 XDP, 1x on L5 n0.
@@ -4859,6 +4907,8 @@ pub async fn serve_authenticated_peer(
                     if let Some(perm_floor) = encoder.permanent_codec_tier_floor() {
                         let expected_tier = if applied_force_openh264 {
                             CodecTier::OpenH264Software
+                        } else if applied_av1 {
+                            CodecTier::Av1Hardware
                         } else if applied_hevc {
                             CodecTier::HevcHardware
                         } else {
@@ -4870,14 +4920,21 @@ pub async fn serve_authenticated_peer(
                             last_reported_codec_tier = Some(perm_floor);
                             {
                                 let mut g = shared_cfg.lock();
-                                if perm_floor == CodecTier::AvcHardware
+                                if perm_floor == CodecTier::HevcHardware
+                                    && g.min_locked_tier < CodecTier::HevcHardware
+                                {
+                                    g.min_locked_tier = CodecTier::HevcHardware;
+                                    g.av1 = false;
+                                } else if perm_floor == CodecTier::AvcHardware
                                     && g.min_locked_tier < CodecTier::AvcHardware
                                 {
                                     // GPU genuinely lacks HEVC hardware encode -> step down to H.264 HW.
                                     g.min_locked_tier = CodecTier::AvcHardware;
+                                    g.av1 = false;
                                     g.hevc = false;
                                     g.yuv444 = false;
                                 } else if perm_floor == CodecTier::OpenH264Software {
+                                    g.av1 = false;
                                     g.hevc = false;
                                     g.yuv444 = false;
                                     g.max_output = clamp_max_dims_for_tier(
@@ -4887,7 +4944,8 @@ pub async fn serve_authenticated_peer(
                                     );
                                 }
                             }
-                            applied_hevc = perm_floor.uses_hevc();
+                            applied_av1 = perm_floor.uses_av1();
+                            applied_hevc = perm_floor.uses_hevc() || perm_floor.uses_av1();
                             if (granted_caps & CAP_CODEC_NEGOTIATION) != 0 {
                                 let rep = ControlMessage::ReportActiveCodecTier {
                                     tier: perm_floor.to_u8(),
