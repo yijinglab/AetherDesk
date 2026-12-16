@@ -1,4 +1,5 @@
 pub mod overlay;
+pub mod terminal_extras;
 pub mod terminal_fonts;
 pub mod terminal_win;
 pub use overlay::{SessionTabInfo, TerminalTabInfo};
@@ -1371,6 +1372,7 @@ pub enum ViewportAction {
     SendCombo(&'static str),
     ListRemoteDir(Option<String>),
     PullRemoteFile(String),
+    PullRemoteDir(String),
     UploadLocalFile(PathBuf),
     WindowFocused,
     WindowBlurred,
@@ -4413,6 +4415,16 @@ impl ViewportApp {
                     let _ = tx.send(ViewportAction::PullRemoteFile(path));
                 }
             }
+            C::FilePullDir(path) => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.file_status = Some("正在打包并下载远端目录...".into());
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::PullRemoteDir(path));
+                }
+            }
             C::FileScrollPage(delta) => {
                 if let Some(gpu) = &mut self.gpu {
                     let total = gpu.overlay_state.file_entries.len();
@@ -5128,13 +5140,23 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 if let Some(gpu) = &mut self.gpu {
                     let mut title_changed = false;
                     let mut belongs_to_active_host = false;
+                    let mut osc52_clip: Option<String> = None;
                     if let Some(term) = gpu
                         .terminals
                         .iter_mut()
                         .find(|t| t.terminal_id == terminal_id)
                     {
-                        title_changed = term.push_output(&bytes);
+                        let (tc, osc) = term.push_output(&bytes);
+                        title_changed = tc;
+                        osc52_clip = osc;
                         belongs_to_active_host = term.session_id == gpu.active_session_id;
+                    }
+                    if let Some(clip_text) = osc52_clip {
+                        if gpu.overlay_state.clipboard_sync_enabled && belongs_to_active_host {
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                let _ = cb.set_text(clip_text);
+                            }
+                        }
                     }
                     if title_changed && belongs_to_active_host {
                         gpu.sync_terminal_overlay();

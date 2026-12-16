@@ -209,6 +209,7 @@ pub enum OverlayClick {
     FileScrollPage(i32),
     FileOpenDir(String),
     FilePull(String),
+    FilePullDir(String),
 }
 
 pub struct OverlayState {
@@ -6989,12 +6990,45 @@ fn draw_files_drawer(
             );
         }
 
-        // Right unmistakable dedicated action pill: Indigo `[↓ 下载]` for files, `[打开 ›]` for dirs
+        // Right unmistakable dedicated action pill: Indigo `[↓ 下载]` for files,
+        // `[↓]` (folder download) + `[打开 ›]` for non-root directories
         let act_btn_h = sc(24, s);
         let act_btn_y = row_y + (row_h.saturating_sub(act_btn_h)) / 2;
         let act_btn_w = if entry.is_dir { sc(54, s) } else { sc(64, s) };
         let act_btn_x = row_x + row_w - sc(6, s) - act_btn_w;
         let act_hov = rect_hovered(hover, act_btn_x, act_btn_y, act_btn_w, act_btn_h);
+
+        let mut left_of_actions_x = act_btn_x;
+        let show_dir_dl = entry.is_dir && state.file_cwd != "This PC";
+        if show_dir_dl {
+            let dl_w = sc(30, s);
+            let dl_x = act_btn_x.saturating_sub(dl_w + sc(5, s));
+            let dl_hov = rect_hovered(hover, dl_x, act_btn_y, dl_w, act_btn_h);
+            let (dbg, dbd, dfg) = if dl_hov {
+                (ACCENT_INDIGO, ACCENT_INDIGO, [255, 255, 255, 255])
+            } else {
+                (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER, ACCENT_INDIGO)
+            };
+            blend_rounded_rect(buf, w, h, dl_x, act_btn_y, dl_w, act_btn_h, sc(6, s), dbg);
+            stroke_rounded_rect(buf, w, h, dl_x, act_btn_y, dl_w, act_btn_h, sc(6, s), dbd);
+            draw_icon_download(
+                buf,
+                w,
+                h,
+                dl_x as f32 + dl_w as f32 * 0.5,
+                act_btn_y as f32 + act_btn_h as f32 * 0.5,
+                s,
+                dfg,
+            );
+            state.hits.push(HitTarget {
+                x: dl_x,
+                y: act_btn_y,
+                w: dl_w,
+                h: act_btn_h,
+                action: OverlayClick::FilePullDir(entry.path.clone()),
+            });
+            left_of_actions_x = dl_x;
+        }
 
         if entry.is_dir {
             let (abg, abd, afg) = if act_hov || row_hov {
@@ -7073,9 +7107,9 @@ fn draw_files_drawer(
         };
         let (sz_tw, sz_th) = measure_text(te, &size_txt, f_sm, TextWeight::Regular, !entry.is_dir);
         let name_x = row_x + sc(30, s);
-        let show_size = act_btn_x > name_x + sz_tw + sc(90, s);
+        let show_size = left_of_actions_x > name_x + sz_tw + sc(90, s);
         let name_right_limit = if show_size {
-            let sz_x = act_btn_x.saturating_sub(sz_tw + sc(10, s));
+            let sz_x = left_of_actions_x.saturating_sub(sz_tw + sc(10, s));
             draw_label(
                 buf,
                 te,
@@ -7092,7 +7126,7 @@ fn draw_files_drawer(
             );
             sz_x.saturating_sub(sc(8, s))
         } else {
-            act_btn_x.saturating_sub(sc(8, s))
+            left_of_actions_x.saturating_sub(sc(8, s))
         };
 
         let name_max_w = name_right_limit.saturating_sub(name_x);
@@ -7125,7 +7159,11 @@ fn draw_files_drawer(
         state.hits.push(HitTarget {
             x: row_x,
             y: row_y,
-            w: row_w,
+            w: if show_dir_dl {
+                left_of_actions_x.saturating_sub(row_x)
+            } else {
+                row_w
+            },
             h: row_h,
             action: if entry.is_dir {
                 OverlayClick::FileOpenDir(entry.path.clone())
@@ -7133,6 +7171,15 @@ fn draw_files_drawer(
                 OverlayClick::FilePull(entry.path.clone())
             },
         });
+        if show_dir_dl {
+            state.hits.push(HitTarget {
+                x: act_btn_x,
+                y: row_y,
+                w: (row_x + row_w).saturating_sub(act_btn_x),
+                h: row_h,
+                action: OverlayClick::FileOpenDir(entry.path.clone()),
+            });
+        }
         row_y += row_step;
     }
 

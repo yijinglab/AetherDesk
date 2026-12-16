@@ -1,3 +1,4 @@
+pub mod file_transfer_v2;
 pub mod lan_discovery;
 pub mod nat_traversal;
 pub mod udp_fastpath;
@@ -13,8 +14,8 @@ use aether_proto::{
     SignedNodeLease, AETHER_ALPN, AUTH_REJECT_INVALID_DUAL_PASSCODE, AUTH_REJECT_INVALID_PASSCODE,
     AUTH_REJECT_MANUAL_DECLINED, AUTH_REJECT_MANUAL_TIMEOUT, CAP_AUDIO_CONTROL,
     CAP_CLIPBOARD_MEDIA, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE,
-    CAP_DRAG_DROP_FILES, CAP_MANUAL_APPROVAL_NOTICE, CAP_P2P_UDP_PUNCH, CAP_PRIVACY_SCREEN,
-    CAP_REMOTE_TERMINAL, CAP_TRUSTED_AUTH, CAP_VIEW_ONLY_CONTROL, CAP_VIEWER_HW_YUV444_DEC,
+    CAP_DRAG_DROP_FILES, CAP_FILE_RESUME, CAP_MANUAL_APPROVAL_NOTICE, CAP_P2P_UDP_PUNCH,
+    CAP_PRIVACY_SCREEN, CAP_REMOTE_TERMINAL, CAP_TRUSTED_AUTH, CAP_VIEW_ONLY_CONTROL, CAP_VIEWER_HW_YUV444_DEC,
     CAP_YUV444_NEGOTIATION, FILE_CHUNK_BYTES,
     MAX_CLIPBOARD_FILE_BATCH_BYTES, MAX_CLIPBOARD_FILE_BATCH_ITEMS, MAX_CLIPBOARD_IMAGE_PIXELS,
     MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_DROP_FILE_BATCH_ITEMS, MAX_FILE_TRANSFER_BYTES,
@@ -2271,7 +2272,8 @@ impl AetherNode {
                     | CAP_MANUAL_APPROVAL_NOTICE
                     | CAP_REMOTE_TERMINAL
                     | CAP_PRIVACY_SCREEN
-                    | CAP_VIEW_ONLY_CONTROL,
+                    | CAP_VIEW_ONLY_CONTROL
+                    | CAP_FILE_RESUME,
             },
         )
         .await?;
@@ -2700,7 +2702,8 @@ impl AetherNode {
                         | CAP_MANUAL_APPROVAL_NOTICE
                         | CAP_REMOTE_TERMINAL
                         | CAP_PRIVACY_SCREEN
-                        | CAP_VIEW_ONLY_CONTROL);
+                        | CAP_VIEW_ONLY_CONTROL
+                        | CAP_FILE_RESUME);
                 if let Err(err) = tokio::time::timeout(
                     HOST_HANDSHAKE_STEP_TIMEOUT,
                     write_control_msg(
@@ -2862,7 +2865,8 @@ impl AetherNode {
                         | CAP_MANUAL_APPROVAL_NOTICE
                         | CAP_REMOTE_TERMINAL
                         | CAP_PRIVACY_SCREEN
-                        | CAP_VIEW_ONLY_CONTROL);
+                        | CAP_VIEW_ONLY_CONTROL
+                        | CAP_FILE_RESUME);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -3010,7 +3014,8 @@ impl AetherNode {
                     | CAP_MANUAL_APPROVAL_NOTICE
                     | CAP_REMOTE_TERMINAL
                     | CAP_PRIVACY_SCREEN
-                    | CAP_VIEW_ONLY_CONTROL);
+                    | CAP_VIEW_ONLY_CONTROL
+                    | CAP_FILE_RESUME);
             write_control_msg(
                 &mut ctrl_tx,
                 &ControlMessage::AuthResult {
@@ -3729,14 +3734,50 @@ pub async fn run_file_upload_queue(
             continue;
         }
         let mut last_pct = u64::MAX;
-        let result = send_file(&conn, &path, |sent, total| {
+        if path.is_dir() {
+            match send_dropped_files(&conn, std::slice::from_ref(&path), None, None, |sent, total| {
+                let pct = if total == 0 { 100 } else { sent * 100 / total };
+                if pct != last_pct {
+                    last_pct = pct;
+                    on_status(format!("Uploading folder {label} {pct}%"));
+                }
+            })
+            .await
+            {
+                Ok(Some((cnt, _))) => on_status(format!("Sent folder {label} ({cnt} items)")),
+                Ok(None) => on_status(format!("Folder {label} is empty")),
+                Err(err) => {
+                    tracing::warn!("folder upload failed: {err:#}");
+                    on_status(format!("Upload of folder {label} failed: {err}"));
+                }
+            }
+            continue;
+        }
+        let result = match file_transfer_v2::send_file_resumable(&conn, &path, |sent, total, resumed| {
             let pct = if total == 0 { 100 } else { sent * 100 / total };
             if pct != last_pct {
                 last_pct = pct;
-                on_status(format!("Uploading {label} {pct}%"));
+                if resumed {
+                    on_status(format!("Resuming {label} {pct}%"));
+                } else {
+                    on_status(format!("Uploading {label} {pct}%"));
+                }
             }
         })
-        .await;
+        .await
+        {
+            Ok(saved) => Ok(saved),
+            Err(_) => {
+                send_file(&conn, &path, |sent, total| {
+                    let pct = if total == 0 { 100 } else { sent * 100 / total };
+                    if pct != last_pct {
+                        last_pct = pct;
+                        on_status(format!("Uploading {label} {pct}%"));
+                    }
+                })
+                .await
+            }
+        };
         match result {
             Ok(saved_name) => on_status(format!("Sent {label} (saved as {saved_name})")),
             Err(err) => {
@@ -5106,6 +5147,59 @@ pub async fn handle_peer_bistream_or_terminal(
                 ));
             }
             stream_requested_file(tx, rx, Path::new(&remote_path)).await?;
+            Ok(PeerBiStreamDispatch::Transfer(
+                IncomingTransferOutcome::ServedBrowseOrPull,
+            ))
+        }
+        FileTransferFrame::PullRequestResumable {
+            remote_path,
+            resume_offset,
+            prefix_blake3,
+        } => {
+            if !allow_browse_pull || !files_allowed {
+                decline_file(&mut tx, "file pull is not permitted on this endpoint").await;
+                return Ok(PeerBiStreamDispatch::Transfer(
+                    IncomingTransferOutcome::ServedBrowseOrPull,
+                ));
+            }
+            file_transfer_v2::serve_resumable_pull(
+                tx,
+                rx,
+                Path::new(&remote_path),
+                resume_offset,
+                prefix_blake3,
+            )
+            .await?;
+            Ok(PeerBiStreamDispatch::Transfer(
+                IncomingTransferOutcome::ServedBrowseOrPull,
+            ))
+        }
+        FileTransferFrame::UploadResumeQuery {
+            file_name,
+            file_size,
+            blake3_hash,
+        } => Ok(PeerBiStreamDispatch::Transfer(
+            IncomingTransferOutcome::SavedFile(
+                file_transfer_v2::serve_resumable_upload(
+                    tx,
+                    rx,
+                    dest_dir,
+                    files_allowed,
+                    file_name,
+                    file_size,
+                    blake3_hash,
+                )
+                .await?,
+            ),
+        )),
+        FileTransferFrame::DirPullRequest { remote_path } => {
+            if !allow_browse_pull || !files_allowed {
+                decline_file(&mut tx, "directory pull is not permitted on this endpoint").await;
+                return Ok(PeerBiStreamDispatch::Transfer(
+                    IncomingTransferOutcome::ServedBrowseOrPull,
+                ));
+            }
+            file_transfer_v2::serve_dir_pull(tx, rx, Path::new(&remote_path)).await?;
             Ok(PeerBiStreamDispatch::Transfer(
                 IncomingTransferOutcome::ServedBrowseOrPull,
             ))

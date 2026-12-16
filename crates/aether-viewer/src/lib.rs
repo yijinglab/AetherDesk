@@ -15,8 +15,8 @@ use aether_proto::{
     normalize_short_code, summarize_target_label, ControlMessage, InputEvent,
     ReceiverFeedbackDatagram, TerminalStreamMsg, VideoShardHeader, CAP_AUDIO_CONTROL,
     CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION,
-    CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_DRAG_DROP_FILES, CAP_FILE_TRANSFER,
-    CAP_P2P_UDP_PUNCH, CAP_PRIVACY_SCREEN, CAP_REMOTE_TERMINAL, CAP_VIEW_ONLY_CONTROL,
+    CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_DRAG_DROP_FILES, CAP_FILE_RESUME,
+    CAP_FILE_TRANSFER, CAP_P2P_UDP_PUNCH, CAP_PRIVACY_SCREEN, CAP_REMOTE_TERMINAL, CAP_VIEW_ONLY_CONTROL,
     CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FLAG_SYNTHETIC,
 };
 use aether_render::{
@@ -617,7 +617,8 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         | CAP_DRAG_DROP_FILES
         | CAP_REMOTE_TERMINAL
         | CAP_PRIVACY_SCREEN
-        | CAP_VIEW_ONLY_CONTROL;
+        | CAP_VIEW_ONLY_CONTROL
+        | CAP_FILE_RESUME;
     if local_hw_yuv444 {
         requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
     }
@@ -1728,7 +1729,8 @@ impl PreparedSessionDial {
             | CAP_DRAG_DROP_FILES
             | CAP_REMOTE_TERMINAL
             | CAP_PRIVACY_SCREEN
-            | CAP_VIEW_ONLY_CONTROL;
+            | CAP_VIEW_ONLY_CONTROL
+            | CAP_FILE_RESUME;
         if local_hw_yuv444 {
             requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
         }
@@ -2847,17 +2849,38 @@ fn handle_file_overlay_action(
             tokio::spawn(async move {
                 let mut last_pct = u64::MAX;
                 let prog_label = file_label.clone();
-                let res =
-                    aether_net::pull_remote_file(&conn, &remote_path, &dl_dir, |done, total| {
+                let res = match aether_net::file_transfer_v2::pull_remote_file_resumable(
+                    &conn,
+                    &remote_path,
+                    &dl_dir,
+                    |done, total, resumed| {
                         let pct = if total == 0 { 100 } else { done * 100 / total };
-                        if pct != last_pct && (pct % 10 == 0 || pct == 100) {
+                        if pct != last_pct && (pct % 5 == 0 || pct == 100) {
                             last_pct = pct;
+                            let verb = if resumed { "断点续传" } else { "正在下载" };
                             let _ = px.send_event(ViewportEvent::FileTransferStatus(format!(
-                                "正在下载 {prog_label} ({pct}%)..."
+                                "{verb} {prog_label} ({pct}%)..."
                             )));
                         }
-                    })
-                    .await;
+                    },
+                )
+                .await
+                {
+                    Ok(rf) => Ok(rf),
+                    Err(_) => {
+                        let mut fallback_pct = u64::MAX;
+                        aether_net::pull_remote_file(&conn, &remote_path, &dl_dir, |done, total| {
+                            let pct = if total == 0 { 100 } else { done * 100 / total };
+                            if pct != fallback_pct && (pct % 10 == 0 || pct == 100) {
+                                fallback_pct = pct;
+                                let _ = px.send_event(ViewportEvent::FileTransferStatus(format!(
+                                    "正在下载 {prog_label} ({pct}%)..."
+                                )));
+                            }
+                        })
+                        .await
+                    }
+                };
                 match res {
                     Ok(rf) => {
                         let name = rf
@@ -2873,6 +2896,63 @@ fn handle_file_overlay_action(
                     Err(err) => {
                         let _ = px.send_event(ViewportEvent::FileTransferStatus(format!(
                             "下载失败 ({file_label}): {err}"
+                        )));
+                    }
+                }
+            });
+        }
+        ViewportAction::PullRemoteDir(remote_dir) => {
+            let conn = conn_files.clone();
+            let px = proxy.clone();
+            let dl_dir = std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("Downloads")
+                .join("AetherDesk");
+            let dir_label = std::path::Path::new(&remote_dir)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| remote_dir.clone());
+            let _ = px.send_event(ViewportEvent::FileTransferStatus(format!(
+                "正在扫描并下载目录 {dir_label}..."
+            )));
+            tokio::spawn(async move {
+                let mut last_pct = u64::MAX;
+                let prog_label = dir_label.clone();
+                match aether_net::file_transfer_v2::pull_remote_dir(
+                    &conn,
+                    &remote_dir,
+                    &dl_dir,
+                    |done_files, total_files, done_bytes, total_bytes| {
+                        let pct = if total_bytes == 0 {
+                            100
+                        } else {
+                            done_bytes * 100 / total_bytes
+                        };
+                        if pct != last_pct && (pct % 5 == 0 || pct == 100) {
+                            last_pct = pct;
+                            let _ = px.send_event(ViewportEvent::FileTransferStatus(format!(
+                                "下载目录 {prog_label}: {done_files}/{total_files} ({pct}%)..."
+                            )));
+                        }
+                    },
+                )
+                .await
+                {
+                    Ok((saved_root, file_cnt, _bytes)) => {
+                        let name = saved_root
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or(dir_label);
+                        let _ = px.send_event(ViewportEvent::FileTransferStatus(format!(
+                            "目录已下载: {name}（共 {file_cnt} 个文件，位于 Downloads/AetherDesk）"
+                        )));
+                    }
+                    Err(err) => {
+                        let _ = px.send_event(ViewportEvent::FileTransferStatus(format!(
+                            "目录下载失败 ({dir_label}): {err}"
                         )));
                     }
                 }

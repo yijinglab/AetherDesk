@@ -17,6 +17,9 @@ use winit::{
 
 use crate::{
     overlay::TerminalTabInfo,
+    terminal_extras::{
+        find_matches_in_row, Osc52Scanner, SearchMatch, TerminalSnippet, TerminalSnippetStore,
+    },
     terminal_fonts::{
         discover_system_fonts, DiscoveredFont, TerminalFontPrefs, DEFAULT_FONT_PX, MAX_FONT_PX,
         MIN_FONT_PX,
@@ -382,6 +385,7 @@ pub(crate) enum TerminalKeyAction {
     ScrollTop,
     ScrollBottom,
     ClearScreen,
+    OpenSearch,
     OpenNewTerminal,
     CloseWindow,
     None,
@@ -436,6 +440,7 @@ pub(crate) fn encode_terminal_key_event(
                 KeyCode::KeyC => return TerminalKeyAction::CopySelection,
                 KeyCode::KeyV => return TerminalKeyAction::PasteClipboard,
                 KeyCode::KeyA => return TerminalKeyAction::SelectAll,
+                KeyCode::KeyF => return TerminalKeyAction::OpenSearch,
                 KeyCode::KeyK => return TerminalKeyAction::ClearScreen,
                 KeyCode::KeyT => return TerminalKeyAction::OpenNewTerminal,
                 KeyCode::KeyW => return TerminalKeyAction::CloseWindow,
@@ -452,6 +457,7 @@ pub(crate) fn encode_terminal_key_event(
                 KeyCode::KeyC => return TerminalKeyAction::CopySelection,
                 KeyCode::KeyV => return TerminalKeyAction::PasteClipboard,
                 KeyCode::KeyA => return TerminalKeyAction::SelectAll,
+                KeyCode::KeyF => return TerminalKeyAction::OpenSearch,
                 KeyCode::KeyK => return TerminalKeyAction::ClearScreen,
                 KeyCode::KeyT => return TerminalKeyAction::OpenNewTerminal,
                 KeyCode::KeyW => return TerminalKeyAction::CloseWindow,
@@ -1415,6 +1421,12 @@ mod glyph_backend {
 #[derive(Clone)]
 enum HeaderAction {
     SwitchShell(String),
+    ToggleSearch,
+    ToggleSnippets,
+    RunSnippet(String),
+    SearchStep(i32),
+    CloseSearch,
+    ToggleCopyOnSelect,
     ToggleRestyleMode,
     OpenFontSettings,
     ClearScreen,
@@ -1813,6 +1825,15 @@ pub(crate) struct EmbeddedTerminal {
     last_click: Option<(Instant, CellPos, u8)>,
     ime_preedit: Option<String>,
     last_ime_cursor: Option<(u16, u16)>,
+    osc52: Osc52Scanner,
+    copy_on_select: bool,
+    search_open: bool,
+    search_query: String,
+    search_matches: Vec<SearchMatch>,
+    search_active_idx: usize,
+    snippets_open: bool,
+    snippets: Vec<TerminalSnippet>,
+    floating_hits: Vec<HeaderButtonHit>,
     pub dirty: bool,
 }
 
@@ -1854,6 +1875,15 @@ impl EmbeddedTerminal {
             last_click: None,
             ime_preedit: None,
             last_ime_cursor: None,
+            osc52: Osc52Scanner::new(),
+            copy_on_select: true,
+            search_open: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_active_idx: 0,
+            snippets_open: false,
+            snippets: TerminalSnippetStore::load_or_default().snippets,
+            floating_hits: Vec::new(),
             dirty: true,
         }
     }
@@ -1912,13 +1942,94 @@ impl EmbeddedTerminal {
         }
     }
 
-    /// Returns `true` if the OSC terminal title changed (so the switcher popover can refresh).
-    pub fn push_output(&mut self, bytes: &[u8]) -> bool {
+    /// Returns `(title_changed, osc52_clipboard_text)` after feeding PTY bytes into VT100 + OSC 52.
+    pub fn push_output(&mut self, bytes: &[u8]) -> (bool, Option<String>) {
+        let osc52_text = self.osc52.feed(bytes);
         let prev_title = self.parser.screen().title().to_string();
         self.parser.process(bytes);
         self.refresh_scrollback_len();
+        if self.search_open && !self.search_query.is_empty() {
+            self.recompute_search_matches(false);
+        }
         self.dirty = true;
-        self.parser.screen().title() != prev_title
+        (self.parser.screen().title() != prev_title, osc52_text)
+    }
+
+    fn recompute_search_matches(&mut self, jump_to_first: bool) {
+        self.search_matches.clear();
+        let needle = self.search_query.trim().to_lowercase();
+        if needle.is_empty() {
+            self.search_active_idx = 0;
+            return;
+        }
+        let saved_sb = self.scrollback_offset;
+        let max_sb = self.scrollback_len.min(SCROLLBACK_LIMIT);
+        let page = usize::from(self.rows).max(1);
+        let mut off = 0usize;
+        loop {
+            self.parser.set_scrollback(off);
+            let actual_off = self.parser.screen().scrollback();
+            let screen = self.parser.screen();
+            let mut row_buf = String::with_capacity(usize::from(self.cols));
+            for r in 0..self.rows {
+                row_buf.clear();
+                for c in 0..self.cols {
+                    if let Some(cell) = screen.cell(r, c) {
+                        if cell.has_contents() {
+                            row_buf.push_str(&cell.contents());
+                        } else {
+                            row_buf.push(' ');
+                        }
+                    } else {
+                        row_buf.push(' ');
+                    }
+                }
+                for (sc, ec) in find_matches_in_row(&row_buf, &needle) {
+                    self.search_matches.push(SearchMatch {
+                        scrollback_offset: actual_off,
+                        row: r,
+                        start_col: sc,
+                        end_col: ec,
+                    });
+                    if self.search_matches.len() >= 512 {
+                        break;
+                    }
+                }
+                if self.search_matches.len() >= 512 {
+                    break;
+                }
+            }
+            if self.search_matches.len() >= 512 || actual_off >= max_sb || max_sb == 0 {
+                break;
+            }
+            off = actual_off.saturating_add(page).min(max_sb);
+            if off == actual_off {
+                break;
+            }
+        }
+        self.parser.set_scrollback(saved_sb);
+        self.scrollback_offset = self.parser.screen().scrollback();
+        if self.search_matches.is_empty() {
+            self.search_active_idx = 0;
+        } else if jump_to_first {
+            self.search_active_idx = 0;
+            let target_sb = self.search_matches[0].scrollback_offset;
+            self.set_scrollback_clamped(target_sb);
+        } else if self.search_active_idx >= self.search_matches.len() {
+            self.search_active_idx = self.search_matches.len() - 1;
+        }
+    }
+
+    fn step_search_match(&mut self, delta: i32) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        let len = self.search_matches.len() as isize;
+        let next = (self.search_active_idx as isize + delta as isize).rem_euclid(len) as usize;
+        self.search_active_idx = next;
+        let target_sb = self.search_matches[next].scrollback_offset;
+        self.set_scrollback_clamped(target_sb);
+        self.dirty = true;
     }
 
     pub fn on_shell_switched(
@@ -2081,8 +2192,10 @@ impl EmbeddedTerminal {
     }
 
     fn find_header_hit(&self, x: u32, y: u32) -> Option<HeaderAction> {
-        self.header_hits
+        self.floating_hits
             .iter()
+            .rev()
+            .chain(self.header_hits.iter())
             .find(|h| x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h)
             .map(|h| h.action.clone())
     }
@@ -2096,6 +2209,49 @@ impl EmbeddedTerminal {
                     rows: self.rows,
                 });
                 TerminalUiOutcome::None
+            }
+            HeaderAction::ToggleSearch => {
+                self.search_open = !self.search_open;
+                self.snippets_open = false;
+                if self.search_open {
+                    self.recompute_search_matches(true);
+                } else {
+                    self.search_matches.clear();
+                }
+                self.dirty = true;
+                TerminalUiOutcome::Redraw
+            }
+            HeaderAction::CloseSearch => {
+                self.search_open = false;
+                self.search_matches.clear();
+                self.dirty = true;
+                TerminalUiOutcome::Redraw
+            }
+            HeaderAction::SearchStep(delta) => {
+                self.step_search_match(delta);
+                TerminalUiOutcome::Redraw
+            }
+            HeaderAction::ToggleSnippets => {
+                self.snippets_open = !self.snippets_open;
+                if self.snippets_open {
+                    self.search_open = false;
+                }
+                self.dirty = true;
+                TerminalUiOutcome::Redraw
+            }
+            HeaderAction::RunSnippet(cmd) => {
+                self.snippets_open = false;
+                self.snap_to_live_bottom();
+                let mut payload = cmd.into_bytes();
+                payload.push(b'\r');
+                let _ = self.tx_to_net.send(TerminalOutbound::Data(payload));
+                self.dirty = true;
+                TerminalUiOutcome::Redraw
+            }
+            HeaderAction::ToggleCopyOnSelect => {
+                self.copy_on_select = !self.copy_on_select;
+                self.dirty = true;
+                TerminalUiOutcome::Redraw
             }
             HeaderAction::ToggleRestyleMode => TerminalUiOutcome::ToggleRestyleMode,
             HeaderAction::OpenFontSettings => TerminalUiOutcome::ToggleFontPopover,
@@ -2154,6 +2310,47 @@ impl EmbeddedTerminal {
         event: &KeyEvent,
         mods: ModifiersState,
     ) -> TerminalUiOutcome {
+        if self.search_open && event.state == ElementState::Pressed {
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.search_open = false;
+                    self.search_matches.clear();
+                    self.dirty = true;
+                    return TerminalUiOutcome::Redraw;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    self.step_search_match(if mods.shift_key() { -1 } else { 1 });
+                    return TerminalUiOutcome::Redraw;
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    self.step_search_match(-1);
+                    return TerminalUiOutcome::Redraw;
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    self.step_search_match(1);
+                    return TerminalUiOutcome::Redraw;
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    self.search_query.pop();
+                    self.recompute_search_matches(true);
+                    self.dirty = true;
+                    return TerminalUiOutcome::Redraw;
+                }
+                _ => {
+                    if !mods.control_key() && !mods.alt_key() && !mods.super_key() {
+                        if let Some(txt) = event.text.as_deref() {
+                            let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
+                            if !clean.is_empty() && self.search_query.len() < 80 {
+                                self.search_query.push_str(&clean);
+                                self.recompute_search_matches(true);
+                                self.dirty = true;
+                                return TerminalUiOutcome::Redraw;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let screen = self.parser.screen();
         let action = encode_terminal_key_event(
             event,
@@ -2198,6 +2395,12 @@ impl EmbeddedTerminal {
                 self.parser.process(b"\x1b[2J\x1b[3J\x1b[H");
                 self.refresh_scrollback_len();
                 let _ = self.tx_to_net.send(TerminalOutbound::Data(vec![0x0C]));
+                self.dirty = true;
+            }
+            TerminalKeyAction::OpenSearch => {
+                self.search_open = true;
+                self.snippets_open = false;
+                self.recompute_search_matches(true);
                 self.dirty = true;
             }
             TerminalKeyAction::OpenNewTerminal => {
@@ -2327,6 +2530,27 @@ impl EmbeddedTerminal {
             return TerminalUiOutcome::None;
         }
 
+        // Floating in-terminal popovers (search bar / command snippets) intercept clicks before canvas
+        if button == MouseButton::Left && state == ElementState::Pressed {
+            if let Some(action) = self
+                .floating_hits
+                .iter()
+                .rev()
+                .find(|h| {
+                    let x = cx.max(0.0) as u32;
+                    let y = cy.max(0.0) as u32;
+                    x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h
+                })
+                .map(|h| h.action.clone())
+            {
+                return self.handle_header_action(action);
+            }
+            if self.snippets_open {
+                self.snippets_open = false;
+                self.dirty = true;
+            }
+        }
+
         // Right-edge draggable scrollbar takes priority over text selection & TUI mouse forwarding.
         if button == MouseButton::Left
             && state == ElementState::Pressed
@@ -2382,6 +2606,9 @@ impl EmbeddedTerminal {
                     if click_count == 2 {
                         self.select_word_at(cell);
                         self.selecting = false;
+                        if self.copy_on_select {
+                            let _ = self.copy_selection_to_clipboard();
+                        }
                     } else if click_count == 3 {
                         self.sel_anchor = Some(CellPos {
                             row: cell.row,
@@ -2392,6 +2619,9 @@ impl EmbeddedTerminal {
                             col: self.cols.saturating_sub(1),
                         });
                         self.selecting = false;
+                        if self.copy_on_select {
+                            let _ = self.copy_selection_to_clipboard();
+                        }
                     } else {
                         self.selecting = true;
                         self.sel_anchor = Some(cell);
@@ -2407,6 +2637,8 @@ impl EmbeddedTerminal {
                         self.sel_anchor = None;
                         self.sel_end = None;
                         self.dirty = true;
+                    } else if self.copy_on_select {
+                        let _ = self.copy_selection_to_clipboard();
                     }
                 }
             }
@@ -2574,11 +2806,14 @@ impl EmbeddedTerminal {
         } else {
             "原生样式"
         };
-        let right_actions: [(&str, HeaderAction, bool, bool); 6] = [
+        self.floating_hits.clear();
+        let right_actions: [(&str, HeaderAction, bool, bool); 8] = [
             ("关闭", HeaderAction::CloseTerminal, true, false),
             ("返回桌面", HeaderAction::BackToDesktop, false, false),
             ("+ 新建", HeaderAction::NewTerminal, false, false),
             ("清屏", HeaderAction::ClearScreen, false, false),
+            ("片段", HeaderAction::ToggleSnippets, false, self.snippets_open),
+            ("搜索", HeaderAction::ToggleSearch, false, self.search_open),
             (&font_btn_lbl, HeaderAction::OpenFontSettings, false, false),
             (restyle_lbl, HeaderAction::ToggleRestyleMode, false, restyle_theme),
         ];
@@ -2847,6 +3082,23 @@ impl EmbeddedTerminal {
                         blend_rect(pixels, w, h, px, py, cell_span_w, ch, SEL_BG);
                     }
                 }
+                if self.search_open && !self.search_matches.is_empty() {
+                    for (mi, m) in self.search_matches.iter().enumerate() {
+                        if m.scrollback_offset == self.scrollback_offset
+                            && m.row == r
+                            && c >= m.start_col
+                            && c <= m.end_col
+                        {
+                            let hl = if mi == self.search_active_idx {
+                                [245, 158, 11, 200]
+                            } else {
+                                [234, 179, 8, 92]
+                            };
+                            blend_rect(pixels, w, h, px, py, cell_span_w, ch, hl);
+                            break;
+                        }
+                    }
+                }
                 if is_cursor && !focused {
                     fill_rect(pixels, w, h, px, py, cell_span_w, 1, CURSOR_BG);
                     fill_rect(
@@ -2978,6 +3230,146 @@ impl EmbeddedTerminal {
         } else {
             self.scrollbar_track = None;
             self.scrollbar_thumb = None;
+        }
+
+        // 6. Floating Search Bar (`Ctrl+Shift+F`) or Command Snippets Dropdown (`片段`)
+        if self.search_open {
+            let bar_w = (330.0 * s).round().min(w.saturating_sub(24) as f32) as u32;
+            let bar_h = (32.0 * s).round() as u32;
+            let bx = w.saturating_sub(bar_w + (20.0 * s).round() as u32);
+            let by = self.header_h + (8.0 * s).round() as u32;
+            fill_rect(pixels, w, h, bx, by, bar_w, bar_h, [24, 28, 43, 250]);
+            fill_rect(pixels, w, h, bx, by, bar_w, 1, [99, 102, 241, 200]);
+            fill_rect(pixels, w, h, bx, by + bar_h.saturating_sub(1), bar_w, 1, [99, 102, 241, 200]);
+            let count_txt = if self.search_query.is_empty() {
+                "输入搜索".to_string()
+            } else if self.search_matches.is_empty() {
+                "0/0".to_string()
+            } else {
+                format!("{}/{}", self.search_active_idx + 1, self.search_matches.len())
+            };
+            let q_disp = if self.search_query.is_empty() {
+                "Ctrl+Shift+F 搜索输出...".to_string()
+            } else {
+                format!("搜索: {}", self.search_query)
+            };
+            let qg = atlas.get_ui_label(&q_disp, ui_px, false).clone();
+            let cg = atlas.get_ui_label(&count_txt, ui_px, false).clone();
+            let btn_sz = (22.0 * s).round() as u32;
+            let btn_y = by + bar_h.saturating_sub(btn_sz) / 2;
+            let close_x = bx + bar_w.saturating_sub(btn_sz + 6);
+            let next_x = close_x.saturating_sub(btn_sz + 4);
+            let prev_x = next_x.saturating_sub(btn_sz + 4);
+            let cnt_x = prev_x.saturating_sub(cg.w + 8);
+            blit_glyph_clipped(
+                pixels,
+                w,
+                h,
+                bx + 8,
+                by + bar_h.saturating_sub(qg.h) / 2,
+                cnt_x.saturating_sub(bx + 14),
+                &qg,
+                if self.search_query.is_empty() { PILL_MUTED } else { TERM_FG },
+            );
+            blit_glyph(
+                pixels,
+                w,
+                h,
+                cnt_x,
+                by + bar_h.saturating_sub(cg.h) / 2,
+                &cg,
+                PILL_MUTED,
+            );
+            for (btn_x, lbl, act) in [
+                (prev_x, "↑", HeaderAction::SearchStep(-1)),
+                (next_x, "↓", HeaderAction::SearchStep(1)),
+                (close_x, "×", HeaderAction::CloseSearch),
+            ] {
+                fill_rect(pixels, w, h, btn_x, btn_y, btn_sz, btn_sz, PILL_BG);
+                let bg = atlas.get_ui_label(lbl, ui_px, true);
+                blit_glyph(
+                    pixels,
+                    w,
+                    h,
+                    btn_x + btn_sz.saturating_sub(bg.w) / 2,
+                    btn_y + btn_sz.saturating_sub(bg.h) / 2,
+                    bg,
+                    PILL_TEXT,
+                );
+                self.floating_hits.push(HeaderButtonHit {
+                    x: btn_x,
+                    y: btn_y,
+                    w: btn_sz,
+                    h: btn_sz,
+                    action: act,
+                });
+            }
+        } else if self.snippets_open {
+            let pop_w = (280.0 * s).round().min(w.saturating_sub(24) as f32) as u32;
+            let row_h = (28.0 * s).round() as u32;
+            let pad_p = (8.0 * s).round() as u32;
+            let total_rows = self.snippets.len() + 1;
+            let pop_h = pad_p * 2 + row_h * (total_rows as u32);
+            let px = w.saturating_sub(pop_w + (20.0 * s).round() as u32);
+            let py = self.header_h + (8.0 * s).round() as u32;
+            fill_rect(pixels, w, h, px, py, pop_w, pop_h, [22, 26, 40, 252]);
+            fill_rect(pixels, w, h, px, py, pop_w, 1, [99, 102, 241, 180]);
+            fill_rect(pixels, w, h, px, py + pop_h.saturating_sub(1), pop_w, 1, [99, 102, 241, 180]);
+            let mut ry = py + pad_p;
+            let cos_lbl = if self.copy_on_select {
+                "✓ 选中即自动复制（右键粘贴）"
+            } else {
+                "○ 选中即自动复制（右键粘贴）"
+            };
+            let cos_g = atlas.get_ui_label(cos_lbl, ui_px, self.copy_on_select).clone();
+            fill_rect(pixels, w, h, px + pad_p, ry, pop_w - pad_p * 2, row_h - 2, [32, 38, 58, 255]);
+            blit_glyph_clipped(
+                pixels,
+                w,
+                h,
+                px + pad_p + 8,
+                ry + row_h.saturating_sub(cos_g.h) / 2,
+                pop_w.saturating_sub(pad_p * 2 + 12),
+                &cos_g,
+                if self.copy_on_select { [158, 206, 106, 255] } else { PILL_MUTED },
+            );
+            self.floating_hits.push(HeaderButtonHit {
+                x: px + pad_p,
+                y: ry,
+                w: pop_w.saturating_sub(pad_p * 2),
+                h: row_h,
+                action: HeaderAction::ToggleCopyOnSelect,
+            });
+            ry += row_h;
+
+            let snaps = self.snippets.clone();
+            for sn in snaps {
+                let hov = hover_px.is_some_and(|(hx, hy)| {
+                    hx >= px + pad_p && hx < px + pop_w - pad_p && hy >= ry && hy < ry + row_h
+                });
+                if hov {
+                    fill_rect(pixels, w, h, px + pad_p, ry, pop_w - pad_p * 2, row_h - 2, PILL_ACTIVE_BG);
+                }
+                let sg = atlas.get_ui_label(&sn.label, ui_px, false).clone();
+                blit_glyph_clipped(
+                    pixels,
+                    w,
+                    h,
+                    px + pad_p + 8,
+                    ry + row_h.saturating_sub(sg.h) / 2,
+                    pop_w.saturating_sub(pad_p * 2 + 12),
+                    &sg,
+                    if hov { [255, 255, 255, 255] } else { PILL_TEXT },
+                );
+                self.floating_hits.push(HeaderButtonHit {
+                    x: px + pad_p,
+                    y: ry,
+                    w: pop_w.saturating_sub(pad_p * 2),
+                    h: row_h,
+                    action: HeaderAction::RunSnippet(sn.command),
+                });
+                ry += row_h;
+            }
         }
     }
 }

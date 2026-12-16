@@ -1243,6 +1243,38 @@ pub enum FileTransferFrame {
         elevated_tag: Option<String>,
         error: Option<String>,
     },
+    /// Resumable download request presenting an existing `.aetherpart` byte offset and its BLAKE3
+    /// prefix hash (`0..resume_offset`). Appended last for wire compatibility; requires `CAP_FILE_RESUME`.
+    PullRequestResumable {
+        remote_path: String,
+        resume_offset: u64,
+        prefix_blake3: [u8; 32],
+    },
+    /// Resumable offer / confirmation carrying the byte offset from which chunks will stream.
+    OfferResumable {
+        file_name: String,
+        file_size: u64,
+        blake3_hash: [u8; 32],
+        accepted_offset: u64,
+    },
+    /// Resumable upload probe querying whether the receiver already has a verified `.aetherpart`.
+    UploadResumeQuery {
+        file_name: String,
+        file_size: u64,
+        blake3_hash: [u8; 32],
+    },
+    /// Receiver response to `UploadResumeQuery` with its existing `.aetherpart` offset + prefix hash.
+    UploadResumeAck {
+        accepted: bool,
+        resume_offset: u64,
+        prefix_blake3: [u8; 32],
+        reason: Option<String>,
+    },
+    /// Viewer requests recursive download of an entire remote folder (answered with `DropFilesOffer`
+    /// + per-file `Chunk` stream). Appended last for wire compatibility; requires `CAP_FILE_RESUME`.
+    DirPullRequest {
+        remote_path: String,
+    },
 }
 
 /// Low-latency binary messages exchanged over a dedicated QUIC BiStream after
@@ -2402,6 +2434,37 @@ mod tests {
         match ControlMessage::decode_payload(&wire_vo[4..]).unwrap() {
             ControlMessage::SetViewOnlyMode { enabled } => assert!(enabled),
             other => panic!("unexpected control message: {other:?}"),
+        }
+
+        // Resumable file & recursive directory transfer frame roundtrip
+        let pr = FileTransferFrame::PullRequestResumable {
+            remote_path: "D:\\archive.iso".into(),
+            resume_offset: 1_048_576,
+            prefix_blake3: [0xAB; 32],
+        };
+        let wire_pr = pr.encode_framed().unwrap();
+        match FileTransferFrame::decode_payload(&wire_pr[4..]).unwrap() {
+            FileTransferFrame::PullRequestResumable {
+                remote_path,
+                resume_offset,
+                prefix_blake3,
+            } => {
+                assert_eq!(remote_path, "D:\\archive.iso");
+                assert_eq!(resume_offset, 1_048_576);
+                assert_eq!(prefix_blake3, [0xAB; 32]);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let dp = FileTransferFrame::DirPullRequest {
+            remote_path: "/home/user/docs".into(),
+        };
+        let wire_dp = dp.encode_framed().unwrap();
+        match FileTransferFrame::decode_payload(&wire_dp[4..]).unwrap() {
+            FileTransferFrame::DirPullRequest { remote_path } => {
+                assert_eq!(remote_path, "/home/user/docs");
+            }
+            other => panic!("unexpected frame: {other:?}"),
         }
     }
 
