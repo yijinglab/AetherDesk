@@ -81,6 +81,9 @@ pub const CAP_DRAG_DROP_FILES: u32 = 1 << 16;
 /// Indicates Viewer support for receiving pre-`AuthResult` `ControlMessage::HostNotice` frames
 /// (such as `"waiting_host_manual_approval"`) while the Host prompts for secondary confirmation.
 pub const CAP_MANUAL_APPROVAL_NOTICE: u32 = 1 << 17;
+/// Indicates Host & Viewer support for native interactive remote PTY terminal sessions over
+/// dedicated QUIC BiStreams (`FileTransferFrame::TerminalOpen` -> `TerminalStreamMsg`).
+pub const CAP_REMOTE_TERMINAL: u32 = 1 << 18;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
@@ -1189,6 +1192,113 @@ pub enum FileTransferFrame {
         remote_norm_pos: Option<(u16, u16)>,
         target_dir: Option<String>,
     },
+    /// Viewer requests an interactive remote PTY terminal on a dedicated QUIC BiStream.
+    /// Appended last for wire compatibility; requires `CAP_REMOTE_TERMINAL` + `CAP_INPUT_CONTROL`.
+    TerminalOpen {
+        /// Optional shell id (`None` = auto-select best native shell on target OS).
+        shell: Option<String>,
+        cols: u16,
+        rows: u16,
+    },
+    /// Host reply to `TerminalOpen`. When `ok == true`, this BiStream transitions immediately into
+    /// raw binary `TerminalStreamMsg` frames until closed or the remote shell exits.
+    TerminalOpened {
+        ok: bool,
+        active_shell: String,
+        /// Available shell choices `(id, display_label)` detected on the Host.
+        available_shells: Vec<(String, String)>,
+        os_name: String,
+        /// Optional privilege badge (e.g. `"SYSTEM"` on Windows Lock Screen, `"root"` on Unix).
+        elevated_tag: Option<String>,
+        error: Option<String>,
+    },
+}
+
+/// Low-latency binary messages exchanged over a dedicated QUIC BiStream after
+/// `FileTransferFrame::TerminalOpened { ok: true, .. }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalStreamMsg {
+    /// Raw UTF-8 / ANSI VT100 byte stream (Viewer stdin -> Host PTY, or Host PTY stdout -> Viewer).
+    Data(Vec<u8>),
+    /// Dynamic terminal grid resize (`cols` x `rows`) propagated to ConPTY / `TIOCSWINSZ`.
+    Resize { cols: u16, rows: u16 },
+    /// Remote shell process terminated cleanly with exit status `code`.
+    Exited { code: i32 },
+}
+
+impl TerminalStreamMsg {
+    pub const MAX_FRAME_LEN: usize = 256 * 1024 + 1;
+    const TAG_DATA: u8 = 0x01;
+    const TAG_RESIZE: u8 = 0x02;
+    const TAG_EXITED: u8 = 0x03;
+
+    pub fn encode_framed(&self) -> Result<Bytes, ProtoError> {
+        match self {
+            Self::Data(bytes) => {
+                let len = 1usize.saturating_add(bytes.len());
+                if len > Self::MAX_FRAME_LEN {
+                    return Err(ProtoError::FrameTooLarge(len));
+                }
+                let mut out = BytesMut::with_capacity(4 + len);
+                out.put_u32(len as u32);
+                out.put_u8(Self::TAG_DATA);
+                out.extend_from_slice(bytes);
+                Ok(out.freeze())
+            }
+            Self::Resize { cols, rows } => {
+                let mut out = BytesMut::with_capacity(9);
+                out.put_u32(5);
+                out.put_u8(Self::TAG_RESIZE);
+                out.put_u16(*cols);
+                out.put_u16(*rows);
+                Ok(out.freeze())
+            }
+            Self::Exited { code } => {
+                let mut out = BytesMut::with_capacity(9);
+                out.put_u32(5);
+                out.put_u8(Self::TAG_EXITED);
+                out.put_i32(*code);
+                Ok(out.freeze())
+            }
+        }
+    }
+
+    pub fn decode_payload(payload: &[u8]) -> Result<Self, ProtoError> {
+        if payload.len() > Self::MAX_FRAME_LEN {
+            return Err(ProtoError::FrameTooLarge(payload.len()));
+        }
+        if payload.is_empty() {
+            return Err(ProtoError::Truncated {
+                expected: 1,
+                actual: 0,
+            });
+        }
+        match payload[0] {
+            Self::TAG_DATA => Ok(Self::Data(payload[1..].to_vec())),
+            Self::TAG_RESIZE => {
+                if payload.len() < 5 {
+                    return Err(ProtoError::Truncated {
+                        expected: 5,
+                        actual: payload.len(),
+                    });
+                }
+                let cols = u16::from_be_bytes([payload[1], payload[2]]);
+                let rows = u16::from_be_bytes([payload[3], payload[4]]);
+                Ok(Self::Resize { cols, rows })
+            }
+            Self::TAG_EXITED => {
+                if payload.len() < 5 {
+                    return Err(ProtoError::Truncated {
+                        expected: 5,
+                        actual: payload.len(),
+                    });
+                }
+                let code = i32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+                Ok(Self::Exited { code })
+            }
+            other => Err(ProtoError::UnexpectedPacketType(other)),
+        }
+    }
 }
 
 /// Maximum number of files & subdirectories allowed in a single drag-and-drop folder batch.
@@ -2148,6 +2258,67 @@ mod tests {
                 assert_eq!(target_dir, None);
             }
             other => panic!("unexpected file transfer frame: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_terminal_frames_and_cap_bit_roundtrip() {
+        assert_eq!(CAP_REMOTE_TERMINAL, 1 << 18);
+        assert_eq!(CAP_REMOTE_TERMINAL & CAP_MANUAL_APPROVAL_NOTICE, 0);
+
+        let open = FileTransferFrame::TerminalOpen {
+            shell: Some("pwsh".into()),
+            cols: 120,
+            rows: 34,
+        };
+        let framed_open = open.encode_framed().unwrap();
+        match FileTransferFrame::decode_payload(&framed_open[4..]).unwrap() {
+            FileTransferFrame::TerminalOpen { shell, cols, rows } => {
+                assert_eq!(shell.as_deref(), Some("pwsh"));
+                assert_eq!((cols, rows), (120, 34));
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let opened = FileTransferFrame::TerminalOpened {
+            ok: true,
+            active_shell: "PowerShell 7".into(),
+            available_shells: vec![
+                ("pwsh".into(), "PowerShell 7".into()),
+                ("cmd".into(), "CMD".into()),
+            ],
+            os_name: "Windows".into(),
+            elevated_tag: None,
+            error: None,
+        };
+        let framed_opened = opened.encode_framed().unwrap();
+        match FileTransferFrame::decode_payload(&framed_opened[4..]).unwrap() {
+            FileTransferFrame::TerminalOpened {
+                ok,
+                active_shell,
+                available_shells,
+                os_name,
+                elevated_tag,
+                error,
+            } => {
+                assert!(ok);
+                assert_eq!(active_shell, "PowerShell 7");
+                assert_eq!(available_shells.len(), 2);
+                assert_eq!(os_name, "Windows");
+                assert!(elevated_tag.is_none());
+                assert!(error.is_none());
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        for msg in [
+            TerminalStreamMsg::Data(b"\x1b[32mhello\x1b[0m\r\n".to_vec()),
+            TerminalStreamMsg::Resize { cols: 132, rows: 40 },
+            TerminalStreamMsg::Exited { code: 0 },
+        ] {
+            let wire = msg.encode_framed().unwrap();
+            let decoded = TerminalStreamMsg::decode_payload(&wire[4..]).unwrap();
+            assert_eq!(decoded, msg);
         }
     }
 

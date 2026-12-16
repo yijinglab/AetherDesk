@@ -13,13 +13,13 @@ use aether_proto::{
     SignedNodeLease, AETHER_ALPN, AUTH_REJECT_INVALID_DUAL_PASSCODE, AUTH_REJECT_INVALID_PASSCODE,
     AUTH_REJECT_MANUAL_DECLINED, AUTH_REJECT_MANUAL_TIMEOUT, CAP_AUDIO_CONTROL,
     CAP_CLIPBOARD_MEDIA, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE,
-    CAP_DRAG_DROP_FILES, CAP_MANUAL_APPROVAL_NOTICE, CAP_P2P_UDP_PUNCH, CAP_TRUSTED_AUTH,
-    CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FILE_CHUNK_BYTES,
+    CAP_DRAG_DROP_FILES, CAP_MANUAL_APPROVAL_NOTICE, CAP_P2P_UDP_PUNCH, CAP_REMOTE_TERMINAL,
+    CAP_TRUSTED_AUTH, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FILE_CHUNK_BYTES,
     MAX_CLIPBOARD_FILE_BATCH_BYTES, MAX_CLIPBOARD_FILE_BATCH_ITEMS, MAX_CLIPBOARD_IMAGE_PIXELS,
     MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_DROP_FILE_BATCH_ITEMS, MAX_FILE_TRANSFER_BYTES,
     PACKET_TYPE_AUDIO, PACKET_TYPE_CURSOR_POS, PACKET_TYPE_RECEIVER_FEEDBACK,
     PACKET_TYPE_URGENT_INPUT, PACKET_TYPE_VIDEO, PACKET_TYPE_VIDEO_NACK, PROTOCOL_VERSION,
-    ReceiverFeedbackDatagram, SEQUENCED_INPUT_STREAM_MAGIC, VideoNackDatagram,
+    ReceiverFeedbackDatagram, SEQUENCED_INPUT_STREAM_MAGIC, TerminalStreamMsg, VideoNackDatagram,
 };
 use aether_signal::SignalClient;
 use anyhow::Context;
@@ -32,7 +32,9 @@ use iroh::{
     tls::CaTlsConfig,
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
 };
-pub use iroh::endpoint::Connection as QuicConnection;
+pub use iroh::endpoint::{
+    Connection as QuicConnection, RecvStream as QuicRecvStream, SendStream as QuicSendStream,
+};
 use iroh_relay::RelayQuicConfig;
 use parking_lot::RwLock;
 use rustls::{
@@ -2265,7 +2267,8 @@ impl AetherNode {
                     | CAP_P2P_UDP_PUNCH
                     | CAP_AUDIO_CONTROL
                     | CAP_DRAG_DROP_FILES
-                    | CAP_MANUAL_APPROVAL_NOTICE,
+                    | CAP_MANUAL_APPROVAL_NOTICE
+                    | CAP_REMOTE_TERMINAL,
             },
         )
         .await?;
@@ -2691,7 +2694,8 @@ impl AetherNode {
                         | CAP_P2P_UDP_PUNCH
                         | CAP_AUDIO_CONTROL
                         | CAP_DRAG_DROP_FILES
-                        | CAP_MANUAL_APPROVAL_NOTICE);
+                        | CAP_MANUAL_APPROVAL_NOTICE
+                        | CAP_REMOTE_TERMINAL);
                 if let Err(err) = tokio::time::timeout(
                     HOST_HANDSHAKE_STEP_TIMEOUT,
                     write_control_msg(
@@ -2850,7 +2854,8 @@ impl AetherNode {
                         | CAP_P2P_UDP_PUNCH
                         | CAP_AUDIO_CONTROL
                         | CAP_DRAG_DROP_FILES
-                        | CAP_MANUAL_APPROVAL_NOTICE);
+                        | CAP_MANUAL_APPROVAL_NOTICE
+                        | CAP_REMOTE_TERMINAL);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -2995,7 +3000,8 @@ impl AetherNode {
                     | CAP_P2P_UDP_PUNCH
                     | CAP_AUDIO_CONTROL
                     | CAP_DRAG_DROP_FILES
-                    | CAP_MANUAL_APPROVAL_NOTICE);
+                    | CAP_MANUAL_APPROVAL_NOTICE
+                    | CAP_REMOTE_TERMINAL);
             write_control_msg(
                 &mut ctrl_tx,
                 &ControlMessage::AuthResult {
@@ -3777,6 +3783,111 @@ pub enum IncomingTransferOutcome {
         remote_norm_pos: Option<(u16, u16)>,
         saved_to_target_dir: Option<PathBuf>,
     },
+}
+
+/// Top-level dispatch result for incoming peer dynamic BiStreams on a Host session.
+pub enum PeerBiStreamDispatch {
+    Transfer(IncomingTransferOutcome),
+    Terminal {
+        tx: SendStream,
+        rx: RecvStream,
+        shell: Option<String>,
+        cols: u16,
+        rows: u16,
+    },
+}
+
+/// Metadata returned by the Host after opening an interactive remote PTY terminal stream.
+#[derive(Debug, Clone)]
+pub struct RemoteTerminalOpenedInfo {
+    pub active_shell: String,
+    pub available_shells: Vec<(String, String)>,
+    pub os_name: String,
+    pub elevated_tag: Option<String>,
+}
+
+/// Writes one framed [`TerminalStreamMsg`] onto a dedicated interactive terminal BiStream.
+pub async fn write_terminal_msg(
+    tx: &mut SendStream,
+    msg: &TerminalStreamMsg,
+) -> anyhow::Result<()> {
+    let framed = msg.encode_framed()?;
+    tx.write_all(&framed).await?;
+    Ok(())
+}
+
+/// Reads the next framed [`TerminalStreamMsg`] from a dedicated terminal BiStream.
+/// Returns `Ok(None)` when the peer closes the stream cleanly.
+pub async fn read_terminal_msg(rx: &mut RecvStream) -> anyhow::Result<Option<TerminalStreamMsg>> {
+    let mut len_buf = [0u8; 4];
+    match rx.read_exact(&mut len_buf).await {
+        Ok(()) => {}
+        Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(err) => return Err(anyhow::anyhow!("terminal stream closed: {err}")),
+    }
+    let frame_len = u32::from_be_bytes(len_buf) as usize;
+    if frame_len > TerminalStreamMsg::MAX_FRAME_LEN {
+        anyhow::bail!("terminal frame length {frame_len} exceeds safety limit");
+    }
+    let mut payload = vec![0u8; frame_len];
+    rx.read_exact(&mut payload).await?;
+    Ok(Some(TerminalStreamMsg::decode_payload(&payload)?))
+}
+
+/// Opens a dedicated interactive remote PTY terminal BiStream (`priority = 0` so keystrokes are
+/// never stalled behind `-10` background file/clipboard transfers).
+pub async fn open_remote_terminal(
+    conn: &Connection,
+    shell: Option<String>,
+    cols: u16,
+    rows: u16,
+) -> anyhow::Result<(SendStream, RecvStream, RemoteTerminalOpenedInfo)> {
+    let (mut tx, mut rx) = conn
+        .open_bi()
+        .await
+        .context("failed to open remote terminal BiStream")?;
+    let _ = tx.set_priority(0);
+    write_file_frame(
+        &mut tx,
+        &FileTransferFrame::TerminalOpen {
+            shell,
+            cols: cols.max(20),
+            rows: rows.max(5),
+        },
+    )
+    .await?;
+    match read_file_frame(&mut rx).await? {
+        FileTransferFrame::TerminalOpened {
+            ok: true,
+            active_shell,
+            available_shells,
+            os_name,
+            elevated_tag,
+            ..
+        } => Ok((
+            tx,
+            rx,
+            RemoteTerminalOpenedInfo {
+                active_shell,
+                available_shells,
+                os_name,
+                elevated_tag,
+            },
+        )),
+        FileTransferFrame::TerminalOpened {
+            ok: false, error, ..
+        } => {
+            let _ = tx.finish();
+            anyhow::bail!(
+                "{}",
+                error.unwrap_or_else(|| "被控端拒绝开启远程终端".to_string())
+            );
+        }
+        other => {
+            let _ = tx.finish();
+            anyhow::bail!("unexpected response to TerminalOpen: {other:?}");
+        }
+    }
 }
 
 static CLIPBOARD_BATCH_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -4887,6 +4998,39 @@ async fn receive_drop_files_offer(
 /// (`allow_browse_pull = false`, ensuring a remote Host can never browse or pull arbitrary files
 /// from the Viewer's filesystem while still supporting full two-way clipboard image & file sync!).
 pub async fn handle_peer_bistream(
+    tx: SendStream,
+    rx: RecvStream,
+    downloads_dir: &Path,
+    clipboard_cache_dir: &Path,
+    files_allowed: bool,
+    clipboard_allowed: bool,
+    allow_browse_pull: bool,
+) -> anyhow::Result<IncomingTransferOutcome> {
+    match handle_peer_bistream_or_terminal(
+        tx,
+        rx,
+        downloads_dir,
+        clipboard_cache_dir,
+        files_allowed,
+        clipboard_allowed,
+        allow_browse_pull,
+        false,
+    )
+    .await?
+    {
+        PeerBiStreamDispatch::Transfer(outcome) => Ok(outcome),
+        PeerBiStreamDispatch::Terminal { mut tx, .. } => {
+            let _ = tx.finish();
+            anyhow::bail!("unexpected terminal stream on non-terminal endpoint")
+        }
+    }
+}
+
+/// Host-capable incoming BiStream router supporting file/clipboard transfers AND interactive
+/// remote PTY terminal sessions (`allow_terminal = true` only when `CAP_REMOTE_TERMINAL` and
+/// `CAP_INPUT_CONTROL` are both granted).
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_peer_bistream_or_terminal(
     mut tx: SendStream,
     mut rx: RecvStream,
     downloads_dir: &Path,
@@ -4894,7 +5038,8 @@ pub async fn handle_peer_bistream(
     files_allowed: bool,
     clipboard_allowed: bool,
     allow_browse_pull: bool,
-) -> anyhow::Result<IncomingTransferOutcome> {
+    allow_terminal: bool,
+) -> anyhow::Result<PeerBiStreamDispatch> {
     match read_file_frame(&mut rx).await? {
         FileTransferFrame::Offer {
             file_name,
@@ -4915,7 +5060,9 @@ pub async fn handle_peer_bistream(
                 blake3_hash,
             )
             .await?;
-            Ok(IncomingTransferOutcome::SavedFile(received))
+            Ok(PeerBiStreamDispatch::Transfer(
+                IncomingTransferOutcome::SavedFile(received),
+            ))
         }
         FileTransferFrame::ListDirRequest { path } => {
             if !allow_browse_pull || !files_allowed {
@@ -4931,27 +5078,35 @@ pub async fn handle_peer_bistream(
                 )
                 .await;
                 let _ = tx.finish();
-                return Ok(IncomingTransferOutcome::ServedBrowseOrPull);
+                return Ok(PeerBiStreamDispatch::Transfer(
+                    IncomingTransferOutcome::ServedBrowseOrPull,
+                ));
             }
             let resp = build_dir_listing_response(path.as_deref()).await;
             let _ = write_file_frame(&mut tx, &resp).await;
             let _ = tx.finish();
-            Ok(IncomingTransferOutcome::ServedBrowseOrPull)
+            Ok(PeerBiStreamDispatch::Transfer(
+                IncomingTransferOutcome::ServedBrowseOrPull,
+            ))
         }
         FileTransferFrame::PullRequest { remote_path } => {
             if !allow_browse_pull || !files_allowed {
                 decline_file(&mut tx, "file pull is not permitted on this endpoint").await;
-                return Ok(IncomingTransferOutcome::ServedBrowseOrPull);
+                return Ok(PeerBiStreamDispatch::Transfer(
+                    IncomingTransferOutcome::ServedBrowseOrPull,
+                ));
             }
             stream_requested_file(tx, rx, Path::new(&remote_path)).await?;
-            Ok(IncomingTransferOutcome::ServedBrowseOrPull)
+            Ok(PeerBiStreamDispatch::Transfer(
+                IncomingTransferOutcome::ServedBrowseOrPull,
+            ))
         }
         FileTransferFrame::ClipboardImageOffer {
             width,
             height,
             png_size,
             blake3_hash,
-        } => {
+        } => Ok(PeerBiStreamDispatch::Transfer(
             receive_clipboard_image_offer(
                 tx,
                 rx,
@@ -4961,12 +5116,12 @@ pub async fn handle_peer_bistream(
                 png_size,
                 blake3_hash,
             )
-            .await
-        }
+            .await?,
+        )),
         FileTransferFrame::ClipboardFilesOffer {
             entries,
             total_bytes,
-        } => {
+        } => Ok(PeerBiStreamDispatch::Transfer(
             receive_clipboard_files_offer(
                 tx,
                 rx,
@@ -4976,14 +5131,14 @@ pub async fn handle_peer_bistream(
                 entries,
                 total_bytes,
             )
-            .await
-        }
+            .await?,
+        )),
         FileTransferFrame::DropFilesOffer {
             entries,
             total_bytes,
             remote_norm_pos,
             target_dir,
-        } => {
+        } => Ok(PeerBiStreamDispatch::Transfer(
             receive_drop_files_offer(
                 tx,
                 rx,
@@ -4995,7 +5150,35 @@ pub async fn handle_peer_bistream(
                 remote_norm_pos,
                 target_dir,
             )
-            .await
+            .await?,
+        )),
+        FileTransferFrame::TerminalOpen { shell, cols, rows } => {
+            if !allow_terminal {
+                let _ = write_file_frame(
+                    &mut tx,
+                    &FileTransferFrame::TerminalOpened {
+                        ok: false,
+                        active_shell: String::new(),
+                        available_shells: Vec::new(),
+                        os_name: String::new(),
+                        elevated_tag: None,
+                        error: Some("当前会话未授权远程终端权限".into()),
+                    },
+                )
+                .await;
+                let _ = tx.finish();
+                return Ok(PeerBiStreamDispatch::Transfer(
+                    IncomingTransferOutcome::ServedBrowseOrPull,
+                ));
+            }
+            let _ = tx.set_priority(0);
+            Ok(PeerBiStreamDispatch::Terminal {
+                tx,
+                rx,
+                shell,
+                cols: cols.clamp(20, 400),
+                rows: rows.clamp(5, 200),
+            })
         }
         _ => anyhow::bail!("unexpected initial frame on dynamic BiStream"),
     }

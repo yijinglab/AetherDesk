@@ -8,11 +8,11 @@ use aether_media::{
 };
 use aether_net::{udp_fastpath::UdpFastPathRoute, HostSession, IncomingDatagram, ViewerSession};
 use aether_proto::{
-    normalize_cursor_coord, ControlMessage, CursorPosDatagram, InputEvent, InputOrderer,
-    ReceiverFeedbackDatagram, SequencedInputFrame, CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA,
-    CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION, CAP_FILE_TRANSFER, CAP_INPUT_CONTROL,
-    CAP_P2P_UDP_PUNCH, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION,
-    CURSOR_SHAPE_CACHE_CAPACITY,
+    normalize_cursor_coord, ControlMessage, CursorPosDatagram, FileTransferFrame, InputEvent,
+    InputOrderer, ReceiverFeedbackDatagram, SequencedInputFrame, TerminalStreamMsg,
+    CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION,
+    CAP_FILE_TRANSFER, CAP_INPUT_CONTROL, CAP_P2P_UDP_PUNCH, CAP_REMOTE_TERMINAL,
+    CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, CURSOR_SHAPE_CACHE_CAPACITY,
 };
 use parking_lot::{Condvar, Mutex};
 use std::{
@@ -2040,6 +2040,7 @@ pub async fn serve_authenticated_peer(
     let mon_files = active_monitor.clone();
     let rect_files = active_monitor_rect.clone();
     let files_allowed = (granted_caps & CAP_FILE_TRANSFER) != 0;
+    let terminal_allowed = input_enabled && (granted_caps & CAP_REMOTE_TERMINAL) != 0;
     let file_accept_task = tokio::spawn(async move {
         let dest_dir = received_files_dir();
         while let Ok((tx, rx)) = conn_files.accept_bi().await {
@@ -2050,7 +2051,7 @@ pub async fn serve_authenticated_peer(
             let mon = mon_files.clone();
             let rect = rect_files.clone();
             tokio::spawn(async move {
-                match aether_net::handle_peer_bistream(
+                match aether_net::handle_peer_bistream_or_terminal(
                     tx,
                     rx,
                     &dir,
@@ -2058,10 +2059,22 @@ pub async fn serve_authenticated_peer(
                     files_allowed,
                     clip_media_allowed,
                     true,
+                    terminal_allowed,
                 )
                 .await
                 {
-                    Ok(aether_net::IncomingTransferOutcome::SavedFile(received)) => {
+                    Ok(aether_net::PeerBiStreamDispatch::Terminal {
+                        tx,
+                        rx,
+                        shell,
+                        cols,
+                        rows,
+                    }) => {
+                        serve_host_remote_terminal(tx, rx, shell, cols, rows).await;
+                    }
+                    Ok(aether_net::PeerBiStreamDispatch::Transfer(
+                        aether_net::IncomingTransferOutcome::SavedFile(received),
+                    )) => {
                         let name = received
                             .saved_path
                             .file_name()
@@ -2075,11 +2088,13 @@ pub async fn serve_authenticated_peer(
                         let _ =
                             notice.send(format!("Received file {name} (Downloads\\AetherDesk)"));
                     }
-                    Ok(aether_net::IncomingTransferOutcome::ClipboardImage {
-                        width,
-                        height,
-                        png_bytes,
-                    }) => {
+                    Ok(aether_net::PeerBiStreamDispatch::Transfer(
+                        aether_net::IncomingTransferOutcome::ClipboardImage {
+                            width,
+                            height,
+                            png_bytes,
+                        },
+                    )) => {
                         tracing::info!(
                             "received remote clipboard image ({width}x{height}, {} bytes)",
                             png_bytes.len()
@@ -2091,10 +2106,12 @@ pub async fn serve_authenticated_peer(
                             .await;
                         }
                     }
-                    Ok(aether_net::IncomingTransferOutcome::ClipboardFiles {
-                        top_level_paths,
-                        total_bytes,
-                    }) => {
+                    Ok(aether_net::PeerBiStreamDispatch::Transfer(
+                        aether_net::IncomingTransferOutcome::ClipboardFiles {
+                            top_level_paths,
+                            total_bytes,
+                        },
+                    )) => {
                         tracing::info!(
                             "received remote clipboard files ({} top-level item(s), {total_bytes} bytes)",
                             top_level_paths.len()
@@ -2106,12 +2123,14 @@ pub async fn serve_authenticated_peer(
                             .await;
                         }
                     }
-                    Ok(aether_net::IncomingTransferOutcome::DroppedFiles {
-                        top_level_paths,
-                        total_bytes,
-                        remote_norm_pos,
-                        saved_to_target_dir,
-                    }) => {
+                    Ok(aether_net::PeerBiStreamDispatch::Transfer(
+                        aether_net::IncomingTransferOutcome::DroppedFiles {
+                            top_level_paths,
+                            total_bytes,
+                            remote_norm_pos,
+                            saved_to_target_dir,
+                        },
+                    )) => {
                         let count = top_level_paths.len();
                         if let Some(target_dir) = saved_to_target_dir {
                             tracing::info!(
@@ -2154,12 +2173,14 @@ pub async fn serve_authenticated_peer(
                             );
                         }
                     }
-                    Ok(aether_net::IncomingTransferOutcome::ServedBrowseOrPull) => {}
+                    Ok(aether_net::PeerBiStreamDispatch::Transfer(
+                        aether_net::IncomingTransferOutcome::ServedBrowseOrPull,
+                    )) => {}
                     Err(err) if aether_net::is_superseded_clipboard_reset(&err) => {
                         tracing::debug!("superseded clipboard stream reset cleanly");
                     }
                     Err(err) => {
-                        tracing::warn!("file/clipboard stream failed: {err:#}");
+                        tracing::warn!("file/clipboard/terminal stream failed: {err:#}");
                         let _ = notice.send(format!("File/clipboard stream failed: {err}"));
                     }
                 }
@@ -4969,6 +4990,147 @@ fn clamp_to_4k_aspect(width: u32, height: u32) -> (u32, u32) {
     let cw = (raw_cw & !31).clamp(64, MAX_W);
     let ch = align_ctu_h(raw_ch).clamp(64, MAX_H);
     (cw, ch)
+}
+
+/// Serves one interactive remote PTY terminal over a dedicated QUIC BiStream until either the
+/// shell process exits or the Viewer closes the terminal window / QUIC connection.
+async fn serve_host_remote_terminal(
+    mut tx: aether_net::QuicSendStream,
+    mut rx: aether_net::QuicRecvStream,
+    shell: Option<String>,
+    cols: u16,
+    rows: u16,
+) {
+    use std::io::Read;
+
+    let spawn_res = tokio::task::spawn_blocking(move || {
+        aether_terminal::NativePty::spawn(shell.as_deref(), cols, rows)
+    })
+    .await;
+
+    let spawned = match spawn_res {
+        Ok(Ok(s)) => s,
+        Ok(Err(err)) => {
+            tracing::warn!("Host remote terminal spawn failed: {err:#}");
+            let _ = aether_net::write_file_frame(
+                &mut tx,
+                &FileTransferFrame::TerminalOpened {
+                    ok: false,
+                    active_shell: String::new(),
+                    available_shells: Vec::new(),
+                    os_name: String::new(),
+                    elevated_tag: None,
+                    error: Some(format!("启动远程终端失败: {err:#}")),
+                },
+            )
+            .await;
+            let _ = tx.finish();
+            return;
+        }
+        Err(err) => {
+            let _ = aether_net::write_file_frame(
+                &mut tx,
+                &FileTransferFrame::TerminalOpened {
+                    ok: false,
+                    active_shell: String::new(),
+                    available_shells: Vec::new(),
+                    os_name: String::new(),
+                    elevated_tag: None,
+                    error: Some(format!("终端任务异常: {err}")),
+                },
+            )
+            .await;
+            let _ = tx.finish();
+            return;
+        }
+    };
+
+    tracing::info!(
+        "Host remote terminal opened: shell={} os={} size={}x{} elevated={:?}",
+        spawned.active_shell,
+        spawned.os_name,
+        cols,
+        rows,
+        spawned.elevated_tag
+    );
+
+    if let Err(err) = aether_net::write_file_frame(
+        &mut tx,
+        &FileTransferFrame::TerminalOpened {
+            ok: true,
+            active_shell: spawned.active_shell.clone(),
+            available_shells: spawned.available_shells.clone(),
+            os_name: spawned.os_name.clone(),
+            elevated_tag: spawned.elevated_tag.clone(),
+            error: None,
+        },
+    )
+    .await
+    {
+        tracing::warn!("Host failed sending TerminalOpened response: {err:#}");
+        return;
+    }
+
+    let pty = Arc::new(Mutex::new(spawned.pty));
+    let mut reader = spawned.reader;
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+
+    let _reader_thread = std::thread::Builder::new()
+        .name("aether-pty-out".into())
+        .spawn(move || {
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if out_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+    let pty_out = pty.clone();
+    let out_task = tokio::spawn(async move {
+        while let Some(chunk) = out_rx.recv().await {
+            if aether_net::write_terminal_msg(&mut tx, &TerminalStreamMsg::Data(chunk))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        let code = tokio::task::spawn_blocking(move || pty_out.lock().wait_exit_code())
+            .await
+            .unwrap_or(0);
+        let _ = aether_net::write_terminal_msg(&mut tx, &TerminalStreamMsg::Exited { code }).await;
+        let _ = tx.finish();
+    });
+
+    while let Ok(Some(msg)) = aether_net::read_terminal_msg(&mut rx).await {
+        match msg {
+            TerminalStreamMsg::Data(bytes) => {
+                if bytes.is_empty() {
+                    continue;
+                }
+                if pty.lock().write_all(&bytes).is_err() {
+                    break;
+                }
+            }
+            TerminalStreamMsg::Resize { cols, rows } => {
+                let _ = pty.lock().resize(cols, rows);
+            }
+            TerminalStreamMsg::Exited { .. } => break,
+        }
+    }
+
+    out_task.abort();
+    // Dropping `pty` closes ConPTY / sends SIGHUP to the shell process group cleanly.
+    drop(pty);
+    tracing::info!("Host remote terminal session closed");
 }
 
 #[cfg(test)]

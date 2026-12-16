@@ -13,15 +13,16 @@ use aether_net::{
 };
 use aether_proto::{
     normalize_short_code, summarize_target_label, ControlMessage, InputEvent,
-    ReceiverFeedbackDatagram, VideoShardHeader, CAP_AUDIO_CONTROL, CAP_AUDIO_STREAM,
-    CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC,
-    CAP_DEFAULT_INTERACTIVE, CAP_DRAG_DROP_FILES, CAP_FILE_TRANSFER, CAP_P2P_UDP_PUNCH,
-    CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FLAG_SYNTHETIC,
+    ReceiverFeedbackDatagram, TerminalStreamMsg, VideoShardHeader, CAP_AUDIO_CONTROL,
+    CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION,
+    CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_DRAG_DROP_FILES, CAP_FILE_TRANSFER,
+    CAP_P2P_UDP_PUNCH, CAP_REMOTE_TERMINAL, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION,
+    FLAG_SYNTHETIC,
 };
 use aether_render::{
     build_viewport_loop, estimate_initial_viewport_size, run_viewport_blocking, DisplayScaleMode,
-    DroppedFileBatch, FastMoveSlot, LatestFrameQueue, SessionTabInfo, ViewportAction,
-    ViewportEvent, ViewportProxy, ViewportSinks,
+    DroppedFileBatch, FastMoveSlot, LatestFrameQueue, SessionTabInfo, TerminalLaunchSpec,
+    TerminalOutbound, ViewportAction, ViewportEvent, ViewportProxy, ViewportSinks,
 };
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
@@ -580,7 +581,8 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         | CAP_YUV444_NEGOTIATION
         | CAP_P2P_UDP_PUNCH
         | CAP_AUDIO_CONTROL
-        | CAP_DRAG_DROP_FILES;
+        | CAP_DRAG_DROP_FILES
+        | CAP_REMOTE_TERMINAL;
     if local_hw_yuv444 {
         requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
     }
@@ -620,6 +622,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     let fatal_host_error_net = fatal_host_error.clone();
 
     let initial_scale = config.scale;
+    let peer_label_net = display_label.clone();
     let proxy_net = SessionEventTarget::Direct(proxy.clone());
     let latest_net = latest_frame.clone();
     let fast_net = fast_move.clone();
@@ -832,6 +835,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                     fast_move: fast_net.clone(),
                     session_active: session_active_flag.clone(),
                     clipboard_sync_enabled: clipboard_sync_flag.clone(),
+                    peer_label: peer_label_net.clone(),
                 },
             )
             .await;
@@ -1235,6 +1239,18 @@ impl MultiSessionHub {
             if self.active_session_id.load(Ordering::Acquire) == session_id {
                 let _ = self.proxy.send_event(ViewportEvent::FrameAvailable);
             }
+            return;
+        }
+        if matches!(
+            event,
+            ViewportEvent::OpenTerminalWindow(_)
+                | ViewportEvent::TerminalOutput { .. }
+                | ViewportEvent::TerminalShellSwitched { .. }
+                | ViewportEvent::TerminalExited { .. }
+                | ViewportEvent::TerminalError { .. }
+        ) {
+            // Independent terminal windows remain live even while another device tab is active!
+            let _ = self.proxy.send_event(event);
             return;
         }
 
@@ -1664,7 +1680,8 @@ impl PreparedSessionDial {
             | CAP_YUV444_NEGOTIATION
             | CAP_P2P_UDP_PUNCH
             | CAP_AUDIO_CONTROL
-            | CAP_DRAG_DROP_FILES;
+            | CAP_DRAG_DROP_FILES
+            | CAP_REMOTE_TERMINAL;
         if local_hw_yuv444 {
             requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
         }
@@ -1756,6 +1773,7 @@ fn spawn_hosted_session_in_hub(
     let conn_task = active_conn.clone();
     let shutdown_task = shutdown_flag.clone();
     let active_task = session_active.clone();
+    let peer_label_task = display_label.clone();
 
     let task_handle = rt.spawn(async move {
         let mut cur_res = prep.config.resolution;
@@ -1965,6 +1983,7 @@ fn spawn_hosted_session_in_hub(
                     fast_move: fast_task.clone(),
                     session_active: active_task.clone(),
                     clipboard_sync_enabled: hub_task.clipboard_sync_enabled.clone(),
+                    peer_label: peer_label_task.clone(),
                 },
             )
             .await;
@@ -2444,6 +2463,265 @@ struct ViewerStreamConfig {
     session_active: Arc<AtomicBool>,
     /// True while bidirectional Viewer <-> Host clipboard sync (`"共享剪贴板"`) is enabled.
     clipboard_sync_enabled: Arc<AtomicBool>,
+    /// Friendly peer display label (e.g. `HOME(000-111-111)`) for independent tool windows.
+    peer_label: String,
+}
+
+static NEXT_REMOTE_TERMINAL_ID: AtomicU64 = AtomicU64::new(1);
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_remote_terminal_session(
+    conn: QuicConnection,
+    proxy: SessionEventTarget,
+    peer_label: String,
+    initial_shell: Option<String>,
+    initial_cols: u16,
+    initial_rows: u16,
+    hud_note: Arc<Mutex<Option<(String, Instant)>>>,
+    hud_notify: Arc<Notify>,
+) {
+    tokio::spawn(async move {
+        let opened = match aether_net::open_remote_terminal(
+            &conn,
+            initial_shell,
+            initial_cols,
+            initial_rows,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                *hud_note.lock() = Some((format!("告警: 无法打开远程终端（{err:#}）"), Instant::now()));
+                hud_notify.notify_one();
+                return;
+            }
+        };
+        let (mut tx, mut rx, info) = opened;
+        let terminal_id = NEXT_REMOTE_TERMINAL_ID.fetch_add(1, Ordering::Relaxed);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<TerminalOutbound>();
+
+        let _ = proxy.send_event(ViewportEvent::OpenTerminalWindow(TerminalLaunchSpec {
+            terminal_id,
+            peer_label: peer_label.clone(),
+            active_shell: info.active_shell,
+            available_shells: info.available_shells,
+            os_name: info.os_name,
+            elevated_tag: info.elevated_tag,
+            initial_cols,
+            initial_rows,
+            tx_to_net: out_tx,
+        }));
+
+        loop {
+            tokio::select! {
+                read_res = aether_net::read_terminal_msg(&mut rx) => {
+                    match read_res {
+                        Ok(Some(TerminalStreamMsg::Data(bytes))) => {
+                            let _ = proxy.send_event(ViewportEvent::TerminalOutput {
+                                terminal_id,
+                                bytes,
+                            });
+                        }
+                        Ok(Some(TerminalStreamMsg::Exited { code })) => {
+                            let _ = proxy.send_event(ViewportEvent::TerminalExited {
+                                terminal_id,
+                                code,
+                            });
+                            loop {
+                                match out_rx.recv().await {
+                                    None | Some(TerminalOutbound::Close) => return,
+                                    Some(TerminalOutbound::OpenNewWindow) => {
+                                        spawn_remote_terminal_session(
+                                            conn.clone(),
+                                            proxy.clone(),
+                                            peer_label.clone(),
+                                            None,
+                                            initial_cols,
+                                            initial_rows,
+                                            hud_note.clone(),
+                                            hud_notify.clone(),
+                                        );
+                                    }
+                                    Some(TerminalOutbound::SwitchShell { shell, cols, rows }) => {
+                                        match aether_net::open_remote_terminal(
+                                            &conn,
+                                            Some(shell),
+                                            cols,
+                                            rows,
+                                        )
+                                        .await
+                                        {
+                                            Ok((new_tx, new_rx, new_info)) => {
+                                                tx = new_tx;
+                                                rx = new_rx;
+                                                let _ = proxy.send_event(
+                                                    ViewportEvent::TerminalShellSwitched {
+                                                        terminal_id,
+                                                        active_shell: new_info.active_shell,
+                                                        available_shells: new_info.available_shells,
+                                                        os_name: new_info.os_name,
+                                                        elevated_tag: new_info.elevated_tag,
+                                                    },
+                                                );
+                                                break;
+                                            }
+                                            Err(err) => {
+                                                let _ = proxy.send_event(
+                                                    ViewportEvent::TerminalError {
+                                                        terminal_id,
+                                                        error: format!("切换 Shell 失败: {err:#}"),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
+                        }
+                        Ok(Some(TerminalStreamMsg::Resize { .. })) => {}
+                        Ok(None) => {
+                            let _ = proxy.send_event(ViewportEvent::TerminalExited {
+                                terminal_id,
+                                code: 0,
+                            });
+                            loop {
+                                match out_rx.recv().await {
+                                    None | Some(TerminalOutbound::Close) => return,
+                                    Some(TerminalOutbound::OpenNewWindow) => {
+                                        spawn_remote_terminal_session(
+                                            conn.clone(),
+                                            proxy.clone(),
+                                            peer_label.clone(),
+                                            None,
+                                            initial_cols,
+                                            initial_rows,
+                                            hud_note.clone(),
+                                            hud_notify.clone(),
+                                        );
+                                    }
+                                    Some(TerminalOutbound::SwitchShell { shell, cols, rows }) => {
+                                        match aether_net::open_remote_terminal(
+                                            &conn,
+                                            Some(shell),
+                                            cols,
+                                            rows,
+                                        )
+                                        .await
+                                        {
+                                            Ok((new_tx, new_rx, new_info)) => {
+                                                tx = new_tx;
+                                                rx = new_rx;
+                                                let _ = proxy.send_event(
+                                                    ViewportEvent::TerminalShellSwitched {
+                                                        terminal_id,
+                                                        active_shell: new_info.active_shell,
+                                                        available_shells: new_info.available_shells,
+                                                        os_name: new_info.os_name,
+                                                        elevated_tag: new_info.elevated_tag,
+                                                    },
+                                                );
+                                                break;
+                                            }
+                                            Err(err) => {
+                                                let _ = proxy.send_event(
+                                                    ViewportEvent::TerminalError {
+                                                        terminal_id,
+                                                        error: format!("切换 Shell 失败: {err:#}"),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = proxy.send_event(ViewportEvent::TerminalError {
+                                terminal_id,
+                                error: format!("{err:#}"),
+                            });
+                            break;
+                        }
+                    }
+                }
+                maybe_cmd = out_rx.recv() => {
+                    match maybe_cmd {
+                        None | Some(TerminalOutbound::Close) => {
+                            let _ = tx.finish();
+                            break;
+                        }
+                        Some(TerminalOutbound::Data(bytes)) => {
+                            if aether_net::write_terminal_msg(
+                                &mut tx,
+                                &TerminalStreamMsg::Data(bytes),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                let _ = proxy.send_event(ViewportEvent::TerminalError {
+                                    terminal_id,
+                                    error: "远端连接已中断".into(),
+                                });
+                                break;
+                            }
+                        }
+                        Some(TerminalOutbound::Resize { cols, rows }) => {
+                            let _ = aether_net::write_terminal_msg(
+                                &mut tx,
+                                &TerminalStreamMsg::Resize { cols, rows },
+                            )
+                            .await;
+                        }
+                        Some(TerminalOutbound::OpenNewWindow) => {
+                            spawn_remote_terminal_session(
+                                conn.clone(),
+                                proxy.clone(),
+                                peer_label.clone(),
+                                None,
+                                initial_cols,
+                                initial_rows,
+                                hud_note.clone(),
+                                hud_notify.clone(),
+                            );
+                        }
+                        Some(TerminalOutbound::SwitchShell { shell, cols, rows }) => {
+                            let _ = tx.finish();
+                            match aether_net::open_remote_terminal(
+                                &conn,
+                                Some(shell),
+                                cols,
+                                rows,
+                            )
+                            .await
+                            {
+                                Ok((new_tx, new_rx, new_info)) => {
+                                    tx = new_tx;
+                                    rx = new_rx;
+                                    let _ = proxy.send_event(
+                                        ViewportEvent::TerminalShellSwitched {
+                                            terminal_id,
+                                            active_shell: new_info.active_shell,
+                                            available_shells: new_info.available_shells,
+                                            os_name: new_info.os_name,
+                                            elevated_tag: new_info.elevated_tag,
+                                        },
+                                    );
+                                }
+                                Err(err) => {
+                                    let _ = proxy.send_event(ViewportEvent::TerminalError {
+                                        terminal_id,
+                                        error: format!("切换 Shell 失败: {err:#}"),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2625,6 +2903,7 @@ async fn handle_viewport_action(
     audio_handle: &Option<Arc<ViewerAudioHandle>>,
     audio_muted: &Arc<AtomicBool>,
     clipboard_sync_enabled: &Arc<AtomicBool>,
+    peer_label: &str,
     scale_label: &Arc<Mutex<String>>,
     hud_note: &Arc<Mutex<Option<(String, Instant)>>>,
     hud_notify: &Arc<Notify>,
@@ -2911,6 +3190,26 @@ async fn handle_viewport_action(
             *hud_note.lock() = Some(("正在删除虚拟第二屏，切回屏幕 1...".to_string(), Instant::now()));
             hud_notify.notify_one();
         }
+        ViewportAction::OpenRemoteTerminal { shell, cols, rows } => {
+            if (granted_caps & CAP_REMOTE_TERMINAL) == 0 {
+                *hud_note.lock() = Some((
+                    "告警: 被控端版本过旧或未授权远程终端，请升级被控端后重试".to_string(),
+                    Instant::now(),
+                ));
+                hud_notify.notify_one();
+            } else {
+                spawn_remote_terminal_session(
+                    conn_files.clone(),
+                    proxy.clone(),
+                    peer_label.to_string(),
+                    shell,
+                    cols,
+                    rows,
+                    hud_note.clone(),
+                    hud_notify.clone(),
+                );
+            }
+        }
         ViewportAction::SetVddResolution { width, height } => {
             *prefs.vdd_dims.lock() = (width, height);
             let target_stream_res = if width >= 3800 {
@@ -3141,6 +3440,7 @@ async fn drive_viewport_controls(
     user_disconnected: Arc<AtomicBool>,
     session_active: Arc<AtomicBool>,
     clipboard_sync_enabled: Arc<AtomicBool>,
+    peer_label: String,
 ) {
     let mut last_window: Option<(u32, u32)> = None;
     let mut pending_resize: Option<tokio::time::Instant> = None;
@@ -3360,6 +3660,7 @@ async fn drive_viewport_controls(
                     &audio_handle,
                     &audio_muted,
                     &clipboard_sync_enabled,
+                    &peer_label,
                     &scale_label,
                     &hud_note,
                     &hud_notify,
@@ -3422,6 +3723,7 @@ async fn run_viewer_streams(
     let clip_sync_bi = clipboard_sync_enabled.clone();
     let clip_sync_ctrl = clipboard_sync_enabled.clone();
     let clip_sync_drv = clipboard_sync_enabled.clone();
+    let peer_label_drv = setup.peer_label.clone();
 
     let audio_handle = if (granted_caps & CAP_AUDIO_STREAM) != 0 {
         Some(Arc::new(ViewerAudioHandle::spawn_with_mute(
@@ -5050,6 +5352,7 @@ async fn run_viewer_streams(
         local_user_disconnected.clone(),
         session_active_drv,
         clip_sync_drv,
+        peer_label_drv,
     ));
     let mut upload_fut = Box::pin(async {
         let mut pending_next: Option<DroppedFileBatch> = None;

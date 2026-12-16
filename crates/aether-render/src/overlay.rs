@@ -152,6 +152,7 @@ pub enum OverlayClick {
     SelectMonitor(u8),
     ToggleVdd,
     RemoveVdd,
+    OpenRemoteTerminal,
     SetVddRes(u32, u32),
     SetVddDpi(u16),
     /// `0` = OfficeSharp, `1` = FluidMotion (weak-net bitrate-only), `2` = YUV 4:4:4 lossless chroma
@@ -2581,6 +2582,102 @@ fn rasterize_scene(
                     h: btn_h,
                     action: OverlayClick::ToggleVdd,
                 });
+                lx += add_w + tab_gap;
+            }
+        }
+
+        // Independent Remote Terminal quick-launch button right next to `+ 虚拟屏` / Virtual Display tab
+        {
+            let term_lbl = "远程终端";
+            let (tw, th) = measure_text(te, term_lbl, f_sm, TextWeight::Medium, false);
+            let icon_w = sc(14, s);
+            let full_w = sc(8, s) + icon_w + sc(5, s) + tw + sc(9, s);
+            let compact_w = icon_btn_w;
+            let (draw_full, term_w) = if lx + full_w <= left_limit {
+                (true, full_w)
+            } else if lx + compact_w <= left_limit {
+                (false, compact_w)
+            } else {
+                (false, 0)
+            };
+            if term_w > 0 {
+                let term_hov = rect_hovered(hover, lx, btn_y, term_w, btn_h);
+                if term_hov {
+                    draw_micro_shadow(buf, w, h, lx, btn_y, term_w, btn_h, btn_rad, s);
+                }
+                blend_rounded_rect(
+                    buf,
+                    w,
+                    h,
+                    lx,
+                    btn_y,
+                    term_w,
+                    btn_h,
+                    btn_rad,
+                    if term_hov {
+                        ACCENT_INDIGO_SOFT
+                    } else {
+                        [255, 255, 255, 235]
+                    },
+                );
+                stroke_rounded_rect(
+                    buf,
+                    w,
+                    h,
+                    lx,
+                    btn_y,
+                    term_w,
+                    btn_h,
+                    btn_rad,
+                    if term_hov {
+                        ACCENT_INDIGO_BORDER
+                    } else {
+                        HAIRLINE_BORDER
+                    },
+                );
+                let fg = if term_hov { ACCENT_INDIGO } else { TEXT_SECONDARY };
+                if draw_full {
+                    draw_icon_terminal(
+                        buf,
+                        w,
+                        h,
+                        (lx + sc(8, s)) as f32 + icon_w as f32 * 0.5,
+                        btn_y as f32 + btn_h as f32 * 0.5,
+                        s,
+                        fg,
+                    );
+                    draw_label(
+                        buf,
+                        te,
+                        w,
+                        h,
+                        lx + sc(8, s) + icon_w + sc(5, s),
+                        btn_y + (btn_h.saturating_sub(th)) / 2,
+                        tw + sc(2, s),
+                        term_lbl,
+                        f_sm,
+                        TextWeight::Medium,
+                        false,
+                        fg,
+                    );
+                } else {
+                    draw_icon_terminal(
+                        buf,
+                        w,
+                        h,
+                        lx as f32 + term_w as f32 * 0.5,
+                        btn_y as f32 + btn_h as f32 * 0.5,
+                        s,
+                        fg,
+                    );
+                }
+                state.hits.push(HitTarget {
+                    x: lx,
+                    y: btn_y,
+                    w: term_w,
+                    h: btn_h,
+                    action: OverlayClick::OpenRemoteTerminal,
+                });
             }
         }
 
@@ -4191,9 +4288,9 @@ fn draw_control_popover(
             });
             cy += rh + sc(8, s);
         }
-        let q_gap = sc(6, s);
-        let qw = (inner_w.saturating_sub(q_gap * 3)) / 4;
-        let aud_lbl = if state.audio_muted { "已静音" } else { "声音 开" };
+        let q_gap = sc(5, s);
+        let qw = (inner_w.saturating_sub(q_gap * 4)) / 5;
+        let aud_lbl = if state.audio_muted { "已静音" } else { "声音" };
         draw_ghost_chip(
             buf,
             te,
@@ -4225,7 +4322,7 @@ fn draw_control_popover(
             cy,
             qw,
             rh,
-            "文件快传",
+            "文件",
             None,
             f_sm,
             f_kbd,
@@ -4245,7 +4342,27 @@ fn draw_control_popover(
             cy,
             qw,
             rh,
-            "退出全屏",
+            "终端",
+            None,
+            f_sm,
+            f_kbd,
+            false,
+            false,
+            hover,
+            OverlayClick::OpenRemoteTerminal,
+        );
+        draw_ghost_chip(
+            buf,
+            te,
+            &mut state.hits,
+            w,
+            h,
+            s,
+            px + pad + (qw + q_gap) * 3,
+            cy,
+            qw,
+            rh,
+            "退全屏",
             None,
             f_sm,
             f_kbd,
@@ -4254,7 +4371,7 @@ fn draw_control_popover(
             hover,
             OverlayClick::ToggleFullscreen,
         );
-        let disc_x = px + pad + (qw + q_gap) * 3;
+        let disc_x = px + pad + (qw + q_gap) * 4;
         let disc_w = (px + pad + inner_w).saturating_sub(disc_x);
         draw_ghost_chip(
             buf,
@@ -6277,6 +6394,22 @@ fn draw_icon_download(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, 
     draw_segment_aa(buf, w, h, cx - 3.4 * s, cy + 3.8 * s, cx + 3.4 * s, cy + 3.8 * s, t, c);
 }
 
+#[inline(never)]
+fn draw_icon_terminal(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c: [u8; 4]) {
+    let fw = sc(13, s);
+    let fh = sc(10, s);
+    let fx = (cx - fw as f32 * 0.5).round().max(0.0) as u32;
+    let fy = (cy - fh as f32 * 0.5).round().max(0.0) as u32;
+    blend_rounded_rect(buf, w, h, fx, fy, fw, fh, sc(2, s), [c[0], c[1], c[2], 24]);
+    stroke_rounded_rect(buf, w, h, fx, fy, fw, fh, sc(2, s), c);
+    let t = (0.85 * s).max(0.8);
+    // Prompt chevron `>`
+    draw_segment_aa(buf, w, h, cx - 3.6 * s, cy - 2.0 * s, cx - 1.2 * s, cy, t, c);
+    draw_segment_aa(buf, w, h, cx - 3.6 * s, cy + 2.0 * s, cx - 1.2 * s, cy, t, c);
+    // Underscore `_`
+    draw_segment_aa(buf, w, h, cx + 0.4 * s, cy + 2.0 * s, cx + 3.6 * s, cy + 2.0 * s, t, c);
+}
+
 /// Crisp anti-aliased Leave / Exit Session doorway-and-arrow icon (`[→`), replacing the legacy
 /// power/shutdown circle symbol so users never mistake disconnect for remote PC shutdown.
 #[inline(never)]
@@ -6515,6 +6648,14 @@ mod tests {
 
         let (vx, vy) = find_target_center(&st, |a| matches!(a, OverlayClick::ToggleVdd)).unwrap();
         assert!(matches!(st.hit_test(vx, vy), Some(OverlayClick::ToggleVdd)));
+
+        let (tx, ty) =
+            find_target_center(&st, |a| matches!(a, OverlayClick::OpenRemoteTerminal)).unwrap();
+        assert!(matches!(st.hit_test(tx, ty), Some(OverlayClick::OpenRemoteTerminal)));
+        assert!(
+            vx < tx,
+            "remote terminal button ({tx}) must sit directly to the right of virtual display button ({vx})"
+        );
 
         let (sx, sy) = find_target_center(&st, |a| {
             matches!(a, OverlayClick::TogglePopover(OverlayPopover::StatusDetails))

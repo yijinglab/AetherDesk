@@ -15,6 +15,7 @@ members = [
     "crates/aether-render",
     "crates/aether-input",
     "crates/aether-audio",
+    "crates/aether-terminal",
     "crates/aether-viewer",
     "apps/aether-desktop",
     "apps/aether-cli",
@@ -23,7 +24,7 @@ members = [
 exclude = ["crates/aether-ebpf"]
 
 [workspace.package]
-version = "0.2.149"
+version = "0.2.150"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/yijinglab/AetherDesk"
@@ -81,6 +82,8 @@ slint = { version = "1.10", default-features = false, features = ["std", "compat
 slint-build = "1.10"
 arboard = { version = "3.4", default-features = false, features = ["image-data"] }
 png = "0.18"
+vt100 = "0.15"
+unicode-width = "0.1"
 
 # Windows 10/11 Native Platform Bindings (DXGI / D3D11 / MediaFoundation / SendInput / DPAPI)
 windows = { version = "0.58", features = [

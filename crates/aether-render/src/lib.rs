@@ -1,5 +1,7 @@
 pub mod overlay;
+pub mod terminal_win;
 pub use overlay::SessionTabInfo;
+pub use terminal_win::{TerminalLaunchSpec, TerminalOutbound};
 
 use aether_codec::{ChromaMode, DecodedYuvPlanes};
 use aether_proto::{InputEvent, MouseButtonKind};
@@ -1347,6 +1349,11 @@ pub enum ViewportAction {
     SelectMonitor(u8),
     ToggleVirtualDisplay,
     RemoveVirtualDisplay,
+    OpenRemoteTerminal {
+        shell: Option<String>,
+        cols: u16,
+        rows: u16,
+    },
     SetVddResolution {
         width: u32,
         height: u32,
@@ -1452,6 +1459,31 @@ pub enum ViewportEvent {
     },
     /// Updates file transfer progress/status in the file drawer.
     FileTransferStatus(String),
+    /// Opens an independent GPU-rendered native remote terminal window bound to a dedicated QUIC stream.
+    OpenTerminalWindow(TerminalLaunchSpec),
+    /// Appends raw remote PTY stdout/stderr bytes to an open terminal window.
+    TerminalOutput {
+        terminal_id: u64,
+        bytes: Vec<u8>,
+    },
+    /// Updates an open terminal window after switching to a different shell on the Host.
+    TerminalShellSwitched {
+        terminal_id: u64,
+        active_shell: String,
+        available_shells: Vec<(String, String)>,
+        os_name: String,
+        elevated_tag: Option<String>,
+    },
+    /// Notifies an open terminal window that the remote shell process exited.
+    TerminalExited {
+        terminal_id: u64,
+        code: i32,
+    },
+    /// Notifies an open terminal window of a stream error / disconnect.
+    TerminalError {
+        terminal_id: u64,
+        error: String,
+    },
     /// Dispatched by the Windows `WH_KEYBOARD_LL` hook when the user invokes an explicit
     /// local Viewer `Ctrl+Alt+*` hotkey so the UI thread executes it without cross-thread races.
     #[cfg(target_os = "windows")]
@@ -1531,6 +1563,8 @@ struct PresentRect {
 
 struct GpuVideoState {
     window: Arc<Window>,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1565,7 +1599,7 @@ struct GpuVideoState {
 fn try_create_surface_adapter(
     backends: wgpu::Backends,
     window: &Arc<Window>,
-) -> anyhow::Result<(wgpu::Surface<'static>, wgpu::Adapter)> {
+) -> anyhow::Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter)> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends,
         ..Default::default()
@@ -1588,7 +1622,7 @@ fn try_create_surface_adapter(
         }))
         .context("no hardware or fallback WARP GPU adapter found")?,
     };
-    Ok((surface, adapter))
+    Ok((instance, surface, adapter))
 }
 
 impl GpuVideoState {
@@ -1601,12 +1635,13 @@ impl GpuVideoState {
     ) -> anyhow::Result<Self> {
         // On Windows try DX12 only first so Vulkan ICDs are not loaded into RAM (~50-100 MB saved).
         #[cfg(target_os = "windows")]
-        let (surface, adapter) = try_create_surface_adapter(wgpu::Backends::DX12, &window)
+        let (instance, surface, adapter) = try_create_surface_adapter(wgpu::Backends::DX12, &window)
             .or_else(|_| {
                 try_create_surface_adapter(wgpu::Backends::GL | wgpu::Backends::VULKAN, &window)
             })?;
         #[cfg(not(target_os = "windows"))]
-        let (surface, adapter) = try_create_surface_adapter(wgpu::Backends::all(), &window)?;
+        let (instance, surface, adapter) =
+            try_create_surface_adapter(wgpu::Backends::all(), &window)?;
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -1842,6 +1877,8 @@ impl GpuVideoState {
 
         Ok(Self {
             window,
+            instance,
+            adapter,
             surface,
             device,
             queue,
@@ -2916,6 +2953,9 @@ struct ViewportApp {
     wheel_accum_y: f64,
     /// Late-bound UI-thread fast path for absolute mouse moves (see [`FastMoveSlot`]).
     fast_move: FastMoveSlot,
+    /// Open independent native remote terminal windows sharing this `winit` event loop & GPU device.
+    terminal_windows: HashMap<WindowId, terminal_win::TerminalWindowState>,
+    terminal_id_to_win: HashMap<u64, WindowId>,
 }
 
 /// Converts a `winit` [`MouseScrollDelta`] into Win32 `WHEEL_DELTA` (120 per notch) units while
@@ -3240,6 +3280,8 @@ impl ViewportApp {
         self.disconnecting = true;
         #[cfg(target_os = "windows")]
         win_ll_hook::uninstall();
+        self.terminal_windows.clear();
+        self.terminal_id_to_win.clear();
         self.release_forwarded_input();
         let sent = self
             .action_tx
@@ -3619,6 +3661,23 @@ impl ViewportApp {
                 self.refresh_cursor_over_ui(event_loop);
                 if let Some(tx) = &self.action_tx {
                     let _ = tx.send(ViewportAction::RemoveVirtualDisplay);
+                }
+            }
+            C::OpenRemoteTerminal => {
+                if let Some(gpu) = &mut self.gpu {
+                    if gpu.overlay_state.open_popover.is_some() {
+                        gpu.overlay_state.open_popover = None;
+                        gpu.overlay_state.dirty = true;
+                        gpu.render_current();
+                    }
+                }
+                self.refresh_cursor_over_ui(event_loop);
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::OpenRemoteTerminal {
+                        shell: None,
+                        cols: 112,
+                        rows: 32,
+                    });
                 }
             }
             C::SetVddRes(width, height) => {
@@ -4510,6 +4569,92 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     gpu.render_current();
                 }
             }
+            ViewportEvent::OpenTerminalWindow(spec) => {
+                if let Some(gpu) = &self.gpu {
+                    let sf = gpu.window.scale_factor().clamp(1.0, 2.5);
+                    let init_w = (1040.0 * sf).round() as u32;
+                    let init_h = (640.0 * sf).round() as u32;
+                    let attrs = Window::default_attributes()
+                        .with_title(format!("远程终端 · {} ({})", spec.peer_label, spec.active_shell))
+                        .with_inner_size(PhysicalSize::new(init_w, init_h))
+                        .with_min_inner_size(PhysicalSize::new(
+                            (480.0 * sf).round() as u32,
+                            (300.0 * sf).round() as u32,
+                        ));
+                    match event_loop.create_window(attrs) {
+                        Ok(win) => {
+                            let win_id = win.id();
+                            let tid = spec.terminal_id;
+                            match terminal_win::TerminalWindowState::new(
+                                &gpu.instance,
+                                &gpu.adapter,
+                                &gpu.device,
+                                Arc::new(win),
+                                spec,
+                            ) {
+                                Ok(mut term_st) => {
+                                    term_st.render(&gpu.device, &gpu.queue);
+                                    term_st.window.focus_window();
+                                    self.terminal_id_to_win.insert(tid, win_id);
+                                    self.terminal_windows.insert(win_id, term_st);
+                                }
+                                Err(err) => {
+                                    tracing::error!("failed to init remote terminal GPU surface: {err:#}");
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!("failed to create remote terminal window: {err:#}");
+                        }
+                    }
+                }
+            }
+            ViewportEvent::TerminalOutput { terminal_id, bytes } => {
+                if let (Some(&win_id), Some(gpu)) =
+                    (self.terminal_id_to_win.get(&terminal_id), &self.gpu)
+                {
+                    if let Some(term) = self.terminal_windows.get_mut(&win_id) {
+                        term.push_output(&bytes);
+                        term.render(&gpu.device, &gpu.queue);
+                    }
+                }
+            }
+            ViewportEvent::TerminalShellSwitched {
+                terminal_id,
+                active_shell,
+                available_shells,
+                os_name,
+                elevated_tag,
+            } => {
+                if let (Some(&win_id), Some(gpu)) =
+                    (self.terminal_id_to_win.get(&terminal_id), &self.gpu)
+                {
+                    if let Some(term) = self.terminal_windows.get_mut(&win_id) {
+                        term.on_shell_switched(active_shell, available_shells, os_name, elevated_tag);
+                        term.render(&gpu.device, &gpu.queue);
+                    }
+                }
+            }
+            ViewportEvent::TerminalExited { terminal_id, code } => {
+                if let (Some(&win_id), Some(gpu)) =
+                    (self.terminal_id_to_win.get(&terminal_id), &self.gpu)
+                {
+                    if let Some(term) = self.terminal_windows.get_mut(&win_id) {
+                        term.on_exited(code);
+                        term.render(&gpu.device, &gpu.queue);
+                    }
+                }
+            }
+            ViewportEvent::TerminalError { terminal_id, error } => {
+                if let (Some(&win_id), Some(gpu)) =
+                    (self.terminal_id_to_win.get(&terminal_id), &self.gpu)
+                {
+                    if let Some(term) = self.terminal_windows.get_mut(&win_id) {
+                        term.on_error(&error);
+                        term.render(&gpu.device, &gpu.queue);
+                    }
+                }
+            }
             #[cfg(target_os = "windows")]
             ViewportEvent::LocalHotkey { vk, shift } => {
                 if let Some(code) = vk_to_local_hotkey_keycode(vk) {
@@ -4741,6 +4886,8 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             ViewportEvent::CloseSession => {
                 #[cfg(target_os = "windows")]
                 win_ll_hook::uninstall();
+                self.terminal_windows.clear();
+                self.terminal_id_to_win.clear();
                 self.release_forwarded_input();
                 event_loop.exit();
             }
@@ -4750,9 +4897,22 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
+        if let Some(term) = self.terminal_windows.get_mut(&window_id) {
+            let should_close = if let Some(gpu) = &self.gpu {
+                term.handle_window_event(&gpu.device, &gpu.queue, event)
+            } else {
+                matches!(event, WindowEvent::CloseRequested)
+            };
+            if should_close {
+                if let Some(removed) = self.terminal_windows.remove(&window_id) {
+                    self.terminal_id_to_win.remove(&removed.terminal_id);
+                }
+            }
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => {
                 if self.disconnecting {
@@ -5600,6 +5760,8 @@ pub fn run_viewport_blocking(
         wheel_accum_x: 0.0,
         wheel_accum_y: 0.0,
         fast_move: sinks.fast_move,
+        terminal_windows: HashMap::new(),
+        terminal_id_to_win: HashMap::new(),
     };
     tracing::info!(
         "Viewer cursor config: prefer_native_system_cursor={}, force_cursor_visible={}",
@@ -6905,8 +7067,11 @@ mod win_ll_hook {
             return WINIT_FOCUSED.load(Ordering::Acquire);
         }
         let target_hwnd = TARGET_HWND.load(Ordering::Acquire);
-        if target_hwnd != 0 && fg == target_hwnd {
-            return true;
+        if target_hwnd != 0 {
+            // Strictly match the primary remote-desktop viewport HWND so independent sibling
+            // windows (such as Remote Terminal windows in the same process!) NEVER get their
+            // keyboard shortcuts or IME intercepted by `WH_KEYBOARD_LL`.
+            return fg == target_hwnd;
         }
         let my_pid = TARGET_PID.load(Ordering::Acquire);
         if my_pid == 0 {
