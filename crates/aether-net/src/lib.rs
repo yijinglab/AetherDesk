@@ -5178,20 +5178,26 @@ pub async fn handle_peer_bistream_or_terminal(
             file_name,
             file_size,
             blake3_hash,
-        } => Ok(PeerBiStreamDispatch::Transfer(
-            IncomingTransferOutcome::SavedFile(
-                file_transfer_v2::serve_resumable_upload(
-                    tx,
-                    rx,
-                    dest_dir,
-                    files_allowed,
-                    file_name,
-                    file_size,
-                    blake3_hash,
-                )
-                .await?,
-            ),
-        )),
+        } => {
+            if !allow_browse_pull {
+                decline_file(&mut tx, "unsolicited file upload to viewer is not supported").await;
+                anyhow::bail!("rejected unsolicited UploadResumeQuery on viewer BiStream");
+            }
+            Ok(PeerBiStreamDispatch::Transfer(
+                IncomingTransferOutcome::SavedFile(
+                    file_transfer_v2::serve_resumable_upload(
+                        tx,
+                        rx,
+                        downloads_dir,
+                        files_allowed,
+                        file_name,
+                        file_size,
+                        blake3_hash,
+                    )
+                    .await?,
+                ),
+            ))
+        }
         FileTransferFrame::DirPullRequest { remote_path } => {
             if !allow_browse_pull || !files_allowed {
                 decline_file(&mut tx, "directory pull is not permitted on this endpoint").await;
