@@ -1,6 +1,8 @@
 pub mod overlay;
+pub mod terminal_fonts;
 pub mod terminal_win;
-pub use overlay::SessionTabInfo;
+pub use overlay::{SessionTabInfo, TerminalTabInfo};
+pub use terminal_fonts::TerminalFontPrefs;
 pub use terminal_win::{TerminalLaunchSpec, TerminalOutbound};
 
 use aether_codec::{ChromaMode, DecodedYuvPlanes};
@@ -1459,14 +1461,14 @@ pub enum ViewportEvent {
     },
     /// Updates file transfer progress/status in the file drawer.
     FileTransferStatus(String),
-    /// Opens an independent GPU-rendered native remote terminal window bound to a dedicated QUIC stream.
+    /// Opens an embedded GPU-rendered native remote terminal tab inside the current viewport.
     OpenTerminalWindow(TerminalLaunchSpec),
-    /// Appends raw remote PTY stdout/stderr bytes to an open terminal window.
+    /// Appends raw remote PTY stdout/stderr bytes to a terminal tab.
     TerminalOutput {
         terminal_id: u64,
         bytes: Vec<u8>,
     },
-    /// Updates an open terminal window after switching to a different shell on the Host.
+    /// Updates a terminal tab after switching to a different shell on the Host.
     TerminalShellSwitched {
         terminal_id: u64,
         active_shell: String,
@@ -1474,16 +1476,22 @@ pub enum ViewportEvent {
         os_name: String,
         elevated_tag: Option<String>,
     },
-    /// Notifies an open terminal window that the remote shell process exited.
+    /// Notifies a terminal tab that the remote shell process exited.
     TerminalExited {
         terminal_id: u64,
         code: i32,
     },
-    /// Notifies an open terminal window of a stream error / disconnect.
+    /// Notifies a terminal tab of a stream error / disconnect.
     TerminalError {
         terminal_id: u64,
         error: String,
     },
+    /// Closes and removes all embedded terminals belonging exclusively to a disconnected Host session.
+    CloseSessionTerminals {
+        session_id: u64,
+    },
+    /// Delivered from the background native file picker when the user imports a custom terminal font.
+    TerminalCustomFontPicked(PathBuf),
     /// Dispatched by the Windows `WH_KEYBOARD_LL` hook when the user invokes an explicit
     /// local Viewer `Ctrl+Alt+*` hotkey so the UI thread executes it without cross-thread races.
     #[cfg(target_os = "windows")]
@@ -1507,6 +1515,7 @@ pub enum ViewportEvent {
     },
     /// Atomically binds the shared single viewport window to another hosted remote session.
     ActivateSession {
+        session_id: u64,
         peer_label: String,
         title_prefix: String,
         desktop_size: (u32, u32),
@@ -1563,8 +1572,6 @@ struct PresentRect {
 
 struct GpuVideoState {
     window: Arc<Window>,
-    instance: wgpu::Instance,
-    adapter: wgpu::Adapter,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1594,12 +1601,26 @@ struct GpuVideoState {
     last_window_title: String,
     overlay_renderer: overlay::OverlayRenderer,
     overlay_state: overlay::OverlayState,
+    /// Shared GPU pipeline + font atlas rendering the active embedded remote terminal.
+    terminal_renderer: terminal_win::TerminalCanvasRenderer,
+    /// All open embedded remote terminals across connected Hosts (strictly filtered by `session_id`).
+    terminals: Vec<terminal_win::EmbeddedTerminal>,
+    /// Currently displayed embedded terminal in the viewport canvas (`None` = remote desktop view).
+    active_terminal_id: Option<u64>,
+    /// Active Host session ID (`0` in standalone single-session mode).
+    active_session_id: u64,
+    /// Remembers per-Host whether the user was viewing desktop (`None`) or a terminal (`Some(tid)`).
+    last_terminal_by_session: HashMap<u64, Option<u64>>,
+    /// Per-Host monotonic terminal numbering (`终端 1`, `终端 2`, ...).
+    next_terminal_label_by_session: HashMap<u64, u32>,
+    /// Tracks whether the viewport window currently owns OS keyboard focus (solid vs hollow cursor).
+    window_focused: bool,
 }
 
 fn try_create_surface_adapter(
     backends: wgpu::Backends,
     window: &Arc<Window>,
-) -> anyhow::Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter)> {
+) -> anyhow::Result<(wgpu::Surface<'static>, wgpu::Adapter)> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends,
         ..Default::default()
@@ -1622,7 +1643,7 @@ fn try_create_surface_adapter(
         }))
         .context("no hardware or fallback WARP GPU adapter found")?,
     };
-    Ok((instance, surface, adapter))
+    Ok((surface, adapter))
 }
 
 impl GpuVideoState {
@@ -1635,13 +1656,12 @@ impl GpuVideoState {
     ) -> anyhow::Result<Self> {
         // On Windows try DX12 only first so Vulkan ICDs are not loaded into RAM (~50-100 MB saved).
         #[cfg(target_os = "windows")]
-        let (instance, surface, adapter) = try_create_surface_adapter(wgpu::Backends::DX12, &window)
+        let (surface, adapter) = try_create_surface_adapter(wgpu::Backends::DX12, &window)
             .or_else(|_| {
                 try_create_surface_adapter(wgpu::Backends::GL | wgpu::Backends::VULKAN, &window)
             })?;
         #[cfg(not(target_os = "windows"))]
-        let (instance, surface, adapter) =
-            try_create_surface_adapter(wgpu::Backends::all(), &window)?;
+        let (surface, adapter) = try_create_surface_adapter(wgpu::Backends::all(), &window)?;
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -1864,6 +1884,7 @@ impl GpuVideoState {
         );
 
         let overlay_renderer = overlay::OverlayRenderer::new(&device, surface_format);
+        let terminal_renderer = terminal_win::TerminalCanvasRenderer::new(&device, surface_format);
         let mut overlay_state = overlay::OverlayState::default();
         overlay_state.peer_label = peer_label;
         overlay_state.scale_mode = scale_mode;
@@ -1875,10 +1896,8 @@ impl GpuVideoState {
             overlay_state.sys_key_grab = win_ll_hook::is_capture_enabled();
         }
 
-        Ok(Self {
+        let mut st = Self {
             window,
-            instance,
-            adapter,
             surface,
             device,
             queue,
@@ -1906,7 +1925,131 @@ impl GpuVideoState {
             last_window_title: String::new(),
             overlay_renderer,
             overlay_state,
-        })
+            terminal_renderer,
+            terminals: Vec::new(),
+            active_terminal_id: None,
+            active_session_id: 0,
+            last_terminal_by_session: HashMap::new(),
+            next_terminal_label_by_session: HashMap::new(),
+            window_focused: true,
+        };
+        st.sync_terminal_font_overlay();
+        Ok(st)
+    }
+
+    fn sync_terminal_font_overlay(&mut self) {
+        self.overlay_state.terminal_font_family =
+            self.terminal_renderer.prefs.font_family.clone();
+        self.overlay_state.terminal_custom_font_label =
+            self.terminal_renderer.prefs.custom_font_label();
+        self.overlay_state.terminal_cjk_fallback =
+            self.terminal_renderer.prefs.cjk_fallback.clone();
+        self.overlay_state.terminal_font_size = self.terminal_renderer.prefs.font_size;
+        self.overlay_state.terminal_line_height_pct = self.terminal_renderer.prefs.line_height_pct;
+        self.overlay_state.terminal_mono_fonts = self
+            .terminal_renderer
+            .mono_fonts
+            .iter()
+            .map(|f| f.family.clone())
+            .collect();
+        self.overlay_state.terminal_cjk_fonts = self
+            .terminal_renderer
+            .cjk_fonts
+            .iter()
+            .map(|f| f.family.clone())
+            .collect();
+        self.overlay_state.dirty = true;
+    }
+
+    fn sync_terminal_overlay(&mut self) {
+        let sid = self.active_session_id;
+        let active_tid = self.active_terminal_id;
+        self.overlay_state.terminals = self
+            .terminals
+            .iter()
+            .filter(|t| t.session_id == sid)
+            .map(|t| t.summary(Some(t.terminal_id) == active_tid))
+            .collect();
+        self.overlay_state.active_terminal_id = active_tid;
+        self.overlay_state.dirty = true;
+    }
+
+    fn set_active_terminal(&mut self, tid: Option<u64>) {
+        let sid = self.active_session_id;
+        let validated = tid.filter(|id| {
+            self.terminals
+                .iter()
+                .any(|t| t.terminal_id == *id && t.session_id == sid)
+        });
+        self.active_terminal_id = validated;
+        self.last_terminal_by_session.insert(sid, validated);
+        self.sync_terminal_overlay();
+    }
+
+    fn close_terminal(&mut self, tid: u64) {
+        if let Some(pos) = self.terminals.iter().position(|t| t.terminal_id == tid) {
+            let removed = self.terminals.remove(pos);
+            removed.close_remote();
+            let sid = removed.session_id;
+            if self.last_terminal_by_session.get(&sid) == Some(&Some(tid)) {
+                let fallback = self
+                    .terminals
+                    .iter()
+                    .rev()
+                    .find(|t| t.session_id == sid)
+                    .map(|t| t.terminal_id);
+                self.last_terminal_by_session.insert(sid, fallback);
+            }
+            if self.active_terminal_id == Some(tid) {
+                let next_active = self
+                    .terminals
+                    .iter()
+                    .rev()
+                    .find(|t| t.session_id == self.active_session_id)
+                    .map(|t| t.terminal_id);
+                self.active_terminal_id = next_active;
+                self.last_terminal_by_session
+                    .insert(self.active_session_id, next_active);
+            }
+            self.sync_terminal_overlay();
+        }
+    }
+
+    fn close_session_terminals(&mut self, session_id: u64) {
+        for t in self.terminals.iter().filter(|t| t.session_id == session_id) {
+            t.close_remote();
+        }
+        self.terminals.retain(|t| t.session_id != session_id);
+        self.last_terminal_by_session.remove(&session_id);
+        self.next_terminal_label_by_session.remove(&session_id);
+        if self.active_session_id == session_id {
+            self.active_terminal_id = None;
+            self.sync_terminal_overlay();
+        }
+    }
+
+    fn close_all_terminals(&mut self) {
+        for t in &self.terminals {
+            t.close_remote();
+        }
+        self.terminals.clear();
+        self.last_terminal_by_session.clear();
+        self.next_terminal_label_by_session.clear();
+        self.active_terminal_id = None;
+        self.sync_terminal_overlay();
+    }
+
+    fn active_terminal_mut(&mut self) -> Option<&mut terminal_win::EmbeddedTerminal> {
+        let tid = self.active_terminal_id?;
+        self.terminals.iter_mut().find(|t| t.terminal_id == tid)
+    }
+
+    fn estimate_terminal_grid(&mut self) -> (u16, u16) {
+        let top_px = self.top_bar_px();
+        let cw = self.surface_config.width.max(1);
+        let ch = self.surface_config.height.saturating_sub(top_px).max(1);
+        let sf = self.window.scale_factor();
+        self.terminal_renderer.estimate_grid(cw, ch, sf)
     }
 
     /// Creates the Y + UV/U/V plane textures plus one bind group per sampler `(linear, nearest)`.
@@ -2155,7 +2298,9 @@ impl GpuVideoState {
         }
 
         self.has_first_frame = true;
-        self.render_current();
+        if self.active_terminal_id.is_none() {
+            self.render_current();
+        }
     }
 
     fn render_current(&mut self) {
@@ -2232,6 +2377,23 @@ impl GpuVideoState {
         let ui_scale = self.ui_scale();
         let top_px = overlay::effective_top_bar_height_px(ui_scale, now_fs)
             .min(tex_h.saturating_sub(1));
+        let showing_terminal = self.active_terminal_id.is_some();
+        if let Some(tid) = self.active_terminal_id {
+            if let Some(term) = self.terminals.iter_mut().find(|t| t.terminal_id == tid) {
+                let canvas_w = tex_w.max(1);
+                let canvas_h = tex_h.saturating_sub(top_px).max(1);
+                self.terminal_renderer.prepare(
+                    &self.device,
+                    &self.queue,
+                    &self.window,
+                    canvas_w,
+                    canvas_h,
+                    top_px,
+                    self.window_focused,
+                    term,
+                );
+            }
+        }
         let maybe_backdrop = self.overlay_renderer.prepare(
             &self.device,
             &self.queue,
@@ -2250,8 +2412,8 @@ impl GpuVideoState {
                 label: Some("Viewport Present Encoder"),
             });
 
-        // Fast 1/4-resolution video backdrop pass rendered ONLY while a frosted-glass popover,
-        // floating fullscreen capsule, drawer, toast, or modal is open (`backdrop-filter: blur(16px)`).
+        // Fast 1/4-resolution video/terminal backdrop pass rendered ONLY while a frosted-glass
+        // popover, floating fullscreen capsule, drawer, toast, or modal is open.
         if let Some((bd_view, bd_w, bd_h)) = maybe_backdrop {
             let mut bd_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Glass Backdrop Pass"),
@@ -2267,11 +2429,19 @@ impl GpuVideoState {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            bd_pass.set_viewport(0.0, 0.0, bd_w as f32, bd_h as f32, 0.0, 1.0);
-            if self.has_first_frame {
-                bd_pass.set_pipeline(&self.pipeline);
-                bd_pass.set_bind_group(0, &self.bind_group, &[]);
-                bd_pass.draw(0..3, 0..1);
+            if showing_terminal {
+                let bd_top =
+                    (f64::from(top_px) * f64::from(bd_h) / f64::from(tex_h.max(1))).round() as f32;
+                let bd_ch = (bd_h as f32 - bd_top).max(1.0);
+                bd_pass.set_viewport(0.0, bd_top, bd_w as f32, bd_ch, 0.0, 1.0);
+                self.terminal_renderer.draw(&mut bd_pass);
+            } else {
+                bd_pass.set_viewport(0.0, 0.0, bd_w as f32, bd_h as f32, 0.0, 1.0);
+                if self.has_first_frame {
+                    bd_pass.set_pipeline(&self.pipeline);
+                    bd_pass.set_bind_group(0, &self.bind_group, &[]);
+                    bd_pass.draw(0..3, 0..1);
+                }
             }
         }
 
@@ -2290,17 +2460,25 @@ impl GpuVideoState {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            rpass.set_viewport(0.0, 0.0, tex_w as f32, tex_h as f32, 0.0, 1.0);
-            if self.has_first_frame {
-                rpass.set_scissor_rect(0, top_px, tex_w, tex_h.saturating_sub(top_px).max(1));
-                rpass.set_pipeline(&self.pipeline);
-                let group = if self.use_nearest {
-                    &self.bind_group_nearest
-                } else {
-                    &self.bind_group
-                };
-                rpass.set_bind_group(0, group, &[]);
-                rpass.draw(0..3, 0..1);
+            if showing_terminal {
+                let canvas_h = tex_h.saturating_sub(top_px).max(1);
+                rpass.set_viewport(0.0, top_px as f32, tex_w as f32, canvas_h as f32, 0.0, 1.0);
+                rpass.set_scissor_rect(0, top_px, tex_w, canvas_h);
+                self.terminal_renderer.draw(&mut rpass);
+                rpass.set_viewport(0.0, 0.0, tex_w as f32, tex_h as f32, 0.0, 1.0);
+            } else {
+                rpass.set_viewport(0.0, 0.0, tex_w as f32, tex_h as f32, 0.0, 1.0);
+                if self.has_first_frame {
+                    rpass.set_scissor_rect(0, top_px, tex_w, tex_h.saturating_sub(top_px).max(1));
+                    rpass.set_pipeline(&self.pipeline);
+                    let group = if self.use_nearest {
+                        &self.bind_group_nearest
+                    } else {
+                        &self.bind_group
+                    };
+                    rpass.set_bind_group(0, group, &[]);
+                    rpass.draw(0..3, 0..1);
+                }
             }
             rpass.set_scissor_rect(0, 0, tex_w, tex_h);
             self.overlay_renderer.draw(&mut rpass);
@@ -2953,9 +3131,6 @@ struct ViewportApp {
     wheel_accum_y: f64,
     /// Late-bound UI-thread fast path for absolute mouse moves (see [`FastMoveSlot`]).
     fast_move: FastMoveSlot,
-    /// Open independent native remote terminal windows sharing this `winit` event loop & GPU device.
-    terminal_windows: HashMap<WindowId, terminal_win::TerminalWindowState>,
-    terminal_id_to_win: HashMap<u64, WindowId>,
 }
 
 /// Converts a `winit` [`MouseScrollDelta`] into Win32 `WHEEL_DELTA` (120 per notch) units while
@@ -3264,13 +3439,11 @@ impl ViewportApp {
                 gpu.overlay_state.dirty = true;
                 gpu.render_current();
             }
-            #[cfg(target_os = "windows")]
-            win_ll_hook::set_modal_open(false);
+            self.sync_terminal_input_mode(event_loop);
             self.release_forwarded_input();
             if let Some(tx) = &self.action_tx {
                 let _ = tx.send(ViewportAction::DisconnectCurrentSession);
             }
-            self.sync_cursor_inside_video(event_loop);
             return;
         }
         if self.disconnecting {
@@ -3280,8 +3453,9 @@ impl ViewportApp {
         self.disconnecting = true;
         #[cfg(target_os = "windows")]
         win_ll_hook::uninstall();
-        self.terminal_windows.clear();
-        self.terminal_id_to_win.clear();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.close_all_terminals();
+        }
         self.release_forwarded_input();
         let sent = self
             .action_tx
@@ -3366,18 +3540,123 @@ impl ViewportApp {
         self.apply_native_cursor_icon(CursorIcon::Default);
     }
 
+    fn sync_terminal_input_mode(&mut self, event_loop: &ActiveEventLoop) {
+        let term_active = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.active_terminal_id.is_some());
+        #[cfg(target_os = "windows")]
+        {
+            let modal_open = self
+                .gpu
+                .as_ref()
+                .is_some_and(|g| g.overlay_state.confirm_disconnect_open);
+            win_ll_hook::set_modal_open(modal_open || term_active);
+        }
+        if let Some(gpu) = &self.gpu {
+            gpu.window.set_ime_allowed(term_active);
+        }
+        if term_active {
+            self.release_forwarded_input();
+            if self.relative_mouse {
+                self.set_relative_mouse(event_loop, false);
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.relative_mouse = false;
+                    gpu.overlay_state.dirty = true;
+                }
+            }
+            self.cursor_in_video = false;
+            self.show_local_default_cursor();
+        } else {
+            self.sync_cursor_inside_video(event_loop);
+        }
+    }
+
+    fn apply_terminal_ui_outcome(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        outcome: terminal_win::TerminalUiOutcome,
+    ) {
+        match outcome {
+            terminal_win::TerminalUiOutcome::None => {}
+            terminal_win::TerminalUiOutcome::Redraw => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.render_current();
+                }
+            }
+            terminal_win::TerminalUiOutcome::CloseThis => {
+                if let Some(gpu) = &mut self.gpu {
+                    if let Some(tid) = gpu.active_terminal_id {
+                        gpu.close_terminal(tid);
+                    }
+                }
+                self.sync_terminal_input_mode(event_loop);
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.render_current();
+                }
+            }
+            terminal_win::TerminalUiOutcome::BackToDesktop => {
+                if let Some(gpu) = &mut self.gpu {
+                    if gpu.overlay_state.open_popover == Some(overlay::OverlayPopover::TerminalFont)
+                    {
+                        gpu.overlay_state.open_popover = None;
+                    }
+                    gpu.set_active_terminal(None);
+                }
+                self.sync_terminal_input_mode(event_loop);
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.render_current();
+                }
+            }
+            terminal_win::TerminalUiOutcome::ToggleFontPopover => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.open_popover = if gpu.overlay_state.open_popover
+                        == Some(overlay::OverlayPopover::TerminalFont)
+                    {
+                        None
+                    } else {
+                        gpu.sync_terminal_font_overlay();
+                        Some(overlay::OverlayPopover::TerminalFont)
+                    };
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                self.refresh_cursor_over_ui(event_loop);
+            }
+            terminal_win::TerminalUiOutcome::ZoomDelta(delta) => {
+                if let Some(gpu) = &mut self.gpu {
+                    if gpu.terminal_renderer.adjust_font_size(delta) {
+                        gpu.sync_terminal_font_overlay();
+                        gpu.render_current();
+                    }
+                }
+            }
+        }
+    }
+
     fn refresh_cursor_over_ui(&mut self, event_loop: &ActiveEventLoop) {
         if self.fab_drag.as_ref().is_some_and(|d| d.moved) {
             self.cursor_over_ui = true;
             self.apply_native_cursor_icon(CursorIcon::Move);
             return;
         }
+        let term_active = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.active_terminal_id.is_some());
         let over_ui = match (&self.gpu, self.last_cursor_pos) {
             (Some(gpu), Some(pos)) if !self.relative_mouse => {
                 gpu.overlay_state.point_over_ui(pos.x, pos.y)
             }
             _ => false,
         };
+        if term_active {
+            self.cursor_over_ui = over_ui;
+            if over_ui && self.last_applied_native_icon != Some(CursorIcon::Default) {
+                self.show_local_default_cursor();
+            }
+            return;
+        }
         if over_ui != self.cursor_over_ui {
             self.cursor_over_ui = over_ui;
             if over_ui || !self.cursor_in_video {
@@ -3631,21 +3910,44 @@ impl ViewportApp {
                 }
             }
             C::SelectMonitor(idx) => {
-                if let Some(gpu) = &mut self.gpu {
+                let (was_in_term, same_mon) = if let Some(gpu) = &mut self.gpu {
+                    let was = gpu.active_terminal_id.is_some();
+                    let same = gpu.overlay_state.active_monitor == idx;
                     gpu.overlay_state.open_popover = None;
+                    if was {
+                        gpu.set_active_terminal(None);
+                    }
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
+                    (was, same)
+                } else {
+                    (false, false)
+                };
+                if was_in_term {
+                    self.sync_terminal_input_mode(event_loop);
                 }
                 self.refresh_cursor_over_ui(event_loop);
-                if let Some(tx) = &self.action_tx {
-                    let _ = tx.send(ViewportAction::SelectMonitor(idx));
+                if !(was_in_term && same_mon) {
+                    if let Some(tx) = &self.action_tx {
+                        let _ = tx.send(ViewportAction::SelectMonitor(idx));
+                    }
                 }
             }
             C::ToggleVdd => {
-                if let Some(gpu) = &mut self.gpu {
+                let was_in_term = if let Some(gpu) = &mut self.gpu {
+                    let was = gpu.active_terminal_id.is_some();
                     gpu.overlay_state.open_popover = None;
+                    if was {
+                        gpu.set_active_terminal(None);
+                    }
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
+                    was
+                } else {
+                    false
+                };
+                if was_in_term {
+                    self.sync_terminal_input_mode(event_loop);
                 }
                 self.refresh_cursor_over_ui(event_loop);
                 if let Some(tx) = &self.action_tx {
@@ -3653,10 +3955,20 @@ impl ViewportApp {
                 }
             }
             C::RemoveVdd => {
-                if let Some(gpu) = &mut self.gpu {
+                let was_in_term = if let Some(gpu) = &mut self.gpu {
+                    let was = gpu.active_terminal_id.is_some();
                     gpu.overlay_state.open_popover = None;
+                    if was {
+                        gpu.set_active_terminal(None);
+                    }
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
+                    was
+                } else {
+                    false
+                };
+                if was_in_term {
+                    self.sync_terminal_input_mode(event_loop);
                 }
                 self.refresh_cursor_over_ui(event_loop);
                 if let Some(tx) = &self.action_tx {
@@ -3664,20 +3976,136 @@ impl ViewportApp {
                 }
             }
             C::OpenRemoteTerminal => {
-                if let Some(gpu) = &mut self.gpu {
+                let (cols, rows) = if let Some(gpu) = &mut self.gpu {
                     if gpu.overlay_state.open_popover.is_some() {
                         gpu.overlay_state.open_popover = None;
                         gpu.overlay_state.dirty = true;
                         gpu.render_current();
                     }
-                }
+                    gpu.estimate_terminal_grid()
+                } else {
+                    (112, 32)
+                };
                 self.refresh_cursor_over_ui(event_loop);
                 if let Some(tx) = &self.action_tx {
                     let _ = tx.send(ViewportAction::OpenRemoteTerminal {
                         shell: None,
-                        cols: 112,
-                        rows: 32,
+                        cols,
+                        rows,
                     });
+                }
+            }
+            C::SwitchTerminal(tid) => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.open_popover = None;
+                    gpu.set_active_terminal(Some(tid));
+                    gpu.render_current();
+                }
+                self.sync_terminal_input_mode(event_loop);
+                self.refresh_cursor_over_ui(event_loop);
+            }
+            C::CloseTerminal(tid) => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.close_terminal(tid);
+                    if gpu.overlay_state.terminals.is_empty()
+                        && matches!(
+                            gpu.overlay_state.open_popover,
+                            Some(
+                                overlay::OverlayPopover::TerminalSwitcher
+                                    | overlay::OverlayPopover::TerminalFont
+                            )
+                        )
+                    {
+                        gpu.overlay_state.open_popover = None;
+                    }
+                    gpu.render_current();
+                }
+                self.sync_terminal_input_mode(event_loop);
+                self.refresh_cursor_over_ui(event_loop);
+            }
+            C::ReturnToDesktop => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.open_popover = None;
+                    gpu.set_active_terminal(None);
+                    gpu.render_current();
+                }
+                self.sync_terminal_input_mode(event_loop);
+                self.refresh_cursor_over_ui(event_loop);
+            }
+            C::SetTerminalFontFamily(fam) => {
+                if let Some(gpu) = &mut self.gpu {
+                    let mut next = gpu.terminal_renderer.prefs.clone();
+                    next.font_family = fam;
+                    next.custom_font_path = None;
+                    gpu.terminal_renderer.apply_font_prefs(next);
+                    gpu.sync_terminal_font_overlay();
+                    gpu.render_current();
+                }
+            }
+            C::SetTerminalCjkFont(cjk) => {
+                if let Some(gpu) = &mut self.gpu {
+                    let mut next = gpu.terminal_renderer.prefs.clone();
+                    next.cjk_fallback = cjk;
+                    gpu.terminal_renderer.apply_font_prefs(next);
+                    gpu.sync_terminal_font_overlay();
+                    gpu.render_current();
+                }
+            }
+            C::TerminalFontSizeDelta(delta) => {
+                if let Some(gpu) = &mut self.gpu {
+                    if gpu.terminal_renderer.adjust_font_size(delta) {
+                        gpu.sync_terminal_font_overlay();
+                        gpu.render_current();
+                    }
+                }
+            }
+            C::SetTerminalLineHeight(pct) => {
+                if let Some(gpu) = &mut self.gpu {
+                    let mut next = gpu.terminal_renderer.prefs.clone();
+                    next.line_height_pct = pct;
+                    gpu.terminal_renderer.apply_font_prefs(next);
+                    gpu.sync_terminal_font_overlay();
+                    gpu.render_current();
+                }
+            }
+            C::ImportTerminalFontFile => {
+                if let Some(proxy) = self.proxy.clone() {
+                    let _ = std::thread::Builder::new()
+                        .name("aether-font-picker".into())
+                        .spawn(move || {
+                            if let Some(path) = terminal_fonts::pick_font_file_blocking() {
+                                let _ = proxy
+                                    .send_event(ViewportEvent::TerminalCustomFontPicked(path));
+                            }
+                        });
+                }
+            }
+            C::TerminalFontScrollPage(dir) => {
+                if let Some(gpu) = &mut self.gpu {
+                    let total = 1usize + gpu.overlay_state.terminal_mono_fonts.len();
+                    let vis = gpu.overlay_state.terminal_font_visible_rows.max(1);
+                    let max_off = total.saturating_sub(vis);
+                    let step = vis.saturating_sub(1).max(1);
+                    let cur = gpu.overlay_state.terminal_font_scroll;
+                    let next = if dir > 0 {
+                        cur.saturating_add(step).min(max_off)
+                    } else {
+                        cur.saturating_sub(step)
+                    };
+                    if next != cur {
+                        gpu.overlay_state.terminal_font_scroll = next;
+                        gpu.overlay_state.dirty = true;
+                        gpu.render_current();
+                    }
+                }
+            }
+            C::ResetTerminalFont => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.terminal_renderer
+                        .apply_font_prefs(terminal_fonts::TerminalFontPrefs::default());
+                    gpu.overlay_state.terminal_font_scroll = 0;
+                    gpu.sync_terminal_font_overlay();
+                    gpu.render_current();
                 }
             }
             C::SetVddRes(width, height) => {
@@ -3851,9 +4279,7 @@ impl ViewportApp {
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
                 }
-                #[cfg(target_os = "windows")]
-                win_ll_hook::set_modal_open(false);
-                self.sync_cursor_inside_video(event_loop);
+                self.sync_terminal_input_mode(event_loop);
             }
             C::ConfirmDisconnect => {
                 self.confirm_disconnect_now(event_loop);
@@ -4570,52 +4996,55 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
             }
             ViewportEvent::OpenTerminalWindow(spec) => {
-                if let Some(gpu) = &self.gpu {
-                    let sf = gpu.window.scale_factor().clamp(1.0, 2.5);
-                    let init_w = (1040.0 * sf).round() as u32;
-                    let init_h = (640.0 * sf).round() as u32;
-                    let attrs = Window::default_attributes()
-                        .with_title(format!("远程终端 · {} ({})", spec.peer_label, spec.active_shell))
-                        .with_inner_size(PhysicalSize::new(init_w, init_h))
-                        .with_min_inner_size(PhysicalSize::new(
-                            (480.0 * sf).round() as u32,
-                            (300.0 * sf).round() as u32,
-                        ));
-                    match event_loop.create_window(attrs) {
-                        Ok(win) => {
-                            let win_id = win.id();
-                            let tid = spec.terminal_id;
-                            match terminal_win::TerminalWindowState::new(
-                                &gpu.instance,
-                                &gpu.adapter,
-                                &gpu.device,
-                                Arc::new(win),
-                                spec,
-                            ) {
-                                Ok(mut term_st) => {
-                                    term_st.render(&gpu.device, &gpu.queue);
-                                    term_st.window.focus_window();
-                                    self.terminal_id_to_win.insert(tid, win_id);
-                                    self.terminal_windows.insert(win_id, term_st);
-                                }
-                                Err(err) => {
-                                    tracing::error!("failed to init remote terminal GPU surface: {err:#}");
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            tracing::error!("failed to create remote terminal window: {err:#}");
-                        }
+                let mut became_active = false;
+                if let Some(gpu) = &mut self.gpu {
+                    if gpu.active_session_id == 0 && spec.session_id != 0 {
+                        gpu.active_session_id = spec.session_id;
                     }
+                    let sid = spec.session_id;
+                    let tid = spec.terminal_id;
+                    let next_num = {
+                        let entry = gpu.next_terminal_label_by_session.entry(sid).or_insert(0);
+                        *entry += 1;
+                        *entry
+                    };
+                    let term = terminal_win::EmbeddedTerminal::new(spec, next_num);
+                    gpu.terminals.push(term);
+                    if sid == gpu.active_session_id {
+                        gpu.overlay_state.open_popover = None;
+                        gpu.set_active_terminal(Some(tid));
+                        gpu.render_current();
+                        became_active = true;
+                    } else {
+                        gpu.last_terminal_by_session.insert(sid, Some(tid));
+                    }
+                }
+                if became_active {
+                    self.sync_terminal_input_mode(event_loop);
                 }
             }
             ViewportEvent::TerminalOutput { terminal_id, bytes } => {
-                if let (Some(&win_id), Some(gpu)) =
-                    (self.terminal_id_to_win.get(&terminal_id), &self.gpu)
-                {
-                    if let Some(term) = self.terminal_windows.get_mut(&win_id) {
-                        term.push_output(&bytes);
-                        term.render(&gpu.device, &gpu.queue);
+                if let Some(gpu) = &mut self.gpu {
+                    let mut title_changed = false;
+                    let mut belongs_to_active_host = false;
+                    if let Some(term) = gpu
+                        .terminals
+                        .iter_mut()
+                        .find(|t| t.terminal_id == terminal_id)
+                    {
+                        title_changed = term.push_output(&bytes);
+                        belongs_to_active_host = term.session_id == gpu.active_session_id;
+                    }
+                    if title_changed && belongs_to_active_host {
+                        gpu.sync_terminal_overlay();
+                    }
+                    if gpu.active_terminal_id == Some(terminal_id)
+                        || (title_changed
+                            && belongs_to_active_host
+                            && gpu.overlay_state.open_popover
+                                == Some(overlay::OverlayPopover::TerminalSwitcher))
+                    {
+                        gpu.render_current();
                     }
                 }
             }
@@ -4626,33 +5055,91 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 os_name,
                 elevated_tag,
             } => {
-                if let (Some(&win_id), Some(gpu)) =
-                    (self.terminal_id_to_win.get(&terminal_id), &self.gpu)
-                {
-                    if let Some(term) = self.terminal_windows.get_mut(&win_id) {
+                if let Some(gpu) = &mut self.gpu {
+                    let mut belongs_to_active_host = false;
+                    if let Some(term) = gpu
+                        .terminals
+                        .iter_mut()
+                        .find(|t| t.terminal_id == terminal_id)
+                    {
                         term.on_shell_switched(active_shell, available_shells, os_name, elevated_tag);
-                        term.render(&gpu.device, &gpu.queue);
+                        belongs_to_active_host = term.session_id == gpu.active_session_id;
+                    }
+                    if belongs_to_active_host {
+                        gpu.sync_terminal_overlay();
+                    }
+                    if gpu.active_terminal_id == Some(terminal_id)
+                        || (belongs_to_active_host
+                            && gpu.overlay_state.open_popover
+                                == Some(overlay::OverlayPopover::TerminalSwitcher))
+                    {
+                        gpu.render_current();
                     }
                 }
             }
             ViewportEvent::TerminalExited { terminal_id, code } => {
-                if let (Some(&win_id), Some(gpu)) =
-                    (self.terminal_id_to_win.get(&terminal_id), &self.gpu)
-                {
-                    if let Some(term) = self.terminal_windows.get_mut(&win_id) {
+                if let Some(gpu) = &mut self.gpu {
+                    let mut belongs_to_active_host = false;
+                    if let Some(term) = gpu
+                        .terminals
+                        .iter_mut()
+                        .find(|t| t.terminal_id == terminal_id)
+                    {
                         term.on_exited(code);
-                        term.render(&gpu.device, &gpu.queue);
+                        belongs_to_active_host = term.session_id == gpu.active_session_id;
+                    }
+                    if belongs_to_active_host {
+                        gpu.sync_terminal_overlay();
+                    }
+                    if gpu.active_terminal_id == Some(terminal_id)
+                        || (belongs_to_active_host
+                            && gpu.overlay_state.open_popover
+                                == Some(overlay::OverlayPopover::TerminalSwitcher))
+                    {
+                        gpu.render_current();
                     }
                 }
             }
             ViewportEvent::TerminalError { terminal_id, error } => {
-                if let (Some(&win_id), Some(gpu)) =
-                    (self.terminal_id_to_win.get(&terminal_id), &self.gpu)
-                {
-                    if let Some(term) = self.terminal_windows.get_mut(&win_id) {
+                if let Some(gpu) = &mut self.gpu {
+                    let mut belongs_to_active_host = false;
+                    if let Some(term) = gpu
+                        .terminals
+                        .iter_mut()
+                        .find(|t| t.terminal_id == terminal_id)
+                    {
                         term.on_error(&error);
-                        term.render(&gpu.device, &gpu.queue);
+                        belongs_to_active_host = term.session_id == gpu.active_session_id;
                     }
+                    if belongs_to_active_host {
+                        gpu.sync_terminal_overlay();
+                    }
+                    if gpu.active_terminal_id == Some(terminal_id)
+                        || (belongs_to_active_host
+                            && gpu.overlay_state.open_popover
+                                == Some(overlay::OverlayPopover::TerminalSwitcher))
+                    {
+                        gpu.render_current();
+                    }
+                }
+            }
+            ViewportEvent::CloseSessionTerminals { session_id } => {
+                if let Some(gpu) = &mut self.gpu {
+                    let was_active_host = gpu.active_session_id == session_id;
+                    gpu.close_session_terminals(session_id);
+                    if was_active_host {
+                        gpu.render_current();
+                    }
+                }
+                self.sync_terminal_input_mode(event_loop);
+            }
+            ViewportEvent::TerminalCustomFontPicked(path) => {
+                if let Some(gpu) = &mut self.gpu {
+                    let mut next = gpu.terminal_renderer.prefs.clone();
+                    next.custom_font_path = Some(path.to_string_lossy().into_owned());
+                    gpu.terminal_renderer.apply_font_prefs(next);
+                    gpu.sync_terminal_font_overlay();
+                    gpu.render_current();
                 }
             }
             #[cfg(target_os = "windows")]
@@ -4679,6 +5166,12 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         || (!active_peer_label.is_empty()
                             && gpu.overlay_state.peer_label != active_peer_label);
                     let list_changed = gpu.overlay_state.sessions != sessions;
+                    if gpu.active_session_id == 0 {
+                        if let Some(act) = sessions.iter().find(|s| s.is_active) {
+                            gpu.active_session_id = act.session_id;
+                            gpu.sync_terminal_overlay();
+                        }
+                    }
                     gpu.overlay_state.sessions = sessions;
                     if !active_peer_label.is_empty() {
                         gpu.overlay_state.peer_label = active_peer_label;
@@ -4718,6 +5211,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
             }
             ViewportEvent::ActivateSession {
+                session_id,
                 peer_label,
                 title_prefix,
                 desktop_size,
@@ -4743,9 +5237,23 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 self.remote_cursor_visible = cursor_visible;
                 self.last_norm_pos = (u16::MAX, u16::MAX);
 
-                #[cfg(target_os = "windows")]
-                win_ll_hook::set_modal_open(false);
                 if let Some(gpu) = &mut self.gpu {
+                    let prev_sid = gpu.active_session_id;
+                    let prev_tid = gpu.active_terminal_id;
+                    gpu.last_terminal_by_session.insert(prev_sid, prev_tid);
+                    gpu.active_session_id = session_id;
+                    let restored_tid = gpu
+                        .last_terminal_by_session
+                        .get(&session_id)
+                        .copied()
+                        .flatten()
+                        .filter(|tid| {
+                            gpu.terminals
+                                .iter()
+                                .any(|t| t.terminal_id == *tid && t.session_id == session_id)
+                        });
+                    gpu.active_terminal_id = restored_tid;
+                    gpu.sync_terminal_overlay();
                     gpu.overlay_state.peer_label = peer_label;
                     gpu.overlay_state.open_popover = None;
                     gpu.overlay_state.confirm_disconnect_open = false;
@@ -4856,6 +5364,11 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     .and_then(LatestFrameQueue::take_latest_or_snapshot);
                 if let Some(planes) = cached_frame {
                     self.present_decoded_frame(event_loop, planes);
+                    if let Some(gpu) = &mut self.gpu {
+                        if gpu.active_terminal_id.is_some() {
+                            gpu.render_current();
+                        }
+                    }
                 } else if let Some(gpu) = &mut self.gpu {
                     gpu.has_first_frame = false;
                     gpu.render_current();
@@ -4865,7 +5378,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 if let Some(sz) = live_size {
                     self.report_surface_size(sz);
                 }
-                self.sync_cursor_inside_video(event_loop);
+                self.sync_terminal_input_mode(event_loop);
             }
             ViewportEvent::BringToFront => {
                 if let Some(gpu) = &self.gpu {
@@ -4886,8 +5399,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             ViewportEvent::CloseSession => {
                 #[cfg(target_os = "windows")]
                 win_ll_hook::uninstall();
-                self.terminal_windows.clear();
-                self.terminal_id_to_win.clear();
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.close_all_terminals();
+                }
                 self.release_forwarded_input();
                 event_loop.exit();
             }
@@ -4897,22 +5411,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        window_id: WindowId,
+        _window_id: WindowId,
         event: WindowEvent,
     ) {
-        if let Some(term) = self.terminal_windows.get_mut(&window_id) {
-            let should_close = if let Some(gpu) = &self.gpu {
-                term.handle_window_event(&gpu.device, &gpu.queue, event)
-            } else {
-                matches!(event, WindowEvent::CloseRequested)
-            };
-            if should_close {
-                if let Some(removed) = self.terminal_windows.remove(&window_id) {
-                    self.terminal_id_to_win.remove(&removed.terminal_id);
-                }
-            }
-            return;
-        }
         match event {
             WindowEvent::CloseRequested => {
                 if self.disconnecting {
@@ -4926,6 +5427,13 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             }
             WindowEvent::Focused(false) => {
                 self.window_focused = false;
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.window_focused = false;
+                    if let Some(term) = gpu.active_terminal_mut() {
+                        term.on_blur();
+                        gpu.render_current();
+                    }
+                }
                 if self.fab_drag.take().is_some() {
                     if let Some(gpu) = &mut self.gpu {
                         gpu.overlay_state.fullscreen_fab_dragging = false;
@@ -4951,12 +5459,24 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             }
             WindowEvent::Focused(true) => {
                 self.window_focused = true;
+                let term_active = if let Some(gpu) = &mut self.gpu {
+                    gpu.window_focused = true;
+                    let active = gpu.active_terminal_id.is_some();
+                    gpu.window.set_ime_allowed(active);
+                    if let Some(term) = gpu.active_terminal_mut() {
+                        term.dirty = true;
+                    }
+                    active
+                } else {
+                    false
+                };
                 #[cfg(target_os = "windows")]
                 {
                     let modal_open = self
                         .gpu
                         .as_ref()
-                        .is_some_and(|g| g.overlay_state.confirm_disconnect_open);
+                        .is_some_and(|g| g.overlay_state.confirm_disconnect_open)
+                        || term_active;
                     self.prefer_native_system_cursor =
                         win32_viewport::viewer_uses_custom_cursor_style();
                     if let Some(gpu) = &mut self.gpu {
@@ -4973,11 +5493,18 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     }
                     win_ll_hook::on_focus_changed_with_modal(true, modal_open);
                 }
+                if term_active {
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.render_current();
+                    }
+                }
                 if let Some(tx) = &self.action_tx {
                     let _ = tx.send(ViewportAction::WindowFocused);
                 }
                 let _ = self.sync_minimized_state(event_loop, None);
-                self.sync_cursor_inside_video(event_loop);
+                if !term_active {
+                    self.sync_cursor_inside_video(event_loop);
+                }
             }
             WindowEvent::Occluded(occluded) => {
                 let _ =
@@ -5010,6 +5537,11 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
                 if let Some(planes) = newest {
                     self.present_decoded_frame(event_loop, planes);
+                    if let Some(gpu) = &mut self.gpu {
+                        if gpu.active_terminal_id.is_some() {
+                            gpu.render_current();
+                        }
+                    }
                 } else if let Some(gpu) = &mut self.gpu {
                     gpu.render_current();
                 }
@@ -5046,6 +5578,11 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
                 if let Some(planes) = newest {
                     self.present_decoded_frame(event_loop, planes);
+                    if let Some(gpu) = &mut self.gpu {
+                        if gpu.active_terminal_id.is_some() {
+                            gpu.render_current();
+                        }
+                    }
                 } else if let Some(gpu) = &mut self.gpu {
                     gpu.render_current();
                 }
@@ -5197,6 +5734,35 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     .gpu
                     .as_ref()
                     .is_some_and(|g| g.overlay_state.point_over_ui(position.x, position.y));
+                if self
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|g| g.active_terminal_id.is_some())
+                {
+                    self.cursor_over_ui = over_ui;
+                    if over_ui {
+                        self.show_local_default_cursor();
+                    } else {
+                        let mods = self.modifiers;
+                        let term_res = if let Some(gpu) = &mut self.gpu {
+                            let top_px = gpu.top_bar_px();
+                            let cy = position.y - f64::from(top_px);
+                            if cy >= 0.0 {
+                                gpu.active_terminal_mut()
+                                    .map(|t| t.handle_cursor_moved(position.x, cy, mods))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((out, icon)) = term_res {
+                            self.apply_native_cursor_icon(icon);
+                            self.apply_terminal_ui_outcome(event_loop, out);
+                        }
+                    }
+                    return;
+                }
                 // Transmit mouse coordinates immediately at 0.00 ms BEFORE any GPU render or UI work.
                 if let Some(((nx, ny), inside)) =
                     self.gpu.as_ref().map(|g| g.map_window_pos_to_norm(position))
@@ -5343,6 +5909,38 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     {
                         return;
                     }
+                    if self
+                        .gpu
+                        .as_ref()
+                        .is_some_and(|g| g.active_terminal_id.is_some())
+                    {
+                        if let Some(pos) = self.last_cursor_pos {
+                            let mods = self.modifiers;
+                            let out = if let Some(gpu) = &mut self.gpu {
+                                let top_px = gpu.top_bar_px();
+                                let cy = pos.y - f64::from(top_px);
+                                if cy >= 0.0 || state == ElementState::Released {
+                                    gpu.active_terminal_mut().map(|t| {
+                                        t.handle_mouse_input(
+                                            state,
+                                            button,
+                                            pos.x,
+                                            cy.max(0.0),
+                                            mods,
+                                        )
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(outcome) = out {
+                                self.apply_terminal_ui_outcome(event_loop, outcome);
+                            }
+                        }
+                        return;
+                    }
                     let bit = button_bit(kind);
                     if pressed {
                         if !self.cursor_in_video {
@@ -5379,6 +5977,43 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
                 if !self.relative_mouse {
                     if let (Some(pos), Some(gpu)) = (self.last_cursor_pos, &mut self.gpu) {
+                        if gpu.overlay_state.open_popover
+                            == Some(overlay::OverlayPopover::TerminalFont)
+                        {
+                            let (fx, fy, fw, fh) = gpu.overlay_state.terminal_font_popover_rect;
+                            if fw > 0
+                                && fh > 0
+                                && pos.x >= f64::from(fx)
+                                && pos.x < f64::from(fx + fw)
+                                && pos.y >= f64::from(fy)
+                                && pos.y < f64::from(fy + fh)
+                            {
+                                let scroll_lines: f64 = match delta {
+                                    MouseScrollDelta::LineDelta(_, ly) => f64::from(ly) * 2.0,
+                                    MouseScrollDelta::PixelDelta(px) => px.y / 22.0,
+                                };
+                                let step = scroll_lines.round() as i32;
+                                if step != 0 {
+                                    let total =
+                                        1usize + gpu.overlay_state.terminal_mono_fonts.len();
+                                    let vis = gpu.overlay_state.terminal_font_visible_rows.max(1);
+                                    let max_off = total.saturating_sub(vis);
+                                    let cur = gpu.overlay_state.terminal_font_scroll;
+                                    let next = if step > 0 {
+                                        cur.saturating_sub(step as usize)
+                                    } else {
+                                        cur.saturating_add(step.unsigned_abs() as usize)
+                                            .min(max_off)
+                                    };
+                                    if next != cur {
+                                        gpu.overlay_state.terminal_font_scroll = next;
+                                        gpu.overlay_state.dirty = true;
+                                        gpu.render_current();
+                                    }
+                                }
+                                return;
+                            }
+                        }
                         if gpu.overlay_state.show_files {
                             let (dx, dy, dw, dh) = gpu.overlay_state.file_drawer_rect;
                             if dw > 0
@@ -5423,6 +6058,22 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 {
                     return;
                 }
+                if self
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|g| g.active_terminal_id.is_some())
+                {
+                    let mods = self.modifiers;
+                    let out = self
+                        .gpu
+                        .as_mut()
+                        .and_then(|g| g.active_terminal_mut())
+                        .map(|t| t.handle_mouse_wheel(delta, mods));
+                    if let Some(outcome) = out {
+                        self.apply_terminal_ui_outcome(event_loop, outcome);
+                    }
+                    return;
+                }
                 if !self.cursor_in_video {
                     self.sync_cursor_inside_video(event_loop);
                 }
@@ -5444,6 +6095,16 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     let _ = self
                         .input_tx
                         .send(InputEvent::MouseWheel { delta_x: dx, delta_y: dy });
+                }
+            }
+            WindowEvent::Ime(ime) => {
+                let out = self
+                    .gpu
+                    .as_mut()
+                    .and_then(|g| g.active_terminal_mut())
+                    .map(|t| t.handle_ime(ime));
+                if let Some(outcome) = out {
+                    self.apply_terminal_ui_outcome(event_loop, outcome);
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -5468,6 +6129,43 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             }
                             _ => {}
                         }
+                    }
+                    return;
+                }
+                if self
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|g| g.active_terminal_id.is_some())
+                {
+                    // Allow seamless `Ctrl+Alt+]` multi-device cycling and `Ctrl+Alt+F` fullscreen
+                    // toggle even while focused inside an embedded terminal; route every other key
+                    // and terminal shortcut directly to the embedded VT100 terminal.
+                    if !event.repeat
+                        && event.state == ElementState::Pressed
+                        && self.modifiers.control_key()
+                        && self.modifiers.alt_key()
+                    {
+                        if let PhysicalKey::Code(
+                            code @ (KeyCode::BracketRight | KeyCode::KeyF),
+                        ) = event.physical_key
+                        {
+                            if self.dispatch_local_hotkey(
+                                event_loop,
+                                code,
+                                self.modifiers.shift_key(),
+                            ) {
+                                return;
+                            }
+                        }
+                    }
+                    let mods = self.modifiers;
+                    let out = self
+                        .gpu
+                        .as_mut()
+                        .and_then(|g| g.active_terminal_mut())
+                        .map(|t| t.handle_keyboard(&event, mods));
+                    if let Some(outcome) = out {
+                        self.apply_terminal_ui_outcome(event_loop, outcome);
                     }
                     return;
                 }
@@ -5760,8 +6458,6 @@ pub fn run_viewport_blocking(
         wheel_accum_x: 0.0,
         wheel_accum_y: 0.0,
         fast_move: sinks.fast_move,
-        terminal_windows: HashMap::new(),
-        terminal_id_to_win: HashMap::new(),
     };
     tracing::info!(
         "Viewer cursor config: prefer_native_system_cursor={}, force_cursor_visible={}",

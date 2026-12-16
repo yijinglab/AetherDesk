@@ -1229,7 +1229,7 @@ impl MultiSessionHub {
         });
     }
 
-    fn route_session_event(&self, session_id: u64, event: ViewportEvent) {
+    fn route_session_event(&self, session_id: u64, mut event: ViewportEvent) {
         if matches!(event, ViewportEvent::CloseSession) {
             // Individual session teardown is coordinated by `on_session_finished` so closing one
             // device never closes the shared window while other devices remain connected.
@@ -1241,6 +1241,10 @@ impl MultiSessionHub {
             }
             return;
         }
+        if let ViewportEvent::OpenTerminalWindow(ref mut spec) = event {
+            // Stamp the exact owning Host session ID so terminals stay strictly isolated per Host.
+            spec.session_id = session_id;
+        }
         if matches!(
             event,
             ViewportEvent::OpenTerminalWindow(_)
@@ -1248,8 +1252,9 @@ impl MultiSessionHub {
                 | ViewportEvent::TerminalShellSwitched { .. }
                 | ViewportEvent::TerminalExited { .. }
                 | ViewportEvent::TerminalError { .. }
+                | ViewportEvent::CloseSessionTerminals { .. }
         ) {
-            // Independent terminal windows remain live even while another device tab is active!
+            // Embedded terminal buffers stay live in the background when switching between Hosts.
             let _ = self.proxy.send_event(event);
             return;
         }
@@ -1354,6 +1359,7 @@ impl MultiSessionHub {
                             self.clipboard_sync_enabled.load(Ordering::Acquire);
                     }
                     activate_ev = Some(ViewportEvent::ActivateSession {
+                        session_id: target_id,
                         peer_label: next.display_label.clone(),
                         title_prefix: next.title_prefix.clone(),
                         desktop_size: next.cache.desktop_size,
@@ -1552,6 +1558,10 @@ impl MultiSessionHub {
                 target: removed_target,
             });
         }
+
+        let _ = self
+            .proxy
+            .send_event(ViewportEvent::CloseSessionTerminals { session_id });
 
         if is_empty {
             *self.active_input_tx.write() = None;
@@ -2502,6 +2512,7 @@ fn spawn_remote_terminal_session(
 
         let _ = proxy.send_event(ViewportEvent::OpenTerminalWindow(TerminalLaunchSpec {
             terminal_id,
+            session_id: 0,
             peer_label: peer_label.clone(),
             active_shell: info.active_shell,
             available_shells: info.available_shells,

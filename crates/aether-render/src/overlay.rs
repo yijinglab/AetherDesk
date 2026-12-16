@@ -87,9 +87,25 @@ pub struct SessionTabInfo {
     pub is_active: bool,
 }
 
+/// Summary of one embedded remote terminal tab belonging strictly to the currently active Host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalTabInfo {
+    pub terminal_id: u64,
+    /// Display title for this Host's tab (e.g. `"终端 1"`, `"终端 2"`).
+    pub title: String,
+    /// Active shell display label (e.g. `"PowerShell 7"`, `"zsh"`).
+    pub active_shell: String,
+    /// Secondary line showing shell + OSC title/cwd or exit status.
+    pub subtitle: String,
+    pub exited: bool,
+    pub is_active: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayPopover {
     SessionSwitcher,
+    TerminalSwitcher,
+    TerminalFont,
     StatusDetails,
     Control,
 }
@@ -153,6 +169,16 @@ pub enum OverlayClick {
     ToggleVdd,
     RemoveVdd,
     OpenRemoteTerminal,
+    SwitchTerminal(u64),
+    CloseTerminal(u64),
+    ReturnToDesktop,
+    SetTerminalFontFamily(String),
+    SetTerminalCjkFont(String),
+    TerminalFontSizeDelta(i8),
+    SetTerminalLineHeight(u16),
+    ImportTerminalFontFile,
+    TerminalFontScrollPage(i32),
+    ResetTerminalFont,
     SetVddRes(u32, u32),
     SetVddDpi(u16),
     /// `0` = OfficeSharp, `1` = FluidMotion (weak-net bitrate-only), `2` = YUV 4:4:4 lossless chroma
@@ -185,6 +211,21 @@ pub struct OverlayState {
     pub peer_label: String,
     pub sessions: Vec<SessionTabInfo>,
     pub peer_pill_x: u32,
+    /// Embedded remote terminal tabs scoped strictly to the currently active Host session.
+    pub terminals: Vec<TerminalTabInfo>,
+    /// `Some(tid)` while the viewport canvas is showing embedded terminal `tid`; `None` on desktop.
+    pub active_terminal_id: Option<u64>,
+    pub terminal_btn_x: u32,
+    pub terminal_font_family: String,
+    pub terminal_custom_font_label: Option<String>,
+    pub terminal_cjk_fallback: String,
+    pub terminal_font_size: u16,
+    pub terminal_line_height_pct: u16,
+    pub terminal_mono_fonts: Vec<String>,
+    pub terminal_cjk_fonts: Vec<String>,
+    pub terminal_font_scroll: usize,
+    pub terminal_font_visible_rows: usize,
+    pub terminal_font_popover_rect: (u32, u32, u32, u32),
     pub open_popover: Option<OverlayPopover>,
     pub show_files: bool,
     pub hud_pill_text: String,
@@ -249,6 +290,19 @@ impl Default for OverlayState {
             peer_label: "远程桌面".into(),
             sessions: Vec::new(),
             peer_pill_x: 0,
+            terminals: Vec::new(),
+            active_terminal_id: None,
+            terminal_btn_x: 0,
+            terminal_font_family: "Auto".into(),
+            terminal_custom_font_label: None,
+            terminal_cjk_fallback: "Auto".into(),
+            terminal_font_size: 15,
+            terminal_line_height_pct: 115,
+            terminal_mono_fonts: Vec::new(),
+            terminal_cjk_fonts: Vec::new(),
+            terminal_font_scroll: 0,
+            terminal_font_visible_rows: 7,
+            terminal_font_popover_rect: (0, 0, 0, 0),
             open_popover: None,
             show_files: false,
             hud_pill_text: "连接中".into(),
@@ -2334,8 +2388,9 @@ fn rasterize_scene(
         let mut mon_tabs: Vec<(u8, String, bool, bool, u32, u32, u32, u32)> = Vec::new();
         let mut tabs_total_w = 0u32;
         for idx in 0..total_mons {
-            let is_cur = state.active_monitor == idx;
-            let is_vdd_tab = (state.active_is_vdd && is_cur)
+            let is_active_mon = state.active_monitor == idx;
+            let is_cur = state.active_terminal_id.is_none() && is_active_mon;
+            let is_vdd_tab = (state.active_is_vdd && is_active_mon)
                 || (state.vdd_enabled && state.known_vdd_monitor == Some(idx));
             let lbl = if is_vdd_tab {
                 let tag = if state.vdd_dims.0 >= 3800 {
@@ -2586,12 +2641,34 @@ fn rasterize_scene(
             }
         }
 
-        // Independent Remote Terminal quick-launch button right next to `+ 虚拟屏` / Virtual Display tab
+        // Embedded Remote Terminal tab / switcher right next to `+ 虚拟屏` / Virtual Display tab
         {
-            let term_lbl = "远程终端";
-            let (tw, th) = measure_text(te, term_lbl, f_sm, TextWeight::Medium, false);
+            let term_count = state.terminals.len();
+            let in_term = state.active_terminal_id.is_some();
+            let term_sw_open = state.open_popover == Some(OverlayPopover::TerminalSwitcher);
+            let active_tab = state
+                .active_terminal_id
+                .and_then(|tid| state.terminals.iter().find(|t| t.terminal_id == tid));
+            let term_lbl = if term_count == 0 {
+                "远程终端".to_string()
+            } else if let Some(tab) = active_tab {
+                if term_count > 1 {
+                    format!("{} ({})", tab.title, term_count)
+                } else {
+                    tab.title.clone()
+                }
+            } else {
+                format!("远程终端 ({})", term_count)
+            };
+            let lbl_wt = if in_term {
+                TextWeight::Semibold
+            } else {
+                TextWeight::Medium
+            };
+            let (tw, th) = measure_text(te, &term_lbl, f_sm, lbl_wt, false);
             let icon_w = sc(14, s);
-            let full_w = sc(8, s) + icon_w + sc(5, s) + tw + sc(9, s);
+            let drop_w = if term_count > 0 { sc(18, s) } else { 0 };
+            let full_w = sc(8, s) + icon_w + sc(5, s) + tw + if term_count > 0 { sc(4, s) + drop_w } else { sc(9, s) };
             let compact_w = icon_btn_w;
             let (draw_full, term_w) = if lx + full_w <= left_limit {
                 (true, full_w)
@@ -2601,41 +2678,22 @@ fn rasterize_scene(
                 (false, 0)
             };
             if term_w > 0 {
+                state.terminal_btn_x = lx;
                 let term_hov = rect_hovered(hover, lx, btn_y, term_w, btn_h);
-                if term_hov {
+                if in_term || term_hov || term_sw_open {
                     draw_micro_shadow(buf, w, h, lx, btn_y, term_w, btn_h, btn_rad, s);
                 }
-                blend_rounded_rect(
-                    buf,
-                    w,
-                    h,
-                    lx,
-                    btn_y,
-                    term_w,
-                    btn_h,
-                    btn_rad,
-                    if term_hov {
-                        ACCENT_INDIGO_SOFT
-                    } else {
-                        [255, 255, 255, 235]
-                    },
-                );
-                stroke_rounded_rect(
-                    buf,
-                    w,
-                    h,
-                    lx,
-                    btn_y,
-                    term_w,
-                    btn_h,
-                    btn_rad,
-                    if term_hov {
-                        ACCENT_INDIGO_BORDER
-                    } else {
-                        HAIRLINE_BORDER
-                    },
-                );
-                let fg = if term_hov { ACCENT_INDIGO } else { TEXT_SECONDARY };
+                let (bg, bd, fg) = if in_term {
+                    (ACCENT_INDIGO, ACCENT_INDIGO_HOVER, [255, 255, 255, 255])
+                } else if term_hov || term_sw_open {
+                    (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER, ACCENT_INDIGO)
+                } else if term_count > 0 {
+                    ([238, 242, 255, 210], ACCENT_INDIGO_BORDER, ACCENT_INDIGO)
+                } else {
+                    ([255, 255, 255, 235], HAIRLINE_BORDER, TEXT_SECONDARY)
+                };
+                blend_rounded_rect(buf, w, h, lx, btn_y, term_w, btn_h, btn_rad, bg);
+                stroke_rounded_rect(buf, w, h, lx, btn_y, term_w, btn_h, btn_rad, bd);
                 if draw_full {
                     draw_icon_terminal(
                         buf,
@@ -2654,12 +2712,39 @@ fn rasterize_scene(
                         lx + sc(8, s) + icon_w + sc(5, s),
                         btn_y + (btn_h.saturating_sub(th)) / 2,
                         tw + sc(2, s),
-                        term_lbl,
+                        &term_lbl,
                         f_sm,
-                        TextWeight::Medium,
+                        lbl_wt,
                         false,
                         fg,
                     );
+                    if drop_w > 0 {
+                        let chev_x = lx + term_w - drop_w;
+                        let chev_hov = rect_hovered(hover, chev_x, btn_y, drop_w, btn_h);
+                        if chev_hov && in_term {
+                            blend_rounded_rect(
+                                buf,
+                                w,
+                                h,
+                                chev_x,
+                                btn_y + sc(3, s),
+                                drop_w.saturating_sub(sc(3, s)),
+                                btn_h.saturating_sub(sc(6, s)),
+                                sc(5, s),
+                                [255, 255, 255, 36],
+                            );
+                        }
+                        draw_icon_chevron_down(
+                            buf,
+                            w,
+                            h,
+                            chev_x as f32 + drop_w as f32 * 0.45,
+                            btn_y as f32 + btn_h as f32 * 0.5,
+                            s,
+                            term_sw_open,
+                            fg,
+                        );
+                    }
                 } else {
                     draw_icon_terminal(
                         buf,
@@ -2671,13 +2756,50 @@ fn rasterize_scene(
                         fg,
                     );
                 }
-                state.hits.push(HitTarget {
-                    x: lx,
-                    y: btn_y,
-                    w: term_w,
-                    h: btn_h,
-                    action: OverlayClick::OpenRemoteTerminal,
-                });
+                if term_count == 0 {
+                    state.hits.push(HitTarget {
+                        x: lx,
+                        y: btn_y,
+                        w: term_w,
+                        h: btn_h,
+                        action: OverlayClick::OpenRemoteTerminal,
+                    });
+                } else {
+                    let target_tid = state
+                        .active_terminal_id
+                        .or_else(|| state.terminals.last().map(|t| t.terminal_id))
+                        .unwrap_or(0);
+                    let main_action = if in_term {
+                        OverlayClick::TogglePopover(OverlayPopover::TerminalSwitcher)
+                    } else {
+                        OverlayClick::SwitchTerminal(target_tid)
+                    };
+                    if draw_full && drop_w > 0 {
+                        let main_w = term_w.saturating_sub(drop_w);
+                        state.hits.push(HitTarget {
+                            x: lx,
+                            y: btn_y,
+                            w: main_w,
+                            h: btn_h,
+                            action: main_action,
+                        });
+                        state.hits.push(HitTarget {
+                            x: lx + main_w,
+                            y: btn_y,
+                            w: drop_w,
+                            h: btn_h,
+                            action: OverlayClick::TogglePopover(OverlayPopover::TerminalSwitcher),
+                        });
+                    } else {
+                        state.hits.push(HitTarget {
+                            x: lx,
+                            y: btn_y,
+                            w: term_w,
+                            h: btn_h,
+                            action: main_action,
+                        });
+                    }
+                }
             }
         }
 
@@ -2695,7 +2817,10 @@ fn rasterize_scene(
                 .active_note
                 .as_deref()
                 .is_some_and(|n| n.starts_with("告警:")),
-            Some(OverlayPopover::StatusDetails) | Some(OverlayPopover::SessionSwitcher) => false,
+            Some(OverlayPopover::StatusDetails)
+            | Some(OverlayPopover::SessionSwitcher)
+            | Some(OverlayPopover::TerminalSwitcher)
+            | Some(OverlayPopover::TerminalFont) => false,
         };
     if show_toast {
         if let Some(ref note) = state.status_details.active_note {
@@ -2768,10 +2893,21 @@ fn rasterize_scene(
     // ========================================================================
     // 3. Interactive Frosted-Glass Popovers (Session Switcher / Status / Control)
     // ========================================================================
+    state.terminal_font_popover_rect = (0, 0, 0, 0);
     if let Some(pop) = state.open_popover {
         match pop {
             OverlayPopover::SessionSwitcher => {
                 draw_session_switcher_popover(
+                    buf, te, w, h, s, pop_y, f_kbd, f_sm, f_md, f_lg, hover, state,
+                );
+            }
+            OverlayPopover::TerminalSwitcher => {
+                draw_terminal_switcher_popover(
+                    buf, te, w, h, s, pop_y, f_kbd, f_sm, f_md, f_lg, hover, state,
+                );
+            }
+            OverlayPopover::TerminalFont => {
+                draw_terminal_font_popover(
                     buf, te, w, h, s, pop_y, f_kbd, f_sm, f_md, f_lg, hover, state,
                 );
             }
@@ -3738,6 +3874,1028 @@ fn draw_session_switcher_popover(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
+fn draw_terminal_switcher_popover(
+    buf: &mut [u8],
+    te: &mut TextEngine,
+    w: u32,
+    h: u32,
+    s: f32,
+    pop_y: u32,
+    f_kbd: u16,
+    f_sm: u16,
+    f_md: u16,
+    f_lg: u16,
+    hover: Option<(u32, u32)>,
+    state: &mut OverlayState,
+) {
+    let terminals = state.terminals.clone();
+    let visible_count = terminals.len().min(8);
+    let in_term = state.active_terminal_id.is_some();
+
+    let pw = sc(336, s).min(w.saturating_sub(sc(16, s)));
+    let pad = sc(14, s);
+    let inner_w = pw.saturating_sub(pad * 2);
+    let row_h = sc(44, s);
+    let row_gap = sc(5, s);
+    let rows_total_h = if visible_count == 0 {
+        sc(32, s)
+    } else {
+        (visible_count as u32) * row_h + (visible_count.saturating_sub(1) as u32) * row_gap
+    };
+    let action_bar_h = sc(34, s);
+    let ph = (sc(56, s) + rows_total_h + sc(16, s) + action_bar_h + sc(12, s))
+        .min(h.saturating_sub(sc(16, s)).max(sc(140, s)));
+
+    let (px, py) = if state.is_fullscreen {
+        let (fx, fy, fw, _) = state.fullscreen_fab_rect;
+        let max_px = w.saturating_sub(pw + sc(8, s)).max(sc(8, s));
+        let aligned_x = if fx + fw / 2 < w / 2 {
+            fx
+        } else {
+            (fx + fw).saturating_sub(pw)
+        }
+        .clamp(sc(8, s), max_px);
+        let max_py = h.saturating_sub(ph + sc(8, s)).max(sc(8, s));
+        let aligned_y = if pop_y + ph + sc(8, s) <= h {
+            pop_y
+        } else {
+            fy.saturating_sub(ph + sc(8, s)).clamp(sc(8, s), max_py)
+        };
+        (aligned_x, aligned_y)
+    } else {
+        let anchor_x = if state.terminal_btn_x > 0 {
+            state.terminal_btn_x
+        } else {
+            sc(180, s)
+        };
+        (
+            anchor_x
+                .min(w.saturating_sub(pw + sc(8, s)))
+                .max(sc(8, s)),
+            pop_y,
+        )
+    };
+    let rad = sc(14, s);
+
+    draw_glass_card(
+        buf,
+        &mut state.glass_rects,
+        w,
+        h,
+        px,
+        py,
+        pw,
+        ph,
+        rad,
+        s,
+        GLASS_PANEL_BG,
+        HAIRLINE_BORDER,
+    );
+    state.hits.push(HitTarget {
+        x: px,
+        y: py,
+        w: pw,
+        h: ph,
+        action: OverlayClick::Swallow,
+    });
+
+    let mut cy = py + sc(12, s);
+    let title = "远程终端";
+    let (_, title_h) = measure_text(te, title, f_lg, TextWeight::Bold, false);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        px + pad,
+        cy,
+        inner_w.saturating_sub(sc(120, s)),
+        title,
+        f_lg,
+        TextWeight::Bold,
+        false,
+        TEXT_PRIMARY,
+    );
+
+    let mut hdr_rx = px + pw - pad;
+    if state.is_fullscreen {
+        let back_lbl = "← 控制";
+        let (btw, _) = measure_text(te, back_lbl, f_sm, TextWeight::Medium, false);
+        let back_w = btw + sc(16, s);
+        let back_h = sc(24, s);
+        let back_x = hdr_rx.saturating_sub(back_w);
+        draw_ghost_chip(
+            buf,
+            te,
+            &mut state.hits,
+            w,
+            h,
+            s,
+            back_x,
+            cy.saturating_sub(sc(1, s)),
+            back_w,
+            back_h,
+            back_lbl,
+            None,
+            f_sm,
+            f_sm,
+            false,
+            false,
+            hover,
+            OverlayClick::TogglePopover(OverlayPopover::Control),
+        );
+        hdr_rx = back_x.saturating_sub(sc(6, s));
+    }
+
+    let cnt_lbl = format!("{} 个终端", terminals.len());
+    let (ctw, cth) = measure_text(te, &cnt_lbl, f_sm, TextWeight::Medium, false);
+    let bw = ctw + sc(14, s);
+    let bh = cth + sc(6, s);
+    let bx = hdr_rx.saturating_sub(bw);
+    blend_rounded_rect(buf, w, h, bx, cy, bw, bh, bh / 2, ACCENT_INDIGO_SOFT);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        bx + sc(7, s),
+        cy + sc(3, s),
+        ctw + 2,
+        &cnt_lbl,
+        f_sm,
+        TextWeight::Medium,
+        false,
+        ACCENT_INDIGO,
+    );
+
+    cy += title_h.max(bh) + sc(3, s);
+    let host_scope = format!("当前主机: {}", state.peer_label);
+    let (_, sh) = measure_text(te, &host_scope, f_kbd, TextWeight::Regular, false);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        px + pad,
+        cy,
+        inner_w,
+        &host_scope,
+        f_kbd,
+        TextWeight::Regular,
+        false,
+        TEXT_MUTED,
+    );
+    cy += sh + sc(7, s);
+    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, HAIRLINE_DIVIDER);
+    cy += sc(8, s);
+
+    let close_btn_sz = sc(24, s);
+    let row_rad = sc(10, s);
+    if visible_count == 0 {
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            px + pad,
+            cy + sc(6, s),
+            inner_w,
+            "当前主机尚未开启终端会话",
+            f_sm,
+            TextWeight::Regular,
+            false,
+            TEXT_MUTED,
+        );
+        cy += sc(32, s);
+    } else {
+        for tab in terminals.iter().take(visible_count) {
+            if cy + row_h + action_bar_h + sc(14, s) > py + ph {
+                break;
+            }
+            let rx = px + pad;
+            let rw = inner_w;
+            let close_x = rx + rw - sc(7, s) - close_btn_sz;
+            let close_y = cy + (row_h.saturating_sub(close_btn_sz)) / 2;
+            let close_hov = rect_hovered(hover, close_x, close_y, close_btn_sz, close_btn_sz);
+            let row_hov = !close_hov && rect_hovered(hover, rx, cy, rw, row_h);
+
+            let (r_bg, r_bd) = if tab.is_active {
+                (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER)
+            } else if row_hov {
+                ([255, 255, 255, 245], ACCENT_INDIGO_BORDER)
+            } else {
+                ([248, 250, 252, 210], HAIRLINE_SUBTLE)
+            };
+            if tab.is_active || row_hov {
+                draw_micro_shadow(buf, w, h, rx, cy, rw, row_h, row_rad, s);
+            }
+            blend_rounded_rect(buf, w, h, rx, cy, rw, row_h, row_rad, r_bg);
+            stroke_rounded_rect(buf, w, h, rx, cy, rw, row_h, row_rad, r_bd);
+
+            let dot_cx = (rx + sc(12, s)) as f32 + 2.5 * s;
+            let dot_cy = cy as f32 + row_h as f32 * 0.5;
+            let dot_col = if tab.exited {
+                [245, 158, 11, 255]
+            } else {
+                [16, 185, 129, 255]
+            };
+            if tab.is_active {
+                fill_circle_f(buf, w, h, dot_cx, dot_cy, 5.2 * s, [79, 70, 229, 44]);
+            }
+            fill_circle_f(buf, w, h, dot_cx, dot_cy, 3.0 * s, dot_col);
+
+            let text_x = rx + sc(26, s);
+            let right_reserved = close_btn_sz + sc(14, s);
+            let active_tag_w = if tab.is_active { sc(38, s) } else { 0 };
+            let text_max_w = rw.saturating_sub(sc(26, s) + right_reserved + active_tag_w);
+
+            let (_, name_h) = measure_text(te, &tab.title, f_md, TextWeight::Semibold, false);
+            draw_label(
+                buf,
+                te,
+                w,
+                h,
+                text_x,
+                cy + sc(5, s),
+                text_max_w,
+                &tab.title,
+                f_md,
+                TextWeight::Semibold,
+                false,
+                if tab.is_active { ACCENT_INDIGO } else { TEXT_PRIMARY },
+            );
+            draw_label(
+                buf,
+                te,
+                w,
+                h,
+                text_x,
+                cy + sc(7, s) + name_h,
+                rw.saturating_sub(sc(26, s) + right_reserved),
+                &tab.subtitle,
+                f_kbd,
+                TextWeight::Regular,
+                false,
+                if tab.exited { [180, 83, 9, 255] } else { TEXT_MUTED },
+            );
+
+            if tab.is_active {
+                let cur_lbl = "当前";
+                let (cw, ch) = measure_text(te, cur_lbl, f_kbd, TextWeight::Semibold, false);
+                let pill_w = cw + sc(10, s);
+                let pill_h = ch + sc(4, s);
+                let pill_x = rx + rw - right_reserved - pill_w + sc(2, s);
+                let pill_y = cy + sc(6, s);
+                blend_rounded_rect(buf, w, h, pill_x, pill_y, pill_w, pill_h, pill_h / 2, ACCENT_INDIGO);
+                draw_label(
+                    buf,
+                    te,
+                    w,
+                    h,
+                    pill_x + sc(5, s),
+                    pill_y + sc(2, s),
+                    cw + 2,
+                    cur_lbl,
+                    f_kbd,
+                    TextWeight::Semibold,
+                    false,
+                    [255, 255, 255, 255],
+                );
+            }
+
+            let select_w = rw.saturating_sub(close_btn_sz + sc(10, s));
+            state.hits.push(HitTarget {
+                x: rx,
+                y: cy,
+                w: select_w,
+                h: row_h,
+                action: OverlayClick::SwitchTerminal(tab.terminal_id),
+            });
+
+            if close_hov {
+                blend_rounded_rect(
+                    buf,
+                    w,
+                    h,
+                    close_x,
+                    close_y,
+                    close_btn_sz,
+                    close_btn_sz,
+                    sc(6, s),
+                    [254, 226, 226, 250],
+                );
+            }
+            draw_icon_close_x(
+                buf,
+                w,
+                h,
+                close_x as f32 + close_btn_sz as f32 * 0.5,
+                close_y as f32 + close_btn_sz as f32 * 0.5,
+                s,
+                if close_hov { [220, 38, 38, 255] } else { TEXT_MUTED },
+            );
+            state.hits.push(HitTarget {
+                x: close_x,
+                y: close_y,
+                w: close_btn_sz,
+                h: close_btn_sz,
+                action: OverlayClick::CloseTerminal(tab.terminal_id),
+            });
+
+            cy += row_h + row_gap;
+        }
+    }
+
+    // Bottom actions: `+ 新建终端` (primary Indigo) + optional `返回远程桌面`
+    let footer_y = py + ph - pad - action_bar_h;
+    let btn_gap = sc(8, s);
+    let btn_rad = sc(9, s);
+    if in_term {
+        let half_w = inner_w.saturating_sub(btn_gap) / 2;
+        let new_x = px + pad;
+        let new_hov = rect_hovered(hover, new_x, footer_y, half_w, action_bar_h);
+        blend_rounded_rect(
+            buf,
+            w,
+            h,
+            new_x,
+            footer_y,
+            half_w,
+            action_bar_h,
+            btn_rad,
+            if new_hov { ACCENT_INDIGO_HOVER } else { ACCENT_INDIGO },
+        );
+        let new_lbl = "+ 新建终端";
+        let (nw, nh) = measure_text(te, new_lbl, f_sm, TextWeight::Semibold, false);
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            new_x + half_w.saturating_sub(nw) / 2,
+            footer_y + action_bar_h.saturating_sub(nh) / 2,
+            nw + 2,
+            new_lbl,
+            f_sm,
+            TextWeight::Semibold,
+            false,
+            [255, 255, 255, 255],
+        );
+        state.hits.push(HitTarget {
+            x: new_x,
+            y: footer_y,
+            w: half_w,
+            h: action_bar_h,
+            action: OverlayClick::OpenRemoteTerminal,
+        });
+
+        let back_x = new_x + half_w + btn_gap;
+        let back_w = inner_w.saturating_sub(half_w + btn_gap);
+        draw_ghost_chip(
+            buf,
+            te,
+            &mut state.hits,
+            w,
+            h,
+            s,
+            back_x,
+            footer_y,
+            back_w,
+            action_bar_h,
+            "返回远程桌面",
+            None,
+            f_sm,
+            f_kbd,
+            false,
+            false,
+            hover,
+            OverlayClick::ReturnToDesktop,
+        );
+    } else {
+        let new_x = px + pad;
+        let new_hov = rect_hovered(hover, new_x, footer_y, inner_w, action_bar_h);
+        blend_rounded_rect(
+            buf,
+            w,
+            h,
+            new_x,
+            footer_y,
+            inner_w,
+            action_bar_h,
+            btn_rad,
+            if new_hov { ACCENT_INDIGO_HOVER } else { ACCENT_INDIGO },
+        );
+        let new_lbl = "+ 新建终端";
+        let (nw, nh) = measure_text(te, new_lbl, f_sm, TextWeight::Semibold, false);
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            new_x + inner_w.saturating_sub(nw) / 2,
+            footer_y + action_bar_h.saturating_sub(nh) / 2,
+            nw + 2,
+            new_lbl,
+            f_sm,
+            TextWeight::Semibold,
+            false,
+            [255, 255, 255, 255],
+        );
+        state.hits.push(HitTarget {
+            x: new_x,
+            y: footer_y,
+            w: inner_w,
+            h: action_bar_h,
+            action: OverlayClick::OpenRemoteTerminal,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_terminal_font_popover(
+    buf: &mut [u8],
+    te: &mut TextEngine,
+    w: u32,
+    h: u32,
+    s: f32,
+    pop_y: u32,
+    f_kbd: u16,
+    f_sm: u16,
+    f_md: u16,
+    f_lg: u16,
+    hover: Option<(u32, u32)>,
+    state: &mut OverlayState,
+) {
+    let pw = sc(358, s).min(w.saturating_sub(sc(16, s)));
+    let pad = sc(14, s);
+    let inner_w = pw.saturating_sub(pad * 2);
+
+    let has_custom = state.terminal_custom_font_label.is_some();
+    let custom_h = if has_custom { sc(34, s) } else { 0 };
+    let row_h = sc(30, s);
+    let row_gap = sc(3, s);
+    let total_items = 1usize + state.terminal_mono_fonts.len(); // "Auto" + installed mono fonts
+    let max_avail_h = h.saturating_sub(pop_y + sc(48, s)).max(sc(300, s));
+    let fixed_chrome = sc(236, s) + custom_h;
+    let list_budget = max_avail_h.saturating_sub(fixed_chrome);
+    let vis_rows = ((list_budget / (row_h + row_gap)).clamp(3, 7)) as usize;
+    state.terminal_font_visible_rows = vis_rows;
+    let max_off = total_items.saturating_sub(vis_rows);
+    if state.terminal_font_scroll > max_off {
+        state.terminal_font_scroll = max_off;
+    }
+    let shown_rows = total_items.min(vis_rows);
+    let list_h = (shown_rows as u32) * row_h + (shown_rows.saturating_sub(1) as u32) * row_gap;
+    let ph = (fixed_chrome + list_h).min(h.saturating_sub(sc(16, s)).max(sc(260, s)));
+
+    let px = w.saturating_sub(pw + sc(12, s)).max(sc(8, s));
+    let py = (pop_y + sc(34, s))
+        .min(h.saturating_sub(ph + sc(8, s)).max(sc(8, s)));
+    let rad = sc(14, s);
+
+    state.terminal_font_popover_rect = (px, py, pw, ph);
+    draw_glass_card(
+        buf,
+        &mut state.glass_rects,
+        w,
+        h,
+        px,
+        py,
+        pw,
+        ph,
+        rad,
+        s,
+        GLASS_PANEL_BG,
+        HAIRLINE_BORDER,
+    );
+    state.hits.push(HitTarget {
+        x: px,
+        y: py,
+        w: pw,
+        h: ph,
+        action: OverlayClick::Swallow,
+    });
+
+    // 1. Header: `终端字体` + `恢复默认`
+    let mut cy = py + sc(12, s);
+    let title = "终端字体";
+    let (_, title_h) = measure_text(te, title, f_lg, TextWeight::Bold, false);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        px + pad,
+        cy,
+        inner_w.saturating_sub(sc(90, s)),
+        title,
+        f_lg,
+        TextWeight::Bold,
+        false,
+        TEXT_PRIMARY,
+    );
+    let reset_lbl = "恢复默认";
+    let (rw_txt, _) = measure_text(te, reset_lbl, f_sm, TextWeight::Medium, false);
+    let reset_w = rw_txt + sc(16, s);
+    let reset_h = sc(24, s);
+    let reset_x = px + pw - pad - reset_w;
+    draw_ghost_chip(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        reset_x,
+        cy.saturating_sub(sc(1, s)),
+        reset_w,
+        reset_h,
+        reset_lbl,
+        None,
+        f_sm,
+        f_kbd,
+        false,
+        false,
+        hover,
+        OverlayClick::ResetTerminalFont,
+    );
+
+    cy += title_h.max(reset_h) + sc(8, s);
+    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, HAIRLINE_DIVIDER);
+    cy += sc(9, s);
+
+    // 2. Font size (`-` 15px `+`) + Line-height segmented control (`紧凑 / 标准 / 舒展`)
+    let ctrl_h = sc(28, s);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        px + pad,
+        cy + sc(5, s),
+        sc(48, s),
+        "字号",
+        f_sm,
+        TextWeight::Medium,
+        false,
+        TEXT_SECONDARY,
+    );
+    let step_btn_w = sc(30, s);
+    let val_w = sc(54, s);
+    let sz_group_w = step_btn_w * 2 + val_w + sc(8, s);
+    let sz_x = px + pw - pad - sz_group_w;
+    draw_ghost_chip(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        sz_x,
+        cy,
+        step_btn_w,
+        ctrl_h,
+        "-",
+        None,
+        f_md,
+        f_kbd,
+        false,
+        false,
+        hover,
+        OverlayClick::TerminalFontSizeDelta(-1),
+    );
+    let sz_txt = format!("{} px", state.terminal_font_size);
+    let (stw, sth) = measure_text(te, &sz_txt, f_sm, TextWeight::Semibold, true);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        sz_x + step_btn_w + sc(4, s) + val_w.saturating_sub(stw) / 2,
+        cy + ctrl_h.saturating_sub(sth) / 2,
+        val_w,
+        &sz_txt,
+        f_sm,
+        TextWeight::Semibold,
+        true,
+        TEXT_PRIMARY,
+    );
+    draw_ghost_chip(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        sz_x + step_btn_w + val_w + sc(8, s),
+        cy,
+        step_btn_w,
+        ctrl_h,
+        "+",
+        None,
+        f_md,
+        f_kbd,
+        false,
+        false,
+        hover,
+        OverlayClick::TerminalFontSizeDelta(1),
+    );
+    cy += ctrl_h + sc(7, s);
+
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        px + pad,
+        cy + sc(5, s),
+        sc(48, s),
+        "行距",
+        f_sm,
+        TextWeight::Medium,
+        false,
+        TEXT_SECONDARY,
+    );
+    let lh_gap = sc(5, s);
+    let lh_total_w = sc(180, s);
+    let lh_x = px + pw - pad - lh_total_w;
+    let lh_w = lh_total_w.saturating_sub(lh_gap * 2) / 3;
+    for (idx, (lbl, pct)) in [("紧凑", 105u16), ("标准", 115u16), ("舒展", 130u16)]
+        .into_iter()
+        .enumerate()
+    {
+        let bx = lh_x + (lh_w + lh_gap) * idx as u32;
+        draw_ghost_chip(
+            buf,
+            te,
+            &mut state.hits,
+            w,
+            h,
+            s,
+            bx,
+            cy,
+            lh_w,
+            ctrl_h,
+            lbl,
+            None,
+            f_sm,
+            f_kbd,
+            state.terminal_line_height_pct == pct,
+            false,
+            hover,
+            OverlayClick::SetTerminalLineHeight(pct),
+        );
+    }
+    cy += ctrl_h + sc(10, s);
+
+    // 3. Monospace font header (`等宽字体` + count + `导入文件...` + scroll arrows)
+    let hdr_h = sc(24, s);
+    let sec_lbl = "等宽字体";
+    let (slw, slh) = measure_text(te, sec_lbl, f_sm, TextWeight::Semibold, false);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        px + pad,
+        cy + hdr_h.saturating_sub(slh) / 2,
+        slw + 4,
+        sec_lbl,
+        f_sm,
+        TextWeight::Semibold,
+        false,
+        TEXT_PRIMARY,
+    );
+    let cnt_lbl = format!("{} 个", state.terminal_mono_fonts.len());
+    let (cw, ch_txt) = measure_text(te, &cnt_lbl, f_kbd, TextWeight::Medium, false);
+    let pill_x = px + pad + slw + sc(6, s);
+    let pill_w = cw + sc(10, s);
+    let pill_h = ch_txt + sc(4, s);
+    blend_rounded_rect(
+        buf,
+        w,
+        h,
+        pill_x,
+        cy + hdr_h.saturating_sub(pill_h) / 2,
+        pill_w,
+        pill_h,
+        pill_h / 2,
+        ACCENT_INDIGO_SOFT,
+    );
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        pill_x + sc(5, s),
+        cy + hdr_h.saturating_sub(ch_txt) / 2,
+        cw + 2,
+        &cnt_lbl,
+        f_kbd,
+        TextWeight::Medium,
+        false,
+        ACCENT_INDIGO,
+    );
+
+    let mut hdr_rx = px + pw - pad;
+    let imp_lbl = "导入文件...";
+    let (iw, _) = measure_text(te, imp_lbl, f_kbd, TextWeight::Medium, false);
+    let imp_w = iw + sc(14, s);
+    let imp_x = hdr_rx.saturating_sub(imp_w);
+    draw_ghost_chip(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        imp_x,
+        cy,
+        imp_w,
+        hdr_h,
+        imp_lbl,
+        None,
+        f_kbd,
+        f_kbd,
+        false,
+        false,
+        hover,
+        OverlayClick::ImportTerminalFontFile,
+    );
+    hdr_rx = imp_x.saturating_sub(sc(5, s));
+
+    if total_items > vis_rows {
+        let nav_w = sc(22, s);
+        let dn_x = hdr_rx.saturating_sub(nav_w);
+        draw_ghost_chip(
+            buf,
+            te,
+            &mut state.hits,
+            w,
+            h,
+            s,
+            dn_x,
+            cy,
+            nav_w,
+            hdr_h,
+            "▼",
+            None,
+            f_kbd,
+            f_kbd,
+            false,
+            false,
+            hover,
+            OverlayClick::TerminalFontScrollPage(1),
+        );
+        let up_x = dn_x.saturating_sub(nav_w + sc(3, s));
+        draw_ghost_chip(
+            buf,
+            te,
+            &mut state.hits,
+            w,
+            h,
+            s,
+            up_x,
+            cy,
+            nav_w,
+            hdr_h,
+            "▲",
+            None,
+            f_kbd,
+            f_kbd,
+            false,
+            false,
+            hover,
+            OverlayClick::TerminalFontScrollPage(-1),
+        );
+    }
+    cy += hdr_h + sc(6, s);
+
+    // Active custom font file banner (when user imported a local `.ttf/.otf/.ttc`)
+    if let Some(ref custom_lbl) = state.terminal_custom_font_label.clone() {
+        let ch = sc(28, s);
+        let rx = px + pad;
+        blend_rounded_rect(buf, w, h, rx, cy, inner_w, ch, sc(8, s), ACCENT_INDIGO_SOFT);
+        stroke_rounded_rect(buf, w, h, rx, cy, inner_w, ch, sc(8, s), ACCENT_INDIGO_BORDER);
+        let txt = format!("自定义: {custom_lbl}");
+        let (_, th) = measure_text(te, &txt, f_sm, TextWeight::Semibold, false);
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            rx + sc(10, s),
+            cy + ch.saturating_sub(th) / 2,
+            inner_w.saturating_sub(sc(38, s)),
+            &txt,
+            f_sm,
+            TextWeight::Semibold,
+            false,
+            ACCENT_INDIGO,
+        );
+        let cx_sz = sc(22, s);
+        let cx_x = rx + inner_w - cx_sz - sc(4, s);
+        let cx_y = cy + ch.saturating_sub(cx_sz) / 2;
+        let cx_hov = rect_hovered(hover, cx_x, cx_y, cx_sz, cx_sz);
+        if cx_hov {
+            blend_rounded_rect(buf, w, h, cx_x, cx_y, cx_sz, cx_sz, sc(5, s), [254, 226, 226, 240]);
+        }
+        draw_icon_close_x(
+            buf,
+            w,
+            h,
+            cx_x as f32 + cx_sz as f32 * 0.5,
+            cx_y as f32 + cx_sz as f32 * 0.5,
+            s,
+            if cx_hov { [220, 38, 38, 255] } else { ACCENT_INDIGO },
+        );
+        state.hits.push(HitTarget {
+            x: cx_x,
+            y: cx_y,
+            w: cx_sz,
+            h: cx_sz,
+            action: OverlayClick::SetTerminalFontFamily("Auto".into()),
+        });
+        cy += custom_h;
+    }
+
+    // 4. Scrollable Monospace Font List
+    let list_start_y = cy;
+    let has_sb = total_items > vis_rows;
+    let sb_reserve = if has_sb { sc(9, s) } else { 0 };
+    let row_w = inner_w.saturating_sub(sb_reserve);
+    let row_rad = sc(8, s);
+    let custom_active = state.terminal_custom_font_label.is_some();
+    let cur_fam = state.terminal_font_family.clone();
+    let mono_snapshot = state.terminal_mono_fonts.clone();
+    let start_idx = state.terminal_font_scroll;
+
+    for offset in 0..shown_rows {
+        let item_idx = start_idx + offset;
+        if item_idx >= total_items {
+            break;
+        }
+        let (val, label) = if item_idx == 0 {
+            ("Auto".to_string(), "自动推荐（系统最佳等宽字体）".to_string())
+        } else {
+            let fam = mono_snapshot[item_idx - 1].clone();
+            (fam.clone(), fam)
+        };
+        let is_selected = !custom_active && cur_fam.eq_ignore_ascii_case(&val);
+        let rx = px + pad;
+        let hov = rect_hovered(hover, rx, cy, row_w, row_h);
+        let (r_bg, r_bd) = if is_selected {
+            (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER)
+        } else if hov {
+            ([255, 255, 255, 242], ACCENT_INDIGO_BORDER)
+        } else {
+            ([248, 250, 252, 200], HAIRLINE_SUBTLE)
+        };
+        blend_rounded_rect(buf, w, h, rx, cy, row_w, row_h, row_rad, r_bg);
+        stroke_rounded_rect(buf, w, h, rx, cy, row_w, row_h, row_rad, r_bd);
+
+        let (_, lh) = measure_text(te, &label, f_sm, TextWeight::Medium, false);
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            rx + sc(10, s),
+            cy + row_h.saturating_sub(lh) / 2,
+            row_w.saturating_sub(sc(52, s)),
+            &label,
+            f_sm,
+            if is_selected {
+                TextWeight::Semibold
+            } else {
+                TextWeight::Medium
+            },
+            false,
+            if is_selected { ACCENT_INDIGO } else { TEXT_PRIMARY },
+        );
+        if is_selected {
+            let tag = "使用中";
+            let (tw, th) = measure_text(te, tag, f_kbd, TextWeight::Semibold, false);
+            draw_label(
+                buf,
+                te,
+                w,
+                h,
+                rx + row_w - tw - sc(10, s),
+                cy + row_h.saturating_sub(th) / 2,
+                tw + 2,
+                tag,
+                f_kbd,
+                TextWeight::Semibold,
+                false,
+                ACCENT_INDIGO,
+            );
+        }
+        state.hits.push(HitTarget {
+            x: rx,
+            y: cy,
+            w: row_w,
+            h: row_h,
+            action: OverlayClick::SetTerminalFontFamily(val),
+        });
+        cy += row_h + row_gap;
+    }
+
+    if has_sb && list_h >= sc(24, s) {
+        let sb_w = sc(4, s).max(3);
+        let sb_x = px + pw - pad - sb_w;
+        blend_rounded_rect(buf, w, h, sb_x, list_start_y, sb_w, list_h, sb_w / 2, TRACK_BG);
+        let thumb_h = ((list_h as usize * vis_rows) / total_items.max(1))
+            .max(sc(18, s) as usize)
+            .min(list_h as usize) as u32;
+        let ratio = if max_off == 0 {
+            0.0
+        } else {
+            (start_idx as f32 / max_off as f32).clamp(0.0, 1.0)
+        };
+        let thumb_y =
+            list_start_y + ((list_h.saturating_sub(thumb_h)) as f32 * ratio).round() as u32;
+        blend_rounded_rect(
+            buf,
+            w,
+            h,
+            sb_x,
+            thumb_y,
+            sb_w,
+            thumb_h,
+            sb_w / 2,
+            [148, 163, 184, 210],
+        );
+    }
+
+    // 5. CJK Fallback Quick Row (`自动` + top installed CJK fonts)
+    cy = list_start_y + list_h + sc(9, s);
+    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, HAIRLINE_DIVIDER);
+    cy += sc(8, s);
+    let (_, cjk_lh) = measure_text(te, "中文回退", f_kbd, TextWeight::Medium, false);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        px + pad,
+        cy,
+        inner_w,
+        "中文回退字体",
+        f_kbd,
+        TextWeight::Medium,
+        false,
+        TEXT_MUTED,
+    );
+    cy += cjk_lh + sc(5, s);
+
+    let chip_h = sc(24, s);
+    let chip_gap = sc(5, s);
+    let mut cx_cur = px + pad;
+    let cx_end = px + pw - pad;
+    let cur_cjk = state.terminal_cjk_fallback.clone();
+    let mut cjk_choices: Vec<(String, String)> = vec![("Auto".into(), "自动".into())];
+    for fam in state.terminal_cjk_fonts.iter().take(3) {
+        let short = fam
+            .replace("Microsoft YaHei UI", "微软雅黑")
+            .replace("Microsoft YaHei", "微软雅黑")
+            .replace("Noto Sans CJK SC", "Noto CJK")
+            .replace("Noto Sans Mono CJK SC", "Noto Mono CJK");
+        cjk_choices.push((fam.clone(), short));
+    }
+    for (val, lbl) in cjk_choices {
+        let (lw, _) = measure_text(te, &lbl, f_kbd, TextWeight::Medium, false);
+        let cw = (lw + sc(14, s)).min(sc(110, s));
+        if cx_cur + cw > cx_end {
+            break;
+        }
+        draw_ghost_chip(
+            buf,
+            te,
+            &mut state.hits,
+            w,
+            h,
+            s,
+            cx_cur,
+            cy,
+            cw,
+            chip_h,
+            &lbl,
+            None,
+            f_kbd,
+            f_kbd,
+            cur_cjk.eq_ignore_ascii_case(&val),
+            false,
+            hover,
+            OverlayClick::SetTerminalCjkFont(val),
+        );
+        cx_cur += cw + chip_gap;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn draw_status_details_popover(
     buf: &mut [u8],
     te: &mut TextEngine,
@@ -4331,6 +5489,29 @@ fn draw_control_popover(
             hover,
             OverlayClick::ToggleFiles,
         );
+        let (fs_term_lbl, fs_term_active, fs_term_act) = if state.active_terminal_id.is_some() {
+            if state.terminals.len() > 1 {
+                (
+                    "切终端",
+                    true,
+                    OverlayClick::TogglePopover(OverlayPopover::TerminalSwitcher),
+                )
+            } else {
+                ("回桌面", true, OverlayClick::ReturnToDesktop)
+            }
+        } else if let Some(last) = state.terminals.last() {
+            if state.terminals.len() > 1 {
+                (
+                    "终端",
+                    false,
+                    OverlayClick::TogglePopover(OverlayPopover::TerminalSwitcher),
+                )
+            } else {
+                ("终端", false, OverlayClick::SwitchTerminal(last.terminal_id))
+            }
+        } else {
+            ("终端", false, OverlayClick::OpenRemoteTerminal)
+        };
         draw_ghost_chip(
             buf,
             te,
@@ -4342,14 +5523,14 @@ fn draw_control_popover(
             cy,
             qw,
             rh,
-            "终端",
+            fs_term_lbl,
             None,
             f_sm,
             f_kbd,
-            false,
+            fs_term_active,
             false,
             hover,
-            OverlayClick::OpenRemoteTerminal,
+            fs_term_act,
         );
         draw_ghost_chip(
             buf,
@@ -6942,6 +8123,83 @@ mod tests {
         rasterize_overlay_for_test(&mut st, 1280, 720);
         assert!(find_target_center(&st, |a| {
             matches!(a, OverlayClick::TogglePopover(OverlayPopover::SessionSwitcher))
+        })
+        .is_some());
+    }
+
+    #[test]
+    fn terminal_switcher_lists_current_host_terminals_and_actions() {
+        let mut st = OverlayState {
+            peer_label: "HOME(000-111-111)".into(),
+            hud_pill_text: "12 ms · 60 FPS".into(),
+            terminals: vec![
+                TerminalTabInfo {
+                    terminal_id: 10,
+                    title: "终端 1".into(),
+                    active_shell: "PowerShell 7".into(),
+                    subtitle: "PowerShell 7 · Windows".into(),
+                    exited: false,
+                    is_active: true,
+                },
+                TerminalTabInfo {
+                    terminal_id: 11,
+                    title: "终端 2".into(),
+                    active_shell: "CMD".into(),
+                    subtitle: "CMD · Windows".into(),
+                    exited: false,
+                    is_active: false,
+                },
+            ],
+            active_terminal_id: Some(10),
+            ..Default::default()
+        };
+        rasterize_overlay_for_test(&mut st, 1280, 720);
+        // Clicking the active terminal pill toggles the per-host terminal switcher popover
+        assert!(find_target_center(&st, |a| {
+            matches!(a, OverlayClick::TogglePopover(OverlayPopover::TerminalSwitcher))
+        })
+        .is_some());
+
+        st.open_popover = Some(OverlayPopover::TerminalSwitcher);
+        rasterize_overlay_for_test(&mut st, 1280, 720);
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::SwitchTerminal(10))).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::SwitchTerminal(11))).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::CloseTerminal(10))).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::CloseTerminal(11))).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::OpenRemoteTerminal)).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::ReturnToDesktop)).is_some());
+    }
+
+    #[test]
+    fn terminal_font_popover_exposes_size_line_height_fonts_and_import() {
+        let mut st = OverlayState {
+            peer_label: "HOME(000-111-111)".into(),
+            active_terminal_id: Some(10),
+            open_popover: Some(OverlayPopover::TerminalFont),
+            terminal_font_family: "JetBrains Mono".into(),
+            terminal_font_size: 16,
+            terminal_line_height_pct: 115,
+            terminal_mono_fonts: vec![
+                "JetBrains Mono".into(),
+                "Cascadia Mono".into(),
+                "Consolas".into(),
+            ],
+            terminal_cjk_fonts: vec!["Microsoft YaHei UI".into(), "Sarasa Mono SC".into()],
+            ..Default::default()
+        };
+        rasterize_overlay_for_test(&mut st, 1280, 720);
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::TerminalFontSizeDelta(-1))).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::TerminalFontSizeDelta(1))).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::SetTerminalLineHeight(105))).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::SetTerminalLineHeight(130))).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::ImportTerminalFontFile)).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::ResetTerminalFont)).is_some());
+        assert!(find_target_center(&st, |a| {
+            matches!(a, OverlayClick::SetTerminalFontFamily(f) if f == "Cascadia Mono")
+        })
+        .is_some());
+        assert!(find_target_center(&st, |a| {
+            matches!(a, OverlayClick::SetTerminalCjkFont(f) if f == "Sarasa Mono SC")
         })
         .is_some());
     }

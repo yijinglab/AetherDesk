@@ -1,20 +1,29 @@
-//! Independent GPU-accelerated remote terminal window (`winit 0.30` + `wgpu 24.0` + `vt100`)
-//! featuring full VT100/xterm-256color/TrueColor emulation, alternate screen (`vim`/`htop`/`tmux`),
-//! native CJK double-width glyphs, OS IME composition, mouse selection & SGR mouse reporting,
-//! 5,000-line scrollback, shell switcher header, and complete terminal keyboard shortcuts.
+//! In-viewport GPU-accelerated remote terminal renderer (`wgpu 24.0` + `vt100`) embedded directly
+//! inside the remote-desktop viewport canvas (like switching to a second screen), featuring full
+//! VT100/xterm-256color/TrueColor emulation, alternate screen (`vim`/`htop`/`tmux`), native CJK
+//! double-width glyphs, OS IME composition, mouse selection & SGR mouse reporting, 5,000-line
+//! scrollback, per-host shell switcher sub-bar, and complete terminal keyboard shortcuts.
 
-use std::{sync::Arc, time::Instant};
+use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 use unicode_width::UnicodeWidthStr;
 use vt100::{Color as VtColor, MouseProtocolMode, Parser as VtParser};
 use winit::{
     dpi::{PhysicalPosition, PhysicalSize},
-    event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent},
+    event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta},
     keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
     window::{CursorIcon, Window},
 };
 
-/// Outbound commands emitted by an independent terminal window back to its QUIC session task.
+use crate::{
+    overlay::TerminalTabInfo,
+    terminal_fonts::{
+        discover_system_fonts, DiscoveredFont, TerminalFontPrefs, DEFAULT_FONT_PX, MAX_FONT_PX,
+        MIN_FONT_PX,
+    },
+};
+
+/// Outbound commands emitted by an embedded terminal back to its dedicated QUIC BiStream task.
 #[derive(Debug, Clone)]
 pub enum TerminalOutbound {
     Data(Vec<u8>),
@@ -24,10 +33,13 @@ pub enum TerminalOutbound {
     Close,
 }
 
-/// Specification passed when spawning a new independent terminal window inside `ViewportApp`.
+/// Specification passed when attaching a new remote terminal tab to the active Host session.
 #[derive(Debug, Clone)]
 pub struct TerminalLaunchSpec {
     pub terminal_id: u64,
+    /// Host session identifier (`0` in standalone single-session mode; real `session_id` in
+    /// `MultiSessionHub`) so each connected Host keeps its own strictly isolated terminal tabs.
+    pub session_id: u64,
     pub peer_label: String,
     pub active_shell: String,
     pub available_shells: Vec<(String, String)>,
@@ -38,22 +50,31 @@ pub struct TerminalLaunchSpec {
     pub tx_to_net: UnboundedSender<TerminalOutbound>,
 }
 
+/// Action returned by [`EmbeddedTerminal`] input handlers back to `ViewportApp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TerminalUiOutcome {
+    None,
+    Redraw,
+    CloseThis,
+    BackToDesktop,
+    ToggleFontPopover,
+    ZoomDelta(i8),
+}
+
 const TERM_BG: [u8; 4] = [15, 17, 26, 255]; // #0F111A Tokyo Night canvas
 const TERM_FG: [u8; 4] = [220, 228, 245, 255]; // #DCE4F5 crisp off-white
-const HEADER_BG: [u8; 4] = [22, 25, 37, 255]; // #161925 dark header bar
+const HEADER_BG: [u8; 4] = [22, 25, 37, 255]; // #161925 dark sub-header bar
 const HEADER_DIVIDER: [u8; 4] = [38, 43, 61, 255];
 const PILL_BG: [u8; 4] = [32, 37, 54, 255];
 const PILL_HOV: [u8; 4] = [44, 51, 74, 255];
 const PILL_ACTIVE_BG: [u8; 4] = [79, 70, 229, 255]; // Indigo-600
+const PILL_DANGER_HOV: [u8; 4] = [185, 28, 28, 235];
 const PILL_TEXT: [u8; 4] = [203, 213, 225, 255];
 const PILL_MUTED: [u8; 4] = [148, 163, 184, 255];
 const SEL_BG: [u8; 4] = [99, 102, 241, 118];
 const CURSOR_BG: [u8; 4] = [129, 140, 248, 235];
 const CURSOR_FG: [u8; 4] = [15, 17, 26, 255];
 const SCROLLBACK_LIMIT: usize = 5000;
-const DEFAULT_FONT_PX: u16 = 15;
-const MIN_FONT_PX: u16 = 11;
-const MAX_FONT_PX: u16 = 26;
 
 /// Modern Tokyo-Night-inspired ANSI 16-color palette.
 const ANSI_16: [[u8; 3]; 16] = [
@@ -163,8 +184,8 @@ fn xterm_mod_param(shift: bool, alt: bool, ctrl: bool) -> u8 {
 }
 
 /// Translates a `winit` keyboard event into either a local terminal shortcut action (copy/paste,
-/// font zoom, scrollback, clear, new/close window) or exact VT100/xterm control bytes for the
-/// remote shell/TUI application.
+/// font zoom, scrollback, clear, new/close tab) or exact VT100/xterm control bytes for the remote
+/// shell/TUI application.
 pub(crate) fn encode_terminal_key_event(
     event: &KeyEvent,
     mods: ModifiersState,
@@ -455,7 +476,17 @@ struct CachedGlyph {
 #[cfg(target_os = "windows")]
 mod glyph_backend {
     use super::CachedGlyph;
+    use crate::terminal_fonts::{parse_sfnt_font_info, DiscoveredFont, TerminalFontPrefs};
     use std::collections::HashMap;
+
+    const FR_PRIVATE: u32 = 0x10;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum FontRole {
+        Mono,
+        Cjk,
+        Ui,
+    }
 
     #[repr(C)]
     struct BitmapInfoHeader {
@@ -484,6 +515,16 @@ mod glyph_backend {
         fn DeleteDC(hdc: isize) -> i32;
         fn SelectObject(hdc: isize, h: isize) -> isize;
         fn DeleteObject(ho: isize) -> i32;
+        fn AddFontResourceExW(
+            name: *const u16,
+            fl: u32,
+            res: *const std::ffi::c_void,
+        ) -> i32;
+        fn RemoveFontResourceExW(
+            name: *const u16,
+            fl: u32,
+            res: *const std::ffi::c_void,
+        ) -> i32;
         fn CreateFontW(
             c_height: i32,
             c_width: i32,
@@ -527,7 +568,11 @@ mod glyph_backend {
         dib_bits: *mut u32,
         dib_w: u32,
         dib_h: u32,
-        fonts: HashMap<(u16, bool, bool, bool), isize>,
+        mono_family: String,
+        cjk_family: String,
+        private_font_w: Option<Vec<u16>>,
+        applied_key: Option<(String, Option<String>, String)>,
+        fonts: HashMap<(u16, bool, bool, FontRole), isize>,
         glyphs: HashMap<(String, u16, bool, bool, bool), CachedGlyph>,
         ui_labels: HashMap<(String, u16, bool), CachedGlyph>,
     }
@@ -540,6 +585,10 @@ mod glyph_backend {
                 dib_bits: std::ptr::null_mut(),
                 dib_w: 0,
                 dib_h: 0,
+                mono_family: "Consolas".into(),
+                cjk_family: "Microsoft YaHei UI".into(),
+                private_font_w: None,
+                applied_key: None,
                 fonts: HashMap::new(),
                 glyphs: HashMap::with_capacity(512),
                 ui_labels: HashMap::with_capacity(128),
@@ -555,6 +604,9 @@ mod glyph_backend {
                         let _ = DeleteObject(hf);
                     }
                 }
+                if let Some(ref wpath) = self.private_font_w {
+                    let _ = RemoveFontResourceExW(wpath.as_ptr(), FR_PRIVATE, std::ptr::null());
+                }
                 if self.dib != 0 {
                     let _ = DeleteObject(self.dib);
                 }
@@ -566,16 +618,85 @@ mod glyph_backend {
     }
 
     impl MonoFontAtlas {
-        fn ensure_font(&mut self, px: u16, bold: bool, italic: bool, ui: bool) -> isize {
-            let key = (px.max(10), bold, italic, ui);
+        pub(super) fn apply_prefs(
+            &mut self,
+            prefs: &TerminalFontPrefs,
+            mono_catalog: &[DiscoveredFont],
+            _cjk_catalog: &[DiscoveredFont],
+        ) -> bool {
+            let key = (
+                prefs.font_family.clone(),
+                prefs.custom_font_path.clone(),
+                prefs.cjk_fallback.clone(),
+            );
+            if self.applied_key.as_ref() == Some(&key) {
+                return false;
+            }
+            self.applied_key = Some(key);
+
+            unsafe {
+                if let Some(prev) = self.private_font_w.take() {
+                    let _ = RemoveFontResourceExW(prev.as_ptr(), FR_PRIVATE, std::ptr::null());
+                }
+                for (_, hf) in self.fonts.drain() {
+                    if hf != 0 {
+                        let _ = DeleteObject(hf);
+                    }
+                }
+            }
+            self.glyphs.clear();
+
+            let mut resolved_mono: Option<String> = None;
+            if let Some(ref custom_path) = prefs.custom_font_path {
+                if let Ok(bytes) = std::fs::read(custom_path) {
+                    if let Some((fam, _)) = parse_sfnt_font_info(&bytes) {
+                        let wide: Vec<u16> = custom_path
+                            .encode_utf16()
+                            .chain(std::iter::once(0))
+                            .collect();
+                        let loaded = unsafe {
+                            AddFontResourceExW(wide.as_ptr(), FR_PRIVATE, std::ptr::null())
+                        };
+                        if loaded > 0 {
+                            self.private_font_w = Some(wide);
+                            resolved_mono = Some(fam);
+                        }
+                    }
+                }
+            }
+
+            self.mono_family = if let Some(m) = resolved_mono {
+                m
+            } else if !prefs.is_auto_family() {
+                prefs.font_family.clone()
+            } else if mono_catalog
+                .iter()
+                .any(|f| f.family.eq_ignore_ascii_case("Cascadia Mono"))
+            {
+                "Cascadia Mono".into()
+            } else {
+                "Consolas".into()
+            };
+
+            self.cjk_family = if !prefs.is_auto_cjk() {
+                prefs.cjk_fallback.clone()
+            } else {
+                "Microsoft YaHei UI".into()
+            };
+            true
+        }
+
+        fn ensure_font(&mut self, px: u16, bold: bool, italic: bool, role: FontRole) -> isize {
+            let key = (px.max(10), bold, italic, role);
             if let Some(&hf) = self.fonts.get(&key) {
                 return hf;
             }
-            let face: Vec<u16> = if ui {
-                "Microsoft YaHei UI\0".encode_utf16().collect()
-            } else {
-                "Consolas\0".encode_utf16().collect()
+            let face_name = match role {
+                FontRole::Mono => self.mono_family.as_str(),
+                FontRole::Cjk => self.cjk_family.as_str(),
+                FontRole::Ui => "Microsoft YaHei UI",
             };
+            let face: Vec<u16> = face_name.encode_utf16().chain(std::iter::once(0)).collect();
             let hf = unsafe {
                 CreateFontW(
                     -(i32::from(key.0) * 2),
@@ -638,7 +759,14 @@ mod glyph_backend {
             true
         }
 
-        fn rasterize_text(&mut self, text: &str, px: u16, bold: bool, italic: bool, ui: bool) -> CachedGlyph {
+        fn rasterize_text(
+            &mut self,
+            text: &str,
+            px: u16,
+            bold: bool,
+            italic: bool,
+            role: FontRole,
+        ) -> CachedGlyph {
             if text.is_empty() || self.hdc == 0 {
                 return CachedGlyph {
                     w: 0,
@@ -647,7 +775,7 @@ mod glyph_backend {
                 };
             }
             let wide: Vec<u16> = text.encode_utf16().collect();
-            let hf = self.ensure_font(px, bold, italic, ui);
+            let hf = self.ensure_font(px, bold, italic, role);
             unsafe {
                 if hf != 0 {
                     let _ = SelectObject(self.hdc, hf);
@@ -710,10 +838,17 @@ mod glyph_backend {
             }
         }
 
-        pub(super) fn cell_metrics(&mut self, font_px: u16) -> (u32, u32) {
-            let g = self.get_glyph("M", font_px, false, false, false);
-            let cw = g.w.max((f32::from(font_px) * 0.58).round() as u32).max(6);
-            let ch = (g.h.max(u32::from(font_px)) + 3).max(12);
+        pub(super) fn cell_metrics(&mut self, font_px: u16, line_height_pct: u16) -> (u32, u32) {
+            let m = self.get_glyph("M", font_px, false, false, false).clone();
+            let z = self.get_glyph("0", font_px, false, false, false).clone();
+            let cw = m
+                .w
+                .max(z.w)
+                .max((f32::from(font_px) * 0.55).round() as u32)
+                .max(6);
+            let base_h = m.h.max(u32::from(font_px)) as f32;
+            let scale = (f32::from(line_height_pct.clamp(100, 150)) / 100.0).max(1.0);
+            let ch = (base_h * scale).round().max(12.0) as u32;
             (cw, ch)
         }
 
@@ -730,7 +865,8 @@ mod glyph_backend {
                 if self.glyphs.len() >= 4096 {
                     self.glyphs.clear();
                 }
-                let g = self.rasterize_text(text, px, bold, italic, wide_cjk);
+                let role = if wide_cjk { FontRole::Cjk } else { FontRole::Mono };
+                let g = self.rasterize_text(text, px, bold, italic, role);
                 self.glyphs.insert(key.clone(), g);
             }
             self.glyphs.get(&key).expect("glyph cached")
@@ -742,7 +878,7 @@ mod glyph_backend {
                 if self.ui_labels.len() >= 256 {
                     self.ui_labels.clear();
                 }
-                let g = self.rasterize_text(text, px, bold, false, true);
+                let g = self.rasterize_text(text, px, bold, false, FontRole::Ui);
                 self.ui_labels.insert(key.clone(), g);
             }
             self.ui_labels.get(&key).expect("ui label cached")
@@ -753,15 +889,9 @@ mod glyph_backend {
 #[cfg(not(target_os = "windows"))]
 mod glyph_backend {
     use super::CachedGlyph;
+    use crate::terminal_fonts::{DiscoveredFont, TerminalFontPrefs};
     use ab_glyph::{point, Font, FontRef, FontVec, PxScale, ScaleFont};
-    use std::{collections::HashMap, path::Path, sync::OnceLock};
-
-    struct LoadedTermFonts {
-        mono: Option<FontVec>,
-        cjk: Option<FontVec>,
-    }
-
-    static TERM_FONTS: OnceLock<LoadedTermFonts> = OnceLock::new();
+    use std::{collections::HashMap, path::Path};
 
     fn load_font(path: &Path, require_cjk: bool) -> Option<FontVec> {
         let bytes = std::fs::read(path).ok()?;
@@ -783,59 +913,127 @@ mod glyph_backend {
         None
     }
 
-    fn fonts() -> &'static LoadedTermFonts {
-        TERM_FONTS.get_or_init(|| {
-            #[cfg(target_os = "macos")]
-            let mono_paths: &[&str] = &[
-                "/System/Library/Fonts/Menlo.ttc",
-                "/System/Library/Fonts/SFNSMono.ttf",
-                "/System/Library/Fonts/Monaco.ttf",
-                "/System/Library/Fonts/Courier.ttc",
-            ];
-            #[cfg(not(target_os = "macos"))]
-            let mono_paths: &[&str] = &[
-                "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
-                "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
-                "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-                "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-                "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
-                "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
-            ];
+    fn load_default_mono() -> Option<FontVec> {
+        #[cfg(target_os = "macos")]
+        let mono_paths: &[&str] = &[
+            "/System/Library/Fonts/Menlo.ttc",
+            "/System/Library/Fonts/SFNSMono.ttf",
+            "/System/Library/Fonts/Monaco.ttf",
+            "/System/Library/Fonts/Courier.ttc",
+        ];
+        #[cfg(not(target_os = "macos"))]
+        let mono_paths: &[&str] = &[
+            "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
+            "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+            "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+        ];
+        mono_paths.iter().find_map(|p| load_font(Path::new(p), false))
+    }
 
-            #[cfg(target_os = "macos")]
-            let cjk_paths: &[&str] = &[
-                "/System/Library/Fonts/PingFang.ttc",
-                "/System/Library/Fonts/STHeiti Medium.ttc",
-                "/System/Library/Fonts/Hiragino Sans GB.ttc",
-                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-            ];
-            #[cfg(not(target_os = "macos"))]
-            let cjk_paths: &[&str] = &[
-                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-                "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
-            ];
-
-            let mono = mono_paths
-                .iter()
-                .find_map(|p| load_font(Path::new(p), false));
-            let cjk = cjk_paths.iter().find_map(|p| load_font(Path::new(p), true));
-            LoadedTermFonts { mono, cjk }
-        })
+    fn load_default_cjk() -> Option<FontVec> {
+        #[cfg(target_os = "macos")]
+        let cjk_paths: &[&str] = &[
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        ];
+        #[cfg(not(target_os = "macos"))]
+        let cjk_paths: &[&str] = &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+        ];
+        cjk_paths.iter().find_map(|p| load_font(Path::new(p), true))
     }
 
     #[derive(Default)]
     pub(super) struct MonoFontAtlas {
+        mono: Option<FontVec>,
+        cjk: Option<FontVec>,
+        ui_font: Option<FontVec>,
+        applied_key: Option<(String, Option<String>, String)>,
         glyphs: HashMap<(String, u16, bool), CachedGlyph>,
         ui_labels: HashMap<(String, u16, bool), CachedGlyph>,
     }
 
     impl MonoFontAtlas {
-        fn rasterize_str(&self, text: &str, px: u16, bold: bool, prefer_cjk: bool) -> CachedGlyph {
-            let f = fonts();
+        pub(super) fn apply_prefs(
+            &mut self,
+            prefs: &TerminalFontPrefs,
+            mono_catalog: &[DiscoveredFont],
+            cjk_catalog: &[DiscoveredFont],
+        ) -> bool {
+            let key = (
+                prefs.font_family.clone(),
+                prefs.custom_font_path.clone(),
+                prefs.cjk_fallback.clone(),
+            );
+            if self.applied_key.as_ref() == Some(&key) {
+                return false;
+            }
+            self.applied_key = Some(key);
+            self.glyphs.clear();
+
+            if self.ui_font.is_none() {
+                self.ui_font = load_default_cjk().or_else(load_default_mono);
+            }
+
+            let mut loaded_mono = prefs
+                .custom_font_path
+                .as_deref()
+                .and_then(|p| load_font(Path::new(p), false));
+            if loaded_mono.is_none() && !prefs.is_auto_family() {
+                loaded_mono = mono_catalog
+                    .iter()
+                    .find(|f| f.family.eq_ignore_ascii_case(&prefs.font_family))
+                    .and_then(|f| f.path.as_deref())
+                    .and_then(|p| load_font(Path::new(p), false));
+            }
+            if loaded_mono.is_none() {
+                loaded_mono = mono_catalog
+                    .first()
+                    .and_then(|f| f.path.as_deref())
+                    .and_then(|p| load_font(Path::new(p), false))
+                    .or_else(load_default_mono);
+            }
+            self.mono = loaded_mono;
+
+            let mut loaded_cjk = if !prefs.is_auto_cjk() {
+                cjk_catalog
+                    .iter()
+                    .find(|f| f.family.eq_ignore_ascii_case(&prefs.cjk_fallback))
+                    .and_then(|f| f.path.as_deref())
+                    .and_then(|p| load_font(Path::new(p), true))
+            } else {
+                None
+            };
+            if loaded_cjk.is_none() {
+                loaded_cjk = load_default_cjk().or_else(|| {
+                    cjk_catalog
+                        .first()
+                        .and_then(|f| f.path.as_deref())
+                        .and_then(|p| load_font(Path::new(p), true))
+                });
+            }
+            self.cjk = loaded_cjk;
+            true
+        }
+
+        fn rasterize_str(
+            &self,
+            text: &str,
+            px: u16,
+            bold: bool,
+            prefer_cjk: bool,
+            for_ui: bool,
+        ) -> CachedGlyph {
             let scale = PxScale::from(f32::from(px.max(10)) * 1.15);
             let out_h = (f32::from(px.max(10)) * 1.25).ceil() as u32;
             let baseline = (f32::from(px.max(10)) * 0.96).round();
@@ -843,22 +1041,28 @@ mod glyph_backend {
             let mut total_w = 0.0f32;
             let mut positioned: Vec<(&FontVec, ab_glyph::Glyph)> = Vec::new();
             for ch in text.chars() {
-                let chosen = if prefer_cjk {
-                    f.cjk
+                let chosen = if for_ui {
+                    self.ui_font
+                        .as_ref()
+                        .filter(|uf| uf.glyph_id(ch).0 != 0)
+                        .or(self.mono.as_ref())
+                } else if prefer_cjk {
+                    self.cjk
                         .as_ref()
                         .filter(|cf| cf.glyph_id(ch).0 != 0)
-                        .or(f.mono.as_ref())
+                        .or(self.mono.as_ref())
                 } else {
-                    f.mono
+                    self.mono
                         .as_ref()
                         .filter(|mf| mf.glyph_id(ch).0 != 0)
-                        .or(f.cjk.as_ref())
+                        .or(self.cjk.as_ref())
                 };
                 if let Some(font) = chosen {
                     let sf = font.as_scaled(scale);
                     let gid = sf.glyph_id(ch);
                     let adv = sf.h_advance(gid).max(f32::from(px) * 0.45);
-                    positioned.push((font, gid.with_scale_and_position(scale, point(total_w, baseline))));
+                    positioned
+                        .push((font, gid.with_scale_and_position(scale, point(total_w, baseline))));
                     total_w += adv;
                 } else {
                     total_w += f32::from(px) * 0.6;
@@ -890,10 +1094,22 @@ mod glyph_backend {
             }
         }
 
-        pub(super) fn cell_metrics(&mut self, font_px: u16) -> (u32, u32) {
-            let g = self.get_glyph("M", font_px, false, false, false);
-            let cw = g.w.max((f32::from(font_px) * 0.60).round() as u32).max(6);
-            let ch = (g.h.max(u32::from(font_px)) + 2).max(12);
+        pub(super) fn cell_metrics(&mut self, font_px: u16, line_height_pct: u16) -> (u32, u32) {
+            let scale = PxScale::from(f32::from(font_px.max(10)) * 1.15);
+            let adv_cw = self
+                .mono
+                .as_ref()
+                .map(|f| {
+                    let sf = f.as_scaled(scale);
+                    sf.h_advance(sf.glyph_id('M')).round() as u32
+                })
+                .unwrap_or(0);
+            let cw = adv_cw
+                .max((f32::from(font_px) * 0.56).round() as u32)
+                .max(6);
+            let base_h = (f32::from(font_px.max(10)) * 1.18).ceil();
+            let lh = (f32::from(line_height_pct.clamp(100, 150)) / 100.0).max(1.0);
+            let ch = (base_h * lh).round().max(12.0) as u32;
             (cw, ch)
         }
 
@@ -910,7 +1126,7 @@ mod glyph_backend {
                 if self.glyphs.len() >= 4096 {
                     self.glyphs.clear();
                 }
-                let g = self.rasterize_str(text, px, bold, wide_cjk);
+                let g = self.rasterize_str(text, px, bold, wide_cjk, false);
                 self.glyphs.insert(key.clone(), g);
             }
             self.glyphs.get(&key).expect("glyph cached")
@@ -922,7 +1138,7 @@ mod glyph_backend {
                 if self.ui_labels.len() >= 256 {
                     self.ui_labels.clear();
                 }
-                let g = self.rasterize_str(text, px, bold, true);
+                let g = self.rasterize_str(text, px, bold, true, true);
                 self.ui_labels.insert(key.clone(), g);
             }
             self.ui_labels.get(&key).expect("ui label cached")
@@ -933,10 +1149,11 @@ mod glyph_backend {
 #[derive(Clone)]
 enum HeaderAction {
     SwitchShell(String),
-    ZoomOut,
-    ZoomIn,
+    OpenFontSettings,
     ClearScreen,
-    NewWindow,
+    NewTerminal,
+    CloseTerminal,
+    BackToDesktop,
 }
 
 #[derive(Clone)]
@@ -954,11 +1171,9 @@ struct CellPos {
     col: u16,
 }
 
-pub(crate) struct TerminalWindowState {
-    pub terminal_id: u64,
-    pub window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    surface_config: wgpu::SurfaceConfiguration,
+/// Shared GPU blit pipeline + font atlas + backing RGBA texture used to render whichever
+/// [`EmbeddedTerminal`] is currently active in the remote-desktop viewport canvas.
+pub(crate) struct TerminalCanvasRenderer {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -967,72 +1182,18 @@ pub(crate) struct TerminalWindowState {
     tex_w: u32,
     tex_h: u32,
     pixels: Vec<u8>,
-    peer_label: String,
-    active_shell: String,
-    available_shells: Vec<(String, String)>,
-    os_name: String,
-    elevated_tag: Option<String>,
-    exited_status: Option<String>,
-    tx_to_net: UnboundedSender<TerminalOutbound>,
-    parser: VtParser,
-    font_px_logical: u16,
-    cell_w: u32,
-    cell_h: u32,
-    header_h: u32,
-    pad_x: u32,
-    pad_y: u32,
-    cols: u16,
-    rows: u16,
-    scrollback_offset: usize,
-    modifiers: ModifiersState,
-    cursor_pos_px: Option<PhysicalPosition<f64>>,
-    header_hits: Vec<HeaderButtonHit>,
-    selecting: bool,
-    sel_anchor: Option<CellPos>,
-    sel_end: Option<CellPos>,
-    last_click: Option<(Instant, CellPos, u8)>,
-    ime_preedit: Option<String>,
-    last_ime_cursor: Option<(u16, u16)>,
-    focused: bool,
     atlas: glyph_backend::MonoFontAtlas,
-    pub dirty: bool,
+    pub prefs: TerminalFontPrefs,
+    pub mono_fonts: Vec<DiscoveredFont>,
+    pub cjk_fonts: Vec<DiscoveredFont>,
+    font_generation: u64,
+    last_rendered_terminal_id: Option<u64>,
+    last_rendered_focused: bool,
+    last_rendered_font_gen: u64,
 }
 
-impl TerminalWindowState {
-    pub fn new(
-        instance: &wgpu::Instance,
-        adapter: &wgpu::Adapter,
-        device: &wgpu::Device,
-        window: Arc<Window>,
-        spec: TerminalLaunchSpec,
-    ) -> anyhow::Result<Self> {
-        let surface = instance.create_surface(window.clone())?;
-        let caps = surface.get_capabilities(adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| !f.is_srgb())
-            .unwrap_or(caps.formats[0]);
-        let present_mode = [wgpu::PresentMode::Fifo, wgpu::PresentMode::Mailbox]
-            .into_iter()
-            .find(|m| caps.present_modes.contains(m))
-            .unwrap_or(caps.present_modes[0]);
-        let size = window.inner_size();
-        let w = size.width.max(1);
-        let h = size.height.max(1);
-        let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: w,
-            height: h,
-            present_mode,
-            desired_maximum_frame_latency: 2,
-            alpha_mode: caps.alpha_modes[0],
-            view_formats: vec![],
-        };
-        surface.configure(device, &surface_config);
-
+impl TerminalCanvasRenderer {
+    pub fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Terminal Blit Shader"),
             source: wgpu::ShaderSource::Wgsl(TERM_SHADER_WGSL.into()),
@@ -1076,7 +1237,7 @@ impl TerminalWindowState {
                 module: &shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format,
+                    format: surface_format,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -1094,75 +1255,59 @@ impl TerminalWindowState {
             min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
-        let (tex, bind_group) = Self::create_texture(device, &bind_group_layout, &sampler, w, h);
-
+        let (tex, bind_group) = Self::create_texture(device, &bind_group_layout, &sampler, 1, 1);
+        let prefs = TerminalFontPrefs::load();
+        let (mono_fonts, cjk_fonts) = discover_system_fonts();
         let mut atlas = glyph_backend::MonoFontAtlas::default();
-        let s = window.scale_factor().clamp(1.0, 2.5) as f32;
-        let font_px = (f32::from(DEFAULT_FONT_PX) * s).round().clamp(11.0, 48.0) as u16;
-        let (cell_w, cell_h) = atlas.cell_metrics(font_px);
-        let header_h = (36.0 * s).round() as u32;
-        let pad_x = (10.0 * s).round() as u32;
-        let pad_y = (8.0 * s).round() as u32;
-        let cols = w
-            .saturating_sub(pad_x * 2 + (8.0 * s).round() as u32)
-            .checked_div(cell_w)
-            .unwrap_or(spec.initial_cols as u32)
-            .clamp(20, 400) as u16;
-        let rows = h
-            .saturating_sub(header_h + pad_y * 2)
-            .checked_div(cell_h)
-            .unwrap_or(spec.initial_rows as u32)
-            .clamp(5, 200) as u16;
-
-        let parser = VtParser::new(rows, cols, SCROLLBACK_LIMIT);
-        let _ = spec.tx_to_net.send(TerminalOutbound::Resize { cols, rows });
-        window.set_ime_allowed(true);
-
-        let mut st = Self {
-            terminal_id: spec.terminal_id,
-            window,
-            surface,
-            surface_config,
+        let _ = atlas.apply_prefs(&prefs, &mono_fonts, &cjk_fonts);
+        Self {
             pipeline,
             bind_group_layout,
             sampler,
             tex,
             bind_group,
-            tex_w: w,
-            tex_h: h,
-            pixels: vec![0u8; (w * h * 4) as usize],
-            peer_label: spec.peer_label,
-            active_shell: spec.active_shell,
-            available_shells: spec.available_shells,
-            os_name: spec.os_name,
-            elevated_tag: spec.elevated_tag,
-            exited_status: None,
-            tx_to_net: spec.tx_to_net,
-            parser,
-            font_px_logical: DEFAULT_FONT_PX,
-            cell_w,
-            cell_h,
-            header_h,
-            pad_x,
-            pad_y,
-            cols,
-            rows,
-            scrollback_offset: 0,
-            modifiers: ModifiersState::empty(),
-            cursor_pos_px: None,
-            header_hits: Vec::new(),
-            selecting: false,
-            sel_anchor: None,
-            sel_end: None,
-            last_click: None,
-            ime_preedit: None,
-            last_ime_cursor: None,
-            focused: true,
+            tex_w: 1,
+            tex_h: 1,
+            pixels: vec![0u8; 4],
             atlas,
-            dirty: true,
+            prefs,
+            mono_fonts,
+            cjk_fonts,
+            font_generation: 1,
+            last_rendered_terminal_id: None,
+            last_rendered_focused: true,
+            last_rendered_font_gen: 0,
+        }
+    }
+
+    pub fn apply_font_prefs(&mut self, next: TerminalFontPrefs) {
+        let sanitized = next.sanitized();
+        if sanitized == self.prefs {
+            return;
+        }
+        self.prefs = sanitized;
+        let _ = self
+            .atlas
+            .apply_prefs(&self.prefs, &self.mono_fonts, &self.cjk_fonts);
+        self.font_generation = self.font_generation.wrapping_add(1);
+        self.prefs.save();
+    }
+
+    pub fn adjust_font_size(&mut self, delta: i8) -> bool {
+        let next_sz = if delta == 0 {
+            DEFAULT_FONT_PX
+        } else if delta > 0 {
+            self.prefs.font_size.saturating_add(1).min(MAX_FONT_PX)
+        } else {
+            self.prefs.font_size.saturating_sub(1).max(MIN_FONT_PX)
         };
-        st.update_window_title();
-        Ok(st)
+        if next_sz == self.prefs.font_size {
+            return false;
+        }
+        let mut next = self.prefs.clone();
+        next.font_size = next_sz;
+        self.apply_font_prefs(next);
+        true
     }
 
     fn create_texture(
@@ -1173,7 +1318,7 @@ impl TerminalWindowState {
         h: u32,
     ) -> (wgpu::Texture, wgpu::BindGroup) {
         let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Terminal RGBA Canvas"),
+            label: Some("Embedded Terminal RGBA Canvas"),
             size: wgpu::Extent3d {
                 width: w.max(1),
                 height: h.max(1),
@@ -1188,7 +1333,7 @@ impl TerminalWindowState {
         });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Terminal Blit BG"),
+            label: Some("Embedded Terminal Blit BG"),
             layout: bgl,
             entries: &[
                 wgpu::BindGroupEntry {
@@ -1204,28 +1349,255 @@ impl TerminalWindowState {
         (tex, bg)
     }
 
-    fn update_window_title(&self) {
-        let osc = self.parser.screen().title().trim();
-        let elev = self
-            .elevated_tag
-            .as_deref()
-            .map(|t| format!(" [{t}]"))
-            .unwrap_or_default();
-        let title = if !osc.is_empty() {
-            format!("远程终端 · {} ({}){} — {osc}", self.peer_label, self.active_shell, elev)
-        } else {
-            format!("远程终端 · {} ({}){}", self.peer_label, self.active_shell, elev)
-        };
-        self.window.set_title(&title);
+    /// Estimates initial `(cols, rows)` for launching a new remote PTY sized to the current
+    /// viewport canvas below the top bar.
+    pub fn estimate_grid(&mut self, canvas_w: u32, canvas_h: u32, scale_factor: f64) -> (u16, u16) {
+        let s = scale_factor.clamp(1.0, 2.5) as f32;
+        let font_px = (f32::from(self.prefs.font_size) * s)
+            .round()
+            .clamp(11.0, 56.0) as u16;
+        let (cw, ch) = self
+            .atlas
+            .cell_metrics(font_px, self.prefs.line_height_pct);
+        let header_h = (34.0 * s).round() as u32;
+        let pad_x = (10.0 * s).round() as u32;
+        let pad_y = (8.0 * s).round() as u32;
+        let cols = canvas_w
+            .saturating_sub(pad_x * 2 + (8.0 * s).round() as u32)
+            .checked_div(cw)
+            .unwrap_or(112)
+            .clamp(20, 400) as u16;
+        let rows = canvas_h
+            .saturating_sub(header_h + pad_y * 2)
+            .checked_div(ch)
+            .unwrap_or(32)
+            .clamp(5, 200) as u16;
+        (cols, rows)
     }
 
-    pub fn push_output(&mut self, bytes: &[u8]) {
+    /// Synchronizes grid dimensions, rasterizes `term` if dirty or resized, updates OS IME cursor
+    /// anchor, and uploads the RGBA texture to the GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        window: &Window,
+        canvas_w: u32,
+        canvas_h: u32,
+        top_px: u32,
+        focused: bool,
+        term: &mut EmbeddedTerminal,
+    ) {
+        let w = canvas_w.max(1);
+        let h = canvas_h.max(1);
+        let mut need_upload = term.dirty
+            || self.last_rendered_terminal_id != Some(term.terminal_id)
+            || self.last_rendered_focused != focused
+            || self.last_rendered_font_gen != self.font_generation;
+
+        if self.tex_w != w || self.tex_h != h {
+            let (tex, bg) =
+                Self::create_texture(device, &self.bind_group_layout, &self.sampler, w, h);
+            self.tex = tex;
+            self.bind_group = bg;
+            self.tex_w = w;
+            self.tex_h = h;
+            self.pixels.resize((w * h * 4) as usize, 0);
+            need_upload = true;
+        }
+
+        let s = window.scale_factor().clamp(1.0, 2.5) as f32;
+        let font_px = (f32::from(self.prefs.font_size) * s)
+            .round()
+            .clamp(11.0, 56.0) as u16;
+        let (cw, ch) = self
+            .atlas
+            .cell_metrics(font_px, self.prefs.line_height_pct);
+        let header_h = (34.0 * s).round() as u32;
+        let pad_x = (10.0 * s).round() as u32;
+        let pad_y = (8.0 * s).round() as u32;
+
+        let metrics_changed = term.cell_w != cw
+            || term.cell_h != ch
+            || term.header_h != header_h
+            || term.pad_x != pad_x
+            || term.pad_y != pad_y;
+        term.cell_w = cw;
+        term.cell_h = ch;
+        term.header_h = header_h;
+        term.pad_x = pad_x;
+        term.pad_y = pad_y;
+
+        let new_cols = w
+            .saturating_sub(pad_x * 2 + (8.0 * s).round() as u32)
+            .checked_div(cw)
+            .unwrap_or(80)
+            .clamp(20, 400) as u16;
+        let new_rows = h
+            .saturating_sub(header_h + pad_y * 2)
+            .checked_div(ch)
+            .unwrap_or(24)
+            .clamp(5, 200) as u16;
+        if new_cols != term.cols || new_rows != term.rows {
+            term.cols = new_cols;
+            term.rows = new_rows;
+            term.parser.set_size(new_rows, new_cols);
+            term.sel_anchor = None;
+            term.sel_end = None;
+            let _ = term.tx_to_net.send(TerminalOutbound::Resize {
+                cols: new_cols,
+                rows: new_rows,
+            });
+            need_upload = true;
+        } else if metrics_changed {
+            need_upload = true;
+        }
+
+        if !need_upload {
+            return;
+        }
+
+        term.rasterize_into(
+            &mut self.pixels,
+            &mut self.atlas,
+            w,
+            h,
+            s,
+            font_px,
+            self.prefs.font_size,
+            top_px,
+            focused,
+            window,
+        );
+        term.dirty = false;
+        self.last_rendered_terminal_id = Some(term.terminal_id);
+        self.last_rendered_focused = focused;
+        self.last_rendered_font_gen = self.font_generation;
+
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &self.pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    pub fn draw<'a>(&'a self, rpass: &mut wgpu::RenderPass<'a>) {
+        rpass.set_pipeline(&self.pipeline);
+        rpass.set_bind_group(0, &self.bind_group, &[]);
+        rpass.draw(0..3, 0..1);
+    }
+}
+
+/// One live remote PTY terminal session embedded inside the main viewport window and strictly
+/// scoped to its owning Host (`session_id`).
+pub(crate) struct EmbeddedTerminal {
+    pub terminal_id: u64,
+    pub session_id: u64,
+    pub label_index: u32,
+    pub active_shell: String,
+    pub available_shells: Vec<(String, String)>,
+    pub os_name: String,
+    pub elevated_tag: Option<String>,
+    pub exited_status: Option<String>,
+    tx_to_net: UnboundedSender<TerminalOutbound>,
+    parser: VtParser,
+    cell_w: u32,
+    cell_h: u32,
+    header_h: u32,
+    pad_x: u32,
+    pad_y: u32,
+    cols: u16,
+    rows: u16,
+    scrollback_offset: usize,
+    cursor_pos_canvas: Option<(f64, f64)>,
+    header_hits: Vec<HeaderButtonHit>,
+    selecting: bool,
+    sel_anchor: Option<CellPos>,
+    sel_end: Option<CellPos>,
+    last_click: Option<(Instant, CellPos, u8)>,
+    ime_preedit: Option<String>,
+    last_ime_cursor: Option<(u16, u16)>,
+    pub dirty: bool,
+}
+
+impl EmbeddedTerminal {
+    pub fn new(spec: TerminalLaunchSpec, label_index: u32) -> Self {
+        let cols = spec.initial_cols.clamp(20, 400);
+        let rows = spec.initial_rows.clamp(5, 200);
+        let parser = VtParser::new(rows, cols, SCROLLBACK_LIMIT);
+        Self {
+            terminal_id: spec.terminal_id,
+            session_id: spec.session_id,
+            label_index,
+            active_shell: spec.active_shell,
+            available_shells: spec.available_shells,
+            os_name: spec.os_name,
+            elevated_tag: spec.elevated_tag,
+            exited_status: None,
+            tx_to_net: spec.tx_to_net,
+            parser,
+            cell_w: 9,
+            cell_h: 18,
+            header_h: 34,
+            pad_x: 10,
+            pad_y: 8,
+            cols,
+            rows,
+            scrollback_offset: 0,
+            cursor_pos_canvas: None,
+            header_hits: Vec::new(),
+            selecting: false,
+            sel_anchor: None,
+            sel_end: None,
+            last_click: None,
+            ime_preedit: None,
+            last_ime_cursor: None,
+            dirty: true,
+        }
+    }
+
+    pub fn summary(&self, is_active: bool) -> TerminalTabInfo {
+        let osc = self.parser.screen().title().trim();
+        let subtitle = if let Some(ref ex) = self.exited_status {
+            format!("{} · {ex}", self.active_shell)
+        } else if !osc.is_empty() {
+            format!("{} · {osc}", self.active_shell)
+        } else if let Some(ref tag) = self.elevated_tag {
+            format!("{} · {} [{tag}]", self.active_shell, self.os_name)
+        } else {
+            format!("{} · {}", self.active_shell, self.os_name)
+        };
+        TerminalTabInfo {
+            terminal_id: self.terminal_id,
+            title: format!("终端 {}", self.label_index),
+            active_shell: self.active_shell.clone(),
+            subtitle,
+            exited: self.exited_status.is_some(),
+            is_active,
+        }
+    }
+
+    /// Returns `true` if the OSC terminal title changed (so the switcher popover can refresh).
+    pub fn push_output(&mut self, bytes: &[u8]) -> bool {
         let prev_title = self.parser.screen().title().to_string();
         self.parser.process(bytes);
-        if self.parser.screen().title() != prev_title {
-            self.update_window_title();
-        }
         self.dirty = true;
+        self.parser.screen().title() != prev_title
     }
 
     pub fn on_shell_switched(
@@ -1246,12 +1618,13 @@ impl TerminalWindowState {
         self.sel_anchor = None;
         self.sel_end = None;
         self.parser = VtParser::new(self.rows, self.cols, SCROLLBACK_LIMIT);
-        self.update_window_title();
         self.dirty = true;
     }
 
     pub fn on_exited(&mut self, code: i32) {
-        let msg = format!("\r\n\x1b[90m[远程终端会话已结束，退出码: {code} — 点击上方 Shell 标签可重新打开]\x1b[0m\r\n");
+        let msg = format!(
+            "\r\n\x1b[90m[远程终端会话已结束，退出码: {code} — 点击上方 Shell 标签可重新打开]\x1b[0m\r\n"
+        );
         self.parser.process(msg.as_bytes());
         self.exited_status = Some(format!("已退出 ({code})"));
         self.dirty = true;
@@ -1264,69 +1637,14 @@ impl TerminalWindowState {
         self.dirty = true;
     }
 
-    fn recalc_grid_and_resize(&mut self) {
-        let s = self.window.scale_factor().clamp(1.0, 2.5) as f32;
-        let font_px = (f32::from(self.font_px_logical) * s)
-            .round()
-            .clamp(11.0, 56.0) as u16;
-        let (cw, ch) = self.atlas.cell_metrics(font_px);
-        self.cell_w = cw;
-        self.cell_h = ch;
-        self.header_h = (36.0 * s).round() as u32;
-        self.pad_x = (10.0 * s).round() as u32;
-        self.pad_y = (8.0 * s).round() as u32;
-
-        let new_cols = self
-            .surface_config
-            .width
-            .saturating_sub(self.pad_x * 2 + (8.0 * s).round() as u32)
-            .checked_div(cw)
-            .unwrap_or(80)
-            .clamp(20, 400) as u16;
-        let new_rows = self
-            .surface_config
-            .height
-            .saturating_sub(self.header_h + self.pad_y * 2)
-            .checked_div(ch)
-            .unwrap_or(24)
-            .clamp(5, 200) as u16;
-
-        if new_cols != self.cols || new_rows != self.rows {
-            self.cols = new_cols;
-            self.rows = new_rows;
-            self.parser.set_size(new_rows, new_cols);
-            self.sel_anchor = None;
-            self.sel_end = None;
-            let _ = self.tx_to_net.send(TerminalOutbound::Resize {
-                cols: new_cols,
-                rows: new_rows,
-            });
-        }
+    pub fn on_blur(&mut self) {
+        self.selecting = false;
+        self.ime_preedit = None;
         self.dirty = true;
     }
 
-    pub fn resize_surface(&mut self, device: &wgpu::Device, size: PhysicalSize<u32>) {
-        if size.width == 0 || size.height == 0 {
-            return;
-        }
-        self.surface_config.width = size.width;
-        self.surface_config.height = size.height;
-        self.surface.configure(device, &self.surface_config);
-        if self.tex_w != size.width || self.tex_h != size.height {
-            let (tex, bg) = Self::create_texture(
-                device,
-                &self.bind_group_layout,
-                &self.sampler,
-                size.width,
-                size.height,
-            );
-            self.tex = tex;
-            self.bind_group = bg;
-            self.tex_w = size.width;
-            self.tex_h = size.height;
-            self.pixels.resize((size.width * size.height * 4) as usize, 0);
-        }
-        self.recalc_grid_and_resize();
+    pub fn close_remote(&self) {
+        let _ = self.tx_to_net.send(TerminalOutbound::Close);
     }
 
     fn px_to_cell(&self, x: f64, y: f64) -> Option<CellPos> {
@@ -1411,20 +1729,6 @@ impl TerminalWindowState {
         }
     }
 
-    fn apply_zoom(&mut self, delta: i8) {
-        let next = if delta == 0 {
-            DEFAULT_FONT_PX
-        } else if delta > 0 {
-            self.font_px_logical.saturating_add(1).min(MAX_FONT_PX)
-        } else {
-            self.font_px_logical.saturating_sub(1).max(MIN_FONT_PX)
-        };
-        if next != self.font_px_logical {
-            self.font_px_logical = next;
-            self.recalc_grid_and_resize();
-        }
-    }
-
     fn send_sgr_mouse(&self, btn_code: u8, cell: CellPos, pressed: bool) {
         let suffix = if pressed { 'M' } else { 'm' };
         let seq = format!(
@@ -1437,7 +1741,14 @@ impl TerminalWindowState {
         let _ = self.tx_to_net.send(TerminalOutbound::Data(seq.into_bytes()));
     }
 
-    fn handle_header_action(&mut self, action: HeaderAction) {
+    fn find_header_hit(&self, x: u32, y: u32) -> Option<HeaderAction> {
+        self.header_hits
+            .iter()
+            .find(|h| x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h)
+            .map(|h| h.action.clone())
+    }
+
+    fn handle_header_action(&mut self, action: HeaderAction) -> TerminalUiOutcome {
         match action {
             HeaderAction::SwitchShell(shell_id) => {
                 let _ = self.tx_to_net.send(TerminalOutbound::SwitchShell {
@@ -1445,323 +1756,321 @@ impl TerminalWindowState {
                     cols: self.cols,
                     rows: self.rows,
                 });
+                TerminalUiOutcome::None
             }
-            HeaderAction::ZoomOut => self.apply_zoom(-1),
-            HeaderAction::ZoomIn => self.apply_zoom(1),
+            HeaderAction::OpenFontSettings => TerminalUiOutcome::ToggleFontPopover,
             HeaderAction::ClearScreen => {
                 self.snap_to_live_bottom();
                 self.parser.process(b"\x1b[2J\x1b[3J\x1b[H");
                 let _ = self.tx_to_net.send(TerminalOutbound::Data(vec![0x0C]));
                 self.dirty = true;
+                TerminalUiOutcome::Redraw
             }
-            HeaderAction::NewWindow => {
+            HeaderAction::NewTerminal => {
                 let _ = self.tx_to_net.send(TerminalOutbound::OpenNewWindow);
+                TerminalUiOutcome::None
+            }
+            HeaderAction::CloseTerminal => {
+                self.close_remote();
+                TerminalUiOutcome::CloseThis
+            }
+            HeaderAction::BackToDesktop => TerminalUiOutcome::BackToDesktop,
+        }
+    }
+
+    pub fn handle_ime(&mut self, ime: Ime) -> TerminalUiOutcome {
+        match ime {
+            Ime::Enabled => TerminalUiOutcome::None,
+            Ime::Preedit(text, _) => {
+                self.ime_preedit = if text.is_empty() { None } else { Some(text) };
+                self.dirty = true;
+                TerminalUiOutcome::Redraw
+            }
+            Ime::Commit(text) => {
+                self.ime_preedit = None;
+                if !text.is_empty() {
+                    self.snap_to_live_bottom();
+                    let _ = self
+                        .tx_to_net
+                        .send(TerminalOutbound::Data(text.into_bytes()));
+                }
+                self.dirty = true;
+                TerminalUiOutcome::Redraw
+            }
+            Ime::Disabled => {
+                if self.ime_preedit.take().is_some() {
+                    self.dirty = true;
+                    TerminalUiOutcome::Redraw
+                } else {
+                    TerminalUiOutcome::None
+                }
             }
         }
     }
 
-    /// Processes one `winit::WindowEvent` belonging exclusively to this terminal window.
-    /// Returns `true` if the window should be closed & removed.
-    pub fn handle_window_event(
+    pub fn handle_keyboard(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        event: WindowEvent,
-    ) -> bool {
-        match event {
-            WindowEvent::CloseRequested => {
-                let _ = self.tx_to_net.send(TerminalOutbound::Close);
-                return true;
+        event: &KeyEvent,
+        mods: ModifiersState,
+    ) -> TerminalUiOutcome {
+        let screen = self.parser.screen();
+        let action = encode_terminal_key_event(
+            event,
+            mods,
+            screen.application_cursor(),
+            screen.alternate_screen(),
+            self.normalized_selection().is_some(),
+        );
+        match action {
+            TerminalKeyAction::Bytes(bytes) => {
+                self.snap_to_live_bottom();
+                let _ = self.tx_to_net.send(TerminalOutbound::Data(bytes));
             }
-            WindowEvent::Focused(focused) => {
-                self.focused = focused;
-                if !focused {
-                    self.modifiers = ModifiersState::empty();
-                    self.selecting = false;
-                }
+            TerminalKeyAction::CopySelection => {
+                let _ = self.copy_selection_to_clipboard();
+            }
+            TerminalKeyAction::PasteClipboard => {
+                self.paste_clipboard_to_pty();
+            }
+            TerminalKeyAction::SelectAll => {
+                self.sel_anchor = Some(CellPos { row: 0, col: 0 });
+                self.sel_end = Some(CellPos {
+                    row: self.rows.saturating_sub(1),
+                    col: self.cols.saturating_sub(1),
+                });
                 self.dirty = true;
             }
-            WindowEvent::ModifiersChanged(m) => {
-                self.modifiers = m.state();
+            TerminalKeyAction::ZoomDelta(d) => return TerminalUiOutcome::ZoomDelta(d),
+            TerminalKeyAction::ScrollPage(dir) => {
+                let step = usize::from(self.rows.saturating_sub(2).max(1));
+                let next = if dir > 0 {
+                    self.scrollback_offset.saturating_add(step)
+                } else {
+                    self.scrollback_offset.saturating_sub(step)
+                };
+                self.set_scrollback_clamped(next);
             }
-            WindowEvent::Resized(new_size) => {
-                self.resize_surface(device, new_size);
-                self.render(device, queue);
+            TerminalKeyAction::ScrollTop => self.set_scrollback_clamped(SCROLLBACK_LIMIT),
+            TerminalKeyAction::ScrollBottom => self.set_scrollback_clamped(0),
+            TerminalKeyAction::ClearScreen => {
+                self.snap_to_live_bottom();
+                self.parser.process(b"\x1b[2J\x1b[3J\x1b[H");
+                let _ = self.tx_to_net.send(TerminalOutbound::Data(vec![0x0C]));
+                self.dirty = true;
             }
-            WindowEvent::ScaleFactorChanged { .. } => {
-                let sz = self.window.inner_size();
-                self.resize_surface(device, sz);
-                self.render(device, queue);
+            TerminalKeyAction::OpenNewTerminal => {
+                let _ = self.tx_to_net.send(TerminalOutbound::OpenNewWindow);
             }
-            WindowEvent::RedrawRequested => {
-                self.render(device, queue);
+            TerminalKeyAction::CloseWindow => {
+                self.close_remote();
+                return TerminalUiOutcome::CloseThis;
             }
-            WindowEvent::Ime(ime) => match ime {
-                Ime::Enabled => {}
-                Ime::Preedit(text, _) => {
-                    self.ime_preedit = if text.is_empty() { None } else { Some(text) };
-                    self.dirty = true;
-                    self.render(device, queue);
-                }
-                Ime::Commit(text) => {
-                    self.ime_preedit = None;
-                    if !text.is_empty() {
-                        self.snap_to_live_bottom();
-                        let _ = self
-                            .tx_to_net
-                            .send(TerminalOutbound::Data(text.into_bytes()));
-                    }
-                    self.dirty = true;
-                    self.render(device, queue);
-                }
-                Ime::Disabled => {
-                    if self.ime_preedit.take().is_some() {
+            TerminalKeyAction::None => {}
+        }
+        if self.dirty {
+            TerminalUiOutcome::Redraw
+        } else {
+            TerminalUiOutcome::None
+        }
+    }
+
+    pub fn handle_cursor_moved(
+        &mut self,
+        cx: f64,
+        cy: f64,
+        mods: ModifiersState,
+    ) -> (TerminalUiOutcome, CursorIcon) {
+        let prev_in_header = self
+            .cursor_pos_canvas
+            .is_some_and(|(_, py)| (py.max(0.0) as u32) < self.header_h);
+        self.cursor_pos_canvas = Some((cx, cy));
+        let in_header = (cy.max(0.0) as u32) < self.header_h;
+        let icon = if in_header {
+            let over_btn = self
+                .find_header_hit(cx.max(0.0) as u32, cy.max(0.0) as u32)
+                .is_some();
+            self.dirty = true;
+            if over_btn {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            }
+        } else {
+            if prev_in_header {
+                self.dirty = true;
+            }
+            if self.selecting {
+                if let Some(cell) = self.px_to_cell(cx, cy) {
+                    if self.sel_end != Some(cell) {
+                        self.sel_end = Some(cell);
                         self.dirty = true;
-                        self.render(device, queue);
                     }
                 }
-            },
-            WindowEvent::KeyboardInput { event, .. } => {
-                let screen = self.parser.screen();
-                let action = encode_terminal_key_event(
-                    &event,
-                    self.modifiers,
-                    screen.application_cursor(),
-                    screen.alternate_screen(),
-                    self.normalized_selection().is_some(),
-                );
-                match action {
-                    TerminalKeyAction::Bytes(bytes) => {
-                        self.snap_to_live_bottom();
-                        let _ = self.tx_to_net.send(TerminalOutbound::Data(bytes));
+            } else if !mods.shift_key()
+                && matches!(
+                    self.parser.screen().mouse_protocol_mode(),
+                    MouseProtocolMode::AnyMotion
+                )
+            {
+                if let Some(cell) = self.px_to_cell(cx, cy) {
+                    self.send_sgr_mouse(35, cell, true);
+                }
+            }
+            CursorIcon::Text
+        };
+        let out = if self.dirty {
+            TerminalUiOutcome::Redraw
+        } else {
+            TerminalUiOutcome::None
+        };
+        (out, icon)
+    }
+
+    pub fn handle_mouse_input(
+        &mut self,
+        state: ElementState,
+        button: MouseButton,
+        cx: f64,
+        cy: f64,
+        mods: ModifiersState,
+    ) -> TerminalUiOutcome {
+        self.cursor_pos_canvas = Some((cx, cy));
+        if (cy.max(0.0) as u32) < self.header_h {
+            if button == MouseButton::Left && state == ElementState::Pressed {
+                if let Some(action) =
+                    self.find_header_hit(cx.max(0.0) as u32, cy.max(0.0) as u32)
+                {
+                    return self.handle_header_action(action);
+                }
+            }
+            return TerminalUiOutcome::None;
+        }
+
+        let mouse_mode = self.parser.screen().mouse_protocol_mode();
+        let forward_tui_mouse = mouse_mode != MouseProtocolMode::None && !mods.shift_key();
+        if forward_tui_mouse {
+            if let Some(cell) = self.px_to_cell(cx, cy) {
+                let code = match button {
+                    MouseButton::Left => Some(0u8),
+                    MouseButton::Middle => Some(1),
+                    MouseButton::Right => Some(2),
+                    _ => None,
+                };
+                if let Some(btn) = code {
+                    let pressed = state == ElementState::Pressed;
+                    if pressed || mouse_mode != MouseProtocolMode::Press {
+                        self.send_sgr_mouse(btn, cell, pressed);
                     }
-                    TerminalKeyAction::CopySelection => {
-                        let _ = self.copy_selection_to_clipboard();
-                    }
-                    TerminalKeyAction::PasteClipboard => {
-                        self.paste_clipboard_to_pty();
-                    }
-                    TerminalKeyAction::SelectAll => {
-                        self.sel_anchor = Some(CellPos { row: 0, col: 0 });
+                }
+            }
+            return TerminalUiOutcome::None;
+        }
+
+        match (button, state) {
+            (MouseButton::Left, ElementState::Pressed) => {
+                if let Some(cell) = self.px_to_cell(cx, cy) {
+                    let click_count = match self.last_click {
+                        Some((at, prev_cell, n))
+                            if at.elapsed().as_millis() <= 420 && prev_cell == cell =>
+                        {
+                            (n % 3) + 1
+                        }
+                        _ => 1,
+                    };
+                    self.last_click = Some((Instant::now(), cell, click_count));
+                    if click_count == 2 {
+                        self.select_word_at(cell);
+                        self.selecting = false;
+                    } else if click_count == 3 {
+                        self.sel_anchor = Some(CellPos {
+                            row: cell.row,
+                            col: 0,
+                        });
                         self.sel_end = Some(CellPos {
-                            row: self.rows.saturating_sub(1),
+                            row: cell.row,
                             col: self.cols.saturating_sub(1),
                         });
-                        self.dirty = true;
-                    }
-                    TerminalKeyAction::ZoomDelta(d) => self.apply_zoom(d),
-                    TerminalKeyAction::ScrollPage(dir) => {
-                        let step = usize::from(self.rows.saturating_sub(2).max(1));
-                        let next = if dir > 0 {
-                            self.scrollback_offset.saturating_add(step)
-                        } else {
-                            self.scrollback_offset.saturating_sub(step)
-                        };
-                        self.set_scrollback_clamped(next);
-                    }
-                    TerminalKeyAction::ScrollTop => self.set_scrollback_clamped(SCROLLBACK_LIMIT),
-                    TerminalKeyAction::ScrollBottom => self.set_scrollback_clamped(0),
-                    TerminalKeyAction::ClearScreen => {
-                        self.snap_to_live_bottom();
-                        self.parser.process(b"\x1b[2J\x1b[3J\x1b[H");
-                        let _ = self.tx_to_net.send(TerminalOutbound::Data(vec![0x0C]));
-                        self.dirty = true;
-                    }
-                    TerminalKeyAction::OpenNewTerminal => {
-                        let _ = self.tx_to_net.send(TerminalOutbound::OpenNewWindow);
-                    }
-                    TerminalKeyAction::CloseWindow => {
-                        let _ = self.tx_to_net.send(TerminalOutbound::Close);
-                        return true;
-                    }
-                    TerminalKeyAction::None => {}
-                }
-                if self.dirty {
-                    self.render(device, queue);
-                }
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                let prev_in_header = self
-                    .cursor_pos_px
-                    .is_some_and(|p| (p.y as u32) < self.header_h);
-                self.cursor_pos_px = Some(position);
-                let in_header = (position.y as u32) < self.header_h;
-                if in_header {
-                    let over_btn = self.find_header_hit(position.x as u32, position.y as u32).is_some();
-                    self.window.set_cursor(if over_btn {
-                        CursorIcon::Pointer
+                        self.selecting = false;
                     } else {
-                        CursorIcon::Default
-                    });
+                        self.selecting = true;
+                        self.sel_anchor = Some(cell);
+                        self.sel_end = Some(cell);
+                    }
                     self.dirty = true;
-                } else {
-                    self.window.set_cursor(CursorIcon::Text);
-                    if prev_in_header {
+                }
+            }
+            (MouseButton::Left, ElementState::Released) => {
+                if self.selecting {
+                    self.selecting = false;
+                    if self.sel_anchor == self.sel_end {
+                        self.sel_anchor = None;
+                        self.sel_end = None;
                         self.dirty = true;
                     }
-                    if self.selecting {
-                        if let Some(cell) = self.px_to_cell(position.x, position.y) {
-                            if self.sel_end != Some(cell) {
-                                self.sel_end = Some(cell);
-                                self.dirty = true;
-                            }
-                        }
-                    } else if !self.modifiers.shift_key()
-                        && matches!(
-                            self.parser.screen().mouse_protocol_mode(),
-                            MouseProtocolMode::AnyMotion
-                        )
-                    {
-                        if let Some(cell) = self.px_to_cell(position.x, position.y) {
-                            self.send_sgr_mouse(35, cell, true);
-                        }
-                    }
-                }
-                if self.dirty {
-                    self.render(device, queue);
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let Some(pos) = self.cursor_pos_px else {
-                    return false;
-                };
-                if (pos.y as u32) < self.header_h {
-                    if button == MouseButton::Left && state == ElementState::Pressed {
-                        if let Some(action) = self.find_header_hit(pos.x as u32, pos.y as u32) {
-                            self.handle_header_action(action);
-                            if self.dirty {
-                                self.render(device, queue);
-                            }
-                        }
-                    }
-                    return false;
-                }
-
-                let mouse_mode = self.parser.screen().mouse_protocol_mode();
-                let forward_tui_mouse =
-                    mouse_mode != MouseProtocolMode::None && !self.modifiers.shift_key();
-
-                if forward_tui_mouse {
-                    if let Some(cell) = self.px_to_cell(pos.x, pos.y) {
-                        let code = match button {
-                            MouseButton::Left => Some(0u8),
-                            MouseButton::Middle => Some(1),
-                            MouseButton::Right => Some(2),
-                            _ => None,
-                        };
-                        if let Some(btn) = code {
-                            let pressed = state == ElementState::Pressed;
-                            if pressed || mouse_mode != MouseProtocolMode::Press {
-                                self.send_sgr_mouse(btn, cell, pressed);
-                            }
-                        }
-                    }
-                    return false;
-                }
-
-                match (button, state) {
-                    (MouseButton::Left, ElementState::Pressed) => {
-                        if let Some(cell) = self.px_to_cell(pos.x, pos.y) {
-                            let click_count = match self.last_click {
-                                Some((at, prev_cell, n))
-                                    if at.elapsed().as_millis() <= 420 && prev_cell == cell =>
-                                {
-                                    (n % 3) + 1
-                                }
-                                _ => 1,
-                            };
-                            self.last_click = Some((Instant::now(), cell, click_count));
-                            if click_count == 2 {
-                                self.select_word_at(cell);
-                                self.selecting = false;
-                            } else if click_count == 3 {
-                                self.sel_anchor = Some(CellPos {
-                                    row: cell.row,
-                                    col: 0,
-                                });
-                                self.sel_end = Some(CellPos {
-                                    row: cell.row,
-                                    col: self.cols.saturating_sub(1),
-                                });
-                                self.selecting = false;
-                            } else {
-                                self.selecting = true;
-                                self.sel_anchor = Some(cell);
-                                self.sel_end = Some(cell);
-                            }
-                            self.dirty = true;
-                        }
-                    }
-                    (MouseButton::Left, ElementState::Released) => {
-                        if self.selecting {
-                            self.selecting = false;
-                            if self.sel_anchor == self.sel_end {
-                                self.sel_anchor = None;
-                                self.sel_end = None;
-                                self.dirty = true;
-                            }
-                        }
-                    }
-                    (MouseButton::Right, ElementState::Pressed) => {
-                        if !self.copy_selection_to_clipboard() {
-                            self.paste_clipboard_to_pty();
-                        }
-                    }
-                    (MouseButton::Middle, ElementState::Pressed) => {
-                        self.paste_clipboard_to_pty();
-                    }
-                    _ => {}
-                }
-                if self.dirty {
-                    self.render(device, queue);
+            (MouseButton::Right, ElementState::Pressed) => {
+                if !self.copy_selection_to_clipboard() {
+                    self.paste_clipboard_to_pty();
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let lines: i32 = match delta {
-                    MouseScrollDelta::LineDelta(_, ly) => (ly * 3.0).round() as i32,
-                    MouseScrollDelta::PixelDelta(px) => (px.y / 18.0).round() as i32,
-                };
-                if lines == 0 {
-                    return false;
-                }
-                let screen = self.parser.screen();
-                if screen.mouse_protocol_mode() != MouseProtocolMode::None
-                    && !self.modifiers.shift_key()
-                {
-                    if let Some(pos) = self.cursor_pos_px {
-                        if let Some(cell) = self.px_to_cell(pos.x, pos.y) {
-                            let btn = if lines > 0 { 64 } else { 65 };
-                            for _ in 0..lines.unsigned_abs().clamp(1, 5) {
-                                self.send_sgr_mouse(btn, cell, true);
-                            }
-                        }
-                    }
-                } else if screen.alternate_screen() {
-                    // Emulate modern terminals (Windows Terminal / Alacritty / iTerm2): wheel
-                    // inside `less` / `man` / `git log` translates cleanly to Up/Down arrows!
-                    let key_byte = if lines > 0 { b'A' } else { b'B' };
-                    let seq = encode_cursor_key(key_byte, screen.application_cursor(), 0);
-                    let mut batch = Vec::new();
-                    for _ in 0..lines.unsigned_abs().clamp(1, 4) {
-                        batch.extend_from_slice(&seq);
-                    }
-                    let _ = self.tx_to_net.send(TerminalOutbound::Data(batch));
-                } else {
-                    let next = if lines > 0 {
-                        self.scrollback_offset.saturating_add(lines as usize)
-                    } else {
-                        self.scrollback_offset
-                            .saturating_sub(lines.unsigned_abs() as usize)
-                    };
-                    self.set_scrollback_clamped(next);
-                    if self.dirty {
-                        self.render(device, queue);
-                    }
-                }
+            (MouseButton::Middle, ElementState::Pressed) => {
+                self.paste_clipboard_to_pty();
             }
             _ => {}
         }
-        false
+
+        if self.dirty {
+            TerminalUiOutcome::Redraw
+        } else {
+            TerminalUiOutcome::None
+        }
+    }
+
+    pub fn handle_mouse_wheel(
+        &mut self,
+        delta: MouseScrollDelta,
+        mods: ModifiersState,
+    ) -> TerminalUiOutcome {
+        let lines: i32 = match delta {
+            MouseScrollDelta::LineDelta(_, ly) => (ly * 3.0).round() as i32,
+            MouseScrollDelta::PixelDelta(px) => (px.y / 18.0).round() as i32,
+        };
+        if lines == 0 {
+            return TerminalUiOutcome::None;
+        }
+        let screen = self.parser.screen();
+        if screen.mouse_protocol_mode() != MouseProtocolMode::None && !mods.shift_key() {
+            if let Some((cx, cy)) = self.cursor_pos_canvas {
+                if let Some(cell) = self.px_to_cell(cx, cy) {
+                    let btn = if lines > 0 { 64 } else { 65 };
+                    for _ in 0..lines.unsigned_abs().clamp(1, 5) {
+                        self.send_sgr_mouse(btn, cell, true);
+                    }
+                }
+            }
+        } else if screen.alternate_screen() {
+            let key_byte = if lines > 0 { b'A' } else { b'B' };
+            let seq = encode_cursor_key(key_byte, screen.application_cursor(), 0);
+            let mut batch = Vec::new();
+            for _ in 0..lines.unsigned_abs().clamp(1, 4) {
+                batch.extend_from_slice(&seq);
+            }
+            let _ = self.tx_to_net.send(TerminalOutbound::Data(batch));
+        } else {
+            let next = if lines > 0 {
+                self.scrollback_offset.saturating_add(lines as usize)
+            } else {
+                self.scrollback_offset
+                    .saturating_sub(lines.unsigned_abs() as usize)
+            };
+            self.set_scrollback_clamped(next);
+        }
+        if self.dirty {
+            TerminalUiOutcome::Redraw
+        } else {
+            TerminalUiOutcome::None
+        }
     }
 
     fn select_word_at(&mut self, cell: CellPos) {
@@ -1801,150 +2110,74 @@ impl TerminalWindowState {
         });
     }
 
-    fn find_header_hit(&self, x: u32, y: u32) -> Option<HeaderAction> {
-        self.header_hits
-            .iter()
-            .find(|h| x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h)
-            .map(|h| h.action.clone())
-    }
-
-    pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let w = self.tex_w;
-        let h = self.tex_h;
-        if w == 0 || h == 0 {
-            return;
-        }
-        self.rasterize_cpu();
-        self.dirty = false;
-
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &self.pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w * 4),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        let frame = match self.surface.get_current_texture() {
-            Ok(f) => f,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(device, &self.surface_config);
-                return;
-            }
-            Err(_) => return,
-        };
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Terminal Blit Encoder"),
-        });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Terminal Blit Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.058,
-                            g: 0.066,
-                            b: 0.102,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        queue.submit(std::iter::once(encoder.finish()));
-        frame.present();
-    }
-
-    fn rasterize_cpu(&mut self) {
-        let w = self.tex_w;
-        let h = self.tex_h;
-        let s = self.window.scale_factor().clamp(1.0, 2.5) as f32;
-        let font_px = (f32::from(self.font_px_logical) * s)
-            .round()
-            .clamp(11.0, 56.0) as u16;
+    #[allow(clippy::too_many_arguments)]
+    fn rasterize_into(
+        &mut self,
+        pixels: &mut [u8],
+        atlas: &mut glyph_backend::MonoFontAtlas,
+        w: u32,
+        h: u32,
+        s: f32,
+        font_px: u16,
+        font_size_logical: u16,
+        top_px: u32,
+        focused: bool,
+        window: &Window,
+    ) {
         let ui_px = (12.0 * s).round().clamp(11.0, 28.0) as u16;
 
         // 1. Fill terminal canvas background
-        for px in self.pixels.chunks_exact_mut(4) {
+        for px in pixels.chunks_exact_mut(4) {
             px.copy_from_slice(&TERM_BG);
         }
 
-        // 2. Render dark header bar (status dot + peer + OS + Shell switcher pills + quick actions)
+        // 2. Dark sub-header bar (status dot + terminal # + OS + Shell switcher pills + quick actions)
         let header_h = self.header_h.min(h);
-        fill_rect(&mut self.pixels, w, h, 0, 0, w, header_h, HEADER_BG);
+        fill_rect(pixels, w, h, 0, 0, w, header_h, HEADER_BG);
         if header_h > 0 {
-            fill_rect(
-                &mut self.pixels,
-                w,
-                h,
-                0,
-                header_h - 1,
-                w,
-                1,
-                HEADER_DIVIDER,
-            );
+            fill_rect(pixels, w, h, 0, header_h - 1, w, 1, HEADER_DIVIDER);
         }
         self.header_hits.clear();
-        let hover_px = self.cursor_pos_px.map(|p| (p.x.max(0.0) as u32, p.y.max(0.0) as u32));
+        let hover_px = self
+            .cursor_pos_canvas
+            .map(|(x, y)| (x.max(0.0) as u32, y.max(0.0) as u32));
         let pad = (10.0 * s).round() as u32;
-        let pill_h = ((24.0 * s).round() as u32).min(header_h.saturating_sub(6));
-        let pill_y = (header_h.saturating_sub(pill_h)) / 2;
+        let pill_h = ((22.0 * s).round() as u32).min(header_h.saturating_sub(6));
+        let pill_y = header_h.saturating_sub(pill_h) / 2;
         let gap = (6.0 * s).round() as u32;
 
-        // Right-side header controls: `cols×rows`, `+ 新开`, `清屏`, `A+`, `A-`
+        // Right-side controls: `cols×rows`, `关闭`, `← 桌面`, `+ 新建`, `清屏`, `A+`, `A-`
         let mut rx = w.saturating_sub(pad);
         let dim_txt = if self.scrollback_offset > 0 {
             format!("↑{} · {}×{}", self.scrollback_offset, self.cols, self.rows)
         } else {
             format!("{}×{}", self.cols, self.rows)
         };
-        let dim_g = self.atlas.get_ui_label(&dim_txt, ui_px, false).clone();
-        if rx > dim_g.w + (200.0 * s).round() as u32 {
+        let dim_g = atlas.get_ui_label(&dim_txt, ui_px, false).clone();
+        if rx > dim_g.w + (260.0 * s).round() as u32 {
             rx = rx.saturating_sub(dim_g.w);
             blit_glyph(
-                &mut self.pixels,
+                pixels,
                 w,
                 h,
                 rx,
-                (header_h.saturating_sub(dim_g.h)) / 2,
+                header_h.saturating_sub(dim_g.h) / 2,
                 &dim_g,
                 PILL_MUTED,
             );
             rx = rx.saturating_sub(gap + (4.0 * s).round() as u32);
         }
 
-        let right_actions = [
-            ("+ 新开", HeaderAction::NewWindow),
-            ("清屏", HeaderAction::ClearScreen),
-            ("A+", HeaderAction::ZoomIn),
-            ("A-", HeaderAction::ZoomOut),
+        let font_btn_lbl = format!("Aa 字体 {font_size_logical}");
+        let right_actions: [(&str, HeaderAction, bool); 5] = [
+            ("关闭", HeaderAction::CloseTerminal, true),
+            ("返回桌面", HeaderAction::BackToDesktop, false),
+            ("+ 新建", HeaderAction::NewTerminal, false),
+            ("清屏", HeaderAction::ClearScreen, false),
+            (&font_btn_lbl, HeaderAction::OpenFontSettings, false),
         ];
-        for (lbl, act) in right_actions {
-            let g = self.atlas.get_ui_label(lbl, ui_px, false).clone();
+        for (lbl, act, is_danger) in right_actions {
+            let g = atlas.get_ui_label(lbl, ui_px, false).clone();
             let bw = g.w + (14.0 * s).round() as u32;
             if rx < bw + (140.0 * s).round() as u32 {
                 break;
@@ -1952,22 +2185,18 @@ impl TerminalWindowState {
             let bx = rx - bw;
             let hov = hover_px
                 .is_some_and(|(hx, hy)| hx >= bx && hx < bx + bw && hy >= pill_y && hy < pill_y + pill_h);
-            fill_rect(
-                &mut self.pixels,
-                w,
-                h,
-                bx,
-                pill_y,
-                bw,
-                pill_h,
-                if hov { PILL_HOV } else { PILL_BG },
-            );
+            let bg = if hov {
+                if is_danger { PILL_DANGER_HOV } else { PILL_HOV }
+            } else {
+                PILL_BG
+            };
+            fill_rect(pixels, w, h, bx, pill_y, bw, pill_h, bg);
             blit_glyph(
-                &mut self.pixels,
+                pixels,
                 w,
                 h,
-                bx + (bw.saturating_sub(g.w)) / 2,
-                pill_y + (pill_h.saturating_sub(g.h)) / 2,
+                bx + bw.saturating_sub(g.w) / 2,
+                pill_y + pill_h.saturating_sub(g.h) / 2,
                 &g,
                 if hov { [255, 255, 255, 255] } else { PILL_TEXT },
             );
@@ -1981,7 +2210,7 @@ impl TerminalWindowState {
             rx = bx.saturating_sub(gap);
         }
 
-        // Left-side header: live status dot + peer/OS label + elevated tag + Shell switcher pills
+        // Left-side sub-header: live status dot + `终端 N · OS` + elevated tag + Shell switcher pills
         let mut lx = pad;
         let dot_sz = (8.0 * s).round().max(6.0) as u32;
         let dot_col = if self.exited_status.is_some() {
@@ -1990,49 +2219,49 @@ impl TerminalWindowState {
             [16, 185, 129, 255]
         };
         fill_rect(
-            &mut self.pixels,
+            pixels,
             w,
             h,
             lx,
-            (header_h.saturating_sub(dot_sz)) / 2,
+            header_h.saturating_sub(dot_sz) / 2,
             dot_sz,
             dot_sz,
             dot_col,
         );
         lx += dot_sz + (8.0 * s).round() as u32;
 
-        let peer_head = if let Some(ref ex) = self.exited_status {
-            format!("{} · {} ({ex})", self.peer_label, self.os_name)
+        let head_lbl = if let Some(ref ex) = self.exited_status {
+            format!("终端 {} · {} ({ex})", self.label_index, self.os_name)
         } else {
-            format!("{} · {}", self.peer_label, self.os_name)
+            format!("终端 {} · {}", self.label_index, self.os_name)
         };
-        let peer_g = self.atlas.get_ui_label(&peer_head, ui_px, true).clone();
-        let max_peer_w = rx.saturating_sub(lx + (12.0 * s).round() as u32);
-        if max_peer_w > 24 {
+        let head_g = atlas.get_ui_label(&head_lbl, ui_px, true).clone();
+        let max_head_w = rx.saturating_sub(lx + (12.0 * s).round() as u32);
+        if max_head_w > 24 {
             blit_glyph_clipped(
-                &mut self.pixels,
+                pixels,
                 w,
                 h,
                 lx,
-                (header_h.saturating_sub(peer_g.h)) / 2,
-                max_peer_w,
-                &peer_g,
+                header_h.saturating_sub(head_g.h) / 2,
+                max_head_w,
+                &head_g,
                 [241, 245, 249, 255],
             );
-            lx += peer_g.w.min(max_peer_w) + (10.0 * s).round() as u32;
+            lx += head_g.w.min(max_head_w) + (10.0 * s).round() as u32;
         }
 
         if let Some(ref tag) = self.elevated_tag {
-            let tg = self.atlas.get_ui_label(tag, ui_px, true).clone();
+            let tg = atlas.get_ui_label(tag, ui_px, true).clone();
             let tw = tg.w + (12.0 * s).round() as u32;
             if lx + tw + gap < rx {
-                fill_rect(&mut self.pixels, w, h, lx, pill_y, tw, pill_h, [180, 83, 9, 220]);
+                fill_rect(pixels, w, h, lx, pill_y, tw, pill_h, [180, 83, 9, 220]);
                 blit_glyph(
-                    &mut self.pixels,
+                    pixels,
                     w,
                     h,
-                    lx + (tw.saturating_sub(tg.w)) / 2,
-                    pill_y + (pill_h.saturating_sub(tg.h)) / 2,
+                    lx + tw.saturating_sub(tg.w) / 2,
+                    pill_y + pill_h.saturating_sub(tg.h) / 2,
                     &tg,
                     [254, 243, 199, 255],
                 );
@@ -2040,12 +2269,11 @@ impl TerminalWindowState {
             }
         }
 
-        // Clickable Shell Switcher pills (e.g. `PowerShell 7`, `PowerShell`, `CMD`, `WSL`, `zsh`, `bash`)
         let shells_snapshot = self.available_shells.clone();
         for (shell_id, shell_lbl) in shells_snapshot {
             let is_active = self.active_shell.eq_ignore_ascii_case(&shell_lbl)
                 || self.active_shell.eq_ignore_ascii_case(&shell_id);
-            let sg = self.atlas.get_ui_label(&shell_lbl, ui_px, is_active).clone();
+            let sg = atlas.get_ui_label(&shell_lbl, ui_px, is_active).clone();
             let sw = sg.w + (16.0 * s).round() as u32;
             if lx + sw + gap > rx {
                 break;
@@ -2064,13 +2292,13 @@ impl TerminalWindowState {
             } else {
                 PILL_TEXT
             };
-            fill_rect(&mut self.pixels, w, h, lx, pill_y, sw, pill_h, bg);
+            fill_rect(pixels, w, h, lx, pill_y, sw, pill_h, bg);
             blit_glyph(
-                &mut self.pixels,
+                pixels,
                 w,
                 h,
-                lx + (sw.saturating_sub(sg.w)) / 2,
-                pill_y + (pill_h.saturating_sub(sg.h)) / 2,
+                lx + sw.saturating_sub(sg.w) / 2,
+                pill_y + pill_h.saturating_sub(sg.h) / 2,
                 &sg,
                 fg,
             );
@@ -2093,12 +2321,12 @@ impl TerminalWindowState {
         let cursor_pos = self.parser.screen().cursor_position();
         let show_cursor = self.scrollback_offset == 0 && !self.parser.screen().hide_cursor();
 
-        // Update OS IME candidate-window anchor whenever cursor cell changes
-        if self.focused && self.last_ime_cursor != Some(cursor_pos) {
+        // Update OS IME candidate-window anchor in full window coordinates (including `top_px`)
+        if focused && self.last_ime_cursor != Some(cursor_pos) {
             self.last_ime_cursor = Some(cursor_pos);
             let cx = grid_x0 + u32::from(cursor_pos.1) * cw;
-            let cy = grid_y0 + u32::from(cursor_pos.0) * ch;
-            self.window.set_ime_cursor_area(
+            let cy = top_px + grid_y0 + u32::from(cursor_pos.0) * ch;
+            window.set_ime_cursor_area(
                 PhysicalPosition::new(cx as i32, cy as i32),
                 PhysicalSize::new(cw, ch),
             );
@@ -2132,24 +2360,23 @@ impl TerminalWindowState {
                     std::mem::swap(&mut fg, &mut bg);
                 }
                 let is_cursor = show_cursor && cursor_pos == (r, c);
-                if is_cursor && self.focused {
+                if is_cursor && focused {
                     bg = CURSOR_BG;
                     fg = CURSOR_FG;
                 }
                 if bg != TERM_BG {
-                    fill_rect(&mut self.pixels, w, h, px, py, cell_span_w, ch, bg);
+                    fill_rect(pixels, w, h, px, py, cell_span_w, ch, bg);
                 }
                 if let Some((s_pos, e_pos)) = sel {
                     let cur = (r, c);
                     if cur >= (s_pos.row, s_pos.col) && cur <= (e_pos.row, e_pos.col) {
-                        blend_rect(&mut self.pixels, w, h, px, py, cell_span_w, ch, SEL_BG);
+                        blend_rect(pixels, w, h, px, py, cell_span_w, ch, SEL_BG);
                     }
                 }
-                if is_cursor && !self.focused {
-                    // Hollow outline cursor when terminal window is unfocused
-                    fill_rect(&mut self.pixels, w, h, px, py, cell_span_w, 1, CURSOR_BG);
+                if is_cursor && !focused {
+                    fill_rect(pixels, w, h, px, py, cell_span_w, 1, CURSOR_BG);
                     fill_rect(
-                        &mut self.pixels,
+                        pixels,
                         w,
                         h,
                         px,
@@ -2158,9 +2385,9 @@ impl TerminalWindowState {
                         1,
                         CURSOR_BG,
                     );
-                    fill_rect(&mut self.pixels, w, h, px, py, 1, ch, CURSOR_BG);
+                    fill_rect(pixels, w, h, px, py, 1, ch, CURSOR_BG);
                     fill_rect(
-                        &mut self.pixels,
+                        pixels,
                         w,
                         h,
                         px + cell_span_w.saturating_sub(1),
@@ -2175,18 +2402,17 @@ impl TerminalWindowState {
                     let txt = cell.contents();
                     if !txt.is_empty() && txt != " " {
                         let wide_cjk = cell.is_wide() || txt.width() > 1 || !txt.is_ascii();
-                        let g = self
-                            .atlas
+                        let g = atlas
                             .get_glyph(&txt, font_px, bold, italic, wide_cjk)
                             .clone();
                         let gx = px + cell_span_w.saturating_sub(g.w) / 2;
                         let gy = py + ch.saturating_sub(g.h) / 2;
-                        blit_glyph_clipped(&mut self.pixels, w, h, gx, gy, cell_span_w, &g, fg);
+                        blit_glyph_clipped(pixels, w, h, gx, gy, cell_span_w, &g, fg);
                     }
                 }
                 if underline {
                     fill_rect(
-                        &mut self.pixels,
+                        pixels,
                         w,
                         h,
                         px,
@@ -2203,11 +2429,11 @@ impl TerminalWindowState {
         if let Some(ref preedit) = self.ime_preedit {
             let cx = grid_x0 + u32::from(cursor_pos.1) * cw;
             let cy = grid_y0 + u32::from(cursor_pos.0) * ch;
-            let g = self.atlas.get_ui_label(preedit, font_px, false).clone();
+            let g = atlas.get_ui_label(preedit, font_px, false).clone();
             let box_w = (g.w + 8).min(w.saturating_sub(cx));
-            fill_rect(&mut self.pixels, w, h, cx, cy, box_w, ch, [37, 45, 72, 255]);
+            fill_rect(pixels, w, h, cx, cy, box_w, ch, [37, 45, 72, 255]);
             fill_rect(
-                &mut self.pixels,
+                pixels,
                 w,
                 h,
                 cx,
@@ -2217,7 +2443,7 @@ impl TerminalWindowState {
                 [129, 140, 248, 255],
             );
             blit_glyph_clipped(
-                &mut self.pixels,
+                pixels,
                 w,
                 h,
                 cx + 4,
@@ -2236,7 +2462,7 @@ impl TerminalWindowState {
             let track_h = h.saturating_sub(track_y + 4);
             if track_h >= 24 {
                 fill_rect(
-                    &mut self.pixels,
+                    pixels,
                     w,
                     h,
                     sb_x,
@@ -2246,11 +2472,12 @@ impl TerminalWindowState {
                     [30, 35, 52, 200],
                 );
                 let thumb_h = (track_h / 6).max(20).min(track_h);
-                let ratio = (self.scrollback_offset as f32 / SCROLLBACK_LIMIT as f32).clamp(0.0, 1.0);
+                let ratio =
+                    (self.scrollback_offset as f32 / SCROLLBACK_LIMIT as f32).clamp(0.0, 1.0);
                 let thumb_y =
                     track_y + ((track_h - thumb_h) as f32 * (1.0 - ratio)).round() as u32;
                 fill_rect(
-                    &mut self.pixels,
+                    pixels,
                     w,
                     h,
                     sb_x,
@@ -2342,12 +2569,12 @@ mod tests {
     fn encodes_cursor_tilde_and_function_keys_accurately() {
         assert_eq!(encode_cursor_key(b'A', false, 0), b"\x1b[A");
         assert_eq!(encode_cursor_key(b'A', true, 0), b"\x1bOA");
-        assert_eq!(encode_cursor_key(b'C', false, 5), b"\x1b[1;5C"); // Ctrl+Right word jump
-        assert_eq!(encode_cursor_key(b'D', true, 3), b"\x1b[1;3D"); // Alt+Left
-        assert_eq!(encode_tilde_key(3, 0), b"\x1b[3~"); // Delete
-        assert_eq!(encode_tilde_key(5, 0), b"\x1b[5~"); // PageUp
-        assert_eq!(encode_ss3_fn(b'P', 0), b"\x1bOP"); // F1
-        assert_eq!(encode_ss3_fn(b'P', 2), b"\x1b[1;2P"); // Shift+F1
+        assert_eq!(encode_cursor_key(b'C', false, 5), b"\x1b[1;5C");
+        assert_eq!(encode_cursor_key(b'D', true, 3), b"\x1b[1;3D");
+        assert_eq!(encode_tilde_key(3, 0), b"\x1b[3~");
+        assert_eq!(encode_tilde_key(5, 0), b"\x1b[5~");
+        assert_eq!(encode_ss3_fn(b'P', 0), b"\x1bOP");
+        assert_eq!(encode_ss3_fn(b'P', 2), b"\x1b[1;2P");
         assert_eq!(xterm_mod_param(false, false, false), 0);
         assert_eq!(xterm_mod_param(true, false, false), 2);
         assert_eq!(xterm_mod_param(false, true, false), 3);
@@ -2362,7 +2589,6 @@ mod tests {
             resolve_vt_color(VtColor::Idx(1), TERM_FG, false),
             [ANSI_16[1][0], ANSI_16[1][1], ANSI_16[1][2], 255]
         );
-        // Bold brightens standard 0..7 ANSI foregrounds to 8..15
         assert_eq!(
             resolve_vt_color(VtColor::Idx(1), TERM_FG, true),
             [ANSI_16[9][0], ANSI_16[9][1], ANSI_16[9][2], 255]
@@ -2373,4 +2599,3 @@ mod tests {
         );
     }
 }
-
