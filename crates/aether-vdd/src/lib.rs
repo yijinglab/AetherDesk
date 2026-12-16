@@ -1964,6 +1964,7 @@ mod tests {
             saved_primary_was_primary: true,
             saved_primary_snap: None,
             physical_baseline: display::PhysicalMonitorSnapshot::default(),
+            headless_takeover_at: None,
             owned: true,
             keep_resident: true,
         };
