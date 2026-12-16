@@ -204,7 +204,7 @@ async fn run_tunnel_accept_loop(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _peer)) => {
-                        let _ = socket::tune_accepted_stream(&stream, tcp_notsent_lowat, socket_buf_kb);
+                        socket::tune_accepted_socket(&stream, tcp_notsent_lowat, socket_buf_kb);
                         let hub_c = Arc::clone(&hub);
                         let sd_c = Arc::clone(&shutdown);
                         let sdn_c = Arc::clone(&shutdown_notify);

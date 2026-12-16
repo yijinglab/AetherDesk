@@ -1,5 +1,5 @@
 use crate::presenter_helpers::*;
-use aether_capture::DesktopCapturer;
+use aether_capture::{CapturedDesktopFrame, DesktopCapturer};
 use aether_vdd::{SessionDisplay, VddController, VddResolution};
 use aether_codec::{clamp_max_dims_for_tier, CodecTier, ScreenEncoder, DEFAULT_MAX_OUTPUT};
 use aether_input::{clipboard_staging_root, ClipboardBridge, ClipboardItem, InputInjector};
@@ -19,7 +19,6 @@ use aether_proto::{
 use parking_lot::Mutex;
 use std::{
     collections::VecDeque,
-    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
