@@ -619,6 +619,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     let fatal_host_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let fatal_host_error_net = fatal_host_error.clone();
 
+    let initial_scale = config.scale;
     let proxy_net = SessionEventTarget::Direct(proxy.clone());
     let latest_net = latest_frame.clone();
     let fast_net = fast_move.clone();
@@ -863,7 +864,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
             dropped_files: Some(file_tx),
             surface_size: Some(size_tx),
             actions: Some(action_tx),
-            initial_scale: config.scale,
+            initial_scale,
             latest_frame: Some(latest_frame),
             proxy: Some(proxy),
             fast_move,
