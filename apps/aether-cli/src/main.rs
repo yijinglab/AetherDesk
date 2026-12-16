@@ -269,6 +269,7 @@ fn main() -> anyhow::Result<()> {
             monitor,
         } => run_viewer_session(ViewerSessionConfig {
             target,
+            peer_alias: String::new(),
             passcode,
             signal_url: Some(cli.signal_url),
             relay_url: cli.relay_url,

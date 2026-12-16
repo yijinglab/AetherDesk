@@ -2347,6 +2347,9 @@ pub async fn serve_authenticated_peer(
         let mut last_topology_mon_count = DesktopCapturer::monitor_count().max(1);
         let mut last_topology_check_at = Instant::now();
         let mut phys_return_streak: u8 = 0;
+        let fake_online_awake_streak = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let fake_online_probe_inflight = Arc::new(AtomicBool::new(false));
+        let mut last_fake_online_probe_at = Instant::now();
 
         let publish_topology = |cap: &DesktopCapturer, sess: &Option<SessionDisplay>| {
             let has_sec_vdd = sess.as_ref().is_some_and(SessionDisplay::has_second_vdd);
@@ -3097,79 +3100,146 @@ pub async fn serve_authenticated_peer(
                 cfg_cap.lock().force_keyframe = true;
                 publish_topology(&capturer, &session_display);
                 last_topology_mon_count = DesktopCapturer::monitor_count().max(1);
-                last_topology_check_at = Instant::now();
-            } else if last_topology_check_at.elapsed() >= Duration::from_secs(1) {
+            }
+            if last_topology_check_at.elapsed() >= Duration::from_secs(1) {
                 last_topology_check_at = Instant::now();
                 let should_relinquish = session_display
                     .as_ref()
                     .is_some_and(SessionDisplay::should_relinquish_headless_vdd_to_physical);
+                // When monitor-off MttVDD replaced a pre-existing "fake-online" HDMI physical
+                // monitor (stayed `attached=true` while powered off), GDI attachment doesn't
+                // change when the user presses its power button. Probe its DXGI scanout out-of-band
+                // every 2.2s (isolated thread, zero capture/encoder lock contention) so powering on
+                // a fake-online physical monitor STILL unloads MttVDD and restores Primary Screen 1!
+                if !should_relinquish
+                    && last_fake_online_probe_at.elapsed() >= Duration::from_millis(2200)
+                {
+                    let baseline_phys: Vec<String> = session_display
+                        .as_ref()
+                        .filter(|s| s.is_headless_single_vdd() && s.headless_takeover_settled())
+                        .map(|s| s.baseline_attached_physical_devices().to_vec())
+                        .unwrap_or_default();
+                    if !baseline_phys.is_empty()
+                        && !fake_online_probe_inflight.swap(true, Ordering::AcqRel)
+                    {
+                        last_fake_online_probe_at = Instant::now();
+                        let inflight = fake_online_probe_inflight.clone();
+                        let streak = fake_online_awake_streak.clone();
+                        std::thread::spawn(move || {
+                            let any_awake = baseline_phys.iter().any(|dev| {
+                                aether_capture::probe_output_is_actively_presenting(dev)
+                            });
+                            if any_awake {
+                                streak.fetch_add(1, Ordering::AcqRel);
+                            } else {
+                                streak.store(0, Ordering::Release);
+                            }
+                            inflight.store(false, Ordering::Release);
+                        });
+                    }
+                }
+                let fake_online_returned = session_display
+                    .as_ref()
+                    .is_some_and(|s| s.is_headless_single_vdd() && s.headless_takeover_settled())
+                    && fake_online_awake_streak.load(Ordering::Acquire) >= 2;
+
                 if should_relinquish {
                     phys_return_streak = phys_return_streak.saturating_add(1);
-                    if phys_return_streak >= 3 {
-                        phys_return_streak = 0;
-                        // Phase 1: Re-activate the newly powered-on physical monitor in Windows CCD
-                        // and promote it to Primary (0, 0), then switch DXGI capture onto it so all
-                        // WDDM/DXGI handles on MttVDD are released BEFORE disabling MttVDD.
-                        if let Some(phys_dev) =
-                            aether_vdd::display::ensure_physical_display_active_and_primary()
-                        {
-                            for _ in 0..15 {
-                                if DesktopCapturer::find_monitor_index_by_device_name(&phys_dev)
-                                    .is_some()
-                                {
-                                    break;
-                                }
-                                std::thread::sleep(Duration::from_millis(100));
-                            }
-                            let _ = capturer
-                                .switch_device(&phys_dev)
-                                .or_else(|_| capturer.switch_monitor(0));
-                            slot_producer.clear();
-                            // Give the encoder thread a brief moment to drop its last MttVDD VRAM texture.
-                            std::thread::sleep(Duration::from_millis(180));
-                            if let Some(ref mut sess) = session_display {
-                                if let Err(err) = sess.finish_relinquish_headless_vdd(&phys_dev) {
-                                    tracing::warn!(
-                                        "failed to unload monitor-off MttVDD after physical display {} returned: {err}",
-                                        phys_dev
-                                    );
-                                }
-                            }
-                            for _ in 0..12 {
-                                if DesktopCapturer::find_monitor_index_by_device_name(&phys_dev)
-                                    .is_some()
-                                {
-                                    break;
-                                }
-                                std::thread::sleep(Duration::from_millis(100));
-                            }
-                            let _ = capturer
-                                .switch_device(&phys_dev)
-                                .or_else(|_| capturer.switch_monitor(0));
-                            slot_producer.clear();
-                            last_applied_vdd_mode = None;
-                            auto_vdd_fallback_attempted = false;
-                            let idx = capturer.monitor_index();
-                            mon_cap.store(idx, Ordering::Relaxed);
-                            let rect = capturer.desktop_rect();
-                            last_published_rect = rect;
-                            *rect_cap.lock() = Some(rect);
-                            aether_input::warp_cursor_to_rect_center(rect);
-                            capturer.notify_cursor_warped();
+                } else {
+                    phys_return_streak = 0;
+                }
+
+                if phys_return_streak >= 2 || fake_online_returned {
+                    phys_return_streak = 0;
+                    fake_online_awake_streak.store(0, Ordering::Release);
+                    // Phase 1: Locate the live physical monitor FIRST (avoiding CCD contention
+                    // while DXGI still holds MttVDD), switch capture onto it so all WDDM/DXGI
+                    // handles on MttVDD are released, THEN disable MttVDD and promote the physical
+                    // monitor strictly to Primary `(0, 0)` (Screen 1)!
+                    let phys_dev_opt = aether_vdd::display::list_displays()
+                        .into_iter()
+                        .find(|d| {
+                            d.attached
+                                && d.width > 0
+                                && d.height > 0
+                                && d.owner == aether_vdd::DisplayOwner::Physical
+                        })
+                        .map(|d| d.device_name)
+                        .or_else(aether_vdd::display::ensure_physical_display_active_and_primary);
+                    if let Some(phys_dev) = phys_dev_opt {
+                        for _ in 0..15 {
+                            if DesktopCapturer::find_monitor_index_by_device_name(&phys_dev)
+                                .is_some()
                             {
-                                let mut g = cfg_cap.lock();
-                                g.capture_epoch = g.capture_epoch.wrapping_add(1);
-                                g.force_keyframe = true;
+                                break;
                             }
-                            last_cursor_pos = None;
-                            last_shape_hash = [0u8; 32];
-                            capturer.request_cursor_shape_refresh();
-                            last_topology_mon_count = DesktopCapturer::monitor_count().max(1);
-                            publish_topology(&capturer, &session_display);
-                            let (w, h) = capturer.dimensions();
-                            tracing::info!(
-                                "physical monitor {} turned ON; unloaded monitor-off MttVDD and switched stream to physical display ({w}x{h})",
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        let _ = capturer
+                            .switch_device(&phys_dev)
+                            .or_else(|_| capturer.switch_monitor(0));
+                        slot_producer.clear();
+                        // Give the encoder thread a brief moment to drop its last MttVDD VRAM texture.
+                        std::thread::sleep(Duration::from_millis(180));
+                        let relinquish_err = if let Some(ref mut sess) = session_display {
+                            sess.finish_relinquish_headless_vdd(&phys_dev).err()
+                        } else {
+                            None
+                        };
+                        if let Some(ref err) = relinquish_err {
+                            tracing::warn!(
+                                "failed to unload monitor-off MttVDD after physical display {} returned: {err}",
                                 phys_dev
+                            );
+                            let _ = aether_vdd::display::ensure_physical_primary_if_present();
+                        }
+                        // Phase 2: Re-verify the physical monitor is active & Primary `(0, 0)` now
+                        // that MttVDD has been disabled/unloaded, then re-bind capture cleanly.
+                        let final_phys =
+                            aether_vdd::display::ensure_physical_display_active_and_primary()
+                                .unwrap_or_else(|| phys_dev.clone());
+                        for _ in 0..15 {
+                            if DesktopCapturer::find_monitor_index_by_device_name(&final_phys)
+                                .is_some()
+                            {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        let _ = capturer
+                            .switch_device(&final_phys)
+                            .or_else(|_| capturer.switch_monitor(0));
+                        slot_producer.clear();
+                        last_applied_vdd_mode = None;
+                        auto_vdd_fallback_attempted = false;
+                        let idx = capturer.monitor_index();
+                        mon_cap.store(idx, Ordering::Relaxed);
+                        let rect = capturer.desktop_rect();
+                        last_published_rect = rect;
+                        *rect_cap.lock() = Some(rect);
+                        aether_input::warp_cursor_to_rect_center(rect);
+                        capturer.notify_cursor_warped();
+                        {
+                            let mut g = cfg_cap.lock();
+                            g.capture_epoch = g.capture_epoch.wrapping_add(1);
+                            g.force_keyframe = true;
+                        }
+                        last_cursor_pos = None;
+                        last_shape_hash = [0u8; 32];
+                        capturer.request_cursor_shape_refresh();
+                        last_topology_mon_count = DesktopCapturer::monitor_count().max(1);
+                        publish_topology(&capturer, &session_display);
+                        let (w, h) = capturer.dimensions();
+                        if let Some(err) = relinquish_err {
+                            let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                                text: format!(
+                                    "检测到物理显示器已开启并已切回主屏 ({w}x{h})，但卸载虚拟屏失败（{err}）"
+                                ),
+                            });
+                        } else {
+                            tracing::info!(
+                                "physical monitor {} turned ON; unloaded monitor-off virtual display and restored physical display as Screen 1 ({w}x{h})",
+                                final_phys
                             );
                             let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
                                 text: format!(
@@ -3179,7 +3249,6 @@ pub async fn serve_authenticated_peer(
                         }
                     }
                 } else {
-                    phys_return_streak = 0;
                     if session_display.as_ref().is_some_and(SessionDisplay::has_second_vdd) {
                         let _ = aether_vdd::display::ensure_physical_primary_if_present();
                     }

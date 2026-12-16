@@ -642,12 +642,27 @@ fn consume_one_time_update_viewer_lease() -> Vec<viewer_worker::ViewerLaunchSpec
     restored.unwrap_or_default()
 }
 
+fn lookup_peer_alias(store: &KnownPeerStore, target: &str) -> String {
+    let Ok(norm) = aether_proto::normalize_short_code(target) else {
+        return String::new();
+    };
+    store
+        .list()
+        .into_iter()
+        .find(|p| p.short_code == norm)
+        .map(|p| p.alias.trim().to_string())
+        .unwrap_or_default()
+}
+
 fn launch_viewer_with_ui_callbacks(
-    spec: viewer_worker::ViewerLaunchSpec,
+    mut spec: viewer_worker::ViewerLaunchSpec,
     ui_weak: slint::Weak<MainWindow>,
     kp_conn: Arc<KnownPeerStore>,
     pa_conn: Arc<DualScopeSavedPeerAuth>,
 ) {
+    if spec.peer_alias.trim().is_empty() {
+        spec.peer_alias = lookup_peer_alias(&kp_conn, &spec.target);
+    }
     let target_for_evt = spec.target.clone();
     viewer_worker::spawn_remote_viewer_process(spec, move |event| {
         let ui_cb = ui_weak.clone();
@@ -661,6 +676,11 @@ fn launch_viewer_with_ui_callbacks(
             match event {
                 viewer_worker::ViewerProcessEvent::Connecting { target_label } => {
                     w.set_status_text(format!("正在连接 {target_label}...").into());
+                }
+                viewer_worker::ViewerProcessEvent::Connected { target_label } => {
+                    kp_cb.update_status(&target_cb, "已连接");
+                    refresh_known_peers_ui(&w, &kp_cb);
+                    w.set_status_text(format!("已连接 {target_label}").into());
                 }
                 viewer_worker::ViewerProcessEvent::SessionEnded { target_label } => {
                     kp_cb.update_status(&target_cb, "已连接");
@@ -1919,7 +1939,10 @@ fn setup_peer_and_service_callbacks(
     let kp_al = known_peers_store.clone();
     let ui_al = ui.as_weak();
     ui.on_update_peer_alias(move |code, alias| {
-        kp_al.set_alias_and_favorite(&code.to_string(), Some(alias.to_string()), None);
+        let code_str = code.to_string();
+        let alias_str = alias.to_string();
+        kp_al.set_alias_and_favorite(&code_str, Some(alias_str.clone()), None);
+        viewer_worker::update_active_viewer_alias(&code_str, &alias_str);
         if let Some(w) = ui_al.upgrade() {
             refresh_known_peers_ui(&w, &kp_al);
         }
@@ -2812,9 +2835,11 @@ fn main() -> anyhow::Result<()> {
                     })
                     .unwrap_or_else(|| ("http://127.0.0.1:8440".into(), None, 0, true, false));
 
+                let peer_alias = lookup_peer_alias(&kp_conn, &effective_target);
                 launch_viewer_with_ui_callbacks(
                     viewer_worker::ViewerLaunchSpec {
                         target: effective_target,
+                        peer_alias,
                         passcode: effective_passcode,
                         signal_url: sig_url,
                         relay_url,

@@ -69,8 +69,27 @@ impl Default for StatusDetailsSnapshot {
     }
 }
 
+/// Summary of one live remote session hosted inside the shared single-window viewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTabInfo {
+    pub session_id: u64,
+    /// Formatted peer label shown in the top-left switcher, e.g. `HOME(000-111-111)` or `000-111-111`.
+    pub display_label: String,
+    /// Normalized pretty short code or address summary, e.g. `000-111-111`.
+    pub short_code: String,
+    /// Optional user-configured device remark/alias, e.g. `HOME`.
+    pub alias: String,
+    /// Compact secondary status line (e.g. `19 ms · 60 FPS` or `重连中...`).
+    pub status_text: String,
+    /// Signal quality `1..=4` (or `0` while connecting/reconnecting).
+    pub signal_level: u8,
+    pub warn: bool,
+    pub is_active: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayPopover {
+    SessionSwitcher,
     StatusDetails,
     Control,
 }
@@ -128,6 +147,8 @@ pub enum OverlayClick {
     MinimizeWindow,
     ToggleMaximizeWindow,
     TogglePopover(OverlayPopover),
+    SwitchSession(u64),
+    CloseSessionTab(u64),
     SelectMonitor(u8),
     ToggleVdd,
     RemoveVdd,
@@ -146,6 +167,7 @@ pub enum OverlayClick {
     ToggleSysKeyGrab,
     ToggleFiles,
     RequestDisconnect,
+    RequestDisconnectCurrent,
     ConfirmDisconnect,
     CancelDisconnect,
     FileUp,
@@ -158,6 +180,8 @@ pub enum OverlayClick {
 
 pub struct OverlayState {
     pub peer_label: String,
+    pub sessions: Vec<SessionTabInfo>,
+    pub peer_pill_x: u32,
     pub open_popover: Option<OverlayPopover>,
     pub show_files: bool,
     pub hud_pill_text: String,
@@ -195,6 +219,9 @@ pub struct OverlayState {
     pub relative_mouse: bool,
     pub sys_key_grab: bool,
     pub confirm_disconnect_open: bool,
+    /// When `true` (window `×` or last device), confirming closes the whole window and disconnects
+    /// every hosted device; when `false` (multi-device toolbar `[→`), disconnects only the active device.
+    pub confirm_disconnect_all: bool,
     pub reconnect_banner: Option<String>,
     pub file_status: Option<String>,
     pub file_cwd: String,
@@ -213,6 +240,8 @@ impl Default for OverlayState {
     fn default() -> Self {
         Self {
             peer_label: "远程桌面".into(),
+            sessions: Vec::new(),
+            peer_pill_x: 0,
             open_popover: None,
             show_files: false,
             hud_pill_text: "连接中".into(),
@@ -245,6 +274,7 @@ impl Default for OverlayState {
             relative_mouse: false,
             sys_key_grab: true,
             confirm_disconnect_open: false,
+            confirm_disconnect_all: true,
             reconnect_banner: None,
             file_status: None,
             file_cwd: String::new(),
@@ -1866,7 +1896,11 @@ fn rasterize_scene(
             y: btn_y,
             w: icon_btn_w,
             h: btn_h,
-            action: OverlayClick::RequestDisconnect,
+            action: if state.sessions.len() > 1 {
+                OverlayClick::RequestDisconnectCurrent
+            } else {
+                OverlayClick::RequestDisconnect
+            },
         });
         rx = disc_x.saturating_sub(gap);
 
@@ -2106,40 +2140,137 @@ fn rasterize_scene(
             action: OverlayClick::TogglePopover(OverlayPopover::StatusDetails),
         });
 
-        // ---- 1c. Left Section: Tabular Peer Code + Elevated White Segmented Screen Tabs ----
+        // ---- 1c. Left Section: Clickable Device Switcher (`HOME(000-111-111)`) + Screen Tabs ----
         let left_limit = st_x.saturating_sub(sc(10, s));
-        let mut lx = sc(12, s);
+        let mut lx = sc(10, s);
 
-        if !state.peer_label.is_empty() && left_limit > sc(270, s) {
+        if !state.peer_label.is_empty() && left_limit > sc(220, s) {
+            let multi_sessions = state.sessions.len() > 1;
+            let sw_open = state.open_popover == Some(OverlayPopover::SessionSwitcher);
+            let peer_mono = state.peer_label.is_ascii() && !state.peer_label.contains('(');
             let mon_icon_w = sc(15, s);
+            let pad_l = sc(8, s);
+            let pad_r = sc(8, s);
             let (peer_tw, peer_th) =
-                measure_text(te, &state.peer_label, f_md, TextWeight::Semibold, true);
-            let max_peer_tw = peer_tw.min(sc(132, s));
+                measure_text(te, &state.peer_label, f_md, TextWeight::Semibold, peer_mono);
+            let count_txt = if multi_sessions {
+                format!("{}", state.sessions.len())
+            } else {
+                String::new()
+            };
+            let (cnt_tw, cnt_th) = if multi_sessions {
+                measure_text(te, &count_txt, f_kbd, TextWeight::Semibold, true)
+            } else {
+                (0, 0)
+            };
+            let badge_w = if multi_sessions {
+                (cnt_tw + sc(10, s)).max(sc(18, s))
+            } else {
+                0
+            };
+            let badge_gap = if multi_sessions { sc(6, s) } else { 0 };
+            let sw_chev_w = if multi_sessions { sc(8, s) } else { 0 };
+            let sw_chev_gap = if multi_sessions { sc(5, s) } else { 0 };
+            let chrome_w =
+                pad_l + mon_icon_w + sc(6, s) + badge_gap + badge_w + sw_chev_gap + sw_chev_w + pad_r;
+            // Reserve space for at least `屏幕 1` (~96px) while letting remarks like
+            // `HOME(000-111-111)` expand comfortably up to `248px` on standard windows.
+            let avail_for_text = left_limit
+                .saturating_sub(lx + chrome_w + sc(118, s))
+                .max(sc(86, s));
+            let max_peer_tw = peer_tw.min(sc(248, s)).min(avail_for_text);
+            let pill_w = chrome_w + max_peer_tw;
+            let pill_x = lx;
+            state.peer_pill_x = pill_x;
+
+            let sw_hov = rect_hovered(hover, pill_x, btn_y, pill_w, btn_h);
+            if sw_open || sw_hov || multi_sessions {
+                let (bg, bd) = if sw_open {
+                    (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER)
+                } else if sw_hov {
+                    ([255, 255, 255, 255], ACCENT_INDIGO_BORDER)
+                } else {
+                    ([255, 255, 255, 240], HAIRLINE_BORDER)
+                };
+                if sw_hov || sw_open || multi_sessions {
+                    draw_micro_shadow(buf, w, h, pill_x, btn_y, pill_w, btn_h, btn_rad, s);
+                }
+                blend_rounded_rect(buf, w, h, pill_x, btn_y, pill_w, btn_h, btn_rad, bg);
+                stroke_rounded_rect(buf, w, h, pill_x, btn_y, pill_w, btn_h, btn_rad, bd);
+            }
+
+            let mut ix = pill_x + pad_l;
             draw_icon_monitor(
                 buf,
                 w,
                 h,
-                lx as f32 + mon_icon_w as f32 * 0.5,
+                ix as f32 + mon_icon_w as f32 * 0.5,
                 btn_y as f32 + btn_h as f32 * 0.5,
                 s,
                 ACCENT_INDIGO,
             );
-            lx += mon_icon_w + sc(6, s);
+            ix += mon_icon_w + sc(6, s);
+            let peer_fg = if sw_open { ACCENT_INDIGO } else { TEXT_PRIMARY };
             draw_label(
                 buf,
                 te,
                 w,
                 h,
-                lx,
+                ix,
                 btn_y + (btn_h.saturating_sub(peer_th)) / 2,
-                max_peer_tw,
+                max_peer_tw + sc(2, s),
                 &state.peer_label,
                 f_md,
                 TextWeight::Semibold,
-                true,
-                TEXT_PRIMARY,
+                peer_mono,
+                peer_fg,
             );
-            lx += max_peer_tw + sc(10, s);
+            ix += max_peer_tw;
+            if multi_sessions {
+                ix += badge_gap;
+                let badge_h = sc(17, s);
+                let badge_y = btn_y + (btn_h.saturating_sub(badge_h)) / 2;
+                let (b_bg, b_fg) = if sw_open {
+                    (ACCENT_INDIGO, [255, 255, 255, 255])
+                } else {
+                    (ACCENT_INDIGO_SOFT, ACCENT_INDIGO)
+                };
+                blend_rounded_rect(buf, w, h, ix, badge_y, badge_w, badge_h, badge_h / 2, b_bg);
+                draw_label(
+                    buf,
+                    te,
+                    w,
+                    h,
+                    ix + (badge_w.saturating_sub(cnt_tw)) / 2,
+                    badge_y + (badge_h.saturating_sub(cnt_th)) / 2,
+                    badge_w,
+                    &count_txt,
+                    f_kbd,
+                    TextWeight::Semibold,
+                    true,
+                    b_fg,
+                );
+                ix += badge_w + sw_chev_gap;
+                draw_icon_chevron_down(
+                    buf,
+                    w,
+                    h,
+                    ix as f32 + sw_chev_w as f32 * 0.5,
+                    btn_y as f32 + btn_h as f32 * 0.5,
+                    s,
+                    sw_open,
+                    if sw_open { ACCENT_INDIGO } else { TEXT_MUTED },
+                );
+            }
+            state.hits.push(HitTarget {
+                x: pill_x,
+                y: btn_y,
+                w: pill_w,
+                h: btn_h,
+                action: OverlayClick::TogglePopover(OverlayPopover::SessionSwitcher),
+            });
+
+            lx = pill_x + pill_w + sc(8, s);
             blend_rounded_rect(
                 buf,
                 w,
@@ -2425,7 +2556,7 @@ fn rasterize_scene(
                 .active_note
                 .as_deref()
                 .is_some_and(|n| n.starts_with("告警:")),
-            Some(OverlayPopover::StatusDetails) => false,
+            Some(OverlayPopover::StatusDetails) | Some(OverlayPopover::SessionSwitcher) => false,
         };
     if show_toast {
         if let Some(ref note) = state.status_details.active_note {
@@ -2496,10 +2627,15 @@ fn rasterize_scene(
     }
 
     // ========================================================================
-    // 3. Interactive Frosted-Glass Popovers (Status Details / Control Center)
+    // 3. Interactive Frosted-Glass Popovers (Session Switcher / Status / Control)
     // ========================================================================
     if let Some(pop) = state.open_popover {
         match pop {
+            OverlayPopover::SessionSwitcher => {
+                draw_session_switcher_popover(
+                    buf, te, w, h, s, pop_y, f_kbd, f_sm, f_md, f_lg, hover, state,
+                );
+            }
             OverlayPopover::StatusDetails => {
                 draw_status_details_popover(buf, te, w, h, s, pop_y, f_sm, f_md, f_lg, hover, state);
             }
@@ -3107,6 +3243,362 @@ fn draw_ghost_chip(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
+fn draw_session_switcher_popover(
+    buf: &mut [u8],
+    te: &mut TextEngine,
+    w: u32,
+    h: u32,
+    s: f32,
+    pop_y: u32,
+    f_kbd: u16,
+    f_sm: u16,
+    f_md: u16,
+    f_lg: u16,
+    hover: Option<(u32, u32)>,
+    state: &mut OverlayState,
+) {
+    let sessions: Vec<SessionTabInfo> = if state.sessions.is_empty() {
+        vec![SessionTabInfo {
+            session_id: 0,
+            display_label: state.peer_label.clone(),
+            short_code: state.peer_label.clone(),
+            alias: String::new(),
+            status_text: state.hud_pill_text.clone(),
+            signal_level: state.status_details.signal_level,
+            warn: state.hud_warn,
+            is_active: true,
+        }]
+    } else {
+        state.sessions.clone()
+    };
+    let can_close_individual = !state.sessions.is_empty();
+    let multi = sessions.len() > 1;
+    let visible_count = sessions.len().min(8);
+
+    let pw = sc(336, s).min(w.saturating_sub(sc(16, s)));
+    let pad = sc(14, s);
+    let inner_w = pw.saturating_sub(pad * 2);
+    let row_h = sc(46, s);
+    let row_gap = sc(5, s);
+    let footer_h = if multi { sc(26, s) } else { sc(8, s) };
+    let rows_total_h = (visible_count as u32) * row_h
+        + (visible_count.saturating_sub(1) as u32) * row_gap;
+    let ph = (sc(48, s) + rows_total_h + sc(12, s) + footer_h)
+        .min(h.saturating_sub(sc(16, s)).max(sc(120, s)));
+
+    let (px, py) = if state.is_fullscreen {
+        let (fx, fy, fw, _) = state.fullscreen_fab_rect;
+        let max_px = w.saturating_sub(pw + sc(8, s)).max(sc(8, s));
+        let aligned_x = if fx + fw / 2 < w / 2 {
+            fx
+        } else {
+            (fx + fw).saturating_sub(pw)
+        }
+        .clamp(sc(8, s), max_px);
+        let max_py = h.saturating_sub(ph + sc(8, s)).max(sc(8, s));
+        let aligned_y = if pop_y + ph + sc(8, s) <= h {
+            pop_y
+        } else {
+            fy.saturating_sub(ph + sc(8, s)).clamp(sc(8, s), max_py)
+        };
+        (aligned_x, aligned_y)
+    } else {
+        (
+            state
+                .peer_pill_x
+                .min(w.saturating_sub(pw + sc(8, s)))
+                .max(sc(8, s)),
+            pop_y,
+        )
+    };
+    let rad = sc(14, s);
+
+    draw_glass_card(
+        buf,
+        &mut state.glass_rects,
+        w,
+        h,
+        px,
+        py,
+        pw,
+        ph,
+        rad,
+        s,
+        GLASS_PANEL_BG,
+        HAIRLINE_BORDER,
+    );
+    state.hits.push(HitTarget {
+        x: px,
+        y: py,
+        w: pw,
+        h: ph,
+        action: OverlayClick::Swallow,
+    });
+
+    let mut cy = py + sc(13, s);
+    let title = "已连接设备";
+    let (_, title_h) = measure_text(te, title, f_lg, TextWeight::Bold, false);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        px + pad,
+        cy,
+        inner_w.saturating_sub(sc(120, s)),
+        title,
+        f_lg,
+        TextWeight::Bold,
+        false,
+        TEXT_PRIMARY,
+    );
+
+    let mut hdr_rx = px + pw - pad;
+    if state.is_fullscreen {
+        let back_lbl = "← 控制";
+        let (btw, _) = measure_text(te, back_lbl, f_sm, TextWeight::Medium, false);
+        let back_w = btw + sc(16, s);
+        let back_h = sc(24, s);
+        let back_x = hdr_rx.saturating_sub(back_w);
+        draw_ghost_chip(
+            buf,
+            te,
+            &mut state.hits,
+            w,
+            h,
+            s,
+            back_x,
+            cy.saturating_sub(sc(1, s)),
+            back_w,
+            back_h,
+            back_lbl,
+            None,
+            f_sm,
+            f_sm,
+            false,
+            false,
+            hover,
+            OverlayClick::TogglePopover(OverlayPopover::Control),
+        );
+        hdr_rx = back_x.saturating_sub(sc(6, s));
+    }
+
+    let cnt_lbl = format!("{} 台设备", sessions.len());
+    let (ctw, cth) = measure_text(te, &cnt_lbl, f_sm, TextWeight::Medium, false);
+    let bw = ctw + sc(14, s);
+    let bh = cth + sc(6, s);
+    let bx = hdr_rx.saturating_sub(bw);
+    blend_rounded_rect(buf, w, h, bx, cy, bw, bh, bh / 2, ACCENT_INDIGO_SOFT);
+    draw_label(
+        buf,
+        te,
+        w,
+        h,
+        bx + sc(7, s),
+        cy + sc(3, s),
+        ctw + 2,
+        &cnt_lbl,
+        f_sm,
+        TextWeight::Medium,
+        false,
+        ACCENT_INDIGO,
+    );
+
+    cy += title_h.max(bh) + sc(9, s);
+    blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, HAIRLINE_DIVIDER);
+    cy += sc(9, s);
+
+    let close_btn_sz = sc(24, s);
+    let row_rad = sc(10, s);
+    for tab in sessions.iter().take(visible_count) {
+        if cy + row_h > py + ph {
+            break;
+        }
+        let rx = px + pad;
+        let rw = inner_w;
+        let close_x = rx + rw - sc(7, s) - close_btn_sz;
+        let close_y = cy + (row_h.saturating_sub(close_btn_sz)) / 2;
+        let close_hov = can_close_individual && rect_hovered(hover, close_x, close_y, close_btn_sz, close_btn_sz);
+        let row_hov = !close_hov && rect_hovered(hover, rx, cy, rw, row_h);
+
+        let (r_bg, r_bd) = if tab.is_active {
+            (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER)
+        } else if row_hov {
+            ([255, 255, 255, 245], ACCENT_INDIGO_BORDER)
+        } else {
+            ([248, 250, 252, 210], HAIRLINE_SUBTLE)
+        };
+        if tab.is_active || row_hov {
+            draw_micro_shadow(buf, w, h, rx, cy, rw, row_h, row_rad, s);
+        }
+        blend_rounded_rect(buf, w, h, rx, cy, rw, row_h, row_rad, r_bg);
+        stroke_rounded_rect(buf, w, h, rx, cy, rw, row_h, row_rad, r_bd);
+
+        // Status indicator dot
+        let dot_cx = (rx + sc(12, s)) as f32 + 2.5 * s;
+        let dot_cy = cy as f32 + row_h as f32 * 0.5;
+        let dot_col = if tab.signal_level == 0 {
+            [245, 158, 11, 255]
+        } else {
+            signal_color(tab.signal_level, tab.warn)
+        };
+        if tab.is_active {
+            fill_circle_f(buf, w, h, dot_cx, dot_cy, 5.2 * s, [79, 70, 229, 44]);
+        }
+        fill_circle_f(buf, w, h, dot_cx, dot_cy, 3.0 * s, dot_col);
+
+        let text_x = rx + sc(26, s);
+        let right_reserved = if can_close_individual {
+            close_btn_sz + sc(14, s)
+        } else {
+            sc(10, s)
+        };
+        let active_tag_w = if tab.is_active { sc(38, s) } else { 0 };
+        let text_max_w = rw.saturating_sub(sc(26, s) + right_reserved + active_tag_w);
+
+        let name_mono = tab.display_label.is_ascii() && !tab.display_label.contains('(');
+        let (_, name_h) = measure_text(te, &tab.display_label, f_md, TextWeight::Semibold, name_mono);
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            text_x,
+            cy + sc(6, s),
+            text_max_w,
+            &tab.display_label,
+            f_md,
+            TextWeight::Semibold,
+            name_mono,
+            if tab.is_active { ACCENT_INDIGO } else { TEXT_PRIMARY },
+        );
+
+        let sub_txt = if tab.status_text.trim().is_empty() {
+            "连接中...".to_string()
+        } else {
+            tab.status_text.clone()
+        };
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            text_x,
+            cy + sc(8, s) + name_h,
+            rw.saturating_sub(sc(26, s) + right_reserved),
+            &sub_txt,
+            f_kbd,
+            TextWeight::Regular,
+            true,
+            if tab.warn || tab.signal_level == 0 {
+                [180, 83, 9, 255]
+            } else {
+                TEXT_MUTED
+            },
+        );
+
+        if tab.is_active {
+            let cur_lbl = "当前";
+            let (cw, ch) = measure_text(te, cur_lbl, f_kbd, TextWeight::Semibold, false);
+            let pill_w = cw + sc(10, s);
+            let pill_h = ch + sc(4, s);
+            let pill_x = rx + rw - right_reserved - pill_w + sc(2, s);
+            let pill_y = cy + sc(6, s);
+            blend_rounded_rect(buf, w, h, pill_x, pill_y, pill_w, pill_h, pill_h / 2, ACCENT_INDIGO);
+            draw_label(
+                buf,
+                te,
+                w,
+                h,
+                pill_x + sc(5, s),
+                pill_y + sc(2, s),
+                cw + 2,
+                cur_lbl,
+                f_kbd,
+                TextWeight::Semibold,
+                false,
+                [255, 255, 255, 255],
+            );
+        }
+
+        let select_w = if can_close_individual {
+            rw.saturating_sub(close_btn_sz + sc(10, s))
+        } else {
+            rw
+        };
+        state.hits.push(HitTarget {
+            x: rx,
+            y: cy,
+            w: select_w,
+            h: row_h,
+            action: OverlayClick::SwitchSession(tab.session_id),
+        });
+
+        if can_close_individual {
+            if close_hov {
+                blend_rounded_rect(
+                    buf,
+                    w,
+                    h,
+                    close_x,
+                    close_y,
+                    close_btn_sz,
+                    close_btn_sz,
+                    sc(6, s),
+                    [254, 226, 226, 250],
+                );
+            }
+            draw_icon_close_x(
+                buf,
+                w,
+                h,
+                close_x as f32 + close_btn_sz as f32 * 0.5,
+                close_y as f32 + close_btn_sz as f32 * 0.5,
+                s,
+                if close_hov {
+                    [220, 38, 38, 255]
+                } else {
+                    TEXT_MUTED
+                },
+            );
+            state.hits.push(HitTarget {
+                x: close_x,
+                y: close_y,
+                w: close_btn_sz,
+                h: close_btn_sz,
+                action: OverlayClick::CloseSessionTab(tab.session_id),
+            });
+        }
+
+        cy += row_h + row_gap;
+    }
+
+    if multi && cy + sc(18, s) <= py + ph {
+        let hint_cy = cy + sc(8, s);
+        let kbd_txt = "Ctrl+Alt+]";
+        let kbd_w = measure_text(te, kbd_txt, f_kbd, TextWeight::Regular, true).0 + sc(12, s);
+        let _ = draw_kbd_badge(buf, te, w, h, s, px + pad + kbd_w, hint_cy, kbd_txt, f_kbd);
+        let hint_lbl = "快速切换下一台设备";
+        let (_, hh) = measure_text(te, hint_lbl, f_kbd, TextWeight::Regular, false);
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            px + pad + kbd_w + sc(6, s),
+            hint_cy.saturating_sub(hh / 2),
+            inner_w.saturating_sub(kbd_w + sc(8, s)),
+            hint_lbl,
+            f_kbd,
+            TextWeight::Regular,
+            false,
+            TEXT_MUTED,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn draw_status_details_popover(
     buf: &mut [u8],
     te: &mut TextEngine,
@@ -3407,8 +3899,13 @@ fn draw_control_popover(
     let toggle_h = sc(30, s);
 
     // Exact dynamic popover height matching all rendered rows cleanly
+    let fs_sessions_extra = if state.is_fullscreen && state.sessions.len() > 1 {
+        rh + sc(8, s)
+    } else {
+        0
+    };
     let fs_extra = if state.is_fullscreen {
-        rh + sc(10, s) + sec_h + seg_h + sc(10, s) + sc(10, s)
+        fs_sessions_extra + rh + sc(10, s) + sec_h + seg_h + sc(10, s) + sc(10, s)
     } else {
         0
     };
@@ -3566,6 +4063,92 @@ fn draw_control_popover(
 
     // Fullscreen-Only Quick Actions & Screen Switcher (since top bar is hidden in fullscreen)
     if state.is_fullscreen {
+        if state.sessions.len() > 1 {
+            let sw_x = px + pad;
+            let sw_w = inner_w;
+            let sw_hov = rect_hovered(hover, sw_x, cy, sw_w, rh);
+            let sw_rad = sc(8, s);
+            blend_rounded_rect(
+                buf,
+                w,
+                h,
+                sw_x,
+                cy,
+                sw_w,
+                rh,
+                sw_rad,
+                if sw_hov {
+                    ACCENT_INDIGO_SOFT
+                } else {
+                    [248, 250, 252, 235]
+                },
+            );
+            stroke_rounded_rect(
+                buf,
+                w,
+                h,
+                sw_x,
+                cy,
+                sw_w,
+                rh,
+                sw_rad,
+                if sw_hov {
+                    ACCENT_INDIGO_BORDER
+                } else {
+                    HAIRLINE_BORDER
+                },
+            );
+            draw_icon_monitor(
+                buf,
+                w,
+                h,
+                (sw_x + sc(10, s)) as f32 + sc(7, s) as f32,
+                cy as f32 + rh as f32 * 0.5,
+                s,
+                ACCENT_INDIGO,
+            );
+            let switch_tag = format!("切换设备 ({}) ›", state.sessions.len());
+            let (stw, sth) = measure_text(te, &switch_tag, f_sm, TextWeight::Medium, false);
+            let peer_mono = state.peer_label.is_ascii() && !state.peer_label.contains('(');
+            let (_, pth) =
+                measure_text(te, &state.peer_label, f_sm, TextWeight::Semibold, peer_mono);
+            draw_label(
+                buf,
+                te,
+                w,
+                h,
+                sw_x + sc(28, s),
+                cy + (rh.saturating_sub(pth)) / 2,
+                sw_w.saturating_sub(sc(42, s) + stw),
+                &state.peer_label,
+                f_sm,
+                TextWeight::Semibold,
+                peer_mono,
+                TEXT_PRIMARY,
+            );
+            draw_label(
+                buf,
+                te,
+                w,
+                h,
+                sw_x + sw_w - sc(10, s) - stw,
+                cy + (rh.saturating_sub(sth)) / 2,
+                stw + 2,
+                &switch_tag,
+                f_sm,
+                TextWeight::Medium,
+                false,
+                ACCENT_INDIGO,
+            );
+            state.hits.push(HitTarget {
+                x: sw_x,
+                y: cy,
+                w: sw_w,
+                h: rh,
+                action: OverlayClick::TogglePopover(OverlayPopover::SessionSwitcher),
+            });
+            cy += rh + sc(8, s);
+        }
         let q_gap = sc(6, s);
         let qw = (inner_w.saturating_sub(q_gap * 3)) / 4;
         let aud_lbl = if state.audio_muted { "已静音" } else { "声音 开" };
@@ -3649,7 +4232,11 @@ fn draw_control_popover(
             false,
             true,
             hover,
-            OverlayClick::RequestDisconnect,
+            if state.sessions.len() > 1 {
+                OverlayClick::RequestDisconnectCurrent
+            } else {
+                OverlayClick::RequestDisconnect
+            },
         );
         cy += rh + sc(10, s);
 
@@ -4359,8 +4946,22 @@ fn draw_disconnect_modal(
         [225, 29, 72, 255],
     );
 
-    let title = "确认断开远程连接？";
-    let (_, t_h) = measure_text(te, title, f_lg, TextWeight::Bold, false);
+    let multi_sessions = state.sessions.len() > 1;
+    let title = if multi_sessions && state.confirm_disconnect_all {
+        format!("确认断开全部 {} 台设备？", state.sessions.len())
+    } else if multi_sessions {
+        "确认断开当前设备？".to_string()
+    } else {
+        "确认断开远程连接？".to_string()
+    };
+    let body = if multi_sessions && state.confirm_disconnect_all {
+        "断开后将结束当前窗口内所有远控会话并关闭远控窗口。".to_string()
+    } else if multi_sessions {
+        format!("将断开 {}，并自动切换至其他已连接设备。", state.peer_label)
+    } else {
+        format!("断开后将立即结束 {} 远控会话并关闭远控窗口。", state.peer_label)
+    };
+    let (_, t_h) = measure_text(te, &title, f_lg, TextWeight::Bold, false);
     draw_label(
         buf,
         te,
@@ -4369,7 +4970,7 @@ fn draw_disconnect_modal(
         mx + pad + badge_sz + sc(10, s),
         my + sc(18, s) + (badge_sz.saturating_sub(t_h)) / 2,
         inner_w.saturating_sub(badge_sz + sc(10, s)),
-        title,
+        &title,
         f_lg,
         TextWeight::Bold,
         false,
@@ -4384,7 +4985,7 @@ fn draw_disconnect_modal(
         mx + pad,
         my + sc(58, s),
         inner_w,
-        "断开后将立即结束本次远控会话，双方自动关闭远控窗口。",
+        &body,
         f_md,
         TextWeight::Regular,
         false,
@@ -5562,5 +6163,60 @@ mod tests {
         ] {
             assert!(check.is_some(), "control popover missing expected segmented/toggle control");
         }
+    }
+
+    #[test]
+    fn session_switcher_displays_remark_and_exposes_tab_actions() {
+        let mut st = OverlayState {
+            peer_label: "HOME(000-111-111)".into(),
+            hud_pill_text: "15 ms · 60 FPS".into(),
+            sessions: vec![
+                SessionTabInfo {
+                    session_id: 1,
+                    display_label: "HOME(000-111-111)".into(),
+                    short_code: "000-111-111".into(),
+                    alias: "HOME".into(),
+                    status_text: "15 ms · 60 FPS".into(),
+                    signal_level: 4,
+                    warn: false,
+                    is_active: true,
+                },
+                SessionTabInfo {
+                    session_id: 2,
+                    display_label: "OFFICE(222-333-444)".into(),
+                    short_code: "222-333-444".into(),
+                    alias: "OFFICE".into(),
+                    status_text: "24 ms · 60 FPS".into(),
+                    signal_level: 3,
+                    warn: false,
+                    is_active: false,
+                },
+            ],
+            ..Default::default()
+        };
+        rasterize_overlay_for_test(&mut st, 1280, 720);
+        let (px, py) = find_target_center(&st, |a| {
+            matches!(a, OverlayClick::TogglePopover(OverlayPopover::SessionSwitcher))
+        })
+        .expect("top-left peer switcher hit target missing");
+        assert!(matches!(
+            st.hit_test(px, py),
+            Some(OverlayClick::TogglePopover(OverlayPopover::SessionSwitcher))
+        ));
+
+        st.open_popover = Some(OverlayPopover::SessionSwitcher);
+        rasterize_overlay_for_test(&mut st, 1280, 720);
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::SwitchSession(1))).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::SwitchSession(2))).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::CloseSessionTab(1))).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::CloseSessionTab(2))).is_some());
+
+        st.is_fullscreen = true;
+        st.open_popover = Some(OverlayPopover::Control);
+        rasterize_overlay_for_test(&mut st, 1280, 720);
+        assert!(find_target_center(&st, |a| {
+            matches!(a, OverlayClick::TogglePopover(OverlayPopover::SessionSwitcher))
+        })
+        .is_some());
     }
 }

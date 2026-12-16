@@ -639,6 +639,69 @@ pub fn find_monitor_index_by_device_name(device_name: &str) -> Option<u32> {
     find_output_by(|_, name| name.eq_ignore_ascii_case(device_name)).map(|(idx, _)| idx)
 }
 
+/// Non-blocking out-of-band DXGI scanout probe for a pre-existing "fake-online" physical monitor
+/// (`\\.\DISPLAYn`). Uses an isolated temporary `ID3D11Device` (zero lock contention with the live
+/// capture/encoder pipeline) and checks whether DWM is actively presenting frames onto
+/// `device_name`, distinguishing a physically powered-ON HDMI monitor from a powered-OFF
+/// fake-online monitor that stays attached in GDI with 0 frames.
+pub fn probe_output_is_actively_presenting(device_name: &str) -> bool {
+    let _ = rebind_thread_to_input_desktop();
+    unsafe {
+        let Ok(ordered) = enumerate_ordered_dxgi_outputs() else {
+            return false;
+        };
+        let Some((adapter1, output1, _)) = ordered
+            .into_iter()
+            .find(|(_, _, name)| name.eq_ignore_ascii_case(device_name))
+        else {
+            return false;
+        };
+        let Ok(base_adapter) = adapter1.cast::<IDXGIAdapter>() else {
+            return false;
+        };
+        let mut device_opt: Option<ID3D11Device> = None;
+        let mut context_opt: Option<ID3D11DeviceContext> = None;
+        if D3D11CreateDevice(
+            Some(&base_adapter),
+            D3D_DRIVER_TYPE_UNKNOWN,
+            None,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device_opt),
+            None,
+            Some(&mut context_opt),
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let Some(device) = device_opt else {
+            return false;
+        };
+        let Ok(dupl) = output1.DuplicateOutput(&device) else {
+            return false;
+        };
+        let mut presented = false;
+        for _ in 0..2 {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut res_opt: Option<IDXGIResource> = None;
+            match dupl.AcquireNextFrame(45, &mut info, &mut res_opt) {
+                Ok(()) => {
+                    let has_frame = info.LastPresentTime != 0 || info.AccumulatedFrames > 0;
+                    let _ = dupl.ReleaseFrame();
+                    if has_frame {
+                        presented = true;
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        presented
+    }
+}
+
 /// GDI device name of the output at flat DXGI index `index`.
 pub fn device_name_at_index(index: u32) -> Option<String> {
     find_output_by(|idx, _| idx == index).map(|(_, name)| name)

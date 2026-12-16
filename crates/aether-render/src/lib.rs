@@ -1,4 +1,5 @@
 pub mod overlay;
+pub use overlay::SessionTabInfo;
 
 use aether_codec::{ChromaMode, DecodedYuvPlanes};
 use aether_proto::{InputEvent, MouseButtonKind};
@@ -273,6 +274,8 @@ mod win32_viewport {
         ) -> i32;
         fn SetForegroundWindow(h_wnd: isize) -> i32;
         fn SetFocus(h_wnd: isize) -> isize;
+        fn IsIconic(h_wnd: isize) -> i32;
+        fn ShowWindow(h_wnd: isize, n_cmd_show: i32) -> i32;
     }
 
     #[link(name = "ole32")]
@@ -1022,6 +1025,20 @@ mod win32_viewport {
             }
         }
     }
+
+    /// Restores (if minimized) and brings the shared viewport window to the foreground.
+    pub fn bring_window_to_front(window: &Window) {
+        const SW_RESTORE: i32 = 9;
+        if let Some(hwnd) = window_hwnd(window) {
+            unsafe {
+                if IsIconic(hwnd) != 0 {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(hwnd);
+            }
+        }
+    }
 }
 
 /// How the remote video picture is scaled and positioned inside the local viewport window.
@@ -1149,6 +1166,10 @@ struct FrameSlotState {
     /// When `latest` was handed over by the decoder thread.
     latest_pushed_at: Option<Instant>,
     recycle: Option<DecodedYuvPlanes>,
+    /// True when `recycle` still contains an intact decoded picture (returned after GPU upload or
+    /// superseded before decode reuse), allowing instant zero-copy display when switching tabs back
+    /// to a static remote desktop.
+    recycle_valid: bool,
     /// True while the viewport window is minimized (`0x0`), so frames recycle immediately instead
     /// of sitting unconsumed and poisoning `wait_ewma_us` or stalling `FrameAvailable` wakeups.
     minimized: bool,
@@ -1179,6 +1200,12 @@ fn ewma_us(prev: u32, samples: &mut u32, elapsed: Duration) -> u32 {
 #[derive(Clone, Default)]
 pub struct LatestFrameQueue(Arc<std::sync::Mutex<FrameSlotState>>);
 
+impl std::fmt::Debug for LatestFrameQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LatestFrameQueue").finish()
+    }
+}
+
 impl LatestFrameQueue {
     /// Marks whether the viewport window is currently minimized. While minimized, decoded frames
     /// recycle immediately without accumulating stale timestamps; on restore, `wait_ewma_us` resets.
@@ -1192,6 +1219,7 @@ impl LatestFrameQueue {
             if let Some(dropped) = guard.latest.take() {
                 if guard.recycle.is_none() {
                     guard.recycle = Some(dropped);
+                    guard.recycle_valid = true;
                 }
             }
             guard.latest_pushed_at = None;
@@ -1214,6 +1242,7 @@ impl LatestFrameQueue {
         if guard.minimized {
             if guard.recycle.is_none() {
                 guard.recycle = Some(frame);
+                guard.recycle_valid = true;
             }
             guard.latest_pushed_at = None;
             return false;
@@ -1224,6 +1253,7 @@ impl LatestFrameQueue {
             .is_some_and(|t| t.elapsed() >= Duration::from_millis(32));
         if let Some(superseded) = guard.latest.replace(frame) {
             guard.recycle = Some(superseded);
+            guard.recycle_valid = true;
         }
         guard.latest_pushed_at = Some(Instant::now());
         was_empty || stale_unconsumed
@@ -1243,6 +1273,24 @@ impl LatestFrameQueue {
             }
         }
         Some(frame)
+    }
+
+    /// Takes the freshest pending frame, or falls back to the intact recycled snapshot of the most
+    /// recently presented frame (zero extra allocation) when switching back to a static desktop tab.
+    pub fn take_latest_or_snapshot(&self) -> Option<DecodedYuvPlanes> {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(frame) = guard.latest.take() {
+            guard.latest_pushed_at = None;
+            return Some(frame);
+        }
+        if guard.recycle_valid {
+            guard.recycle_valid = false;
+            return guard.recycle.take();
+        }
+        None
     }
 
     /// Records how long uploading, drawing and presenting one frame took on the UI thread.
@@ -1272,15 +1320,17 @@ impl LatestFrameQueue {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if guard.recycle.is_none() {
             guard.recycle = Some(planes);
+            guard.recycle_valid = true;
         }
     }
 
     pub fn take_recycle(&self) -> Option<DecodedYuvPlanes> {
-        self.0
+        let mut guard = self
+            .0
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .recycle
-            .take()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.recycle_valid = false;
+        guard.recycle.take()
     }
 }
 
@@ -1312,6 +1362,12 @@ pub enum ViewportAction {
     WindowBlurred,
     WindowMinimized(bool),
     RequestCursorShapeRefresh,
+    SwitchSession(u64),
+    CycleNextSession,
+    DisconnectSession(u64),
+    DisconnectCurrentSession,
+    /// Internal multiplexer directive toggling foreground/background state on a hosted session.
+    SetSessionActive(bool),
     Disconnect,
 }
 
@@ -1409,6 +1465,27 @@ pub enum ViewportEvent {
     /// runs cleanly on the UI thread instead of synchronously inside the hook callback.
     #[cfg(target_os = "windows")]
     SendLocalWinMask,
+    /// Updates the multi-device session list shown in the top-left switcher pill and dropdown.
+    UpdateSessionTabs {
+        sessions: Vec<overlay::SessionTabInfo>,
+        active_peer_label: String,
+        active_title_prefix: String,
+    },
+    /// Atomically binds the shared single viewport window to another hosted remote session.
+    ActivateSession {
+        peer_label: String,
+        title_prefix: String,
+        desktop_size: (u32, u32),
+        latest_frame: LatestFrameQueue,
+        toolbar: Option<Box<ViewportEvent>>,
+        hud: Option<Box<ViewportEvent>>,
+        overlay_status: Option<String>,
+        dir_listing: Option<Box<ViewportEvent>>,
+        file_status: Option<String>,
+        cursor_visible: bool,
+    },
+    /// Unminimizes and brings the single shared viewer window to the foreground.
+    BringToFront,
     /// Posted by Launcher tray exit (`WM_AETHER_FORCE_QUIT`) to immediately send clean
     /// `ControlMessage::Disconnect` to the Host, uninstall `WH_KEYBOARD_LL`, and close without modal.
     ForceDisconnectAndExit,
@@ -2829,6 +2906,8 @@ struct ViewportApp {
     proxy: Option<ViewportProxy>,
     /// Buffers any initial `UpdateToolbarState` event that arrives before `resumed()` builds `gpu`.
     pending_toolbar_event: Option<ViewportEvent>,
+    /// Buffers any initial `UpdateSessionTabs` event that arrives before `resumed()` builds `gpu`.
+    pending_session_tabs_event: Option<ViewportEvent>,
     /// Fractional wheel-delta accumulators (in Win32 `WHEEL_DELTA = 120` units) so high-rate
     /// precision trackpad / smooth-wheel `PixelDelta` events never truncate sub-unit motion.
     wheel_accum_x: f64,
@@ -3113,7 +3192,7 @@ impl ViewportApp {
         }
     }
 
-    fn open_disconnect_confirm(&mut self, event_loop: &ActiveEventLoop) {
+    fn open_disconnect_confirm(&mut self, event_loop: &ActiveEventLoop, all_sessions: bool) {
         self.release_forwarded_input();
         if self.relative_mouse {
             self.set_relative_mouse(event_loop, false);
@@ -3124,6 +3203,8 @@ impl ViewportApp {
         if let Some(gpu) = &mut self.gpu {
             gpu.overlay_state.relative_mouse = false;
             gpu.overlay_state.open_popover = None;
+            gpu.overlay_state.confirm_disconnect_all =
+                all_sessions || gpu.overlay_state.sessions.len() <= 1;
             gpu.overlay_state.confirm_disconnect_open = true;
             gpu.overlay_state.dirty = true;
             gpu.render_current();
@@ -3131,6 +3212,25 @@ impl ViewportApp {
     }
 
     fn confirm_disconnect_now(&mut self, event_loop: &ActiveEventLoop) {
+        let disconnect_current_only = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.overlay_state.sessions.len() > 1 && !g.overlay_state.confirm_disconnect_all);
+        if disconnect_current_only {
+            if let Some(gpu) = &mut self.gpu {
+                gpu.overlay_state.confirm_disconnect_open = false;
+                gpu.overlay_state.dirty = true;
+                gpu.render_current();
+            }
+            #[cfg(target_os = "windows")]
+            win_ll_hook::set_modal_open(false);
+            self.release_forwarded_input();
+            if let Some(tx) = &self.action_tx {
+                let _ = tx.send(ViewportAction::DisconnectCurrentSession);
+            }
+            self.sync_cursor_inside_video(event_loop);
+            return;
+        }
         if self.disconnecting {
             event_loop.exit();
             return;
@@ -3460,6 +3560,32 @@ impl ViewportApp {
                 }
                 self.refresh_cursor_over_ui(event_loop);
             }
+            C::SwitchSession(session_id) => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                self.refresh_cursor_over_ui(event_loop);
+                if session_id != 0 {
+                    if let Some(tx) = &self.action_tx {
+                        let _ = tx.send(ViewportAction::SwitchSession(session_id));
+                    }
+                }
+            }
+            C::CloseSessionTab(session_id) => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                self.refresh_cursor_over_ui(event_loop);
+                if session_id != 0 {
+                    if let Some(tx) = &self.action_tx {
+                        let _ = tx.send(ViewportAction::DisconnectSession(session_id));
+                    }
+                }
+            }
             C::SelectMonitor(idx) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.overlay_state.open_popover = None;
@@ -3630,7 +3756,10 @@ impl ViewportApp {
                 }
             }
             C::RequestDisconnect => {
-                self.open_disconnect_confirm(event_loop);
+                self.open_disconnect_confirm(event_loop, true);
+            }
+            C::RequestDisconnectCurrent => {
+                self.open_disconnect_confirm(event_loop, false);
             }
             C::CancelDisconnect => {
                 if let Some(gpu) = &mut self.gpu {
@@ -3950,6 +4079,13 @@ impl ViewportApp {
                 self.toggle_fullscreen();
                 true
             }
+            KeyCode::BracketRight if !shift => {
+                self.release_forwarded_input();
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::CycleNextSession);
+                }
+                true
+            }
             KeyCode::KeyZ if shift => {
                 let enable = !self.relative_mouse;
                 if let Some(gpu) = &mut self.gpu {
@@ -4029,6 +4165,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         self.gpu = Some(state);
                         if let Some(pending) = self.pending_toolbar_event.take() {
                             self.user_event(event_loop, pending);
+                        }
+                        if let Some(pending_tabs) = self.pending_session_tabs_event.take() {
+                            self.user_event(event_loop, pending_tabs);
                         }
                         self.report_surface_size(size);
                         self.sync_cursor_inside_video(event_loop);
@@ -4326,7 +4465,215 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             ViewportEvent::SendLocalWinMask => {
                 win_ll_hook::mask_local_win_without_rehook();
             }
+            ViewportEvent::UpdateSessionTabs {
+                sessions,
+                active_peer_label,
+                active_title_prefix,
+            } => {
+                if let Some(gpu) = &mut self.gpu {
+                    let bar_changed = gpu.overlay_state.sessions.len() != sessions.len()
+                        || (!active_peer_label.is_empty()
+                            && gpu.overlay_state.peer_label != active_peer_label);
+                    let list_changed = gpu.overlay_state.sessions != sessions;
+                    gpu.overlay_state.sessions = sessions;
+                    if !active_peer_label.is_empty() {
+                        gpu.overlay_state.peer_label = active_peer_label;
+                    }
+                    if !active_title_prefix.is_empty()
+                        && self.window_title_prefix != active_title_prefix
+                    {
+                        self.window_title_prefix = active_title_prefix.clone();
+                        let full_title = if gpu.overlay_state.hud_pill_text.is_empty() {
+                            active_title_prefix
+                        } else {
+                            format!(
+                                "{}  ·  {}",
+                                active_title_prefix, gpu.overlay_state.hud_pill_text
+                            )
+                        };
+                        if gpu.last_window_title != full_title {
+                            gpu.window.set_title(&full_title);
+                            gpu.last_window_title = full_title;
+                        }
+                    }
+                    let switcher_open = gpu.overlay_state.open_popover
+                        == Some(overlay::OverlayPopover::SessionSwitcher);
+                    if bar_changed || (list_changed && switcher_open) {
+                        gpu.overlay_state.dirty = true;
+                        gpu.window.request_redraw();
+                    }
+                } else {
+                    if !active_title_prefix.is_empty() {
+                        self.window_title_prefix = active_title_prefix.clone();
+                    }
+                    self.pending_session_tabs_event = Some(ViewportEvent::UpdateSessionTabs {
+                        sessions,
+                        active_peer_label,
+                        active_title_prefix,
+                    });
+                }
+            }
+            ViewportEvent::ActivateSession {
+                peer_label,
+                title_prefix,
+                desktop_size,
+                latest_frame,
+                toolbar,
+                hud,
+                overlay_status,
+                dir_listing,
+                file_status,
+                cursor_visible,
+            } => {
+                self.release_forwarded_input();
+                if self.relative_mouse {
+                    self.set_relative_mouse(event_loop, false);
+                }
+                self.window_title_prefix = title_prefix.clone();
+                self.initial_w = desktop_size.0.max(2);
+                self.initial_h = desktop_size.1.max(2);
+                self.latest_frame = Some(latest_frame);
+                self.cached_cursor = None;
+                self.last_applied_cursor_key = None;
+                self.logged_raw_remote_vis = None;
+                self.remote_cursor_visible = cursor_visible;
+                self.last_norm_pos = (u16::MAX, u16::MAX);
+
+                #[cfg(target_os = "windows")]
+                win_ll_hook::set_modal_open(false);
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.peer_label = peer_label;
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.confirm_disconnect_open = false;
+                    gpu.overlay_state.reconnect_banner = overlay_status;
+                    gpu.overlay_state.file_status = file_status;
+                    gpu.overlay_state.file_cwd.clear();
+                    gpu.overlay_state.file_parent = None;
+                    gpu.overlay_state.file_entries.clear();
+                    gpu.overlay_state.file_error = None;
+                    gpu.overlay_state.known_vdd_monitor = None;
+                    gpu.overlay_state.hud_pill_text = "连接中".into();
+                    gpu.overlay_state.hud_warn = false;
+                    gpu.overlay_state.status_details = overlay::StatusDetailsSnapshot::default();
+                    gpu.pan_x = 0.0;
+                    gpu.pan_y = 0.0;
+
+                    if let Some(tb) = toolbar {
+                        if let ViewportEvent::UpdateToolbarState {
+                            resolution,
+                            resolution_label,
+                            scale_mode,
+                            scale_label,
+                            monitor_count,
+                            active_monitor,
+                            monitor_label,
+                            vdd_enabled,
+                            active_is_vdd,
+                            vdd_dims,
+                            vdd_dpi,
+                            degrade_mode,
+                            yuv444_supported,
+                            fps_cap,
+                            audio_muted,
+                        } = *tb
+                        {
+                            self.scale_mode = scale_mode;
+                            gpu.set_scale_mode(scale_mode);
+                            gpu.overlay_state.resolution = resolution;
+                            gpu.overlay_state.resolution_label = resolution_label;
+                            gpu.overlay_state.scale_mode = scale_mode;
+                            gpu.overlay_state.scale_label = scale_label;
+                            gpu.overlay_state.monitor_count = monitor_count;
+                            gpu.overlay_state.active_monitor = active_monitor;
+                            gpu.overlay_state.monitor_label = monitor_label;
+                            gpu.overlay_state.vdd_enabled = vdd_enabled;
+                            gpu.overlay_state.active_is_vdd = active_is_vdd;
+                            if vdd_enabled && active_is_vdd {
+                                gpu.overlay_state.known_vdd_monitor = Some(active_monitor);
+                            } else if vdd_enabled && monitor_count >= 2 {
+                                gpu.overlay_state.known_vdd_monitor = Some(monitor_count - 1);
+                            }
+                            gpu.overlay_state.vdd_dims = vdd_dims;
+                            gpu.overlay_state.vdd_dpi = vdd_dpi;
+                            gpu.overlay_state.degrade_mode = degrade_mode;
+                            gpu.overlay_state.yuv444_supported = yuv444_supported;
+                            gpu.overlay_state.fps_cap = fps_cap;
+                            gpu.overlay_state.audio_muted = audio_muted;
+                        }
+                    }
+
+                    let mut next_title = title_prefix;
+                    if let Some(h) = hud {
+                        if let ViewportEvent::UpdateHudTelemetry {
+                            title_suffix,
+                            pill_text,
+                            warn,
+                            details,
+                        } = *h
+                        {
+                            if !title_suffix.is_empty() {
+                                next_title = format!("{}  ·  {}", next_title, title_suffix);
+                            }
+                            gpu.overlay_state.hud_pill_text = pill_text;
+                            gpu.overlay_state.hud_warn = warn;
+                            gpu.overlay_state.status_details = details;
+                        }
+                    }
+                    if let Some(dl) = dir_listing {
+                        if let ViewportEvent::RemoteDirListing {
+                            ok,
+                            resolved_path,
+                            parent_path,
+                            entries,
+                            error,
+                        } = *dl
+                        {
+                            gpu.overlay_state.file_cwd = resolved_path;
+                            gpu.overlay_state.file_parent = parent_path;
+                            gpu.overlay_state.file_entries = if ok { entries } else { Vec::new() };
+                            gpu.overlay_state.file_error = error;
+                        }
+                    }
+                    if gpu.last_window_title != next_title {
+                        gpu.window.set_title(&next_title);
+                        gpu.last_window_title = next_title;
+                    }
+                    gpu.overlay_state.dirty = true;
+                } else if let Some(tb) = toolbar {
+                    self.pending_toolbar_event = Some(*tb);
+                }
+
+                let cached_frame = self
+                    .latest_frame
+                    .as_ref()
+                    .and_then(LatestFrameQueue::take_latest_or_snapshot);
+                if let Some(planes) = cached_frame {
+                    self.present_decoded_frame(event_loop, planes);
+                } else if let Some(gpu) = &mut self.gpu {
+                    gpu.has_first_frame = false;
+                    gpu.render_current();
+                }
+
+                let live_size = self.gpu.as_ref().map(|g| g.live_client_size());
+                if let Some(sz) = live_size {
+                    self.report_surface_size(sz);
+                }
+                self.sync_cursor_inside_video(event_loop);
+            }
+            ViewportEvent::BringToFront => {
+                if let Some(gpu) = &self.gpu {
+                    if gpu.window.is_minimized().unwrap_or(false) {
+                        gpu.window.set_minimized(false);
+                    }
+                    gpu.window.focus_window();
+                    #[cfg(target_os = "windows")]
+                    win32_viewport::bring_window_to_front(&gpu.window);
+                }
+            }
             ViewportEvent::ForceDisconnectAndExit => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.confirm_disconnect_all = true;
+                }
                 self.confirm_disconnect_now(event_loop);
             }
             ViewportEvent::CloseSession => {
@@ -4352,7 +4699,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     self.release_forwarded_input();
                     event_loop.exit();
                 } else {
-                    self.open_disconnect_confirm(event_loop);
+                    self.open_disconnect_confirm(event_loop, true);
                 }
             }
             WindowEvent::Focused(false) => {
@@ -5145,6 +5492,7 @@ pub fn run_viewport_blocking(
         fab_drag: None,
         proxy: sinks.proxy,
         pending_toolbar_event: None,
+        pending_session_tabs_event: None,
         wheel_accum_x: 0.0,
         wheel_accum_y: 0.0,
         fast_move: sinks.fast_move,
@@ -5743,6 +6091,7 @@ fn is_local_viewer_ctrl_alt_hotkey(vk: u32, shift_down: bool) -> bool {
                 | 0x56 /* V */
                 | 0x41 /* A */
                 | 0x46 /* F */
+                | 0xDD /* ] */
                 | 0x31..=0x39 /* 1..=9 */
         )
     }
@@ -5760,6 +6109,7 @@ fn vk_to_local_hotkey_keycode(vk: u32) -> Option<KeyCode> {
         0x46 => KeyCode::KeyF,
         0x5A => KeyCode::KeyZ,
         0x51 => KeyCode::KeyQ,
+        0xDD => KeyCode::BracketRight,
         0x31 => KeyCode::Digit1,
         0x32 => KeyCode::Digit2,
         0x33 => KeyCode::Digit3,

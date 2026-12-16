@@ -518,3 +518,44 @@ pub fn remove_virtual_display(device_name: &str) -> Result<(), VddError> {
     }
     Ok(())
 }
+
+/// Ensures an attached real physical macOS display (not an AetherDesk `CGVirtualDisplay`) is
+/// unmirrored and anchored at `(0, 0)` (`CGMainDisplayID`) so the physical monitor never stays
+/// stuck as Extended Screen 2 after waking from monitor-off virtual display mode.
+pub fn ensure_physical_display_primary() -> Option<String> {
+    let owned_ids = owned_display_ids();
+    unsafe {
+        let mut ids = [0u32; 16];
+        let mut count: u32 = 0;
+        if CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) != 0 || count == 0
+        {
+            return None;
+        }
+        let main_id = CGMainDisplayID();
+        let phys_id = ids[..count as usize]
+            .iter()
+            .copied()
+            .find(|id| !owned_ids.contains(id) && *id == main_id)
+            .or_else(|| {
+                ids[..count as usize]
+                    .iter()
+                    .copied()
+                    .find(|id| !owned_ids.contains(id))
+            })?;
+        if phys_id != main_id {
+            let mut cfg: CGDisplayConfigRef = ptr::null_mut();
+            if CGBeginDisplayConfiguration(&mut cfg) == 0 && !cfg.is_null() {
+                let _ = CGConfigureDisplayMirrorOfDisplay(cfg, phys_id, K_CG_NULL_DIRECT_DISPLAY);
+                let _ = CGConfigureDisplayOrigin(cfg, phys_id, 0, 0);
+                if CGCompleteDisplayConfiguration(cfg, K_CG_CONFIGURE_FOR_SESSION) != 0 {
+                    let _ = CGCancelDisplayConfiguration(cfg);
+                } else {
+                    tracing::info!(
+                        "macOS promoted physical display DISPLAY-{phys_id} back to main origin (0, 0)"
+                    );
+                }
+            }
+        }
+        Some(format!("DISPLAY-{phys_id}"))
+    }
+}

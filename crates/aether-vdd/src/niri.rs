@@ -2030,6 +2030,42 @@ pub fn remove_virtual_output(device_name: &str) -> Result<(), VddError> {
     Ok(())
 }
 
+/// Ensures any connected real physical monitor on Linux (Wayland/Niri/Hyprland/Sway/X11) is
+/// powered ON and mapped as an active output before tearing down a monitor-off virtual output.
+pub fn ensure_physical_output_awake() -> Option<String> {
+    if is_niri_active() {
+        let _ = Command::new("niri")
+            .args(["msg", "action", "power-on-monitors"])
+            .status();
+        let owned = active_linux_vdds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        let raw = query_niri_outputs_raw();
+        let mut woke_any = false;
+        for o in &raw {
+            let is_vdd = is_virtual_output_name(&o.name)
+                || is_aether_virtual_model(&o.model)
+                || owned.iter().any(|k| k.eq_ignore_ascii_case(&o.name));
+            if !is_vdd && !o.is_active_wl_output() {
+                let _ = Command::new("niri")
+                    .args(["msg", "output", &o.name, "on"])
+                    .status();
+                woke_any = true;
+            }
+        }
+        if woke_any {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    list_niri_displays()
+        .into_iter()
+        .find(|d| d.attached && d.width > 0 && d.height > 0 && d.owner == DisplayOwner::Physical)
+        .map(|d| d.device_name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -623,6 +623,7 @@ mod win_ccd {
     const DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL: u32 = 0xFFFF_FFFF;
     const SDC_TOPOLOGY_INTERNAL: u32 = 0x0000_0001;
     const SDC_TOPOLOGY_EXTEND: u32 = 0x0000_0004;
+    const SDC_TOPOLOGY_EXTERNAL: u32 = 0x0000_0008;
     const SDC_USE_SUPPLIED_DISPLAY_CONFIG: u32 = 0x0000_0020;
     const SDC_APPLY: u32 = 0x0000_0080;
     const SDC_SAVE_TO_DATABASE: u32 = 0x0000_0200;
@@ -965,7 +966,15 @@ mod win_ccd {
 
                         let src_mode_idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx };
                         let tgt_mode_idx = unsafe { p.targetInfo.Anonymous.modeInfoIdx };
-                        let keep_existing = desired_was_active[idx]
+                        // CRITICAL: When dropping `MttVDD` (`mtt_still_active`), the newly
+                        // powered-on physical monitor was typically attached as Extended Screen 2
+                        // at `(2560, 0)` while `MttVDD` held Primary `(0, 0)`. Keeping its stale
+                        // non-zero source mode makes `SetDisplayConfig` fail with
+                        // `ERROR_INVALID_PARAMETER (87)` (no active source at `(0, 0)`). Always
+                        // invalidate `modeInfoIdx` when dropping `MttVDD` so Windows CCD cleanly
+                        // anchors the physical monitor at Primary `(0, 0)`!
+                        let keep_existing = !mtt_still_active
+                            && desired_was_active[idx]
                             && !sid_changed
                             && src_mode_idx < modes_len
                             && (tgt_mode_idx < modes_len
@@ -981,41 +990,51 @@ mod win_ccd {
                     }
 
                     // Persist the healthy physical-only topology back to Windows' CCD database,
-                    // erasing any stale virtual-only state.
-                    let sdc_flags = SDC_APPLY
+                    // erasing any stale virtual-only state; if `SDC_SAVE_TO_DATABASE` is rejected
+                    // on Lock Screen (`WinSta0\Winlogon`), immediately retry without saving to DB.
+                    let sdc_flags_persist = SDC_APPLY
                         | SDC_USE_SUPPLIED_DISPLAY_CONFIG
                         | SDC_ALLOW_CHANGES
                         | SDC_SAVE_TO_DATABASE;
-                    let rc = if any_kept_mode && !modes.is_empty() {
-                        let r = call_set_display_config_with_modes(
-                            desired.len() as u32,
-                            desired.as_ptr() as *const c_void,
-                            modes.len() as u32,
-                            modes.as_ptr() as *const c_void,
-                            sdc_flags,
-                        );
-                        if r != 0 {
-                            for p in &mut desired {
+                    let sdc_flags_dynamic =
+                        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+                    let apply_paths = |paths_slice: &mut [DISPLAYCONFIG_PATH_INFO],
+                                       keep_modes: bool,
+                                       modes_slice: &[DISPLAYCONFIG_MODE_INFO]|
+                     -> i32 {
+                        if keep_modes && !modes_slice.is_empty() {
+                            let r = call_set_display_config_with_modes(
+                                paths_slice.len() as u32,
+                                paths_slice.as_ptr() as *const c_void,
+                                modes_slice.len() as u32,
+                                modes_slice.as_ptr() as *const c_void,
+                                sdc_flags_persist,
+                            );
+                            if r == 0 {
+                                return 0;
+                            }
+                            for p in paths_slice.iter_mut() {
                                 p.sourceInfo.Anonymous.modeInfoIdx =
                                     DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
                                 p.targetInfo.Anonymous.modeInfoIdx =
                                     DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
                             }
-                            call_set_display_config(
-                                desired.len() as u32,
-                                desired.as_ptr() as *const c_void,
-                                sdc_flags,
-                            )
-                        } else {
-                            0
                         }
-                    } else {
+                        let r1 = call_set_display_config(
+                            paths_slice.len() as u32,
+                            paths_slice.as_ptr() as *const c_void,
+                            sdc_flags_persist,
+                        );
+                        if r1 == 0 {
+                            return 0;
+                        }
                         call_set_display_config(
-                            desired.len() as u32,
-                            desired.as_ptr() as *const c_void,
-                            sdc_flags,
+                            paths_slice.len() as u32,
+                            paths_slice.as_ptr() as *const c_void,
+                            sdc_flags_dynamic,
                         )
                     };
+                    let rc = apply_paths(&mut desired, any_kept_mode, &modes);
                     if rc == 0 {
                         tracing::info!(
                             "re-activated {} physical monitor path(s) via CCD SetDisplayConfig (dropped MttVDD={mtt_still_active})",
@@ -1025,16 +1044,27 @@ mod win_ccd {
                         tracing::warn!(
                             "CCD physical monitor reactivation returned {rc}; trying topology fallback"
                         );
-                        if call_set_display_config(
+                        // Prefer single-screen Internal / External before Extend so we never
+                        // re-entrench MttVDD as Primary Screen 1 alongside Physical Screen 2.
+                        let fallback_ok = call_set_display_config(
                             0,
                             std::ptr::null(),
-                            SDC_TOPOLOGY_EXTEND | SDC_APPLY,
-                        ) != 0
+                            SDC_TOPOLOGY_INTERNAL | SDC_APPLY,
+                        ) == 0
+                            || call_set_display_config(
+                                0,
+                                std::ptr::null(),
+                                SDC_TOPOLOGY_EXTERNAL | SDC_APPLY,
+                            ) == 0;
+                        if !fallback_ok
+                            && !list_displays()
+                                .iter()
+                                .any(|d| d.attached && d.owner == DisplayOwner::Physical)
                         {
                             let _ = call_set_display_config(
                                 0,
                                 std::ptr::null(),
-                                SDC_TOPOLOGY_INTERNAL | SDC_APPLY,
+                                SDC_TOPOLOGY_EXTEND | SDC_APPLY,
                             );
                         }
                     }
@@ -1527,7 +1557,17 @@ pub fn ensure_physical_display_active_and_primary() -> Option<String> {
     win_ccd::ensure_physical_display_active_and_primary()
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+pub fn ensure_physical_display_active_and_primary() -> Option<String> {
+    crate::macos::ensure_physical_display_primary()
+}
+
+#[cfg(target_os = "linux")]
+pub fn ensure_physical_display_active_and_primary() -> Option<String> {
+    crate::niri::ensure_physical_output_awake()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub fn ensure_physical_display_active_and_primary() -> Option<String> {
     list_displays()
         .into_iter()
@@ -1929,7 +1969,7 @@ pub fn restore_display_mode_and_primary(
 
     const CDS_SET_PRIMARY_FLAG: CDS_TYPE = CDS_TYPE(0x0000_0010);
 
-    let _imp = ConsoleImpersonationGuard::try_impersonate();
+    let mut imp = ConsoleImpersonationGuard::try_impersonate();
 
     let live = list_displays();
     let Some(entry) = live
@@ -1957,7 +1997,17 @@ pub fn restore_display_mode_and_primary(
         target
     );
 
-    if must_be_primary && (!entry.is_primary || origin != Some((0, 0))) {
+    let try_promote_primary = |persist_reg: bool| -> bool {
+        let base_flags = if persist_reg {
+            CDS_UPDATEREGISTRY | CDS_NORESET
+        } else {
+            CDS_NORESET
+        };
+        let pri_flags = if persist_reg {
+            CDS_UPDATEREGISTRY | CDS_SET_PRIMARY_FLAG | CDS_NORESET
+        } else {
+            CDS_SET_PRIMARY_FLAG | CDS_NORESET
+        };
         // Stage moving any other display sitting at (0, 0) to the right of Screen 1 first, then
         // re-anchor Screen 1 at (0, 0) with `CDS_SET_PRIMARY` + original resolution, then commit!
         let mut next_x = target.width as i32;
@@ -1997,7 +2047,7 @@ pub fn restore_display_mode_and_primary(
                             PCWSTR(owide.as_ptr()),
                             Some(&odm),
                             None,
-                            CDS_UPDATEREGISTRY | CDS_NORESET,
+                            base_flags,
                             None,
                         )
                     };
@@ -2023,19 +2073,26 @@ pub fn restore_display_mode_and_primary(
             )
         }
         .as_bool();
-        if ok {
-            dm.Anonymous1.Anonymous2.dmPosition.x = 0;
-            dm.Anonymous1.Anonymous2.dmPosition.y = 0;
-            dm.dmPelsWidth = target.width;
-            dm.dmPelsHeight = target.height;
-            dm.dmDisplayFrequency = target.refresh_hz;
-            dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        if !ok {
+            return false;
+        }
+        dm.Anonymous1.Anonymous2.dmPosition.x = 0;
+        dm.Anonymous1.Anonymous2.dmPosition.y = 0;
+        dm.dmPelsWidth = target.width;
+        dm.dmPelsHeight = target.height;
+        dm.dmDisplayFrequency = target.refresh_hz;
+        for fields in [
+            DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY,
+            DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT,
+            DM_POSITION,
+        ] {
+            dm.dmFields = fields;
             let staged = unsafe {
                 ChangeDisplaySettingsExW(
                     PCWSTR(wide_name.as_ptr()),
                     Some(&dm),
                     None,
-                    CDS_UPDATEREGISTRY | CDS_SET_PRIMARY_FLAG | CDS_NORESET,
+                    pri_flags,
                     None,
                 )
             };
@@ -2048,12 +2105,42 @@ pub fn restore_display_mode_and_primary(
                 }
             }
         }
+        false
+    };
+
+    if must_be_primary && (!entry.is_primary || origin != Some((0, 0))) {
+        if try_promote_primary(true) || try_promote_primary(false) {
+            return true;
+        }
+        if imp.take().is_some() {
+            // On Lock Screen (`WinSta0\Winlogon`), impersonating the non-SYSTEM user fails
+            // `ChangeDisplaySettingsExW`; revert to `SYSTEM`, bind to the active input desktop,
+            // and retry promoting the physical monitor to Primary `(0, 0)`!
+            win_ccd::bind_thread_to_input_desktop_best_effort();
+            if try_promote_primary(true) || try_promote_primary(false) {
+                return true;
+            }
+        }
     }
 
+    drop(imp);
     apply_display_mode(device_name, target).is_ok()
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+pub fn restore_display_mode_and_primary(
+    _device_name: &str,
+    _expected_mode: VddResolution,
+    must_be_primary: bool,
+) -> bool {
+    if must_be_primary {
+        crate::macos::ensure_physical_display_primary().is_some()
+    } else {
+        true
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub fn restore_display_mode_and_primary(
     _device_name: &str,
     _expected_mode: VddResolution,

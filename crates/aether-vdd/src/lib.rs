@@ -258,15 +258,24 @@ impl SessionDisplay {
         if !self.is_headless_single_vdd() || self.keep_resident {
             return false;
         }
-        if self
-            .headless_takeover_at
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(6))
-        {
+        if !self.headless_takeover_settled() {
             return false;
         }
         let live_displays = display::list_displays();
         let live_ccd = display::list_available_physical_ccd_targets();
         display::has_newly_returned_physical_monitor(&self.physical_baseline, &live_displays, &live_ccd)
+    }
+
+    /// Returns `true` once the brief post-takeover PnP settle window (`3s`) has elapsed.
+    pub fn headless_takeover_settled(&self) -> bool {
+        self.headless_takeover_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+    }
+
+    /// Returns physical GDI device names that were ALREADY attached ("fake-online") at the moment
+    /// monitor-off virtual display takeover activated (used for out-of-band DXGI scanout wake probes).
+    pub fn baseline_attached_physical_devices(&self) -> &[String] {
+        &self.physical_baseline.attached_physical_devices
     }
 
     /// Completes Phase 2 of automatic physical-monitor handback AFTER the caller has switched
@@ -285,10 +294,13 @@ impl SessionDisplay {
         );
         #[cfg(target_os = "linux")]
         if niri::supports_virtual_output() {
+            let _ = niri::ensure_physical_output_awake();
             if let Some(ref pri) = self.owned_vdd_device {
                 let _ = niri::remove_virtual_output(pri);
             }
             host::clear_owner_marker();
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = niri::ensure_physical_output_awake();
         } else {
             self.controller.set_display_count_preserving(0, None)?;
             host::clear_owner_marker();
@@ -300,6 +312,7 @@ impl SessionDisplay {
                 let _ = macos::remove_virtual_display(pri);
             }
             host::clear_owner_marker();
+            let _ = macos::ensure_physical_display_primary();
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -755,19 +768,10 @@ impl SessionDisplay {
         self.owned_vdd_device = Some(vdd.device_name.clone());
         self.device_name = Some(vdd.device_name.clone());
         self.base_mtt_count = 1;
-        // Merge any physical ports/CCD targets that re-enumerated during MttVDD PnP arrival into
-        // the baseline so a powered-off HDMI connector cannot immediately trigger a false handback.
+        // Only merge unattached CCD `targetAvailable` flicker into the baseline (NEVER merge
+        // newly GDI-attached physical displays, or turning on a physical monitor will be masked!).
         let mut merged_baseline = phys_baseline;
         let post_snap = display::capture_physical_monitor_snapshot();
-        for dev in post_snap.attached_physical_devices {
-            if !merged_baseline
-                .attached_physical_devices
-                .iter()
-                .any(|old| old.eq_ignore_ascii_case(&dev))
-            {
-                merged_baseline.attached_physical_devices.push(dev);
-            }
-        }
         for t in post_snap.available_physical_ccd_targets {
             if !merged_baseline.available_physical_ccd_targets.contains(&t) {
                 merged_baseline.available_physical_ccd_targets.push(t);
@@ -961,7 +965,17 @@ impl VddController {
             } else {
                 tracing::info!("MttVDD PnP device soft-disabled at rest (CONFIGFLAG_DISABLED)");
             }
-            std::thread::sleep(Duration::from_millis(240));
+            // Wait up to 1.5s for WDDM to fully detach the disabled MttVDD adapter BEFORE
+            // calling `ensure_physical_display_active_and_primary()`, guaranteeing the physical
+            // monitor takes Primary `(0, 0)` cleanly instead of remaining Extended Screen 2.
+            let detach_deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < detach_deadline {
+                if display::list_vdd_displays().is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            std::thread::sleep(Duration::from_millis(140));
             let _ = display::ensure_physical_display_active_and_primary();
             if let Some(snap) = pre_snap {
                 let live_after_pnp = display::list_displays();
@@ -1216,17 +1230,9 @@ impl VddController {
                 )?
             }
         };
+        // Only absorb unattached CCD `targetAvailable` flicker during MttVDD PnP arrival (NEVER
+        // merge `attached_physical_devices`, so a physical monitor turning on is always detected!).
         let post_snap = display::capture_physical_monitor_snapshot();
-        for dev in post_snap.attached_physical_devices {
-            if !session
-                .physical_baseline
-                .attached_physical_devices
-                .iter()
-                .any(|old| old.eq_ignore_ascii_case(&dev))
-            {
-                session.physical_baseline.attached_physical_devices.push(dev);
-            }
-        }
         for t in post_snap.available_physical_ccd_targets {
             if !session
                 .physical_baseline

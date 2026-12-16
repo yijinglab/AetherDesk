@@ -14,14 +14,18 @@ mod linux_capture;
 
 #[cfg(target_os = "windows")]
 pub use win_dxgi::{
-    pulse_display_wake, rebind_thread_to_input_desktop as rebind_input_desktop, DisplayWakeGuard,
-    GpuDesktopTexture,
+    probe_output_is_actively_presenting, pulse_display_wake,
+    rebind_thread_to_input_desktop as rebind_input_desktop, DisplayWakeGuard, GpuDesktopTexture,
 };
 #[cfg(target_os = "linux")]
 pub use linux_capture::{pulse_display_wake, DisplayWakeGuard};
 #[cfg(not(target_os = "windows"))]
 pub fn rebind_input_desktop() -> Option<String> {
     None
+}
+#[cfg(not(target_os = "windows"))]
+pub fn probe_output_is_actively_presenting(_device_name: &str) -> bool {
+    false
 }
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub struct DisplayWakeGuard;

@@ -12,16 +12,16 @@ use aether_net::{
     QuicConnection, ViewerSession,
 };
 use aether_proto::{
-    summarize_target_label, ControlMessage, InputEvent, ReceiverFeedbackDatagram, VideoShardHeader,
-    CAP_AUDIO_CONTROL, CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC,
-    CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_DRAG_DROP_FILES,
-    CAP_FILE_TRANSFER, CAP_P2P_UDP_PUNCH, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION,
-    FLAG_SYNTHETIC,
+    normalize_short_code, summarize_target_label, ControlMessage, InputEvent,
+    ReceiverFeedbackDatagram, VideoShardHeader, CAP_AUDIO_CONTROL, CAP_AUDIO_STREAM,
+    CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC,
+    CAP_DEFAULT_INTERACTIVE, CAP_DRAG_DROP_FILES, CAP_FILE_TRANSFER, CAP_P2P_UDP_PUNCH,
+    CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FLAG_SYNTHETIC,
 };
 use aether_render::{
     build_viewport_loop, estimate_initial_viewport_size, run_viewport_blocking, DisplayScaleMode,
-    DroppedFileBatch, FastMoveSlot, LatestFrameQueue, ViewportAction, ViewportEvent, ViewportProxy,
-    ViewportSinks,
+    DroppedFileBatch, FastMoveSlot, LatestFrameQueue, SessionTabInfo, ViewportAction,
+    ViewportEvent, ViewportProxy, ViewportSinks,
 };
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex};
@@ -45,6 +45,8 @@ const TRANSFER_NOTE_TTL: Duration = Duration::from_secs(6);
 /// Parameters needed to connect and run a Viewer remote-desktop session.
 pub struct ViewerSessionConfig {
     pub target: String,
+    /// Optional user-configured device remark/alias displayed alongside the short code (e.g. `HOME(000-111-111)`).
+    pub peer_alias: String,
     pub passcode: String,
     pub signal_url: Option<String>,
     pub relay_url: Option<String>,
@@ -62,6 +64,65 @@ pub struct ViewerSessionConfig {
     /// `false` = OfficeSharp (default: preserve native resolution, degrade bitrate -> FPS);
     /// `true` = FluidMotion (preserve native resolution and FPS, degrade bitrate only).
     pub fluid_motion: bool,
+}
+
+/// Formats the top-left connection display label as `ALIAS(000-111-111)` when a remark exists,
+/// falling back cleanly to `000-111-111` when unaliased.
+pub fn format_peer_display_label(alias: &str, target: &str) -> String {
+    let short_code = summarize_target_label(target);
+    let clean_alias = alias.trim();
+    if clean_alias.is_empty() || clean_alias.eq_ignore_ascii_case(&short_code) {
+        short_code
+    } else {
+        format!("{clean_alias}({short_code})")
+    }
+}
+
+/// Canonical deduplication key for a remote target (normalized 9-digit code or lowercase address).
+pub fn normalize_target_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(code) = normalize_short_code(trimmed) {
+        code
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Control commands delivered by the Launcher process into the shared single-window viewer host.
+pub enum MultiViewerCommand {
+    OpenOrFocus {
+        session_id: u64,
+        config: ViewerSessionConfig,
+    },
+    FocusSession {
+        session_id: u64,
+    },
+    UpdateAlias {
+        target_key: String,
+        alias: String,
+    },
+    CloseSession {
+        session_id: u64,
+    },
+    ForceQuitAll,
+}
+
+/// Per-session lifecycle events reported from the shared single-window viewer host back to Launcher.
+#[derive(Debug, Clone)]
+pub enum MultiViewerLifecycleEvent {
+    Connected {
+        session_id: u64,
+        target: String,
+    },
+    SessionEnded {
+        session_id: u64,
+        target: String,
+    },
+    SessionFailed {
+        session_id: u64,
+        target: String,
+        error: String,
+    },
 }
 
 #[derive(Debug, Default, Clone)]
@@ -468,7 +529,7 @@ impl Drop for WinTimerPeriodGuard {
 /// Connects to the target Host and blocks the current thread running the `winit` remote viewport.
 pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     let _timer_guard = WinTimerPeriodGuard::activate_1ms();
-    let short_label = summarize_target_label(&config.target);
+    let display_label = format_peer_display_label(&config.peer_alias, &config.target);
     let fps = match config.fps {
         30 | 60 | 90 | 120 => config.fps,
         _ => 0,
@@ -527,105 +588,18 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     // Initial connection (fail-fast if target/passcode is wrong on first connect; transparent
     // one-shot fallback to legacy identity when connecting to an un-upgraded <= v0.2.119 Host).
     let (first_session, first_plan, first_monitor, first_used_legacy) = rt.block_on(async {
-        let dial_once = |use_legacy: bool| {
-            let identity = config.identity.clone();
-            let signal_url = config.signal_url.clone();
-            let relay_url = relay_clean.clone();
-            let target = config.target.clone();
-            let passcode = config.passcode.clone();
-            let neg = shared_negotiator.clone();
-            async move {
-                let node = if use_legacy {
-                    AetherNode::bind_viewer_legacy_identity(identity, signal_url, relay_url).await?
-                } else {
-                    AetherNode::bind_viewer(identity, signal_url, relay_url).await?
-                };
-                let mut s = match node
-                    .connect_viewer_with_caps(&target, &passcode, requested_caps)
-                    .await
-                {
-                    Ok(s) => s,
-                    Err(err) => {
-                        node.shutdown().await;
-                        return Err(err);
-                    }
-                };
-                let start_tier = neg.lock().active_tier();
-                let est_window = estimate_initial_viewport_size(s.desktop_width, s.desktop_height);
-                let plan = plan_for_tier(
-                    config.resolution,
-                    (s.desktop_width, s.desktop_height),
-                    est_window,
-                    plan_fps,
-                    start_tier,
-                );
-                let setup_res: anyhow::Result<u8> = async {
-                    if (s.granted_caps & CAP_CODEC_NEGOTIATION) != 0
-                        && start_tier > CodecTier::HevcHardware
-                    {
-                        s.send_control(&ControlMessage::RequestCodecTier {
-                            tier: start_tier.to_u8(),
-                            reason: format!("viewer startup tier {}", start_tier.short_label()),
-                        })
-                        .await?;
-                    }
-                    for msg in stream_control_messages_with_policy(
-                        plan,
-                        fps,
-                        bitrate_mbps,
-                        effective_yuv444,
-                        start_tier.uses_hevc(),
-                        fluid_motion,
-                    ) {
-                        if start_tier.clamps_to_1080p()
-                            && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. })
-                        {
-                            continue;
-                        }
-                        s.send_control(&msg).await?;
-                    }
-                    let mon_total = s.monitor_count.max(1);
-                    let start_mon = if mon_total > 1 {
-                        config.initial_monitor % mon_total
-                    } else {
-                        0
-                    };
-                    if start_mon > 0 {
-                        s.send_control(&ControlMessage::SwitchMonitor {
-                            monitor_index: start_mon,
-                        })
-                        .await?;
-                    }
-                    if !config.audio_enabled && (s.granted_caps & CAP_AUDIO_CONTROL) != 0 {
-                        let _ = s
-                            .send_control(&ControlMessage::SetAudioMuted { muted: true })
-                            .await;
-                    }
-                    Ok(start_mon)
-                }
-                .await;
-                match setup_res {
-                    Ok(start_mon) => Ok((s, plan, start_mon)),
-                    Err(err) => {
-                        node.shutdown().await;
-                        Err(err)
-                    }
-                }
-            }
-        };
-        match dial_once(false).await {
-            Ok((s, plan, mon)) => {
-                Ok::<(ViewerSession, StreamPlan, u8, bool), anyhow::Error>((s, plan, mon, false))
-            }
-            Err(err) if format!("{err:#}").contains("TLS identity mismatch") => {
-                tracing::info!(
-                    "peer rejected ephemeral viewer transport key (legacy <=v0.2.119 Host); retrying with persistent identity"
-                );
-                let (s, plan, mon) = dial_once(true).await?;
-                Ok((s, plan, mon, true))
-            }
-            Err(err) => Err(err),
-        }
+        dial_viewer_with_legacy_fallback(
+            &config,
+            relay_clean.as_deref(),
+            requested_caps,
+            fps,
+            bitrate_mbps,
+            plan_fps,
+            effective_yuv444,
+            fluid_motion,
+            &shared_negotiator,
+        )
+        .await
     })?;
 
     let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
@@ -637,7 +611,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     let fast_move: FastMoveSlot = Arc::new(std::sync::RwLock::new(None));
     let init_w = first_session.desktop_width;
     let init_h = first_session.desktop_height;
-    let title = format!("AetherDesk v{} - {short_label}", env!("CARGO_PKG_VERSION"));
+    let title = format!("AetherDesk v{} - {display_label}", env!("CARGO_PKG_VERSION"));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let shutdown_net = shutdown_flag.clone();
     let active_conn_for_exit: Arc<Mutex<Option<QuicConnection>>> = Arc::new(Mutex::new(None));
@@ -645,11 +619,12 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     let fatal_host_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let fatal_host_error_net = fatal_host_error.clone();
 
-    let proxy_net = proxy.clone();
+    let proxy_net = SessionEventTarget::Direct(proxy.clone());
     let latest_net = latest_frame.clone();
     let fast_net = fast_move.clone();
     let initial_note = startup_note;
     let neg_net = shared_negotiator.clone();
+    let session_active_flag = Arc::new(AtomicBool::new(true));
     let net_handle = rt.spawn(async move {
         let mut cur_res = config.resolution;
         let mut cur_scale = config.scale;
@@ -736,91 +711,21 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                 let dial_mon = cur_monitor;
                 let dial_muted = cur_audio_muted;
                 let dial_legacy = use_legacy_viewer_identity;
-                let dial_fut = async {
-                    let node = if dial_legacy {
-                        AetherNode::bind_viewer_legacy_identity(
-                            config.identity.clone(),
-                            config.signal_url.clone(),
-                            relay_clean.clone(),
-                        )
-                        .await?
-                    } else {
-                        AetherNode::bind_viewer(
-                            config.identity.clone(),
-                            config.signal_url.clone(),
-                            relay_clean.clone(),
-                        )
-                        .await?
-                    };
-                    let mut s = match node
-                        .connect_viewer_with_caps(&config.target, &config.passcode, requested_caps)
-                        .await
-                    {
-                        Ok(s) => s,
-                        Err(err) => {
-                            node.shutdown().await;
-                            return Err(err);
-                        }
-                    };
-                    let cur_tier = neg_net.lock().active_tier();
-                    let plan = plan_for_tier(
-                        dial_res,
-                        (s.desktop_width, s.desktop_height),
-                        None,
-                        plan_fps,
-                        cur_tier,
-                    );
-                    let setup_res: anyhow::Result<u8> = async {
-                        if (s.granted_caps & CAP_CODEC_NEGOTIATION) != 0
-                            && cur_tier > CodecTier::HevcHardware
-                        {
-                            s.send_control(&ControlMessage::RequestCodecTier {
-                                tier: cur_tier.to_u8(),
-                                reason: format!("viewer reconnect tier {}", cur_tier.short_label()),
-                            })
-                            .await?;
-                        }
-                        for msg in stream_control_messages_with_policy(
-                            plan,
-                            fps,
-                            bitrate_mbps,
-                            effective_yuv444,
-                            cur_tier.uses_hevc(),
-                            fluid_motion,
-                        ) {
-                            if cur_tier.clamps_to_1080p()
-                                && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. })
-                            {
-                                continue;
-                            }
-                            s.send_control(&msg).await?;
-                        }
-                        let mon_total = s.monitor_count.max(1);
-                        let eff_mon = dial_mon % mon_total;
-                        if eff_mon > 0 {
-                            s.send_control(&ControlMessage::SwitchMonitor {
-                                monitor_index: eff_mon,
-                            })
-                            .await?;
-                        }
-                        if dial_muted && (s.granted_caps & CAP_AUDIO_CONTROL) != 0 {
-                            let _ = s
-                                .send_control(&ControlMessage::SetAudioMuted { muted: true })
-                                .await;
-                        }
-                        Ok(eff_mon)
-                    }
-                    .await;
-                    match setup_res {
-                        Ok(eff_mon) => {
-                            Ok::<(ViewerSession, StreamPlan, u8), anyhow::Error>((s, plan, eff_mon))
-                        }
-                        Err(err) => {
-                            node.shutdown().await;
-                            Err(err)
-                        }
-                    }
-                };
+                let dial_fut = dial_reconnect_once(
+                    &config,
+                    relay_clean.as_deref(),
+                    requested_caps,
+                    dial_res,
+                    dial_mon,
+                    dial_muted,
+                    dial_legacy,
+                    fps,
+                    bitrate_mbps,
+                    plan_fps,
+                    effective_yuv444,
+                    fluid_motion,
+                    &neg_net,
+                );
                 let dial_timed = tokio::time::timeout(Duration::from_millis(12_000), dial_fut);
                 tokio::pin!(dial_timed);
                 let dial_outcome = loop {
@@ -923,6 +828,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                     initial_plan,
                     latest_frame: latest_net.clone(),
                     fast_move: fast_net.clone(),
+                    session_active: session_active_flag.clone(),
                 },
             )
             .await;
@@ -973,6 +879,1452 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
             return Err(anyhow::anyhow!("{host_err}"));
         }
     }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dial_viewer_with_legacy_fallback(
+    config: &ViewerSessionConfig,
+    relay_clean: Option<&str>,
+    requested_caps: u32,
+    fps: u8,
+    bitrate_mbps: u32,
+    plan_fps: u8,
+    effective_yuv444: bool,
+    fluid_motion: bool,
+    shared_negotiator: &Arc<Mutex<CodecNegotiator>>,
+) -> anyhow::Result<(ViewerSession, StreamPlan, u8, bool)> {
+    let dial_once = |use_legacy: bool| {
+        let identity = config.identity.clone();
+        let signal_url = config.signal_url.clone();
+        let relay_url = relay_clean.map(ToOwned::to_owned);
+        let target = config.target.clone();
+        let passcode = config.passcode.clone();
+        let neg = shared_negotiator.clone();
+        let resolution = config.resolution;
+        let initial_monitor = config.initial_monitor;
+        let audio_enabled = config.audio_enabled;
+        async move {
+            let node = if use_legacy {
+                AetherNode::bind_viewer_legacy_identity(identity, signal_url, relay_url).await?
+            } else {
+                AetherNode::bind_viewer(identity, signal_url, relay_url).await?
+            };
+            let mut s = match node
+                .connect_viewer_with_caps(&target, &passcode, requested_caps)
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    node.shutdown().await;
+                    return Err(err);
+                }
+            };
+            let start_tier = neg.lock().active_tier();
+            let est_window = estimate_initial_viewport_size(s.desktop_width, s.desktop_height);
+            let plan = plan_for_tier(
+                resolution,
+                (s.desktop_width, s.desktop_height),
+                est_window,
+                plan_fps,
+                start_tier,
+            );
+            let setup_res: anyhow::Result<u8> = async {
+                if (s.granted_caps & CAP_CODEC_NEGOTIATION) != 0
+                    && start_tier > CodecTier::HevcHardware
+                {
+                    s.send_control(&ControlMessage::RequestCodecTier {
+                        tier: start_tier.to_u8(),
+                        reason: format!("viewer startup tier {}", start_tier.short_label()),
+                    })
+                    .await?;
+                }
+                for msg in stream_control_messages_with_policy(
+                    plan,
+                    fps,
+                    bitrate_mbps,
+                    effective_yuv444,
+                    start_tier.uses_hevc(),
+                    fluid_motion,
+                ) {
+                    if start_tier.clamps_to_1080p()
+                        && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. })
+                    {
+                        continue;
+                    }
+                    s.send_control(&msg).await?;
+                }
+                let mon_total = s.monitor_count.max(1);
+                let start_mon = if mon_total > 1 {
+                    initial_monitor % mon_total
+                } else {
+                    0
+                };
+                if start_mon > 0 {
+                    s.send_control(&ControlMessage::SwitchMonitor {
+                        monitor_index: start_mon,
+                    })
+                    .await?;
+                }
+                if !audio_enabled && (s.granted_caps & CAP_AUDIO_CONTROL) != 0 {
+                    let _ = s
+                        .send_control(&ControlMessage::SetAudioMuted { muted: true })
+                        .await;
+                }
+                Ok(start_mon)
+            }
+            .await;
+            match setup_res {
+                Ok(start_mon) => Ok((s, plan, start_mon)),
+                Err(err) => {
+                    node.shutdown().await;
+                    Err(err)
+                }
+            }
+        }
+    };
+    match dial_once(false).await {
+        Ok((s, plan, mon)) => Ok((s, plan, mon, false)),
+        Err(err) if format!("{err:#}").contains("TLS identity mismatch") => {
+            tracing::info!(
+                "peer rejected ephemeral viewer transport key (legacy <=v0.2.119 Host); retrying with persistent identity"
+            );
+            let (s, plan, mon) = dial_once(true).await?;
+            Ok((s, plan, mon, true))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dial_reconnect_once(
+    config: &ViewerSessionConfig,
+    relay_clean: Option<&str>,
+    requested_caps: u32,
+    dial_res: StreamResolution,
+    dial_mon: u8,
+    dial_muted: bool,
+    dial_legacy: bool,
+    fps: u8,
+    bitrate_mbps: u32,
+    plan_fps: u8,
+    effective_yuv444: bool,
+    fluid_motion: bool,
+    neg_net: &Arc<Mutex<CodecNegotiator>>,
+) -> anyhow::Result<(ViewerSession, StreamPlan, u8)> {
+    let relay_owned = relay_clean.map(ToOwned::to_owned);
+    let node = if dial_legacy {
+        AetherNode::bind_viewer_legacy_identity(
+            config.identity.clone(),
+            config.signal_url.clone(),
+            relay_owned,
+        )
+        .await?
+    } else {
+        AetherNode::bind_viewer(
+            config.identity.clone(),
+            config.signal_url.clone(),
+            relay_owned,
+        )
+        .await?
+    };
+    let mut s = match node
+        .connect_viewer_with_caps(&config.target, &config.passcode, requested_caps)
+        .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            node.shutdown().await;
+            return Err(err);
+        }
+    };
+    let cur_tier = neg_net.lock().active_tier();
+    let plan = plan_for_tier(
+        dial_res,
+        (s.desktop_width, s.desktop_height),
+        None,
+        plan_fps,
+        cur_tier,
+    );
+    let setup_res: anyhow::Result<u8> = async {
+        if (s.granted_caps & CAP_CODEC_NEGOTIATION) != 0 && cur_tier > CodecTier::HevcHardware {
+            s.send_control(&ControlMessage::RequestCodecTier {
+                tier: cur_tier.to_u8(),
+                reason: format!("viewer reconnect tier {}", cur_tier.short_label()),
+            })
+            .await?;
+        }
+        for msg in stream_control_messages_with_policy(
+            plan,
+            fps,
+            bitrate_mbps,
+            effective_yuv444,
+            cur_tier.uses_hevc(),
+            fluid_motion,
+        ) {
+            if cur_tier.clamps_to_1080p()
+                && matches!(msg, ControlMessage::SetVirtualDisplayMode { .. })
+            {
+                continue;
+            }
+            s.send_control(&msg).await?;
+        }
+        let mon_total = s.monitor_count.max(1);
+        let eff_mon = dial_mon % mon_total;
+        if eff_mon > 0 {
+            s.send_control(&ControlMessage::SwitchMonitor {
+                monitor_index: eff_mon,
+            })
+            .await?;
+        }
+        if dial_muted && (s.granted_caps & CAP_AUDIO_CONTROL) != 0 {
+            let _ = s
+                .send_control(&ControlMessage::SetAudioMuted { muted: true })
+                .await;
+        }
+        Ok(eff_mon)
+    }
+    .await;
+    match setup_res {
+        Ok(eff_mon) => Ok((s, plan, eff_mon)),
+        Err(err) => {
+            node.shutdown().await;
+            Err(err)
+        }
+    }
+}
+
+#[derive(Clone)]
+enum SessionEventTarget {
+    Direct(ViewportProxy),
+    Multiplexed {
+        session_id: u64,
+        hub: Arc<MultiSessionHub>,
+    },
+}
+
+impl SessionEventTarget {
+    fn send_event(&self, event: ViewportEvent) -> Result<(), ()> {
+        match self {
+            Self::Direct(proxy) => proxy.send_event(event).map_err(|_| ()),
+            Self::Multiplexed { session_id, hub } => {
+                hub.route_session_event(*session_id, event);
+                Ok(())
+            }
+        }
+    }
+}
+
+struct SessionUiCache {
+    desktop_size: (u32, u32),
+    toolbar: Option<ViewportEvent>,
+    hud: Option<ViewportEvent>,
+    overlay_status: Option<String>,
+    dir_listing: Option<ViewportEvent>,
+    file_status: Option<String>,
+    cursor_visible: bool,
+}
+
+struct HostedSession {
+    session_id: u64,
+    target: String,
+    target_key: String,
+    short_code: String,
+    alias: String,
+    display_label: String,
+    title_prefix: String,
+    status_text: String,
+    signal_level: u8,
+    warn: bool,
+    reconnecting: bool,
+    input_tx: UnboundedSender<InputEvent>,
+    file_tx: UnboundedSender<DroppedFileBatch>,
+    size_tx: UnboundedSender<(u32, u32)>,
+    action_tx: UnboundedSender<ViewportAction>,
+    latest_frame: LatestFrameQueue,
+    fast_move: FastMoveSlot,
+    active_conn: Arc<Mutex<Option<QuicConnection>>>,
+    shutdown_flag: Arc<AtomicBool>,
+    session_active: Arc<AtomicBool>,
+    task_handle: Option<tokio::task::JoinHandle<()>>,
+    cache: SessionUiCache,
+}
+
+impl HostedSession {
+    fn to_tab_info(&self, is_active: bool) -> SessionTabInfo {
+        SessionTabInfo {
+            session_id: self.session_id,
+            display_label: self.display_label.clone(),
+            short_code: self.short_code.clone(),
+            alias: self.alias.clone(),
+            status_text: self.status_text.clone(),
+            signal_level: self.signal_level,
+            warn: self.warn,
+            is_active,
+        }
+    }
+}
+
+struct MultiSessionHub {
+    proxy: ViewportProxy,
+    ui_fast_move: FastMoveSlot,
+    active_session_id: AtomicU64,
+    active_input_tx: parking_lot::RwLock<Option<UnboundedSender<InputEvent>>>,
+    window_focused: AtomicBool,
+    last_surface_size: Mutex<Option<(u32, u32)>>,
+    shutting_down: AtomicBool,
+    sessions: Mutex<Vec<HostedSession>>,
+    on_lifecycle: Arc<dyn Fn(MultiViewerLifecycleEvent) + Send + Sync>,
+}
+
+impl MultiSessionHub {
+    fn new(
+        proxy: ViewportProxy,
+        ui_fast_move: FastMoveSlot,
+        on_lifecycle: Arc<dyn Fn(MultiViewerLifecycleEvent) + Send + Sync>,
+    ) -> Self {
+        Self {
+            proxy,
+            ui_fast_move,
+            active_session_id: AtomicU64::new(0),
+            active_input_tx: parking_lot::RwLock::new(None),
+            window_focused: AtomicBool::new(true),
+            last_surface_size: Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
+            sessions: Mutex::new(Vec::new()),
+            on_lifecycle,
+        }
+    }
+
+    fn push_session_tabs(&self) {
+        let active_id = self.active_session_id.load(Ordering::Acquire);
+        let (tabs, active_peer_label, active_title_prefix) = {
+            let guard = self.sessions.lock();
+            let tabs: Vec<SessionTabInfo> = guard
+                .iter()
+                .map(|s| s.to_tab_info(s.session_id == active_id))
+                .collect();
+            let active_slot = guard
+                .iter()
+                .find(|s| s.session_id == active_id)
+                .or_else(|| guard.first());
+            let (peer_lbl, title_pref) = active_slot
+                .map(|s| (s.display_label.clone(), s.title_prefix.clone()))
+                .unwrap_or_default();
+            (tabs, peer_lbl, title_pref)
+        };
+        let _ = self.proxy.send_event(ViewportEvent::UpdateSessionTabs {
+            sessions: tabs,
+            active_peer_label,
+            active_title_prefix,
+        });
+    }
+
+    fn route_session_event(&self, session_id: u64, event: ViewportEvent) {
+        if matches!(event, ViewportEvent::CloseSession) {
+            // Individual session teardown is coordinated by `on_session_finished` so closing one
+            // device never closes the shared window while other devices remain connected.
+            return;
+        }
+        if matches!(event, ViewportEvent::FrameAvailable) {
+            if self.active_session_id.load(Ordering::Acquire) == session_id {
+                let _ = self.proxy.send_event(ViewportEvent::FrameAvailable);
+            }
+            return;
+        }
+
+        let mut tabs_changed = false;
+        let mut is_active_now = false;
+        {
+            let mut guard = self.sessions.lock();
+            if let Some(slot) = guard.iter_mut().find(|s| s.session_id == session_id) {
+                match &event {
+                    ViewportEvent::UpdateToolbarState { .. } => {
+                        slot.cache.toolbar = Some(event.clone());
+                    }
+                    ViewportEvent::UpdateHudTelemetry {
+                        pill_text,
+                        warn,
+                        details,
+                        ..
+                    } => {
+                        slot.cache.hud = Some(event.clone());
+                        if slot.status_text != *pill_text
+                            || slot.signal_level != details.signal_level
+                            || slot.warn != *warn
+                            || slot.reconnecting
+                        {
+                            slot.status_text = pill_text.clone();
+                            slot.signal_level = details.signal_level;
+                            slot.warn = *warn;
+                            slot.reconnecting = false;
+                            tabs_changed = guard.len() > 1;
+                        }
+                    }
+                    ViewportEvent::SetOverlayStatus(banner) => {
+                        slot.cache.overlay_status = banner.clone();
+                        if banner.is_some() {
+                            slot.reconnecting = true;
+                            slot.status_text = "重连中...".into();
+                            slot.signal_level = 0;
+                            slot.warn = true;
+                            tabs_changed = true;
+                        }
+                    }
+                    ViewportEvent::UpdateRemoteDesktopSize { width, height } => {
+                        slot.cache.desktop_size = ((*width).max(2), (*height).max(2));
+                    }
+                    ViewportEvent::UpdateCursorPos { visible, .. } => {
+                        slot.cache.cursor_visible = *visible;
+                    }
+                    ViewportEvent::RemoteDirListing { .. } => {
+                        slot.cache.dir_listing = Some(event.clone());
+                    }
+                    ViewportEvent::FileTransferStatus(msg) => {
+                        slot.cache.file_status = Some(msg.clone());
+                    }
+                    _ => {}
+                }
+                is_active_now = self.active_session_id.load(Ordering::Acquire) == session_id;
+            }
+        }
+        if is_active_now {
+            let _ = self.proxy.send_event(event);
+        }
+        if tabs_changed {
+            self.push_session_tabs();
+        }
+    }
+
+    fn activate_session(&self, target_id: u64, bring_to_front: bool) {
+        let prev_id = self.active_session_id.load(Ordering::Acquire);
+        let mut prev_action_tx: Option<UnboundedSender<ViewportAction>> = None;
+        let mut next_action_tx: Option<UnboundedSender<ViewportAction>> = None;
+        let mut next_size_tx: Option<UnboundedSender<(u32, u32)>> = None;
+        let mut next_input_tx: Option<UnboundedSender<InputEvent>> = None;
+        let mut next_fast_move: Option<FastMoveSlot> = None;
+        let mut activate_ev: Option<ViewportEvent> = None;
+
+        {
+            let guard = self.sessions.lock();
+            if !guard.iter().any(|s| s.session_id == target_id) {
+                return;
+            }
+            if prev_id != target_id {
+                if let Some(prev) = guard.iter().find(|s| s.session_id == prev_id) {
+                    prev.session_active.store(false, Ordering::Release);
+                    prev_action_tx = Some(prev.action_tx.clone());
+                }
+            }
+            if let Some(next) = guard.iter().find(|s| s.session_id == target_id) {
+                next.session_active.store(true, Ordering::Release);
+                next_action_tx = Some(next.action_tx.clone());
+                next_size_tx = Some(next.size_tx.clone());
+                next_input_tx = Some(next.input_tx.clone());
+                next_fast_move = Some(next.fast_move.clone());
+                if prev_id != 0 && prev_id != target_id {
+                    activate_ev = Some(ViewportEvent::ActivateSession {
+                        peer_label: next.display_label.clone(),
+                        title_prefix: next.title_prefix.clone(),
+                        desktop_size: next.cache.desktop_size,
+                        latest_frame: next.latest_frame.clone(),
+                        toolbar: next.cache.toolbar.clone().map(Box::new),
+                        hud: next.cache.hud.clone().map(Box::new),
+                        overlay_status: next.cache.overlay_status.clone(),
+                        dir_listing: next.cache.dir_listing.clone().map(Box::new),
+                        file_status: next.cache.file_status.clone(),
+                        cursor_visible: next.cache.cursor_visible,
+                    });
+                }
+            }
+            self.active_session_id.store(target_id, Ordering::Release);
+        }
+
+        if let Some(in_tx) = next_input_tx {
+            *self.active_input_tx.write() = Some(in_tx);
+        }
+        if let Some(target_fm) = next_fast_move {
+            *self
+                .ui_fast_move
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(move |x, y| {
+                if let Some(f) = target_fm
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                {
+                    f(x, y);
+                }
+            }));
+        }
+        if let Some(prev_tx) = prev_action_tx {
+            let _ = prev_tx.send(ViewportAction::SetSessionActive(false));
+        }
+        if let Some(ev) = activate_ev {
+            let _ = self.proxy.send_event(ev);
+        }
+        if let Some(next_tx) = next_action_tx {
+            if prev_id != 0 && prev_id != target_id {
+                let _ = next_tx.send(ViewportAction::SetSessionActive(true));
+                if self.window_focused.load(Ordering::Relaxed) {
+                    let _ = next_tx.send(ViewportAction::WindowFocused);
+                }
+            }
+        }
+        if prev_id != 0 && prev_id != target_id {
+            if let (Some(sz_tx), Some(sz)) = (next_size_tx, *self.last_surface_size.lock()) {
+                let _ = sz_tx.send(sz);
+            }
+        }
+        self.push_session_tabs();
+        if bring_to_front && prev_id != 0 {
+            let _ = self.proxy.send_event(ViewportEvent::BringToFront);
+        }
+    }
+
+    fn cycle_next_session(&self) {
+        let active_id = self.active_session_id.load(Ordering::Acquire);
+        let next_id = {
+            let guard = self.sessions.lock();
+            if guard.len() <= 1 {
+                return;
+            }
+            let pos = guard
+                .iter()
+                .position(|s| s.session_id == active_id)
+                .unwrap_or(0);
+            guard[(pos + 1) % guard.len()].session_id
+        };
+        self.activate_session(next_id, false);
+    }
+
+    fn update_alias(&self, target_key: &str, alias: &str) {
+        let mut changed = false;
+        {
+            let mut guard = self.sessions.lock();
+            for slot in guard.iter_mut() {
+                if slot.target_key == target_key {
+                    let clean_alias = alias.trim().to_string();
+                    let next_label = format_peer_display_label(&clean_alias, &slot.target);
+                    let next_title =
+                        format!("AetherDesk v{} - {next_label}", env!("CARGO_PKG_VERSION"));
+                    if slot.alias != clean_alias || slot.display_label != next_label {
+                        slot.alias = clean_alias;
+                        slot.display_label = next_label;
+                        slot.title_prefix = next_title;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.push_session_tabs();
+        }
+    }
+
+    fn disconnect_session(&self, session_id: u64) {
+        let mut action_tx: Option<UnboundedSender<ViewportAction>> = None;
+        let mut shutdown_flag: Option<Arc<AtomicBool>> = None;
+        let mut next_to_activate: Option<u64> = None;
+        {
+            let guard = self.sessions.lock();
+            if let Some(slot) = guard.iter().find(|s| s.session_id == session_id) {
+                action_tx = Some(slot.action_tx.clone());
+                shutdown_flag = Some(slot.shutdown_flag.clone());
+            }
+            if self.active_session_id.load(Ordering::Acquire) == session_id {
+                next_to_activate = guard
+                    .iter()
+                    .find(|s| s.session_id != session_id)
+                    .map(|s| s.session_id);
+            }
+        }
+        if let Some(flag) = shutdown_flag {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(tx) = action_tx {
+            let _ = tx.send(ViewportAction::Disconnect);
+        }
+        if let Some(next_id) = next_to_activate {
+            self.activate_session(next_id, false);
+        }
+    }
+
+    fn disconnect_active_session(&self) {
+        let active_id = self.active_session_id.load(Ordering::Acquire);
+        if active_id != 0 {
+            self.disconnect_session(active_id);
+        }
+    }
+
+    fn disconnect_all_and_close(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let actions: Vec<(Arc<AtomicBool>, UnboundedSender<ViewportAction>, Arc<Mutex<Option<QuicConnection>>>)> = {
+            let guard = self.sessions.lock();
+            guard
+                .iter()
+                .map(|s| {
+                    (
+                        s.shutdown_flag.clone(),
+                        s.action_tx.clone(),
+                        s.active_conn.clone(),
+                    )
+                })
+                .collect()
+        };
+        for (flag, tx, _) in &actions {
+            flag.store(true, Ordering::Release);
+            let _ = tx.send(ViewportAction::Disconnect);
+        }
+        let proxy = self.proxy.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            for (_, _, conn_slot) in actions {
+                if let Some(conn) = conn_slot.lock().take() {
+                    conn.close(1u32.into(), b"viewer closed");
+                }
+            }
+            let _ = proxy.send_event(ViewportEvent::CloseSession);
+        });
+    }
+
+    fn on_session_finished(&self, session_id: u64, fatal_error: Option<String>) {
+        let (removed_target, next_to_activate, is_empty) = {
+            let mut guard = self.sessions.lock();
+            let removed = guard
+                .iter()
+                .position(|s| s.session_id == session_id)
+                .map(|idx| guard.remove(idx));
+            let Some(slot) = removed else {
+                return;
+            };
+            let was_active = self.active_session_id.load(Ordering::Acquire) == session_id;
+            let next_id = if was_active {
+                guard.first().map(|s| s.session_id)
+            } else {
+                None
+            };
+            if guard.is_empty() {
+                self.active_session_id.store(0, Ordering::Release);
+            }
+            (slot.target, next_id, guard.is_empty())
+        };
+
+        if let Some(err) = fatal_error {
+            (self.on_lifecycle)(MultiViewerLifecycleEvent::SessionFailed {
+                session_id,
+                target: removed_target,
+                error: err,
+            });
+        } else {
+            (self.on_lifecycle)(MultiViewerLifecycleEvent::SessionEnded {
+                session_id,
+                target: removed_target,
+            });
+        }
+
+        if is_empty {
+            *self.active_input_tx.write() = None;
+            *self
+                .ui_fast_move
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+            let _ = self.proxy.send_event(ViewportEvent::CloseSession);
+        } else if let Some(next_id) = next_to_activate {
+            self.activate_session(next_id, false);
+        } else {
+            self.push_session_tabs();
+        }
+    }
+
+    fn broadcast_minimized(&self, is_min: bool) {
+        let targets: Vec<(LatestFrameQueue, UnboundedSender<ViewportAction>)> = {
+            let guard = self.sessions.lock();
+            guard
+                .iter()
+                .map(|s| (s.latest_frame.clone(), s.action_tx.clone()))
+                .collect()
+        };
+        for (q, tx) in targets {
+            q.set_minimized(is_min);
+            let _ = tx.send(ViewportAction::WindowMinimized(is_min));
+        }
+    }
+
+    fn active_action_tx(&self) -> Option<UnboundedSender<ViewportAction>> {
+        let active_id = self.active_session_id.load(Ordering::Acquire);
+        self.sessions
+            .lock()
+            .iter()
+            .find(|s| s.session_id == active_id)
+            .map(|s| s.action_tx.clone())
+    }
+
+    fn active_file_tx(&self) -> Option<UnboundedSender<DroppedFileBatch>> {
+        let active_id = self.active_session_id.load(Ordering::Acquire);
+        self.sessions
+            .lock()
+            .iter()
+            .find(|s| s.session_id == active_id)
+            .map(|s| s.file_tx.clone())
+    }
+
+    fn active_size_tx(&self) -> Option<UnboundedSender<(u32, u32)>> {
+        let active_id = self.active_session_id.load(Ordering::Acquire);
+        self.sessions
+            .lock()
+            .iter()
+            .find(|s| s.session_id == active_id)
+            .map(|s| s.size_tx.clone())
+    }
+
+    fn close_all_for_exit(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let mut guard = self.sessions.lock();
+        for slot in guard.drain(..) {
+            slot.shutdown_flag.store(true, Ordering::Release);
+            if let Some(conn) = slot.active_conn.lock().take() {
+                conn.close(1u32.into(), b"viewer closed");
+            }
+            if let Some(h) = slot.task_handle {
+                h.abort();
+            }
+        }
+    }
+}
+
+struct PreparedSessionDial {
+    config: ViewerSessionConfig,
+    relay_clean: Option<String>,
+    requested_caps: u32,
+    fps: u8,
+    bitrate_mbps: u32,
+    plan_fps: u8,
+    local_hw_yuv444: bool,
+    effective_yuv444: bool,
+    fluid_motion: bool,
+    startup_note: Option<String>,
+    shared_negotiator: Arc<Mutex<CodecNegotiator>>,
+}
+
+impl PreparedSessionDial {
+    fn from_config(config: ViewerSessionConfig) -> Self {
+        let fps = match config.fps {
+            30 | 60 | 90 | 120 => config.fps,
+            _ => 0,
+        };
+        let bitrate_mbps = if config.bitrate_mbps == 0 {
+            0
+        } else {
+            config.bitrate_mbps.clamp(1, 1000)
+        };
+        let plan_fps = if fps == 0 { 60 } else { fps };
+        let fluid_motion = config.fluid_motion;
+        let local_hw_yuv444 = ScreenDecoder::hevc_444_available();
+        let effective_yuv444 = config.yuv444 && local_hw_yuv444;
+        let (init_negotiator, codec_note) = CodecNegotiator::from_capabilities(
+            config.codec,
+            ScreenDecoder::hevc_available(),
+            is_hardware_decoding_allowed(),
+        );
+        if let Some(ref note) = codec_note {
+            tracing::warn!("{note}");
+        }
+        let startup_note = if config.yuv444 && !local_hw_yuv444 {
+            let why = ScreenDecoder::hw_yuv444_unavailable_reason();
+            tracing::warn!("Viewer lacks hardware HEVC 4:4:4 decode ({why}); staying on 4:2:0");
+            Some(
+                codec_note
+                    .unwrap_or_else(|| format!("告警: 无法开启 4:4:4 原画（{why}），已保持硬件加速")),
+            )
+        } else {
+            codec_note
+        };
+        let relay_clean = config
+            .relay_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let mut requested_caps = CAP_DEFAULT_INTERACTIVE
+            | CAP_YUV444_NEGOTIATION
+            | CAP_P2P_UDP_PUNCH
+            | CAP_AUDIO_CONTROL
+            | CAP_DRAG_DROP_FILES;
+        if local_hw_yuv444 {
+            requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
+        }
+        Self {
+            config,
+            relay_clean,
+            requested_caps,
+            fps,
+            bitrate_mbps,
+            plan_fps,
+            local_hw_yuv444,
+            effective_yuv444,
+            fluid_motion,
+            startup_note,
+            shared_negotiator: Arc::new(Mutex::new(init_negotiator)),
+        }
+    }
+
+    async fn dial(&self) -> anyhow::Result<(ViewerSession, StreamPlan, u8, bool)> {
+        dial_viewer_with_legacy_fallback(
+            &self.config,
+            self.relay_clean.as_deref(),
+            self.requested_caps,
+            self.fps,
+            self.bitrate_mbps,
+            self.plan_fps,
+            self.effective_yuv444,
+            self.fluid_motion,
+            &self.shared_negotiator,
+        )
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_hosted_session_in_hub(
+    hub: &Arc<MultiSessionHub>,
+    rt: &tokio::runtime::Handle,
+    session_id: u64,
+    prep: PreparedSessionDial,
+    first_session: ViewerSession,
+    first_plan: StreamPlan,
+    first_monitor: u8,
+    first_used_legacy: bool,
+    activate_now: bool,
+) -> (LatestFrameQueue, String, (u32, u32)) {
+    let target = prep.config.target.clone();
+    let target_key = normalize_target_key(&target);
+    let short_code = summarize_target_label(&target);
+    let alias = prep.config.peer_alias.trim().to_string();
+    let display_label = format_peer_display_label(&alias, &target);
+    let title_prefix = format!("AetherDesk v{} - {display_label}", env!("CARGO_PKG_VERSION"));
+    let init_dims = (
+        first_session.desktop_width.max(2),
+        first_session.desktop_height.max(2),
+    );
+
+    let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
+    let input_rx_shared = Arc::new(tokio::sync::Mutex::new(input_rx));
+    let (file_tx, mut file_rx) = tokio::sync::mpsc::unbounded_channel::<DroppedFileBatch>();
+    let (size_tx, mut size_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
+    let (action_tx, mut action_rx) = tokio::sync::mpsc::unbounded_channel::<ViewportAction>();
+    let latest_frame = LatestFrameQueue::default();
+    let fast_move: FastMoveSlot = Arc::new(std::sync::RwLock::new(None));
+    let active_conn: Arc<Mutex<Option<QuicConnection>>> = Arc::new(Mutex::new(None));
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let session_active = Arc::new(AtomicBool::new(activate_now));
+
+    // Close any stale session targeting the exact same peer before registering the replacement.
+    let stale_ids: Vec<u64> = {
+        hub.sessions
+            .lock()
+            .iter()
+            .filter(|s| s.target_key == target_key && s.session_id != session_id)
+            .map(|s| s.session_id)
+            .collect()
+    };
+    for stale_id in stale_ids {
+        hub.disconnect_session(stale_id);
+    }
+
+    let hub_task = hub.clone();
+    let sink_task = SessionEventTarget::Multiplexed {
+        session_id,
+        hub: hub.clone(),
+    };
+    let latest_task = latest_frame.clone();
+    let fast_task = fast_move.clone();
+    let conn_task = active_conn.clone();
+    let shutdown_task = shutdown_flag.clone();
+    let active_task = session_active.clone();
+
+    let task_handle = rt.spawn(async move {
+        let mut cur_res = prep.config.resolution;
+        let mut cur_scale = prep.config.scale;
+        let mut cur_monitor = first_monitor;
+        let mut cur_audio_muted = !prep.config.audio_enabled;
+        let mut use_legacy_viewer_identity = first_used_legacy;
+        let mut first_bundle = Some((first_session, first_plan));
+        let mut reconnect_kind = ReconnectReason::HostUpdating;
+        let mut attempt: u32 = 0;
+        let mut final_fatal_err: Option<String> = None;
+
+        while !shutdown_task.load(Ordering::Relaxed) && !hub_task.shutting_down.load(Ordering::Relaxed)
+        {
+            let (session, initial_plan, was_reconnected) = if let Some((s, p)) = first_bundle.take() {
+                attempt = 0;
+                (s, p, false)
+            } else {
+                attempt += 1;
+                let max_attempts: u32 = match reconnect_kind {
+                    ReconnectReason::HostUpdating => 18,
+                    ReconnectReason::NetworkInterrupted => 12,
+                    ReconnectReason::None => 0,
+                };
+                if attempt > max_attempts {
+                    let msg = match reconnect_kind {
+                        ReconnectReason::HostUpdating => {
+                            "被控端更新重启重连超时，请关闭窗口后重新发起连接"
+                        }
+                        _ => "网络持续中断，自动重连超时，请重新发起连接",
+                    };
+                    let _ = sink_task.send_event(ViewportEvent::SetOverlayStatus(Some(msg.into())));
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        _ = action_rx.recv() => {}
+                    }
+                    break;
+                }
+                let backoff = if attempt <= 8 {
+                    Duration::from_millis(1000)
+                } else {
+                    Duration::from_millis(1600)
+                };
+                let banner = match reconnect_kind {
+                    ReconnectReason::HostUpdating => format!(
+                        "被控端正在应用更新并重启，正在自动恢复连接 ({attempt}/{max_attempts})..."
+                    ),
+                    _ => format!(
+                        "网络连接波动，正在自动恢复远控会话 ({attempt}/{max_attempts})..."
+                    ),
+                };
+                let _ = sink_task.send_event(ViewportEvent::SetOverlayStatus(Some(banner)));
+
+                let mut user_cancelled = false;
+                let sleep_until = tokio::time::sleep(backoff);
+                tokio::pin!(sleep_until);
+                loop {
+                    tokio::select! {
+                        _ = &mut sleep_until => break,
+                        maybe_act = action_rx.recv() => {
+                            match maybe_act {
+                                None | Some(ViewportAction::Disconnect) => {
+                                    user_cancelled = true;
+                                    break;
+                                }
+                                Some(ViewportAction::SetResolution(r)) => cur_res = r,
+                                Some(ViewportAction::ScaleChanged(sc)) => cur_scale = sc,
+                                Some(ViewportAction::ToggleAudioMute) => {
+                                    cur_audio_muted = !cur_audio_muted;
+                                }
+                                Some(ViewportAction::SetSessionActive(a)) => {
+                                    active_task.store(a, Ordering::Relaxed);
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                }
+                if user_cancelled
+                    || shutdown_task.load(Ordering::Relaxed)
+                    || hub_task.shutting_down.load(Ordering::Relaxed)
+                {
+                    break;
+                }
+
+                let eff_muted = cur_audio_muted || !active_task.load(Ordering::Relaxed);
+                let dial_fut = dial_reconnect_once(
+                    &prep.config,
+                    prep.relay_clean.as_deref(),
+                    prep.requested_caps,
+                    cur_res,
+                    cur_monitor,
+                    eff_muted,
+                    use_legacy_viewer_identity,
+                    prep.fps,
+                    prep.bitrate_mbps,
+                    prep.plan_fps,
+                    prep.effective_yuv444,
+                    prep.fluid_motion,
+                    &prep.shared_negotiator,
+                );
+                let dial_timed = tokio::time::timeout(Duration::from_millis(12_000), dial_fut);
+                tokio::pin!(dial_timed);
+                let dial_outcome = loop {
+                    tokio::select! {
+                        res = &mut dial_timed => break Some(res),
+                        maybe_act = action_rx.recv() => {
+                            match maybe_act {
+                                None | Some(ViewportAction::Disconnect) => {
+                                    user_cancelled = true;
+                                    break None;
+                                }
+                                Some(ViewportAction::SetResolution(r)) => cur_res = r,
+                                Some(ViewportAction::ScaleChanged(sc)) => cur_scale = sc,
+                                Some(ViewportAction::ToggleAudioMute) => {
+                                    cur_audio_muted = !cur_audio_muted;
+                                }
+                                Some(ViewportAction::SetSessionActive(a)) => {
+                                    active_task.store(a, Ordering::Relaxed);
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                };
+                if user_cancelled
+                    || shutdown_task.load(Ordering::Relaxed)
+                    || hub_task.shutting_down.load(Ordering::Relaxed)
+                {
+                    break;
+                }
+                match dial_outcome {
+                    Some(Ok(Ok((s, p, eff_mon)))) => {
+                        cur_monitor = eff_mon;
+                        attempt = 0;
+                        let _ = sink_task.send_event(ViewportEvent::SetOverlayStatus(None));
+                        (s, p, true)
+                    }
+                    Some(Ok(Err(err))) => {
+                        let err_str = format!("{err:#}");
+                        tracing::warn!(
+                            "session {session_id} auto-reconnect attempt {attempt}/{max_attempts} failed: {err_str}"
+                        );
+                        if !use_legacy_viewer_identity && err_str.contains("TLS identity mismatch")
+                        {
+                            use_legacy_viewer_identity = true;
+                            attempt = attempt.saturating_sub(1);
+                            continue;
+                        }
+                        let fatal_auth =
+                            err_str.contains(aether_proto::AUTH_REJECT_INVALID_PASSCODE)
+                                || err_str.contains(aether_proto::AUTH_REJECT_INVALID_DUAL_PASSCODE)
+                                || err_str.contains(aether_proto::AUTH_REJECT_MANUAL_DECLINED)
+                                || err_str.contains(aether_proto::AUTH_REJECT_MANUAL_TIMEOUT);
+                        if fatal_auth {
+                            final_fatal_err = Some(err_str);
+                            let _ = sink_task.send_event(ViewportEvent::SetOverlayStatus(Some(
+                                "重连失败：对方连接密码已变更或拒绝本次连接，请重新发起连接"
+                                    .into(),
+                            )));
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                _ = action_rx.recv() => {}
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                    Some(Err(_)) => {
+                        tracing::warn!(
+                            "session {session_id} auto-reconnect attempt {attempt}/{max_attempts} timed out after 12s"
+                        );
+                        continue;
+                    }
+                    None => break,
+                }
+            };
+
+            *conn_task.lock() = Some(session.conn.clone());
+            let exit_state = run_viewer_streams(
+                session,
+                sink_task.clone(),
+                input_rx_shared.clone(),
+                &mut file_rx,
+                &mut size_rx,
+                &mut action_rx,
+                ViewerStreamConfig {
+                    resolution: cur_res,
+                    initial_scale: cur_scale,
+                    yuv444: prep.effective_yuv444,
+                    local_hw_yuv444: prep.local_hw_yuv444,
+                    negotiator: prep.shared_negotiator.clone(),
+                    initial_audio_muted: cur_audio_muted,
+                    start_monitor: cur_monitor,
+                    initial_note: if !was_reconnected {
+                        prep.startup_note.clone()
+                    } else if reconnect_kind == ReconnectReason::HostUpdating {
+                        Some("被控端已完成更新，连接已自动恢复".into())
+                    } else {
+                        Some("网络波动已恢复，远控连接已自动重连".into())
+                    },
+                    fps: prep.fps,
+                    bitrate_mbps: prep.bitrate_mbps,
+                    fluid_motion: prep.fluid_motion,
+                    initial_plan,
+                    latest_frame: latest_task.clone(),
+                    fast_move: fast_task.clone(),
+                    session_active: active_task.clone(),
+                },
+            )
+            .await;
+            *conn_task.lock() = None;
+
+            cur_res = exit_state.resolution;
+            cur_scale = exit_state.scale;
+            cur_monitor = exit_state.monitor;
+            cur_audio_muted = exit_state.audio_muted;
+            reconnect_kind = exit_state.reconnect_reason;
+            if let Some(err_msg) = exit_state.fatal_host_error {
+                final_fatal_err = Some(err_msg);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(2800)) => {}
+                    _ = action_rx.recv() => {}
+                }
+            }
+            if reconnect_kind == ReconnectReason::None
+                || shutdown_task.load(Ordering::Relaxed)
+                || hub_task.shutting_down.load(Ordering::Relaxed)
+            {
+                break;
+            }
+        }
+
+        hub_task.on_session_finished(session_id, final_fatal_err);
+    });
+
+    {
+        let mut guard = hub.sessions.lock();
+        guard.push(HostedSession {
+            session_id,
+            target,
+            target_key,
+            short_code,
+            alias,
+            display_label,
+            title_prefix: title_prefix.clone(),
+            status_text: "已连接".into(),
+            signal_level: 4,
+            warn: false,
+            reconnecting: false,
+            input_tx,
+            file_tx,
+            size_tx,
+            action_tx,
+            latest_frame: latest_frame.clone(),
+            fast_move,
+            active_conn,
+            shutdown_flag,
+            session_active,
+            task_handle: Some(task_handle),
+            cache: SessionUiCache {
+                desktop_size: init_dims,
+                toolbar: None,
+                hud: None,
+                overlay_status: None,
+                dir_listing: None,
+                file_status: None,
+                cursor_visible: true,
+            },
+        });
+    }
+
+    if activate_now {
+        hub.activate_session(session_id, true);
+    } else {
+        hub.push_session_tabs();
+    }
+    (latest_frame, title_prefix, init_dims)
+}
+
+/// Runs a single shared `winit` + `wgpu` remote viewport window capable of hosting multiple
+/// concurrent remote desktop sessions with instant in-window switching.
+pub fn run_multi_viewer_host(
+    mut cmd_rx: UnboundedReceiver<MultiViewerCommand>,
+    on_lifecycle: Arc<dyn Fn(MultiViewerLifecycleEvent) + Send + Sync>,
+) -> anyhow::Result<()> {
+    let _timer_guard = WinTimerPeriodGuard::activate_1ms();
+    let (event_loop, proxy) = build_viewport_loop()?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+
+    let mut deferred_cmds: VecDeque<MultiViewerCommand> = VecDeque::new();
+    let first_connected = rt.block_on(async {
+        loop {
+            let next_cmd = if let Some(cmd) = deferred_cmds.pop_front() {
+                Some(cmd)
+            } else {
+                cmd_rx.recv().await
+            };
+            let Some(cmd) = next_cmd else {
+                return None;
+            };
+            match cmd {
+                MultiViewerCommand::ForceQuitAll => return None,
+                MultiViewerCommand::CloseSession { .. }
+                | MultiViewerCommand::FocusSession { .. } => continue,
+                MultiViewerCommand::UpdateAlias { .. } => {
+                    deferred_cmds.push_back(cmd);
+                    continue;
+                }
+                MultiViewerCommand::OpenOrFocus { session_id, config } => {
+                    let target = config.target.clone();
+                    let target_key = normalize_target_key(&target);
+                    let mut prep = PreparedSessionDial::from_config(config);
+                    let mut updated_alias: Option<String> = None;
+                    let mut cmd_rx_closed = false;
+                    let outcome = {
+                        let dial_fut = prep.dial();
+                        tokio::pin!(dial_fut);
+                        loop {
+                            tokio::select! {
+                                res = &mut dial_fut => break Some(res),
+                                maybe_next = cmd_rx.recv(), if !cmd_rx_closed => {
+                                    match maybe_next {
+                                        Some(MultiViewerCommand::ForceQuitAll) => break None,
+                                        Some(MultiViewerCommand::UpdateAlias { target_key: tk, alias }) => {
+                                            if tk == target_key {
+                                                updated_alias = Some(alias);
+                                            } else {
+                                                deferred_cmds.push_back(MultiViewerCommand::UpdateAlias {
+                                                    target_key: tk,
+                                                    alias,
+                                                });
+                                            }
+                                        }
+                                        Some(other) => deferred_cmds.push_back(other),
+                                        None => {
+                                            cmd_rx_closed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if let Some(a) = updated_alias {
+                        prep.config.peer_alias = a;
+                    }
+                    match outcome {
+                        None => return None,
+                        Some(Ok((session, plan, mon, used_legacy))) => {
+                            (on_lifecycle)(MultiViewerLifecycleEvent::Connected {
+                                session_id,
+                                target,
+                            });
+                            return Some((session_id, prep, session, plan, mon, used_legacy));
+                        }
+                        Some(Err(err)) => {
+                            (on_lifecycle)(MultiViewerLifecycleEvent::SessionFailed {
+                                session_id,
+                                target,
+                                error: format!("{err:#}"),
+                            });
+                            // Drain any already-queued command before deciding to exit cleanly.
+                            while let Ok(queued) = cmd_rx.try_recv() {
+                                deferred_cmds.push_back(queued);
+                            }
+                            if !deferred_cmds
+                                .iter()
+                                .any(|c| matches!(c, MultiViewerCommand::OpenOrFocus { .. }))
+                            {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let Some((first_sid, first_prep, first_session, first_plan, first_mon, first_legacy)) =
+        first_connected
+    else {
+        return Ok(());
+    };
+
+    let initial_scale = first_prep.config.scale;
+    let (ui_input_tx, mut ui_input_rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
+    let (ui_file_tx, mut ui_file_rx) = tokio::sync::mpsc::unbounded_channel::<DroppedFileBatch>();
+    let (ui_size_tx, mut ui_size_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
+    let (ui_action_tx, mut ui_action_rx) =
+        tokio::sync::mpsc::unbounded_channel::<ViewportAction>();
+    let ui_fast_move: FastMoveSlot = Arc::new(std::sync::RwLock::new(None));
+
+    let hub = Arc::new(MultiSessionHub::new(
+        proxy.clone(),
+        ui_fast_move.clone(),
+        on_lifecycle.clone(),
+    ));
+
+    let (first_latest, first_title, (init_w, init_h)) = spawn_hosted_session_in_hub(
+        &hub,
+        rt.handle(),
+        first_sid,
+        first_prep,
+        first_session,
+        first_plan,
+        first_mon,
+        first_legacy,
+        true,
+    );
+
+    // Input router: ~15ns RwLock hop from shared viewport + WH_KEYBOARD_LL -> active session.
+    let hub_in = hub.clone();
+    let input_router = rt.spawn(async move {
+        while let Some(ev) = ui_input_rx.recv().await {
+            if let Some(tx) = hub_in.active_input_tx.read().as_ref() {
+                let _ = tx.send(ev);
+            }
+        }
+    });
+
+    let hub_file = hub.clone();
+    let file_router = rt.spawn(async move {
+        while let Some(batch) = ui_file_rx.recv().await {
+            if let Some(tx) = hub_file.active_file_tx() {
+                let _ = tx.send(batch);
+            }
+        }
+    });
+
+    let hub_size = hub.clone();
+    let size_router = rt.spawn(async move {
+        while let Some(sz) = ui_size_rx.recv().await {
+            *hub_size.last_surface_size.lock() = Some(sz);
+            if let Some(tx) = hub_size.active_size_tx() {
+                let _ = tx.send(sz);
+            }
+        }
+    });
+
+    let hub_act = hub.clone();
+    let action_router = rt.spawn(async move {
+        while let Some(act) = ui_action_rx.recv().await {
+            match act {
+                ViewportAction::SwitchSession(sid) => {
+                    hub_act.activate_session(sid, false);
+                }
+                ViewportAction::CycleNextSession => {
+                    hub_act.cycle_next_session();
+                }
+                ViewportAction::DisconnectSession(sid) => {
+                    hub_act.disconnect_session(sid);
+                }
+                ViewportAction::DisconnectCurrentSession => {
+                    hub_act.disconnect_active_session();
+                }
+                ViewportAction::Disconnect => {
+                    hub_act.disconnect_all_and_close();
+                    break;
+                }
+                ViewportAction::WindowMinimized(is_min) => {
+                    hub_act.broadcast_minimized(is_min);
+                }
+                ViewportAction::WindowFocused => {
+                    hub_act.window_focused.store(true, Ordering::Release);
+                    if let Some(tx) = hub_act.active_action_tx() {
+                        let _ = tx.send(ViewportAction::WindowFocused);
+                    }
+                }
+                ViewportAction::WindowBlurred => {
+                    hub_act.window_focused.store(false, Ordering::Release);
+                    if let Some(tx) = hub_act.active_action_tx() {
+                        let _ = tx.send(ViewportAction::WindowBlurred);
+                    }
+                }
+                other => {
+                    if let Some(tx) = hub_act.active_action_tx() {
+                        let _ = tx.send(other);
+                    }
+                }
+            }
+        }
+    });
+
+    // Dynamic session command router: adds 2nd/3rd/... remote devices into THIS same window!
+    let hub_cmd = hub.clone();
+    let rt_handle_cmd = rt.handle().clone();
+    let cmd_router = rt.spawn(async move {
+        loop {
+            let next_cmd = if let Some(c) = deferred_cmds.pop_front() {
+                Some(c)
+            } else {
+                cmd_rx.recv().await
+            };
+            let Some(cmd) = next_cmd else {
+                // Parent Launcher closed stdin; keep already-open remote sessions alive!
+                break;
+            };
+            if hub_cmd.shutting_down.load(Ordering::Acquire) {
+                break;
+            }
+            match cmd {
+                MultiViewerCommand::ForceQuitAll => {
+                    hub_cmd.disconnect_all_and_close();
+                    break;
+                }
+                MultiViewerCommand::FocusSession { session_id } => {
+                    hub_cmd.activate_session(session_id, true);
+                }
+                MultiViewerCommand::UpdateAlias { target_key, alias } => {
+                    hub_cmd.update_alias(&target_key, &alias);
+                }
+                MultiViewerCommand::CloseSession { session_id } => {
+                    hub_cmd.disconnect_session(session_id);
+                }
+                MultiViewerCommand::OpenOrFocus { session_id, config } => {
+                    let target = config.target.clone();
+                    let hub_dial = hub_cmd.clone();
+                    let rt_dial = rt_handle_cmd.clone();
+                    tokio::spawn(async move {
+                        let prep = PreparedSessionDial::from_config(config);
+                        match prep.dial().await {
+                            Ok((session, plan, mon, used_legacy)) => {
+                                if hub_dial.shutting_down.load(Ordering::Acquire) {
+                                    session.conn.close(1u32.into(), b"viewer closed");
+                                    return;
+                                }
+                                (hub_dial.on_lifecycle)(MultiViewerLifecycleEvent::Connected {
+                                    session_id,
+                                    target,
+                                });
+                                let _ = spawn_hosted_session_in_hub(
+                                    &hub_dial,
+                                    &rt_dial,
+                                    session_id,
+                                    prep,
+                                    session,
+                                    plan,
+                                    mon,
+                                    used_legacy,
+                                    true,
+                                );
+                            }
+                            Err(err) => {
+                                (hub_dial.on_lifecycle)(MultiViewerLifecycleEvent::SessionFailed {
+                                    session_id,
+                                    target,
+                                    error: format!("{err:#}"),
+                                });
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let res = run_viewport_blocking(
+        event_loop,
+        first_title,
+        init_w,
+        init_h,
+        ViewportSinks {
+            input: ui_input_tx,
+            dropped_files: Some(ui_file_tx),
+            surface_size: Some(ui_size_tx),
+            actions: Some(ui_action_tx),
+            initial_scale,
+            latest_frame: Some(first_latest),
+            proxy: Some(proxy),
+            fast_move: ui_fast_move,
+        },
+    );
+
+    hub.close_all_for_exit();
+    cmd_router.abort();
+    action_router.abort();
+    size_router.abort();
+    file_router.abort();
+    input_router.abort();
     res
 }
 struct DecodeQueueState {
@@ -1073,6 +2425,8 @@ struct ViewerStreamConfig {
     latest_frame: LatestFrameQueue,
     /// Slot the input task fills with the UI-thread mouse fast path once the session is up.
     fast_move: FastMoveSlot,
+    /// True while this session is the active foreground tab in the shared viewer window.
+    session_active: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1094,7 +2448,7 @@ struct SessionExitState {
 fn handle_file_overlay_action(
     action: ViewportAction,
     conn_files: &QuicConnection,
-    proxy: &ViewportProxy,
+    proxy: &SessionEventTarget,
 ) {
     match action {
         ViewportAction::ListRemoteDir(path) => {
@@ -1176,7 +2530,7 @@ fn handle_file_overlay_action(
 }
 
 fn emit_full_toolbar_state(
-    proxy: &ViewportProxy,
+    proxy: &SessionEventTarget,
     resolution: StreamResolution,
     scale: DisplayScaleMode,
     topology: &SharedDisplayTopology,
@@ -1228,7 +2582,7 @@ async fn handle_viewport_action(
     out: &UnboundedSender<ControlMessage>,
     input_tx_ctrl: &UnboundedSender<InputEvent>,
     conn_files: &QuicConnection,
-    proxy: &ViewportProxy,
+    proxy: &SessionEventTarget,
     resolution: &Arc<Mutex<StreamResolution>>,
     scale_mode: &Arc<Mutex<DisplayScaleMode>>,
     topology: &Arc<SharedDisplayTopology>,
@@ -1707,7 +3061,7 @@ async fn drive_viewport_controls(
     out: UnboundedSender<ControlMessage>,
     input_tx_ctrl: UnboundedSender<InputEvent>,
     conn_files: QuicConnection,
-    proxy: ViewportProxy,
+    proxy: SessionEventTarget,
     resolution: Arc<Mutex<StreamResolution>>,
     scale_mode: Arc<Mutex<DisplayScaleMode>>,
     topology: Arc<SharedDisplayTopology>,
@@ -1725,6 +3079,7 @@ async fn drive_viewport_controls(
     need_pli_keyframe: Arc<AtomicBool>,
     ack_notify: Arc<Notify>,
     user_disconnected: Arc<AtomicBool>,
+    session_active: Arc<AtomicBool>,
 ) {
     let mut last_window: Option<(u32, u32)> = None;
     let mut pending_resize: Option<tokio::time::Instant> = None;
@@ -1847,11 +3202,49 @@ async fn drive_viewport_controls(
                     user_disconnected.store(true, Ordering::Relaxed);
                     break;
                 };
-                if matches!(action, ViewportAction::WindowFocused) {
-                    emit_toolbar();
+                if let ViewportAction::SetSessionActive(active) = action {
+                    session_active.store(active, Ordering::Release);
+                    let effective_muted = !active || audio_muted.load(Ordering::Relaxed);
+                    if let Some(ref audio) = audio_handle {
+                        audio.set_muted(effective_muted);
+                    }
+                    if (granted_caps & CAP_AUDIO_CONTROL) != 0 {
+                        let _ = out.send(ControlMessage::SetAudioMuted {
+                            muted: effective_muted,
+                        });
+                    }
                     if let Some(ref cb) = clipboard_ctrl {
-                        cb.set_remote_window_focused(true);
-                        cb.recheck_now();
+                        cb.set_remote_window_focused(active);
+                        if active {
+                            cb.recheck_now();
+                        }
+                    }
+                    if active {
+                        emit_toolbar();
+                        if (granted_caps & CAP_CURSOR_SHAPE_RESYNC) != 0 {
+                            let _ = out.send(ControlMessage::RequestCursorShape);
+                        }
+                        need_pli_keyframe.store(true, Ordering::Relaxed);
+                        ack_notify.notify_one();
+                    }
+                    continue;
+                }
+                if matches!(
+                    action,
+                    ViewportAction::SwitchSession(_)
+                        | ViewportAction::CycleNextSession
+                        | ViewportAction::DisconnectSession(_)
+                        | ViewportAction::DisconnectCurrentSession
+                ) {
+                    continue;
+                }
+                if matches!(action, ViewportAction::WindowFocused) {
+                    if session_active.load(Ordering::Acquire) {
+                        emit_toolbar();
+                        if let Some(ref cb) = clipboard_ctrl {
+                            cb.set_remote_window_focused(true);
+                            cb.recheck_now();
+                        }
                     }
                     continue;
                 }
@@ -1917,7 +3310,7 @@ async fn drive_viewport_controls(
 
 async fn run_viewer_streams(
     session: ViewerSession,
-    proxy: ViewportProxy,
+    proxy: SessionEventTarget,
     input_rx: Arc<tokio::sync::Mutex<UnboundedReceiver<InputEvent>>>,
     file_rx: &mut UnboundedReceiver<DroppedFileBatch>,
     size_rx: &mut UnboundedReceiver<(u32, u32)>,
@@ -1955,9 +3348,14 @@ async fn run_viewer_streams(
     )));
     let hud_notify = Arc::new(Notify::new());
 
+    let session_active = setup.session_active.clone();
+    let session_active_bi = session_active.clone();
+    let session_active_ctrl = session_active.clone();
+    let session_active_drv = session_active.clone();
+
     let audio_handle = if (granted_caps & CAP_AUDIO_STREAM) != 0 {
         Some(Arc::new(ViewerAudioHandle::spawn_with_mute(
-            setup.initial_audio_muted,
+            setup.initial_audio_muted || !session_active.load(Ordering::Acquire),
         )))
     } else {
         None
@@ -1974,7 +3372,7 @@ async fn run_viewer_streams(
     let viewer_clip_cache = clipboard_staging_root();
     let (clip_local_tx, mut clip_local_rx) =
         tokio::sync::mpsc::unbounded_channel::<ClipboardItem>();
-    let viewer_window_focused = Arc::new(AtomicBool::new(true));
+    let viewer_window_focused = Arc::new(AtomicBool::new(session_active.load(Ordering::Acquire)));
     let clipboard = if clip_sync_allowed {
         match ClipboardBridge::spawn_rich_with_focus(
             viewer_clip_cache.clone(),
@@ -2142,6 +3540,7 @@ async fn run_viewer_streams(
             let hud = hud_peer_bi.clone();
             let cache_dir = cache_peer_bi.clone();
             let dl_dir = dummy_dl.clone();
+            let active_bi = session_active_bi.clone();
             tokio::spawn(async move {
                 match aether_net::handle_peer_bistream(
                     tx,
@@ -2159,16 +3558,18 @@ async fn run_viewer_streams(
                         height,
                         png_bytes,
                     }) => {
-                        if let Some(bridge) = cb {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                bridge.apply_remote_image_png(png_bytes);
-                            })
-                            .await;
-                            *note.lock() = Some((
-                                format!("远端剪贴板图片已同步 ({width}x{height})，可直接 Ctrl+V"),
-                                Instant::now(),
-                            ));
-                            hud.notify_one();
+                        if active_bi.load(Ordering::Acquire) {
+                            if let Some(bridge) = cb {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    bridge.apply_remote_image_png(png_bytes);
+                                })
+                                .await;
+                                *note.lock() = Some((
+                                    format!("远端剪贴板图片已同步 ({width}x{height})，可直接 Ctrl+V"),
+                                    Instant::now(),
+                                ));
+                                hud.notify_one();
+                            }
                         }
                     }
                     Ok(aether_net::IncomingTransferOutcome::ClipboardFiles {
@@ -2176,16 +3577,18 @@ async fn run_viewer_streams(
                         ..
                     }) => {
                         let count = top_level_paths.len();
-                        if let Some(bridge) = cb {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                bridge.apply_remote_files(top_level_paths);
-                            })
-                            .await;
-                            *note.lock() = Some((
-                                format!("远端剪贴板已就绪 ({count} 项文件)，可直接 Ctrl+V 粘贴"),
-                                Instant::now(),
-                            ));
-                            hud.notify_one();
+                        if active_bi.load(Ordering::Acquire) {
+                            if let Some(bridge) = cb {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    bridge.apply_remote_files(top_level_paths);
+                                })
+                                .await;
+                                *note.lock() = Some((
+                                    format!("远端剪贴板已就绪 ({count} 项文件)，可直接 Ctrl+V 粘贴"),
+                                    Instant::now(),
+                                ));
+                                hud.notify_one();
+                            }
                         }
                     }
                     Ok(_) => {}
@@ -3566,6 +4969,7 @@ async fn run_viewer_streams(
         need_pli_keyframe.clone(),
         ack_notify.clone(),
         local_user_disconnected.clone(),
+        session_active_drv,
     ));
     let mut upload_fut = Box::pin(async {
         let mut pending_next: Option<DroppedFileBatch> = None;
@@ -3804,8 +5208,10 @@ async fn run_viewer_streams(
                     }
                     ControlMessage::ClipboardText { text } => {
                         tracing::info!("viewer<-host received clipboard text ({} bytes)", text.len());
-                        if let Some(bridge) = &clipboard {
-                            bridge.apply_remote(text);
+                        if session_active_ctrl.load(Ordering::Acquire) {
+                            if let Some(bridge) = &clipboard {
+                                bridge.apply_remote(text);
+                            }
                         }
                     }
                     ControlMessage::HostNotice { text } => {
