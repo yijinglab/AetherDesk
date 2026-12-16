@@ -5246,13 +5246,47 @@ async fn build_dir_listing_response(requested: Option<&str>) -> FileTransferFram
             }
             #[cfg(not(target_os = "windows"))]
             {
+                let home = default_home();
+                if home != Path::new("/") && home.exists() {
+                    let home_str = home.display().to_string();
+                    entries.push(RemoteDirEntry {
+                        name: format!("主目录 ({home_str})"),
+                        path: home_str,
+                        is_dir: true,
+                        size: 0,
+                        modified_unix: 0,
+                    });
+                }
                 entries.push(RemoteDirEntry {
-                    name: "/".into(),
+                    name: "/ (根目录)".into(),
                     path: "/".into(),
                     is_dir: true,
                     size: 0,
                     modified_unix: 0,
                 });
+                #[cfg(target_os = "macos")]
+                if Path::new("/Volumes").exists() {
+                    entries.push(RemoteDirEntry {
+                        name: "/Volumes (外接卷)".into(),
+                        path: "/Volumes".into(),
+                        is_dir: true,
+                        size: 0,
+                        modified_unix: 0,
+                    });
+                }
+                #[cfg(target_os = "linux")]
+                for (mount_path, label) in [("/mnt", "/mnt (挂载点)"), ("/media", "/media (媒体卷)")]
+                {
+                    if Path::new(mount_path).exists() {
+                        entries.push(RemoteDirEntry {
+                            name: label.into(),
+                            path: mount_path.into(),
+                            is_dir: true,
+                            size: 0,
+                            modified_unix: 0,
+                        });
+                    }
+                }
             }
             return FileTransferFrame::ListDirResponse {
                 ok: true,
@@ -5281,11 +5315,18 @@ async fn build_dir_listing_response(requested: Option<&str>) -> FileTransferFram
             }
         };
 
+        // Collect up to 10,000 entries and sort BEFORE truncating so alphabetical directories and
+        // files are never dropped arbitrarily on large folders; fall back to `symlink_metadata` so
+        // symlinks/junctions still appear cleanly instead of vanishing silently.
+        const MAX_SCAN_ENTRIES: usize = 10_000;
+        const MAX_WIRE_ENTRIES: usize = 2_000;
+        const MAX_WIRE_EST_BYTES: usize = 768 * 1024;
         let mut entries = Vec::new();
-        for item in read_dir.flatten().take(500) {
+        for item in read_dir.flatten().take(MAX_SCAN_ENTRIES) {
             let path = item.path();
             let name = item.file_name().to_string_lossy().into_owned();
-            let meta = match item.metadata() {
+            let meta = match std::fs::metadata(&path).or_else(|_| std::fs::symlink_metadata(&path))
+            {
                 Ok(m) => m,
                 Err(_) => continue,
             };
@@ -5308,6 +5349,17 @@ async fn build_dir_listing_response(requested: Option<&str>) -> FileTransferFram
                 .cmp(&a.is_dir)
                 .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
         });
+        let mut approx_bytes = 1024usize + target.as_os_str().len() * 2;
+        let mut keep = 0usize;
+        for entry in &entries {
+            let entry_bytes = 40 + entry.name.len() + entry.path.len();
+            if keep >= MAX_WIRE_ENTRIES || approx_bytes + entry_bytes > MAX_WIRE_EST_BYTES {
+                break;
+            }
+            approx_bytes += entry_bytes;
+            keep += 1;
+        }
+        entries.truncate(keep);
         let parent_path = target
             .parent()
             .map(|p| p.display().to_string())

@@ -626,6 +626,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
     let initial_note = startup_note;
     let neg_net = shared_negotiator.clone();
     let session_active_flag = Arc::new(AtomicBool::new(true));
+    let clipboard_sync_flag = Arc::new(AtomicBool::new(true));
     let net_handle = rt.spawn(async move {
         let mut cur_res = config.resolution;
         let mut cur_scale = config.scale;
@@ -830,6 +831,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                     latest_frame: latest_net.clone(),
                     fast_move: fast_net.clone(),
                     session_active: session_active_flag.clone(),
+                    clipboard_sync_enabled: clipboard_sync_flag.clone(),
                 },
             )
             .await;
@@ -1172,6 +1174,7 @@ struct MultiSessionHub {
     active_session_id: AtomicU64,
     active_input_tx: parking_lot::RwLock<Option<UnboundedSender<InputEvent>>>,
     window_focused: AtomicBool,
+    clipboard_sync_enabled: Arc<AtomicBool>,
     last_surface_size: Mutex<Option<(u32, u32)>>,
     shutting_down: AtomicBool,
     sessions: Mutex<Vec<HostedSession>>,
@@ -1190,6 +1193,7 @@ impl MultiSessionHub {
             active_session_id: AtomicU64::new(0),
             active_input_tx: parking_lot::RwLock::new(None),
             window_focused: AtomicBool::new(true),
+            clipboard_sync_enabled: Arc::new(AtomicBool::new(true)),
             last_surface_size: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
             sessions: Mutex::new(Vec::new()),
@@ -1324,12 +1328,21 @@ impl MultiSessionHub {
                 next_input_tx = Some(next.input_tx.clone());
                 next_fast_move = Some(next.fast_move.clone());
                 if prev_id != 0 && prev_id != target_id {
+                    let mut cached_toolbar = next.cache.toolbar.clone();
+                    if let Some(ViewportEvent::UpdateToolbarState {
+                        ref mut clipboard_sync_enabled,
+                        ..
+                    }) = cached_toolbar
+                    {
+                        *clipboard_sync_enabled =
+                            self.clipboard_sync_enabled.load(Ordering::Acquire);
+                    }
                     activate_ev = Some(ViewportEvent::ActivateSession {
                         peer_label: next.display_label.clone(),
                         title_prefix: next.title_prefix.clone(),
                         desktop_size: next.cache.desktop_size,
                         latest_frame: next.latest_frame.clone(),
-                        toolbar: next.cache.toolbar.clone().map(Box::new),
+                        toolbar: cached_toolbar.map(Box::new),
                         hud: next.cache.hud.clone().map(Box::new),
                         overlay_status: next.cache.overlay_status.clone(),
                         dir_listing: next.cache.dir_listing.clone().map(Box::new),
@@ -1951,6 +1964,7 @@ fn spawn_hosted_session_in_hub(
                     latest_frame: latest_task.clone(),
                     fast_move: fast_task.clone(),
                     session_active: active_task.clone(),
+                    clipboard_sync_enabled: hub_task.clipboard_sync_enabled.clone(),
                 },
             )
             .await;
@@ -2428,6 +2442,8 @@ struct ViewerStreamConfig {
     fast_move: FastMoveSlot,
     /// True while this session is the active foreground tab in the shared viewer window.
     session_active: Arc<AtomicBool>,
+    /// True while bidirectional Viewer <-> Host clipboard sync (`"共享剪贴板"`) is enabled.
+    clipboard_sync_enabled: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2494,15 +2510,24 @@ fn handle_file_overlay_action(
                 .unwrap_or_else(std::env::temp_dir)
                 .join("Downloads")
                 .join("AetherDesk");
+            let file_label = std::path::Path::new(&remote_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| remote_path.clone());
+            let _ = px.send_event(ViewportEvent::FileTransferStatus(format!(
+                "正在下载 {file_label}..."
+            )));
             tokio::spawn(async move {
                 let mut last_pct = u64::MAX;
+                let prog_label = file_label.clone();
                 let res =
                     aether_net::pull_remote_file(&conn, &remote_path, &dl_dir, |done, total| {
                         let pct = if total == 0 { 100 } else { done * 100 / total };
                         if pct != last_pct && (pct % 10 == 0 || pct == 100) {
                             last_pct = pct;
                             let _ = px.send_event(ViewportEvent::FileTransferStatus(format!(
-                                "Pulling {pct}%..."
+                                "正在下载 {prog_label} ({pct}%)..."
                             )));
                         }
                     })
@@ -2513,14 +2538,15 @@ fn handle_file_overlay_action(
                             .saved_path
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(file_label);
                         let _ = px.send_event(ViewportEvent::FileTransferStatus(format!(
-                            "Saved {name} to Downloads/AetherDesk"
+                            "已下载 {name} 至 Downloads/AetherDesk"
                         )));
                     }
                     Err(err) => {
                         let _ = px.send_event(ViewportEvent::FileTransferStatus(format!(
-                            "Pull failed: {err}"
+                            "下载失败 ({file_label}): {err}"
                         )));
                     }
                 }
@@ -2530,6 +2556,7 @@ fn handle_file_overlay_action(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_full_toolbar_state(
     proxy: &SessionEventTarget,
     resolution: StreamResolution,
@@ -2538,6 +2565,7 @@ fn emit_full_toolbar_state(
     active_mon: u8,
     prefs: &RuntimeToolbarPrefs,
     audio_muted: bool,
+    clipboard_sync_enabled: bool,
 ) {
     let mon_total = topology.monitor_count.load(Ordering::Relaxed).max(1);
     let vdd_on = topology.vdd_enabled.load(Ordering::Relaxed);
@@ -2573,6 +2601,7 @@ fn emit_full_toolbar_state(
         yuv444_supported: prefs.can_use_hw_yuv444(),
         fps_cap: prefs.fps.load(Ordering::Relaxed),
         audio_muted,
+        clipboard_sync_enabled,
     });
 }
 
@@ -2595,6 +2624,7 @@ async fn handle_viewport_action(
     active_monitor: &Arc<AtomicU8>,
     audio_handle: &Option<Arc<ViewerAudioHandle>>,
     audio_muted: &Arc<AtomicBool>,
+    clipboard_sync_enabled: &Arc<AtomicBool>,
     scale_label: &Arc<Mutex<String>>,
     hud_note: &Arc<Mutex<Option<(String, Instant)>>>,
     hud_notify: &Arc<Notify>,
@@ -2606,7 +2636,16 @@ async fn handle_viewport_action(
     let hevc = cur_tier.uses_hevc();
     let plan_fps = if fps == 0 { 60 } else { fps };
     let sync_toolbar = |res: StreamResolution, scale: DisplayScaleMode, mon: u8, muted: bool| {
-        emit_full_toolbar_state(proxy, res, scale, topology, mon, prefs, muted);
+        emit_full_toolbar_state(
+            proxy,
+            res,
+            scale,
+            topology,
+            mon,
+            prefs,
+            muted,
+            clipboard_sync_enabled.load(Ordering::Acquire),
+        );
     };
 
     let apply_resolution = |next_res: StreamResolution,
@@ -2989,6 +3028,26 @@ async fn handle_viewport_action(
             }
             hud_notify.notify_one();
         }
+        ViewportAction::ToggleClipboardSync => {
+            let next = !clipboard_sync_enabled.load(Ordering::Acquire);
+            clipboard_sync_enabled.store(next, Ordering::Release);
+            *hud_note.lock() = Some((
+                if next {
+                    "共享剪贴板: 已开启（主被控与多设备间自动双向同步）"
+                } else {
+                    "共享剪贴板: 已关闭（已禁止主被控相互复制粘贴）"
+                }
+                .to_string(),
+                Instant::now(),
+            ));
+            sync_toolbar(
+                *resolution.lock(),
+                *scale_mode.lock(),
+                active_monitor.load(Ordering::Relaxed),
+                audio_muted.load(Ordering::Relaxed),
+            );
+            hud_notify.notify_one();
+        }
         ViewportAction::SendCtrlAltDel => {
             let _ = out.send(ControlMessage::SendCtrlAltDel);
             *hud_note.lock() = Some(("已发送 Ctrl+Alt+Del".into(), Instant::now()));
@@ -3081,6 +3140,7 @@ async fn drive_viewport_controls(
     ack_notify: Arc<Notify>,
     user_disconnected: Arc<AtomicBool>,
     session_active: Arc<AtomicBool>,
+    clipboard_sync_enabled: Arc<AtomicBool>,
 ) {
     let mut last_window: Option<(u32, u32)> = None;
     let mut pending_resize: Option<tokio::time::Instant> = None;
@@ -3094,6 +3154,7 @@ async fn drive_viewport_controls(
             active_monitor.load(Ordering::Relaxed),
             &prefs,
             audio_muted.load(Ordering::Relaxed),
+            clipboard_sync_enabled.load(Ordering::Acquire),
         );
     };
     emit_toolbar();
@@ -3216,7 +3277,7 @@ async fn drive_viewport_controls(
                     }
                     if let Some(ref cb) = clipboard_ctrl {
                         cb.set_remote_window_focused(active);
-                        if active {
+                        if active && clipboard_sync_enabled.load(Ordering::Acquire) {
                             cb.recheck_now();
                         }
                     }
@@ -3244,7 +3305,9 @@ async fn drive_viewport_controls(
                         emit_toolbar();
                         if let Some(ref cb) = clipboard_ctrl {
                             cb.set_remote_window_focused(true);
-                            cb.recheck_now();
+                            if clipboard_sync_enabled.load(Ordering::Acquire) {
+                                cb.recheck_now();
+                            }
                         }
                     }
                     continue;
@@ -3296,6 +3359,7 @@ async fn drive_viewport_controls(
                     &active_monitor,
                     &audio_handle,
                     &audio_muted,
+                    &clipboard_sync_enabled,
                     &scale_label,
                     &hud_note,
                     &hud_notify,
@@ -3353,6 +3417,11 @@ async fn run_viewer_streams(
     let session_active_bi = session_active.clone();
     let session_active_ctrl = session_active.clone();
     let session_active_drv = session_active.clone();
+    let clipboard_sync_enabled = setup.clipboard_sync_enabled.clone();
+    let clip_sync_send = clipboard_sync_enabled.clone();
+    let clip_sync_bi = clipboard_sync_enabled.clone();
+    let clip_sync_ctrl = clipboard_sync_enabled.clone();
+    let clip_sync_drv = clipboard_sync_enabled.clone();
 
     let audio_handle = if (granted_caps & CAP_AUDIO_STREAM) != 0 {
         Some(Arc::new(ViewerAudioHandle::spawn_with_mute(
@@ -3375,11 +3444,13 @@ async fn run_viewer_streams(
         tokio::sync::mpsc::unbounded_channel::<ClipboardItem>();
     let viewer_window_focused = Arc::new(AtomicBool::new(session_active.load(Ordering::Acquire)));
     let clipboard = if clip_sync_allowed {
-        match ClipboardBridge::spawn_rich_with_focus(
+        match ClipboardBridge::spawn_rich_with_controls(
             viewer_clip_cache.clone(),
             clip_files_allowed,
-            false,
+            clipboard_sync_enabled.load(Ordering::Acquire),
             Some(viewer_window_focused),
+            Some(session_active.clone()),
+            Some(clipboard_sync_enabled.clone()),
             move |item| clip_local_tx.send(item).is_ok(),
         ) {
             Ok(bridge) => {
@@ -3401,10 +3472,14 @@ async fn run_viewer_streams(
     let ctrl_out_clip = ctrl_out_tx.clone();
     let note_clip_out = transfer_note.clone();
     let hud_clip_out = hud_notify.clone();
+    let active_clip_out = session_active.clone();
     let clip_send_task = tokio::spawn(async move {
         let active_gen = Arc::new(AtomicU64::new(0));
         let mut active_transfer: Option<tokio::task::JoinHandle<()>> = None;
         while let Some(item) = clip_local_rx.recv().await {
+            if !active_clip_out.load(Ordering::Acquire) || !clip_sync_send.load(Ordering::Acquire) {
+                continue;
+            }
             match item {
                 ClipboardItem::Text(text) => {
                     tracing::info!("viewer->host syncing clipboard text ({} bytes)", text.len());
@@ -3542,14 +3617,17 @@ async fn run_viewer_streams(
             let cache_dir = cache_peer_bi.clone();
             let dl_dir = dummy_dl.clone();
             let active_bi = session_active_bi.clone();
+            let sync_bi = clip_sync_bi.clone();
             tokio::spawn(async move {
+                let allow_now =
+                    active_bi.load(Ordering::Acquire) && sync_bi.load(Ordering::Acquire);
                 match aether_net::handle_peer_bistream(
                     tx,
                     rx,
                     &dl_dir,
                     &cache_dir,
-                    clip_files_allowed,
-                    clip_media_allowed,
+                    clip_files_allowed && allow_now,
+                    clip_media_allowed && allow_now,
                     false, // Never expose Viewer filesystem browse/pull to remote Host
                 )
                 .await
@@ -3559,7 +3637,7 @@ async fn run_viewer_streams(
                         height,
                         png_bytes,
                     }) => {
-                        if active_bi.load(Ordering::Acquire) {
+                        if active_bi.load(Ordering::Acquire) && sync_bi.load(Ordering::Acquire) {
                             if let Some(bridge) = cb {
                                 let _ = tokio::task::spawn_blocking(move || {
                                     bridge.apply_remote_image_png(png_bytes);
@@ -3578,7 +3656,7 @@ async fn run_viewer_streams(
                         ..
                     }) => {
                         let count = top_level_paths.len();
-                        if active_bi.load(Ordering::Acquire) {
+                        if active_bi.load(Ordering::Acquire) && sync_bi.load(Ordering::Acquire) {
                             if let Some(bridge) = cb {
                                 let _ = tokio::task::spawn_blocking(move || {
                                     bridge.apply_remote_files(top_level_paths);
@@ -4971,6 +5049,7 @@ async fn run_viewer_streams(
         ack_notify.clone(),
         local_user_disconnected.clone(),
         session_active_drv,
+        clip_sync_drv,
     ));
     let mut upload_fut = Box::pin(async {
         let mut pending_next: Option<DroppedFileBatch> = None;
@@ -5209,7 +5288,9 @@ async fn run_viewer_streams(
                     }
                     ControlMessage::ClipboardText { text } => {
                         tracing::info!("viewer<-host received clipboard text ({} bytes)", text.len());
-                        if session_active_ctrl.load(Ordering::Acquire) {
+                        if session_active_ctrl.load(Ordering::Acquire)
+                            && clip_sync_ctrl.load(Ordering::Acquire)
+                        {
                             if let Some(bridge) = &clipboard {
                                 bridge.apply_remote(text);
                             }
@@ -5243,6 +5324,7 @@ async fn run_viewer_streams(
                             active_monitor.load(Ordering::Relaxed),
                             &runtime_prefs,
                             audio_muted.load(Ordering::Relaxed),
+                            clip_sync_ctrl.load(Ordering::Acquire),
                         );
                         hud_notify.notify_one();
                     }
@@ -5271,6 +5353,7 @@ async fn run_viewer_streams(
                                 active_monitor.load(Ordering::Relaxed),
                                 &runtime_prefs,
                                 audio_muted.load(Ordering::Relaxed),
+                                clip_sync_ctrl.load(Ordering::Acquire),
                             );
                             if tr.to.clamps_to_1080p() {
                                 let _ = degrade_tx.send(tr);

@@ -165,6 +165,7 @@ pub enum OverlayClick {
     SendCombo(&'static str),
     ToggleRelativeMouse,
     ToggleSysKeyGrab,
+    ToggleClipboardSync,
     ToggleFiles,
     RequestDisconnect,
     RequestDisconnectCurrent,
@@ -174,6 +175,7 @@ pub enum OverlayClick {
     FileRoots,
     FileRefresh,
     FileClose,
+    FileScrollPage(i32),
     FileOpenDir(String),
     FilePull(String),
 }
@@ -218,6 +220,7 @@ pub struct OverlayState {
     pub audio_muted: bool,
     pub relative_mouse: bool,
     pub sys_key_grab: bool,
+    pub clipboard_sync_enabled: bool,
     pub confirm_disconnect_open: bool,
     /// When `true` (window `×` or last device), confirming closes the whole window and disconnects
     /// every hosted device; when `false` (multi-device toolbar `[→`), disconnects only the active device.
@@ -228,6 +231,9 @@ pub struct OverlayState {
     pub file_parent: Option<String>,
     pub file_entries: Vec<RemoteDirEntry>,
     pub file_error: Option<String>,
+    pub file_scroll_offset: usize,
+    pub file_drawer_rect: (u32, u32, u32, u32),
+    pub file_visible_rows: usize,
     pub hits: Vec<HitTarget>,
     pub glass_rects: Vec<GlassRect>,
     pub dirty: bool,
@@ -273,6 +279,7 @@ impl Default for OverlayState {
             audio_muted: false,
             relative_mouse: false,
             sys_key_grab: true,
+            clipboard_sync_enabled: true,
             confirm_disconnect_open: false,
             confirm_disconnect_all: true,
             reconnect_banner: None,
@@ -281,6 +288,9 @@ impl Default for OverlayState {
             file_parent: None,
             file_entries: Vec::new(),
             file_error: None,
+            file_scroll_offset: 0,
+            file_drawer_rect: (0, 0, 0, 0),
+            file_visible_rows: 12,
             hits: Vec::new(),
             glass_rects: Vec::new(),
             dirty: true,
@@ -1600,6 +1610,7 @@ fn rasterize_scene(
     buf.fill(0);
     state.hits.clear();
     state.glass_rects.clear();
+    state.file_drawer_rect = (0, 0, 0, 0);
 
     let f_kbd = sc(11, s) as u16;
     let f_sm = sc(12, s) as u16;
@@ -1974,6 +1985,37 @@ fn rasterize_scene(
             action: OverlayClick::ToggleAudio,
         });
         rx = aud_x.saturating_sub(gap);
+
+        // (3b) Fullscreen Icon Button — right between Control and Audio for one-click fullscreen
+        let fs_x = rx.saturating_sub(icon_btn_w);
+        let fs_hov = rect_hovered(hover, fs_x, btn_y, icon_btn_w, btn_h);
+        let (fs_bg, fs_bd, fs_fg) = if fs_hov {
+            ([255, 255, 255, 255], ACCENT_INDIGO_BORDER, ACCENT_INDIGO)
+        } else {
+            ([255, 255, 255, 220], HAIRLINE_BORDER, TEXT_SECONDARY)
+        };
+        if fs_hov {
+            draw_micro_shadow(buf, w, h, fs_x, btn_y, icon_btn_w, btn_h, btn_rad, s);
+        }
+        blend_rounded_rect(buf, w, h, fs_x, btn_y, icon_btn_w, btn_h, btn_rad, fs_bg);
+        stroke_rounded_rect(buf, w, h, fs_x, btn_y, icon_btn_w, btn_h, btn_rad, fs_bd);
+        draw_icon_fullscreen(
+            buf,
+            w,
+            h,
+            fs_x as f32 + icon_btn_w as f32 * 0.5,
+            btn_y as f32 + btn_h as f32 * 0.5,
+            s,
+            fs_fg,
+        );
+        state.hits.push(HitTarget {
+            x: fs_x,
+            y: btn_y,
+            w: icon_btn_w,
+            h: btn_h,
+            action: OverlayClick::ToggleFullscreen,
+        });
+        rx = fs_x.saturating_sub(gap);
 
         // (4) Control Menu Button — soft Indigo tint when open (zero heavy solid blue block!)
         let (ctrl_tw, ctrl_th) = measure_text(te, "控制", f_md, TextWeight::Medium, false);
@@ -3922,7 +3964,7 @@ fn draw_control_popover(
         + (sec_h + seg_h + sc(10, s)) // Scale 4-segment control
         + (seg_h + sc(10, s)) // Inline FPS segmented control
         + sc(11, s) // Hairline divider
-        + (toggle_h * 4 + sc(3, s) * 3 + vdd_sub_extra + sc(8, s)) // 4 Toggle switch rows + optional VDD specs
+        + (toggle_h * 5 + sc(3, s) * 4 + vdd_sub_extra + sc(8, s)) // 5 Toggle switch rows + optional VDD specs
         + sc(11, s) // Hairline divider
         + (sec_h + rh * 2 + sc(6, s)) // System shortcut ghost chips
         + sc(14, s);
@@ -4808,6 +4850,27 @@ fn draw_control_popover(
         hover,
         OverlayClick::ToggleSysKeyGrab,
     );
+    cy += toggle_h + sc(3, s);
+
+    draw_toggle_row(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        px + pad,
+        cy,
+        inner_w,
+        toggle_h,
+        "共享剪贴板",
+        Some("双向同步"),
+        state.clipboard_sync_enabled,
+        f_md,
+        f_kbd,
+        hover,
+        OverlayClick::ToggleClipboardSync,
+    );
     cy += toggle_h + sc(8, s);
 
     // Hairline Divider
@@ -5123,6 +5186,86 @@ fn draw_disconnect_modal(
     });
 }
 
+fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GB", bytes as f64 / GB)
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn truncate_text_end(
+    te: &mut TextEngine,
+    text: &str,
+    max_w: u32,
+    px: u16,
+    weight: TextWeight,
+    mono: bool,
+) -> String {
+    if max_w == 0 || text.is_empty() {
+        return String::new();
+    }
+    if measure_text(te, text, px, weight, mono).0 <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let mut cand: String = chars[..mid].iter().collect();
+        cand.push('…');
+        if measure_text(te, &cand, px, weight, mono).0 <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push('…');
+    out
+}
+
+fn truncate_path_head(
+    te: &mut TextEngine,
+    path: &str,
+    max_w: u32,
+    px: u16,
+    weight: TextWeight,
+    mono: bool,
+) -> String {
+    if max_w == 0 || path.is_empty() {
+        return String::new();
+    }
+    if measure_text(te, path, px, weight, mono).0 <= max_w {
+        return path.to_string();
+    }
+    let chars: Vec<char> = path.chars().collect();
+    let len = chars.len();
+    let mut lo = 0usize;
+    let mut hi = len;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let mut cand = String::from("…");
+        cand.extend(chars[len - mid..].iter());
+        if measure_text(te, &cand, px, weight, mono).0 <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out = String::from("…");
+    out.extend(chars[len - lo..].iter());
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn draw_files_drawer(
@@ -5138,11 +5281,12 @@ fn draw_files_drawer(
     hover: Option<(u32, u32)>,
     state: &mut OverlayState,
 ) {
-    let pw = sc(376, s).min(w.saturating_sub(sc(20, s)));
+    let pw = sc(460, s).min(w.saturating_sub(sc(20, s)));
     let py = top_y + sc(6, s);
-    let ph = h.saturating_sub(py + sc(12, s)).max(sc(180, s));
+    let ph = h.saturating_sub(py + sc(12, s)).max(sc(220, s));
     let px = w.saturating_sub(pw + sc(8, s));
     let rad = sc(14, s);
+    state.file_drawer_rect = (px, py, pw, ph);
 
     draw_glass_card(
         buf,
@@ -5167,6 +5311,7 @@ fn draw_files_drawer(
     });
 
     let pad = sc(14, s);
+    let (title_tw, title_th) = measure_text(te, "远程文件快传", f_lg, TextWeight::Bold, false);
     draw_label(
         buf,
         te,
@@ -5174,7 +5319,7 @@ fn draw_files_drawer(
         h,
         px + pad,
         py + sc(11, s),
-        pw.saturating_sub(sc(188, s)),
+        title_tw + sc(4, s),
         "远程文件快传",
         f_lg,
         TextWeight::Bold,
@@ -5215,50 +5360,51 @@ fn draw_files_drawer(
         nx = nx.saturating_sub(sc(5, s));
     }
 
-    let cwd_label = if state.file_cwd.is_empty() {
+    let cwd_raw = if state.file_cwd.is_empty() {
         "正在读取远端目录...".to_string()
     } else {
         state.file_cwd.clone()
     };
-    let bar_y = py + sc(40, s);
-    blend_rounded_rect(
-        buf,
-        w,
-        h,
-        px + pad,
-        bar_y,
-        pw - pad * 2,
-        sc(24, s),
-        sc(7, s),
-        TRACK_BG,
-    );
+    let bar_y = py + sc(42, s);
+    let bar_h = sc(26, s);
+    let inner_w = pw.saturating_sub(pad * 2);
+    blend_rounded_rect(buf, w, h, px + pad, bar_y, inner_w, bar_h, sc(7, s), TRACK_BG);
     stroke_rounded_rect(
         buf,
         w,
         h,
         px + pad,
         bar_y,
-        pw - pad * 2,
-        sc(24, s),
+        inner_w,
+        bar_h,
         sc(7, s),
         HAIRLINE_SUBTLE,
     );
+    let cwd_display = truncate_path_head(
+        te,
+        &cwd_raw,
+        inner_w.saturating_sub(sc(16, s)),
+        f_sm,
+        TextWeight::Regular,
+        true,
+    );
+    let (_, cwd_th) = measure_text(te, &cwd_display, f_sm, TextWeight::Regular, true);
     draw_label(
         buf,
         te,
         w,
         h,
         px + pad + sc(8, s),
-        bar_y + sc(4, s),
-        pw - pad * 2 - sc(16, s),
-        &cwd_label,
+        bar_y + (bar_h.saturating_sub(cwd_th)) / 2,
+        inner_w.saturating_sub(sc(16, s)),
+        &cwd_display,
         f_sm,
         TextWeight::Regular,
         true,
         TEXT_SECONDARY,
     );
 
-    let mut row_y = bar_y + sc(32, s);
+    let mut list_top_y = bar_y + bar_h + sc(8, s);
     if let Some(ref err) = state.file_error {
         draw_label(
             buf,
@@ -5266,92 +5412,263 @@ fn draw_files_drawer(
             w,
             h,
             px + pad,
-            row_y,
-            pw - pad * 2,
+            list_top_y,
+            inner_w,
             err,
             f_sm,
             TextWeight::Medium,
             false,
             [220, 38, 38, 255],
         );
-        row_y += sc(20, s);
+        list_top_y += sc(20, s);
     }
 
-    let footer_h = sc(44, s);
-    let max_y = py + ph - footer_h;
-    let row_h = sc(27, s);
+    let footer_h = sc(38, s);
+    let list_bottom_y = py + ph - footer_h;
+    let row_h = sc(34, s);
+    let row_gap = sc(4, s);
+    let row_step = row_h + row_gap;
+    let list_area_h = list_bottom_y.saturating_sub(list_top_y);
+    let visible_rows = ((list_area_h + row_gap) / row_step.max(1)).max(1) as usize;
+    state.file_visible_rows = visible_rows;
 
-    for entry in state.file_entries.iter().take(24) {
-        if row_y + row_h > max_y {
-            break;
+    let total = state.file_entries.len();
+    let max_offset = total.saturating_sub(visible_rows);
+    let offset = state.file_scroll_offset.min(max_offset);
+    state.file_scroll_offset = offset;
+    let needs_scroll = total > visible_rows;
+
+    // Header item count pill (shows total and current visible window so users see nothing is missing)
+    if total > 0 {
+        let end_idx = (offset + visible_rows).min(total);
+        let badge_txt = if needs_scroll {
+            format!("{}-{end_idx} / {total}", offset + 1)
+        } else {
+            format!("共 {total} 项")
+        };
+        let (bw_txt, bh_txt) = measure_text(te, &badge_txt, f_sm, TextWeight::Medium, true);
+        let badge_x = px + pad + title_tw + sc(8, s);
+        let badge_w = bw_txt + sc(12, s);
+        let badge_h = sc(20, s);
+        if badge_x + badge_w + sc(6, s) <= nx {
+            let badge_y = py + sc(11, s) + title_th.saturating_sub(badge_h) / 2;
+            blend_rounded_rect(
+                buf,
+                w,
+                h,
+                badge_x,
+                badge_y,
+                badge_w,
+                badge_h,
+                badge_h / 2,
+                ACCENT_INDIGO_SOFT,
+            );
+            draw_label(
+                buf,
+                te,
+                w,
+                h,
+                badge_x + sc(6, s),
+                badge_y + (badge_h.saturating_sub(bh_txt)) / 2,
+                bw_txt + sc(2, s),
+                &badge_txt,
+                f_sm,
+                TextWeight::Medium,
+                true,
+                ACCENT_INDIGO,
+            );
         }
-        let row_hov = rect_hovered(hover, px + pad, row_y, pw - pad * 2, row_h);
-        let (bg, bd) = if row_hov {
-            (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER)
-        } else if entry.is_dir {
-            ([255, 255, 255, 210], HAIRLINE_BORDER)
+    }
+
+    let scroll_col_w = if needs_scroll { sc(22, s) } else { 0 };
+    let scroll_gap = if needs_scroll { sc(6, s) } else { 0 };
+    let row_w = inner_w.saturating_sub(scroll_col_w + scroll_gap);
+
+    if state.file_entries.is_empty() && state.file_error.is_none() {
+        let empty_msg = if state.file_cwd.is_empty() {
+            "正在加载远端目录..."
         } else {
-            ([255, 255, 255, 165], HAIRLINE_SUBTLE)
+            "此目录为空（可直接拖拽本地文件到此处上传）"
         };
-        blend_rounded_rect(
-            buf,
-            w,
-            h,
-            px + pad,
-            row_y,
-            pw - pad * 2,
-            row_h,
-            sc(7, s),
-            bg,
-        );
-        stroke_rounded_rect(
-            buf,
-            w,
-            h,
-            px + pad,
-            row_y,
-            pw - pad * 2,
-            row_h,
-            sc(7, s),
-            bd,
-        );
-        let prefix = if entry.is_dir { "[目录] " } else { "[下载] " };
-        let color = if entry.is_dir {
-            ACCENT_INDIGO
-        } else {
-            TEXT_PRIMARY
-        };
-        let size_str = if entry.is_dir {
-            String::new()
-        } else if entry.size >= 1024 * 1024 {
-            format!(" ({:.1} MB)", entry.size as f64 / (1024.0 * 1024.0))
-        } else {
-            format!(" ({} KB)", (entry.size + 1023) / 1024)
-        };
-        let line = format!("{prefix}{}{size_str}", entry.name);
-        let (_, th) = measure_text(te, &line, f_sm, TextWeight::Medium, false);
+        let (ew, eh) = measure_text(te, empty_msg, f_sm, TextWeight::Regular, false);
         draw_label(
             buf,
             te,
             w,
             h,
-            px + pad + sc(8, s),
-            row_y + (row_h.saturating_sub(th)) / 2,
-            pw - pad * 2 - sc(16, s),
-            &line,
+            px + pad + row_w.saturating_sub(ew) / 2,
+            list_top_y + list_area_h.saturating_sub(eh) / 3,
+            row_w,
+            empty_msg,
             f_sm,
-            if entry.is_dir {
-                TextWeight::Medium
-            } else {
-                TextWeight::Regular
-            },
+            TextWeight::Regular,
             false,
-            color,
+            TEXT_MUTED,
         );
+    }
+
+    let mut row_y = list_top_y;
+    for entry in state.file_entries.iter().skip(offset).take(visible_rows) {
+        if row_y + row_h > list_bottom_y {
+            break;
+        }
+        let row_x = px + pad;
+        let row_hov = rect_hovered(hover, row_x, row_y, row_w, row_h);
+        let (bg, bd) = if row_hov {
+            ([245, 247, 255, 245], ACCENT_INDIGO_BORDER)
+        } else if entry.is_dir {
+            ([255, 255, 255, 224], HAIRLINE_BORDER)
+        } else {
+            ([255, 255, 255, 190], HAIRLINE_SUBTLE)
+        };
+        blend_rounded_rect(buf, w, h, row_x, row_y, row_w, row_h, sc(8, s), bg);
+        stroke_rounded_rect(buf, w, h, row_x, row_y, row_w, row_h, sc(8, s), bd);
+
+        // Left crisp vector icon (folder vs file)
+        let icon_cx = (row_x + sc(16, s)) as f32;
+        let icon_cy = row_y as f32 + row_h as f32 * 0.5;
+        if entry.is_dir {
+            draw_icon_folder(buf, w, h, icon_cx, icon_cy, s, ACCENT_INDIGO);
+        } else {
+            draw_icon_file(
+                buf,
+                w,
+                h,
+                icon_cx,
+                icon_cy,
+                s,
+                if row_hov { ACCENT_INDIGO } else { TEXT_SECONDARY },
+            );
+        }
+
+        // Right unmistakable dedicated action pill: Indigo `[↓ 下载]` for files, `[打开 ›]` for dirs
+        let act_btn_h = sc(24, s);
+        let act_btn_y = row_y + (row_h.saturating_sub(act_btn_h)) / 2;
+        let act_btn_w = if entry.is_dir { sc(54, s) } else { sc(64, s) };
+        let act_btn_x = row_x + row_w - sc(6, s) - act_btn_w;
+        let act_hov = rect_hovered(hover, act_btn_x, act_btn_y, act_btn_w, act_btn_h);
+
+        if entry.is_dir {
+            let (abg, abd, afg) = if act_hov || row_hov {
+                (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER, ACCENT_INDIGO)
+            } else {
+                ([248, 250, 252, 235], HAIRLINE_BORDER, TEXT_SECONDARY)
+            };
+            blend_rounded_rect(buf, w, h, act_btn_x, act_btn_y, act_btn_w, act_btn_h, sc(6, s), abg);
+            stroke_rounded_rect(buf, w, h, act_btn_x, act_btn_y, act_btn_w, act_btn_h, sc(6, s), abd);
+            let (otw, oth) = measure_text(te, "打开 ›", f_sm, TextWeight::Medium, false);
+            draw_label(
+                buf,
+                te,
+                w,
+                h,
+                act_btn_x + (act_btn_w.saturating_sub(otw)) / 2,
+                act_btn_y + (act_btn_h.saturating_sub(oth)) / 2,
+                act_btn_w,
+                "打开 ›",
+                f_sm,
+                TextWeight::Medium,
+                false,
+                afg,
+            );
+        } else {
+            let (abg, abd, afg) = if act_hov || row_hov {
+                (ACCENT_INDIGO, ACCENT_INDIGO, [255, 255, 255, 255])
+            } else {
+                (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER, ACCENT_INDIGO)
+            };
+            blend_rounded_rect(buf, w, h, act_btn_x, act_btn_y, act_btn_w, act_btn_h, sc(6, s), abg);
+            stroke_rounded_rect(buf, w, h, act_btn_x, act_btn_y, act_btn_w, act_btn_h, sc(6, s), abd);
+            let dl_icon_w = sc(12, s);
+            let (dtw, dth) = measure_text(te, "下载", f_sm, TextWeight::Semibold, false);
+            let content_w = dl_icon_w + sc(3, s) + dtw;
+            let start_x = act_btn_x + (act_btn_w.saturating_sub(content_w)) / 2;
+            draw_icon_download(
+                buf,
+                w,
+                h,
+                start_x as f32 + dl_icon_w as f32 * 0.5,
+                act_btn_y as f32 + act_btn_h as f32 * 0.5,
+                s,
+                afg,
+            );
+            draw_label(
+                buf,
+                te,
+                w,
+                h,
+                start_x + dl_icon_w + sc(3, s),
+                act_btn_y + (act_btn_h.saturating_sub(dth)) / 2,
+                dtw + sc(2, s),
+                "下载",
+                f_sm,
+                TextWeight::Semibold,
+                false,
+                afg,
+            );
+        }
+
+        // Compact right-aligned file size metadata left of the action button
+        let size_txt = if entry.is_dir {
+            "文件夹".to_string()
+        } else {
+            format_file_size(entry.size)
+        };
+        let (sz_tw, sz_th) = measure_text(te, &size_txt, f_sm, TextWeight::Regular, !entry.is_dir);
+        let name_x = row_x + sc(30, s);
+        let show_size = act_btn_x > name_x + sz_tw + sc(90, s);
+        let name_right_limit = if show_size {
+            let sz_x = act_btn_x.saturating_sub(sz_tw + sc(10, s));
+            draw_label(
+                buf,
+                te,
+                w,
+                h,
+                sz_x,
+                row_y + (row_h.saturating_sub(sz_th)) / 2,
+                sz_tw + sc(2, s),
+                &size_txt,
+                f_sm,
+                TextWeight::Regular,
+                !entry.is_dir,
+                TEXT_MUTED,
+            );
+            sz_x.saturating_sub(sc(8, s))
+        } else {
+            act_btn_x.saturating_sub(sc(8, s))
+        };
+
+        let name_max_w = name_right_limit.saturating_sub(name_x);
+        let name_weight = if entry.is_dir {
+            TextWeight::Medium
+        } else {
+            TextWeight::Regular
+        };
+        let disp_name = truncate_text_end(te, &entry.name, name_max_w, f_md, name_weight, false);
+        let (_, nth) = measure_text(te, &disp_name, f_md, name_weight, false);
+        draw_label(
+            buf,
+            te,
+            w,
+            h,
+            name_x,
+            row_y + (row_h.saturating_sub(nth)) / 2,
+            name_max_w,
+            &disp_name,
+            f_md,
+            name_weight,
+            false,
+            if entry.is_dir && row_hov {
+                ACCENT_INDIGO
+            } else {
+                TEXT_PRIMARY
+            },
+        );
+
         state.hits.push(HitTarget {
-            x: px + pad,
+            x: row_x,
             y: row_y,
-            w: pw - pad * 2,
+            w: row_w,
             h: row_h,
             action: if entry.is_dir {
                 OverlayClick::FileOpenDir(entry.path.clone())
@@ -5359,28 +5676,196 @@ fn draw_files_drawer(
                 OverlayClick::FilePull(entry.path.clone())
             },
         });
-        row_y += row_h + sc(4, s);
+        row_y += row_step;
     }
 
-    let foot_y = py + ph - sc(36, s);
+    // Sleek vertical scrollbar + ▲/▼ page buttons when directory exceeds visible rows
+    if needs_scroll && list_area_h >= sc(64, s) {
+        let sx = px + pad + row_w + scroll_gap;
+        let sb_btn_h = sc(20, s);
+        let page_step = visible_rows.saturating_sub(1).max(1) as i32;
+
+        // Top page-up button `▲`
+        let up_hov = rect_hovered(hover, sx, list_top_y, scroll_col_w, sb_btn_h);
+        blend_rounded_rect(
+            buf,
+            w,
+            h,
+            sx,
+            list_top_y,
+            scroll_col_w,
+            sb_btn_h,
+            sc(5, s),
+            if offset == 0 {
+                [241, 245, 249, 140]
+            } else if up_hov {
+                ACCENT_INDIGO_SOFT
+            } else {
+                [255, 255, 255, 220]
+            },
+        );
+        stroke_rounded_rect(
+            buf,
+            w,
+            h,
+            sx,
+            list_top_y,
+            scroll_col_w,
+            sb_btn_h,
+            sc(5, s),
+            if up_hov && offset > 0 {
+                ACCENT_INDIGO_BORDER
+            } else {
+                HAIRLINE_SUBTLE
+            },
+        );
+        draw_icon_chevron_down(
+            buf,
+            w,
+            h,
+            sx as f32 + scroll_col_w as f32 * 0.5,
+            list_top_y as f32 + sb_btn_h as f32 * 0.5,
+            s,
+            true,
+            if offset == 0 {
+                [148, 163, 184, 150]
+            } else if up_hov {
+                ACCENT_INDIGO
+            } else {
+                TEXT_SECONDARY
+            },
+        );
+        state.hits.push(HitTarget {
+            x: sx,
+            y: list_top_y,
+            w: scroll_col_w,
+            h: sb_btn_h,
+            action: OverlayClick::FileScrollPage(-page_step),
+        });
+
+        // Bottom page-down button `▼`
+        let dn_y = list_bottom_y.saturating_sub(sb_btn_h + sc(4, s));
+        let dn_hov = rect_hovered(hover, sx, dn_y, scroll_col_w, sb_btn_h);
+        blend_rounded_rect(
+            buf,
+            w,
+            h,
+            sx,
+            dn_y,
+            scroll_col_w,
+            sb_btn_h,
+            sc(5, s),
+            if offset >= max_offset {
+                [241, 245, 249, 140]
+            } else if dn_hov {
+                ACCENT_INDIGO_SOFT
+            } else {
+                [255, 255, 255, 220]
+            },
+        );
+        stroke_rounded_rect(
+            buf,
+            w,
+            h,
+            sx,
+            dn_y,
+            scroll_col_w,
+            sb_btn_h,
+            sc(5, s),
+            if dn_hov && offset < max_offset {
+                ACCENT_INDIGO_BORDER
+            } else {
+                HAIRLINE_SUBTLE
+            },
+        );
+        draw_icon_chevron_down(
+            buf,
+            w,
+            h,
+            sx as f32 + scroll_col_w as f32 * 0.5,
+            dn_y as f32 + sb_btn_h as f32 * 0.5,
+            s,
+            false,
+            if offset >= max_offset {
+                [148, 163, 184, 150]
+            } else if dn_hov {
+                ACCENT_INDIGO
+            } else {
+                TEXT_SECONDARY
+            },
+        );
+        state.hits.push(HitTarget {
+            x: sx,
+            y: dn_y,
+            w: scroll_col_w,
+            h: sb_btn_h,
+            action: OverlayClick::FileScrollPage(page_step),
+        });
+
+        // Proportional scrollbar track & thumb between ▲ and ▼
+        let track_y = list_top_y + sb_btn_h + sc(5, s);
+        let track_h = dn_y.saturating_sub(track_y + sc(5, s));
+        if track_h >= sc(18, s) {
+            let track_w = sc(6, s);
+            let track_x = sx + (scroll_col_w.saturating_sub(track_w)) / 2;
+            blend_rounded_rect(
+                buf,
+                w,
+                h,
+                track_x,
+                track_y,
+                track_w,
+                track_h,
+                track_w / 2,
+                TRACK_BG,
+            );
+            let thumb_h = ((track_h as f32) * (visible_rows as f32 / total as f32))
+                .round()
+                .clamp(sc(16, s) as f32, track_h as f32) as u32;
+            let travel = track_h.saturating_sub(thumb_h);
+            let thumb_off = if max_offset > 0 {
+                ((travel as f32) * (offset as f32 / max_offset as f32)).round() as u32
+            } else {
+                0
+            };
+            blend_rounded_rect(
+                buf,
+                w,
+                h,
+                track_x,
+                track_y + thumb_off,
+                track_w,
+                thumb_h,
+                track_w / 2,
+                [99, 102, 241, 185],
+            );
+        }
+    }
+
+    let foot_y = py + ph - sc(32, s);
+    blend_rounded_rect(buf, w, h, px + pad, foot_y - sc(4, s), inner_w, 1, 0, HAIRLINE_DIVIDER);
     let hint = state
         .file_status
         .as_deref()
-        .unwrap_or("拖拽本地文件到窗口即可极速发送至被控端 (BLAKE3 校验)");
-    let foot_col = if state.file_status.is_some() {
-        [5, 150, 105, 255]
-    } else {
-        TEXT_MUTED
+        .unwrap_or("滚轮可翻页 · 点击「下载」保存至 Downloads/AetherDesk · 支持拖拽上传");
+    let foot_col = match state.file_status.as_deref() {
+        Some(s_txt) if s_txt.starts_with("下载失败") || s_txt.starts_with("Pull failed") => {
+            [220, 38, 38, 255]
+        }
+        Some(s_txt) if s_txt.starts_with("正在下载") => ACCENT_INDIGO,
+        Some(_) => [5, 150, 105, 255],
+        None => TEXT_MUTED,
     };
+    let foot_disp = truncate_text_end(te, hint, inner_w, f_sm, TextWeight::Regular, false);
     draw_label(
         buf,
         te,
         w,
         h,
         px + pad,
-        foot_y + sc(6, s),
-        pw - pad * 2,
-        hint,
+        foot_y + sc(4, s),
+        inner_w,
+        &foot_disp,
         f_sm,
         TextWeight::Regular,
         false,
@@ -5747,6 +6232,51 @@ fn draw_icon_folder(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c:
     stroke_rounded_rect(buf, w, h, fx, fy, fw, fh, sc(2, s), c);
 }
 
+#[inline(never)]
+fn draw_icon_fullscreen(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c: [u8; 4]) {
+    let r = 4.6 * s;
+    let arm = 3.1 * s;
+    let t = (0.95 * s).max(0.88);
+    // Top-left corner bracket
+    draw_segment_aa(buf, w, h, cx - r, cy - r, cx - r + arm, cy - r, t, c);
+    draw_segment_aa(buf, w, h, cx - r, cy - r, cx - r, cy - r + arm, t, c);
+    // Top-right corner bracket
+    draw_segment_aa(buf, w, h, cx + r, cy - r, cx + r - arm, cy - r, t, c);
+    draw_segment_aa(buf, w, h, cx + r, cy - r, cx + r, cy - r + arm, t, c);
+    // Bottom-left corner bracket
+    draw_segment_aa(buf, w, h, cx - r, cy + r, cx - r + arm, cy + r, t, c);
+    draw_segment_aa(buf, w, h, cx - r, cy + r, cx - r, cy + r - arm, t, c);
+    // Bottom-right corner bracket
+    draw_segment_aa(buf, w, h, cx + r, cy + r, cx + r - arm, cy + r, t, c);
+    draw_segment_aa(buf, w, h, cx + r, cy + r, cx + r, cy + r - arm, t, c);
+}
+
+#[inline(never)]
+fn draw_icon_file(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c: [u8; 4]) {
+    let fw = sc(10, s);
+    let fh = sc(12, s);
+    let fx = (cx - fw as f32 * 0.5).round().max(0.0) as u32;
+    let fy = (cy - fh as f32 * 0.5).round().max(0.0) as u32;
+    blend_rounded_rect(buf, w, h, fx, fy, fw, fh, sc(2, s), [c[0], c[1], c[2], 32]);
+    stroke_rounded_rect(buf, w, h, fx, fy, fw, fh, sc(2, s), c);
+    let t = (0.8 * s).max(0.75);
+    let lx0 = cx - 2.6 * s;
+    let lx1 = cx + 2.6 * s;
+    draw_segment_aa(buf, w, h, lx0, cy - 1.5 * s, lx1, cy - 1.5 * s, t, c);
+    draw_segment_aa(buf, w, h, lx0, cy + 1.5 * s, lx1 - 1.2 * s, cy + 1.5 * s, t, c);
+}
+
+#[inline(never)]
+fn draw_icon_download(buf: &mut [u8], w: u32, h: u32, cx: f32, cy: f32, s: f32, c: [u8; 4]) {
+    let t = (0.9 * s).max(0.85);
+    // Vertical downward shaft + arrowhead
+    draw_segment_aa(buf, w, h, cx, cy - 3.6 * s, cx, cy + 1.8 * s, t, c);
+    draw_segment_aa(buf, w, h, cx - 2.4 * s, cy - 0.5 * s, cx, cy + 2.0 * s, t, c);
+    draw_segment_aa(buf, w, h, cx + 2.4 * s, cy - 0.5 * s, cx, cy + 2.0 * s, t, c);
+    // Bottom tray bar
+    draw_segment_aa(buf, w, h, cx - 3.4 * s, cy + 3.8 * s, cx + 3.4 * s, cy + 3.8 * s, t, c);
+}
+
 /// Crisp anti-aliased Leave / Exit Session doorway-and-arrow icon (`[→`), replacing the legacy
 /// power/shutdown circle symbol so users never mistake disconnect for remote PC shutdown.
 #[inline(never)]
@@ -6004,8 +6534,16 @@ mod tests {
             Some(OverlayClick::TogglePopover(OverlayPopover::Control))
         ));
 
+        let (fsx, fsy) =
+            find_target_center(&st, |a| matches!(a, OverlayClick::ToggleFullscreen)).unwrap();
+        assert!(matches!(st.hit_test(fsx, fsy), Some(OverlayClick::ToggleFullscreen)));
+
         let (ax, ay) = find_target_center(&st, |a| matches!(a, OverlayClick::ToggleAudio)).unwrap();
         assert!(matches!(st.hit_test(ax, ay), Some(OverlayClick::ToggleAudio)));
+        assert!(
+            cx < fsx && fsx < ax,
+            "fullscreen icon button ({fsx}) must sit strictly between Control ({cx}) and Audio ({ax})"
+        );
 
         let (fx, fy) = find_target_center(&st, |a| matches!(a, OverlayClick::ToggleFiles)).unwrap();
         assert!(matches!(st.hit_test(fx, fy), Some(OverlayClick::ToggleFiles)));
@@ -6159,10 +6697,57 @@ mod tests {
             find_target_center(&st, |a| matches!(a, OverlayClick::SetVddDpi(200))),
             find_target_center(&st, |a| matches!(a, OverlayClick::ToggleRelativeMouse)),
             find_target_center(&st, |a| matches!(a, OverlayClick::ToggleSysKeyGrab)),
+            find_target_center(&st, |a| matches!(a, OverlayClick::ToggleClipboardSync)),
             find_target_center(&st, |a| matches!(a, OverlayClick::SendCtrlAltDel)),
         ] {
             assert!(check.is_some(), "control popover missing expected segmented/toggle control");
         }
+        assert!(st.sys_key_grab, "sys_key_grab must default to ON");
+        assert!(st.clipboard_sync_enabled, "clipboard_sync_enabled must default to ON");
+    }
+
+    #[test]
+    fn file_transfer_drawer_scrolls_beyond_24_items_and_exposes_download_buttons() {
+        let mut entries = Vec::new();
+        for i in 0..60 {
+            entries.push(RemoteDirEntry {
+                name: if i < 10 {
+                    format!("folder_{i:02}")
+                } else {
+                    format!("document_{i:02}_with_long_name.pdf")
+                },
+                path: format!("/remote/dir/item_{i:02}"),
+                is_dir: i < 10,
+                size: if i < 10 { 0 } else { (i as u64 + 1) * 128 * 1024 },
+                modified_unix: 0,
+            });
+        }
+        let mut st = OverlayState {
+            show_files: true,
+            file_cwd: "/home/user/very/deep/project/folder/remote/dir".into(),
+            file_entries: entries,
+            ..Default::default()
+        };
+        rasterize_overlay_for_test(&mut st, 1280, 720);
+        assert!(st.file_drawer_rect.2 >= 400 && st.file_drawer_rect.3 >= 300);
+        assert!(st.file_visible_rows > 0 && st.file_visible_rows < 60);
+        assert!(
+            find_target_center(&st, |a| matches!(a, OverlayClick::FileOpenDir(p) if p == "/remote/dir/item_00"))
+                .is_some()
+        );
+        assert!(
+            find_target_center(&st, |a| matches!(a, OverlayClick::FileScrollPage(d) if *d > 0))
+                .is_some()
+        );
+
+        // Scrolling past item #24 exposes later files cleanly with direct FilePull download targets
+        st.file_scroll_offset = 45;
+        rasterize_overlay_for_test(&mut st, 1280, 720);
+        assert!(
+            find_target_center(&st, |a| matches!(a, OverlayClick::FilePull(p) if p == "/remote/dir/item_50"))
+                .is_some(),
+            "scrolling file drawer must expose entries well past legacy 24-item cap"
+        );
     }
 
     #[test]

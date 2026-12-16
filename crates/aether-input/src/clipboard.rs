@@ -467,69 +467,160 @@ pub(crate) fn preflight_file_selection(roots: &[PathBuf]) -> Result<(usize, u64)
 }
 
 #[cfg(not(target_os = "windows"))]
+static NEXT_NON_WIN_BRIDGE_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+#[cfg(not(target_os = "windows"))]
+static NEXT_NON_WIN_REMOTE_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+#[cfg(not(target_os = "windows"))]
+static LAST_NON_WIN_REMOTE_WRITER: std::sync::Mutex<Option<(u64, u64, ClipboardFingerprint)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(not(target_os = "windows"))]
+fn record_non_win_remote_writer(bridge_id: u64, fp: &ClipboardFingerprint) -> u64 {
+    let seq = NEXT_NON_WIN_REMOTE_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut g) = LAST_NON_WIN_REMOTE_WRITER.lock() {
+        *g = Some((bridge_id, seq, fp.clone()));
+    }
+    seq
+}
+
+#[cfg(not(target_os = "windows"))]
+fn other_non_win_remote_writer_seq(bridge_id: u64, fp: &ClipboardFingerprint) -> Option<u64> {
+    LAST_NON_WIN_REMOTE_WRITER.lock().ok().and_then(|g| {
+        g.as_ref().and_then(|(owner_id, seq, owner_fp)| {
+            if *owner_id != bridge_id && owner_fp == fp {
+                Some(*seq)
+            } else {
+                None
+            }
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn wl_copy_bytes(mime: &str, bytes: &[u8]) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new("wl-copy")
+        .arg("--type")
+        .arg(mime)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(bytes).is_err() {
+            return false;
+        }
+    }
+    // `wl-copy` forks a background daemon immediately on EOF and exits 0.
+    child.wait().is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "linux")]
+fn wl_paste_text() -> Option<String> {
+    use std::process::{Command, Stdio};
+    let out = Command::new("wl-paste")
+        .args(["--no-newline", "--type", "text/plain;charset=utf-8"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.is_empty() || out.stdout.len() > MAX_CLIPBOARD_TEXT_BYTES
+    {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok().filter(|s| !s.is_empty())
+}
+
+#[cfg(not(target_os = "windows"))]
 fn snapshot_clipboard_state_non_win(
-    cb: &mut arboard::Clipboard,
+    cb: &mut Option<arboard::Clipboard>,
+    bridge_id: u64,
     allow_files: bool,
     staging_root: &Path,
     canon_staging_root: Option<&Path>,
 ) -> Option<(ClipboardFingerprint, Option<ClipboardItem>)> {
-    if allow_files {
-        if let Ok(raw_files) = cb.get().file_list() {
-            let existing: Vec<PathBuf> = raw_files
-                .into_iter()
-                .filter(|p| {
-                    std::fs::symlink_metadata(p)
-                        .is_ok_and(|m| !m.file_type().is_symlink() && (m.is_file() || m.is_dir()))
-                })
-                .collect();
-            if !existing.is_empty() {
-                let fp = ClipboardFingerprint::Files(files_fingerprint(&existing));
-                if existing
-                    .iter()
-                    .any(|p| is_under_staging_root(p, staging_root, canon_staging_root))
-                {
-                    return Some((fp, None));
+    if let Some(cb) = cb.as_mut() {
+        if allow_files {
+            if let Ok(raw_files) = cb.get().file_list() {
+                let existing: Vec<PathBuf> = raw_files
+                    .into_iter()
+                    .filter(|p| {
+                        std::fs::symlink_metadata(p).is_ok_and(|m| {
+                            !m.file_type().is_symlink() && (m.is_file() || m.is_dir())
+                        })
+                    })
+                    .collect();
+                if !existing.is_empty() {
+                    let fp = ClipboardFingerprint::Files(files_fingerprint(&existing));
+                    let from_other_bridge =
+                        other_non_win_remote_writer_seq(bridge_id, &fp).is_some();
+                    if !from_other_bridge
+                        && existing
+                            .iter()
+                            .any(|p| is_under_staging_root(p, staging_root, canon_staging_root))
+                    {
+                        return Some((fp, None));
+                    }
+                    let item = match preflight_file_selection(&existing) {
+                        Ok((0, _)) => None,
+                        Ok(_) => Some(ClipboardItem::Files(existing)),
+                        Err(notice) => Some(ClipboardItem::OversizedNotice(notice)),
+                    };
+                    return Some((fp, item));
                 }
-                let item = match preflight_file_selection(&existing) {
-                    Ok((0, _)) => None,
-                    Ok(_) => Some(ClipboardItem::Files(existing)),
-                    Err(notice) => Some(ClipboardItem::OversizedNotice(notice)),
-                };
-                return Some((fp, item));
             }
         }
-    }
 
-    if let Ok(text) = cb.get_text() {
-        if !text.is_empty() {
-            let fp = ClipboardFingerprint::Text(*blake3::hash(text.as_bytes()).as_bytes());
-            if text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
+        if let Ok(text) = cb.get_text() {
+            if !text.is_empty() {
+                let fp = ClipboardFingerprint::Text(*blake3::hash(text.as_bytes()).as_bytes());
+                if text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
+                    return Some((fp, Some(ClipboardItem::Text(text))));
+                }
+                return Some((fp, None));
+            }
+        }
+
+        if let Ok(img) = cb.get_image() {
+            if img.width > 0 && img.height > 0 {
+                let w = img.width as u32;
+                let h = img.height as u32;
+                let fp = ClipboardFingerprint::Image(rgba_fingerprint(w, h, &img.bytes));
+                match encode_rgba_to_png(w, h, &img.bytes) {
+                    Ok(png_bytes) => {
+                        return Some((
+                            fp,
+                            Some(ClipboardItem::ImagePng {
+                                width: w,
+                                height: h,
+                                png_bytes,
+                            }),
+                        ));
+                    }
+                    Err(err) => {
+                        tracing::debug!("skipping oversized/invalid clipboard image: {err}");
+                        return Some((fp, None));
+                    }
+                }
+            }
+        }
+    } else {
+        #[cfg(target_os = "linux")]
+        if is_linux_wayland_session() {
+            if let Some(text) = wl_paste_text() {
+                let fp = ClipboardFingerprint::Text(*blake3::hash(text.as_bytes()).as_bytes());
                 return Some((fp, Some(ClipboardItem::Text(text))));
-            }
-            return Some((fp, None));
-        }
-    }
-
-    if let Ok(img) = cb.get_image() {
-        if img.width > 0 && img.height > 0 {
-            let w = img.width as u32;
-            let h = img.height as u32;
-            let fp = ClipboardFingerprint::Image(rgba_fingerprint(w, h, &img.bytes));
-            match encode_rgba_to_png(w, h, &img.bytes) {
-                Ok(png_bytes) => {
-                    return Some((
-                        fp,
-                        Some(ClipboardItem::ImagePng {
-                            width: w,
-                            height: h,
-                            png_bytes,
-                        }),
-                    ));
-                }
-                Err(err) => {
-                    tracing::debug!("skipping oversized/invalid clipboard image: {err}");
-                    return Some((fp, None));
-                }
             }
         }
     }
@@ -617,13 +708,41 @@ impl ClipboardBridge {
     }
 
     /// Starts the rich clipboard synchronization worker with optional Viewer window focus state.
-    /// When `remote_window_focused` is `Some(flag)` and `flag` is `true`, incoming remote copies
-    /// from the Host are applied unconditionally without being suppressed by local copy hooks.
     pub fn spawn_rich_with_focus(
         staging_root: PathBuf,
         allow_files: bool,
         push_initial_clipboard: bool,
         remote_window_focused: Option<Arc<AtomicBool>>,
+        on_local_change: impl FnMut(ClipboardItem) -> bool + Send + 'static,
+    ) -> anyhow::Result<Self> {
+        Self::spawn_rich_with_controls(
+            staging_root,
+            allow_files,
+            push_initial_clipboard,
+            remote_window_focused,
+            None,
+            None,
+            on_local_change,
+        )
+    }
+
+    /// Starts the rich clipboard synchronization worker with multi-session activity gating
+    /// (`session_active`) and user bidirectional enable/disable control (`sync_enabled`).
+    ///
+    /// - While `session_active` is `Some(false)` (background tab), local OS clipboard polling is
+    ///   paused without advancing `last_seq`/`last_fp` so switching to this session immediately
+    ///   syncs any clipboard content written by the local user OR another connected remote device!
+    /// - While `sync_enabled` is `Some(false)` (`"共享剪贴板"` OFF), all local reads AND remote
+    ///   clipboard writes are strictly blocked; re-enabling re-baselines without leaking items
+    ///   copied while sync was disabled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_rich_with_controls(
+        staging_root: PathBuf,
+        allow_files: bool,
+        push_initial_clipboard: bool,
+        remote_window_focused: Option<Arc<AtomicBool>>,
+        session_active: Option<Arc<AtomicBool>>,
+        sync_enabled: Option<Arc<AtomicBool>>,
         on_local_change: impl FnMut(ClipboardItem) -> bool + Send + 'static,
     ) -> anyhow::Result<Self> {
         let _ = std::fs::create_dir_all(&staging_root);
@@ -637,6 +756,7 @@ impl ClipboardBridge {
         #[cfg(target_os = "windows")]
         {
             if crate::is_running_as_system() {
+                let _ = (&session_active, &sync_enabled);
                 Self::spawn_windows_system_supervisor_worker(
                     staging_root,
                     canon_staging_root,
@@ -652,6 +772,8 @@ impl ClipboardBridge {
                     canon_staging_root,
                     allow_files,
                     push_initial_clipboard,
+                    session_active,
+                    sync_enabled,
                     cmd_rx,
                     ready_tx,
                     on_local_change,
@@ -667,6 +789,8 @@ impl ClipboardBridge {
                 canon_staging_root,
                 allow_files,
                 push_initial_clipboard,
+                session_active,
+                sync_enabled,
                 cmd_rx,
                 ready_tx,
                 on_local_change,
@@ -701,6 +825,8 @@ impl ClipboardBridge {
             canon_staging_root,
             allow_files,
             push_initial_clipboard,
+            None,
+            None,
             cmd_rx,
             ready_tx,
             on_local_change,
@@ -1059,6 +1185,8 @@ impl ClipboardBridge {
         canon_staging_root: Option<PathBuf>,
         allow_files: bool,
         push_initial_clipboard: bool,
+        session_active: Option<Arc<AtomicBool>>,
+        sync_enabled: Option<Arc<AtomicBool>>,
         cmd_rx: mpsc::Receiver<ClipboardWorkerCmd>,
         ready_tx: mpsc::Sender<anyhow::Result<()>>,
         mut on_local_change: impl FnMut(ClipboardItem) -> bool + Send + 'static,
@@ -1080,11 +1208,24 @@ impl ClipboardBridge {
                     }
                 };
 
+                let is_session_active = || {
+                    session_active
+                        .as_ref()
+                        .is_none_or(|f| f.load(Ordering::Acquire))
+                };
+                let is_sync_enabled = || {
+                    sync_enabled
+                        .as_ref()
+                        .is_none_or(|f| f.load(Ordering::Acquire))
+                };
+
                 let mut last_fp: Option<ClipboardFingerprint> = None;
                 let mut last_seq: Option<u32> = None;
                 let mut unsent_baseline = false;
                 let mut last_local_emit_at: Option<Instant> = None;
                 let mut remote_shield = RecentClipboardShield::default();
+                let mut was_sync_enabled = is_sync_enabled();
+                let mut was_session_active = is_session_active();
 
                 match engine.snapshot(
                     allow_files,
@@ -1095,7 +1236,7 @@ impl ClipboardBridge {
                     WinClipboardRead::Captured(fp, maybe_item) => {
                         last_fp = Some(fp);
                         last_seq = clipboard_sequence_number();
-                        if push_initial_clipboard {
+                        if push_initial_clipboard && was_session_active && was_sync_enabled {
                             if let Some(item) = maybe_item.and_then(filter_initial_connect_item) {
                                 last_local_emit_at = Some(Instant::now());
                                 if !on_local_change(item) {
@@ -1131,88 +1272,22 @@ impl ClipboardBridge {
                     } else {
                         POLL_INTERVAL
                     };
-                    // Apply incoming remote clipboard payloads UNCONDITIONALLY (never drop remote
-                    // copies or overwrite `last_seq` with an unread local sequence number!).
-                    // Echoes are deterministically prevented by:
+                    // Apply incoming remote clipboard payloads UNCONDITIONALLY when `sync_enabled`
+                    // is true. Echoes are deterministically prevented by:
                     //   1. `GetClipboardOwner() == self.hwnd`
-                    //   2. `AetherDeskRemoteClipboard` registered marker written FIRST
+                    //   2. Per-bridge `AetherDeskRemoteClipboard` (`bridge_id`) written FIRST
                     //   3. Short 1.5s `remote_shield` fingerprint guard for OS re-serialization.
                     let force_recheck = match cmd_rx.recv_timeout(wait_timeout) {
                         Ok(ClipboardWorkerCmd::ApplyText(remote_text, done)) => {
-                            let fp = ClipboardFingerprint::Text(
-                                *blake3::hash(remote_text.as_bytes()).as_bytes(),
-                            );
-                            match engine.set_text(&remote_text) {
-                                Ok(()) => {
-                                    tracing::info!(
-                                        "applied remote clipboard text ({} bytes)",
-                                        remote_text.len()
-                                    );
-                                    remote_shield.record(fp.clone());
-                                    last_fp = Some(fp);
-                                    unsent_baseline = false;
-                                    pending_seq_settle = None;
-                                    last_seq = clipboard_sequence_number();
-                                    let _ = engine.take_clipboard_update_event();
-                                    last_snapshot_at = Instant::now();
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        "failed to apply remote clipboard text: {err:#}"
-                                    );
-                                }
-                            }
-                            if let Some(ack) = done {
-                                let _ = ack.send(());
-                            }
-                            continue;
-                        }
-                        Ok(ClipboardWorkerCmd::ApplyImagePng(png_bytes, done)) => {
-                            match decode_png_to_rgba(&png_bytes) {
-                                Ok((w, h, rgba)) => {
-                                    let fp =
-                                        ClipboardFingerprint::Image(rgba_fingerprint(w, h, &rgba));
-                                    match engine.set_image_png_and_rgba(w, h, &rgba, &png_bytes) {
-                                        Ok(()) => {
-                                            tracing::info!(
-                                                "applied remote clipboard image ({w}x{h}, PNG+CF_DIBV5+CF_DIB)"
-                                            );
-                                            remote_shield.record(fp.clone());
-                                            last_fp = Some(fp);
-                                            unsent_baseline = false;
-                                            pending_seq_settle = None;
-                                            last_seq = clipboard_sequence_number();
-                                            let _ = engine.take_clipboard_update_event();
-                                            last_snapshot_at = Instant::now();
-                                        }
-                                        Err(err) => {
-                                            tracing::warn!(
-                                                "failed to apply remote clipboard image: {err:#}"
-                                            );
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        "failed to decode remote clipboard PNG: {err:#}"
-                                    );
-                                }
-                            }
-                            if let Some(ack) = done {
-                                let _ = ack.send(());
-                            }
-                            continue;
-                        }
-                        Ok(ClipboardWorkerCmd::ApplyFiles(paths, done)) => {
-                            let valid: Vec<PathBuf> =
-                                paths.into_iter().filter(|p| p.exists()).collect();
-                            if !valid.is_empty() {
-                                let fp = ClipboardFingerprint::Files(files_fingerprint(&valid));
-                                match engine.set_file_list(&valid) {
+                            if is_sync_enabled() {
+                                let fp = ClipboardFingerprint::Text(
+                                    *blake3::hash(remote_text.as_bytes()).as_bytes(),
+                                );
+                                match engine.set_text(&remote_text) {
                                     Ok(()) => {
                                         tracing::info!(
-                                            "applied remote clipboard CF_HDROP ({} item(s))",
-                                            valid.len()
+                                            "applied remote clipboard text ({} bytes)",
+                                            remote_text.len()
                                         );
                                         remote_shield.record(fp.clone());
                                         last_fp = Some(fp);
@@ -1224,8 +1299,81 @@ impl ClipboardBridge {
                                     }
                                     Err(err) => {
                                         tracing::warn!(
-                                            "failed to apply remote clipboard CF_HDROP: {err:#}"
+                                            "failed to apply remote clipboard text: {err:#}"
                                         );
+                                    }
+                                }
+                            }
+                            if let Some(ack) = done {
+                                let _ = ack.send(());
+                            }
+                            continue;
+                        }
+                        Ok(ClipboardWorkerCmd::ApplyImagePng(png_bytes, done)) => {
+                            if is_sync_enabled() {
+                                match decode_png_to_rgba(&png_bytes) {
+                                    Ok((w, h, rgba)) => {
+                                        let fp = ClipboardFingerprint::Image(rgba_fingerprint(
+                                            w, h, &rgba,
+                                        ));
+                                        match engine.set_image_png_and_rgba(w, h, &rgba, &png_bytes)
+                                        {
+                                            Ok(()) => {
+                                                tracing::info!(
+                                                    "applied remote clipboard image ({w}x{h}, PNG+CF_DIBV5+CF_DIB)"
+                                                );
+                                                remote_shield.record(fp.clone());
+                                                last_fp = Some(fp);
+                                                unsent_baseline = false;
+                                                pending_seq_settle = None;
+                                                last_seq = clipboard_sequence_number();
+                                                let _ = engine.take_clipboard_update_event();
+                                                last_snapshot_at = Instant::now();
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    "failed to apply remote clipboard image: {err:#}"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            "failed to decode remote clipboard PNG: {err:#}"
+                                        );
+                                    }
+                                }
+                            }
+                            if let Some(ack) = done {
+                                let _ = ack.send(());
+                            }
+                            continue;
+                        }
+                        Ok(ClipboardWorkerCmd::ApplyFiles(paths, done)) => {
+                            if is_sync_enabled() {
+                                let valid: Vec<PathBuf> =
+                                    paths.into_iter().filter(|p| p.exists()).collect();
+                                if !valid.is_empty() {
+                                    let fp = ClipboardFingerprint::Files(files_fingerprint(&valid));
+                                    match engine.set_file_list(&valid) {
+                                        Ok(()) => {
+                                            tracing::info!(
+                                                "applied remote clipboard CF_HDROP ({} item(s))",
+                                                valid.len()
+                                            );
+                                            remote_shield.record(fp.clone());
+                                            last_fp = Some(fp);
+                                            unsent_baseline = false;
+                                            pending_seq_settle = None;
+                                            last_seq = clipboard_sequence_number();
+                                            let _ = engine.take_clipboard_update_event();
+                                            last_snapshot_at = Instant::now();
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                "failed to apply remote clipboard CF_HDROP: {err:#}"
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1238,6 +1386,46 @@ impl ClipboardBridge {
                         Err(mpsc::RecvTimeoutError::Timeout) => false,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
+
+                    let now_sync = is_sync_enabled();
+                    if !now_sync {
+                        was_sync_enabled = false;
+                        pending_seq_settle = None;
+                        let _ = engine.take_clipboard_update_event();
+                        continue;
+                    }
+                    if !was_sync_enabled {
+                        // Sync was just re-enabled after being OFF: silently re-baseline the
+                        // current OS clipboard so content copied while disabled is never leaked.
+                        was_sync_enabled = true;
+                        pending_seq_settle = None;
+                        let _ = engine.take_clipboard_update_event();
+                        last_seq = clipboard_sequence_number();
+                        if let WinClipboardRead::Captured(fp, _) = engine.snapshot(
+                            allow_files,
+                            &staging_root,
+                            canon_staging_root.as_deref(),
+                            true,
+                        ) {
+                            last_fp = Some(fp);
+                            unsent_baseline = true;
+                        }
+                        last_snapshot_at = Instant::now();
+                        continue;
+                    }
+
+                    let now_active = is_session_active();
+                    if !now_active {
+                        // Background session in multi-device viewer: pause polling without
+                        // advancing `last_seq`/`last_fp` so activating this tab immediately
+                        // picks up items copied locally OR on another connected device!
+                        was_session_active = false;
+                        pending_seq_settle = None;
+                        continue;
+                    }
+                    let became_active = !was_session_active;
+                    was_session_active = true;
+                    let force_recheck = force_recheck || became_active;
 
                     let desktop_rebound = engine.ensure_on_active_input_desktop();
                     let wm_updated = engine.take_clipboard_update_event();
@@ -1333,11 +1521,14 @@ impl ClipboardBridge {
     }
 
     #[cfg(not(target_os = "windows"))]
+    #[allow(clippy::too_many_arguments)]
     fn spawn_non_windows_worker(
         staging_root: PathBuf,
         canon_staging_root: Option<PathBuf>,
         allow_files: bool,
         push_initial_clipboard: bool,
+        session_active: Option<Arc<AtomicBool>>,
+        sync_enabled: Option<Arc<AtomicBool>>,
         cmd_rx: mpsc::Receiver<ClipboardWorkerCmd>,
         ready_tx: mpsc::Sender<anyhow::Result<()>>,
         mut on_local_change: impl FnMut(ClipboardItem) -> bool + Send + 'static,
@@ -1347,32 +1538,66 @@ impl ClipboardBridge {
         thread::Builder::new()
             .name("aether-clipboard".into())
             .spawn(move || {
+                let bridge_id = NEXT_NON_WIN_BRIDGE_ID.fetch_add(1, Ordering::Relaxed);
                 let mut clipboard = match arboard::Clipboard::new() {
                     Ok(cb) => {
                         let _ = ready_tx.send(Ok(()));
-                        cb
+                        Some(cb)
                     }
                     Err(err) => {
-                        let _ =
-                            ready_tx.send(Err(anyhow::anyhow!("clipboard unavailable: {err}")));
-                        return;
+                        #[cfg(target_os = "linux")]
+                        let wayland_fb = is_linux_wayland_session();
+                        #[cfg(not(target_os = "linux"))]
+                        let wayland_fb = false;
+                        if wayland_fb {
+                            tracing::warn!(
+                                "arboard clipboard init failed on Wayland ({err}); falling back to wl-copy/wl-paste"
+                            );
+                            let _ = ready_tx.send(Ok(()));
+                            None
+                        } else {
+                            let _ = ready_tx
+                                .send(Err(anyhow::anyhow!("clipboard unavailable: {err}")));
+                            return;
+                        }
                     }
                 };
 
+                let is_session_active = || {
+                    session_active
+                        .as_ref()
+                        .is_none_or(|f| f.load(Ordering::Acquire))
+                };
+                let is_sync_enabled = || {
+                    sync_enabled
+                        .as_ref()
+                        .is_none_or(|f| f.load(Ordering::Acquire))
+                };
+
+                let mut was_sync_enabled = is_sync_enabled();
+                let mut was_session_active = is_session_active();
+                let mut last_seen_other_seq: u64 = 0;
+
                 let initial = snapshot_clipboard_state_non_win(
                     &mut clipboard,
+                    bridge_id,
                     allow_files,
                     &staging_root,
                     canon_staging_root.as_deref(),
                 );
                 let mut last_fp: Option<ClipboardFingerprint> =
                     initial.as_ref().map(|(fp, _)| fp.clone());
-                let mut unsent_baseline = !push_initial_clipboard && last_fp.is_some();
+                let mut unsent_baseline =
+                    !(push_initial_clipboard && was_session_active && was_sync_enabled)
+                        && last_fp.is_some();
                 let mut last_local_emit_at: Option<Instant> = None;
                 let mut remote_shield = RecentClipboardShield::default();
-                if push_initial_clipboard {
-                    if let Some((_, Some(item))) = initial {
+                if push_initial_clipboard && was_session_active && was_sync_enabled {
+                    if let Some((fp, Some(item))) = initial {
                         if let Some(filtered) = filter_initial_connect_item(item) {
+                            if let Some(seq) = other_non_win_remote_writer_seq(bridge_id, &fp) {
+                                last_seen_other_seq = seq;
+                            }
                             last_local_emit_at = Some(Instant::now());
                             if !on_local_change(filtered) {
                                 return;
@@ -1387,27 +1612,27 @@ impl ClipboardBridge {
                     let recv_res = cmd_rx.recv_timeout(POLL_INTERVAL);
                     match recv_res {
                         Ok(ClipboardWorkerCmd::ApplyText(remote_text, done)) => {
-                            let fp = ClipboardFingerprint::Text(
-                                *blake3::hash(remote_text.as_bytes()).as_bytes(),
-                            );
-                            if clipboard.set_text(remote_text).is_ok() {
-                                remote_shield.record(fp.clone());
-                                last_fp = Some(fp);
-                                unsent_baseline = false;
-                            }
-                            if let Some(ack) = done {
-                                let _ = ack.send(());
-                            }
-                        }
-                        Ok(ClipboardWorkerCmd::ApplyImagePng(png_bytes, done)) => {
-                            if let Ok((w, h, rgba)) = decode_png_to_rgba(&png_bytes) {
-                                let fp = ClipboardFingerprint::Image(rgba_fingerprint(w, h, &rgba));
-                                let img = arboard::ImageData {
-                                    width: w as usize,
-                                    height: h as usize,
-                                    bytes: Cow::Owned(rgba),
+                            if is_sync_enabled() {
+                                let fp = ClipboardFingerprint::Text(
+                                    *blake3::hash(remote_text.as_bytes()).as_bytes(),
+                                );
+                                let applied = if let Some(ref mut cb) = clipboard {
+                                    cb.set_text(remote_text).is_ok()
+                                } else {
+                                    #[cfg(target_os = "linux")]
+                                    {
+                                        wl_copy_bytes(
+                                            "text/plain;charset=utf-8",
+                                            remote_text.as_bytes(),
+                                        )
+                                    }
+                                    #[cfg(not(target_os = "linux"))]
+                                    {
+                                        false
+                                    }
                                 };
-                                if clipboard.set_image(img).is_ok() {
+                                if applied {
+                                    let _ = record_non_win_remote_writer(bridge_id, &fp);
                                     remote_shield.record(fp.clone());
                                     last_fp = Some(fp);
                                     unsent_baseline = false;
@@ -1417,15 +1642,56 @@ impl ClipboardBridge {
                                 let _ = ack.send(());
                             }
                         }
+                        Ok(ClipboardWorkerCmd::ApplyImagePng(png_bytes, done)) => {
+                            if is_sync_enabled() {
+                                if let Ok((w, h, rgba)) = decode_png_to_rgba(&png_bytes) {
+                                    let fp =
+                                        ClipboardFingerprint::Image(rgba_fingerprint(w, h, &rgba));
+                                    let applied = if let Some(ref mut cb) = clipboard {
+                                        let img = arboard::ImageData {
+                                            width: w as usize,
+                                            height: h as usize,
+                                            bytes: Cow::Owned(rgba),
+                                        };
+                                        cb.set_image(img).is_ok()
+                                    } else {
+                                        #[cfg(target_os = "linux")]
+                                        {
+                                            wl_copy_bytes("image/png", &png_bytes)
+                                        }
+                                        #[cfg(not(target_os = "linux"))]
+                                        {
+                                            false
+                                        }
+                                    };
+                                    if applied {
+                                        let _ = record_non_win_remote_writer(bridge_id, &fp);
+                                        remote_shield.record(fp.clone());
+                                        last_fp = Some(fp);
+                                        unsent_baseline = false;
+                                    }
+                                }
+                            }
+                            if let Some(ack) = done {
+                                let _ = ack.send(());
+                            }
+                        }
                         Ok(ClipboardWorkerCmd::ApplyFiles(paths, done)) => {
-                            let valid: Vec<PathBuf> =
-                                paths.into_iter().filter(|p| p.exists()).collect();
-                            if !valid.is_empty() {
-                                let fp = ClipboardFingerprint::Files(files_fingerprint(&valid));
-                                if clipboard.set().file_list(&valid).is_ok() {
-                                    remote_shield.record(fp.clone());
-                                    last_fp = Some(fp);
-                                    unsent_baseline = false;
+                            if is_sync_enabled() {
+                                let valid: Vec<PathBuf> =
+                                    paths.into_iter().filter(|p| p.exists()).collect();
+                                if !valid.is_empty() {
+                                    let fp =
+                                        ClipboardFingerprint::Files(files_fingerprint(&valid));
+                                    let applied = clipboard
+                                        .as_mut()
+                                        .is_some_and(|cb| cb.set().file_list(&valid).is_ok());
+                                    if applied {
+                                        let _ = record_non_win_remote_writer(bridge_id, &fp);
+                                        remote_shield.record(fp.clone());
+                                        last_fp = Some(fp);
+                                        unsent_baseline = false;
+                                    }
                                 }
                             }
                             if let Some(ack) = done {
@@ -1434,9 +1700,37 @@ impl ClipboardBridge {
                         }
                         recheck @ (Ok(ClipboardWorkerCmd::RecheckNow)
                         | Err(mpsc::RecvTimeoutError::Timeout)) => {
-                            let explicit_recheck = matches!(recheck, Ok(ClipboardWorkerCmd::RecheckNow));
+                            let now_sync = is_sync_enabled();
+                            if !now_sync {
+                                was_sync_enabled = false;
+                                continue;
+                            }
+                            if !was_sync_enabled {
+                                was_sync_enabled = true;
+                                if let Some((fp, _)) = snapshot_clipboard_state_non_win(
+                                    &mut clipboard,
+                                    bridge_id,
+                                    allow_files,
+                                    &staging_root,
+                                    canon_staging_root.as_deref(),
+                                ) {
+                                    last_fp = Some(fp);
+                                    unsent_baseline = true;
+                                }
+                                continue;
+                            }
+                            let now_active = is_session_active();
+                            if !now_active {
+                                was_session_active = false;
+                                continue;
+                            }
+                            let became_active = !was_session_active;
+                            was_session_active = true;
+                            let explicit_recheck = became_active
+                                || matches!(recheck, Ok(ClipboardWorkerCmd::RecheckNow));
                             let Some((fp, maybe_item)) = snapshot_clipboard_state_non_win(
                                 &mut clipboard,
+                                bridge_id,
                                 allow_files,
                                 &staging_root,
                                 canon_staging_root.as_deref(),
@@ -1445,20 +1739,28 @@ impl ClipboardBridge {
                                 unsent_baseline = false;
                                 continue;
                             };
-                            if remote_shield.contains(&fp) {
+                            let other_writer_seq = other_non_win_remote_writer_seq(bridge_id, &fp);
+                            let from_new_other_bridge =
+                                other_writer_seq.is_some_and(|s| s != last_seen_other_seq);
+                            if !from_new_other_bridge && remote_shield.contains(&fp) {
                                 last_fp = Some(fp);
                                 unsent_baseline = false;
                                 continue;
                             }
-                            if last_fp.as_ref() == Some(&fp)
-                                && !should_allow_same_fp_recopy(
-                                    explicit_recheck,
-                                    unsent_baseline,
-                                    last_local_emit_at,
-                                    Instant::now(),
-                                )
-                            {
-                                continue;
+                            if !from_new_other_bridge && last_fp.as_ref() == Some(&fp) {
+                                let allow_same_fp = matches!(maybe_item, Some(ClipboardItem::Text(_)))
+                                    && should_allow_same_fp_recopy(
+                                        explicit_recheck,
+                                        unsent_baseline,
+                                        last_local_emit_at,
+                                        Instant::now(),
+                                    );
+                                if !allow_same_fp {
+                                    continue;
+                                }
+                            }
+                            if let Some(seq) = other_writer_seq {
+                                last_seen_other_seq = seq;
                             }
                             remote_shield.clear();
                             unsent_baseline = false;

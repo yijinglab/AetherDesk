@@ -1353,6 +1353,7 @@ pub enum ViewportAction {
     },
     SetVddDpi(u16),
     ToggleAudioMute,
+    ToggleClipboardSync,
     SendCtrlAltDel,
     SendCombo(&'static str),
     ListRemoteDir(Option<String>),
@@ -1439,6 +1440,7 @@ pub enum ViewportEvent {
         yuv444_supported: bool,
         fps_cap: u8,
         audio_muted: bool,
+        clipboard_sync_enabled: bool,
     },
     /// Delivers a remote directory listing for the lightweight in-viewport file browser.
     RemoteDirListing {
@@ -1835,7 +1837,7 @@ impl GpuVideoState {
         overlay_state.is_maximized = window.is_maximized();
         #[cfg(target_os = "windows")]
         {
-            overlay_state.sys_key_grab = win_ll_hook::is_grabbing();
+            overlay_state.sys_key_grab = win_ll_hook::is_capture_enabled();
         }
 
         Ok(Self {
@@ -3723,7 +3725,19 @@ impl ViewportApp {
             }
             C::ToggleSysKeyGrab => {
                 #[cfg(target_os = "windows")]
-                let enabled = win_ll_hook::toggle_capture();
+                let enabled = {
+                    let next = win_ll_hook::toggle_capture();
+                    if next {
+                        if let Some(gpu) = &self.gpu {
+                            win_ll_hook::start_for_window(
+                                &gpu.window,
+                                &self.input_tx,
+                                self.proxy.as_ref(),
+                            );
+                        }
+                    }
+                    next
+                };
                 #[cfg(not(target_os = "windows"))]
                 let enabled = self
                     .gpu
@@ -3734,6 +3748,17 @@ impl ViewportApp {
                     gpu.overlay_state.sys_key_grab = enabled;
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
+                }
+            }
+            C::ToggleClipboardSync => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.clipboard_sync_enabled =
+                        !gpu.overlay_state.clipboard_sync_enabled;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::ToggleClipboardSync);
                 }
             }
             C::ToggleFiles => {
@@ -3821,6 +3846,24 @@ impl ViewportApp {
                     let _ = tx.send(ViewportAction::PullRemoteFile(path));
                 }
             }
+            C::FileScrollPage(delta) => {
+                if let Some(gpu) = &mut self.gpu {
+                    let total = gpu.overlay_state.file_entries.len();
+                    let vis = gpu.overlay_state.file_visible_rows.max(1);
+                    let max_off = total.saturating_sub(vis);
+                    let cur = gpu.overlay_state.file_scroll_offset;
+                    let next = if delta < 0 {
+                        cur.saturating_sub(delta.unsigned_abs() as usize)
+                    } else {
+                        cur.saturating_add(delta as usize).min(max_off)
+                    };
+                    if next != cur {
+                        gpu.overlay_state.file_scroll_offset = next;
+                        gpu.overlay_state.dirty = true;
+                        gpu.render_current();
+                    }
+                }
+            }
         }
     }
 
@@ -3843,20 +3886,29 @@ impl ViewportApp {
             let mut dropped_on_drawer = false;
             if gpu.overlay_state.show_files {
                 if let Some(p) = pos {
-                    let s = gpu.ui_scale();
-                    let w = gpu.surface_config.width;
-                    let top_y = if gpu.is_fullscreen_now() {
-                        (10.0 * s).round() as u32
-                            + (32.0 * s).round() as u32
-                            + (4.0 * s).round() as u32
+                    let (dx, dy, dw, dh) = gpu.overlay_state.file_drawer_rect;
+                    let in_drawer = if dw > 0 && dh > 0 {
+                        p.x >= f64::from(dx)
+                            && p.x < f64::from(dx + dw)
+                            && p.y >= f64::from(dy)
+                            && p.y < f64::from(dy + dh)
                     } else {
-                        gpu.top_bar_px()
+                        let s = gpu.ui_scale();
+                        let w = gpu.surface_config.width;
+                        let top_y = if gpu.is_fullscreen_now() {
+                            (10.0 * s).round() as u32
+                                + (32.0 * s).round() as u32
+                                + (4.0 * s).round() as u32
+                        } else {
+                            gpu.top_bar_px()
+                        };
+                        let pw = ((460.0 * s).round() as u32)
+                            .min(w.saturating_sub((20.0 * s).round() as u32));
+                        let py = top_y + (6.0 * s).round() as u32;
+                        let px = w.saturating_sub(pw + (8.0 * s).round() as u32);
+                        p.x >= f64::from(px) && p.y >= f64::from(py)
                     };
-                    let pw = ((372.0 * s).round() as u32)
-                        .min(w.saturating_sub((20.0 * s).round() as u32));
-                    let py = top_y + (6.0 * s).round() as u32;
-                    let px = w.saturating_sub(pw + (8.0 * s).round() as u32);
-                    if p.x >= f64::from(px) && p.y >= f64::from(py) {
+                    if in_drawer {
                         dropped_on_drawer = true;
                         let cwd = gpu.overlay_state.file_cwd.trim();
                         if !cwd.is_empty() && cwd != "This PC" {
@@ -4151,17 +4203,20 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     self.scale_mode,
                     peer_label,
                 ) {
-                    Ok(state) => {
+                    Ok(mut state) => {
                         let size = state.live_client_size();
                         // Install `WH_KEYBOARD_LL` on the `winit` UI thread AFTER `GpuVideoState::new`
                         // (DX12 adapter + shader compile takes ~500 ms) so Windows never sees a stalled
                         // message loop during startup.
                         #[cfg(target_os = "windows")]
-                        win_ll_hook::start_for_window(
-                            &state.window,
-                            &self.input_tx,
-                            self.proxy.as_ref(),
-                        );
+                        {
+                            win_ll_hook::start_for_window(
+                                &state.window,
+                                &self.input_tx,
+                                self.proxy.as_ref(),
+                            );
+                            state.overlay_state.sys_key_grab = win_ll_hook::is_capture_enabled();
+                        }
                         self.gpu = Some(state);
                         if let Some(pending) = self.pending_toolbar_event.take() {
                             self.user_event(event_loop, pending);
@@ -4382,6 +4437,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 yuv444_supported,
                 fps_cap,
                 audio_muted,
+                clipboard_sync_enabled,
             } => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.overlay_state.resolution = resolution;
@@ -4406,6 +4462,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     gpu.overlay_state.yuv444_supported = yuv444_supported;
                     gpu.overlay_state.fps_cap = fps_cap;
                     gpu.overlay_state.audio_muted = audio_muted;
+                    gpu.overlay_state.clipboard_sync_enabled = clipboard_sync_enabled;
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
                 } else {
@@ -4425,6 +4482,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         yuv444_supported,
                         fps_cap,
                         audio_muted,
+                        clipboard_sync_enabled,
                     });
                 }
             }
@@ -4439,6 +4497,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     gpu.overlay_state.file_cwd = resolved_path;
                     gpu.overlay_state.file_parent = parent_path;
                     gpu.overlay_state.file_entries = if ok { entries } else { Vec::new() };
+                    gpu.overlay_state.file_scroll_offset = 0;
                     gpu.overlay_state.file_error = error;
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
@@ -4550,6 +4609,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     gpu.overlay_state.file_cwd.clear();
                     gpu.overlay_state.file_parent = None;
                     gpu.overlay_state.file_entries.clear();
+                    gpu.overlay_state.file_scroll_offset = 0;
                     gpu.overlay_state.file_error = None;
                     gpu.overlay_state.known_vdd_monitor = None;
                     gpu.overlay_state.hud_pill_text = "连接中".into();
@@ -4575,6 +4635,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             yuv444_supported,
                             fps_cap,
                             audio_muted,
+                            clipboard_sync_enabled,
                         } = *tb
                         {
                             self.scale_mode = scale_mode;
@@ -4599,6 +4660,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             gpu.overlay_state.yuv444_supported = yuv444_supported;
                             gpu.overlay_state.fps_cap = fps_cap;
                             gpu.overlay_state.audio_muted = audio_muted;
+                            gpu.overlay_state.clipboard_sync_enabled = clipboard_sync_enabled;
                         }
                     }
 
@@ -4737,12 +4799,17 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         .is_some_and(|g| g.overlay_state.confirm_disconnect_open);
                     self.prefer_native_system_cursor =
                         win32_viewport::viewer_uses_custom_cursor_style();
-                    if let Some(gpu) = &self.gpu {
+                    if let Some(gpu) = &mut self.gpu {
                         win_ll_hook::start_for_window(
                             &gpu.window,
                             &self.input_tx,
                             self.proxy.as_ref(),
                         );
+                        let cap_on = win_ll_hook::is_capture_enabled();
+                        if gpu.overlay_state.sys_key_grab != cap_on {
+                            gpu.overlay_state.sys_key_grab = cap_on;
+                            gpu.overlay_state.dirty = true;
+                        }
                     }
                     win_ll_hook::on_focus_changed_with_modal(true, modal_open);
                 }
@@ -5149,6 +5216,43 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     .is_some_and(|g| g.overlay_state.confirm_disconnect_open)
                 {
                     return;
+                }
+                if !self.relative_mouse {
+                    if let (Some(pos), Some(gpu)) = (self.last_cursor_pos, &mut self.gpu) {
+                        if gpu.overlay_state.show_files {
+                            let (dx, dy, dw, dh) = gpu.overlay_state.file_drawer_rect;
+                            if dw > 0
+                                && dh > 0
+                                && pos.x >= f64::from(dx)
+                                && pos.x < f64::from(dx + dw)
+                                && pos.y >= f64::from(dy)
+                                && pos.y < f64::from(dy + dh)
+                            {
+                                let scroll_lines: f64 = match delta {
+                                    MouseScrollDelta::LineDelta(_, ly) => f64::from(ly) * 3.0,
+                                    MouseScrollDelta::PixelDelta(px) => px.y / 18.0,
+                                };
+                                let step = scroll_lines.round() as i32;
+                                if step != 0 {
+                                    let total = gpu.overlay_state.file_entries.len();
+                                    let vis = gpu.overlay_state.file_visible_rows.max(1);
+                                    let max_off = total.saturating_sub(vis);
+                                    let cur = gpu.overlay_state.file_scroll_offset;
+                                    let next = if step > 0 {
+                                        cur.saturating_sub(step as usize)
+                                    } else {
+                                        cur.saturating_add(step.unsigned_abs() as usize).min(max_off)
+                                    };
+                                    if next != cur {
+                                        gpu.overlay_state.file_scroll_offset = next;
+                                        gpu.overlay_state.dirty = true;
+                                        gpu.render_current();
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    }
                 }
                 if !self.relative_mouse
                     && self.last_cursor_pos.is_some_and(|pos| {
@@ -6435,6 +6539,23 @@ mod win_ll_hook {
     static RCTRL_HELD: AtomicBool = AtomicBool::new(false);
     static LSHIFT_HELD: AtomicBool = AtomicBool::new(false);
     static RSHIFT_HELD: AtomicBool = AtomicBool::new(false);
+    /// Physical modifier state on the user's keyboard (kept intact across local hotkeys such as
+    /// holding `Ctrl+Alt` while tapping `]` repeatedly to cycle devices, even after remote Host
+    /// modifiers have been cleanly released via `release_all_hook_keys()`).
+    static PHYS_LALT_HELD: AtomicBool = AtomicBool::new(false);
+    static PHYS_RALT_HELD: AtomicBool = AtomicBool::new(false);
+    static PHYS_LCTRL_HELD: AtomicBool = AtomicBool::new(false);
+    static PHYS_RCTRL_HELD: AtomicBool = AtomicBool::new(false);
+    static PHYS_LSHIFT_HELD: AtomicBool = AtomicBool::new(false);
+    static PHYS_RSHIFT_HELD: AtomicBool = AtomicBool::new(false);
+    /// Tracks non-modifier VKs consumed by local `Ctrl+Alt+*` hotkeys so their matching `KeyUp`
+    /// is cleanly swallowed without leaking to either the remote Host or local Windows.
+    static SWALLOWED_LOCAL_VKS: [AtomicU64; 4] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
     static WINIT_LEAK_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
     static LAST_REHOOK_MS: AtomicU64 = AtomicU64::new(0);
     static REPIN_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -6797,18 +6918,78 @@ mod win_ll_hook {
     }
 
     #[inline]
+    fn mark_swallowed_local_vk(vk: u32) -> bool {
+        if vk >= 256 {
+            return false;
+        }
+        let word = (vk >> 6) as usize;
+        let bit = 1u64 << (vk & 63);
+        (SWALLOWED_LOCAL_VKS[word].fetch_or(bit, Ordering::AcqRel) & bit) != 0
+    }
+
+    #[inline]
+    fn clear_swallowed_local_vk(vk: u32) -> bool {
+        if vk >= 256 {
+            return false;
+        }
+        let word = (vk >> 6) as usize;
+        let bit = 1u64 << (vk & 63);
+        (SWALLOWED_LOCAL_VKS[word].fetch_and(!bit, Ordering::AcqRel) & bit) != 0
+    }
+
+    fn clear_all_phys_modifiers() {
+        PHYS_LALT_HELD.store(false, Ordering::Relaxed);
+        PHYS_RALT_HELD.store(false, Ordering::Relaxed);
+        PHYS_LCTRL_HELD.store(false, Ordering::Relaxed);
+        PHYS_RCTRL_HELD.store(false, Ordering::Relaxed);
+        PHYS_LSHIFT_HELD.store(false, Ordering::Relaxed);
+        PHYS_RSHIFT_HELD.store(false, Ordering::Relaxed);
+        for slot in &SWALLOWED_LOCAL_VKS {
+            slot.store(0, Ordering::Release);
+        }
+    }
+
+    fn phys_modifier_flag_for_vk(vk: u32) -> Option<&'static AtomicBool> {
+        match vk {
+            VK_LMENU | VK_MENU => Some(&PHYS_LALT_HELD),
+            VK_RMENU => Some(&PHYS_RALT_HELD),
+            VK_LCONTROL_U32 | VK_CONTROL_U32 => Some(&PHYS_LCTRL_HELD),
+            VK_RCONTROL_U32 => Some(&PHYS_RCTRL_HELD),
+            VK_LSHIFT_U32 | VK_SHIFT_U32 => Some(&PHYS_LSHIFT_HELD),
+            VK_RSHIFT_U32 => Some(&PHYS_RSHIFT_HELD),
+            _ => None,
+        }
+    }
+
+    #[inline]
     unsafe fn is_ctrl_down() -> bool {
         LCTRL_HELD.load(Ordering::Relaxed)
             || RCTRL_HELD.load(Ordering::Relaxed)
+            || PHYS_LCTRL_HELD.load(Ordering::Relaxed)
+            || PHYS_RCTRL_HELD.load(Ordering::Relaxed)
             || ((GetAsyncKeyState(VK_CONTROL) as u16) & 0x8000) != 0
             || ((GetAsyncKeyState(VK_LCONTROL) as u16) & 0x8000) != 0
             || ((GetAsyncKeyState(VK_RCONTROL) as u16) & 0x8000) != 0
     }
 
     #[inline]
+    unsafe fn is_alt_down(kb_flags: u32) -> bool {
+        LALT_HELD.load(Ordering::Relaxed)
+            || RALT_HELD.load(Ordering::Relaxed)
+            || PHYS_LALT_HELD.load(Ordering::Relaxed)
+            || PHYS_RALT_HELD.load(Ordering::Relaxed)
+            || (kb_flags & LLKHF_ALTDOWN) != 0
+            || ((GetAsyncKeyState(VK_MENU as i32) as u16) & 0x8000) != 0
+            || ((GetAsyncKeyState(VK_LMENU as i32) as u16) & 0x8000) != 0
+            || ((GetAsyncKeyState(VK_RMENU as i32) as u16) & 0x8000) != 0
+    }
+
+    #[inline]
     unsafe fn is_shift_down() -> bool {
         LSHIFT_HELD.load(Ordering::Relaxed)
             || RSHIFT_HELD.load(Ordering::Relaxed)
+            || PHYS_LSHIFT_HELD.load(Ordering::Relaxed)
+            || PHYS_RSHIFT_HELD.load(Ordering::Relaxed)
             || ((GetAsyncKeyState(VK_SHIFT) as u16) & 0x8000) != 0
             || ((GetAsyncKeyState(VK_LSHIFT) as u16) & 0x8000) != 0
             || ((GetAsyncKeyState(VK_RSHIFT) as u16) & 0x8000) != 0
@@ -6892,6 +7073,7 @@ mod win_ll_hook {
 
         // Viewer lost focus while keys were still held: release cleanly on Host and pass locally.
         if !fg {
+            clear_all_phys_modifiers();
             if released && was_latched {
                 clear_scancode_held(scan_code, extended);
                 if let Some(f) = mod_flag {
@@ -6920,14 +7102,13 @@ mod win_ll_hook {
         }
 
         let win_held = LWIN_HELD.load(Ordering::Relaxed) || RWIN_HELD.load(Ordering::Relaxed);
-        let alt_held = LALT_HELD.load(Ordering::Relaxed)
-            || RALT_HELD.load(Ordering::Relaxed)
-            || (kb.flags & LLKHF_ALTDOWN) != 0;
+        let alt_held = is_alt_down(kb.flags);
         let ctrl_down = is_ctrl_down();
         let shift_down = is_shift_down();
 
-        // Explicit local Viewer toolbar hotkeys (`Ctrl+Alt+S/H/R/M/V/A/F/1..9` & `Shift+Z/Q`):
-        // release held remote modifiers and execute directly on the UI thread via `ViewportProxy`.
+        // Explicit local Viewer toolbar hotkeys (`Ctrl+Alt+S/H/R/M/V/A/F/]/1..9` & `Shift+Z/Q`):
+        // release held remote modifiers while keeping `PHYS_*_HELD` intact so the user can hold
+        // `Ctrl+Alt` and tap `]` repeatedly to cycle connected devices without lifting all 3 keys!
         // `Alt+Tab`, `Alt+Shift+Tab`, `Ctrl+Alt+Tab`, `Alt+Esc`, `Alt+Space`, `Alt+F4`, `Win`,
         // `Win+*`, and `Ctrl+Esc` are NEVER matched here — they go 100% exclusively to Host!
         if pressed
@@ -6937,25 +7118,31 @@ mod win_ll_hook {
             && mod_flag.is_none()
             && super::is_local_viewer_ctrl_alt_hotkey(vk, shift_down)
         {
-            release_all_hook_keys();
-            send_local_hotkey_event(vk, shift_down);
+            if !mark_swallowed_local_vk(vk) {
+                release_all_hook_keys();
+                send_local_hotkey_event(vk, shift_down);
+            }
             LL_SWALLOW_COUNT.fetch_add(1, Ordering::Relaxed);
             record_ll_diag(vk, w_param, kb.flags, fg, 8);
             return 1;
         }
 
         let is_win = matches!(vk, VK_LWIN | VK_RWIN);
+        let phys_mod_flag = phys_modifier_flag_for_vk(vk);
 
         if pressed {
             let _ = clear_pre_grab_vk(vk);
+            let _ = clear_swallowed_local_vk(vk);
             if let Some(f) = mod_flag {
-                mark_scancode_held(scan_code, extended);
-                // Swallow OS key-repeat for held modifier keys without spamming duplicate downs.
-                if f.swap(true, Ordering::Relaxed) {
+                // Swallow OS key-repeat of modifiers still physically held across a local hotkey
+                // (e.g. holding `Ctrl+Alt` while tapping `]`) so they never re-press on the new Host!
+                let already_phys = phys_mod_flag.is_some_and(|pf| pf.swap(true, Ordering::Relaxed));
+                if already_phys || f.swap(true, Ordering::Relaxed) {
                     LL_SWALLOW_COUNT.fetch_add(1, Ordering::Relaxed);
                     record_ll_diag(vk, w_param, kb.flags, fg, 9);
                     return 1;
                 }
+                mark_scancode_held(scan_code, extended);
             } else {
                 mark_scancode_held(scan_code, extended);
             }
@@ -6966,12 +7153,26 @@ mod win_ll_hook {
         }
 
         // Released while Viewer is focused:
+        let was_phys_mod = phys_mod_flag.is_some_and(|pf| pf.swap(false, Ordering::Relaxed));
+        if clear_swallowed_local_vk(vk) {
+            LL_SWALLOW_COUNT.fetch_add(1, Ordering::Relaxed);
+            record_ll_diag(vk, w_param, kb.flags, fg, 10);
+            return 1;
+        }
         if was_latched {
             clear_scancode_held(scan_code, extended);
             if let Some(f) = mod_flag {
                 f.store(false, Ordering::Relaxed);
             }
             send_key(scan_code, extended, false);
+            LL_SWALLOW_COUNT.fetch_add(1, Ordering::Relaxed);
+            record_ll_diag(vk, w_param, kb.flags, fg, 10);
+            return 1;
+        }
+        if was_phys_mod {
+            // Modifier was released remotely during a local `Ctrl+Alt+*` hotkey; swallow its final
+            // physical KeyUp cleanly so local Windows never activates the menu bar on bare `Alt Up`.
+            let _ = clear_pre_grab_vk(vk);
             LL_SWALLOW_COUNT.fetch_add(1, Ordering::Relaxed);
             record_ll_diag(vk, w_param, kb.flags, fg, 10);
             return 1;
@@ -7253,6 +7454,12 @@ mod win_ll_hook {
         }
     }
 
+    /// Returns the user-visible toggle state (`CAPTURE_ENABLED`, default `true`), even before
+    /// `start_for_window()` finishes installing `WH_KEYBOARD_LL` after DX12 shader compilation.
+    pub fn is_capture_enabled() -> bool {
+        CAPTURE_ENABLED.load(Ordering::Relaxed)
+    }
+
     pub fn is_grabbing() -> bool {
         CAPTURE_ENABLED.load(Ordering::Relaxed)
             && !MODAL_OPEN.load(Ordering::Relaxed)
@@ -7284,6 +7491,7 @@ mod win_ll_hook {
         let next = !prev;
         CAPTURE_ENABLED.store(next, Ordering::Relaxed);
         if !next {
+            clear_all_phys_modifiers();
             release_all_hook_keys();
         } else {
             unsafe {
@@ -7294,10 +7502,14 @@ mod win_ll_hook {
     }
 
     pub fn set_modal_open(open: bool) {
-        MODAL_OPEN.store(open, Ordering::Relaxed);
+        let prev = MODAL_OPEN.swap(open, Ordering::Relaxed);
         if open {
+            clear_all_phys_modifiers();
             release_all_hook_keys();
-        } else if WINIT_FOCUSED.load(Ordering::Acquire) && CAPTURE_ENABLED.load(Ordering::Relaxed) {
+        } else if prev
+            && WINIT_FOCUSED.load(Ordering::Acquire)
+            && CAPTURE_ENABLED.load(Ordering::Relaxed)
+        {
             unsafe {
                 snapshot_pre_grab_keys();
             }
@@ -7313,6 +7525,7 @@ mod win_ll_hook {
         WINIT_FOCUSED.store(focused, Ordering::Release);
         release_all_hook_keys();
         if !focused {
+            clear_all_phys_modifiers();
             WAS_BLURRED.store(true, Ordering::Release);
         } else {
             unsafe {

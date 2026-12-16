@@ -32,7 +32,10 @@ use std::{
     cell::Cell,
     ffi::c_void,
     path::{Path, PathBuf},
-    sync::Once,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Once,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -78,6 +81,14 @@ const OPEN_CLIPBOARD_WRITE_BACKOFF: Duration = Duration::from_millis(12);
 const OPEN_CLIPBOARD_READ_ATTEMPTS: usize = 8;
 const OPEN_CLIPBOARD_READ_BACKOFF: Duration = Duration::from_millis(10);
 const DESKTOP_REBIND_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+static NEXT_WIN_CLIP_BRIDGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_win_clip_bridge_id() -> u64 {
+    let pid = u64::from(std::process::id());
+    let seq = NEXT_WIN_CLIP_BRIDGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    ((pid & 0xFFFF_FFFF) << 32) | (seq & 0xFFFF_FFFF).max(1)
+}
 
 thread_local! {
     static WM_CLIPBOARD_UPDATED: Cell<bool> = const { Cell::new(false) };
@@ -586,6 +597,7 @@ unsafe fn decode_image_file_for_companion_clipboard(
 }
 
 pub(crate) struct WinClipboardEngine {
+    bridge_id: u64,
     hwnd: HWND,
     listener_registered: bool,
     /// Only `true` when running directly under `NT AUTHORITY\SYSTEM` (Lock Screen / fallback).
@@ -602,7 +614,6 @@ pub(crate) struct WinClipboardEngine {
     fmt_jfif: u32,
     fmt_gif: u32,
     fmt_preferred_dropeffect: u32,
-    fmt_can_include_history: u32,
     fmt_can_upload_cloud: u32,
     fmt_aether_remote: u32,
     fmt_biff12: u32,
@@ -697,6 +708,7 @@ impl WinClipboardEngine {
             WM_CLIPBOARD_UPDATED.with(|flag| flag.set(false));
 
             Ok(Self {
+                bridge_id: next_win_clip_bridge_id(),
                 hwnd,
                 listener_registered,
                 enable_desktop_rebind,
@@ -710,7 +722,6 @@ impl WinClipboardEngine {
                 fmt_jfif: register_format("JFIF"),
                 fmt_gif: register_format("GIF"),
                 fmt_preferred_dropeffect: register_format("Preferred DropEffect"),
-                fmt_can_include_history: register_format("CanIncludeInClipboardHistory"),
                 fmt_can_upload_cloud: register_format("CanUploadToCloudClipboard"),
                 fmt_aether_remote: register_format("AetherDeskRemoteClipboard"),
                 fmt_biff12: register_format("Biff12"),
@@ -797,23 +808,20 @@ impl WinClipboardEngine {
         }
     }
 
-    /// Writes AetherDesk's own owner marker FIRST (exact RustDesk `append_owner_marker` pattern)
-    /// so even if a secondary optional format fails, our clipboard write is always recognized as
-    /// remote-originated and never echoes back.
+    /// Writes AetherDesk's per-bridge owner marker FIRST so our own session never echoes back
+    /// its own writes, while OTHER connected remote sessions (cross-device copy-paste across
+    /// multiple tabs or Viewer windows) recognize the foreign `bridge_id` and forward it cleanly!
     unsafe fn write_aether_owner_marker_first(&self) {
-        let one = 1u32.to_le_bytes();
+        let marker = self.bridge_id.to_le_bytes();
         if self.fmt_aether_remote != 0 {
-            let _ = set_hglobal_bytes(self.fmt_aether_remote, &one);
+            let _ = set_hglobal_bytes(self.fmt_aether_remote, &marker);
         }
     }
 
-    /// Tags remote-injected clipboard writes with Windows Cloud Clipboard exclusion formats so
-    /// `cbdhsvc` does not re-upload and echo the item back across devices.
+    /// Blocks Windows Cloud Clipboard (`cbdhsvc`) from re-uploading remote clipboard writes across
+    /// Microsoft-account machines while preserving local OS clipboard & `Win+V` Clipboard History.
     unsafe fn write_cloud_exclusion_markers(&self) {
         let zero = 0u32.to_le_bytes();
-        if self.fmt_can_include_history != 0 {
-            let _ = set_hglobal_bytes(self.fmt_can_include_history, &zero);
-        }
         if self.fmt_can_upload_cloud != 0 {
             let _ = set_hglobal_bytes(self.fmt_can_upload_cloud, &zero);
         }
@@ -945,6 +953,7 @@ impl WinClipboardEngine {
         };
 
         let (
+            is_other_aether_bridge_marker,
             has_office_tabular_or_rtf,
             first_text_rank,
             first_image_rank,
@@ -953,7 +962,8 @@ impl WinClipboardEngine {
             raw_image,
         ) = unsafe {
             let mut has_hdrop = false;
-            let mut has_aether_remote_marker = false;
+            let mut aether_marker_id: Option<u64> = None;
+            let mut has_legacy_aether_marker = false;
             let mut has_office_tabular_or_rtf = false;
             let mut first_text_rank: Option<usize> = None;
             let mut first_image_rank: Option<usize> = None;
@@ -975,7 +985,17 @@ impl WinClipboardEngine {
                 if fmt == CF_HDROP.0 as u32 {
                     has_hdrop = true;
                 } else if self.fmt_aether_remote != 0 && fmt == self.fmt_aether_remote {
-                    has_aether_remote_marker = true;
+                    if let Some(raw) = read_hglobal_bytes(self.fmt_aether_remote, 16) {
+                        if raw.len() >= 8 {
+                            let mut arr = [0u8; 8];
+                            arr.copy_from_slice(&raw[..8]);
+                            aether_marker_id = Some(u64::from_le_bytes(arr));
+                        } else {
+                            has_legacy_aether_marker = true;
+                        }
+                    } else {
+                        has_legacy_aether_marker = true;
+                    }
                 } else if fmt == CF_UNICODETEXT.0 as u32 {
                     if first_text_rank.is_none() {
                         first_text_rank = Some(rank);
@@ -1017,7 +1037,10 @@ impl WinClipboardEngine {
                 rank += 1;
             }
 
-            if !ignore_self_owner && has_aether_remote_marker {
+            let is_same_bridge_marker = aether_marker_id == Some(self.bridge_id);
+            let is_other_aether_bridge_marker =
+                aether_marker_id.is_some_and(|id| id != self.bridge_id);
+            if !ignore_self_owner && (is_same_bridge_marker || has_legacy_aether_marker) {
                 return WinClipboardRead::OwnedBySelf;
             }
 
@@ -1058,6 +1081,7 @@ impl WinClipboardEngine {
             };
 
             (
+                is_other_aether_bridge_marker,
                 has_office_tabular_or_rtf,
                 first_text_rank,
                 first_image_rank,
@@ -1110,12 +1134,14 @@ impl WinClipboardEngine {
                 let secondary_canon = secondary_root
                     .as_deref()
                     .and_then(|p| std::fs::canonicalize(p).ok());
-                if existing_files.iter().any(|p| {
-                    is_under_staging_root(p, staging_root, canon_staging_root)
-                        || secondary_root.as_deref().is_some_and(|sec| {
-                            is_under_staging_root(p, sec, secondary_canon.as_deref())
-                        })
-                }) {
+                if !is_other_aether_bridge_marker
+                    && existing_files.iter().any(|p| {
+                        is_under_staging_root(p, staging_root, canon_staging_root)
+                            || secondary_root.as_deref().is_some_and(|sec| {
+                                is_under_staging_root(p, sec, secondary_canon.as_deref())
+                            })
+                    })
+                {
                     return WinClipboardRead::Captured(fp, None);
                 }
                 let item = match preflight_file_selection(&existing_files) {
