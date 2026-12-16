@@ -6664,7 +6664,9 @@ fn draw_files_drawer(
     }
 
     let cwd_raw = if state.file_cwd.is_empty() {
-        "正在读取远端目录...".to_string()
+        "正在读取远端盘符...".to_string()
+    } else if state.file_cwd == "This PC" {
+        "此电脑（所有盘符）".to_string()
     } else {
         state.file_cwd.clone()
     };
@@ -6911,9 +6913,18 @@ fn draw_files_drawer(
             );
         }
 
-        // Compact right-aligned file size metadata left of the action button
+        // Compact right-aligned file size / drive kind metadata left of the action button
         let size_txt = if entry.is_dir {
-            "文件夹".to_string()
+            if state.file_cwd == "This PC" {
+                let bytes = entry.path.as_bytes();
+                if bytes.len() == 3 && bytes[1] == b':' && bytes[2] == b'\\' {
+                    "磁盘".to_string()
+                } else {
+                    "位置".to_string()
+                }
+            } else {
+                "文件夹".to_string()
+            }
         } else {
             format_file_size(entry.size)
         };

@@ -1501,6 +1501,17 @@ mod win_impl {
                     return Err(e.into());
                 }
             }
+            // Provision the offline-bundled dormant MttVDD driver once if not yet installed,
+            // or sync its boot-guard exe path if already present (never re-downloads or reinstalls).
+            if aether_vdd::pnp::query_vdd_device_state() == aether_vdd::VddDeviceState::NotInstalled {
+                if let Err(err) = aether_vdd::installer::install_bundled_mttvdd(&exe) {
+                    tracing::warn!(
+                        "non-fatal: auto-install bundled MttVDD during service setup failed: {err}"
+                    );
+                }
+            } else {
+                let _ = aether_vdd::installer::ensure_installed_vdd_synced_after_update(&exe);
+            }
             Ok(())
         }
     }
@@ -1575,6 +1586,7 @@ mod win_impl {
                     return Err(e.into());
                 }
             }
+            let _ = aether_vdd::installer::ensure_installed_vdd_synced_after_update(&exe);
             Ok(())
         }
     }

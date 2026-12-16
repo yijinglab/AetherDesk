@@ -1872,6 +1872,13 @@ fn setup_peer_and_service_callbacks(
             w.set_service_desc_text(desc.into());
             w.set_service_action_text(action.into());
             w.set_autostart_enabled(service_tray::is_autostart_enabled());
+            #[cfg(target_os = "windows")]
+            {
+                let (vdd_inst, vdd_badge, vdd_desc) = vdd_ui_strings();
+                w.set_vdd_installed(vdd_inst);
+                w.set_vdd_badge_text(vdd_badge.into());
+                w.set_vdd_desc_text(vdd_desc.into());
+            }
             match res {
                 Ok(()) => {
                     #[cfg(target_os = "windows")]
@@ -2131,13 +2138,10 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Elevated helper CLI paths for one-click safe MttVDD install / uninstall from non-admin GUI.
+    // Elevated helper CLI paths for one-click offline MttVDD install / uninstall from non-admin GUI.
     #[cfg(target_os = "windows")]
     if std::env::args().any(|a| a == "--install-vdd-driver") {
-        let rt_vdd = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let res = rt_vdd.block_on(download_and_install_official_mttvdd());
+        let res = install_bundled_official_mttvdd();
         write_vdd_op_result(res.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
         return res.map(|_| ());
     }
@@ -2268,7 +2272,13 @@ fn main() -> anyhow::Result<()> {
     std::thread::spawn(move || {
         updater::cleanup_stale_update_files(after_update);
         let _ = aether_vdd::VddController::new().cleanup_stale_owned_display();
-    let _ = aether_vdd::host::capture_and_save_host_display_profile();
+        #[cfg(target_os = "windows")]
+        if is_process_elevated() {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = aether_vdd::installer::ensure_installed_vdd_synced_after_update(&exe);
+            }
+        }
+        let _ = aether_vdd::host::capture_and_save_host_display_profile();
     });
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -3756,30 +3766,13 @@ fn write_vdd_op_result(res: Result<(), String>) {
 }
 
 #[cfg(target_os = "windows")]
-async fn download_and_install_official_mttvdd(
-) -> anyhow::Result<aether_vdd::installer::VddInstallReport> {
+fn install_bundled_official_mttvdd() -> anyhow::Result<aether_vdd::installer::VddInstallReport> {
     use anyhow::Context;
-    let client = reqwest::Client::builder()
-        .user_agent(format!("AetherDesk/{}", env!("CARGO_PKG_VERSION")))
-        .https_only(true)
-        .min_tls_version(reqwest::tls::Version::TLS_1_2)
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
-        .build()
-        .context("创建 HTTPS 客户端失败")?;
 
-    let resp = client
-        .get(aether_vdd::installer::OFFICIAL_MTTVDD_ZIP_URL)
-        .send()
-        .await
-        .context("下载官方 MttVDD 驱动包失败（请检查网络连接 GitHub）")?;
-    if !resp.status().is_success() {
-        anyhow::bail!("下载官方 MttVDD 驱动包失败（HTTP {}）", resp.status());
-    }
-    let bytes = resp.bytes().await.context("读取驱动包数据失败")?.to_vec();
+    let bytes = aether_vdd::installer::EMBEDDED_MTTVDD_ZIP;
     if bytes.len() != aether_vdd::installer::OFFICIAL_MTTVDD_ZIP_SIZE {
         anyhow::bail!(
-            "安全校验拦截：驱动包字节长度异常（实际 {}，预期 {}）",
+            "安全校验拦截：内置驱动包字节长度异常（实际 {}，预期 {}）",
             bytes.len(),
             aether_vdd::installer::OFFICIAL_MTTVDD_ZIP_SIZE
         );
@@ -3787,17 +3780,13 @@ async fn download_and_install_official_mttvdd(
     let expected_sha =
         aether_crypto::parse_sha256_digest(aether_vdd::installer::OFFICIAL_MTTVDD_ZIP_SHA256)
             .context("内置驱动 SHA-256 常量无效")?;
-    let actual_sha = aether_crypto::sha256_digest(&bytes);
+    let actual_sha = aether_crypto::sha256_digest(bytes);
     if !aether_crypto::constant_time_eq_32(&actual_sha, &expected_sha) {
-        anyhow::bail!("安全校验拦截：官方 MttVDD 驱动包 SHA-256 哈希不匹配");
+        anyhow::bail!("安全校验拦截：内置官方 MttVDD 驱动包 SHA-256 哈希不匹配");
     }
 
     let exe = std::env::current_exe().context("无法获取当前程序路径")?;
-    let report = tokio::task::spawn_blocking(move || {
-        aether_vdd::installer::install_mttvdd_from_verified_zip(&bytes, &exe)
-    })
-    .await
-    .context("驱动安装线程异常")??;
+    let report = aether_vdd::installer::install_bundled_mttvdd(&exe)?;
     Ok(report)
 }
 
@@ -3808,18 +3797,28 @@ fn vdd_ui_strings() -> (bool, String, String) {
             aether_vdd::VddDeviceState::NotInstalled => (
                 false,
                 "未安装".to_string(),
-                "安装官方签名 MttVDD 虚拟屏驱动后，即使被控端物理显示器关闭或未接屏幕，也能自动唤醒并接管画面。AetherDesk 采用 5 层防黑屏保护：平时禁用休眠、断开与关机自动关闭、开机自检守护，不影响重启登录。".to_string(),
+                "已内置官方签名 MttVDD 虚拟屏驱动（无需联网下载），一次安装永久生效、后续软件更新自动延续。采用 5 层防黑屏保护：平时禁用休眠、断开与关机自动关闭、开机自检守护，不影响重启登录。".to_string(),
             ),
             aether_vdd::VddDeviceState::InstalledDisabled => (
                 true,
                 "已安装 · 休眠待机".to_string(),
-                "官方 MttVDD 虚拟屏驱动已就绪且当前处于安全休眠状态（平时不占用显示通道、不影响重启登录）。关屏远控或点击「+ 虚拟屏」时按需唤醒，断开/关机后自动禁用还原。".to_string(),
+                "内置官方 MttVDD 虚拟屏驱动已就绪且处于安全休眠状态（安装一次永久生效，后续更新软件无需重装）。关屏远控或点击「+ 虚拟屏」时按需唤醒，断开/关机后自动禁用还原。".to_string(),
             ),
-            aether_vdd::VddDeviceState::InstalledEnabled => (
-                true,
-                "已安装 · 运行中".to_string(),
-                "官方 MttVDD 虚拟屏驱动当前处于启用状态（正在提供虚拟显示支持）；断开连接或系统关机时将自动切换回安全休眠状态，也可点击下方完全卸载。".to_string(),
-            ),
+            aether_vdd::VddDeviceState::InstalledEnabled => {
+                if let Some(code) = aether_vdd::pnp::query_vdd_problem_code() {
+                    (
+                        true,
+                        format!("已安装 · 异常(Code {code})"),
+                        "检测到虚拟屏驱动设备处于异常状态，请点击下方「重新安装 / 修复」离线修复，无需联网下载。".to_string(),
+                    )
+                } else {
+                    (
+                        true,
+                        "已安装 · 运行中".to_string(),
+                        "官方 MttVDD 虚拟屏驱动当前处于启用状态（正在提供虚拟显示支持）；断开连接或系统关机时将自动切换回安全休眠状态，后续软件更新无需重装。".to_string(),
+                    )
+                }
+            }
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -3846,25 +3845,26 @@ fn setup_vdd_driver_callbacks(ui: &MainWindow, rt: tokio::runtime::Handle) {
                 }
                 w.set_vdd_busy(true);
                 w.set_status_text(
-                    "正在从 GitHub 下载官方签名 MttVDD 驱动并配置防黑屏休眠守护...".into(),
+                    "正在离线安装内置官方签名 MttVDD 驱动并配置防黑屏休眠守护...".into(),
                 );
             }
             let ui_done = ui_inst.clone();
             rt_inst.spawn(async move {
                 let outcome: Result<String, String> = if is_process_elevated() {
-                    match download_and_install_official_mttvdd().await {
-                        Ok(rep) => {
+                    match tokio::task::spawn_blocking(install_bundled_official_mttvdd).await {
+                        Ok(Ok(rep)) => {
                             let guard_note = if rep.boot_guard_registered {
                                 "开机守护已注册"
                             } else {
                                 "休眠保护已生效"
                             };
                             Ok(format!(
-                                "已安全安装虚拟屏驱动 v{}（休眠待机 · {guard_note}，不影响重启登录）",
+                                "已离线安装内置虚拟屏驱动 v{}（休眠待机 · {guard_note}，后续更新无需重装）",
                                 aether_vdd::installer::OFFICIAL_MTTVDD_VERSION
                             ))
                         }
-                        Err(err) => Err(format!("安装虚拟屏驱动失败: {err:#}")),
+                        Ok(Err(err)) => Err(format!("安装虚拟屏驱动失败: {err:#}")),
+                        Err(err) => Err(format!("驱动安装线程异常: {err}")),
                     }
                 } else {
                     let res_path = vdd_op_result_path();
@@ -3886,7 +3886,7 @@ fn setup_vdd_driver_callbacks(ui: &MainWindow, rt: tokio::runtime::Handle) {
                             }
                             match parsed {
                                 Some(s) if s == "OK" => Ok(format!(
-                                    "已安全安装虚拟屏驱动 v{}（休眠待机 · 开机守护已注册）",
+                                    "已离线安装内置虚拟屏驱动 v{}（休眠待机 · 开机守护已注册，后续更新无需重装）",
                                     aether_vdd::installer::OFFICIAL_MTTVDD_VERSION
                                 )),
                                 Some(s) => Err(format!(

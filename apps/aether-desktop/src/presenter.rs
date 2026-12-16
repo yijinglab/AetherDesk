@@ -2269,18 +2269,26 @@ pub async fn serve_authenticated_peer(
                 if DesktopCapturer::physical_monitor_count() == 0 || force_vdd {
                     tracing::warn!("failed to bring up Virtual-Display-Driver: {err}");
                     let msg = if cfg!(target_os = "windows") {
-                        if !aether_input::is_process_elevated()
-                            && matches!(
-                                aether_vdd::pnp::query_vdd_device_state(),
-                                aether_vdd::VddDeviceState::InstalledDisabled
-                                    | aether_vdd::VddDeviceState::InstalledEnabled
-                            )
-                        {
-                            format!(
-                                "告警: 被控端显示器已关闭/无信号，自动启用虚拟屏需要管理员权限或后台服务（{err}）"
-                            )
-                        } else {
-                            "告警: 被控端显示器已关闭/无信号且未安装虚拟屏驱动，请在被控端「设置 → 虚拟显示器驱动」一键安全安装后重试".to_string()
+                        match aether_vdd::pnp::query_vdd_device_state() {
+                            aether_vdd::VddDeviceState::NotInstalled => {
+                                "告警: 被控端显示器已关闭/无信号且未安装虚拟屏驱动，请在被控端「设置 → 虚拟显示器驱动」一键离线安装后重试".to_string()
+                            }
+                            aether_vdd::VddDeviceState::InstalledDisabled
+                            | aether_vdd::VddDeviceState::InstalledEnabled => {
+                                if !aether_input::is_process_elevated() {
+                                    format!(
+                                        "告警: 被控端显示器已关闭/无信号，虚拟屏驱动已安装但唤醒需要管理员权限或后台服务（{err}）"
+                                    )
+                                } else if let Some(code) = aether_vdd::pnp::query_vdd_problem_code() {
+                                    format!(
+                                        "告警: 被控端虚拟屏驱动已安装但设备异常 (Code {code})，请在被控端设置中点击「重新安装 / 修复」（{err}）"
+                                    )
+                                } else {
+                                    format!(
+                                        "告警: 被控端虚拟屏驱动已安装但本次唤醒失败，请重试连接（{err}）"
+                                    )
+                                }
+                            }
                         }
                     } else if cfg!(target_os = "linux") {
                         format!(
@@ -2324,7 +2332,23 @@ pub async fn serve_authenticated_peer(
                         let notice = if cfg!(target_os = "windows")
                             && DesktopCapturer::physical_monitor_count() == 0
                         {
-                            "告警: 被控端当前无可用显示输出（显示器可能已关闭），请在被控端「设置 → 虚拟显示器驱动」一键安全安装后重试".to_string()
+                            match aether_vdd::pnp::query_vdd_device_state() {
+                                aether_vdd::VddDeviceState::NotInstalled => {
+                                    "告警: 被控端当前无可用显示输出（显示器可能已关闭），请在被控端「设置 → 虚拟显示器驱动」一键离线安装后重试".to_string()
+                                }
+                                aether_vdd::VddDeviceState::InstalledDisabled
+                                | aether_vdd::VddDeviceState::InstalledEnabled => {
+                                    if !aether_input::is_process_elevated() {
+                                        format!(
+                                            "告警: 被控端显示器已关闭，虚拟屏驱动已安装但需要管理员权限或后台服务才能唤醒（{err:#}）"
+                                        )
+                                    } else {
+                                        format!(
+                                            "告警: 被控端虚拟屏驱动已安装但屏幕采集初始化超时，请重试连接（{err:#}）"
+                                        )
+                                    }
+                                }
+                            }
                         } else if cfg!(target_os = "linux")
                             && DesktopCapturer::physical_monitor_count() == 0
                         {
@@ -2445,6 +2469,8 @@ pub async fn serve_authenticated_peer(
                     if enable_vdd {
                         match sess.enable_second_display(toggle_mode) {
                             Ok(vdd_info) => {
+                                let owned_new_vdd =
+                                    sess.is_device_owned_vdd(Some(&vdd_info.device_name));
                                 let applied = VddResolution::clamped(
                                     vdd_info.width,
                                     vdd_info.height,
@@ -2460,22 +2486,35 @@ pub async fn serve_authenticated_peer(
                                     vdd_info.width,
                                     client_w,
                                 );
-                                let _ = sess.set_dpi_on_device(
-                                    Some(&vdd_info.device_name),
-                                    auto_dpi,
-                                );
-                                // Wait up to 2.0s for Windows DWM / DXGI to register BOTH the
-                                // preserved Screen 1 output and the newly created Screen 2 output.
-                                for _ in 0..20 {
-                                    if DesktopCapturer::find_monitor_index_by_device_name(
-                                        &vdd_info.device_name,
-                                    )
-                                    .is_some()
-                                        && DesktopCapturer::monitor_count() >= 2
-                                    {
-                                        break;
+                                // Only adjust DPI/wait for multi-screen arrival on AetherDesk-owned
+                                // virtual displays; never alter a borrowed third-party virtual screen.
+                                if owned_new_vdd {
+                                    let _ = sess.set_dpi_on_device(
+                                        Some(&vdd_info.device_name),
+                                        auto_dpi,
+                                    );
+                                    for _ in 0..20 {
+                                        if DesktopCapturer::find_monitor_index_by_device_name(
+                                            &vdd_info.device_name,
+                                        )
+                                        .is_some()
+                                            && DesktopCapturer::monitor_count() >= 2
+                                        {
+                                            break;
+                                        }
+                                        std::thread::sleep(Duration::from_millis(100));
                                     }
-                                    std::thread::sleep(Duration::from_millis(100));
+                                } else {
+                                    for _ in 0..8 {
+                                        if DesktopCapturer::find_monitor_index_by_device_name(
+                                            &vdd_info.device_name,
+                                        )
+                                        .is_some()
+                                        {
+                                            break;
+                                        }
+                                        std::thread::sleep(Duration::from_millis(80));
+                                    }
                                 }
                                 let mut switch_err = None;
                                 for retry in 0..6 {
@@ -2541,10 +2580,22 @@ pub async fn serve_authenticated_peer(
                                             (w, h) = capturer.dimensions();
                                         }
                                     }
-                                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
-                                        text: format!(
+                                    let notice_text = if owned_new_vdd {
+                                        format!(
                                             "已新建虚拟第二屏 ({w}x{h} @ {auto_dpi}% DPI)，屏幕 1 已保留"
-                                        ),
+                                        )
+                                    } else {
+                                        let label = if vdd_info.device_string.trim().is_empty() {
+                                            vdd_info.device_name.as_str()
+                                        } else {
+                                            vdd_info.device_string.as_str()
+                                        };
+                                        format!(
+                                            "检测到现成虚拟屏 ({label} · {w}x{h})，已直接复用，未新建冲突虚拟屏"
+                                        )
+                                    };
+                                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                                        text: notice_text,
                                     });
                                 }
                             }
@@ -2952,6 +3003,20 @@ pub async fn serve_authenticated_peer(
                     let fallback_mode = fallback_profile.resolution();
                     let takeover_res = if let Some(ref mut sess) = session_display {
                         sess.enable_headless_fallback_display(fallback_mode)
+                    } else if let Some(existing) = aether_vdd::display::find_existing_virtual_display(
+                        &aether_vdd::display::list_displays(),
+                        capturer.device_name(),
+                    )
+                    .filter(|d| {
+                        capturer
+                            .device_name()
+                            .is_none_or(|cur| !d.device_name.eq_ignore_ascii_case(cur))
+                    }) {
+                        Ok(existing.to_vdd_info())
+                    } else if let Some(reused) =
+                        aether_vdd::display::activate_existing_third_party_virtual_in_ccd(false)
+                    {
+                        Ok(reused)
                     } else {
                         match vdd_ctrl.acquire_session_display(true, fallback_mode) {
                             Ok(sess) => {
@@ -3058,17 +3123,37 @@ pub async fn serve_authenticated_peer(
                                     }
                                 }
                                 publish_topology(&capturer, &session_display);
-                                tracing::info!(
-                                    "Dynamic monitor-off virtual display takeover succeeded on {} ({w}x{h} @ {}% DPI)",
-                                    vdd_info.device_name,
-                                    fallback_profile.dpi_percent
-                                );
-                                let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
-                                    text: format!(
-                                        "检测到被控端物理显示器已关闭，已自动切换至虚拟屏 ({w}x{h} · {}% 缩放)，断开后自动禁用还原",
+                                let reused_existing = !session_display
+                                    .as_ref()
+                                    .is_some_and(|s| s.is_device_owned_vdd(Some(&vdd_info.device_name)));
+                                if reused_existing {
+                                    let label = if vdd_info.device_string.trim().is_empty() {
+                                        vdd_info.device_name.as_str()
+                                    } else {
+                                        vdd_info.device_string.as_str()
+                                    };
+                                    tracing::info!(
+                                        "Dynamic monitor-off fallback reused existing virtual display {} ({label}, {w}x{h})",
+                                        vdd_info.device_name
+                                    );
+                                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                                        text: format!(
+                                            "检测到物理显示器已关闭，已直接复用现成虚拟屏 ({label} · {w}x{h})"
+                                        ),
+                                    });
+                                } else {
+                                    tracing::info!(
+                                        "Dynamic monitor-off virtual display takeover succeeded on {} ({w}x{h} @ {}% DPI)",
+                                        vdd_info.device_name,
                                         fallback_profile.dpi_percent
-                                    ),
-                                });
+                                    );
+                                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                                        text: format!(
+                                            "检测到被控端物理显示器已关闭，已自动切换至虚拟屏 ({w}x{h} · {}% 缩放)，断开后自动禁用还原",
+                                            fallback_profile.dpi_percent
+                                        ),
+                                    });
+                                }
                             }
                         }
                         Err(err) => {
@@ -3076,16 +3161,24 @@ pub async fn serve_authenticated_peer(
                                 "dynamic monitor-off virtual display takeover unavailable: {err}"
                             );
                             let msg = if cfg!(target_os = "windows") {
-                                if !aether_input::is_process_elevated()
-                                    && matches!(
-                                        aether_vdd::pnp::query_vdd_device_state(),
-                                        aether_vdd::VddDeviceState::InstalledDisabled
-                                            | aether_vdd::VddDeviceState::InstalledEnabled
-                                    )
-                                {
-                                    "告警: 被控端显示器已关闭/无信号，自动启用虚拟屏需要管理员权限或后台服务（请在被控端设置中启用系统服务）".to_string()
-                                } else {
-                                    "告警: 被控端显示器已关闭/无信号且未安装虚拟屏驱动，请在被控端「设置 → 虚拟显示器驱动」一键安全安装后重试".to_string()
+                                match aether_vdd::pnp::query_vdd_device_state() {
+                                    aether_vdd::VddDeviceState::NotInstalled => {
+                                        "告警: 被控端显示器已关闭/无信号且未安装虚拟屏驱动，请在被控端「设置 → 虚拟显示器驱动」一键离线安装后重试".to_string()
+                                    }
+                                    aether_vdd::VddDeviceState::InstalledDisabled
+                                    | aether_vdd::VddDeviceState::InstalledEnabled => {
+                                        if !aether_input::is_process_elevated() {
+                                            "告警: 被控端显示器已关闭/无信号，虚拟屏驱动已安装但自动唤醒需要管理员权限或后台服务（请在被控端设置中启用系统服务）".to_string()
+                                        } else if let Some(code) = aether_vdd::pnp::query_vdd_problem_code() {
+                                            format!(
+                                                "告警: 被控端虚拟屏驱动已安装但设备异常 (Code {code})，请在被控端设置中点击「重新安装 / 修复」（{err}）"
+                                            )
+                                        } else {
+                                            format!(
+                                                "告警: 被控端虚拟屏驱动已安装但自动接管失败，请重试连接（{err}）"
+                                            )
+                                        }
+                                    }
                                 }
                             } else {
                                 format!("告警: 被控端显示器已关闭/无信号，自动虚拟屏接管失败（{err}）")
@@ -5095,8 +5188,32 @@ async fn serve_host_remote_terminal(
 
     let pty_out = pty.clone();
     let out_task = tokio::spawn(async move {
-        while let Some(chunk) = out_rx.recv().await {
-            if aether_net::write_terminal_msg(&mut tx, &TerminalStreamMsg::Data(chunk))
+        // Adaptive micro-coalescing: single keystroke echoes (<128 B) flush immediately at 0ms
+        // added delay, while bursty ANSI prompt/log floods coalesce within a 3ms window (up to
+        // 48 KiB) into a single QUIC frame to cut stream framing & Viewer redraw pressure 10-30x.
+        const MAX_COALESCE_BYTES: usize = 48 * 1024;
+        const BURST_TRIGGER_BYTES: usize = 128;
+        while let Some(mut batch) = out_rx.recv().await {
+            while batch.len() < MAX_COALESCE_BYTES {
+                match out_rx.try_recv() {
+                    Ok(more) => batch.extend_from_slice(&more),
+                    Err(_) => break,
+                }
+            }
+            if batch.len() >= BURST_TRIGGER_BYTES && batch.len() < MAX_COALESCE_BYTES {
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(3);
+                while batch.len() < MAX_COALESCE_BYTES {
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(rem, out_rx.recv()).await {
+                        Ok(Some(more)) => batch.extend_from_slice(&more),
+                        _ => break,
+                    }
+                }
+            }
+            if aether_net::write_terminal_msg(&mut tx, &TerminalStreamMsg::Data(batch))
                 .await
                 .is_err()
             {

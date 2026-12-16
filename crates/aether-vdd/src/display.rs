@@ -39,13 +39,19 @@ pub fn is_vdd_device_string(device_string: &str) -> bool {
 pub enum ThirdPartyVdd {
     /// NetEase UU Remote (`Root\GameViewerIddDriver`).
     GameViewer,
+    /// NetEase MuMu Virtual Display Adapter (`ROOT\DISPLAY\...`).
+    MuMu,
     /// Oray Sunlogin (`OrayIddDriver`).
     Oray,
     ToDesk,
+    /// DeskIn Virtual Display Adapter.
+    DeskIn,
     /// Parsec Virtual Display Adapter (`Root\Parsec\VDA`).
     Parsec,
     /// SudoMaker Virtual Display Adapter (Apollo / Sunshine forks).
     SudoVda,
+    /// Other remote-desktop virtual displays (RustDesk, AnyDesk, RayLink, Splashtop, TeamViewer).
+    RemoteVdd,
     /// Amyuni USB Mobile Monitor (`usbmmidd`, older RustDesk builds).
     Amyuni,
     Spacedesk,
@@ -65,20 +71,44 @@ pub enum DisplayOwner {
     Physical,
 }
 
+impl DisplayOwner {
+    /// Returns `true` for any virtual display (either `MttVDD` or any third-party virtual display).
+    pub fn is_virtual(self) -> bool {
+        matches!(self, Self::Mtt | Self::ThirdPartyVirtual(_))
+    }
+
+    /// Returns `true` strictly for another vendor's virtual display driver (never `MttVDD` or physical).
+    pub fn is_third_party_virtual(self) -> bool {
+        matches!(self, Self::ThirdPartyVirtual(_))
+    }
+}
+
 const THIRD_PARTY_VDD_KEYWORDS: &[(&str, ThirdPartyVdd)] = &[
     ("gameviewer", ThirdPartyVdd::GameViewer),
+    ("mumu", ThirdPartyVdd::MuMu),
     ("oray", ThirdPartyVdd::Oray),
     ("sunlogin", ThirdPartyVdd::Oray),
     ("todesk", ThirdPartyVdd::ToDesk),
+    ("deskin", ThirdPartyVdd::DeskIn),
     ("parsec", ThirdPartyVdd::Parsec),
     ("sudovda", ThirdPartyVdd::SudoVda),
     ("sudomaker", ThirdPartyVdd::SudoVda),
+    ("rustdesk", ThirdPartyVdd::RemoteVdd),
+    ("anydesk", ThirdPartyVdd::RemoteVdd),
+    ("raylink", ThirdPartyVdd::RemoteVdd),
+    ("splashtop", ThirdPartyVdd::RemoteVdd),
+    ("teamviewer", ThirdPartyVdd::RemoteVdd),
     ("usbmmidd", ThirdPartyVdd::Amyuni),
     ("amyuni", ThirdPartyVdd::Amyuni),
     ("usbmobilemonitor", ThirdPartyVdd::Amyuni),
     ("usb mobile monitor", ThirdPartyVdd::Amyuni),
     ("spacedesk", ThirdPartyVdd::Spacedesk),
     ("iddsampledriver", ThirdPartyVdd::IddSample),
+    ("virtual display adapter", ThirdPartyVdd::OtherVirtual),
+    ("virtual display", ThirdPartyVdd::OtherVirtual),
+    ("virtual monitor", ThirdPartyVdd::OtherVirtual),
+    ("indirect display", ThirdPartyVdd::OtherVirtual),
+    ("iddcx", ThirdPartyVdd::OtherVirtual),
 ];
 
 /// Classifies a display output by its adapter PnP hardware ID (`DISPLAY_DEVICEW.DeviceID` of the
@@ -828,7 +858,31 @@ mod win_ccd {
                 return true;
             }
         }
+        let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            ..Default::default()
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } == 0 {
+            let friendly =
+                utf16_cstr_to_string(&target.monitorFriendlyDeviceName).to_ascii_lowercase();
+            let dev_path = utf16_cstr_to_string(&target.monitorDevicePath).to_ascii_lowercase();
+            if THIRD_PARTY_VDD_KEYWORDS
+                .iter()
+                .any(|(needle, _)| friendly.contains(needle) || dev_path.contains(needle))
+            {
+                return true;
+            }
+        }
         false
+    }
+
+    fn is_third_party_virtual_ccd_path(path: &DISPLAYCONFIG_PATH_INFO) -> bool {
+        !is_mtt_ccd_path(path) && is_virtual_ccd_path(path)
     }
 
     pub fn list_available_physical_ccd_targets() -> Vec<(i32, u32, u32)> {
@@ -913,6 +967,8 @@ mod win_ccd {
                 let mut desired: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
                 let mut desired_was_active: Vec<bool> = Vec::new();
                 let mut needs_apply = false;
+                let mut has_physical_desired = false;
+                let mut has_active_third_party_virtual = false;
 
                 // Collect all available physical monitor paths (prefer already-active entries first).
                 for pass_active in [true, false] {
@@ -930,15 +986,32 @@ mod win_ccd {
                         if !is_act {
                             needs_apply = true;
                         }
+                        has_physical_desired = true;
                         desired.push(*p);
                         desired_was_active.push(is_act);
                     }
                 }
 
+                // Preserve any already-active third-party virtual displays (e.g. UU GameViewer,
+                // ToDesk, Sunlogin, Parsec, MuMu) so unloading MttVDD or reactivating a physical
+                // monitor never forcibly detaches another remote software's active virtual screen.
+                for p in &paths {
+                    let is_act = (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) != 0;
+                    if !is_act || !is_third_party_virtual_ccd_path(p) {
+                        continue;
+                    }
+                    if desired.iter().any(|d| target_key(d) == target_key(p)) {
+                        continue;
+                    }
+                    has_active_third_party_virtual = true;
+                    desired.push(*p);
+                    desired_was_active.push(true);
+                }
+
                 let mtt_still_active = paths
                     .iter()
                     .any(|p| (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) != 0 && is_mtt_ccd_path(p));
-                if mtt_still_active && !desired.is_empty() {
+                if mtt_still_active && (has_physical_desired || has_active_third_party_virtual) {
                     needs_apply = true;
                 }
 
@@ -989,15 +1062,21 @@ mod win_ccd {
                         }
                     }
 
-                    // Persist the healthy physical-only topology back to Windows' CCD database,
-                    // erasing any stale virtual-only state; if `SDC_SAVE_TO_DATABASE` is rejected
-                    // on Lock Screen (`WinSta0\Winlogon`), immediately retry without saving to DB.
+                    // Persist a healthy physical-only topology back to Windows' CCD database,
+                    // erasing any stale virtual-only state; when a third-party virtual display is
+                    // active alongside physical monitors, apply dynamically without overwriting
+                    // Windows' saved database or detaching that third-party screen.
                     let sdc_flags_persist = SDC_APPLY
                         | SDC_USE_SUPPLIED_DISPLAY_CONFIG
                         | SDC_ALLOW_CHANGES
                         | SDC_SAVE_TO_DATABASE;
                     let sdc_flags_dynamic =
                         SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+                    let sdc_flags_primary = if has_active_third_party_virtual {
+                        sdc_flags_dynamic
+                    } else {
+                        sdc_flags_persist
+                    };
                     let apply_paths = |paths_slice: &mut [DISPLAYCONFIG_PATH_INFO],
                                        keep_modes: bool,
                                        modes_slice: &[DISPLAYCONFIG_MODE_INFO]|
@@ -1008,7 +1087,7 @@ mod win_ccd {
                                 paths_slice.as_ptr() as *const c_void,
                                 modes_slice.len() as u32,
                                 modes_slice.as_ptr() as *const c_void,
-                                sdc_flags_persist,
+                                sdc_flags_primary,
                             );
                             if r == 0 {
                                 return 0;
@@ -1023,10 +1102,10 @@ mod win_ccd {
                         let r1 = call_set_display_config(
                             paths_slice.len() as u32,
                             paths_slice.as_ptr() as *const c_void,
-                            sdc_flags_persist,
+                            sdc_flags_primary,
                         );
-                        if r1 == 0 {
-                            return 0;
+                        if r1 == 0 || sdc_flags_primary == sdc_flags_dynamic {
+                            return r1;
                         }
                         call_set_display_config(
                             paths_slice.len() as u32,
@@ -1037,35 +1116,50 @@ mod win_ccd {
                     let rc = apply_paths(&mut desired, any_kept_mode, &modes);
                     if rc == 0 {
                         tracing::info!(
-                            "re-activated {} physical monitor path(s) via CCD SetDisplayConfig (dropped MttVDD={mtt_still_active})",
+                            "re-activated {} display path(s) via CCD SetDisplayConfig (dropped MttVDD={mtt_still_active}, preserved_third_party={has_active_third_party_virtual})",
                             desired.len()
                         );
                     } else {
                         tracing::warn!(
-                            "CCD physical monitor reactivation returned {rc}; trying topology fallback"
+                            "CCD physical monitor reactivation returned {rc}; trying topology fallback (preserved_third_party={has_active_third_party_virtual})"
                         );
-                        // Prefer single-screen Internal / External before Extend so we never
-                        // re-entrench MttVDD as Primary Screen 1 alongside Physical Screen 2.
-                        let fallback_ok = call_set_display_config(
-                            0,
-                            std::ptr::null(),
-                            SDC_TOPOLOGY_INTERNAL | SDC_APPLY,
-                        ) == 0
-                            || call_set_display_config(
-                                0,
-                                std::ptr::null(),
-                                SDC_TOPOLOGY_EXTERNAL | SDC_APPLY,
-                            ) == 0;
-                        if !fallback_ok
-                            && !list_displays()
+                        if has_active_third_party_virtual {
+                            // Never invoke single-screen INTERNAL/EXTERNAL fallback when another
+                            // remote app's virtual display is active, as that would detach it.
+                            if !list_displays()
                                 .iter()
                                 .any(|d| d.attached && d.owner == DisplayOwner::Physical)
-                        {
-                            let _ = call_set_display_config(
+                            {
+                                let _ = call_set_display_config(
+                                    0,
+                                    std::ptr::null(),
+                                    SDC_TOPOLOGY_EXTEND | SDC_APPLY,
+                                );
+                            }
+                        } else {
+                            // Prefer single-screen Internal / External before Extend so we never
+                            // re-entrench MttVDD as Primary Screen 1 alongside Physical Screen 2.
+                            let fallback_ok = call_set_display_config(
                                 0,
                                 std::ptr::null(),
-                                SDC_TOPOLOGY_EXTEND | SDC_APPLY,
-                            );
+                                SDC_TOPOLOGY_INTERNAL | SDC_APPLY,
+                            ) == 0
+                                || call_set_display_config(
+                                    0,
+                                    std::ptr::null(),
+                                    SDC_TOPOLOGY_EXTERNAL | SDC_APPLY,
+                                ) == 0;
+                            if !fallback_ok
+                                && !list_displays()
+                                    .iter()
+                                    .any(|d| d.attached && d.owner == DisplayOwner::Physical)
+                            {
+                                let _ = call_set_display_config(
+                                    0,
+                                    std::ptr::null(),
+                                    SDC_TOPOLOGY_EXTEND | SDC_APPLY,
+                                );
+                            }
                         }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(220));
@@ -1532,6 +1626,147 @@ mod win_ccd {
             false
         }
     }
+
+    /// Checks whether another remote software's virtual display driver (e.g. UU GameViewer,
+    /// MuMu, ToDesk, Sunlogin, Parsec, DeskIn) already exposes a ready virtual monitor target
+    /// (`targetAvailable == true`) in Windows CCD and activates it dynamically (without saving to
+    /// Windows' CCD topology DB) so AetherDesk can reuse it directly instead of creating a
+    /// conflicting `MttVDD` display.
+    pub fn activate_existing_third_party_virtual_in_ccd(
+        extend_with_existing: bool,
+    ) -> Option<VddDisplayInfo> {
+        // Fast path: already attached in GDI.
+        if let Some(live) = list_displays().into_iter().find(|d| {
+            d.attached && d.width > 0 && d.height > 0 && d.owner.is_third_party_virtual()
+        }) {
+            return Some(live.to_vdd_info());
+        }
+
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        let ok = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut path_count, &mut mode_count)
+                == ERROR_SUCCESS
+        };
+        if !ok || path_count == 0 {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        let queried = unsafe {
+            QueryDisplayConfig(
+                QDC_ALL_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            ) == ERROR_SUCCESS
+        };
+        if !queried {
+            return None;
+        }
+        paths.truncate(path_count as usize);
+        modes.truncate(mode_count as usize);
+
+        // Strictly require `targetAvailable == true` so idle/unplugged third-party adapters that
+        // currently have 0 virtual monitors are skipped cleanly.
+        let mut candidate = paths.iter().copied().find(|p| {
+            (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) == 0
+                && p.targetInfo.targetAvailable.as_bool()
+                && is_third_party_virtual_ccd_path(p)
+        })?;
+
+        let active_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
+            .iter()
+            .copied()
+            .filter(|p| (p.flags & DISPLAYCONFIG_PATH_ACTIVE_FLAG) != 0)
+            .collect();
+        let adapter_key = (
+            candidate.sourceInfo.adapterId.HighPart,
+            candidate.sourceInfo.adapterId.LowPart,
+        );
+        let mut desired: Vec<DISPLAYCONFIG_PATH_INFO> = if extend_with_existing {
+            active_paths
+        } else {
+            Vec::new()
+        };
+        let free_source_id = (0u32..16)
+            .find(|&sid| {
+                !desired.iter().any(|p| {
+                    (
+                        p.sourceInfo.adapterId.HighPart,
+                        p.sourceInfo.adapterId.LowPart,
+                    ) == adapter_key
+                        && p.sourceInfo.id == sid
+                })
+            })
+            .unwrap_or(candidate.sourceInfo.id);
+
+        candidate.sourceInfo.id = free_source_id;
+        candidate.flags |= DISPLAYCONFIG_PATH_ACTIVE_FLAG;
+        candidate.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+        candidate.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+        desired.push(candidate);
+
+        let sdc_flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+        let rc = if extend_with_existing && !modes.is_empty() {
+            let r = call_set_display_config_with_modes(
+                desired.len() as u32,
+                desired.as_ptr() as *const c_void,
+                modes.len() as u32,
+                modes.as_ptr() as *const c_void,
+                sdc_flags,
+            );
+            if r != 0 {
+                for p in &mut desired {
+                    p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+                    p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+                }
+                call_set_display_config(
+                    desired.len() as u32,
+                    desired.as_ptr() as *const c_void,
+                    sdc_flags,
+                )
+            } else {
+                0
+            }
+        } else {
+            for p in &mut desired {
+                p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+                p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID_VAL;
+            }
+            call_set_display_config(
+                desired.len() as u32,
+                desired.as_ptr() as *const c_void,
+                sdc_flags,
+            )
+        };
+        if rc != 0 {
+            tracing::debug!(
+                "CCD activation of existing third-party virtual target returned {rc}; will fall back"
+            );
+            return None;
+        }
+
+        for _ in 0..6 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if let Some(found) = list_displays().into_iter().find(|d| {
+                d.attached && d.width > 0 && d.height > 0 && d.owner.is_third_party_virtual()
+            }) {
+                tracing::info!(
+                    "activated existing third-party virtual display {} ({}, {}x{}@{}Hz) via CCD",
+                    found.device_name,
+                    found.device_string,
+                    found.width,
+                    found.height,
+                    found.refresh_hz
+                );
+                return Some(found.to_vdd_info());
+            }
+        }
+        None
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1618,6 +1853,62 @@ pub fn activate_vdd_in_ccd(extend_with_existing: bool) -> bool {
 #[cfg(not(target_os = "windows"))]
 pub fn activate_vdd_in_ccd(_extend_with_existing: bool) -> bool {
     false
+}
+
+/// If another remote software's virtual display already exposes a ready CCD target
+/// (`targetAvailable == true`), activates and returns it so AetherDesk reuses the existing virtual
+/// screen instead of creating a conflicting `MttVDD` display.
+#[cfg(target_os = "windows")]
+pub fn activate_existing_third_party_virtual_in_ccd(
+    extend_with_existing: bool,
+) -> Option<VddDisplayInfo> {
+    win_ccd::activate_existing_third_party_virtual_in_ccd(extend_with_existing)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn activate_existing_third_party_virtual_in_ccd(
+    _extend_with_existing: bool,
+) -> Option<VddDisplayInfo> {
+    None
+}
+
+/// Returns an already-attached virtual display (another remote software's virtual display such as
+/// UU GameViewer / MuMu / ToDesk / Oray / Parsec / DeskIn, or an already-active `MttVDD`) so
+/// AetherDesk can reuse it directly instead of creating a conflicting virtual display.
+///
+/// Preference order among attached virtual displays (`width > 0 && height > 0`):
+/// 1. A virtual display different from `prefer_different_from` (preferring third-party virtual
+///    screens over `MttVDD`, and non-primary before primary so Screen 1 stays undisturbed).
+/// 2. Any attached virtual display (including `prefer_different_from` itself when the caller is
+///    already streaming an existing virtual screen and requests "+ 虚拟屏").
+pub fn find_existing_virtual_display(
+    displays: &[DisplayEntry],
+    prefer_different_from: Option<&str>,
+) -> Option<DisplayEntry> {
+    let virtuals: Vec<&DisplayEntry> = displays
+        .iter()
+        .filter(|d| d.attached && d.width > 0 && d.height > 0 && d.owner.is_virtual())
+        .collect();
+    if virtuals.is_empty() {
+        return None;
+    }
+    let is_diff = |d: &&DisplayEntry| {
+        prefer_different_from.is_none_or(|cur| !d.device_name.eq_ignore_ascii_case(cur))
+    };
+    let pick_best = |pool: &[&DisplayEntry]| -> Option<DisplayEntry> {
+        pool.iter()
+            .copied()
+            .find(|d| d.owner.is_third_party_virtual() && !d.is_primary)
+            .or_else(|| pool.iter().copied().find(|d| d.owner.is_third_party_virtual()))
+            .or_else(|| pool.iter().copied().find(|d| !d.is_primary))
+            .or_else(|| pool.first().copied())
+            .cloned()
+    };
+    let different: Vec<&DisplayEntry> = virtuals.iter().copied().filter(is_diff).collect();
+    if !different.is_empty() {
+        return pick_best(&different);
+    }
+    pick_best(&virtuals)
 }
 
 /// Preserves all pre-existing Screen 1 targets in `snap` while activating `target_mtt_count`
@@ -2370,5 +2661,87 @@ mod tests {
             &with_phys,
             &[(0, 100, 1), (0, 100, 2)]
         ));
+    }
+
+    #[test]
+    fn classifies_modern_remote_vdds_and_reuses_existing_virtual_display() {
+        assert_eq!(
+            classify_display(r"ROOT\DISPLAY\0002", "MuMu Virtual Display Adapter"),
+            DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::MuMu)
+        );
+        assert_eq!(
+            classify_display("", "ToDesk Virtual Display Adapter"),
+            DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::ToDesk)
+        );
+        assert_eq!(
+            classify_display("", "DeskIn Virtual Display"),
+            DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::DeskIn)
+        );
+        assert_eq!(
+            classify_display("", "RustDesk Virtual Display"),
+            DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::RemoteVdd)
+        );
+        assert_eq!(
+            classify_display("", "SomeVendor Indirect Display"),
+            DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::OtherVirtual)
+        );
+        assert!(DisplayOwner::Mtt.is_virtual());
+        assert!(!DisplayOwner::Mtt.is_third_party_virtual());
+        assert!(DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::GameViewer).is_virtual());
+        assert!(DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::GameViewer).is_third_party_virtual());
+        assert!(!DisplayOwner::Physical.is_virtual());
+
+        // Case 1: Physical Screen 1 + UU GameViewer Screen 2 -> reuse UU GameViewer Screen 2.
+        let phys_and_uu = vec![
+            mk_entry(r"\\.\DISPLAY1", DisplayOwner::Physical, true, 2560, 1440),
+            mk_entry(
+                r"\\.\DISPLAY35",
+                DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::GameViewer),
+                false,
+                2560,
+                1440,
+            ),
+        ];
+        let picked = find_existing_virtual_display(&phys_and_uu, Some(r"\\.\DISPLAY1"))
+            .expect("must reuse existing UU GameViewer virtual screen");
+        assert_eq!(picked.device_name, r"\\.\DISPLAY35");
+
+        // Case 2: Already streaming UU GameViewer Screen 1 alone -> reuse it instead of spawning MttVDD.
+        let uu_only = vec![mk_entry(
+            r"\\.\DISPLAY35",
+            DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::GameViewer),
+            true,
+            2560,
+            1440,
+        )];
+        let picked_same = find_existing_virtual_display(&uu_only, Some(r"\\.\DISPLAY35"))
+            .expect("must reuse active UU GameViewer display rather than creating a conflict");
+        assert_eq!(picked_same.device_name, r"\\.\DISPLAY35");
+
+        // Case 3: Physical display only -> returns None so MttVDD can be created cleanly.
+        let phys_only = vec![mk_entry(
+            r"\\.\DISPLAY1",
+            DisplayOwner::Physical,
+            true,
+            2560,
+            1440,
+        )];
+        assert_eq!(find_existing_virtual_display(&phys_only, Some(r"\\.\DISPLAY1")), None);
+
+        // Case 4: Both MttVDD and third-party virtual present -> prefer third-party non-primary.
+        let both_virtual = vec![
+            mk_entry(r"\\.\DISPLAY1", DisplayOwner::Physical, true, 1920, 1080),
+            mk_entry(r"\\.\DISPLAY2", DisplayOwner::Mtt, false, 1920, 1080),
+            mk_entry(
+                r"\\.\DISPLAY35",
+                DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::ToDesk),
+                false,
+                1920,
+                1080,
+            ),
+        ];
+        let picked_tp = find_existing_virtual_display(&both_virtual, Some(r"\\.\DISPLAY1"))
+            .expect("must pick third-party virtual display");
+        assert_eq!(picked_tp.device_name, r"\\.\DISPLAY35");
     }
 }

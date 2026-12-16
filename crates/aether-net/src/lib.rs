@@ -5410,36 +5410,114 @@ async fn build_dir_listing_response(requested: Option<&str>) -> FileTransferFram
                 .unwrap_or(fallback)
         };
 
-        if matches!(req_owned.as_deref(), Some("")) {
+        // Default (`None` or empty `Some("")`) ALWAYS lists all drives / computer roots (`This PC`)
+        // instead of opening a single user folder (especially important when running as `SYSTEM`).
+        let show_roots = req_owned
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty);
+        if show_roots {
             let mut entries = Vec::new();
             #[cfg(target_os = "windows")]
             {
-                for letter in b'A'..=b'Z' {
-                    let root = format!("{}:\\", letter as char);
-                    if Path::new(&root).exists() {
-                        entries.push(RemoteDirEntry {
-                            name: root.clone(),
-                            path: root,
-                            is_dir: true,
-                            size: 0,
-                            modified_unix: 0,
-                        });
-                    }
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn GetLogicalDrives() -> u32;
+                    fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+                    fn GetVolumeInformationW(
+                        lp_root_path_name: *const u16,
+                        lp_volume_name_buffer: *mut u16,
+                        n_volume_name_size: u32,
+                        lp_volume_serial_number: *mut u32,
+                        lp_maximum_component_length: *mut u32,
+                        lp_file_system_flags: *mut u32,
+                        lp_file_system_name_buffer: *mut u16,
+                        n_file_system_name_size: u32,
+                    ) -> i32;
                 }
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let home = default_home();
-                if home != Path::new("/") && home.exists() {
-                    let home_str = home.display().to_string();
+                const DRIVE_REMOVABLE: u32 = 2;
+                const DRIVE_FIXED: u32 = 3;
+                const DRIVE_REMOTE: u32 = 4;
+                const DRIVE_CDROM: u32 = 5;
+                const DRIVE_RAMDISK: u32 = 6;
+
+                let mask = unsafe { GetLogicalDrives() };
+                for bit in 0u32..26u32 {
+                    if (mask & (1u32 << bit)) == 0 {
+                        continue;
+                    }
+                    let letter = (b'A' + bit as u8) as char;
+                    let root = format!("{letter}:\\");
+                    let root_w: Vec<u16> =
+                        root.encode_utf16().chain(std::iter::once(0)).collect();
+                    let dtype = unsafe { GetDriveTypeW(root_w.as_ptr()) };
+                    if dtype <= 1 {
+                        continue;
+                    }
+                    let vol_label = if dtype == DRIVE_FIXED
+                        || dtype == DRIVE_RAMDISK
+                        || (dtype == DRIVE_REMOVABLE && letter != 'A' && letter != 'B')
+                    {
+                        let mut vbuf = [0u16; 128];
+                        let ok = unsafe {
+                            GetVolumeInformationW(
+                                root_w.as_ptr(),
+                                vbuf.as_mut_ptr(),
+                                vbuf.len() as u32,
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                0,
+                            )
+                        };
+                        if ok != 0 {
+                            let end = vbuf.iter().position(|&c| c == 0).unwrap_or(vbuf.len());
+                            let s = String::from_utf16_lossy(&vbuf[..end]).trim().to_string();
+                            if s.is_empty() { None } else { Some(s) }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let fallback_kind = match dtype {
+                        DRIVE_FIXED => "本地磁盘",
+                        DRIVE_REMOVABLE => "可移动磁盘",
+                        DRIVE_REMOTE => "网络驱动器",
+                        DRIVE_CDROM => "光驱",
+                        DRIVE_RAMDISK => "内存盘",
+                        _ => "磁盘",
+                    };
+                    let name = match vol_label {
+                        Some(lbl) => format!("{root} ({lbl})"),
+                        None => format!("{root} ({fallback_kind})"),
+                    };
                     entries.push(RemoteDirEntry {
-                        name: format!("主目录 ({home_str})"),
-                        path: home_str,
+                        name,
+                        path: root,
                         is_dir: true,
                         size: 0,
                         modified_unix: 0,
                     });
                 }
+                if entries.is_empty() {
+                    for letter in b'A'..=b'Z' {
+                        let root = format!("{}:\\", letter as char);
+                        if Path::new(&root).exists() {
+                            entries.push(RemoteDirEntry {
+                                name: root.clone(),
+                                path: root,
+                                is_dir: true,
+                                size: 0,
+                                modified_unix: 0,
+                            });
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
                 entries.push(RemoteDirEntry {
                     name: "/ (根目录)".into(),
                     path: "/".into(),
@@ -5450,7 +5528,7 @@ async fn build_dir_listing_response(requested: Option<&str>) -> FileTransferFram
                 #[cfg(target_os = "macos")]
                 if Path::new("/Volumes").exists() {
                     entries.push(RemoteDirEntry {
-                        name: "/Volumes (外接卷)".into(),
+                        name: "/Volumes (全部磁盘与外接卷)".into(),
                         path: "/Volumes".into(),
                         is_dir: true,
                         size: 0,
@@ -5458,17 +5536,43 @@ async fn build_dir_listing_response(requested: Option<&str>) -> FileTransferFram
                     });
                 }
                 #[cfg(target_os = "linux")]
-                for (mount_path, label) in [("/mnt", "/mnt (挂载点)"), ("/media", "/media (媒体卷)")]
                 {
-                    if Path::new(mount_path).exists() {
-                        entries.push(RemoteDirEntry {
-                            name: label.into(),
-                            path: mount_path.into(),
-                            is_dir: true,
-                            size: 0,
-                            modified_unix: 0,
-                        });
+                    for (mount_path, label) in
+                        [("/mnt", "/mnt (挂载点)"), ("/media", "/media (媒体卷)")]
+                    {
+                        if Path::new(mount_path).exists() {
+                            entries.push(RemoteDirEntry {
+                                name: label.into(),
+                                path: mount_path.into(),
+                                is_dir: true,
+                                size: 0,
+                                modified_unix: 0,
+                            });
+                        }
                     }
+                    if let Ok(user) = std::env::var("USER") {
+                        let run_media = format!("/run/media/{user}");
+                        if Path::new(&run_media).exists() {
+                            entries.push(RemoteDirEntry {
+                                name: format!("{run_media} (移动存储)"),
+                                path: run_media,
+                                is_dir: true,
+                                size: 0,
+                                modified_unix: 0,
+                            });
+                        }
+                    }
+                }
+                let home = default_home();
+                if home != Path::new("/") && home.exists() {
+                    let home_str = home.display().to_string();
+                    entries.push(RemoteDirEntry {
+                        name: format!("主目录 ({home_str})"),
+                        path: home_str,
+                        is_dir: true,
+                        size: 0,
+                        modified_unix: 0,
+                    });
                 }
             }
             return FileTransferFrame::ListDirResponse {
@@ -7063,5 +7167,28 @@ mod realtime_cc_tests {
         assert!(is_fast_direct_path(Some(&good_p2p)));
         assert!(!is_fast_direct_path(Some(&bloated_p2p)));
         assert!(!is_fast_direct_path(Some(&relay)));
+    }
+
+    #[tokio::test]
+    async fn default_dir_listing_shows_drives_and_roots_not_single_folder() {
+        for req in [None, Some(""), Some("   ")] {
+            let resp = build_dir_listing_response(req).await;
+            match resp {
+                FileTransferFrame::ListDirResponse {
+                    ok,
+                    resolved_path,
+                    parent_path,
+                    entries,
+                    error,
+                } => {
+                    assert!(ok, "expected ok listing, got error={error:?}");
+                    assert_eq!(resolved_path, "This PC");
+                    assert_eq!(parent_path, None);
+                    assert!(!entries.is_empty(), "expected at least one root/drive entry");
+                    assert!(entries.iter().all(|e| e.is_dir));
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
     }
 }

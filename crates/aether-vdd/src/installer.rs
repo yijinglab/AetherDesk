@@ -22,6 +22,15 @@ pub const OFFICIAL_MTTVDD_ZIP_SHA256: &str =
     "9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066";
 pub const OFFICIAL_MTTVDD_ZIP_SIZE: usize = 189_381;
 
+/// Offline embedded copy of the official SignPath-signed MttVDD driver-only archive (185 KB, MIT).
+/// Bundled into Windows binaries so one-click virtual display install works with zero downloads.
+#[cfg(any(target_os = "windows", test))]
+pub const EMBEDDED_MTTVDD_ZIP: &[u8] =
+    include_bytes!("../assets/VirtualDisplayDriver-x64.Driver.Only.zip");
+
+#[cfg(any(target_os = "windows", test))]
+const _: () = assert!(EMBEDDED_MTTVDD_ZIP.len() == OFFICIAL_MTTVDD_ZIP_SIZE);
+
 pub const DEFAULT_INSTALL_DIR: &str = r"C:\VirtualDisplayDriver";
 pub const BOOT_GUARD_TASK_NAME: &str = "AetherDeskVddBootGuard";
 
@@ -74,49 +83,92 @@ mod imp {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryW(lp_lib_file_name: *const u16) -> isize;
-        fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const c_void;
-        fn FreeLibrary(h_lib_module: isize) -> i32;
         fn GetLastError() -> u32;
     }
 
-    struct DynamicLib(isize);
-
-    impl DynamicLib {
-        fn load(dll_name: &str) -> Result<Self, VddError> {
-            let wide: Vec<u16> = dll_name.encode_utf16().chain(std::iter::once(0)).collect();
-            let h = unsafe { LoadLibraryW(wide.as_ptr()) };
-            if h == 0 {
-                return Err(VddError::PnpControl(format!(
-                    "failed to load {dll_name} (Win32 error {})",
-                    unsafe { GetLastError() }
-                )));
-            }
-            Ok(Self(h))
-        }
-
-        unsafe fn symbol<T>(&self, name_nul: &[u8]) -> Result<T, VddError> {
-            let ptr = GetProcAddress(self.0, name_nul.as_ptr());
-            if ptr.is_null() {
-                let sym = String::from_utf8_lossy(
-                    name_nul.strip_suffix(&[0]).unwrap_or(name_nul),
-                );
-                return Err(VddError::PnpControl(format!(
-                    "missing Win32 symbol {sym} (error {})",
-                    GetLastError()
-                )));
-            }
-            Ok(std::mem::transmute_copy(&ptr))
-        }
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptQueryObject(
+            dw_object_type: u32,
+            pv_object: *const c_void,
+            dw_expected_content_type_flags: u32,
+            dw_expected_format_type_flags: u32,
+            dw_flags: u32,
+            pdw_msg_and_cert_encoding_type: *mut u32,
+            pdw_content_type: *mut u32,
+            pdw_format_type: *mut u32,
+            ph_cert_store: *mut *mut c_void,
+            ph_msg: *mut *mut c_void,
+            ppv_context: *mut *const c_void,
+        ) -> i32;
+        fn CertOpenStore(
+            lpsz_store_provider: *const c_void,
+            dw_encoding_type: u32,
+            h_crypt_prov: usize,
+            dw_flags: u32,
+            pv_para: *const c_void,
+        ) -> *mut c_void;
+        fn CertEnumCertificatesInStore(
+            h_cert_store: *mut c_void,
+            p_prev_cert_context: *const c_void,
+        ) -> *const c_void;
+        fn CertAddCertificateContextToStore(
+            h_cert_store: *mut c_void,
+            p_cert_context: *const c_void,
+            dw_add_disposition: u32,
+            pp_store_context: *mut *const c_void,
+        ) -> i32;
+        fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
     }
 
-    impl Drop for DynamicLib {
-        fn drop(&mut self) {
-            if self.0 != 0 {
-                unsafe {
-                    let _ = FreeLibrary(self.0);
-                }
-            }
+    #[link(name = "newdev")]
+    extern "system" {
+        fn UpdateDriverForPlugAndPlayDevicesW(
+            hwnd_parent: isize,
+            hardware_id: *const u16,
+            full_inf_path: *const u16,
+            install_flags: u32,
+            b_reboot_required: *mut i32,
+        ) -> i32;
+    }
+
+    #[link(name = "setupapi")]
+    extern "system" {
+        fn SetupDiCreateDeviceInfoList(class_guid: *const WinGuid, hwnd_parent: isize) -> isize;
+        fn SetupDiCreateDeviceInfoW(
+            device_info_set: isize,
+            device_name: *const u16,
+            class_guid: *const WinGuid,
+            device_description: *const u16,
+            hwnd_parent: isize,
+            creation_flags: u32,
+            device_info_data: *mut SpDevinfoData,
+        ) -> i32;
+        fn SetupDiSetDeviceRegistryPropertyW(
+            device_info_set: isize,
+            device_info_data: *mut SpDevinfoData,
+            property: u32,
+            property_buffer: *const u8,
+            property_buffer_size: u32,
+        ) -> i32;
+        fn SetupDiCallClassInstaller(
+            install_function: u32,
+            device_info_set: isize,
+            device_info_data: *mut SpDevinfoData,
+        ) -> i32;
+        fn SetupDiDestroyDeviceInfoList(device_info_set: isize) -> i32;
+    }
+
+    fn schtasks_exe_path() -> PathBuf {
+        let sys_root = std::env::var_os("SystemRoot")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let full = sys_root.join("System32").join("schtasks.exe");
+        if full.exists() {
+            full
+        } else {
+            PathBuf::from("schtasks.exe")
         }
     }
 
@@ -311,27 +363,6 @@ mod imp {
     /// into `LocalMachine\TrustedPublisher` so driver installation is silent and never stalls on
     /// an interactive Windows Security confirmation prompt.
     fn trust_catalog_signer_cert(cat_path: &Path) -> Result<usize, VddError> {
-        type CryptQueryObjectFn = unsafe extern "system" fn(
-            u32,
-            *const c_void,
-            u32,
-            u32,
-            u32,
-            *mut u32,
-            *mut u32,
-            *mut u32,
-            *mut *mut c_void,
-            *mut *mut c_void,
-            *mut *const c_void,
-        ) -> i32;
-        type CertOpenStoreFn =
-            unsafe extern "system" fn(*const c_void, u32, usize, u32, *const c_void) -> *mut c_void;
-        type CertEnumCertificatesInStoreFn =
-            unsafe extern "system" fn(*mut c_void, *const c_void) -> *const c_void;
-        type CertAddCertificateContextToStoreFn =
-            unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut *const c_void) -> i32;
-        type CertCloseStoreFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
-
         const CERT_QUERY_OBJECT_FILE: u32 = 1;
         const CERT_QUERY_CONTENT_FLAG_ALL: u32 = 0x0000_3FFF;
         const CERT_QUERY_FORMAT_FLAG_ALL: u32 = 0x0000_000E;
@@ -340,23 +371,10 @@ mod imp {
         const CERT_STORE_OPEN_EXISTING_FLAG: u32 = 0x0000_4000;
         const CERT_STORE_ADD_REPLACE_EXISTING: u32 = 3;
 
-        let crypt32 = DynamicLib::load("crypt32.dll")?;
-        let (query_obj, open_store, enum_certs, add_cert, close_store) = unsafe {
-            (
-                crypt32.symbol::<CryptQueryObjectFn>(b"CryptQueryObject\0")?,
-                crypt32.symbol::<CertOpenStoreFn>(b"CertOpenStore\0")?,
-                crypt32.symbol::<CertEnumCertificatesInStoreFn>(b"CertEnumCertificatesInStore\0")?,
-                crypt32.symbol::<CertAddCertificateContextToStoreFn>(
-                    b"CertAddCertificateContextToStore\0",
-                )?,
-                crypt32.symbol::<CertCloseStoreFn>(b"CertCloseStore\0")?,
-            )
-        };
-
         let cat_w = to_wide_nul(&cat_path.to_string_lossy());
         let mut src_store: *mut c_void = std::ptr::null_mut();
         let ok = unsafe {
-            query_obj(
+            CryptQueryObject(
                 CERT_QUERY_OBJECT_FILE,
                 cat_w.as_ptr().cast::<c_void>(),
                 CERT_QUERY_CONTENT_FLAG_ALL,
@@ -380,7 +398,7 @@ mod imp {
 
         let store_name_w = to_wide_nul("TrustedPublisher");
         let dst_store = unsafe {
-            open_store(
+            CertOpenStore(
                 CERT_STORE_PROV_SYSTEM_W,
                 0,
                 0,
@@ -390,7 +408,7 @@ mod imp {
         };
         if dst_store.is_null() {
             unsafe {
-                let _ = close_store(src_store, 0);
+                let _ = CertCloseStore(src_store, 0);
             }
             return Err(VddError::PnpControl(format!(
                 "CertOpenStore(LocalMachine\\TrustedPublisher) failed (error {})",
@@ -401,12 +419,12 @@ mod imp {
         let mut added = 0usize;
         let mut cursor: *const c_void = std::ptr::null();
         loop {
-            cursor = unsafe { enum_certs(src_store, cursor) };
+            cursor = unsafe { CertEnumCertificatesInStore(src_store, cursor) };
             if cursor.is_null() {
                 break;
             }
             if unsafe {
-                add_cert(
+                CertAddCertificateContextToStore(
                     dst_store,
                     cursor,
                     CERT_STORE_ADD_REPLACE_EXISTING,
@@ -418,8 +436,8 @@ mod imp {
             }
         }
         unsafe {
-            let _ = close_store(dst_store, 0);
-            let _ = close_store(src_store, 0);
+            let _ = CertCloseStore(dst_store, 0);
+            let _ = CertCloseStore(src_store, 0);
         }
         Ok(added)
     }
@@ -427,35 +445,11 @@ mod imp {
     /// Creates a root-enumerated `Root\MttVDD` PnP device node under Display class if one does not
     /// exist yet, then binds `inf_path` via `UpdateDriverForPlugAndPlayDevicesW`.
     fn create_and_bind_root_vdd_device(inf_path: &Path) -> Result<bool, VddError> {
-        type SetupDiCreateDeviceInfoListFn =
-            unsafe extern "system" fn(*const WinGuid, isize) -> isize;
-        type SetupDiCreateDeviceInfoWFn = unsafe extern "system" fn(
-            isize,
-            *const u16,
-            *const WinGuid,
-            *const u16,
-            isize,
-            u32,
-            *mut SpDevinfoData,
-        ) -> i32;
-        type SetupDiSetDeviceRegistryPropertyWFn =
-            unsafe extern "system" fn(isize, *mut SpDevinfoData, u32, *const u8, u32) -> i32;
-        type SetupDiCallClassInstallerFn =
-            unsafe extern "system" fn(u32, isize, *mut SpDevinfoData) -> i32;
-        type SetupDiDestroyDeviceInfoListFn = unsafe extern "system" fn(isize) -> i32;
-        type UpdateDriverFn =
-            unsafe extern "system" fn(isize, *const u16, *const u16, u32, *mut i32) -> i32;
-
         const DICD_GENERATE_ID: u32 = 0x0000_0001;
         const SPDRP_HARDWAREID: u32 = 0x0000_0001;
         const DIF_REMOVE: u32 = 0x0000_0005;
         const DIF_REGISTERDEVICE: u32 = 0x0000_0019;
         const INSTALLFLAG_FORCE: u32 = 0x0000_0001;
-
-        let newdev = DynamicLib::load("newdev.dll")?;
-        let update_driver = unsafe {
-            newdev.symbol::<UpdateDriverFn>(b"UpdateDriverForPlugAndPlayDevicesW\0")?
-        };
 
         let mut created_node = false;
         let mut dev_info_set: isize = -1;
@@ -465,27 +459,8 @@ mod imp {
             dev_inst: 0,
             reserved: 0,
         };
-        let setupapi_opt = if pnp::find_vdd_instance_id().is_err() {
-            let setupapi = DynamicLib::load("setupapi.dll")?;
-            let (create_list, create_info, set_prop, call_inst, destroy_list) = unsafe {
-                (
-                    setupapi.symbol::<SetupDiCreateDeviceInfoListFn>(
-                        b"SetupDiCreateDeviceInfoList\0",
-                    )?,
-                    setupapi.symbol::<SetupDiCreateDeviceInfoWFn>(b"SetupDiCreateDeviceInfoW\0")?,
-                    setupapi.symbol::<SetupDiSetDeviceRegistryPropertyWFn>(
-                        b"SetupDiSetDeviceRegistryPropertyW\0",
-                    )?,
-                    setupapi.symbol::<SetupDiCallClassInstallerFn>(
-                        b"SetupDiCallClassInstaller\0",
-                    )?,
-                    setupapi.symbol::<SetupDiDestroyDeviceInfoListFn>(
-                        b"SetupDiDestroyDeviceInfoList\0",
-                    )?,
-                )
-            };
-
-            dev_info_set = unsafe { create_list(&GUID_DEVCLASS_DISPLAY, 0) };
+        if pnp::find_vdd_instance_id().is_err() {
+            dev_info_set = unsafe { SetupDiCreateDeviceInfoList(&GUID_DEVCLASS_DISPLAY, 0) };
             if dev_info_set == -1 || dev_info_set == 0 {
                 return Err(VddError::PnpControl(format!(
                     "SetupDiCreateDeviceInfoList failed (error {})",
@@ -496,7 +471,7 @@ mod imp {
             let class_name_w = to_wide_nul("Display");
             let desc_w = to_wide_nul("Virtual Display Driver");
             let ok_info = unsafe {
-                create_info(
+                SetupDiCreateDeviceInfoW(
                     dev_info_set,
                     class_name_w.as_ptr(),
                     &GUID_DEVCLASS_DISPLAY,
@@ -509,7 +484,7 @@ mod imp {
             if ok_info == 0 {
                 let err = unsafe { GetLastError() };
                 unsafe {
-                    let _ = destroy_list(dev_info_set);
+                    let _ = SetupDiDestroyDeviceInfoList(dev_info_set);
                 }
                 return Err(VddError::PnpControl(format!(
                     "SetupDiCreateDeviceInfoW failed (error {err})"
@@ -520,7 +495,7 @@ mod imp {
             let mut hwid_multi_w = to_wide_nul(r"Root\MttVDD");
             hwid_multi_w.push(0);
             let ok_prop = unsafe {
-                set_prop(
+                SetupDiSetDeviceRegistryPropertyW(
                     dev_info_set,
                     &mut dev_info_data,
                     SPDRP_HARDWAREID,
@@ -531,34 +506,32 @@ mod imp {
             if ok_prop == 0 {
                 let err = unsafe { GetLastError() };
                 unsafe {
-                    let _ = destroy_list(dev_info_set);
+                    let _ = SetupDiDestroyDeviceInfoList(dev_info_set);
                 }
                 return Err(VddError::PnpControl(format!(
                     "SetupDiSetDeviceRegistryPropertyW(SPDRP_HARDWAREID) failed (error {err})"
                 )));
             }
 
-            let ok_reg = unsafe { call_inst(DIF_REGISTERDEVICE, dev_info_set, &mut dev_info_data) };
+            let ok_reg =
+                unsafe { SetupDiCallClassInstaller(DIF_REGISTERDEVICE, dev_info_set, &mut dev_info_data) };
             if ok_reg == 0 {
                 let err = unsafe { GetLastError() };
                 unsafe {
-                    let _ = destroy_list(dev_info_set);
+                    let _ = SetupDiDestroyDeviceInfoList(dev_info_set);
                 }
                 return Err(VddError::PnpControl(format!(
                     "SetupDiCallClassInstaller(DIF_REGISTERDEVICE) failed (error {err})"
                 )));
             }
             created_node = true;
-            Some((setupapi, call_inst, destroy_list))
-        } else {
-            None
-        };
+        }
 
         let hwid_w = to_wide_nul(r"Root\MttVDD");
         let inf_w = to_wide_nul(&inf_path.to_string_lossy());
         let mut reboot_required: i32 = 0;
         let bind_ok = unsafe {
-            update_driver(
+            UpdateDriverForPlugAndPlayDevicesW(
                 0,
                 hwid_w.as_ptr(),
                 inf_w.as_ptr(),
@@ -572,14 +545,14 @@ mod imp {
             0
         };
 
-        if let Some((_lib, call_inst, destroy_list)) = setupapi_opt {
+        if dev_info_set != -1 && dev_info_set != 0 {
             if bind_ok == 0 && created_node {
                 unsafe {
-                    let _ = call_inst(DIF_REMOVE, dev_info_set, &mut dev_info_data);
+                    let _ = SetupDiCallClassInstaller(DIF_REMOVE, dev_info_set, &mut dev_info_data);
                 }
             }
             unsafe {
-                let _ = destroy_list(dev_info_set);
+                let _ = SetupDiDestroyDeviceInfoList(dev_info_set);
             }
         }
 
@@ -595,7 +568,7 @@ mod imp {
 
     pub fn register_vdd_boot_guard_task(aether_exe: &Path) -> Result<(), VddError> {
         let tr = format!("\"{}\" --vdd-boot-guard", aether_exe.to_string_lossy());
-        let out = Command::new("schtasks.exe")
+        let out = Command::new(schtasks_exe_path())
             .args([
                 "/Create",
                 "/F",
@@ -624,7 +597,7 @@ mod imp {
     }
 
     pub fn remove_vdd_boot_guard_task() {
-        let _ = Command::new("schtasks.exe")
+        let _ = Command::new(schtasks_exe_path())
             .args(["/Delete", "/F", "/TN", BOOT_GUARD_TASK_NAME])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
@@ -722,7 +695,7 @@ mod imp {
                 ),
             }
 
-            let add_out = Command::new("pnputil")
+            let add_out = Command::new(pnp::pnputil_exe_path())
                 .args(["/add-driver", &inf_dst.to_string_lossy()])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output()
@@ -823,6 +796,50 @@ mod imp {
         install_result
     }
 
+    /// Installs the official SignPath-signed `MttVDD` driver completely offline from the archive
+    /// embedded in the Windows executable (zero network / GitHub access).
+    pub fn install_bundled_mttvdd(aether_exe: &Path) -> Result<VddInstallReport, VddError> {
+        install_mttvdd_from_verified_zip(EMBEDDED_MTTVDD_ZIP, aether_exe)
+    }
+
+    /// Lightweight post-update / startup self-sync for an ALREADY-installed `MttVDD` driver:
+    /// - Never downloads anything and never reinstalls the Windows PnP driver.
+    /// - Refreshes `AetherDeskVddBootGuard` so it points at the updated `aether_exe` path.
+    /// - Restores `HKLM\...\VDDPATH` or `vdd_settings.xml` if missing, and clears any Code 43 fault
+    ///   back into safe dormant state so the driver keeps working permanently across app updates.
+    pub fn ensure_installed_vdd_synced_after_update(aether_exe: &Path) -> bool {
+        if pnp::query_vdd_device_state() == VddDeviceState::NotInstalled {
+            return false;
+        }
+        let install_dir = PathBuf::from(DEFAULT_INSTALL_DIR);
+        let xml_path = xml::settings_path();
+        if !xml_path.exists() {
+            if let Some(parent) = xml_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let preferred = host::resolve_preferred_virtual_profile(None).resolution();
+            let ready_xml = xml::default_vdd_settings_xml(1, "default", preferred);
+            let _ = std::fs::write(&xml_path, &ready_xml);
+        }
+        if install_dir.exists() {
+            let _ = set_vdd_registry_path(&install_dir);
+        }
+        if host::is_managed_by_aether() {
+            if let Err(err) = register_vdd_boot_guard_task(aether_exe) {
+                tracing::debug!("non-fatal: boot-guard task refresh skipped ({err})");
+            }
+            // If MttVDD was left in a faulted PnP problem state (e.g. Code 43) while no remote
+            // session owns it, reset it cleanly to soft-disabled dormancy so the next connect wakes.
+            if pnp::query_vdd_problem_code().is_some()
+                && (!host::owner_marker_present() || host::has_stale_owner_marker())
+            {
+                let _ = pnp::disable_vdd_device();
+                host::clear_owner_marker();
+            }
+        }
+        true
+    }
+
     pub fn uninstall_mttvdd() -> Result<(), VddError> {
         remove_vdd_boot_guard_task();
         let xml_path = xml::settings_path();
@@ -849,9 +866,20 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 pub use imp::{
+    ensure_installed_vdd_synced_after_update, install_bundled_mttvdd,
     install_mttvdd_from_verified_zip, register_vdd_boot_guard_task, remove_vdd_boot_guard_task,
     uninstall_mttvdd,
 };
+
+#[cfg(not(target_os = "windows"))]
+pub fn install_bundled_mttvdd(_aether_exe: &Path) -> Result<VddInstallReport, VddError> {
+    Err(VddError::UnsupportedPlatform)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_installed_vdd_synced_after_update(_aether_exe: &Path) -> bool {
+    false
+}
 
 #[cfg(not(target_os = "windows"))]
 pub fn install_mttvdd_from_verified_zip(
@@ -873,3 +901,14 @@ pub fn register_vdd_boot_guard_task(_aether_exe: &Path) -> Result<(), VddError> 
 
 #[cfg(not(target_os = "windows"))]
 pub fn remove_vdd_boot_guard_task() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_mttvdd_zip_matches_pinned_size_and_magic() {
+        assert_eq!(EMBEDDED_MTTVDD_ZIP.len(), OFFICIAL_MTTVDD_ZIP_SIZE);
+        assert!(EMBEDDED_MTTVDD_ZIP.starts_with(b"PK\x03\x04"));
+    }
+}

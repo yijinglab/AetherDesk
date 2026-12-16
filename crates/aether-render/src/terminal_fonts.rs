@@ -21,7 +21,11 @@ fn default_line_height_pct() -> u16 {
     DEFAULT_LINE_HEIGHT_PCT
 }
 
-/// User-customizable terminal typography preferences persisted locally on the Viewer machine.
+fn default_true() -> bool {
+    true
+}
+
+/// User-customizable terminal typography & styling preferences persisted locally on the Viewer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalFontPrefs {
     /// Selected monospace family (`"Auto"` = platform default, or e.g. `"JetBrains Mono"`).
@@ -39,6 +43,11 @@ pub struct TerminalFontPrefs {
     /// Line-height percentage (`105` compact, `115` standard, `130` relaxed).
     #[serde(default = "default_line_height_pct")]
     pub line_height_pct: u16,
+    /// When `true` (default), ignore noisy remote shell prompt themes (RGB backgrounds, Nerd Font
+    /// PUA glyphs, clashing custom styles) on the normal shell screen and redraw clean local
+    /// Tokyo-Night semantic styling on the Viewer (full TUI alternate screens remain untouched).
+    #[serde(default = "default_true")]
+    pub restyle_theme: bool,
 }
 
 impl Default for TerminalFontPrefs {
@@ -49,6 +58,7 @@ impl Default for TerminalFontPrefs {
             cjk_fallback: default_auto(),
             font_size: DEFAULT_FONT_PX,
             line_height_pct: DEFAULT_LINE_HEIGHT_PCT,
+            restyle_theme: true,
         }
     }
 }

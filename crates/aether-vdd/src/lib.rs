@@ -510,6 +510,47 @@ impl SessionDisplay {
 
         let _lock = lifecycle_lock();
         let pre_snap = display::capture_topology_snapshot();
+        let current_dev = self
+            .device_name
+            .as_deref()
+            .or(self.primary_borrowed_device.as_deref());
+
+        // Conflict-avoidance rule: if ANY virtual display (another remote app's virtual display
+        // such as UU GameViewer / MuMu / ToDesk / Oray / Parsec / DeskIn, or an already-active
+        // MttVDD) is ALREADY attached, reuse it directly instead of creating a conflicting second
+        // virtual display!
+        if let Some(existing) =
+            display::find_existing_virtual_display(&pre_snap.active_displays, current_dev)
+        {
+            tracing::info!(
+                "reusing existing active virtual display {} ({}, owner={:?}) instead of creating a conflicting virtual screen",
+                existing.device_name,
+                existing.device_string,
+                existing.owner
+            );
+            if self.primary_borrowed_device.is_none() {
+                if let Some(cur) = current_dev {
+                    if !cur.eq_ignore_ascii_case(&existing.device_name) {
+                        self.primary_borrowed_device = Some(cur.to_string());
+                    }
+                }
+            }
+            self.device_name = Some(existing.device_name.clone());
+            return Ok(existing.to_vdd_info());
+        }
+
+        // Also check whether another remote software's virtual display already exposes a ready
+        // CCD target (`targetAvailable == true`) before waking `MttVDD`.
+        if let Some(reused) = display::activate_existing_third_party_virtual_in_ccd(true) {
+            tracing::info!(
+                "activated existing third-party virtual display {} ({}) instead of creating MttVDD",
+                reused.device_name,
+                reused.device_string
+            );
+            self.device_name = Some(reused.device_name.clone());
+            return Ok(reused);
+        }
+
         let pre_mtt_names: Vec<String> = pre_snap
             .active_displays
             .iter()
@@ -741,6 +782,55 @@ impl SessionDisplay {
 
         let _lock = lifecycle_lock();
         let pre_snap = display::capture_topology_snapshot();
+
+        // Conflict-avoidance rule: if another remote app's virtual display (or another already
+        // active virtual screen different from the currently dark display) is already online while
+        // the physical HDMI monitor is powered off, switch directly to that existing virtual
+        // screen instead of spinning up a conflicting MttVDD!
+        if let Some(existing) = display::find_existing_virtual_display(
+            &pre_snap.active_displays,
+            self.device_name.as_deref(),
+        )
+        .filter(|d| {
+            self.device_name
+                .as_deref()
+                .is_none_or(|cur| !d.device_name.eq_ignore_ascii_case(cur))
+        }) {
+            tracing::info!(
+                "physical display offline; reusing existing active virtual display {} ({}, owner={:?}) instead of creating MttVDD",
+                existing.device_name,
+                existing.device_string,
+                existing.owner
+            );
+            self.plan = HostDisplayPlan::Borrow {
+                device_name: existing.device_name.clone(),
+                owner: existing.owner,
+            };
+            self.owned = false;
+            self.device_name = Some(existing.device_name.clone());
+            return Ok(existing.to_vdd_info());
+        }
+
+        if let Some(reused) = display::activate_existing_third_party_virtual_in_ccd(false) {
+            let inferred_owner = match display::classify_display("", &reused.device_string) {
+                o if o.is_third_party_virtual() => o,
+                _ => DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::OtherVirtual),
+            };
+            tracing::info!(
+                "physical display offline; activated existing third-party virtual display {} ({}, owner={:?}) instead of creating MttVDD",
+                reused.device_name,
+                reused.device_string,
+                inferred_owner
+            );
+            self.plan = HostDisplayPlan::Borrow {
+                device_name: reused.device_name.clone(),
+                owner: inferred_owner,
+            };
+            self.owned = false;
+            self.device_name = Some(reused.device_name.clone());
+            return Ok(reused);
+        }
+
         let phys_baseline = display::capture_physical_monitor_snapshot();
         let vdd = {
             #[cfg(target_os = "macos")]
@@ -1209,6 +1299,31 @@ impl VddController {
             }
             session.device_name = Some(device_name);
             return Ok(session);
+        }
+
+        // Before waking `MttVDD` on a 0-display host, check if another remote software's virtual
+        // display already exposes a ready CCD target so we reuse it cleanly with zero conflict.
+        if !force_mtt {
+            if let Some(reused) = display::activate_existing_third_party_virtual_in_ccd(false) {
+                let inferred_owner = match display::classify_display("", &reused.device_string) {
+                    o if o.is_third_party_virtual() => o,
+                    _ => DisplayOwner::ThirdPartyVirtual(ThirdPartyVdd::OtherVirtual),
+                };
+                tracing::info!(
+                    "0 active displays; reusing existing available third-party virtual display {} ({}, owner={:?}) instead of creating MttVDD",
+                    reused.device_name,
+                    reused.device_string,
+                    inferred_owner
+                );
+                session.plan = HostDisplayPlan::Borrow {
+                    device_name: reused.device_name.clone(),
+                    owner: inferred_owner,
+                };
+                session.device_name = Some(reused.device_name.clone());
+                session.primary_borrowed_device = Some(reused.device_name);
+                session.owned = false;
+                return Ok(session);
+            }
         }
 
         let vdd = {

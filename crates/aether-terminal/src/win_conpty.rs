@@ -329,7 +329,10 @@ pub(crate) fn detect_windows_shells() -> Vec<DetectedWinShell> {
         out.push(DetectedWinShell {
             id: "pwsh".into(),
             label: "PowerShell 7".into(),
-            cmdline: format!("\"{}\" -NoLogo", p.display()),
+            // `-NoProfile` skips heavy host prompt hooks (`oh-my-posh`, `Terminal-Icons`, etc.)
+            // while preserving full system/user `PATH` & tools from `CreateEnvironmentBlock`;
+            // the Viewer redraws modern prompt & semantic styling locally at 0 ms Host cost.
+            cmdline: format!("\"{}\" -NoLogo -NoProfile", p.display()),
         });
     }
 
@@ -339,7 +342,7 @@ pub(crate) fn detect_windows_shells() -> Vec<DetectedWinShell> {
         out.push(DetectedWinShell {
             id: "powershell".into(),
             label: "PowerShell".into(),
-            cmdline: format!("\"{}\" -NoLogo", ps_path.display()),
+            cmdline: format!("\"{}\" -NoLogo -NoProfile", ps_path.display()),
         });
     }
 
@@ -357,7 +360,7 @@ pub(crate) fn detect_windows_shells() -> Vec<DetectedWinShell> {
         out.push(DetectedWinShell {
             id: "git-bash".into(),
             label: "Git Bash".into(),
-            cmdline: format!("\"{}\" --login -i", git_bash.display()),
+            cmdline: format!("\"{}\" --noprofile --norc -i", git_bash.display()),
         });
     }
 

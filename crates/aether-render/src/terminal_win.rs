@@ -4,7 +4,7 @@
 //! double-width glyphs, OS IME composition, mouse selection & SGR mouse reporting, 5,000-line
 //! scrollback, per-host shell switcher sub-bar, and complete terminal keyboard shortcuts.
 
-use std::time::Instant;
+use std::{borrow::Cow, time::Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use unicode_width::UnicodeWidthStr;
 use vt100::{Color as VtColor, MouseProtocolMode, Parser as VtParser};
@@ -58,6 +58,7 @@ pub(crate) enum TerminalUiOutcome {
     CloseThis,
     BackToDesktop,
     ToggleFontPopover,
+    ToggleRestyleMode,
     ZoomDelta(i8),
 }
 
@@ -146,6 +147,227 @@ fn resolve_vt_color(color: VtColor, default_rgba: [u8; 4], bold_bright: bool) ->
             }
         }
         VtColor::Rgb(r, g, b) => [r, g, b, 255],
+    }
+}
+
+/// Harmonizes arbitrary remote 256-color / TrueColor foregrounds into AetherDesk's cohesive
+/// high-contrast Tokyo Night palette so heavy remote themes (`oh-my-posh`, `p10k`, `starship`)
+/// look clean, crisp, and uniformly readable on `#0F111A`.
+fn harmonize_rgb_to_tokyo_night(r: u8, g: u8, b: u8) -> [u8; 4] {
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let delta = max_c - min_c;
+    // Neutral / grayscale tones: lift very dark text so it never vanishes on TERM_BG.
+    if delta < 28 {
+        return if max_c < 90 {
+            [130, 144, 180, 255]
+        } else if max_c < 170 {
+            [184, 196, 224, 255]
+        } else {
+            TERM_FG
+        };
+    }
+    let idx = if r >= g && r >= b {
+        if g as u16 * 10 >= r as u16 * 7 && b < g {
+            3usize // Yellow / Amber
+        } else if b as u16 * 10 >= r as u16 * 6 {
+            5usize // Magenta / Purple
+        } else {
+            1usize // Coral Red
+        }
+    } else if g >= r && g >= b {
+        if b as u16 * 10 >= g as u16 * 7 {
+            6usize // Cyan
+        } else {
+            2usize // Emerald Green
+        }
+    } else if r as u16 * 10 >= b as u16 * 6 {
+        5usize // Purple
+    } else if g as u16 * 10 >= b as u16 * 7 {
+        6usize // Sky Cyan
+    } else {
+        4usize // Indigo Blue
+    };
+    let c = ANSI_16[idx];
+    [c[0], c[1], c[2], 255]
+}
+
+fn resolve_restyled_fg(color: VtColor, bold: bool) -> [u8; 4] {
+    match color {
+        VtColor::Default => TERM_FG,
+        VtColor::Idx(0) => [124, 138, 174, 255],
+        VtColor::Idx(idx) if idx < 16 => resolve_vt_color(VtColor::Idx(idx), TERM_FG, bold),
+        VtColor::Idx(idx) => {
+            let [r, g, b, _] = resolve_vt_color(VtColor::Idx(idx), TERM_FG, false);
+            harmonize_rgb_to_tokyo_night(r, g, b)
+        }
+        VtColor::Rgb(r, g, b) => harmonize_rgb_to_tokyo_night(r, g, b),
+    }
+}
+
+/// Replaces Powerline/Nerd-Font Private Use Area glyphs in Viewer restyle mode so standard fonts
+/// render clean separators without garbled boxes or slow Windows GDI disk font-linking stalls.
+fn sanitize_restyled_cell_text(raw: &str) -> Cow<'_, str> {
+    if raw.is_ascii() {
+        return Cow::Borrowed(raw);
+    }
+    let has_pua = raw.chars().any(|ch| {
+        let u = ch as u32;
+        (0xE000..=0xF8FF).contains(&u) || (0xF0000..=0x10FFFF).contains(&u)
+    });
+    if !has_pua {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let u = ch as u32;
+        match ch {
+            '\u{E0B0}' | '\u{E0B1}' | '\u{E0B4}' | '\u{E0B5}' => out.push('›'),
+            '\u{E0B2}' | '\u{E0B3}' | '\u{E0B6}' | '\u{E0B7}' => out.push('‹'),
+            _ if (0xE000..=0xF8FF).contains(&u) || (0xF0000..=0x10FFFF).contains(&u) => {}
+            other => out.push(other),
+        }
+    }
+    Cow::Owned(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowSemanticStyle {
+    Normal,
+    Prompt {
+        host_end_col: u16,
+        path_end_col: u16,
+        marker_col: u16,
+    },
+    Error,
+    Warning,
+    Success,
+}
+
+fn classify_restyled_row(cells: &[(u16, char)]) -> RowSemanticStyle {
+    let mut start = 0usize;
+    while start < cells.len() && cells[start].1.is_whitespace() {
+        start += 1;
+    }
+    let mut end = cells.len();
+    while end > start && cells[end - 1].1.is_whitespace() {
+        end -= 1;
+    }
+    let slice = &cells[start..end];
+    if slice.is_empty() {
+        return RowSemanticStyle::Normal;
+    }
+
+    // 1. Windows PowerShell prompt: `PS C:\path> ...`
+    if slice.len() >= 4
+        && slice[0].1 == 'P'
+        && slice[1].1 == 'S'
+        && slice[2].1 == ' '
+    {
+        if let Some(gt_idx) = slice.iter().take(120).position(|(_, ch)| *ch == '>') {
+            return RowSemanticStyle::Prompt {
+                host_end_col: slice[2].0,
+                path_end_col: slice[gt_idx].0,
+                marker_col: slice[gt_idx].0,
+            };
+        }
+    }
+
+    // 2. Windows CMD prompt: `C:\path> ...`
+    if slice.len() >= 4
+        && slice[0].1.is_ascii_alphabetic()
+        && slice[1].1 == ':'
+        && slice[2].1 == '\\'
+    {
+        if let Some(gt_idx) = slice.iter().take(120).position(|(_, ch)| *ch == '>') {
+            return RowSemanticStyle::Prompt {
+                host_end_col: slice[0].0,
+                path_end_col: slice[gt_idx].0,
+                marker_col: slice[gt_idx].0,
+            };
+        }
+    }
+
+    // 3. Clean Unix prompt: `user@host path $ ...` / `user@host path % ...` / `user@host path # ...`
+    if let Some(at_idx) = slice.iter().take(36).position(|(_, ch)| *ch == '@') {
+        if at_idx > 0
+            && slice[..at_idx]
+                .iter()
+                .all(|(_, ch)| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+        {
+            if let Some(sp_rel) = slice[at_idx + 1..]
+                .iter()
+                .take(40)
+                .position(|(_, ch)| *ch == ' ' || *ch == ':')
+            {
+                let host_end_idx = at_idx + 1 + sp_rel;
+                if let Some(m_rel) = slice[host_end_idx..]
+                    .iter()
+                    .take(100)
+                    .position(|(_, ch)| matches!(ch, '$' | '#' | '%' | '>' | '❯'))
+                {
+                    let m_idx = host_end_idx + m_rel;
+                    let after_ok = m_idx + 1 == slice.len() || slice[m_idx + 1].1 == ' ';
+                    if after_ok {
+                        return RowSemanticStyle::Prompt {
+                            host_end_col: slice[host_end_idx].0,
+                            path_end_col: slice[m_idx].0,
+                            marker_col: slice[m_idx].0,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Semantic diagnostic lines (applied only to default-colored cells so explicit colors stay intact)
+    let mut lower = String::with_capacity(slice.len().min(96));
+    for (_, ch) in slice.iter().take(96) {
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
+        }
+    }
+    if lower.starts_with("error")
+        || lower.starts_with("err:")
+        || lower.starts_with("fatal:")
+        || lower.contains(" error:")
+        || lower.contains("error[")
+        || lower.contains("panicked at")
+        || lower.contains("failed:")
+        || lower.starts_with("错误")
+        || lower.starts_with("失败")
+    {
+        return RowSemanticStyle::Error;
+    }
+    if lower.starts_with("warn")
+        || lower.contains(" warning:")
+        || lower.starts_with("警告")
+        || lower.starts_with("告警")
+    {
+        return RowSemanticStyle::Warning;
+    }
+    if lower.starts_with("test result: ok")
+        || lower.starts_with("[ok]")
+        || lower.starts_with("finished ")
+        || lower.starts_with("success")
+    {
+        return RowSemanticStyle::Success;
+    }
+    RowSemanticStyle::Normal
+}
+
+fn fill_bg_fast(pixels: &mut [u8], w: u32, h: u32, color: [u8; 4]) {
+    let row_bytes = (w as usize) * 4;
+    if row_bytes == 0 || pixels.len() < row_bytes {
+        return;
+    }
+    for px in pixels[..row_bytes].chunks_exact_mut(4) {
+        px.copy_from_slice(&color);
+    }
+    let rows = (h as usize).min(pixels.len() / row_bytes);
+    for r in 1..rows {
+        let dst_off = r * row_bytes;
+        pixels.copy_within(0..row_bytes, dst_off);
     }
 }
 
@@ -573,6 +795,8 @@ mod glyph_backend {
         private_font_w: Option<Vec<u16>>,
         applied_key: Option<(String, Option<String>, String)>,
         fonts: HashMap<(u16, bool, bool, FontRole), isize>,
+        ascii_px: u16,
+        ascii_glyphs: Vec<Option<CachedGlyph>>,
         glyphs: HashMap<(String, u16, bool, bool, bool), CachedGlyph>,
         ui_labels: HashMap<(String, u16, bool), CachedGlyph>,
     }
@@ -590,6 +814,8 @@ mod glyph_backend {
                 private_font_w: None,
                 applied_key: None,
                 fonts: HashMap::new(),
+                ascii_px: 0,
+                ascii_glyphs: Vec::new(),
                 glyphs: HashMap::with_capacity(512),
                 ui_labels: HashMap::with_capacity(128),
             }
@@ -645,6 +871,8 @@ mod glyph_backend {
                 }
             }
             self.glyphs.clear();
+            self.ascii_glyphs.clear();
+            self.ascii_px = 0;
 
             let mut resolved_mono: Option<String> = None;
             if let Some(ref custom_path) = prefs.custom_font_path {
@@ -860,6 +1088,24 @@ mod glyph_backend {
             italic: bool,
             wide_cjk: bool,
         ) -> &CachedGlyph {
+            if !wide_cjk && text.len() == 1 {
+                let b = text.as_bytes()[0];
+                if (0x20..=0x7E).contains(&b) {
+                    if self.ascii_px != px || self.ascii_glyphs.len() != 96 * 4 {
+                        self.ascii_px = px;
+                        self.ascii_glyphs.clear();
+                        self.ascii_glyphs.resize(96 * 4, None);
+                    }
+                    let slot = ((b - 0x20) as usize) * 4
+                        + (usize::from(bold) << 1)
+                        + usize::from(italic);
+                    if self.ascii_glyphs[slot].is_none() {
+                        let g = self.rasterize_text(text, px, bold, italic, FontRole::Mono);
+                        self.ascii_glyphs[slot] = Some(g);
+                    }
+                    return self.ascii_glyphs[slot].as_ref().expect("ascii glyph cached");
+                }
+            }
             let key = (text.to_string(), px, bold, italic, wide_cjk);
             if !self.glyphs.contains_key(&key) {
                 if self.glyphs.len() >= 4096 {
@@ -959,6 +1205,8 @@ mod glyph_backend {
         cjk: Option<FontVec>,
         ui_font: Option<FontVec>,
         applied_key: Option<(String, Option<String>, String)>,
+        ascii_px: u16,
+        ascii_glyphs: Vec<Option<CachedGlyph>>,
         glyphs: HashMap<(String, u16, bool), CachedGlyph>,
         ui_labels: HashMap<(String, u16, bool), CachedGlyph>,
     }
@@ -980,6 +1228,8 @@ mod glyph_backend {
             }
             self.applied_key = Some(key);
             self.glyphs.clear();
+            self.ascii_glyphs.clear();
+            self.ascii_px = 0;
 
             if self.ui_font.is_none() {
                 self.ui_font = load_default_cjk().or_else(load_default_mono);
@@ -1121,6 +1371,22 @@ mod glyph_backend {
             _italic: bool,
             wide_cjk: bool,
         ) -> &CachedGlyph {
+            if !wide_cjk && text.len() == 1 {
+                let b = text.as_bytes()[0];
+                if (0x20..=0x7E).contains(&b) {
+                    if self.ascii_px != px || self.ascii_glyphs.len() != 96 * 2 {
+                        self.ascii_px = px;
+                        self.ascii_glyphs.clear();
+                        self.ascii_glyphs.resize(96 * 2, None);
+                    }
+                    let slot = ((b - 0x20) as usize) * 2 + usize::from(bold);
+                    if self.ascii_glyphs[slot].is_none() {
+                        let g = self.rasterize_str(text, px, bold, false, false);
+                        self.ascii_glyphs[slot] = Some(g);
+                    }
+                    return self.ascii_glyphs[slot].as_ref().expect("ascii glyph cached");
+                }
+            }
             let key = (text.to_string(), px, bold);
             if !self.glyphs.contains_key(&key) {
                 if self.glyphs.len() >= 4096 {
@@ -1149,6 +1415,7 @@ mod glyph_backend {
 #[derive(Clone)]
 enum HeaderAction {
     SwitchShell(String),
+    ToggleRestyleMode,
     OpenFontSettings,
     ClearScreen,
     NewTerminal,
@@ -1310,6 +1577,12 @@ impl TerminalCanvasRenderer {
         true
     }
 
+    pub fn toggle_restyle_theme(&mut self) {
+        let mut next = self.prefs.clone();
+        next.restyle_theme = !next.restyle_theme;
+        self.apply_font_prefs(next);
+    }
+
     fn create_texture(
         device: &wgpu::Device,
         bgl: &wgpu::BindGroupLayout,
@@ -1363,7 +1636,7 @@ impl TerminalCanvasRenderer {
         let pad_x = (10.0 * s).round() as u32;
         let pad_y = (8.0 * s).round() as u32;
         let cols = canvas_w
-            .saturating_sub(pad_x * 2 + (8.0 * s).round() as u32)
+            .saturating_sub(pad_x * 2 + (18.0 * s).round() as u32)
             .checked_div(cw)
             .unwrap_or(112)
             .clamp(20, 400) as u16;
@@ -1430,7 +1703,7 @@ impl TerminalCanvasRenderer {
         term.pad_y = pad_y;
 
         let new_cols = w
-            .saturating_sub(pad_x * 2 + (8.0 * s).round() as u32)
+            .saturating_sub(pad_x * 2 + (18.0 * s).round() as u32)
             .checked_div(cw)
             .unwrap_or(80)
             .clamp(20, 400) as u16;
@@ -1443,6 +1716,7 @@ impl TerminalCanvasRenderer {
             term.cols = new_cols;
             term.rows = new_rows;
             term.parser.set_size(new_rows, new_cols);
+            term.refresh_scrollback_len();
             term.sel_anchor = None;
             term.sel_end = None;
             let _ = term.tx_to_net.send(TerminalOutbound::Resize {
@@ -1466,6 +1740,7 @@ impl TerminalCanvasRenderer {
             s,
             font_px,
             self.prefs.font_size,
+            self.prefs.restyle_theme,
             top_px,
             focused,
             window,
@@ -1524,6 +1799,12 @@ pub(crate) struct EmbeddedTerminal {
     cols: u16,
     rows: u16,
     scrollback_offset: usize,
+    scrollback_len: usize,
+    scrollbar_track: Option<(u32, u32, u32, u32)>,
+    scrollbar_thumb: Option<(u32, u32)>,
+    dragging_scrollbar: bool,
+    scrollbar_drag_grab_y: f64,
+    scrollbar_hovered: bool,
     cursor_pos_canvas: Option<(f64, f64)>,
     header_hits: Vec<HeaderButtonHit>,
     selecting: bool,
@@ -1559,6 +1840,12 @@ impl EmbeddedTerminal {
             cols,
             rows,
             scrollback_offset: 0,
+            scrollback_len: 0,
+            scrollbar_track: None,
+            scrollbar_thumb: None,
+            dragging_scrollbar: false,
+            scrollbar_drag_grab_y: 0.0,
+            scrollbar_hovered: false,
             cursor_pos_canvas: None,
             header_hits: Vec::new(),
             selecting: false,
@@ -1569,6 +1856,39 @@ impl EmbeddedTerminal {
             last_ime_cursor: None,
             dirty: true,
         }
+    }
+
+    pub fn is_dragging_scrollbar(&self) -> bool {
+        self.dragging_scrollbar
+    }
+
+    pub fn is_selecting(&self) -> bool {
+        self.selecting
+    }
+
+    pub fn is_over_scrollbar(&self, cx: f64, cy: f64) -> bool {
+        let Some((hx, ty, hw, th)) = self.scrollbar_track else {
+            return false;
+        };
+        cx >= f64::from(hx)
+            && cx <= f64::from(hx + hw)
+            && cy >= f64::from(ty)
+            && cy <= f64::from(ty + th)
+    }
+
+    fn refresh_scrollback_len(&mut self) {
+        if self.parser.screen().alternate_screen() {
+            self.scrollback_len = 0;
+            self.scrollback_offset = 0;
+            return;
+        }
+        let saved = self.scrollback_offset;
+        self.parser.set_scrollback(SCROLLBACK_LIMIT);
+        let max_sb = self.parser.screen().scrollback();
+        self.scrollback_len = max_sb;
+        let clamped = saved.min(max_sb);
+        self.parser.set_scrollback(clamped);
+        self.scrollback_offset = self.parser.screen().scrollback();
     }
 
     pub fn summary(&self, is_active: bool) -> TerminalTabInfo {
@@ -1596,6 +1916,7 @@ impl EmbeddedTerminal {
     pub fn push_output(&mut self, bytes: &[u8]) -> bool {
         let prev_title = self.parser.screen().title().to_string();
         self.parser.process(bytes);
+        self.refresh_scrollback_len();
         self.dirty = true;
         self.parser.screen().title() != prev_title
     }
@@ -1615,6 +1936,10 @@ impl EmbeddedTerminal {
         self.elevated_tag = elevated_tag;
         self.exited_status = None;
         self.scrollback_offset = 0;
+        self.scrollback_len = 0;
+        self.scrollbar_track = None;
+        self.scrollbar_thumb = None;
+        self.dragging_scrollbar = false;
         self.sel_anchor = None;
         self.sel_end = None;
         self.parser = VtParser::new(self.rows, self.cols, SCROLLBACK_LIMIT);
@@ -1626,6 +1951,7 @@ impl EmbeddedTerminal {
             "\r\n\x1b[90m[远程终端会话已结束，退出码: {code} — 点击上方 Shell 标签可重新打开]\x1b[0m\r\n"
         );
         self.parser.process(msg.as_bytes());
+        self.refresh_scrollback_len();
         self.exited_status = Some(format!("已退出 ({code})"));
         self.dirty = true;
     }
@@ -1633,12 +1959,15 @@ impl EmbeddedTerminal {
     pub fn on_error(&mut self, err: &str) {
         let msg = format!("\r\n\x1b[91m[连接中断: {err}]\x1b[0m\r\n");
         self.parser.process(msg.as_bytes());
+        self.refresh_scrollback_len();
         self.exited_status = Some("已断开".into());
         self.dirty = true;
     }
 
     pub fn on_blur(&mut self) {
         self.selecting = false;
+        self.dragging_scrollbar = false;
+        self.scrollbar_hovered = false;
         self.ime_preedit = None;
         self.dirty = true;
     }
@@ -1729,6 +2058,16 @@ impl EmbeddedTerminal {
         }
     }
 
+    fn apply_scrollbar_thumb_top(&mut self, thumb_top: f64) {
+        let (Some((_, ty, _, th)), Some((_, thumb_h))) =
+            (self.scrollbar_track, self.scrollbar_thumb)
+        else {
+            return;
+        };
+        let next = scrollbar_offset_from_thumb_y(thumb_top, ty, th, thumb_h, self.scrollback_len);
+        self.set_scrollback_clamped(next);
+    }
+
     fn send_sgr_mouse(&self, btn_code: u8, cell: CellPos, pressed: bool) {
         let suffix = if pressed { 'M' } else { 'm' };
         let seq = format!(
@@ -1758,10 +2097,12 @@ impl EmbeddedTerminal {
                 });
                 TerminalUiOutcome::None
             }
+            HeaderAction::ToggleRestyleMode => TerminalUiOutcome::ToggleRestyleMode,
             HeaderAction::OpenFontSettings => TerminalUiOutcome::ToggleFontPopover,
             HeaderAction::ClearScreen => {
                 self.snap_to_live_bottom();
                 self.parser.process(b"\x1b[2J\x1b[3J\x1b[H");
+                self.refresh_scrollback_len();
                 let _ = self.tx_to_net.send(TerminalOutbound::Data(vec![0x0C]));
                 self.dirty = true;
                 TerminalUiOutcome::Redraw
@@ -1855,6 +2196,7 @@ impl EmbeddedTerminal {
             TerminalKeyAction::ClearScreen => {
                 self.snap_to_live_bottom();
                 self.parser.process(b"\x1b[2J\x1b[3J\x1b[H");
+                self.refresh_scrollback_len();
                 let _ = self.tx_to_net.send(TerminalOutbound::Data(vec![0x0C]));
                 self.dirty = true;
             }
@@ -1884,7 +2226,24 @@ impl EmbeddedTerminal {
             .cursor_pos_canvas
             .is_some_and(|(_, py)| (py.max(0.0) as u32) < self.header_h);
         self.cursor_pos_canvas = Some((cx, cy));
+
+        if self.dragging_scrollbar {
+            let thumb_top = cy - self.scrollbar_drag_grab_y;
+            self.apply_scrollbar_thumb_top(thumb_top);
+            let out = if self.dirty {
+                TerminalUiOutcome::Redraw
+            } else {
+                TerminalUiOutcome::None
+            };
+            return (out, CursorIcon::Grabbing);
+        }
+
         let in_header = (cy.max(0.0) as u32) < self.header_h;
+        let over_sb = !in_header && self.is_over_scrollbar(cx, cy);
+        if over_sb != self.scrollbar_hovered {
+            self.scrollbar_hovered = over_sb;
+            self.dirty = true;
+        }
         let icon = if in_header {
             let over_btn = self
                 .find_header_hit(cx.max(0.0) as u32, cy.max(0.0) as u32)
@@ -1895,6 +2254,11 @@ impl EmbeddedTerminal {
             } else {
                 CursorIcon::Default
             }
+        } else if over_sb && !self.selecting {
+            if prev_in_header {
+                self.dirty = true;
+            }
+            CursorIcon::Default
         } else {
             if prev_in_header {
                 self.dirty = true;
@@ -1935,6 +2299,12 @@ impl EmbeddedTerminal {
         mods: ModifiersState,
     ) -> TerminalUiOutcome {
         self.cursor_pos_canvas = Some((cx, cy));
+        if button == MouseButton::Left && state == ElementState::Released && self.dragging_scrollbar
+        {
+            self.dragging_scrollbar = false;
+            self.dirty = true;
+            return TerminalUiOutcome::Redraw;
+        }
         if (cy.max(0.0) as u32) < self.header_h {
             if button == MouseButton::Left && state == ElementState::Pressed {
                 if let Some(action) =
@@ -1942,8 +2312,39 @@ impl EmbeddedTerminal {
                 {
                     return self.handle_header_action(action);
                 }
+            } else if button == MouseButton::Left
+                && state == ElementState::Released
+                && self.selecting
+            {
+                self.selecting = false;
+                if self.sel_anchor == self.sel_end {
+                    self.sel_anchor = None;
+                    self.sel_end = None;
+                    self.dirty = true;
+                    return TerminalUiOutcome::Redraw;
+                }
             }
             return TerminalUiOutcome::None;
+        }
+
+        // Right-edge draggable scrollbar takes priority over text selection & TUI mouse forwarding.
+        if button == MouseButton::Left
+            && state == ElementState::Pressed
+            && self.is_over_scrollbar(cx, cy)
+        {
+            self.dragging_scrollbar = true;
+            self.selecting = false;
+            self.scrollbar_hovered = true;
+            if let Some((thumb_y, thumb_h)) = self.scrollbar_thumb {
+                if cy >= f64::from(thumb_y) && cy <= f64::from(thumb_y + thumb_h) {
+                    self.scrollbar_drag_grab_y = cy - f64::from(thumb_y);
+                } else {
+                    self.scrollbar_drag_grab_y = f64::from(thumb_h) * 0.5;
+                    self.apply_scrollbar_thumb_top(cy - self.scrollbar_drag_grab_y);
+                }
+            }
+            self.dirty = true;
+            return TerminalUiOutcome::Redraw;
         }
 
         let mouse_mode = self.parser.screen().mouse_protocol_mode();
@@ -2120,16 +2521,15 @@ impl EmbeddedTerminal {
         s: f32,
         font_px: u16,
         font_size_logical: u16,
+        restyle_theme: bool,
         top_px: u32,
         focused: bool,
         window: &Window,
     ) {
         let ui_px = (12.0 * s).round().clamp(11.0, 28.0) as u16;
 
-        // 1. Fill terminal canvas background
-        for px in pixels.chunks_exact_mut(4) {
-            px.copy_from_slice(&TERM_BG);
-        }
+        // 1. Fast row-memcpy terminal canvas background fill
+        fill_bg_fast(pixels, w, h, TERM_BG);
 
         // 2. Dark sub-header bar (status dot + terminal # + OS + Shell switcher pills + quick actions)
         let header_h = self.header_h.min(h);
@@ -2169,16 +2569,24 @@ impl EmbeddedTerminal {
         }
 
         let font_btn_lbl = format!("Aa 字体 {font_size_logical}");
-        let right_actions: [(&str, HeaderAction, bool); 5] = [
-            ("关闭", HeaderAction::CloseTerminal, true),
-            ("返回桌面", HeaderAction::BackToDesktop, false),
-            ("+ 新建", HeaderAction::NewTerminal, false),
-            ("清屏", HeaderAction::ClearScreen, false),
-            (&font_btn_lbl, HeaderAction::OpenFontSettings, false),
+        let restyle_lbl = if restyle_theme {
+            "极速重绘"
+        } else {
+            "原生样式"
+        };
+        let right_actions: [(&str, HeaderAction, bool, bool); 6] = [
+            ("关闭", HeaderAction::CloseTerminal, true, false),
+            ("返回桌面", HeaderAction::BackToDesktop, false, false),
+            ("+ 新建", HeaderAction::NewTerminal, false, false),
+            ("清屏", HeaderAction::ClearScreen, false, false),
+            (&font_btn_lbl, HeaderAction::OpenFontSettings, false, false),
+            (restyle_lbl, HeaderAction::ToggleRestyleMode, false, restyle_theme),
         ];
-        for (lbl, act, is_danger) in right_actions {
-            let g = atlas.get_ui_label(lbl, ui_px, false).clone();
-            let bw = g.w + (14.0 * s).round() as u32;
+        for (lbl, act, is_danger, is_accent) in right_actions {
+            let g = atlas.get_ui_label(lbl, ui_px, is_accent);
+            let gw = g.w;
+            let gh = g.h;
+            let bw = gw + (14.0 * s).round() as u32;
             if rx < bw + (140.0 * s).round() as u32 {
                 break;
             }
@@ -2186,7 +2594,15 @@ impl EmbeddedTerminal {
             let hov = hover_px
                 .is_some_and(|(hx, hy)| hx >= bx && hx < bx + bw && hy >= pill_y && hy < pill_y + pill_h);
             let bg = if hov {
-                if is_danger { PILL_DANGER_HOV } else { PILL_HOV }
+                if is_danger {
+                    PILL_DANGER_HOV
+                } else if is_accent {
+                    PILL_ACTIVE_BG
+                } else {
+                    PILL_HOV
+                }
+            } else if is_accent {
+                [49, 52, 92, 255]
             } else {
                 PILL_BG
             };
@@ -2195,10 +2611,10 @@ impl EmbeddedTerminal {
                 pixels,
                 w,
                 h,
-                bx + bw.saturating_sub(g.w) / 2,
-                pill_y + pill_h.saturating_sub(g.h) / 2,
-                &g,
-                if hov { [255, 255, 255, 255] } else { PILL_TEXT },
+                bx + bw.saturating_sub(gw) / 2,
+                pill_y + pill_h.saturating_sub(gh) / 2,
+                g,
+                if hov || is_accent { [255, 255, 255, 255] } else { PILL_TEXT },
             );
             self.header_hits.push(HeaderButtonHit {
                 x: bx,
@@ -2312,14 +2728,17 @@ impl EmbeddedTerminal {
             lx += sw + gap;
         }
 
-        // 3. Render VT100 cell grid
+        // 3. Render VT100 cell grid (zero-alloc glyph borrowing + optional Viewer-side theme redraw)
         let sel = self.normalized_selection();
         let grid_x0 = self.pad_x;
         let grid_y0 = self.header_h + self.pad_y;
         let cw = self.cell_w;
         let ch = self.cell_h;
-        let cursor_pos = self.parser.screen().cursor_position();
-        let show_cursor = self.scrollback_offset == 0 && !self.parser.screen().hide_cursor();
+        let screen = self.parser.screen();
+        let alt_screen = screen.alternate_screen();
+        let apply_restyle = restyle_theme && !alt_screen;
+        let cursor_pos = screen.cursor_position();
+        let show_cursor = self.scrollback_offset == 0 && !screen.hide_cursor();
 
         // Update OS IME candidate-window anchor in full window coordinates (including `top_px`)
         if focused && self.last_ime_cursor != Some(cursor_pos) {
@@ -2332,17 +2751,43 @@ impl EmbeddedTerminal {
             );
         }
 
+        let mut row_chars: Vec<(u16, char)> = Vec::with_capacity(usize::from(self.cols));
         for r in 0..self.rows {
             let py = grid_y0 + u32::from(r) * ch;
             if py >= h {
                 break;
             }
+            let row_style = if apply_restyle {
+                row_chars.clear();
+                for c in 0..self.cols {
+                    if let Some(cell) = screen.cell(r, c) {
+                        if cell.is_wide_continuation() {
+                            continue;
+                        }
+                        if cell.has_contents() {
+                            let raw = cell.contents();
+                            let clean = sanitize_restyled_cell_text(&raw);
+                            if let Some(first_ch) = clean.chars().next() {
+                                row_chars.push((c, first_ch));
+                            } else {
+                                row_chars.push((c, ' '));
+                            }
+                        } else {
+                            row_chars.push((c, ' '));
+                        }
+                    }
+                }
+                classify_restyled_row(&row_chars)
+            } else {
+                RowSemanticStyle::Normal
+            };
+
             for c in 0..self.cols {
                 let px = grid_x0 + u32::from(c) * cw;
                 if px >= w {
                     break;
                 }
-                let Some(cell) = self.parser.screen().cell(r, c) else {
+                let Some(cell) = screen.cell(r, c) else {
                     continue;
                 };
                 if cell.is_wide_continuation() {
@@ -2354,8 +2799,37 @@ impl EmbeddedTerminal {
                 let italic = cell.italic();
                 let underline = cell.underline();
                 let inverse = cell.inverse();
-                let mut fg = resolve_vt_color(cell.fgcolor(), TERM_FG, bold);
-                let mut bg = resolve_vt_color(cell.bgcolor(), TERM_BG, false);
+                let (mut fg, mut bg) = if apply_restyle {
+                    let raw_fg = cell.fgcolor();
+                    let styled_fg = match (row_style, raw_fg) {
+                        (
+                            RowSemanticStyle::Prompt {
+                                host_end_col,
+                                path_end_col,
+                                marker_col,
+                            },
+                            _,
+                        ) if c <= marker_col => {
+                            if c < host_end_col {
+                                [125, 207, 255, 255] // Cyan host/PS badge
+                            } else if c < path_end_col {
+                                [122, 162, 247, 255] // Indigo-Blue cwd path
+                            } else {
+                                [158, 206, 106, 255] // Emerald prompt chevron
+                            }
+                        }
+                        (RowSemanticStyle::Error, VtColor::Default) => [247, 118, 142, 255],
+                        (RowSemanticStyle::Warning, VtColor::Default) => [224, 175, 104, 255],
+                        (RowSemanticStyle::Success, VtColor::Default) => [158, 206, 106, 255],
+                        (_, other) => resolve_restyled_fg(other, bold),
+                    };
+                    (styled_fg, TERM_BG)
+                } else {
+                    (
+                        resolve_vt_color(cell.fgcolor(), TERM_FG, bold),
+                        resolve_vt_color(cell.bgcolor(), TERM_BG, false),
+                    )
+                };
                 if inverse {
                     std::mem::swap(&mut fg, &mut bg);
                 }
@@ -2399,15 +2873,18 @@ impl EmbeddedTerminal {
                 }
 
                 if cell.has_contents() {
-                    let txt = cell.contents();
-                    if !txt.is_empty() && txt != " " {
-                        let wide_cjk = cell.is_wide() || txt.width() > 1 || !txt.is_ascii();
-                        let g = atlas
-                            .get_glyph(&txt, font_px, bold, italic, wide_cjk)
-                            .clone();
+                    let raw_txt = cell.contents();
+                    let txt: Cow<'_, str> = if apply_restyle {
+                        sanitize_restyled_cell_text(&raw_txt)
+                    } else {
+                        Cow::Borrowed(&raw_txt)
+                    };
+                    if !txt.is_empty() && txt.as_ref() != " " {
+                        let wide_cjk = cell.is_wide() || txt.width() > 1;
+                        let g = atlas.get_glyph(txt.as_ref(), font_px, bold, italic, wide_cjk);
                         let gx = px + cell_span_w.saturating_sub(g.w) / 2;
                         let gy = py + ch.saturating_sub(g.h) / 2;
-                        blit_glyph_clipped(pixels, w, h, gx, gy, cell_span_w, &g, fg);
+                        blit_glyph_clipped(pixels, w, h, gx, gy, cell_span_w, g, fg);
                     }
                 }
                 if underline {
@@ -2429,7 +2906,7 @@ impl EmbeddedTerminal {
         if let Some(ref preedit) = self.ime_preedit {
             let cx = grid_x0 + u32::from(cursor_pos.1) * cw;
             let cy = grid_y0 + u32::from(cursor_pos.0) * ch;
-            let g = atlas.get_ui_label(preedit, font_px, false).clone();
+            let g = atlas.get_ui_label(preedit, font_px, false);
             let box_w = (g.w + 8).min(w.saturating_sub(cx));
             fill_rect(pixels, w, h, cx, cy, box_w, ch, [37, 45, 72, 255]);
             fill_rect(
@@ -2449,46 +2926,75 @@ impl EmbeddedTerminal {
                 cx + 4,
                 cy + ch.saturating_sub(g.h) / 2,
                 box_w.saturating_sub(4),
-                &g,
+                g,
                 [248, 250, 252, 255],
             );
         }
 
-        // 5. Right-edge scrollback indicator when viewing history
-        if self.scrollback_offset > 0 {
-            let sb_w = (5.0 * s).round().max(4.0) as u32;
-            let sb_x = w.saturating_sub(sb_w + 2);
-            let track_y = self.header_h + 4;
-            let track_h = h.saturating_sub(track_y + 4);
+        // 5. Right-edge interactive draggable scrollbar (visible whenever scrollback exists)
+        if !alt_screen && self.scrollback_len > 0 {
+            let sb_w = (8.0 * s).round().max(6.0) as u32;
+            let sb_pad_r = (4.0 * s).round().max(3.0) as u32;
+            let sb_x = w.saturating_sub(sb_w + sb_pad_r);
+            let hit_w = (18.0 * s).round().max(16.0) as u32;
+            let hit_x = w.saturating_sub(hit_w);
+            let track_y = self.header_h + (4.0 * s).round() as u32;
+            let track_h = h.saturating_sub(track_y + (4.0 * s).round() as u32);
             if track_h >= 24 {
-                fill_rect(
-                    pixels,
-                    w,
-                    h,
-                    sb_x,
-                    track_y,
-                    sb_w,
-                    track_h,
-                    [30, 35, 52, 200],
-                );
-                let thumb_h = (track_h / 6).max(20).min(track_h);
+                let total_lines = usize::from(self.rows) + self.scrollback_len;
+                let min_thumb = (24.0 * s).round().max(20.0) as u32;
+                let thumb_h = ((track_h as f64 * (f64::from(self.rows) / total_lines.max(1) as f64))
+                    .round() as u32)
+                    .clamp(min_thumb, track_h);
                 let ratio =
-                    (self.scrollback_offset as f32 / SCROLLBACK_LIMIT as f32).clamp(0.0, 1.0);
+                    (self.scrollback_offset as f64 / self.scrollback_len.max(1) as f64).clamp(0.0, 1.0);
                 let thumb_y =
-                    track_y + ((track_h - thumb_h) as f32 * (1.0 - ratio)).round() as u32;
-                fill_rect(
-                    pixels,
-                    w,
-                    h,
-                    sb_x,
-                    thumb_y,
-                    sb_w,
-                    thumb_h,
-                    [129, 140, 248, 220],
-                );
+                    track_y + ((track_h.saturating_sub(thumb_h)) as f64 * (1.0 - ratio)).round() as u32;
+
+                self.scrollbar_track = Some((hit_x, track_y, hit_w, track_h));
+                self.scrollbar_thumb = Some((thumb_y, thumb_h));
+
+                let track_col = if self.dragging_scrollbar || self.scrollbar_hovered {
+                    [34, 40, 58, 235]
+                } else {
+                    [26, 30, 44, 185]
+                };
+                let thumb_col = if self.dragging_scrollbar {
+                    [165, 180, 252, 255]
+                } else if self.scrollbar_hovered {
+                    [129, 140, 248, 245]
+                } else if self.scrollback_offset > 0 {
+                    [129, 140, 248, 210]
+                } else {
+                    [100, 114, 152, 165]
+                };
+
+                fill_rect(pixels, w, h, sb_x, track_y, sb_w, track_h, track_col);
+                fill_rect(pixels, w, h, sb_x, thumb_y, sb_w, thumb_h, thumb_col);
+            } else {
+                self.scrollbar_track = None;
+                self.scrollbar_thumb = None;
             }
+        } else {
+            self.scrollbar_track = None;
+            self.scrollbar_thumb = None;
         }
     }
+}
+
+fn scrollbar_offset_from_thumb_y(
+    thumb_top: f64,
+    track_y: u32,
+    track_h: u32,
+    thumb_h: u32,
+    scrollback_len: usize,
+) -> usize {
+    let travel = track_h.saturating_sub(thumb_h) as f64;
+    if travel <= 0.5 || scrollback_len == 0 {
+        return 0;
+    }
+    let frac_from_top = ((thumb_top - f64::from(track_y)) / travel).clamp(0.0, 1.0);
+    ((1.0 - frac_from_top) * (scrollback_len as f64)).round() as usize
 }
 
 fn fill_rect(buf: &mut [u8], w: u32, h: u32, x: u32, y: u32, rw: u32, rh: u32, c: [u8; 4]) {
@@ -2597,5 +3103,44 @@ mod tests {
             resolve_vt_color(VtColor::Rgb(12, 34, 56), TERM_FG, false),
             [12, 34, 56, 255]
         );
+    }
+
+    #[test]
+    fn scrollbar_drag_maps_top_mid_and_bottom_precisely() {
+        assert_eq!(scrollbar_offset_from_thumb_y(40.0, 40, 400, 40, 200), 200);
+        assert_eq!(scrollbar_offset_from_thumb_y(400.0, 40, 400, 40, 200), 0);
+        assert_eq!(scrollbar_offset_from_thumb_y(220.0, 40, 400, 40, 200), 100);
+        assert_eq!(scrollbar_offset_from_thumb_y(10.0, 40, 400, 40, 200), 200);
+        assert_eq!(scrollbar_offset_from_thumb_y(999.0, 40, 400, 40, 200), 0);
+        assert_eq!(scrollbar_offset_from_thumb_y(100.0, 40, 400, 40, 0), 0);
+    }
+
+    #[test]
+    fn restyle_sanitizes_pua_glyphs_and_classifies_prompts() {
+        assert_eq!(sanitize_restyled_cell_text("\u{E0B0}").as_ref(), "›");
+        assert_eq!(sanitize_restyled_cell_text("\u{E0B2}").as_ref(), "‹");
+        assert_eq!(sanitize_restyled_cell_text("\u{F0123}").as_ref(), "");
+        assert_eq!(sanitize_restyled_cell_text("hello").as_ref(), "hello");
+
+        let ps_row: Vec<(u16, char)> = "PS D:\\AetherDesk> dir"
+            .chars()
+            .enumerate()
+            .map(|(i, c)| (i as u16, c))
+            .collect();
+        assert!(matches!(
+            classify_restyled_row(&ps_row),
+            RowSemanticStyle::Prompt {
+                host_end_col: 2,
+                path_end_col: 16,
+                marker_col: 16
+            }
+        ));
+
+        let err_row: Vec<(u16, char)> = "error[E0425]: cannot find value"
+            .chars()
+            .enumerate()
+            .map(|(i, c)| (i as u16, c))
+            .collect();
+        assert_eq!(classify_restyled_row(&err_row), RowSemanticStyle::Error);
     }
 }

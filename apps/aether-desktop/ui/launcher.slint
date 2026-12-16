@@ -427,7 +427,7 @@ export component MainWindow inherits Window {
     property <color> emerald-soft: root.dark-mode ? #064e3b : #ecfdf5;
 
     // Application data properties (100% compatible with main.rs)
-    in property <string> app-version: "v0.2.152";
+    in property <string> app-version: "v0.2.153";
     in property <string> local-short-code: "--- --- ---";
     in property <string> local-endpoint-id: "";
     in property <string> local-passcode: "------";
@@ -451,7 +451,7 @@ export component MainWindow inherits Window {
     in property <bool> vdd-installed: false;
     in property <bool> vdd-busy: false;
     in property <string> vdd-badge-text: "未安装";
-    in property <string> vdd-desc-text: "安装官方签名 MttVDD 虚拟屏驱动后，即使被控端物理显示器关闭或未接屏幕，也能自动接管画面。AetherDesk 采用 5 层防黑屏保护：平时禁用休眠、断开与关机自动关闭、开机自检守护，不影响重启登录。";
+    in property <string> vdd-desc-text: "已内置官方签名 MttVDD 虚拟屏驱动（无需联网下载），一次安装永久生效、后续软件更新自动延续。采用 5 层防黑屏保护：平时禁用休眠、断开与关机自动关闭、开机自检守护，不影响重启登录。";
     in-out property <string> unattended-passcode-input: "";
     in-out property <string> trust-pubkey-input: "";
     in-out property <string> trust-alias-input: "";
@@ -2639,7 +2639,7 @@ export component MainWindow inherits Window {
 
                                     if !root.vdd-installed : PrimaryButton {
                                         height: 34px;
-                                        text: root.vdd-busy ? "正在下载并安全安装..." : "一键安全安装驱动";
+                                        text: root.vdd-busy ? "正在离线安装内置驱动..." : "一键离线安装驱动";
                                         enabled: !root.vdd-busy;
                                         clicked => { root.install-vdd-driver(); }
                                     }

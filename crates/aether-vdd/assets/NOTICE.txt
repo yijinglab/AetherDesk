@@ -1,0 +1,12 @@
+VirtualDisplayDriver-x64.Driver.Only.zip
+
+Upstream project : https://github.com/VirtualDrivers/Virtual-Display-Driver
+Release version  : 26.12.3
+License          : MIT License (Copyright VirtualDrivers / MikeTheTech)
+Code signature   : SignPath Foundation (MttVDD.cat / MttVDD.dll)
+Byte length      : 189381
+SHA-256          : 9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066
+
+Bundled verbatim inside Windows builds of AetherDesk so one-click virtual display
+installation works 100% offline without external downloads, while remaining
+strictly verified against the pinned SHA-256 digest before installation.

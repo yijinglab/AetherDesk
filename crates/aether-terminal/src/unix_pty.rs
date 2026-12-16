@@ -20,7 +20,8 @@ pub(crate) struct DetectedUnixShell {
     pub id: String,
     pub label: String,
     pub path: String,
-    pub login_arg: Option<&'static str>,
+    pub args: Vec<&'static str>,
+    pub clean_ps1: Option<&'static str>,
 }
 
 fn passwd_user_shell_and_home() -> (Option<String>, Option<String>) {
@@ -51,19 +52,71 @@ fn passwd_user_shell_and_home() -> (Option<String>, Option<String>) {
     }
 }
 
-fn shell_meta_from_path(path: &str) -> (String, String, Option<&'static str>) {
+fn shell_meta_from_path(path: &str) -> (String, String, Vec<&'static str>, Option<&'static str>) {
     let base = Path::new(path)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("sh");
+    // Launch shells in clean, zero-theme-overhead interactive mode (skipping heavy host prompt
+    // frameworks like `oh-my-posh`, `Powerlevel10k`, `oh-my-zsh`, `starship`) while keeping a
+    // fast, clean prompt + enriched standard `PATH`. Users can still `source ~/.zshrc` anytime.
     match base {
-        "zsh" => ("zsh".into(), "zsh".into(), Some("-l")),
-        "fish" => ("fish".into(), "fish".into(), Some("-l")),
-        "bash" => ("bash".into(), "bash".into(), Some("-l")),
-        "nu" => ("nu".into(), "nushell".into(), Some("-l")),
-        "sh" => ("sh".into(), "sh".into(), Some("-i")),
-        other => (other.to_string(), other.to_string(), Some("-i")),
+        "zsh" => (
+            "zsh".into(),
+            "zsh".into(),
+            vec!["-f", "-i"],
+            Some("%n@%m %~ %# "),
+        ),
+        "fish" => (
+            "fish".into(),
+            "fish".into(),
+            vec![
+                "--no-config",
+                "--init-command",
+                "function fish_prompt; printf '%s@%s %s> ' $USER (prompt_hostname) (prompt_pwd); end",
+            ],
+            None,
+        ),
+        "bash" => (
+            "bash".into(),
+            "bash".into(),
+            vec!["--noprofile", "--norc", "-i"],
+            Some(r"\u@\h \w \$ "),
+        ),
+        "nu" => ("nu".into(), "nushell".into(), vec!["--no-config-file"], None),
+        "sh" => ("sh".into(), "sh".into(), vec!["-i"], Some("$ ")),
+        other => (other.to_string(), other.to_string(), vec!["-i"], None),
     }
+}
+
+/// Preserves the existing `PATH` and appends standard Homebrew/user tool directories so clean
+/// (`--no-rcs`/`--norc`) remote shells still find `brew`, `cargo`, `go`, `pip`, etc. immediately.
+fn build_enriched_unix_path(home_dir: &str) -> String {
+    let cur = std::env::var("PATH").unwrap_or_default();
+    let mut parts: Vec<String> = cur
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let extras = [
+        "/opt/homebrew/bin".to_string(),
+        "/opt/homebrew/sbin".to_string(),
+        "/usr/local/bin".to_string(),
+        "/usr/local/sbin".to_string(),
+        format!("{home_dir}/.local/bin"),
+        format!("{home_dir}/.cargo/bin"),
+        format!("{home_dir}/go/bin"),
+        "/usr/bin".to_string(),
+        "/bin".to_string(),
+        "/usr/sbin".to_string(),
+        "/sbin".to_string(),
+    ];
+    for dir in extras {
+        if Path::new(&dir).is_dir() && !parts.iter().any(|p| p == &dir) {
+            parts.push(dir);
+        }
+    }
+    parts.join(":")
 }
 
 pub(crate) fn detect_unix_shells() -> Vec<DetectedUnixShell> {
@@ -72,7 +125,7 @@ pub(crate) fn detect_unix_shells() -> Vec<DetectedUnixShell> {
         if !Path::new(path).is_file() {
             return;
         }
-        let (id, label, login_arg) = shell_meta_from_path(path);
+        let (id, label, args, clean_ps1) = shell_meta_from_path(path);
         if out.iter().any(|s| s.id == id) {
             return;
         }
@@ -80,7 +133,8 @@ pub(crate) fn detect_unix_shells() -> Vec<DetectedUnixShell> {
             id,
             label,
             path: path.to_string(),
-            login_arg,
+            args,
+            clean_ps1,
         });
     };
 
@@ -127,7 +181,8 @@ pub(crate) fn detect_unix_shells() -> Vec<DetectedUnixShell> {
             id: "sh".into(),
             label: "sh".into(),
             path: "/bin/sh".into(),
-            login_arg: Some("-i"),
+            args: vec!["-i"],
+            clean_ps1: Some("$ "),
         });
     }
     out
@@ -158,7 +213,8 @@ impl UnixPty {
 
         let active_shell = chosen.label.clone();
         let shell_path = chosen.path.clone();
-        let login_arg = chosen.login_arg;
+        let shell_args = chosen.args.clone();
+        let clean_ps1 = chosen.clean_ps1;
         let available_shells: Vec<(String, String)> =
             shells.iter().map(|s| (s.id.clone(), s.label.clone())).collect();
 
@@ -169,9 +225,29 @@ impl UnixPty {
             .or_else(|| pw_home.filter(|h| Path::new(h).is_dir()))
             .unwrap_or_else(|| "/".to_string());
 
+        // Pre-allocate all CStrings and argv BEFORE `fork()` for strict async-signal safety.
         let c_shell = CString::new(shell_path.as_str())?;
-        let c_arg = login_arg.map(|a| CString::new(a).unwrap());
+        let c_args: Vec<CString> = shell_args
+            .iter()
+            .map(|a| CString::new(*a))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut argv_ptrs: Vec<*const libc::c_char> = Vec::with_capacity(c_args.len() + 2);
+        argv_ptrs.push(c_shell.as_ptr());
+        for a in &c_args {
+            argv_ptrs.push(a.as_ptr());
+        }
+        argv_ptrs.push(std::ptr::null());
+
         let c_home = CString::new(home_dir.as_str())?;
+        let enriched_path = build_enriched_unix_path(&home_dir);
+        let c_path_k = CString::new("PATH").unwrap();
+        let c_path_v = CString::new(enriched_path.as_str())?;
+        let c_ps1_k = CString::new("PS1").unwrap();
+        let c_ps1_v = clean_ps1.and_then(|p| CString::new(p).ok());
+        let c_aether_k = CString::new("AETHER_REMOTE_TERMINAL").unwrap();
+        let c_aether_v = CString::new("1").unwrap();
+        let c_clicolor_k = CString::new("CLICOLOR").unwrap();
+        let c_clicolor_v = CString::new("1").unwrap();
         let c_term_k = CString::new("TERM").unwrap();
         let c_term_v = CString::new("xterm-256color").unwrap();
         let c_color_k = CString::new("COLORTERM").unwrap();
@@ -248,9 +324,15 @@ impl UnixPty {
                     libc::close(fd);
                 }
                 let _ = libc::chdir(c_home.as_ptr());
+                libc::setenv(c_path_k.as_ptr(), c_path_v.as_ptr(), 1);
                 libc::setenv(c_term_k.as_ptr(), c_term_v.as_ptr(), 1);
                 libc::setenv(c_color_k.as_ptr(), c_color_v.as_ptr(), 1);
                 libc::setenv(c_shell_k.as_ptr(), c_shell.as_ptr(), 1);
+                libc::setenv(c_aether_k.as_ptr(), c_aether_v.as_ptr(), 1);
+                libc::setenv(c_clicolor_k.as_ptr(), c_clicolor_v.as_ptr(), 1);
+                if let Some(ref ps1) = c_ps1_v {
+                    libc::setenv(c_ps1_k.as_ptr(), ps1.as_ptr(), 1);
+                }
                 if need_lang {
                     libc::setenv(c_lang_k.as_ptr(), c_lang_v.as_ptr(), 1);
                 }
@@ -260,12 +342,7 @@ impl UnixPty {
                 libc::signal(libc::SIGHUP, libc::SIG_DFL);
                 libc::signal(libc::SIGQUIT, libc::SIG_DFL);
 
-                let mut argv: [*const libc::c_char; 3] =
-                    [c_shell.as_ptr(), std::ptr::null(), std::ptr::null()];
-                if let Some(ref arg) = c_arg {
-                    argv[1] = arg.as_ptr();
-                }
-                libc::execvp(c_shell.as_ptr(), argv.as_ptr());
+                libc::execvp(c_shell.as_ptr(), argv_ptrs.as_ptr());
                 libc::_exit(127);
             }
 

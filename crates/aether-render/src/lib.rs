@@ -2036,6 +2036,11 @@ impl GpuVideoState {
         self.sync_terminal_overlay();
     }
 
+    fn active_terminal(&self) -> Option<&terminal_win::EmbeddedTerminal> {
+        let tid = self.active_terminal_id?;
+        self.terminals.iter().find(|t| t.terminal_id == tid)
+    }
+
     fn active_terminal_mut(&mut self) -> Option<&mut terminal_win::EmbeddedTerminal> {
         let tid = self.active_terminal_id?;
         self.terminals.iter_mut().find(|t| t.terminal_id == tid)
@@ -3353,6 +3358,16 @@ impl ViewportApp {
         {
             return None;
         }
+        // Never let the window's right-edge resize zone steal clicks/drags on the terminal scrollbar.
+        if let Some(term) = gpu.active_terminal() {
+            if term.is_dragging_scrollbar() {
+                return None;
+            }
+            let cy = pos.y - f64::from(gpu.top_bar_px());
+            if cy >= 0.0 && term.is_over_scrollbar(pos.x, cy) {
+                return None;
+            }
+        }
         compute_resize_direction(
             pos.x,
             pos.y,
@@ -3577,8 +3592,8 @@ impl ViewportApp {
         match outcome {
             terminal_win::TerminalUiOutcome::None => {}
             terminal_win::TerminalUiOutcome::Redraw => {
-                if let Some(gpu) = &mut self.gpu {
-                    gpu.render_current();
+                if let Some(gpu) = &self.gpu {
+                    gpu.window.request_redraw();
                 }
             }
             terminal_win::TerminalUiOutcome::CloseThis => {
@@ -3601,8 +3616,8 @@ impl ViewportApp {
                     gpu.set_active_terminal(None);
                 }
                 self.sync_terminal_input_mode(event_loop);
-                if let Some(gpu) = &mut self.gpu {
-                    gpu.render_current();
+                if let Some(gpu) = &self.gpu {
+                    gpu.window.request_redraw();
                 }
             }
             terminal_win::TerminalUiOutcome::ToggleFontPopover => {
@@ -3620,11 +3635,17 @@ impl ViewportApp {
                 }
                 self.refresh_cursor_over_ui(event_loop);
             }
+            terminal_win::TerminalUiOutcome::ToggleRestyleMode => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.terminal_renderer.toggle_restyle_theme();
+                    gpu.window.request_redraw();
+                }
+            }
             terminal_win::TerminalUiOutcome::ZoomDelta(delta) => {
                 if let Some(gpu) = &mut self.gpu {
                     if gpu.terminal_renderer.adjust_font_size(delta) {
                         gpu.sync_terminal_font_overlay();
-                        gpu.render_current();
+                        gpu.window.request_redraw();
                     }
                 }
             }
@@ -4260,7 +4281,9 @@ impl ViewportApp {
                 self.refresh_cursor_over_ui(event_loop);
                 if fetch_initial {
                     if let Some(tx) = &self.action_tx {
-                        let _ = tx.send(ViewportAction::ListRemoteDir(None));
+                        // Explicitly request `Some("")` (drives / roots view) so even older Hosts
+                        // open on the "This PC" drive list rather than a single user folder.
+                        let _ = tx.send(ViewportAction::ListRemoteDir(Some(String::new())));
                     }
                 }
             }
@@ -4286,8 +4309,8 @@ impl ViewportApp {
                     .gpu
                     .as_ref()
                     .and_then(|g| g.overlay_state.file_parent.clone());
-                if let Some(tx) = &self.action_tx {
-                    let _ = tx.send(ViewportAction::ListRemoteDir(parent));
+                if let (Some(tx), Some(p)) = (&self.action_tx, parent) {
+                    let _ = tx.send(ViewportAction::ListRemoteDir(Some(p)));
                 }
             }
             C::FileRoots => {
@@ -4300,9 +4323,10 @@ impl ViewportApp {
                     .gpu
                     .as_ref()
                     .map(|g| g.overlay_state.file_cwd.clone())
-                    .filter(|s| !s.is_empty() && s != "This PC");
+                    .filter(|s| !s.is_empty() && s != "This PC")
+                    .unwrap_or_default();
                 if let Some(tx) = &self.action_tx {
-                    let _ = tx.send(ViewportAction::ListRemoteDir(cwd));
+                    let _ = tx.send(ViewportAction::ListRemoteDir(Some(cwd)));
                 }
             }
             C::FileClose => {
@@ -4738,7 +4762,12 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     return;
                 }
                 if let Some(gpu) = &self.gpu {
-                    gpu.window.request_redraw();
+                    // While the embedded terminal occupies the canvas, skip waking RedrawRequested
+                    // for hidden remote-desktop video frames (latest_frame still keeps the freshest
+                    // frame ready for instant zero-flicker return when switching back to desktop).
+                    if gpu.active_terminal_id.is_none() {
+                        gpu.window.request_redraw();
+                    }
                 }
             }
             ViewportEvent::PresentFrame(planes) => {
@@ -5045,7 +5074,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             && gpu.overlay_state.open_popover
                                 == Some(overlay::OverlayPopover::TerminalSwitcher))
                     {
-                        gpu.render_current();
+                        // Coalesce rapid PTY bursts (oh-my-posh / PSReadLine / logs) into one
+                        // smooth VSync-paced RedrawRequested frame instead of blocking per chunk.
+                        gpu.window.request_redraw();
                     }
                 }
             }
@@ -5335,6 +5366,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             gpu.overlay_state.status_details = details;
                         }
                     }
+                    let mut refetch_files_on_switch = false;
                     if let Some(dl) = dir_listing {
                         if let ViewportEvent::RemoteDirListing {
                             ok,
@@ -5349,12 +5381,19 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             gpu.overlay_state.file_entries = if ok { entries } else { Vec::new() };
                             gpu.overlay_state.file_error = error;
                         }
+                    } else if gpu.overlay_state.show_files {
+                        refetch_files_on_switch = true;
                     }
                     if gpu.last_window_title != next_title {
                         gpu.window.set_title(&next_title);
                         gpu.last_window_title = next_title;
                     }
                     gpu.overlay_state.dirty = true;
+                    if refetch_files_on_switch {
+                        if let Some(tx) = &self.action_tx {
+                            let _ = tx.send(ViewportAction::ListRemoteDir(Some(String::new())));
+                        }
+                    }
                 } else if let Some(tb) = toolbar {
                     self.pending_toolbar_event = Some(*tb);
                 }
@@ -5567,25 +5606,30 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 if self.sync_minimized_state(event_loop, None) {
                     return;
                 }
-                // Drain to the single freshest decoded 4K frame (recycling any older intermediate
-                // frame without wasting PCIe upload bandwidth) and present once per WM_PAINT.
-                let mut newest = None;
-                if let Some(q) = &self.latest_frame {
-                    while let Some(planes) = q.take_latest() {
-                        if let Some(stale) = newest.replace(planes) {
-                            q.recycle(stale);
-                        }
-                    }
-                }
-                if let Some(planes) = newest {
-                    self.present_decoded_frame(event_loop, planes);
+                let term_active = self
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|g| g.active_terminal_id.is_some());
+                if term_active {
                     if let Some(gpu) = &mut self.gpu {
-                        if gpu.active_terminal_id.is_some() {
-                            gpu.render_current();
+                        gpu.render_current();
+                    }
+                } else {
+                    // Drain to the single freshest decoded 4K frame (recycling any older intermediate
+                    // frame without wasting PCIe upload bandwidth) and present once per WM_PAINT.
+                    let mut newest = None;
+                    if let Some(q) = &self.latest_frame {
+                        while let Some(planes) = q.take_latest() {
+                            if let Some(stale) = newest.replace(planes) {
+                                q.recycle(stale);
+                            }
                         }
                     }
-                } else if let Some(gpu) = &mut self.gpu {
-                    gpu.render_current();
+                    if let Some(planes) = newest {
+                        self.present_decoded_frame(event_loop, planes);
+                    } else if let Some(gpu) = &mut self.gpu {
+                        gpu.render_current();
+                    }
                 }
                 self.refresh_cursor_over_ui(event_loop);
             }
@@ -5740,17 +5784,20 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     .as_ref()
                     .is_some_and(|g| g.active_terminal_id.is_some())
                 {
-                    self.cursor_over_ui = over_ui;
-                    if over_ui {
+                    let term_dragging = self.gpu.as_ref().and_then(|g| g.active_terminal()).is_some_and(
+                        |t| t.is_dragging_scrollbar() || t.is_selecting(),
+                    );
+                    self.cursor_over_ui = over_ui && !term_dragging;
+                    if over_ui && !term_dragging {
                         self.show_local_default_cursor();
                     } else {
                         let mods = self.modifiers;
                         let term_res = if let Some(gpu) = &mut self.gpu {
                             let top_px = gpu.top_bar_px();
                             let cy = position.y - f64::from(top_px);
-                            if cy >= 0.0 {
+                            if cy >= 0.0 || term_dragging {
                                 gpu.active_terminal_mut()
-                                    .map(|t| t.handle_cursor_moved(position.x, cy, mods))
+                                    .map(|t| t.handle_cursor_moved(position.x, cy.max(0.0), mods))
                             } else {
                                 None
                             }
