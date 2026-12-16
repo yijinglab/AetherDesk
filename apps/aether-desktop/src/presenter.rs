@@ -11,8 +11,9 @@ use aether_proto::{
     normalize_cursor_coord, ControlMessage, CursorPosDatagram, FileTransferFrame, InputEvent,
     InputOrderer, ReceiverFeedbackDatagram, SequencedInputFrame, TerminalStreamMsg,
     CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION,
-    CAP_FILE_TRANSFER, CAP_INPUT_CONTROL, CAP_P2P_UDP_PUNCH, CAP_REMOTE_TERMINAL,
-    CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, CURSOR_SHAPE_CACHE_CAPACITY,
+    CAP_FILE_TRANSFER, CAP_INPUT_CONTROL, CAP_P2P_UDP_PUNCH, CAP_PRIVACY_SCREEN,
+    CAP_REMOTE_TERMINAL, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION,
+    CURSOR_SHAPE_CACHE_CAPACITY,
 };
 use parking_lot::{Condvar, Mutex};
 use std::{
@@ -374,6 +375,8 @@ pub async fn serve_authenticated_peer(
         tokio::sync::mpsc::unbounded_channel::<ReceiverFeedbackDatagram>();
     let tx_delivery = Arc::new(Mutex::new(DeliveryRate::new(Duration::from_millis(600))));
     let input_enabled = (granted_caps & CAP_INPUT_CONTROL) != 0;
+    let view_only_enforced = Arc::new(AtomicBool::new(false));
+    let privacy_shield = Arc::new(Mutex::new(crate::privacy_shield::PrivacyShieldGuard::new()));
     let viewer_hw_yuv444 = (granted_caps & CAP_VIEWER_HW_YUV444_DEC) != 0;
     let (init_444_ok, init_444_reason) = if !viewer_hw_yuv444 {
         (false, "主控端显卡不支持硬件 HEVC 4:4:4 硬解".to_string())
@@ -970,6 +973,8 @@ pub async fn serve_authenticated_peer(
             }
         }
     });
+    let view_only_ctrl = view_only_enforced.clone();
+    let privacy_ctrl = privacy_shield.clone();
     let ctrl_task = tokio::spawn(async move {
         let mut abr = AbrController::new(15_000, 30);
         let mut prev_tier = NetworkTier::Tier5PublicRelay;
@@ -1521,6 +1526,21 @@ pub async fn serve_authenticated_peer(
                     }
                 }
                 ControlMessage::SendCtrlAltDel => {
+                    if view_only_ctrl.load(Ordering::Acquire) {
+                        let tx_ref = ctrl_tx_pong.clone();
+                        tokio::spawn(async move {
+                            let _ = aether_net::write_control_msg_locked_bounded(
+                                &tx_ref,
+                                &ControlMessage::HostNotice {
+                                    text: "仅观看模式已开启，已拦截 Ctrl+Alt+Del".to_string(),
+                                },
+                                Duration::from_millis(1200),
+                                Duration::from_millis(2500),
+                            )
+                            .await;
+                        });
+                        continue;
+                    }
                     let ok = aether_input::send_ctrl_alt_del();
                     let notice_txt = if ok {
                         "Dispatched Ctrl+Alt+Del (SAS)".to_string()
@@ -1583,6 +1603,66 @@ pub async fn serve_authenticated_peer(
                 ControlMessage::SetAudioMuted { muted } => {
                     audio_muted_ctrl.store(muted, Ordering::Relaxed);
                     tracing::info!("viewer updated audio stream mute: muted={muted}");
+                }
+                ControlMessage::SetPrivacyScreen {
+                    enabled,
+                    block_local_input,
+                } => {
+                    let privacy_allowed = (granted_caps & CAP_PRIVACY_SCREEN) != 0;
+                    let tx_ref = ctrl_tx_pong.clone();
+                    if !privacy_allowed {
+                        tokio::spawn(async move {
+                            let _ = aether_net::write_control_msg_locked_bounded(
+                                &tx_ref,
+                                &ControlMessage::ReportPrivacyState {
+                                    privacy_screen: false,
+                                    local_input_blocked: false,
+                                    supported: false,
+                                    reason: "当前会话未授予隐私防窥权限".to_string(),
+                                },
+                                Duration::from_millis(1200),
+                                Duration::from_millis(2500),
+                            )
+                            .await;
+                        });
+                    } else {
+                        let shield_ref = privacy_ctrl.clone();
+                        tokio::spawn(async move {
+                            let st = tokio::task::spawn_blocking(move || {
+                                shield_ref.lock().apply(enabled, block_local_input)
+                            })
+                            .await
+                            .unwrap_or_else(|e| crate::privacy_shield::PrivacyStatus {
+                                privacy_screen: false,
+                                local_input_blocked: false,
+                                supported: false,
+                                reason: format!("隐私防窥调度失败: {e}"),
+                            });
+                            tracing::info!(
+                                "host privacy shield updated: curtain={} lock_input={} supported={} reason={:?}",
+                                st.privacy_screen,
+                                st.local_input_blocked,
+                                st.supported,
+                                st.reason
+                            );
+                            let _ = aether_net::write_control_msg_locked_bounded(
+                                &tx_ref,
+                                &ControlMessage::ReportPrivacyState {
+                                    privacy_screen: st.privacy_screen,
+                                    local_input_blocked: st.local_input_blocked,
+                                    supported: st.supported,
+                                    reason: st.reason,
+                                },
+                                Duration::from_millis(1200),
+                                Duration::from_millis(2500),
+                            )
+                            .await;
+                        });
+                    }
+                }
+                ControlMessage::SetViewOnlyMode { enabled } => {
+                    view_only_ctrl.store(enabled, Ordering::Release);
+                    tracing::info!("viewer updated view-only mode: enabled={enabled}");
                 }
                 ControlMessage::Disconnect { .. } => break,
                 _ => {}
@@ -1700,6 +1780,7 @@ pub async fn serve_authenticated_peer(
     let rect_input = active_monitor_rect.clone();
     let notice_input = on_notice.clone();
     let ctrl_tx_input_notice = ctrl_tx.clone();
+    let view_only_input = view_only_enforced.clone();
     let rt_input = tokio::runtime::Handle::current();
     let input_handle = std::thread::spawn(move || {
         if !input_enabled {
@@ -1814,6 +1895,12 @@ pub async fn serve_authenticated_peer(
                                lone_win: &mut Option<(u16, Instant)>,
                                last_warn: &mut Instant| {
             if events.is_empty() {
+                return;
+            }
+            if view_only_input.load(Ordering::Acquire) {
+                release_all_held(injector, keys, buttons, "view-only mode active");
+                *pending_drag = None;
+                *lone_win = None;
                 return;
             }
             injector.set_monitor_index(mon_input.load(Ordering::Relaxed));
@@ -3739,6 +3826,7 @@ pub async fn serve_authenticated_peer(
     let rt_enc = tokio::runtime::Handle::current();
     let notice_enc = on_notice.clone();
     let hw_yuv444_enc = hw_yuv444_state.clone();
+    let privacy_enc = privacy_shield.clone();
     let _ = last_user_input_ms;
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<anyhow::Result<()>>();
 
@@ -3828,9 +3916,30 @@ pub async fn serve_authenticated_peer(
                 } else {
                     format!("{status} | {reported_backend}")
                 };
+                let enc_lat_us = if idle_stalled { 0 } else { encode_latency_ewma_us };
+                let enc_fps_u16 = (*encoded_count).min(u32::from(u16::MAX)) as u16;
+                crate::diagnostics::update_host_telemetry(&encoder_label, enc_lat_us, enc_fps_u16, "");
+                if privacy_enc.lock().take_emergency_unlocked() {
+                    let tx_unlock = ctrl_tx_fallback.clone();
+                    rt_enc.spawn(async move {
+                        let _ = aether_net::write_control_msg_locked_bounded(
+                            &tx_unlock,
+                            &ControlMessage::ReportPrivacyState {
+                                privacy_screen: false,
+                                local_input_blocked: false,
+                                supported: true,
+                                reason: "被控端本地触发紧急解锁（Ctrl+Alt+Shift+End），已恢复显示与输入"
+                                    .to_string(),
+                            },
+                            Duration::from_millis(1200),
+                            Duration::from_millis(2500),
+                        )
+                        .await;
+                    });
+                }
                 let msg = ControlMessage::HostTelemetry {
-                    encode_latency_us: if idle_stalled { 0 } else { encode_latency_ewma_us },
-                    encoded_fps: (*encoded_count).min(u32::from(u16::MAX)) as u16,
+                    encode_latency_us: enc_lat_us,
+                    encoded_fps: enc_fps_u16,
                     local_drops: (local_drop_count + u64::from(backlog_events))
                         .min(u64::from(u32::MAX)) as u32,
                     host_pipeline_us: if idle_stalled { 0 } else { host_pipeline_ewma_us },
@@ -4960,6 +5069,7 @@ pub async fn serve_authenticated_peer(
             .await;
         });
     }
+    privacy_shield.lock().disable_all();
     ctrl_reader_task.abort();
     ctrl_task.abort();
     clip_fwd_task.abort();

@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod diagnostics;
 mod presenter;
+mod privacy_shield;
 mod service_tray;
 mod updater;
 mod viewer_worker;
@@ -2120,6 +2122,25 @@ fn ensure_linux_graphical_env(wait_for_compositor: bool) {
     );
 }
 
+fn register_viewer_diagnostic_hooks() {
+    aether_viewer::register_diagnostics_exporter(|peer_label| {
+        let ctx = format!("Viewer peer: {peer_label}");
+        diagnostics::export_diagnostic_bundle(Some(&ctx)).map(|p| p.display().to_string())
+    });
+    aether_viewer::register_telemetry_observer(|peer_label, details| {
+        diagnostics::update_viewer_telemetry(
+            peer_label,
+            &details.channel_text,
+            &details.rtt_text,
+            &details.fps_text,
+            &details.bitrate_text,
+            &details.loss_text,
+            &details.codec_text,
+            &details.resolution_text,
+        );
+    });
+}
+
 fn main() -> anyhow::Result<()> {
     // Lightweight interactive user-session clipboard worker spawned by `AetherDeskSvc`
     // (`--headless-host`) under the logged-in user's own primary token on `WinSta0\Default`.
@@ -2178,12 +2199,14 @@ fn main() -> anyhow::Result<()> {
                     .unwrap_or_else(|_| "info,wgpu_core=warn,wgpu_hal=warn,naga=warn".into()),
             )
             .try_init();
+        register_viewer_diagnostic_hooks();
         if let Err(err) = viewer_worker::run_isolated_viewer_from_stdin() {
             eprintln!("{err:#}");
             std::process::exit(1);
         }
         return Ok(());
     }
+    register_viewer_diagnostic_hooks();
 
     // Elevated handoff mode for replacing an executable in a UAC/root-protected folder
     {
@@ -3302,6 +3325,38 @@ fn main() -> anyhow::Result<()> {
                 ticket_task.abort();
                 *node_holder.write() = None;
             }
+        });
+    }
+
+    // One-click redacted diagnostic bundle exporter (.zip)
+    {
+        let ui_diag = ui.as_weak();
+        ui.on_export_diagnostics(move || {
+            if let Some(w) = ui_diag.upgrade() {
+                w.set_status_text("正在脱敏收集系统与虚拟屏诊断日志...".into());
+            }
+            let ui_done = ui_diag.clone();
+            std::thread::spawn(move || {
+                let res = diagnostics::export_diagnostic_bundle(Some("Exported from Launcher UI"));
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(w) = ui_done.upgrade() {
+                        match res {
+                            Ok(path) => {
+                                let p_str = path.display().to_string();
+                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    let _ = cb.set_text(p_str.clone());
+                                }
+                                w.set_status_text(
+                                    format!("诊断日志包已导出（路径已复制）: {p_str}").into(),
+                                );
+                            }
+                            Err(err) => {
+                                w.set_status_text(format!("导出诊断日志失败: {err}").into());
+                            }
+                        }
+                    }
+                });
+            });
         });
     }
 

@@ -509,6 +509,7 @@ export component MainWindow inherits Window {
     in-out property <string> update-password-input: "";
 
     callback check-for-updates(bool);
+    callback export-diagnostics();
     callback confirm-self-update();
     callback submit-update-password(string);
     callback submit-update-pkexec();
@@ -880,6 +881,14 @@ export component MainWindow inherits Window {
                                     vertical-alignment: center;
                                 }
                             }
+                        }
+
+                        GhostButton {
+                            text: "导出诊断";
+                            dark-mode: root.dark-mode;
+                            height: 30px;
+                            y: (parent.height - self.height) / 2;
+                            clicked => { root.export-diagnostics(); }
                         }
 
                         if !root.update-available : GhostButton {

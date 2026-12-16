@@ -16,8 +16,8 @@ use aether_proto::{
     ReceiverFeedbackDatagram, TerminalStreamMsg, VideoShardHeader, CAP_AUDIO_CONTROL,
     CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION,
     CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_DRAG_DROP_FILES, CAP_FILE_TRANSFER,
-    CAP_P2P_UDP_PUNCH, CAP_REMOTE_TERMINAL, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION,
-    FLAG_SYNTHETIC,
+    CAP_P2P_UDP_PUNCH, CAP_PRIVACY_SCREEN, CAP_REMOTE_TERMINAL, CAP_VIEW_ONLY_CONTROL,
+    CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FLAG_SYNTHETIC,
 };
 use aether_render::{
     build_viewport_loop, estimate_initial_viewport_size, run_viewport_blocking, DisplayScaleMode,
@@ -42,6 +42,33 @@ use tokio::sync::{
 
 /// How long a transient file-transfer, audio, monitor, or hotkey notice stays in the HUD.
 const TRANSFER_NOTE_TTL: Duration = Duration::from_secs(6);
+
+type DiagnosticsExporterFn = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+type ViewerTelemetryObserverFn =
+    Arc<dyn Fn(&str, &aether_render::overlay::StatusDetailsSnapshot) + Send + Sync>;
+
+static DIAGNOSTICS_EXPORTER: std::sync::OnceLock<DiagnosticsExporterFn> =
+    std::sync::OnceLock::new();
+static TELEMETRY_OBSERVER: std::sync::OnceLock<ViewerTelemetryObserverFn> =
+    std::sync::OnceLock::new();
+
+/// Registers the desktop app's one-click diagnostic `.zip` exporter invoked from the viewer
+/// Control popover (`导出诊断日志`).
+pub fn register_diagnostics_exporter<F>(f: F)
+where
+    F: Fn(&str) -> Result<String, String> + Send + Sync + 'static,
+{
+    let _ = DIAGNOSTICS_EXPORTER.set(Arc::new(f));
+}
+
+/// Registers a lightweight HUD telemetry observer so exported diagnostic bundles capture live
+/// viewer RTT, FPS, bitrate, loss, codec, and network path details.
+pub fn register_telemetry_observer<F>(f: F)
+where
+    F: Fn(&str, &aether_render::overlay::StatusDetailsSnapshot) + Send + Sync + 'static,
+{
+    let _ = TELEMETRY_OBSERVER.set(Arc::new(f));
+}
 
 /// Parameters needed to connect and run a Viewer remote-desktop session.
 pub struct ViewerSessionConfig {
@@ -172,6 +199,9 @@ struct RuntimeToolbarPrefs {
     vdd_dpi: std::sync::atomic::AtomicU16,
     codec_tier: AtomicU8,
     codec_degrade_badge: Mutex<Option<String>>,
+    view_only: AtomicBool,
+    privacy_screen: AtomicBool,
+    block_local_input: AtomicBool,
 }
 
 impl RuntimeToolbarPrefs {
@@ -193,6 +223,9 @@ impl RuntimeToolbarPrefs {
             vdd_dpi: std::sync::atomic::AtomicU16::new(200),
             codec_tier: AtomicU8::new(init_tier.to_u8()),
             codec_degrade_badge: Mutex::new(init_badge),
+            view_only: AtomicBool::new(false),
+            privacy_screen: AtomicBool::new(false),
+            block_local_input: AtomicBool::new(false),
         }
     }
 
@@ -582,7 +615,9 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         | CAP_P2P_UDP_PUNCH
         | CAP_AUDIO_CONTROL
         | CAP_DRAG_DROP_FILES
-        | CAP_REMOTE_TERMINAL;
+        | CAP_REMOTE_TERMINAL
+        | CAP_PRIVACY_SCREEN
+        | CAP_VIEW_ONLY_CONTROL;
     if local_hw_yuv444 {
         requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
     }
@@ -1691,7 +1726,9 @@ impl PreparedSessionDial {
             | CAP_P2P_UDP_PUNCH
             | CAP_AUDIO_CONTROL
             | CAP_DRAG_DROP_FILES
-            | CAP_REMOTE_TERMINAL;
+            | CAP_REMOTE_TERMINAL
+            | CAP_PRIVACY_SCREEN
+            | CAP_VIEW_ONLY_CONTROL;
         if local_hw_yuv444 {
             requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
         }
@@ -2891,6 +2928,9 @@ fn emit_full_toolbar_state(
         fps_cap: prefs.fps.load(Ordering::Relaxed),
         audio_muted,
         clipboard_sync_enabled,
+        view_only: prefs.view_only.load(Ordering::Acquire),
+        privacy_screen: prefs.privacy_screen.load(Ordering::Acquire),
+        block_local_input: prefs.block_local_input.load(Ordering::Acquire),
     });
 }
 
@@ -3358,12 +3398,133 @@ async fn handle_viewport_action(
             );
             hud_notify.notify_one();
         }
+        ViewportAction::ToggleViewOnly => {
+            let next = !prefs.view_only.load(Ordering::Acquire);
+            prefs.view_only.store(next, Ordering::Release);
+            if (granted_caps & CAP_VIEW_ONLY_CONTROL) != 0 {
+                let _ = out.send(ControlMessage::SetViewOnlyMode { enabled: next });
+            }
+            *hud_note.lock() = Some((
+                if next {
+                    "仅观看模式: 已开启（已拦截主控端与被控端全部键鼠操作）"
+                } else {
+                    "仅观看模式: 已关闭（已恢复远控键鼠操作）"
+                }
+                .to_string(),
+                Instant::now(),
+            ));
+            sync_toolbar(
+                *resolution.lock(),
+                *scale_mode.lock(),
+                active_monitor.load(Ordering::Relaxed),
+                audio_muted.load(Ordering::Relaxed),
+            );
+            hud_notify.notify_one();
+        }
+        ViewportAction::TogglePrivacyScreen => {
+            if (granted_caps & CAP_PRIVACY_SCREEN) == 0 {
+                prefs.privacy_screen.store(false, Ordering::Release);
+                *hud_note.lock() = Some((
+                    "告警: 被控端版本不支持隐私屏防窥，请升级被控端至最新版本".to_string(),
+                    Instant::now(),
+                ));
+            } else {
+                let next = !prefs.privacy_screen.load(Ordering::Acquire);
+                prefs.privacy_screen.store(next, Ordering::Release);
+                let lock_inp = prefs.block_local_input.load(Ordering::Acquire);
+                let _ = out.send(ControlMessage::SetPrivacyScreen {
+                    enabled: next,
+                    block_local_input: lock_inp,
+                });
+                *hud_note.lock() = Some((
+                    if next {
+                        "正在开启被控端隐私屏防窥..."
+                    } else {
+                        "正在关闭被控端隐私屏防窥..."
+                    }
+                    .to_string(),
+                    Instant::now(),
+                ));
+            }
+            sync_toolbar(
+                *resolution.lock(),
+                *scale_mode.lock(),
+                active_monitor.load(Ordering::Relaxed),
+                audio_muted.load(Ordering::Relaxed),
+            );
+            hud_notify.notify_one();
+        }
+        ViewportAction::ToggleBlockLocalInput => {
+            if (granted_caps & CAP_PRIVACY_SCREEN) == 0 {
+                prefs.block_local_input.store(false, Ordering::Release);
+                *hud_note.lock() = Some((
+                    "告警: 被控端版本不支持锁定物理键鼠，请升级被控端至最新版本".to_string(),
+                    Instant::now(),
+                ));
+            } else {
+                let next = !prefs.block_local_input.load(Ordering::Acquire);
+                prefs.block_local_input.store(next, Ordering::Release);
+                let curtain = prefs.privacy_screen.load(Ordering::Acquire);
+                let _ = out.send(ControlMessage::SetPrivacyScreen {
+                    enabled: curtain,
+                    block_local_input: next,
+                });
+                *hud_note.lock() = Some((
+                    if next {
+                        "正在锁定被控端物理键鼠输入..."
+                    } else {
+                        "正在解除被控端物理键鼠锁定..."
+                    }
+                    .to_string(),
+                    Instant::now(),
+                ));
+            }
+            sync_toolbar(
+                *resolution.lock(),
+                *scale_mode.lock(),
+                active_monitor.load(Ordering::Relaxed),
+                audio_muted.load(Ordering::Relaxed),
+            );
+            hud_notify.notify_one();
+        }
+        ViewportAction::ExportDiagnostics => {
+            if let Some(exporter) = DIAGNOSTICS_EXPORTER.get().cloned() {
+                let peer = peer_label.to_string();
+                let note_ref = hud_note.clone();
+                let wake_ref = hud_notify.clone();
+                tokio::task::spawn_blocking(move || {
+                    let msg = match exporter(&peer) {
+                        Ok(path) => format!("已导出诊断日志包: {path}"),
+                        Err(err) => format!("告警: 导出诊断日志失败（{err}）"),
+                    };
+                    *note_ref.lock() = Some((msg, Instant::now()));
+                    wake_ref.notify_one();
+                });
+            } else {
+                *hud_note.lock() = Some((
+                    "当前运行模式未注册诊断日志导出器".to_string(),
+                    Instant::now(),
+                ));
+                hud_notify.notify_one();
+            }
+        }
         ViewportAction::SendCtrlAltDel => {
+            if prefs.view_only.load(Ordering::Acquire) {
+                *hud_note.lock() = Some((
+                    "仅观看模式已开启，已拦截 Ctrl+Alt+Del".into(),
+                    Instant::now(),
+                ));
+                hud_notify.notify_one();
+                return true;
+            }
             let _ = out.send(ControlMessage::SendCtrlAltDel);
             *hud_note.lock() = Some(("已发送 Ctrl+Alt+Del".into(), Instant::now()));
             hud_notify.notify_one();
         }
         ViewportAction::SendCombo("win") => {
+            if prefs.view_only.load(Ordering::Acquire) {
+                return true;
+            }
             // Space synthetic Win Down -> 25 ms -> Win Up asynchronously so Windows 11
             // StartMenuExperienceHost reliably registers toolbar Win clicks.
             let tx = input_tx_ctrl.clone();
@@ -3382,6 +3543,9 @@ async fn handle_viewport_action(
             });
         }
         ViewportAction::SendCombo("taskmgr") => {
+            if prefs.view_only.load(Ordering::Acquire) {
+                return true;
+            }
             // Ctrl (0x1D) + Shift (0x2A) + Esc (0x01)
             for &(sc, ext, pressed) in &[
                 (0x1Du16, false, true),
@@ -3401,6 +3565,9 @@ async fn handle_viewport_action(
             hud_notify.notify_one();
         }
         ViewportAction::SendCombo("lock") => {
+            if prefs.view_only.load(Ordering::Acquire) {
+                return true;
+            }
             // Win (0x5B ext) + L (0x26)
             for &(sc, ext, pressed) in &[
                 (0x5Bu16, true, true),
@@ -4785,6 +4952,7 @@ async fn run_viewer_streams(
     let rx_kf_fb = rx_keyframes.clone();
     let rx_last_hud_fb = rx_last_hud_us.clone();
     let latest_fb = setup.latest_frame.clone();
+    let peer_label_hud = setup.peer_label.clone();
     let udp_fp_hud = viewer_udp_fp.clone();
     let last_ctrl_rx_at = Arc::new(Mutex::new(Instant::now()));
     let last_ctrl_rx_fb = last_ctrl_rx_at.clone();
@@ -5037,6 +5205,9 @@ async fn run_viewer_streams(
             let _ = audio_active;
             let _ = muted_hud.load(Ordering::Relaxed);
 
+            if let Some(obs) = TELEMETRY_OBSERVER.get() {
+                obs(&peer_label_hud, &details);
+            }
             let _ = proxy_stats.send_event(ViewportEvent::UpdateHudTelemetry {
                 title_suffix,
                 pill_text,
@@ -5259,22 +5430,29 @@ async fn run_viewer_streams(
     // reliable backup) and re-sends the final resting position once the pointer stops, so a lost
     // move datagram can never leave the remote pointer parked at a stale spot.
     let fast_sender = input_sender.fast_move_sender();
+    let prefs_in_fast = runtime_prefs.clone();
+    let prefs_in_task = runtime_prefs.clone();
     {
         let fast_for_ui = fast_sender.clone();
         *setup
             .fast_move
             .write()
-            .unwrap_or_else(|p| p.into_inner()) =
-            Some(Box::new(move |x, y| fast_for_ui.send_move(x, y)));
+            .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(move |x, y| {
+            if !prefs_in_fast.view_only.load(Ordering::Acquire) {
+                fast_for_ui.send_move(x, y);
+            }
+        }));
     }
     let input_send_task = tokio::spawn(async move {
         let mut input_rx = input_rx.lock().await;
-        let _ = input_sender
-            .send(InputEvent::MouseMove {
-                norm_x: 32768,
-                norm_y: 32768,
-            })
-            .await;
+        if !prefs_in_task.view_only.load(Ordering::Acquire) {
+            let _ = input_sender
+                .send(InputEvent::MouseMove {
+                    norm_x: 32768,
+                    norm_y: 32768,
+                })
+                .await;
+        }
 
         const SETTLE_QUIET: Duration = Duration::from_millis(12);
         let mut settle_tick = tokio::time::interval(Duration::from_millis(8));
@@ -5286,6 +5464,10 @@ async fn run_viewer_streams(
                     let Some(first) = maybe else {
                         break;
                     };
+                    if prefs_in_task.view_only.load(Ordering::Acquire) {
+                        while input_rx.try_recv().is_ok() {}
+                        continue;
+                    }
                     // Ensure any throttled sub-6.5ms UI pointer move is transmitted with an
                     // earlier sequence number right before a mouse button, wheel, or key edge.
                     fast_sender.flush_pending_fast();
@@ -5307,10 +5489,15 @@ async fn run_viewer_streams(
                 }
                 maybe_ctrl_ev = input_ctrl_rx.recv() => {
                     if let Some(ev) = maybe_ctrl_ev {
-                        let _ = input_sender.send(ev).await;
+                        if !prefs_in_task.view_only.load(Ordering::Acquire) {
+                            let _ = input_sender.send(ev).await;
+                        }
                     }
                 }
                 _ = settle_tick.tick() => {
+                    if prefs_in_task.view_only.load(Ordering::Acquire) {
+                        continue;
+                    }
                     fast_sender.flush_pending_fast();
                     if let Some((norm_x, norm_y)) = fast_sender.take_unsettled(SETTLE_QUIET) {
                         if let Err(err) = input_sender
@@ -5612,6 +5799,75 @@ async fn run_viewer_streams(
                     }
                     ControlMessage::HostNotice { text } => {
                         *transfer_note.lock() = Some((text, Instant::now()));
+                        hud_notify.notify_one();
+                    }
+                    ControlMessage::ReportPrivacyState {
+                        privacy_screen,
+                        local_input_blocked,
+                        supported,
+                        reason,
+                    } => {
+                        runtime_prefs
+                            .privacy_screen
+                            .store(privacy_screen, Ordering::Release);
+                        runtime_prefs
+                            .block_local_input
+                            .store(local_input_blocked, Ordering::Release);
+                        let msg = if !reason.trim().is_empty() {
+                            if !supported {
+                                format!("告警: {reason}")
+                            } else {
+                                reason
+                            }
+                        } else {
+                            match (privacy_screen, local_input_blocked) {
+                                (true, true) => {
+                                    "已开启隐私屏防窥并锁定被控端物理键鼠（远控正常）".to_string()
+                                }
+                                (true, false) => {
+                                    "已开启被控端隐私屏防窥（物理显示器黑屏，远控画面不受影响）"
+                                        .to_string()
+                                }
+                                (false, true) => {
+                                    "已锁定被控端物理键鼠输入（远控操作不受影响）".to_string()
+                                }
+                                (false, false) => "已关闭隐私屏防窥与物理键鼠锁定".to_string(),
+                            }
+                        };
+                        *transfer_note.lock() = Some((msg, Instant::now()));
+                        emit_full_toolbar_state(
+                            &proxy,
+                            *resolution_state.lock(),
+                            *scale_state.lock(),
+                            &topology,
+                            active_monitor.load(Ordering::Relaxed),
+                            &runtime_prefs,
+                            audio_muted.load(Ordering::Relaxed),
+                            clip_sync_ctrl.load(Ordering::Acquire),
+                        );
+                        hud_notify.notify_one();
+                    }
+                    ControlMessage::SetViewOnlyMode { enabled } => {
+                        runtime_prefs.view_only.store(enabled, Ordering::Release);
+                        *transfer_note.lock() = Some((
+                            if enabled {
+                                "仅观看模式已生效（已禁用远控键鼠输入）"
+                            } else {
+                                "仅观看模式已关闭（已恢复远控键鼠输入）"
+                            }
+                            .to_string(),
+                            Instant::now(),
+                        ));
+                        emit_full_toolbar_state(
+                            &proxy,
+                            *resolution_state.lock(),
+                            *scale_state.lock(),
+                            &topology,
+                            active_monitor.load(Ordering::Relaxed),
+                            &runtime_prefs,
+                            audio_muted.load(Ordering::Relaxed),
+                            clip_sync_ctrl.load(Ordering::Acquire),
+                        );
                         hud_notify.notify_one();
                     }
                     ControlMessage::ReportYuv444Support { supported, reason } => {

@@ -193,6 +193,10 @@ pub enum OverlayClick {
     ToggleRelativeMouse,
     ToggleSysKeyGrab,
     ToggleClipboardSync,
+    ToggleViewOnly,
+    TogglePrivacyScreen,
+    ToggleBlockLocalInput,
+    ExportDiagnostics,
     ToggleFiles,
     RequestDisconnect,
     RequestDisconnectCurrent,
@@ -263,6 +267,9 @@ pub struct OverlayState {
     pub relative_mouse: bool,
     pub sys_key_grab: bool,
     pub clipboard_sync_enabled: bool,
+    pub view_only: bool,
+    pub privacy_screen: bool,
+    pub block_local_input: bool,
     pub confirm_disconnect_open: bool,
     /// When `true` (window `×` or last device), confirming closes the whole window and disconnects
     /// every hosted device; when `false` (multi-device toolbar `[→`), disconnects only the active device.
@@ -335,6 +342,9 @@ impl Default for OverlayState {
             relative_mouse: false,
             sys_key_grab: true,
             clipboard_sync_enabled: true,
+            view_only: false,
+            privacy_screen: false,
+            block_local_input: false,
             confirm_disconnect_open: false,
             confirm_disconnect_all: true,
             reconnect_banner: None,
@@ -2237,8 +2247,57 @@ fn rasterize_scene(
             action: OverlayClick::TogglePopover(OverlayPopover::StatusDetails),
         });
 
+        let mut right_edge_x = st_x;
+        if state.view_only || state.privacy_screen || state.block_local_input {
+            let mode_badge = match (state.view_only, state.privacy_screen, state.block_local_input)
+            {
+                (true, true, _) => "仅观看 · 隐私屏",
+                (true, false, true) => "仅观看 · 锁输入",
+                (true, false, false) => "仅观看",
+                (false, true, true) => "隐私屏 · 锁输入",
+                (false, true, false) => "隐私防窥",
+                (false, false, true) => "已锁输入",
+                (false, false, false) => "",
+            };
+            if !mode_badge.is_empty() && right_edge_x > sc(240, s) {
+                let (mb_tw, mb_th) =
+                    measure_text(te, mode_badge, f_sm, TextWeight::Semibold, false);
+                let mb_w = (mb_tw + sc(16, s)).min(sc(132, s));
+                let mb_x = right_edge_x.saturating_sub(mb_w + sc(6, s));
+                let (mb_bg, mb_bd, mb_fg) = if state.view_only {
+                    ([255, 251, 235, 252], [245, 158, 11, 120], [180, 83, 9, 255])
+                } else {
+                    (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER, ACCENT_INDIGO)
+                };
+                blend_rounded_rect(buf, w, h, mb_x, btn_y, mb_w, btn_h, btn_rad, mb_bg);
+                stroke_rounded_rect(buf, w, h, mb_x, btn_y, mb_w, btn_h, btn_rad, mb_bd);
+                draw_label(
+                    buf,
+                    te,
+                    w,
+                    h,
+                    mb_x + (mb_w.saturating_sub(mb_tw)) / 2,
+                    btn_y + (btn_h.saturating_sub(mb_th)) / 2,
+                    mb_w.saturating_sub(sc(8, s)),
+                    mode_badge,
+                    f_sm,
+                    TextWeight::Semibold,
+                    false,
+                    mb_fg,
+                );
+                state.hits.push(HitTarget {
+                    x: mb_x,
+                    y: btn_y,
+                    w: mb_w,
+                    h: btn_h,
+                    action: OverlayClick::TogglePopover(OverlayPopover::Control),
+                });
+                right_edge_x = mb_x;
+            }
+        }
+
         // ---- 1c. Left Section: Clickable Device Switcher (`HOME(000-111-111)`) + Screen Tabs ----
-        let left_limit = st_x.saturating_sub(sc(10, s));
+        let left_limit = right_edge_x.saturating_sub(sc(10, s));
         let mut lx = sc(10, s);
 
         if !state.peer_label.is_empty() && left_limit > sc(220, s) {
@@ -5198,7 +5257,7 @@ fn draw_control_popover(
     let seg_h = sc(30, s);
     let rh = sc(28, s);
     let sec_h = sc(22, s);
-    let toggle_h = sc(30, s);
+    let toggle_h = sc(27, s);
 
     // Exact dynamic popover height matching all rendered rows cleanly
     let fs_sessions_extra = if state.is_fullscreen && state.sessions.len() > 1 {
@@ -5224,9 +5283,9 @@ fn draw_control_popover(
         + (sec_h + seg_h + sc(10, s)) // Scale 4-segment control
         + (seg_h + sc(10, s)) // Inline FPS segmented control
         + sc(11, s) // Hairline divider
-        + (toggle_h * 5 + sc(3, s) * 4 + vdd_sub_extra + sc(8, s)) // 5 Toggle switch rows + optional VDD specs
+        + (toggle_h * 8 + sc(3, s) * 7 + vdd_sub_extra + sc(8, s)) // 8 Toggle switch rows + optional VDD specs
         + sc(11, s) // Hairline divider
-        + (sec_h + rh * 2 + sc(6, s)) // System shortcut ghost chips
+        + (sec_h + rh * 3 + sc(6, s) * 2) // System shortcut ghost chips + diagnostic export
         + sc(14, s);
     let (ph, px, py) = if state.is_fullscreen {
         let ph = raw_ph.min(h.saturating_sub(sc(16, s)).max(sc(220, s)));
@@ -6174,6 +6233,69 @@ fn draw_control_popover(
         hover,
         OverlayClick::ToggleClipboardSync,
     );
+    cy += toggle_h + sc(3, s);
+
+    draw_toggle_row(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        px + pad,
+        cy,
+        inner_w,
+        toggle_h,
+        "仅观看模式",
+        Some("禁用键鼠"),
+        state.view_only,
+        f_md,
+        f_kbd,
+        hover,
+        OverlayClick::ToggleViewOnly,
+    );
+    cy += toggle_h + sc(3, s);
+
+    draw_toggle_row(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        px + pad,
+        cy,
+        inner_w,
+        toggle_h,
+        "隐私屏防窥",
+        Some("被控端黑屏"),
+        state.privacy_screen,
+        f_md,
+        f_kbd,
+        hover,
+        OverlayClick::TogglePrivacyScreen,
+    );
+    cy += toggle_h + sc(3, s);
+
+    draw_toggle_row(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        px + pad,
+        cy,
+        inner_w,
+        toggle_h,
+        "锁定被控端输入",
+        Some("禁物理键鼠"),
+        state.block_local_input,
+        f_md,
+        f_kbd,
+        hover,
+        OverlayClick::ToggleBlockLocalInput,
+    );
     cy += toggle_h + sc(8, s);
 
     // Hairline Divider
@@ -6191,7 +6313,7 @@ fn draw_control_popover(
         cy,
         inner_w,
         sec_h,
-        "发送系统指令",
+        "发送系统指令与诊断",
         &[],
         f_sm,
         f_kbd,
@@ -6229,6 +6351,27 @@ fn draw_control_popover(
             act.clone(),
         );
     }
+    cy += (rh + sc(6, s)) * 2;
+    draw_ghost_chip(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        px + pad,
+        cy,
+        inner_w,
+        rh,
+        "导出诊断日志 (.zip)",
+        Some("脱敏打包"),
+        f_sm,
+        f_kbd,
+        false,
+        false,
+        hover,
+        OverlayClick::ExportDiagnostics,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8228,5 +8371,21 @@ mod tests {
             matches!(a, OverlayClick::SetTerminalCjkFont(f) if f == "Sarasa Mono SC")
         })
         .is_some());
+    }
+
+    #[test]
+    fn control_popover_exposes_view_only_privacy_and_diagnostics_on_1080p() {
+        let mut st = OverlayState {
+            open_popover: Some(OverlayPopover::Control),
+            view_only: true,
+            privacy_screen: true,
+            block_local_input: true,
+            ..Default::default()
+        };
+        rasterize_overlay_for_test(&mut st, 1920, 1080);
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::ToggleViewOnly)).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::TogglePrivacyScreen)).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::ToggleBlockLocalInput)).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::ExportDiagnostics)).is_some());
     }
 }

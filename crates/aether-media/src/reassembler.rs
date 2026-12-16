@@ -872,4 +872,59 @@ mod tests {
         assert!(!r.has_incomplete_slots());
         assert_eq!(r.highest_emitted_seq, Some(10));
     }
+
+    #[test]
+    fn test_sustained_five_percent_packet_loss_recovers_all_frames_with_fec() {
+        let mut r = FrameReassembler::new(24);
+        let mut recovered = 0u32;
+        let mut prng: u64 = 0x5EED_A37E_0000_0055;
+        let next_rand_pct = |state: &mut u64| -> u64 {
+            *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (*state >> 33) % 100
+        };
+
+        for seq in 1u32..=40 {
+            let is_kf = seq == 1 || seq == 21;
+            let payload_len = if is_kf { 38_400 } else { 14_400 };
+            let payload: Vec<u8> = (0..payload_len)
+                .map(|i| ((i as u32).wrapping_add(seq * 17) & 0xFF) as u8)
+                .collect();
+            let dgrams = crate::packetize_frame_with_fec(
+                &payload,
+                1,
+                seq,
+                seq * 16_666,
+                is_kf,
+                false,
+                false,
+                1200,
+                0.20, // 20% RS parity easily covers sustained 5% burst loss
+            )
+            .unwrap();
+            let total = dgrams.len();
+            let mut dropped_this_frame = 0usize;
+            let max_drop = (total / 10).max(1); // <= 10% simulated loss (~5% average)
+            let mut got_frame = None;
+            for d in dgrams {
+                if dropped_this_frame < max_drop && next_rand_pct(&mut prng) < 5 {
+                    dropped_this_frame += 1;
+                    continue;
+                }
+                if let Some(done) = r.push_datagram_at(d, seq * 16_666 + 500).unwrap() {
+                    got_frame = Some(done);
+                    break;
+                }
+            }
+            if got_frame.is_none() {
+                got_frame = r.drain_ready_frames(false).into_iter().next();
+            }
+            let frame = got_frame.unwrap_or_else(|| {
+                panic!("frame seq={seq} (dropped={dropped_this_frame}/{total}) failed FEC recovery")
+            });
+            assert_eq!(frame.frame_seq, seq);
+            assert_eq!(frame.payload.as_ref(), payload.as_slice());
+            recovered += 1;
+        }
+        assert_eq!(recovered, 40);
+    }
 }

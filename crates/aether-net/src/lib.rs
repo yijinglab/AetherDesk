@@ -13,8 +13,9 @@ use aether_proto::{
     SignedNodeLease, AETHER_ALPN, AUTH_REJECT_INVALID_DUAL_PASSCODE, AUTH_REJECT_INVALID_PASSCODE,
     AUTH_REJECT_MANUAL_DECLINED, AUTH_REJECT_MANUAL_TIMEOUT, CAP_AUDIO_CONTROL,
     CAP_CLIPBOARD_MEDIA, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE,
-    CAP_DRAG_DROP_FILES, CAP_MANUAL_APPROVAL_NOTICE, CAP_P2P_UDP_PUNCH, CAP_REMOTE_TERMINAL,
-    CAP_TRUSTED_AUTH, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FILE_CHUNK_BYTES,
+    CAP_DRAG_DROP_FILES, CAP_MANUAL_APPROVAL_NOTICE, CAP_P2P_UDP_PUNCH, CAP_PRIVACY_SCREEN,
+    CAP_REMOTE_TERMINAL, CAP_TRUSTED_AUTH, CAP_VIEW_ONLY_CONTROL, CAP_VIEWER_HW_YUV444_DEC,
+    CAP_YUV444_NEGOTIATION, FILE_CHUNK_BYTES,
     MAX_CLIPBOARD_FILE_BATCH_BYTES, MAX_CLIPBOARD_FILE_BATCH_ITEMS, MAX_CLIPBOARD_IMAGE_PIXELS,
     MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_DROP_FILE_BATCH_ITEMS, MAX_FILE_TRANSFER_BYTES,
     PACKET_TYPE_AUDIO, PACKET_TYPE_CURSOR_POS, PACKET_TYPE_RECEIVER_FEEDBACK,
@@ -2268,7 +2269,9 @@ impl AetherNode {
                     | CAP_AUDIO_CONTROL
                     | CAP_DRAG_DROP_FILES
                     | CAP_MANUAL_APPROVAL_NOTICE
-                    | CAP_REMOTE_TERMINAL,
+                    | CAP_REMOTE_TERMINAL
+                    | CAP_PRIVACY_SCREEN
+                    | CAP_VIEW_ONLY_CONTROL,
             },
         )
         .await?;
@@ -2695,7 +2698,9 @@ impl AetherNode {
                         | CAP_AUDIO_CONTROL
                         | CAP_DRAG_DROP_FILES
                         | CAP_MANUAL_APPROVAL_NOTICE
-                        | CAP_REMOTE_TERMINAL);
+                        | CAP_REMOTE_TERMINAL
+                        | CAP_PRIVACY_SCREEN
+                        | CAP_VIEW_ONLY_CONTROL);
                 if let Err(err) = tokio::time::timeout(
                     HOST_HANDSHAKE_STEP_TIMEOUT,
                     write_control_msg(
@@ -2855,7 +2860,9 @@ impl AetherNode {
                         | CAP_AUDIO_CONTROL
                         | CAP_DRAG_DROP_FILES
                         | CAP_MANUAL_APPROVAL_NOTICE
-                        | CAP_REMOTE_TERMINAL);
+                        | CAP_REMOTE_TERMINAL
+                        | CAP_PRIVACY_SCREEN
+                        | CAP_VIEW_ONLY_CONTROL);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -3001,7 +3008,9 @@ impl AetherNode {
                     | CAP_AUDIO_CONTROL
                     | CAP_DRAG_DROP_FILES
                     | CAP_MANUAL_APPROVAL_NOTICE
-                    | CAP_REMOTE_TERMINAL);
+                    | CAP_REMOTE_TERMINAL
+                    | CAP_PRIVACY_SCREEN
+                    | CAP_VIEW_ONLY_CONTROL);
             write_control_msg(
                 &mut ctrl_tx,
                 &ControlMessage::AuthResult {

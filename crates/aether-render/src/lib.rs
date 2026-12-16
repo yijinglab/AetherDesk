@@ -1363,6 +1363,10 @@ pub enum ViewportAction {
     SetVddDpi(u16),
     ToggleAudioMute,
     ToggleClipboardSync,
+    ToggleViewOnly,
+    TogglePrivacyScreen,
+    ToggleBlockLocalInput,
+    ExportDiagnostics,
     SendCtrlAltDel,
     SendCombo(&'static str),
     ListRemoteDir(Option<String>),
@@ -1450,6 +1454,9 @@ pub enum ViewportEvent {
         fps_cap: u8,
         audio_muted: bool,
         clipboard_sync_enabled: bool,
+        view_only: bool,
+        privacy_screen: bool,
+        block_local_input: bool,
     },
     /// Delivers a remote directory listing for the lightweight in-viewport file browser.
     RemoteDirListing {
@@ -4266,6 +4273,60 @@ impl ViewportApp {
                     let _ = tx.send(ViewportAction::ToggleClipboardSync);
                 }
             }
+            C::ToggleViewOnly => {
+                let next_vo = if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.view_only = !gpu.overlay_state.view_only;
+                    if gpu.overlay_state.view_only {
+                        gpu.overlay_state.relative_mouse = false;
+                    }
+                    gpu.overlay_state.dirty = true;
+                    let vo = gpu.overlay_state.view_only;
+                    gpu.render_current();
+                    vo
+                } else {
+                    false
+                };
+                if next_vo {
+                    if self.relative_mouse {
+                        self.set_relative_mouse(event_loop, false);
+                    }
+                    self.release_forwarded_input();
+                    self.show_local_default_cursor();
+                }
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::ToggleViewOnly);
+                }
+            }
+            C::TogglePrivacyScreen => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.privacy_screen = !gpu.overlay_state.privacy_screen;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::TogglePrivacyScreen);
+                }
+            }
+            C::ToggleBlockLocalInput => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.block_local_input = !gpu.overlay_state.block_local_input;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::ToggleBlockLocalInput);
+                }
+            }
+            C::ExportDiagnostics => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::ExportDiagnostics);
+                }
+            }
             C::ToggleFiles => {
                 let fetch_initial = if let Some(gpu) = &mut self.gpu {
                     gpu.overlay_state.show_files = !gpu.overlay_state.show_files;
@@ -4476,7 +4537,8 @@ impl ViewportApp {
         } else {
             self.show_local_default_cursor();
         }
-        if inside && (nx, ny) != self.last_norm_pos {
+        let is_view_only = self.gpu.as_ref().is_some_and(|g| g.overlay_state.view_only);
+        if inside && !is_view_only && (nx, ny) != self.last_norm_pos {
             self.last_norm_pos = (nx, ny);
             if let Some(fast) = self
                 .fast_move
@@ -4949,6 +5011,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 fps_cap,
                 audio_muted,
                 clipboard_sync_enabled,
+                view_only,
+                privacy_screen,
+                block_local_input,
             } => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.overlay_state.resolution = resolution;
@@ -4974,6 +5039,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     gpu.overlay_state.fps_cap = fps_cap;
                     gpu.overlay_state.audio_muted = audio_muted;
                     gpu.overlay_state.clipboard_sync_enabled = clipboard_sync_enabled;
+                    gpu.overlay_state.view_only = view_only;
+                    gpu.overlay_state.privacy_screen = privacy_screen;
+                    gpu.overlay_state.block_local_input = block_local_input;
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
                 } else {
@@ -4994,6 +5062,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         fps_cap,
                         audio_muted,
                         clipboard_sync_enabled,
+                        view_only,
+                        privacy_screen,
+                        block_local_input,
                     });
                 }
             }
@@ -5321,6 +5392,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             fps_cap,
                             audio_muted,
                             clipboard_sync_enabled,
+                            view_only,
+                            privacy_screen,
+                            block_local_input,
                         } = *tb
                         {
                             self.scale_mode = scale_mode;
@@ -5346,6 +5420,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             gpu.overlay_state.fps_cap = fps_cap;
                             gpu.overlay_state.audio_muted = audio_muted;
                             gpu.overlay_state.clipboard_sync_enabled = clipboard_sync_enabled;
+                            gpu.overlay_state.view_only = view_only;
+                            gpu.overlay_state.privacy_screen = privacy_screen;
+                            gpu.overlay_state.block_local_input = block_local_input;
                         }
                     }
 
@@ -5696,6 +5773,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 }
                 if self.relative_mouse {
                     if let Some(gpu) = &self.gpu {
+                        if gpu.overlay_state.view_only {
+                            return;
+                        }
                         let size = gpu.window.inner_size();
                         let cx = f64::from(size.width) / 2.0;
                         let cy = f64::from(size.height) / 2.0;
@@ -5817,6 +5897,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 {
                     let was_inside = self.cursor_in_video;
                     if (((inside || was_inside) && !over_ui) || self.forwarded_buttons != 0)
+                        && !self.gpu.as_ref().is_some_and(|g| g.overlay_state.view_only)
                         && (nx, ny) != self.last_norm_pos
                     {
                         self.last_norm_pos = (nx, ny);
@@ -5998,6 +6079,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         if !self.cursor_in_video {
                             return;
                         }
+                        if self.gpu.as_ref().is_some_and(|g| g.overlay_state.view_only) {
+                            return;
+                        }
                         self.forwarded_buttons |= bit;
                     } else {
                         // Only release buttons whose press reached the Host (drags may end over the bars).
@@ -6139,7 +6223,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     &mut self.wheel_accum_x,
                     &mut self.wheel_accum_y,
                 );
-                if dx != 0 || dy != 0 {
+                if (dx != 0 || dy != 0)
+                    && !self.gpu.as_ref().is_some_and(|g| g.overlay_state.view_only)
+                {
                     let _ = self
                         .input_tx
                         .send(InputEvent::MouseWheel { delta_x: dx, delta_y: dy });
@@ -6343,6 +6429,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     let key = (scan_code, extended);
                     let was_held = self.held_keys.contains(&key);
                     if pressed {
+                        if self.gpu.as_ref().is_some_and(|g| g.overlay_state.view_only) {
+                            return;
+                        }
                         if !was_held {
                             self.held_keys.push(key);
                         }

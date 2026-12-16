@@ -84,6 +84,14 @@ pub const CAP_MANUAL_APPROVAL_NOTICE: u32 = 1 << 17;
 /// Indicates Host & Viewer support for native interactive remote PTY terminal sessions over
 /// dedicated QUIC BiStreams (`FileTransferFrame::TerminalOpen` -> `TerminalStreamMsg`).
 pub const CAP_REMOTE_TERMINAL: u32 = 1 << 18;
+/// Indicates bidirectional enforcement of View-Only mode (`ControlMessage::SetViewOnlyMode`).
+pub const CAP_VIEW_ONLY_CONTROL: u32 = 1 << 19;
+/// Reserved capability bit for gradual Intra-Refresh weak-network recovery negotiation.
+pub const CAP_INTRA_REFRESH: u32 = 1 << 20;
+/// Reserved capability bit for bilateral hardware AV1 codec negotiation.
+pub const CAP_AV1_CODEC: u32 = 1 << 21;
+/// Reserved capability bit for resumable chunked & directory file transfers.
+pub const CAP_FILE_RESUME: u32 = 1 << 22;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
@@ -666,6 +674,29 @@ pub enum ControlMessage {
     /// is granted; appended last to preserve bincode variant discriminants.
     SetAudioMuted {
         muted: bool,
+    },
+    /// Viewer requests the Host to enable/disable the physical privacy curtain (black screen on
+    /// the local monitor excluded from remote capture) and/or lock local physical keyboard & mouse
+    /// input (while allowing injected remote input). Sent only when `CAP_PRIVACY_SCREEN` is
+    /// granted; appended last to preserve bincode variant discriminants.
+    SetPrivacyScreen {
+        enabled: bool,
+        block_local_input: bool,
+    },
+    /// Host confirms live privacy curtain & local physical input lock state back to the Viewer
+    /// (or explains why the host platform/OS version could not activate it). Sent only when
+    /// `CAP_PRIVACY_SCREEN` is granted; appended last to preserve bincode variant discriminants.
+    ReportPrivacyState {
+        privacy_screen: bool,
+        local_input_blocked: bool,
+        supported: bool,
+        reason: String,
+    },
+    /// Synchronizes View-Only mode between Viewer and Host so BOTH sides hard-drop all keyboard,
+    /// mouse, wheel, and Ctrl+Alt+Del input while active. Sent only when `CAP_VIEW_ONLY_CONTROL`
+    /// is granted; appended last to preserve bincode variant discriminants.
+    SetViewOnlyMode {
+        enabled: bool,
     },
 }
 
@@ -2319,6 +2350,58 @@ mod tests {
             let wire = msg.encode_framed().unwrap();
             let decoded = TerminalStreamMsg::decode_payload(&wire[4..]).unwrap();
             assert_eq!(decoded, msg);
+        }
+    }
+
+    #[test]
+    fn privacy_screen_and_view_only_control_messages_roundtrip() {
+        assert_eq!(CAP_PRIVACY_SCREEN, 1 << 5);
+        assert_eq!(CAP_VIEW_ONLY_CONTROL, 1 << 19);
+        assert_eq!(CAP_PRIVACY_SCREEN & CAP_VIEW_ONLY_CONTROL, 0);
+
+        let req = ControlMessage::SetPrivacyScreen {
+            enabled: true,
+            block_local_input: true,
+        };
+        let wire = req.encode_framed().unwrap();
+        match ControlMessage::decode_payload(&wire[4..]).unwrap() {
+            ControlMessage::SetPrivacyScreen {
+                enabled,
+                block_local_input,
+            } => {
+                assert!(enabled);
+                assert!(block_local_input);
+            }
+            other => panic!("unexpected control message: {other:?}"),
+        }
+
+        let rep = ControlMessage::ReportPrivacyState {
+            privacy_screen: true,
+            local_input_blocked: false,
+            supported: true,
+            reason: String::new(),
+        };
+        let wire_rep = rep.encode_framed().unwrap();
+        match ControlMessage::decode_payload(&wire_rep[4..]).unwrap() {
+            ControlMessage::ReportPrivacyState {
+                privacy_screen,
+                local_input_blocked,
+                supported,
+                reason,
+            } => {
+                assert!(privacy_screen);
+                assert!(!local_input_blocked);
+                assert!(supported);
+                assert!(reason.is_empty());
+            }
+            other => panic!("unexpected control message: {other:?}"),
+        }
+
+        let vo = ControlMessage::SetViewOnlyMode { enabled: true };
+        let wire_vo = vo.encode_framed().unwrap();
+        match ControlMessage::decode_payload(&wire_vo[4..]).unwrap() {
+            ControlMessage::SetViewOnlyMode { enabled } => assert!(enabled),
+            other => panic!("unexpected control message: {other:?}"),
         }
     }
 
