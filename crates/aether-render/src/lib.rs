@@ -1611,8 +1611,6 @@ struct GpuVideoState {
     active_session_id: u64,
     /// Remembers per-Host whether the user was viewing desktop (`None`) or a terminal (`Some(tid)`).
     last_terminal_by_session: HashMap<u64, Option<u64>>,
-    /// Per-Host monotonic terminal numbering (`终端 1`, `终端 2`, ...).
-    next_terminal_label_by_session: HashMap<u64, u32>,
     /// Tracks whether the viewport window currently owns OS keyboard focus (solid vs hollow cursor).
     window_focused: bool,
 }
@@ -1930,7 +1928,6 @@ impl GpuVideoState {
             active_terminal_id: None,
             active_session_id: 0,
             last_terminal_by_session: HashMap::new(),
-            next_terminal_label_by_session: HashMap::new(),
             window_focused: true,
         };
         st.sync_terminal_font_overlay();
@@ -1964,12 +1961,14 @@ impl GpuVideoState {
     fn sync_terminal_overlay(&mut self) {
         let sid = self.active_session_id;
         let active_tid = self.active_terminal_id;
-        self.overlay_state.terminals = self
+        let mut tabs: Vec<(u32, overlay::TerminalTabInfo)> = self
             .terminals
             .iter()
             .filter(|t| t.session_id == sid)
-            .map(|t| t.summary(Some(t.terminal_id) == active_tid))
+            .map(|t| (t.label_index, t.summary(Some(t.terminal_id) == active_tid)))
             .collect();
+        tabs.sort_by_key(|(idx, _)| *idx);
+        self.overlay_state.terminals = tabs.into_iter().map(|(_, info)| info).collect();
         self.overlay_state.active_terminal_id = active_tid;
         self.overlay_state.dirty = true;
     }
@@ -2021,7 +2020,6 @@ impl GpuVideoState {
         }
         self.terminals.retain(|t| t.session_id != session_id);
         self.last_terminal_by_session.remove(&session_id);
-        self.next_terminal_label_by_session.remove(&session_id);
         if self.active_session_id == session_id {
             self.active_terminal_id = None;
             self.sync_terminal_overlay();
@@ -2034,7 +2032,6 @@ impl GpuVideoState {
         }
         self.terminals.clear();
         self.last_terminal_by_session.clear();
-        self.next_terminal_label_by_session.clear();
         self.active_terminal_id = None;
         self.sync_terminal_overlay();
     }
@@ -5003,11 +5000,15 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     }
                     let sid = spec.session_id;
                     let tid = spec.terminal_id;
-                    let next_num = {
-                        let entry = gpu.next_terminal_label_by_session.entry(sid).or_insert(0);
-                        *entry += 1;
-                        *entry
-                    };
+                    // Reuse the lowest freed slot number (`1, 2, 3, ...`) for this Host so
+                    // closing `终端 2` and creating a new terminal gives `终端 2` again.
+                    let next_num = (1u32..)
+                        .find(|&n| {
+                            !gpu.terminals
+                                .iter()
+                                .any(|t| t.session_id == sid && t.label_index == n)
+                        })
+                        .unwrap_or(1);
                     let term = terminal_win::EmbeddedTerminal::new(spec, next_num);
                     gpu.terminals.push(term);
                     if sid == gpu.active_session_id {

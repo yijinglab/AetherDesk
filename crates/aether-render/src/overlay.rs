@@ -3903,8 +3903,20 @@ fn draw_terminal_switcher_popover(
         (visible_count as u32) * row_h + (visible_count.saturating_sub(1) as u32) * row_gap
     };
     let action_bar_h = sc(34, s);
-    let ph = (sc(56, s) + rows_total_h + sc(16, s) + action_bar_h + sc(12, s))
-        .min(h.saturating_sub(sc(16, s)).max(sc(140, s)));
+    let title = "远程终端";
+    let (_, title_h) = measure_text(te, title, f_lg, TextWeight::Bold, false);
+    let cnt_lbl = format!("{} 个终端", terminals.len());
+    let (ctw, cth) = measure_text(te, &cnt_lbl, f_sm, TextWeight::Medium, false);
+    let bh = cth + sc(6, s);
+    let host_scope = format!("当前主机: {}", state.peer_label);
+    let (_, sh) = measure_text(te, &host_scope, f_kbd, TextWeight::Regular, false);
+    // Compute exact header + footer heights from live font metrics so Windows GDI / macOS / Linux
+    // never clip the last terminal row in the switcher list!
+    let header_total_h =
+        sc(12, s) + title_h.max(bh) + sc(3, s) + sh + sc(7, s) + 1 + sc(8, s);
+    let footer_total_h = sc(12, s) + action_bar_h + pad;
+    let ph = (header_total_h + rows_total_h + footer_total_h)
+        .min(h.saturating_sub(sc(16, s)).max(sc(160, s)));
 
     let (px, py) = if state.is_fullscreen {
         let (fx, fy, fw, _) = state.fullscreen_fab_rect;
@@ -3960,8 +3972,6 @@ fn draw_terminal_switcher_popover(
     });
 
     let mut cy = py + sc(12, s);
-    let title = "远程终端";
-    let (_, title_h) = measure_text(te, title, f_lg, TextWeight::Bold, false);
     draw_label(
         buf,
         te,
@@ -4007,10 +4017,7 @@ fn draw_terminal_switcher_popover(
         hdr_rx = back_x.saturating_sub(sc(6, s));
     }
 
-    let cnt_lbl = format!("{} 个终端", terminals.len());
-    let (ctw, cth) = measure_text(te, &cnt_lbl, f_sm, TextWeight::Medium, false);
     let bw = ctw + sc(14, s);
-    let bh = cth + sc(6, s);
     let bx = hdr_rx.saturating_sub(bw);
     blend_rounded_rect(buf, w, h, bx, cy, bw, bh, bh / 2, ACCENT_INDIGO_SOFT);
     draw_label(
@@ -4029,8 +4036,6 @@ fn draw_terminal_switcher_popover(
     );
 
     cy += title_h.max(bh) + sc(3, s);
-    let host_scope = format!("当前主机: {}", state.peer_label);
-    let (_, sh) = measure_text(te, &host_scope, f_kbd, TextWeight::Regular, false);
     draw_label(
         buf,
         te,
@@ -4051,6 +4056,7 @@ fn draw_terminal_switcher_popover(
 
     let close_btn_sz = sc(24, s);
     let row_rad = sc(10, s);
+    let list_bottom_limit = py + ph - footer_total_h + sc(4, s);
     if visible_count == 0 {
         draw_label(
             buf,
@@ -4066,10 +4072,9 @@ fn draw_terminal_switcher_popover(
             false,
             TEXT_MUTED,
         );
-        cy += sc(32, s);
     } else {
         for tab in terminals.iter().take(visible_count) {
-            if cy + row_h + action_bar_h + sc(14, s) > py + ph {
+            if cy + row_h > list_bottom_limit {
                 break;
             }
             let rx = px + pad;
@@ -8149,6 +8154,14 @@ mod tests {
                     exited: false,
                     is_active: false,
                 },
+                TerminalTabInfo {
+                    terminal_id: 12,
+                    title: "终端 3".into(),
+                    active_shell: "WSL".into(),
+                    subtitle: "WSL · Windows".into(),
+                    exited: false,
+                    is_active: false,
+                },
             ],
             active_terminal_id: Some(10),
             ..Default::default()
@@ -8164,8 +8177,10 @@ mod tests {
         rasterize_overlay_for_test(&mut st, 1280, 720);
         assert!(find_target_center(&st, |a| matches!(a, OverlayClick::SwitchTerminal(10))).is_some());
         assert!(find_target_center(&st, |a| matches!(a, OverlayClick::SwitchTerminal(11))).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::SwitchTerminal(12))).is_some());
         assert!(find_target_center(&st, |a| matches!(a, OverlayClick::CloseTerminal(10))).is_some());
         assert!(find_target_center(&st, |a| matches!(a, OverlayClick::CloseTerminal(11))).is_some());
+        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::CloseTerminal(12))).is_some());
         assert!(find_target_center(&st, |a| matches!(a, OverlayClick::OpenRemoteTerminal)).is_some());
         assert!(find_target_center(&st, |a| matches!(a, OverlayClick::ReturnToDesktop)).is_some());
     }

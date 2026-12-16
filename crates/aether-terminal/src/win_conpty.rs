@@ -1,6 +1,7 @@
-//! Native Windows 10/11 ConPTY (`CreatePseudoConsole`) backend with dynamic symbol resolution
-//! (100% `cargo-xwin` link-safe) and automatic `NT AUTHORITY\SYSTEM -> Interactive User` token
-//! delegation when running under `AetherDeskSvc --headless-host`.
+//! Native Windows 10/11 ConPTY (`CreatePseudoConsole`) backend using standard Win32 static
+//! import libraries (`kernel32`, `advapi32`, `wtsapi32`, `userenv`) and automatic
+//! `NT AUTHORITY\SYSTEM -> Interactive User` token delegation when running under
+//! `AetherDeskSvc --headless-host`.
 
 use std::{
     ffi::c_void,
@@ -15,7 +16,6 @@ use std::{
 
 type Handle = *mut c_void;
 type Hpcon = *mut c_void;
-type Hmodule = *mut c_void;
 type Hresult = i32;
 
 const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
@@ -100,19 +100,17 @@ struct TokenElevation {
     token_is_elevated: u32,
 }
 
-type FnCreatePseudoConsole =
-    unsafe extern "system" fn(Coord, Handle, Handle, u32, *mut Hpcon) -> Hresult;
-type FnResizePseudoConsole = unsafe extern "system" fn(Hpcon, Coord) -> Hresult;
-type FnClosePseudoConsole = unsafe extern "system" fn(Hpcon);
-type FnCreateEnvironmentBlock =
-    unsafe extern "system" fn(*mut *mut c_void, Handle, i32) -> i32;
-type FnDestroyEnvironmentBlock = unsafe extern "system" fn(*mut c_void) -> i32;
-
 #[link(name = "kernel32")]
 extern "system" {
-    fn GetModuleHandleA(lp_module_name: *const u8) -> Hmodule;
-    fn LoadLibraryA(lp_lib_file_name: *const u8) -> Hmodule;
-    fn GetProcAddress(h_module: Hmodule, lp_proc_name: *const u8) -> *const c_void;
+    fn CreatePseudoConsole(
+        size: Coord,
+        h_input: Handle,
+        h_output: Handle,
+        dw_flags: u32,
+        ph_pc: *mut Hpcon,
+    ) -> Hresult;
+    fn ResizePseudoConsole(h_pc: Hpcon, size: Coord) -> Hresult;
+    fn ClosePseudoConsole(h_pc: Hpcon);
     fn CreatePipe(
         h_read_pipe: *mut Handle,
         h_write_pipe: *mut Handle,
@@ -198,44 +196,14 @@ extern "system" {
     fn WTSFreeMemory(p_memory: *mut c_void);
 }
 
-struct ConPtyApi {
-    create: FnCreatePseudoConsole,
-    resize: FnResizePseudoConsole,
-    close: FnClosePseudoConsole,
-}
-
-unsafe fn load_conpty_api() -> anyhow::Result<ConPtyApi> {
-    let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
-    if k32.is_null() {
-        anyhow::bail!("GetModuleHandleA(kernel32.dll) failed");
-    }
-    let create_ptr = GetProcAddress(k32, b"CreatePseudoConsole\0".as_ptr());
-    let resize_ptr = GetProcAddress(k32, b"ResizePseudoConsole\0".as_ptr());
-    let close_ptr = GetProcAddress(k32, b"ClosePseudoConsole\0".as_ptr());
-    if create_ptr.is_null() || resize_ptr.is_null() || close_ptr.is_null() {
-        anyhow::bail!("当前 Windows 版本不支持 ConPTY（需 Windows 10 1809+ 或 Windows 11）");
-    }
-    Ok(ConPtyApi {
-        create: std::mem::transmute::<*const c_void, FnCreatePseudoConsole>(create_ptr),
-        resize: std::mem::transmute::<*const c_void, FnResizePseudoConsole>(resize_ptr),
-        close: std::mem::transmute::<*const c_void, FnClosePseudoConsole>(close_ptr),
-    })
-}
-
-unsafe fn load_userenv_api() -> Option<(FnCreateEnvironmentBlock, FnDestroyEnvironmentBlock)> {
-    let hmod = LoadLibraryA(b"userenv.dll\0".as_ptr());
-    if hmod.is_null() {
-        return None;
-    }
-    let create_ptr = GetProcAddress(hmod, b"CreateEnvironmentBlock\0".as_ptr());
-    let destroy_ptr = GetProcAddress(hmod, b"DestroyEnvironmentBlock\0".as_ptr());
-    if create_ptr.is_null() || destroy_ptr.is_null() {
-        return None;
-    }
-    Some((
-        std::mem::transmute::<*const c_void, FnCreateEnvironmentBlock>(create_ptr),
-        std::mem::transmute::<*const c_void, FnDestroyEnvironmentBlock>(destroy_ptr),
-    ))
+#[link(name = "userenv")]
+extern "system" {
+    fn CreateEnvironmentBlock(
+        lp_environment: *mut *mut c_void,
+        h_token: Handle,
+        b_inherit: i32,
+    ) -> i32;
+    fn DestroyEnvironmentBlock(lp_environment: *mut c_void) -> i32;
 }
 
 /// Returns `(is_local_system, is_elevated)`.
@@ -412,8 +380,6 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
 
 struct HpconGuard {
     hpc: Hpcon,
-    resize_fn: FnResizePseudoConsole,
-    close_fn: FnClosePseudoConsole,
 }
 
 unsafe impl Send for HpconGuard {}
@@ -422,7 +388,7 @@ impl Drop for HpconGuard {
     fn drop(&mut self) {
         if !self.hpc.is_null() {
             unsafe {
-                (self.close_fn)(self.hpc);
+                ClosePseudoConsole(self.hpc);
             }
             self.hpc = ptr::null_mut();
         }
@@ -457,8 +423,6 @@ impl WinConPty {
             shells.iter().map(|s| (s.id.clone(), s.label.clone())).collect();
 
         unsafe {
-            let api = load_conpty_api()?;
-
             let mut pty_in_rd: Handle = ptr::null_mut();
             let mut pty_in_wr: Handle = ptr::null_mut();
             let mut pty_out_rd: Handle = ptr::null_mut();
@@ -479,7 +443,7 @@ impl WinConPty {
             }
 
             let mut hpc: Hpcon = ptr::null_mut();
-            let hr = (api.create)(
+            let hr = CreatePseudoConsole(
                 Coord {
                     x: cols.min(i16::MAX as u16) as i16,
                     y: rows.min(i16::MAX as u16) as i16,
@@ -509,7 +473,7 @@ impl WinConPty {
                 &mut attr_size,
             ) == 0
             {
-                (api.close)(hpc);
+                ClosePseudoConsole(hpc);
                 let _ = CloseHandle(pty_in_wr);
                 let _ = CloseHandle(pty_out_rd);
                 anyhow::bail!(
@@ -528,7 +492,7 @@ impl WinConPty {
             ) == 0
             {
                 DeleteProcThreadAttributeList(attr_buf.as_mut_ptr().cast());
-                (api.close)(hpc);
+                ClosePseudoConsole(hpc);
                 let _ = CloseHandle(pty_in_wr);
                 let _ = CloseHandle(pty_out_rd);
                 anyhow::bail!(
@@ -553,14 +517,9 @@ impl WinConPty {
                 if let Some(sid) = active_interactive_session_id() {
                     let mut user_token: Handle = ptr::null_mut();
                     if WTSQueryUserToken(sid, &mut user_token) != 0 && !user_token.is_null() {
-                        let userenv = load_userenv_api();
                         let mut env_block: *mut c_void = ptr::null_mut();
-                        let env_ok = userenv
-                            .as_ref()
-                            .is_some_and(|(create_env, _)| {
-                                create_env(&mut env_block, user_token, 0) != 0
-                                    && !env_block.is_null()
-                            });
+                        let env_ok = CreateEnvironmentBlock(&mut env_block, user_token, 0) != 0
+                            && !env_block.is_null();
                         let cwd_w = if env_ok {
                             extract_env_var_from_unicode_block(env_block, "USERPROFILE")
                                 .filter(|p| Path::new(p).is_dir())
@@ -589,9 +548,7 @@ impl WinConPty {
                             &mut pi,
                         ) != 0;
                         if env_ok {
-                            if let Some((_, destroy_env)) = userenv {
-                                let _ = destroy_env(env_block);
-                            }
+                            let _ = DestroyEnvironmentBlock(env_block);
                         }
                         let _ = CloseHandle(user_token);
                         if ok {
@@ -630,7 +587,7 @@ impl WinConPty {
                 if !ok {
                     let err = std::io::Error::last_os_error();
                     DeleteProcThreadAttributeList(attr_buf.as_mut_ptr().cast());
-                    (api.close)(hpc);
+                    ClosePseudoConsole(hpc);
                     let _ = CloseHandle(pty_in_wr);
                     let _ = CloseHandle(pty_out_rd);
                     anyhow::bail!("ConPTY CreateProcessW('{cmdline}') failed: {err}");
@@ -650,11 +607,7 @@ impl WinConPty {
             let writer = File::from_raw_handle(pty_in_wr);
             let reader = File::from_raw_handle(pty_out_rd);
             let pty = Self {
-                hpc: Mutex::new(HpconGuard {
-                    hpc,
-                    resize_fn: api.resize,
-                    close_fn: api.close,
-                }),
+                hpc: Mutex::new(HpconGuard { hpc }),
                 h_process: pi.h_process as usize,
                 writer,
             };
@@ -673,7 +626,7 @@ impl WinConPty {
             return Ok(());
         }
         let hr = unsafe {
-            (guard.resize_fn)(
+            ResizePseudoConsole(
                 guard.hpc,
                 Coord {
                     x: cols.min(i16::MAX as u16) as i16,
@@ -710,7 +663,7 @@ impl Drop for WinConPty {
         if let Ok(mut g) = self.hpc.lock() {
             if !g.hpc.is_null() {
                 unsafe {
-                    (g.close_fn)(g.hpc);
+                    ClosePseudoConsole(g.hpc);
                 }
                 g.hpc = ptr::null_mut();
             }

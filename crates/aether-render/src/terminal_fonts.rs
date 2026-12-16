@@ -407,10 +407,9 @@ mod platform {
         ) -> i32;
     }
 
-    #[link(name = "kernel32")]
+    #[link(name = "comdlg32")]
     extern "system" {
-        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
-        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
     }
 
     struct EnumCtx {
@@ -533,21 +532,8 @@ mod platform {
         flags_ex: u32,
     }
 
-    type FnGetOpenFileNameW = unsafe extern "system" fn(*mut OpenFileNameW) -> i32;
-
     pub fn pick_font_file_blocking() -> Option<PathBuf> {
         unsafe {
-            let hmod = LoadLibraryA(b"comdlg32.dll\0".as_ptr());
-            if hmod.is_null() {
-                return None;
-            }
-            let proc = GetProcAddress(hmod, b"GetOpenFileNameW\0".as_ptr());
-            if proc.is_null() {
-                return None;
-            }
-            let get_open_file_name =
-                std::mem::transmute::<*const c_void, FnGetOpenFileNameW>(proc);
-
             let filter: Vec<u16> =
                 "字体文件 (*.ttf;*.otf;*.ttc)\0*.ttf;*.otf;*.ttc\0所有文件 (*.*)\0*.*\0\0"
                     .encode_utf16()
@@ -581,7 +567,7 @@ mod platform {
                 dw_reserved: 0,
                 flags_ex: 0,
             };
-            if get_open_file_name(&mut ofn) != 0 {
+            if GetOpenFileNameW(&mut ofn) != 0 {
                 let nul = file_buf
                     .iter()
                     .position(|&c| c == 0)
