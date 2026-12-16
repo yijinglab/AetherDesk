@@ -922,7 +922,7 @@ mod tests {
                 panic!("frame seq={seq} (dropped={dropped_this_frame}/{total}) failed FEC recovery")
             });
             assert_eq!(frame.frame_seq, seq);
-            assert_eq!(frame.payload.as_ref(), payload.as_slice());
+            assert_eq!(frame.bitstream.as_ref(), payload.as_slice());
             recovered += 1;
         }
         assert_eq!(recovered, 40);
