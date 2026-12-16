@@ -2696,6 +2696,35 @@ mod win_impl {
     }
 
     #[cfg(target_os = "linux")]
+    fn write_and_enable_systemd_user_unit(exe: &std::path::Path) -> anyhow::Result<()> {
+        let Some(unit_path) = systemd_user_unit_path() else {
+            return Ok(());
+        };
+        if let Some(parent) = unit_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Bind to `graphical-session.target` with `--autostart` so Arch Linux + `niri-session`
+        // (including autologin + instant lockscreen setups), GNOME, and KDE start AetherDesk
+        // silently in the system tray right after `WAYLAND_DISPLAY` / `NIRI_SOCKET` are exported.
+        let unit = format!(
+            "[Unit]\nDescription=AetherDesk Remote Desktop Host\nPartOf=graphical-session.target\nAfter=graphical-session.target pipewire.service wireplumber.service\n\n[Service]\nType=simple\nExecStart={} --autostart\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=graphical-session.target\n",
+            exe.display()
+        );
+        std::fs::write(&unit_path, unit)?;
+        let _ = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status();
+        // Cleanly migrate any legacy `default.target.wants` symlink to `graphical-session.target.wants`.
+        let _ = Command::new("systemctl")
+            .args(["--user", "disable", "aetherdesk.service"])
+            .status();
+        let _ = Command::new("systemctl")
+            .args(["--user", "enable", "aetherdesk.service"])
+            .status();
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     fn xdg_autostart_desktop_path() -> Option<PathBuf> {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
             return Some(PathBuf::from(xdg).join("autostart").join("aetherdesk.desktop"));
@@ -2787,6 +2816,10 @@ mod win_impl {
                     exe.display()
                 );
                 std::fs::write(&desktop_path, desktop)?;
+                // Also install & enable the `graphical-session.target` systemd user unit so
+                // Wayland compositors like Arch + `niri-session` (which do not run XDG autostart
+                // `.desktop` files by default) launch AetherDesk reliably on boot/autologin.
+                let _ = write_and_enable_systemd_user_unit(&exe);
             } else {
                 if let Some(desktop_path) = xdg_autostart_desktop_path() {
                     if desktop_path.exists() {
@@ -2936,22 +2969,7 @@ mod win_impl {
         #[cfg(target_os = "linux")]
         {
             let exe = std::env::current_exe()?;
-            if let Some(unit_path) = systemd_user_unit_path() {
-                if let Some(parent) = unit_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let unit = format!(
-                    "[Unit]\nDescription=AetherDesk Remote Desktop Host\nAfter=graphical-session.target pipewire.service\n\n[Service]\nType=simple\nExecStart={}\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n",
-                    exe.display()
-                );
-                std::fs::write(&unit_path, unit)?;
-                let _ = Command::new("systemctl")
-                    .args(["--user", "daemon-reload"])
-                    .status();
-                let _ = Command::new("systemctl")
-                    .args(["--user", "enable", "aetherdesk.service"])
-                    .status();
-            }
+            write_and_enable_systemd_user_unit(&exe)?;
             let needs_uinput = std::fs::OpenOptions::new()
                 .write(true)
                 .open("/dev/uinput")

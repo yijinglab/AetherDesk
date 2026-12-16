@@ -121,9 +121,65 @@ struct WinInput {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<WinInput>() == 40);
 
-/// Sends a zero-displacement mouse wake pulse (`MOUSEEVENTF_MOVE` with `dx=0, dy=0`) and
-/// refreshes Windows display power state so a DPMS-sleeping monitor exits standby without shifting
-/// the user's cursor.
+/// Re-attaches the calling thread to the active Windows input desktop (`Default` or `Winlogon`
+/// for Lock Screen / UAC Secure Desktop) and returns its name when access is permitted.
+/// Returns `None` when `OpenInputDesktop` is denied (e.g., non-SYSTEM process while `Winlogon`
+/// Secure Desktop is active).
+pub fn rebind_thread_to_input_desktop() -> Option<String> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
+        fn SetThreadDesktop(h_desktop: isize) -> i32;
+        fn CloseDesktop(h_desktop: isize) -> i32;
+        fn GetUserObjectInformationW(
+            h_obj: isize,
+            n_index: i32,
+            pv_info: *mut std::ffi::c_void,
+            n_length: u32,
+            lpn_length_needed: *mut u32,
+        ) -> i32;
+    }
+    const DF_ALLOWOTHERACCOUNTHOOK: u32 = 0x0001;
+    const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
+    const DESKTOP_SWITCH_AND_IO: u32 = 0x01FF;
+    const DESKTOP_READ_SWITCH: u32 = 0x0101;
+    const UOI_NAME: i32 = 2;
+    unsafe {
+        let mut hdesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, 0, GENERIC_ALL_ACCESS);
+        if hdesk == 0 {
+            hdesk = OpenInputDesktop(0, 0, DESKTOP_SWITCH_AND_IO);
+        }
+        if hdesk == 0 {
+            hdesk = OpenInputDesktop(0, 0, DESKTOP_READ_SWITCH);
+        }
+        if hdesk == 0 {
+            return None;
+        }
+        let mut buf = [0u16; 128];
+        let mut needed: u32 = 0;
+        let name = if GetUserObjectInformationW(
+            hdesk,
+            UOI_NAME,
+            buf.as_mut_ptr().cast::<std::ffi::c_void>(),
+            (buf.len() * 2) as u32,
+            &mut needed,
+        ) != 0
+        {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..len])
+        } else {
+            String::new()
+        };
+        let _ = SetThreadDesktop(hdesk);
+        let _ = CloseDesktop(hdesk);
+        Some(name)
+    }
+}
+
+/// Refreshes Windows display power state and sends a paired zero-net-displacement (`+1, -1`)
+/// relative mouse wake pulse on the active input desktop (`Default` or `Winlogon`). Windows 10/11
+/// `Console lock display off timeout` ignores `(0, 0)` mouse moves, whereas a paired `+1/-1` move
+/// exits DPMS standby reliably without shifting the user's cursor.
 pub fn pulse_display_wake() {
     #[link(name = "kernel32")]
     extern "system" {
@@ -135,20 +191,34 @@ pub fn pulse_display_wake() {
     }
     const INPUT_MOUSE: u32 = 0;
     const MOUSEEVENTF_MOVE: u32 = 0x0001;
+    let _ = rebind_thread_to_input_desktop();
     unsafe {
         let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
-        let input = WinInput {
-            r#type: INPUT_MOUSE,
-            mi: WinMouseInput {
-                dx: 0,
-                dy: 0,
-                mouse_data: 0,
-                dw_flags: MOUSEEVENTF_MOVE,
-                time: 0,
-                dw_extra_info: 0,
+        let inputs = [
+            WinInput {
+                r#type: INPUT_MOUSE,
+                mi: WinMouseInput {
+                    dx: 1,
+                    dy: 0,
+                    mouse_data: 0,
+                    dw_flags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
             },
-        };
-        let _ = SendInput(1, &input, std::mem::size_of::<WinInput>() as i32);
+            WinInput {
+                r#type: INPUT_MOUSE,
+                mi: WinMouseInput {
+                    dx: -1,
+                    dy: 0,
+                    mouse_data: 0,
+                    dw_flags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        ];
+        let _ = SendInput(2, inputs.as_ptr(), std::mem::size_of::<WinInput>() as i32);
     }
 }
 
@@ -273,6 +343,7 @@ struct GdiFallbackResources {
     last_desktop_check_at: Instant,
     active_logged: bool,
     consecutive_blt_failures: u32,
+    dupl_probe_attempts: u32,
 }
 
 // `DxgiCapturer` is exclusively owned by a single capture thread (`bits_ptr` is never shared).
@@ -295,6 +366,7 @@ impl GdiFallbackResources {
             last_desktop_check_at: now,
             active_logged: false,
             consecutive_blt_failures: 0,
+            dupl_probe_attempts: 0,
         }
     }
 
@@ -692,6 +764,16 @@ pub struct DxgiCapturer {
     initial_gdi_probed: bool,
     zero_outputs_since: Option<Instant>,
     display_appears_powered_off: bool,
+    /// Number of real DWM frames delivered by `IDXGIOutputDuplication::AcquireNextFrame` on the
+    /// current output / Windows desktop (strictly excludes one-shot GDI BitBlt probe frames so a
+    /// stale Lock Screen wallpaper on a powered-off fake-online monitor cannot silence takeover).
+    dxgi_presented_frames: u64,
+    /// Timestamp of the first remote user input observed while `dxgi_presented_frames == 0`.
+    remote_input_since_no_dxgi: Option<Instant>,
+    input_wake_pulsed: bool,
+    /// `true` when `OpenInputDesktop` is denied AND `DuplicateOutput` fails with `E_ACCESSDENIED`
+    /// (non-SYSTEM GUI host while Windows Lock Screen / UAC Secure Desktop is active).
+    secure_desktop_blocked: bool,
 }
 
 fn output_desc_device_name(
@@ -741,6 +823,19 @@ impl DxgiCapturer {
 
     pub fn clear_display_powered_off_flag(&mut self) {
         self.display_appears_powered_off = false;
+        self.remote_input_since_no_dxgi = None;
+        self.input_wake_pulsed = false;
+    }
+
+    pub fn note_remote_input(&mut self) {
+        if self.dxgi_presented_frames == 0 && !self.secure_desktop_blocked {
+            self.remote_input_since_no_dxgi
+                .get_or_insert_with(Instant::now);
+        }
+    }
+
+    pub fn is_secure_desktop_blocked(&self) -> bool {
+        self.secure_desktop_blocked
     }
 
     /// Switches capture to `target_monitor_index`, reusing the existing `ID3D11Device` whenever
@@ -768,7 +863,9 @@ impl DxgiCapturer {
         ensure_capture_thread_per_monitor_dpi_v2();
         let live_desk = Self::rebind_thread_to_input_desktop();
         if let Some(d) = live_desk {
-            if !d.is_empty() {
+            self.secure_desktop_blocked = false;
+            if !d.is_empty() && d != self.attached_desktop_name {
+                self.gdi_fallback.release_gdi_surface();
                 self.attached_desktop_name = d;
             }
         }
@@ -783,10 +880,10 @@ impl DxgiCapturer {
                         && new_luid.HighPart == self.adapter_luid.HighPart
                     {
                         self.dupl = None;
-                        let new_dupl = {
-                            let _lock = D3d11LockGuard::acquire(&self.device);
-                            output1.DuplicateOutput(&self.device)
-                        };
+                        // `DuplicateOutput` is free-threaded and performs synchronous ALPC to DWM
+                        // (500–4000 ms during Lock Screen / DPMS / VDD switches); NEVER hold
+                        // `ID3D11Multithread` across it or the hardware encoder thread freezes.
+                        let new_dupl = output1.DuplicateOutput(&self.device);
                         match new_dupl {
                             Ok(dupl) => {
                                 self.monitor_index = target_monitor_index;
@@ -797,12 +894,17 @@ impl DxgiCapturer {
                                 self.initial_gdi_probed = false;
                                 self.zero_outputs_since = None;
                                 self.display_appears_powered_off = false;
+                                self.dxgi_presented_frames = 0;
+                                self.remote_input_since_no_dxgi = None;
+                                self.input_wake_pulsed = false;
+                                self.secure_desktop_blocked = false;
                                 self.canvas_tex = None;
                                 self.canvas_dims = (0, 0);
                                 self.canvas_valid = false;
                                 self.consecutive_reacquires = 0;
                                 self.gdi_fallback.last_digest = None;
                                 self.gdi_fallback.active_logged = false;
+                                self.gdi_fallback.dupl_probe_attempts = 0;
                                 self.install_reacquired_dupl(output1, dupl, false);
                                 let (_, init_pos, _, init_flags) = query_global_win32_cursor_full();
                                 let (can_bake, is_virtual, trails, gdi_name, adapter_id) =
@@ -843,6 +945,9 @@ impl DxgiCapturer {
                                 self.initial_gdi_probed = false;
                                 self.zero_outputs_since = None;
                                 self.display_appears_powered_off = false;
+                                self.dxgi_presented_frames = 0;
+                                self.remote_input_since_no_dxgi = None;
+                                self.input_wake_pulsed = false;
                                 self.dupl_opened_at = Instant::now();
                                 self.canvas_tex = None;
                                 self.canvas_dims = (0, 0);
@@ -851,6 +956,7 @@ impl DxgiCapturer {
                                 self.force_hcursor_refresh = true;
                                 self.gdi_fallback.last_digest = None;
                                 self.gdi_fallback.last_dupl_probe_at = Instant::now();
+                                self.gdi_fallback.dupl_probe_attempts = 0;
                                 self.reacquire_generation =
                                     self.reacquire_generation.saturating_add(1);
                                 tracing::warn!(
@@ -871,8 +977,17 @@ impl DxgiCapturer {
     fn new_bound(target_monitor_index: u32, bound_name: Option<String>) -> anyhow::Result<Self> {
         ensure_capture_thread_per_monitor_dpi_v2();
         let attached_desktop_name = Self::rebind_thread_to_input_desktop().unwrap_or_default();
-        let (device, context, output, dupl, adapter_luid, width, height, desktop_rect) =
-            Self::init_pipeline(target_monitor_index)?;
+        let (
+            device,
+            context,
+            output,
+            dupl,
+            adapter_luid,
+            width,
+            height,
+            desktop_rect,
+            secure_desktop_blocked,
+        ) = Self::init_pipeline(target_monitor_index)?;
         let device_generation = NEXT_DEVICE_GEN.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         let (_, init_global_pos, _, init_flags) = query_global_win32_cursor_full();
@@ -941,6 +1056,10 @@ impl DxgiCapturer {
             initial_gdi_probed: false,
             zero_outputs_since: None,
             display_appears_powered_off: false,
+            dxgi_presented_frames: 0,
+            remote_input_since_no_dxgi: None,
+            input_wake_pulsed: false,
+            secure_desktop_blocked,
         })
     }
 
@@ -1055,12 +1174,13 @@ impl DxgiCapturer {
         u32,
         u32,
         (i32, i32, i32, i32),
+        bool,
     )> {
         unsafe {
             // Bind this thread to the live Windows input desktop (`Default` or `Winlogon` when
             // connecting while the PC is already locked or showing a UAC prompt) BEFORE calling
             // `DuplicateOutput`, which otherwise fails immediately with `E_ACCESSDENIED`.
-            let _ = Self::rebind_thread_to_input_desktop();
+            let live_desk = Self::rebind_thread_to_input_desktop();
             let (adapter1, output1) = Self::find_monitor_output(target_monitor_index)?;
             let adapter_luid = adapter1
                 .GetDesc1()
@@ -1112,20 +1232,30 @@ impl DxgiCapturer {
                 let _ = dxgi_device.SetGPUThreadPriority(7);
             }
 
-            let (dupl_opt, w, h, desktop_rect) = match output1.DuplicateOutput(&device) {
-                Ok(dupl) => {
-                    let (w, h, rect) = Self::query_output_geometry(&output1, &dupl);
-                    (Some(dupl), w, h, rect)
-                }
-                Err(e) if Self::is_transient_dupl_error(e.code()) => {
-                    let (w, h, rect) = Self::query_output_desc_geometry(&output1);
-                    tracing::warn!(
-                        "DXGI DuplicateOutput unavailable ({e}); activating GDI BitBlt -> D3D11 GPU fallback ({w}x{h}) so session connects seamlessly"
-                    );
-                    (None, w, h, rect)
-                }
-                Err(e) => return Err(e).context("IDXGIOutput1::DuplicateOutput failed"),
-            };
+            let (dupl_opt, w, h, desktop_rect, secure_desktop_blocked) =
+                match output1.DuplicateOutput(&device) {
+                    Ok(dupl) => {
+                        let (w, h, rect) = Self::query_output_geometry(&output1, &dupl);
+                        (Some(dupl), w, h, rect, false)
+                    }
+                    Err(e) if Self::is_transient_dupl_error(e.code()) => {
+                        let (w, h, rect) = Self::query_output_desc_geometry(&output1);
+                        let blocked = live_desk.is_none()
+                            && (e.code() == E_ACCESSDENIED_HR
+                                || e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE_HR);
+                        if blocked {
+                            tracing::warn!(
+                                "DXGI DuplicateOutput blocked by Windows Secure Desktop / Lock Screen ({e}); process lacks SYSTEM access to WinSta0\\Winlogon"
+                            );
+                        } else {
+                            tracing::warn!(
+                                "DXGI DuplicateOutput unavailable ({e}); activating GDI BitBlt -> D3D11 GPU fallback ({w}x{h}) so session connects seamlessly"
+                            );
+                        }
+                        (None, w, h, rect, blocked)
+                    }
+                    Err(e) => return Err(e).context("IDXGIOutput1::DuplicateOutput failed"),
+                };
 
             Ok((
                 device,
@@ -1136,62 +1266,13 @@ impl DxgiCapturer {
                 w,
                 h,
                 desktop_rect,
+                secure_desktop_blocked,
             ))
         }
     }
 
-    /// Re-attaches the DXGI capture thread to the active Windows input desktop (handles
-    /// UAC, Winlogon, and virtual display mode switches where `AcquireNextFrame` otherwise
-    /// loops on `DXGI_ERROR_ACCESS_LOST`) and returns the active desktop name (`"Default"` /
-    /// `"Winlogon"`).
     fn rebind_thread_to_input_desktop() -> Option<String> {
-        #[link(name = "user32")]
-        extern "system" {
-            fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
-            fn SetThreadDesktop(h_desktop: isize) -> i32;
-            fn CloseDesktop(h_desktop: isize) -> i32;
-            fn GetUserObjectInformationW(
-                h_obj: isize,
-                n_index: i32,
-                pv_info: *mut std::ffi::c_void,
-                n_length: u32,
-                lpn_length_needed: *mut u32,
-            ) -> i32;
-        }
-        const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
-        const DESKTOP_SWITCH_AND_IO: u32 = 0x01FF;
-        const DESKTOP_READ_SWITCH: u32 = 0x0101;
-        const UOI_NAME: i32 = 2;
-        unsafe {
-            let mut hdesk = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
-            if hdesk == 0 {
-                hdesk = OpenInputDesktop(0, 0, DESKTOP_SWITCH_AND_IO);
-            }
-            if hdesk == 0 {
-                hdesk = OpenInputDesktop(0, 0, DESKTOP_READ_SWITCH);
-            }
-            if hdesk == 0 {
-                return None;
-            }
-            let mut buf = [0u16; 128];
-            let mut needed: u32 = 0;
-            let name = if GetUserObjectInformationW(
-                hdesk,
-                UOI_NAME,
-                buf.as_mut_ptr().cast::<std::ffi::c_void>(),
-                (buf.len() * 2) as u32,
-                &mut needed,
-            ) != 0
-            {
-                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                String::from_utf16_lossy(&buf[..len])
-            } else {
-                String::new()
-            };
-            let _ = SetThreadDesktop(hdesk);
-            let _ = CloseDesktop(hdesk);
-            Some(name)
-        }
+        rebind_thread_to_input_desktop()
     }
 
     fn is_transient_dupl_error(code: HRESULT) -> bool {
@@ -1256,9 +1337,16 @@ impl DxgiCapturer {
         self.needs_static_refresh = !self.has_captured_initial || geometry_changed || desktop_switched;
         self.dupl_opened_at = Instant::now();
         self.zero_outputs_since = None;
-        if !self.has_captured_initial {
+        self.secure_desktop_blocked = false;
+        self.gdi_fallback.dupl_probe_attempts = 0;
+        if !self.has_captured_initial || desktop_switched {
             self.initial_wake_pulsed = false;
             self.initial_gdi_probed = false;
+        }
+        if desktop_switched {
+            self.dxgi_presented_frames = 0;
+            self.remote_input_since_no_dxgi = None;
+            self.input_wake_pulsed = false;
         }
         self.reacquire_generation = self.reacquire_generation.saturating_add(1);
         if desktop_switched {
@@ -1310,11 +1398,15 @@ impl DxgiCapturer {
             // Always bind to the live Windows input desktop FIRST (costs <10 us, only called on
             // `ACCESS_LOST`) so `Default <-> Winlogon` UAC / Lock Screen switches succeed on the
             // very first `cached_out.DuplicateOutput` attempt without encoder teardown!
+            // Release any stale GDI DC from the previous desktop before switching.
+            self.gdi_fallback.release_gdi_surface();
             let live_desk = Self::rebind_thread_to_input_desktop();
             let desktop_switched = live_desk
                 .as_ref()
                 .is_some_and(|d| !d.is_empty() && *d != self.attached_desktop_name);
+            let has_input_desk = live_desk.is_some();
             if let Some(d) = live_desk {
+                self.secure_desktop_blocked = false;
                 if !d.is_empty() {
                     self.attached_desktop_name = d;
                 }
@@ -1331,10 +1423,8 @@ impl DxgiCapturer {
                         .is_none_or(|b| output_desc_device_name(&desc).eq_ignore_ascii_case(b));
                     if desc.AttachedToDesktop.as_bool() && name_matches {
                         let cached_out = self.output.clone();
-                        let fast_dupl = {
-                            let _lock = D3d11LockGuard::acquire(&self.device);
-                            cached_out.DuplicateOutput(&self.device)
-                        };
+                        // Never hold `ID3D11Multithread` across blocking DWM `DuplicateOutput` ALPC.
+                        let fast_dupl = cached_out.DuplicateOutput(&self.device);
                         match fast_dupl {
                             Ok(dupl) => {
                                 self.install_reacquired_dupl(cached_out, dupl, desktop_switched);
@@ -1384,10 +1474,7 @@ impl DxgiCapturer {
                 return self.rebuild_device_pipeline();
             }
 
-            let new_dupl = {
-                let _lock = D3d11LockGuard::acquire(&self.device);
-                output1.DuplicateOutput(&self.device)
-            };
+            let new_dupl = output1.DuplicateOutput(&self.device);
             match new_dupl {
                 Ok(dupl) => {
                     self.install_reacquired_dupl(output1, dupl, desktop_switched);
@@ -1400,9 +1487,21 @@ impl DxgiCapturer {
                     self.rebuild_device_pipeline()
                 }
                 Err(e) if Self::is_transient_dupl_error(e.code()) => {
-                    tracing::debug!(
-                        "DuplicateOutput transiently unavailable ({e}); switching to GDI BitBlt fallback"
-                    );
+                    self.gdi_fallback.dupl_probe_attempts = 0;
+                    if !has_input_desk
+                        && (e.code() == E_ACCESSDENIED_HR
+                            || e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE_HR)
+                    {
+                        self.secure_desktop_blocked = true;
+                        self.display_appears_powered_off = false;
+                        tracing::warn!(
+                            "DuplicateOutput denied on Windows Secure Desktop / Lock Screen ({e}); waiting for unlock or SYSTEM service"
+                        );
+                    } else {
+                        tracing::debug!(
+                            "DuplicateOutput transiently unavailable ({e}); switching to GDI BitBlt fallback"
+                        );
+                    }
                     Ok(())
                 }
                 Err(e) => Err(e).context("IDXGIOutput1::DuplicateOutput on existing device failed"),
@@ -1414,6 +1513,8 @@ impl DxgiCapturer {
     /// fallback as soon as another remote desktop app releases its DXGI duplication slot.
     fn try_probe_dxgi_duplication_nonblocking(&mut self) {
         self.gdi_fallback.last_dupl_probe_at = Instant::now();
+        self.gdi_fallback.dupl_probe_attempts =
+            self.gdi_fallback.dupl_probe_attempts.saturating_add(1);
         unsafe {
             if self.device.GetDeviceRemovedReason().is_err() {
                 let _ = self.rebuild_device_pipeline();
@@ -1423,7 +1524,12 @@ impl DxgiCapturer {
             let desktop_switched = live_desk
                 .as_ref()
                 .is_some_and(|d| !d.is_empty() && *d != self.attached_desktop_name);
+            let has_input_desk = live_desk.is_some();
             if let Some(d) = live_desk {
+                self.secure_desktop_blocked = false;
+                if desktop_switched {
+                    self.gdi_fallback.release_gdi_surface();
+                }
                 if !d.is_empty() {
                     self.attached_desktop_name = d;
                 }
@@ -1445,23 +1551,34 @@ impl DxgiCapturer {
                 let _ = self.rebuild_device_pipeline();
                 return;
             }
-            let new_dupl = {
-                let _lock = D3d11LockGuard::acquire(&self.device);
-                output1.DuplicateOutput(&self.device)
-            };
-            if let Ok(dupl) = new_dupl {
-                let was_gdi = self.gdi_fallback.active_logged;
-                self.gdi_fallback.last_digest = None;
-                self.gdi_fallback.active_logged = false;
-                self.consecutive_reacquires = 0;
-                self.install_reacquired_dupl(output1, dupl, desktop_switched);
-                if was_gdi {
-                    tracing::info!(
-                        "DXGI output duplication recovered from GDI fallback ({}x{})",
-                        self.width,
-                        self.height
-                    );
+            // Never hold `ID3D11Multithread` across blocking DWM `DuplicateOutput` ALPC.
+            let new_dupl = output1.DuplicateOutput(&self.device);
+            match new_dupl {
+                Ok(dupl) => {
+                    let was_gdi = self.gdi_fallback.active_logged;
+                    self.gdi_fallback.last_digest = None;
+                    self.gdi_fallback.active_logged = false;
+                    self.gdi_fallback.dupl_probe_attempts = 0;
+                    self.consecutive_reacquires = 0;
+                    self.secure_desktop_blocked = false;
+                    self.install_reacquired_dupl(output1, dupl, desktop_switched);
+                    if was_gdi {
+                        tracing::info!(
+                            "DXGI output duplication recovered from GDI fallback ({}x{})",
+                            self.width,
+                            self.height
+                        );
+                    }
                 }
+                Err(e)
+                    if !has_input_desk
+                        && (e.code() == E_ACCESSDENIED_HR
+                            || e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE_HR) =>
+                {
+                    self.secure_desktop_blocked = true;
+                    self.display_appears_powered_off = false;
+                }
+                Err(_) => {}
             }
         }
     }
@@ -1597,12 +1714,15 @@ impl DxgiCapturer {
             self.gdi_fallback.last_desktop_check_at = now;
             self.check_zero_outputs_powered_off();
             if let Some(d) = Self::rebind_thread_to_input_desktop() {
+                self.secure_desktop_blocked = false;
                 if !d.is_empty() && d != self.attached_desktop_name {
+                    self.gdi_fallback.release_gdi_surface();
                     self.attached_desktop_name = d;
                     self.desktop_switch_generation =
                         self.desktop_switch_generation.saturating_add(1);
                     self.needs_static_refresh = true;
                     self.gdi_fallback.last_digest = None;
+                    self.gdi_fallback.dupl_probe_attempts = 0;
                     self.force_hcursor_refresh = true;
                 }
             }
@@ -1712,14 +1832,19 @@ impl DxgiCapturer {
         };
         if !blt_ok {
             if !self.has_captured_initial
+                && !self.secure_desktop_blocked
                 && !self.display_appears_powered_off
                 && self.dupl_opened_at.elapsed() >= MONITOR_OFF_PROBE_DELAY
             {
-                self.display_appears_powered_off = true;
-                tracing::warn!(
-                    "GDI fallback BitBlt failed for {:?} on initial connect (monitor powered off / no signal); flagging virtual display takeover",
-                    self.dupl_opened_at.elapsed()
-                );
+                if Self::rebind_thread_to_input_desktop().is_none() {
+                    self.secure_desktop_blocked = true;
+                } else {
+                    self.display_appears_powered_off = true;
+                    tracing::warn!(
+                        "GDI fallback BitBlt failed for {:?} on initial connect (monitor powered off / no signal); flagging virtual display takeover",
+                        self.dupl_opened_at.elapsed()
+                    );
+                }
             }
             self.gdi_fallback.consecutive_blt_failures =
                 self.gdi_fallback.consecutive_blt_failures.saturating_add(1);
@@ -1731,7 +1856,12 @@ impl DxgiCapturer {
                     now.checked_sub(GDI_DESKTOP_RECHECK_INTERVAL).unwrap_or(now);
                 self.gdi_fallback.last_dupl_probe_at =
                     now.checked_sub(GDI_DXGI_RECOVERY_PROBE_INTERVAL).unwrap_or(now);
-                let _ = Self::rebind_thread_to_input_desktop();
+                if Self::rebind_thread_to_input_desktop().is_none() {
+                    self.secure_desktop_blocked = true;
+                } else {
+                    self.secure_desktop_blocked = false;
+                    self.gdi_fallback.dupl_probe_attempts = 0;
+                }
                 tracing::warn!(
                     "GDI BitBlt failed 15 consecutive frames (desktop switch or third-party remote app); resetting GDI surface & re-probing DXGI"
                 );
@@ -1753,7 +1883,7 @@ impl DxgiCapturer {
                 has_non_black_rgb_pixels(dib_slice),
             )
         };
-        if !self.has_captured_initial && !has_live_pixels {
+        if !self.has_captured_initial && !has_live_pixels && !self.secure_desktop_blocked {
             let elapsed = self.dupl_opened_at.elapsed();
             if !self.initial_wake_pulsed && elapsed >= MONITOR_OFF_WAKE_PULSE_DELAY {
                 self.initial_wake_pulsed = true;
@@ -1946,7 +2076,17 @@ impl DxgiCapturer {
             return Ok(());
         };
         match Self::init_pipeline(target_idx) {
-            Ok((device, context, output, dupl, adapter_luid, width, height, desktop_rect)) => {
+            Ok((
+                device,
+                context,
+                output,
+                dupl,
+                adapter_luid,
+                width,
+                height,
+                desktop_rect,
+                secure_desktop_blocked,
+            )) => {
                 self.device = device;
                 self.context = context;
                 self.device_generation = NEXT_DEVICE_GEN.fetch_add(1, Ordering::Relaxed);
@@ -1954,7 +2094,12 @@ impl DxgiCapturer {
                 self.dupl = dupl;
                 self.needs_static_refresh = true;
                 self.dupl_opened_at = Instant::now();
+                self.dxgi_presented_frames = 0;
+                self.remote_input_since_no_dxgi = None;
+                self.input_wake_pulsed = false;
+                self.secure_desktop_blocked = secure_desktop_blocked;
                 self.gdi_fallback.last_dupl_probe_at = Instant::now();
+                self.gdi_fallback.dupl_probe_attempts = 0;
                 self.adapter_luid = adapter_luid;
                 self.width = width;
                 self.height = height;
@@ -1990,10 +2135,44 @@ impl DxgiCapturer {
         }
     }
 
+    fn check_input_without_dxgi_present(&mut self) {
+        if self.dxgi_presented_frames > 0
+            || self.secure_desktop_blocked
+            || self.display_appears_powered_off
+        {
+            return;
+        }
+        let Some(since) = self.remote_input_since_no_dxgi else {
+            return;
+        };
+        let elapsed = since.elapsed();
+        if !self.input_wake_pulsed && elapsed >= Duration::from_millis(450) {
+            self.input_wake_pulsed = true;
+            tracing::info!(
+                "DXGI still has 0 presented frames {:?} after remote input; pulsing Windows display wake",
+                elapsed
+            );
+            pulse_display_wake();
+        } else if elapsed >= Duration::from_millis(1600) {
+            self.display_appears_powered_off = true;
+            tracing::warn!(
+                "DXGI produced 0 presented frames for {:?} despite remote user input (monitor powered off with stale GDI bitmap or halted scanout); flagging virtual display takeover",
+                elapsed
+            );
+        }
+    }
+
     pub fn poll_next(&mut self, timeout_ms: u32) -> anyhow::Result<CaptureTick> {
         if self.dupl.is_none() {
+            let probe_interval = if self.secure_desktop_blocked {
+                Duration::from_millis(1500)
+            } else if self.gdi_fallback.dupl_probe_attempts < 4 {
+                Duration::from_millis(250)
+            } else {
+                GDI_DXGI_RECOVERY_PROBE_INTERVAL
+            };
             if !self.gdi_fallback.active_logged
-                || self.gdi_fallback.last_dupl_probe_at.elapsed() >= GDI_DXGI_RECOVERY_PROBE_INTERVAL
+                || self.gdi_fallback.last_dupl_probe_at.elapsed() >= probe_interval
             {
                 self.try_probe_dxgi_duplication_nonblocking();
             }
@@ -2091,7 +2270,7 @@ impl DxgiCapturer {
                         }
                         _ => None,
                     };
-                    if !self.has_captured_initial {
+                    if !self.has_captured_initial && !self.secure_desktop_blocked {
                         let elapsed = self.dupl_opened_at.elapsed();
                         if !self.initial_wake_pulsed && elapsed >= MONITOR_OFF_WAKE_PULSE_DELAY {
                             self.initial_wake_pulsed = true;
@@ -2114,6 +2293,8 @@ impl DxgiCapturer {
                                 elapsed
                             );
                         }
+                    } else {
+                        self.check_input_without_dxgi_present();
                     }
                     return Ok(CaptureTick {
                         frame: None,
@@ -2296,6 +2477,11 @@ impl DxgiCapturer {
                             self.zero_outputs_since = None;
                             self.initial_wake_pulsed = false;
                             self.initial_gdi_probed = false;
+                            self.dxgi_presented_frames =
+                                self.dxgi_presented_frames.saturating_add(1);
+                            self.remote_input_since_no_dxgi = None;
+                            self.input_wake_pulsed = false;
+                            self.secure_desktop_blocked = false;
                             if captured.width != self.width || captured.height != self.height {
                                 self.width = captured.width;
                                 self.height = captured.height;
@@ -2352,6 +2538,10 @@ impl DxgiCapturer {
                     // fast-reacquires cleanly without tripping `0x887A0001` (`INVALID_CALL`).
                     self.dupl = None;
                 }
+            }
+
+            if frame.is_none() {
+                self.check_input_without_dxgi_present();
             }
 
             Ok(CaptureTick { frame, cursor })

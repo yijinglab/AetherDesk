@@ -165,6 +165,9 @@ pub struct SessionDisplay {
     /// Physical monitor presence captured at the moment a headless/monitor-off `MttVDD` display
     /// took over, so we can unambiguously detect when the user powers a physical monitor back ON.
     physical_baseline: display::PhysicalMonitorSnapshot,
+    /// Timestamp when headless/monitor-off `MttVDD` takeover completed; enforces a brief settle
+    /// window so WDDM PnP re-enumeration flickers never falsely unload MttVDD back onto a dead port.
+    headless_takeover_at: Option<Instant>,
     owned: bool,
     keep_resident: bool,
 }
@@ -255,6 +258,12 @@ impl SessionDisplay {
         if !self.is_headless_single_vdd() || self.keep_resident {
             return false;
         }
+        if self
+            .headless_takeover_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(6))
+        {
+            return false;
+        }
         let live_displays = display::list_displays();
         let live_ccd = display::list_available_physical_ccd_targets();
         display::has_newly_returned_physical_monitor(&self.physical_baseline, &live_displays, &live_ccd)
@@ -312,6 +321,7 @@ impl SessionDisplay {
         self.saved_primary_snap = None;
         self.saved_primary_mode = None;
         self.physical_baseline = display::capture_physical_monitor_snapshot();
+        self.headless_takeover_at = None;
         self.owned = false;
         Ok(())
     }
@@ -745,7 +755,26 @@ impl SessionDisplay {
         self.owned_vdd_device = Some(vdd.device_name.clone());
         self.device_name = Some(vdd.device_name.clone());
         self.base_mtt_count = 1;
-        self.physical_baseline = phys_baseline;
+        // Merge any physical ports/CCD targets that re-enumerated during MttVDD PnP arrival into
+        // the baseline so a powered-off HDMI connector cannot immediately trigger a false handback.
+        let mut merged_baseline = phys_baseline;
+        let post_snap = display::capture_physical_monitor_snapshot();
+        for dev in post_snap.attached_physical_devices {
+            if !merged_baseline
+                .attached_physical_devices
+                .iter()
+                .any(|old| old.eq_ignore_ascii_case(&dev))
+            {
+                merged_baseline.attached_physical_devices.push(dev);
+            }
+        }
+        for t in post_snap.available_physical_ccd_targets {
+            if !merged_baseline.available_physical_ccd_targets.contains(&t) {
+                merged_baseline.available_physical_ccd_targets.push(t);
+            }
+        }
+        self.physical_baseline = merged_baseline;
+        self.headless_takeover_at = Some(Instant::now());
         Ok(vdd)
     }
 }
@@ -1134,6 +1163,7 @@ impl VddController {
             saved_primary_was_primary: true,
             saved_primary_snap: None,
             physical_baseline: phys_baseline,
+            headless_takeover_at: None,
             owned: false,
             keep_resident,
         };
@@ -1155,6 +1185,7 @@ impl VddController {
                 session.base_mtt_count = 1;
                 if !host::has_active_non_mtt_display(&displays) {
                     session.plan = HostDisplayPlan::CreateMtt;
+                    session.headless_takeover_at = Some(Instant::now());
                 }
             } else if owner == DisplayOwner::Mtt {
                 session.base_mtt_count = displays
@@ -1185,6 +1216,27 @@ impl VddController {
                 )?
             }
         };
+        let post_snap = display::capture_physical_monitor_snapshot();
+        for dev in post_snap.attached_physical_devices {
+            if !session
+                .physical_baseline
+                .attached_physical_devices
+                .iter()
+                .any(|old| old.eq_ignore_ascii_case(&dev))
+            {
+                session.physical_baseline.attached_physical_devices.push(dev);
+            }
+        }
+        for t in post_snap.available_physical_ccd_targets {
+            if !session
+                .physical_baseline
+                .available_physical_ccd_targets
+                .contains(&t)
+            {
+                session.physical_baseline.available_physical_ccd_targets.push(t);
+            }
+        }
+        session.headless_takeover_at = Some(Instant::now());
         session.device_name = Some(vdd.device_name.clone());
         session.primary_borrowed_device = Some(vdd.device_name.clone());
         session.owned_vdd_device = Some(vdd.device_name);

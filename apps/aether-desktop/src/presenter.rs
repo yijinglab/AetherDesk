@@ -2202,6 +2202,10 @@ pub async fn serve_authenticated_peer(
 
     let cap_handle = std::thread::spawn(move || -> Option<SessionDisplay> {
         let _mmcss = MmcssGuard::games();
+        // Bind the capture thread to the live Windows input desktop (`Default` or `Winlogon` when
+        // connecting while the Host is locked) BEFORE pulsing display wake or activating MttVDD so
+        // `SendInput` wake pulses and `SetDisplayConfig` / `ChangeDisplaySettingsExW` succeed on Lock Screen.
+        let _ = aether_capture::rebind_input_desktop();
         // Wake DPMS-sleeping Windows displays immediately on connect and hold DisplayRequired +
         // SystemRequired for the duration of the session so Windows never blanks mid-control.
         let _display_wake_guard = aether_capture::DisplayWakeGuard::activate();
@@ -2379,6 +2383,8 @@ pub async fn serve_authenticated_peer(
         let mut consecutive_poll_errors: u32 = 0;
         let mut last_capture_max_dims: (u32, u32) = (0, 0);
         let mut auto_vdd_fallback_attempted = false;
+        let mut last_seen_input_ms: u64 = 0;
+        let mut secure_desktop_notified = false;
 
         while !stop_cap.load(Ordering::Relaxed) && conn_cap.close_reason().is_none() {
             let (switch_mon, req_vdd_toggle, req_vdd_mode, req_vdd_dpi, viewer_max_w, viewer_max_h) = {
@@ -2821,6 +2827,12 @@ pub async fn serve_authenticated_peer(
             // (starving GPU CSC + hardware encode for 110-366 ms -> <10 FPS), whereas fast 60 Hz
             // video returned immediately! Polling with `0` and sleeping in user space keeps device
             // lock duty cycle below 0.3%.
+            let cur_input_ms = last_input_cap.load(Ordering::Relaxed);
+            if cur_input_ms > last_seen_input_ms {
+                last_seen_input_ms = cur_input_ms;
+                capturer.note_remote_input();
+            }
+
             if force_cursor_cap.swap(false, Ordering::Relaxed) {
                 known_shapes.clear();
                 last_shape_hash = [0u8; 32];
@@ -2877,6 +2889,23 @@ pub async fn serve_authenticated_peer(
                         break;
                     }
                 }
+            }
+
+            if capturer.is_secure_desktop_blocked() {
+                if !secure_desktop_notified {
+                    secure_desktop_notified = true;
+                    tracing::warn!(
+                        "Windows capture blocked by Lock Screen / UAC Secure Desktop (non-SYSTEM host)"
+                    );
+                    let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                        text: "告警: 被控端处于 Windows 锁屏或 UAC 安全桌面，当前未以系统服务运行，无法采集或操作锁屏界面；请在被控端「设置」中启用开机自启/系统服务，或本地解锁后自动恢复".into(),
+                    });
+                }
+            } else if secure_desktop_notified {
+                secure_desktop_notified = false;
+                let _ = cursor_ctrl_tx.send(ControlMessage::HostNotice {
+                    text: "被控端已离开安全桌面，画面与操控已恢复".into(),
+                });
             }
 
             if capturer.display_appears_powered_off() && !auto_vdd_fallback_attempted {
@@ -3076,7 +3105,7 @@ pub async fn serve_authenticated_peer(
                     .is_some_and(SessionDisplay::should_relinquish_headless_vdd_to_physical);
                 if should_relinquish {
                     phys_return_streak = phys_return_streak.saturating_add(1);
-                    if phys_return_streak >= 2 {
+                    if phys_return_streak >= 3 {
                         phys_return_streak = 0;
                         // Phase 1: Re-activate the newly powered-on physical monitor in Windows CCD
                         // and promote it to Primary (0, 0), then switch DXGI capture onto it so all
@@ -3579,11 +3608,14 @@ pub async fn serve_authenticated_peer(
             let mut last_encoded_epoch: u32 = 1;
             #[cfg(target_os = "windows")]
             let mut checked_yuv444_dev_gen: u64 = 0;
+            #[cfg(target_os = "windows")]
+            let mut last_encoded_device_gen: u64 = 0;
 
             // Live values for the HUD label (plain atomics: this closure is called from places where
             // the shared-state lock may already be held).
             let hud_target_kbps = AtomicU32::new(0);
             let hud_queue_ms = AtomicU32::new(0);
+            let last_frame_sent_ms = std::sync::atomic::AtomicU64::new(0);
             let telemetry_inflight = Arc::new(AtomicBool::new(false));
 
             let maybe_send_telemetry = |last_telemetry_at: &mut Instant,
@@ -3596,6 +3628,10 @@ pub async fn serve_authenticated_peer(
                 if last_telemetry_at.elapsed() < Duration::from_secs(1) {
                     return;
                 }
+                let now_ms = (enc_epoch.elapsed().as_millis() as u64).max(1);
+                let prev_sent_ms = last_frame_sent_ms.load(Ordering::Relaxed);
+                let idle_stalled = *encoded_count == 0
+                    && (prev_sent_ms == 0 || now_ms.saturating_sub(prev_sent_ms) >= 3_000);
                 // The HUD shows the live ABR target and the host-measured queue on the path in front of
                 // the encoder name (the window title is cut off at the end), so a slow or bloated link
                 // is visible without log access.
@@ -3610,11 +3646,11 @@ pub async fn serve_authenticated_peer(
                     format!("{status} | {reported_backend}")
                 };
                 let msg = ControlMessage::HostTelemetry {
-                    encode_latency_us: encode_latency_ewma_us,
+                    encode_latency_us: if idle_stalled { 0 } else { encode_latency_ewma_us },
                     encoded_fps: (*encoded_count).min(u32::from(u16::MAX)) as u16,
                     local_drops: (local_drop_count + u64::from(backlog_events))
                         .min(u64::from(u32::MAX)) as u32,
-                    host_pipeline_us: host_pipeline_ewma_us,
+                    host_pipeline_us: if idle_stalled { 0 } else { host_pipeline_ewma_us },
                     encoder_label,
                 };
                 *encoded_count = 0;
@@ -4062,6 +4098,8 @@ pub async fn serve_authenticated_peer(
                     && state_snap.max_output != applied_max_output;
                 if epoch_switched || output_size_changed {
                     encode_latency_ewma_us = 0;
+                    host_pipeline_ewma_us = 0;
+                    live_encode_calls = 0;
                     hw_fps_cap = 60;
                     draining = false;
                 }
@@ -4074,6 +4112,9 @@ pub async fn serve_authenticated_peer(
                 if codec_switch_pending {
                     held_async_encoded = None;
                     pending_capture_ts.clear();
+                    encode_latency_ewma_us = 0;
+                    host_pipeline_ewma_us = 0;
+                    live_encode_calls = 0;
                 }
                 let mut frame_is_synthetic = false;
                 let mut frame_captured_at: Option<Instant> = None;
@@ -4244,18 +4285,6 @@ pub async fn serve_authenticated_peer(
                         if let Some(cap_at) = pending_capture_ts.pop_front() {
                             frame_captured_at = Some(cap_at);
                         }
-                        if live_encode_calls > 6 && !pending.is_keyframe {
-                            if let Some(hw_us) = encoder.last_hw_gpu_encode_us() {
-                                encode_latency_ewma_us = if encode_latency_ewma_us == 0 {
-                                    hw_us
-                                } else {
-                                    encode_latency_ewma_us
-                                        .saturating_mul(3)
-                                        .saturating_add(hw_us)
-                                        / 4
-                                };
-                            }
-                        }
                         let fresh = enc_epoch.elapsed().as_micros() as u32;
                         last_ts_us = fresh;
                         fresh
@@ -4271,6 +4300,13 @@ pub async fn serve_authenticated_peer(
                     let mut desktop = frame_to_encode.expect("frame_to_encode present");
                     let desktop_captured_at = desktop.captured_at;
                     let idle_gap = last_frame_sent.elapsed();
+                    if total_encoded_frames > 0 && idle_gap >= Duration::from_secs(2) {
+                        // Reset stale latency trackers after Lock Screen / Monitor-Off / idle
+                        // pauses so queued timestamps from seconds earlier never poison HUD telemetry.
+                        pending_capture_ts.clear();
+                        encode_latency_ewma_us = 0;
+                        host_pipeline_ewma_us = 0;
+                    }
                     let post_idle_resume =
                         total_encoded_frames > 0 && idle_gap >= Duration::from_secs(20);
                     let post_idle_tcp_relay = !udp_fp_ready_now
@@ -4352,6 +4388,15 @@ pub async fn serve_authenticated_peer(
                     #[cfg(target_os = "windows")]
                     let encoded = if let Some(gpu) = desktop.gpu_texture.clone() {
                         if gpu.device_generation != 0
+                            && gpu.device_generation != last_encoded_device_gen
+                        {
+                            last_encoded_device_gen = gpu.device_generation;
+                            pending_capture_ts.clear();
+                            encode_latency_ewma_us = 0;
+                            host_pipeline_ewma_us = 0;
+                            live_encode_calls = 0;
+                        }
+                        if gpu.device_generation != 0
                             && gpu.device_generation != checked_yuv444_dev_gen
                         {
                             checked_yuv444_dev_gen = gpu.device_generation;
@@ -4410,7 +4455,11 @@ pub async fn serve_authenticated_peer(
                         encoder.encode_bgra(w, h, bgra)?
                     };
                     #[cfg(target_os = "windows")]
-                    let enc_elapsed_us = enc_start.elapsed().as_micros() as u32;
+                    let enc_elapsed_us = encoder
+                        .last_hw_gpu_encode_us()
+                        .unwrap_or_else(|| {
+                            enc_start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32
+                        });
                     #[cfg(target_os = "macos")]
                     let enc_start = Instant::now();
                     #[cfg(target_os = "macos")]
@@ -4496,7 +4545,11 @@ pub async fn serve_authenticated_peer(
                     // Measure steady-state P-frame GPU encode throughput (excluding one-time
                     // encoder session open + heavy opening IDR frames) so a 21ms opening IDR never
                     // falsely latches Intel UHD Graphics down to 30 FPS on frame #4!
-                    if live_encode_calls > 6 && !is_live_idr && encoded.is_some() {
+                    if live_encode_calls > 6
+                        && !is_live_idr
+                        && encoded.is_some()
+                        && enc_elapsed_us <= 500_000
+                    {
                         encode_latency_ewma_us = if encode_latency_ewma_us == 0 {
                             enc_elapsed_us
                         } else {
@@ -4580,25 +4633,34 @@ pub async fn serve_authenticated_peer(
                 };
 
                 // Record pure capture -> GPU encode completion latency BEFORE network FEC/pacing!
+                // Discard outlier samples (>500 ms) caused by Lock Screen / monitor-off / VDD
+                // stalls so HUD latency and the HW FPS governor never latch onto stale multi-second values.
+                const MAX_VALID_PIPELINE_SAMPLE_US: u32 = 500_000;
                 if let Some(captured_at) = frame_captured_at {
-                    if total_encoded_frames > 3 {
+                    if total_encoded_frames > 3 && !is_synthetic {
                         let sample =
                             captured_at.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
-                        host_pipeline_ewma_us = if host_pipeline_ewma_us == 0 {
-                            sample
-                        } else {
-                            host_pipeline_ewma_us.saturating_mul(3).saturating_add(sample) / 4
-                        };
-                        if drained_async_output && !encoded.is_keyframe {
-                            let enc_sample = encoder.last_hw_gpu_encode_us().unwrap_or(sample);
-                            encode_latency_ewma_us = if encode_latency_ewma_us == 0 {
-                                enc_sample
+                        if sample <= MAX_VALID_PIPELINE_SAMPLE_US {
+                            host_pipeline_ewma_us = if host_pipeline_ewma_us == 0 {
+                                sample
                             } else {
-                                encode_latency_ewma_us
-                                    .saturating_mul(3)
-                                    .saturating_add(enc_sample)
-                                    / 4
+                                host_pipeline_ewma_us.saturating_mul(3).saturating_add(sample) / 4
                             };
+                        }
+                        if drained_async_output && !encoded.is_keyframe {
+                            if let Some(enc_sample) = encoder
+                                .last_hw_gpu_encode_us()
+                                .or_else(|| (sample <= MAX_VALID_PIPELINE_SAMPLE_US).then_some(sample))
+                            {
+                                encode_latency_ewma_us = if encode_latency_ewma_us == 0 {
+                                    enc_sample
+                                } else {
+                                    encode_latency_ewma_us
+                                        .saturating_mul(3)
+                                        .saturating_add(enc_sample)
+                                        / 4
+                                };
+                            }
                         }
                     }
                 }
@@ -4608,6 +4670,10 @@ pub async fn serve_authenticated_peer(
                 encoded_count = encoded_count.saturating_add(1);
                 total_encoded_frames = total_encoded_frames.saturating_add(1);
                 last_frame_sent = Instant::now();
+                last_frame_sent_ms.store(
+                    (enc_epoch.elapsed().as_millis() as u64).max(1),
+                    Ordering::Relaxed,
+                );
 
                 let job = EncodedSendJob {
                     seq,

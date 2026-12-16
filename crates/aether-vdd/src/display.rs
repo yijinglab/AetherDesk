@@ -638,6 +638,28 @@ mod win_ccd {
             mode_info_array: *const c_void,
             flags: u32,
         ) -> i32;
+        fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
+        fn SetThreadDesktop(h_desktop: isize) -> i32;
+        fn CloseDesktop(h_desktop: isize) -> i32;
+    }
+
+    /// Best-effort bind of the current thread to the live Windows input desktop (`Default` or
+    /// `Winlogon`) so `SetDisplayConfig` and `ChangeDisplaySettingsExW` succeed on Lock Screen
+    /// when invoked from the `NT AUTHORITY\SYSTEM` `AetherDeskSvc` service.
+    pub(crate) fn bind_thread_to_input_desktop_best_effort() {
+        const DF_ALLOWOTHERACCOUNTHOOK: u32 = 0x0001;
+        const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
+        const DESKTOP_SWITCH_AND_IO: u32 = 0x01FF;
+        unsafe {
+            let mut hdesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, 0, GENERIC_ALL_ACCESS);
+            if hdesk == 0 {
+                hdesk = OpenInputDesktop(0, 0, DESKTOP_SWITCH_AND_IO);
+            }
+            if hdesk != 0 {
+                let _ = SetThreadDesktop(hdesk);
+                let _ = CloseDesktop(hdesk);
+            }
+        }
     }
 
     #[link(name = "kernel32")]
@@ -703,6 +725,16 @@ mod win_ccd {
             SetDisplayConfig(num_paths, paths_ptr, num_modes, modes_ptr, flags)
         };
         if rc == ERROR_ACCESS_DENIED_I32 {
+            // On Lock Screen (`WinSta0\Winlogon`) under `SYSTEM`, binding to the active input
+            // desktop first allows `SetDisplayConfig` directly as `SYSTEM`; if still denied on an
+            // interactive desktop, fall back to impersonating the console user.
+            bind_thread_to_input_desktop_best_effort();
+            let rc_desk = unsafe {
+                SetDisplayConfig(num_paths, paths_ptr, num_modes, modes_ptr, flags)
+            };
+            if rc_desk != ERROR_ACCESS_DENIED_I32 {
+                return rc_desk;
+            }
             if let Some(_imp) = ConsoleImpersonationGuard::try_impersonate() {
                 return unsafe {
                     SetDisplayConfig(num_paths, paths_ptr, num_modes, modes_ptr, flags)
@@ -1670,29 +1702,33 @@ pub fn apply_extended_display_mode(
     };
 
     // When invoked from `AetherDeskSvc` (`NT AUTHORITY\SYSTEM`), impersonate the logged-in console
-    // user so `ChangeDisplaySettingsExW(..., CDS_UPDATEREGISTRY)` updates the user's real desktop
-    // mode instead of failing or writing into `HKEY_USERS\.DEFAULT`.
-    let _imp = ConsoleImpersonationGuard::try_impersonate();
+    // user first so `ChangeDisplaySettingsExW(..., CDS_UPDATEREGISTRY)` updates the user's real
+    // desktop mode; on Windows Lock Screen (`WinSta0\Winlogon`), impersonating a non-SYSTEM user
+    // can fail, so drop impersonation and retry as `SYSTEM` on the active input desktop.
+    let mut imp = ConsoleImpersonationGuard::try_impersonate();
 
     if let Some(pos_x) = extend_x {
         let wide_name: Vec<u16> = device_name
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let mut dm = DEVMODEW {
-            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-            ..Default::default()
-        };
-        let ok = unsafe {
-            EnumDisplaySettingsExW(
-                PCWSTR(wide_name.as_ptr()),
-                ENUM_CURRENT_SETTINGS,
-                &mut dm,
-                ENUM_DISPLAY_SETTINGS_FLAGS(0),
-            )
-        }
-        .as_bool();
-        if ok {
+        let try_apply_extend = |wide_name: &[u16]| -> bool {
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            let ok = unsafe {
+                EnumDisplaySettingsExW(
+                    PCWSTR(wide_name.as_ptr()),
+                    ENUM_CURRENT_SETTINGS,
+                    &mut dm,
+                    ENUM_DISPLAY_SETTINGS_FLAGS(0),
+                )
+            }
+            .as_bool();
+            if !ok {
+                return false;
+            }
             dm.Anonymous1.Anonymous2.dmPosition.x = pos_x;
             dm.Anonymous1.Anonymous2.dmPosition.y = 0;
             dm.dmPelsWidth = mode.width;
@@ -1714,7 +1750,7 @@ pub fn apply_extended_display_mode(
                     ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None)
                 };
                 if committed == DISP_CHANGE_SUCCESSFUL {
-                    return Ok(());
+                    return true;
                 }
             }
 
@@ -1728,10 +1764,32 @@ pub fn apply_extended_display_mode(
                 )
             };
             if direct == DISP_CHANGE_SUCCESSFUL {
+                return true;
+            }
+            let dynamic = unsafe {
+                ChangeDisplaySettingsExW(
+                    PCWSTR(wide_name.as_ptr()),
+                    Some(&dm),
+                    None,
+                    CDS_TYPE(0),
+                    None,
+                )
+            };
+            dynamic == DISP_CHANGE_SUCCESSFUL
+        };
+
+        if try_apply_extend(&wide_name) {
+            return Ok(());
+        }
+        if imp.take().is_some() {
+            win_ccd::bind_thread_to_input_desktop_best_effort();
+            if try_apply_extend(&wide_name) {
                 return Ok(());
             }
+            return apply_display_mode(device_name, mode);
         }
     }
+    drop(imp);
     apply_display_mode(device_name, mode)
 }
 
@@ -1749,73 +1807,102 @@ pub fn apply_extended_display_mode(
 pub fn apply_display_mode(device_name: &str, mode: VddResolution) -> Result<(), VddError> {
     use windows::core::PCWSTR;
     use windows::Win32::Graphics::Gdi::{
-        ChangeDisplaySettingsExW, EnumDisplaySettingsExW, CDS_UPDATEREGISTRY, DEVMODEW,
+        ChangeDisplaySettingsExW, EnumDisplaySettingsExW, CDS_TYPE, CDS_UPDATEREGISTRY, DEVMODEW,
         DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
         ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
     };
 
-    let _imp = ConsoleImpersonationGuard::try_impersonate();
+    let mut imp = ConsoleImpersonationGuard::try_impersonate();
 
     let wide_name: Vec<u16> = device_name
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
 
-    let mut dm = DEVMODEW {
-        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-        ..Default::default()
+    let try_apply_mode = |wide_name: &[u16]| -> Result<(), String> {
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            EnumDisplaySettingsExW(
+                PCWSTR(wide_name.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm,
+                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+            )
+        }
+        .as_bool();
+        if !ok {
+            return Err(format!("EnumDisplaySettingsExW failed for {device_name}"));
+        }
+
+        dm.dmPelsWidth = mode.width;
+        dm.dmPelsHeight = mode.height;
+        dm.dmDisplayFrequency = mode.refresh_hz;
+        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+
+        let res = unsafe {
+            ChangeDisplaySettingsExW(
+                PCWSTR(wide_name.as_ptr()),
+                Some(&dm),
+                None,
+                CDS_UPDATEREGISTRY,
+                None,
+            )
+        };
+        if res == DISP_CHANGE_SUCCESSFUL {
+            return Ok(());
+        }
+
+        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+        let res2 = unsafe {
+            ChangeDisplaySettingsExW(
+                PCWSTR(wide_name.as_ptr()),
+                Some(&dm),
+                None,
+                CDS_UPDATEREGISTRY,
+                None,
+            )
+        };
+        if res2 == DISP_CHANGE_SUCCESSFUL {
+            return Ok(());
+        }
+
+        let res3 = unsafe {
+            ChangeDisplaySettingsExW(
+                PCWSTR(wide_name.as_ptr()),
+                Some(&dm),
+                None,
+                CDS_TYPE(0),
+                None,
+            )
+        };
+        if res3 == DISP_CHANGE_SUCCESSFUL {
+            return Ok(());
+        }
+
+        Err(format!(
+            "ChangeDisplaySettingsExW({device_name}, {mode}) returned {:?}",
+            res2
+        ))
     };
-    let ok = unsafe {
-        EnumDisplaySettingsExW(
-            PCWSTR(wide_name.as_ptr()),
-            ENUM_CURRENT_SETTINGS,
-            &mut dm,
-            ENUM_DISPLAY_SETTINGS_FLAGS(0),
-        )
-    }
-    .as_bool();
-    if !ok {
-        return Err(VddError::DisplayModeFailed(format!(
-            "EnumDisplaySettingsExW failed for {device_name}"
-        )));
-    }
 
-    dm.dmPelsWidth = mode.width;
-    dm.dmPelsHeight = mode.height;
-    dm.dmDisplayFrequency = mode.refresh_hz;
-    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-
-    let res = unsafe {
-        ChangeDisplaySettingsExW(
-            PCWSTR(wide_name.as_ptr()),
-            Some(&dm),
-            None,
-            CDS_UPDATEREGISTRY,
-            None,
-        )
-    };
-    if res == DISP_CHANGE_SUCCESSFUL {
-        return Ok(());
+    match try_apply_mode(&wide_name) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if imp.take().is_some() {
+                // On Lock Screen (`WinSta0\Winlogon`), impersonating the non-SYSTEM user fails
+                // `ChangeDisplaySettingsExW`; revert to `SYSTEM`, bind to the active input desktop,
+                // and retry so monitor-off MttVDD takes full 2K/4K resolution immediately.
+                win_ccd::bind_thread_to_input_desktop_best_effort();
+                if try_apply_mode(&wide_name).is_ok() {
+                    return Ok(());
+                }
+            }
+            Err(VddError::DisplayModeFailed(first_err))
+        }
     }
-
-    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
-    let res2 = unsafe {
-        ChangeDisplaySettingsExW(
-            PCWSTR(wide_name.as_ptr()),
-            Some(&dm),
-            None,
-            CDS_UPDATEREGISTRY,
-            None,
-        )
-    };
-    if res2 == DISP_CHANGE_SUCCESSFUL {
-        return Ok(());
-    }
-
-    Err(VddError::DisplayModeFailed(format!(
-        "ChangeDisplaySettingsExW({device_name}, {mode}) returned {:?}",
-        res2
-    )))
 }
 
 #[cfg(not(target_os = "windows"))]

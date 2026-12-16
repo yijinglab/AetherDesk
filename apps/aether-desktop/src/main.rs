@@ -1945,6 +1945,151 @@ fn setup_peer_and_service_callbacks(
     });
 }
 
+/// Ensures `XDG_RUNTIME_DIR`, `NIRI_SOCKET`, and `WAYLAND_DISPLAY` point to live compositor
+/// sockets on Linux BEFORE any worker threads or Slint UI initialize. Critical for Arch Linux
+/// Wayland + `niri` autologin + instant-lockscreen setups where `systemd --user` may launch
+/// `aether-desktop --autostart` slightly before `niri` finishes exporting its IPC socket.
+#[cfg(target_os = "linux")]
+fn ensure_linux_graphical_env(wait_for_compositor: bool) {
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn resolve_runtime_dir() -> Option<PathBuf> {
+        if let Some(d) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(d);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Uid:") {
+                    if let Some(uid) = rest.split_whitespace().next() {
+                        let candidate = PathBuf::from(format!("/run/user/{uid}"));
+                        if candidate.is_dir() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn is_socket_alive(path: &Path) -> bool {
+        UnixStream::connect(path).is_ok()
+    }
+
+    fn extract_wayland_from_niri_name(fname: &str, rt_dir: &Path) -> Option<String> {
+        let rest = fname.strip_prefix("niri.")?;
+        let (wl, _) = rest.split_once('.')?;
+        if wl.starts_with("wayland-") && is_socket_alive(&rt_dir.join(wl)) {
+            Some(wl.to_string())
+        } else {
+            None
+        }
+    }
+
+    fn probe_once() -> bool {
+        let Some(rt_dir) = resolve_runtime_dir() else {
+            return std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+                || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        };
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|v| v.is_empty()) {
+            std::env::set_var("XDG_RUNTIME_DIR", &rt_dir);
+        }
+
+        // 1. Validate or auto-discover a live `NIRI_SOCKET` (`$XDG_RUNTIME_DIR/niri.<wl>.<pid>.sock`).
+        let mut niri_wayland_hint: Option<String> = None;
+        let existing_niri = std::env::var_os("NIRI_SOCKET")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| is_socket_alive(p));
+        if let Some(ref p) = existing_niri {
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                niri_wayland_hint = extract_wayland_from_niri_name(fname, &rt_dir);
+            }
+        } else if let Ok(entries) = std::fs::read_dir(&rt_dir) {
+            let mut candidates: Vec<(SystemTime, PathBuf, String)> = Vec::new();
+            for entry in entries.flatten() {
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if fname.starts_with("niri.") && fname.ends_with(".sock") {
+                    let p = entry.path();
+                    if is_socket_alive(&p) {
+                        let mtime = entry
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .unwrap_or(UNIX_EPOCH);
+                        candidates.push((mtime, p, fname));
+                    }
+                }
+            }
+            candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            if let Some((_, sock_path, fname)) = candidates.into_iter().next() {
+                tracing::info!("Auto-discovered live Niri IPC socket: {}", sock_path.display());
+                std::env::set_var("NIRI_SOCKET", &sock_path);
+                niri_wayland_hint = extract_wayland_from_niri_name(&fname, &rt_dir);
+            }
+        }
+
+        // 2. Validate or auto-discover a live `WAYLAND_DISPLAY` (`$XDG_RUNTIME_DIR/wayland-*`).
+        let wl_alive = std::env::var_os("WAYLAND_DISPLAY")
+            .filter(|v| !v.is_empty())
+            .is_some_and(|wl| is_socket_alive(&rt_dir.join(wl)));
+        if wl_alive {
+            return true;
+        }
+        if let Some(hint) = niri_wayland_hint {
+            tracing::info!("Auto-discovered live Wayland display from Niri: {hint}");
+            std::env::set_var("WAYLAND_DISPLAY", &hint);
+            return true;
+        }
+        if let Ok(entries) = std::fs::read_dir(&rt_dir) {
+            let mut wl_candidates: Vec<(SystemTime, String)> = Vec::new();
+            for entry in entries.flatten() {
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if fname.starts_with("wayland-")
+                    && !fname.ends_with(".lock")
+                    && is_socket_alive(&entry.path())
+                {
+                    let mtime = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    wl_candidates.push((mtime, fname));
+                }
+            }
+            wl_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            if let Some((_, wl_name)) = wl_candidates.into_iter().next() {
+                tracing::info!("Auto-discovered live Wayland display: {wl_name}");
+                std::env::set_var("WAYLAND_DISPLAY", &wl_name);
+                return true;
+            }
+        }
+
+        std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+    }
+
+    if probe_once() || !wait_for_compositor {
+        return;
+    }
+    tracing::info!(
+        "Linux --autostart waiting up to 15s for Wayland/Niri graphical session socket..."
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(250));
+        if probe_once() {
+            std::thread::sleep(Duration::from_millis(250));
+            return;
+        }
+    }
+    tracing::warn!(
+        "Linux --autostart timed out waiting for Wayland/X11 socket after 15s; continuing startup"
+    );
+}
+
 fn main() -> anyhow::Result<()> {
     // Lightweight interactive user-session clipboard worker spawned by `AetherDeskSvc`
     // (`--headless-host`) under the logged-in user's own primary token on `WinSta0\Default`.
@@ -2090,6 +2235,12 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| "info".into()),
         )
         .init();
+
+    // Must run BEFORE spawning background threads / Tokio runtime (`std::env::set_var` safety):
+    // on Arch Linux + Wayland + `niri` (especially autologin + instant lockscreen via systemd),
+    // wait briefly for the compositor socket and auto-discover live `NIRI_SOCKET`/`WAYLAND_DISPLAY`.
+    #[cfg(target_os = "linux")]
+    ensure_linux_graphical_env(autostart_launch);
 
     std::thread::spawn(move || {
         updater::cleanup_stale_update_files(after_update);
@@ -3457,10 +3608,11 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Show main window immediately on interactive startup, lock out maximize / double-click
-    // maximize, and apply seamless Light Win11 titlebar chrome. On Windows `--autostart` with
-    // `minimize_to_tray` enabled, stay silently in the system tray until clicked.
+    // maximize, and apply seamless Light Win11 titlebar chrome. On Windows & Linux `--autostart`
+    // with `minimize_to_tray` enabled, stay silently in the system tray (avoiding popping over
+    // Wayland lockscreens like `swaylock`/`hyprlock` on autologin boot) until clicked.
     let auto_relaunching_viewers = !pending_update_viewers.is_empty();
-    let start_hidden_in_tray = cfg!(target_os = "windows")
+    let start_hidden_in_tray = cfg!(any(target_os = "windows", target_os = "linux"))
         && autostart_launch
         && minimize_to_tray.load(Ordering::Relaxed)
         && !auto_relaunching_viewers;

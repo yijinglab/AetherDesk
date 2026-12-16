@@ -13,9 +13,16 @@ mod mac_capture;
 mod linux_capture;
 
 #[cfg(target_os = "windows")]
-pub use win_dxgi::{pulse_display_wake, DisplayWakeGuard, GpuDesktopTexture};
+pub use win_dxgi::{
+    pulse_display_wake, rebind_thread_to_input_desktop as rebind_input_desktop, DisplayWakeGuard,
+    GpuDesktopTexture,
+};
 #[cfg(target_os = "linux")]
 pub use linux_capture::{pulse_display_wake, DisplayWakeGuard};
+#[cfg(not(target_os = "windows"))]
+pub fn rebind_input_desktop() -> Option<String> {
+    None
+}
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub struct DisplayWakeGuard;
 
@@ -408,6 +415,28 @@ impl DesktopCapturer {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             self.inner.clear_display_powered_off_flag();
+        }
+    }
+
+    /// Records that remote user input reached the Host so Windows DXGI can detect a physically
+    /// powered-off monitor whose stale GDI bitmap masks 0 live DWM frames.
+    pub fn note_remote_input(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.note_remote_input();
+        }
+    }
+
+    /// Returns `true` on Windows when capture is blocked by a Secure Desktop (`Winlogon` Lock
+    /// Screen / UAC) because the Host is not running under `NT AUTHORITY\SYSTEM`.
+    pub fn is_secure_desktop_blocked(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.is_secure_desktop_blocked()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
         }
     }
 }

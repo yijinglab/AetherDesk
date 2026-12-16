@@ -1201,17 +1201,32 @@ mod win_imp {
 
         // Query Win32 virtual-screen bounds live (~50ns user-mode shared-memory read) so newly
         // attached or resized virtual displays map 1:1 on the very first mouse event.
-        let (v_left, v_top, v_w, v_h) = unsafe {
-            (
-                i64::from(GetSystemMetrics(SM_XVIRTUALSCREEN)),
-                i64::from(GetSystemMetrics(SM_YVIRTUALSCREEN)),
-                i64::from(GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1)),
-                i64::from(GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1)),
-            )
-        };
-
+        // During Windows Lock Screen (`Winlogon`) or monitor-off / MttVDD mode transitions,
+        // `GetSystemMetrics(SM_CXVIRTUALSCREEN / SM_CYVIRTUALSCREEN)` can transiently return `0`;
+        // clamping `0 -> 1` would divide by `1` and pin every mouse move/click to `(65535, 65535)`.
+        // Fall back to the resolved monitor rect whenever virtual-screen dimensions are invalid.
         let mon_w = i64::from((mon_rect.right - mon_rect.left).max(1));
         let mon_h = i64::from((mon_rect.bottom - mon_rect.top).max(1));
+
+        let (v_left, v_top, v_w, v_h) = unsafe {
+            let raw_vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let raw_vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if raw_vw > 1 && raw_vh > 1 {
+                (
+                    i64::from(GetSystemMetrics(SM_XVIRTUALSCREEN)),
+                    i64::from(GetSystemMetrics(SM_YVIRTUALSCREEN)),
+                    i64::from(raw_vw),
+                    i64::from(raw_vh),
+                )
+            } else {
+                (
+                    i64::from(mon_rect.left),
+                    i64::from(mon_rect.top),
+                    mon_w,
+                    mon_h,
+                )
+            }
+        };
 
         let target_px_x = i64::from(mon_rect.left) + (i64::from(norm_x) * (mon_w - 1)) / 65535;
         let target_px_y = i64::from(mon_rect.top) + (i64::from(norm_y) * (mon_h - 1)) / 65535;
@@ -1703,7 +1718,14 @@ mod win_imp {
                 }
             }
             if sent == 0 {
-                if !super::is_process_elevated() {
+                if !is_running_as_system_cached() && query_live_input_desktop_name().is_none() {
+                    tracing::debug!(
+                        "SendInput blocked by Windows Lock Screen / UAC Secure Desktop (requires AetherDeskSvc SYSTEM service)"
+                    );
+                    anyhow::bail!(
+                        "被控端处于 Windows 锁屏或 UAC 安全桌面，当前未以系统服务运行，无法注入操作（请在被控端设置中启用开机自启/系统服务，或本地解锁后继续）"
+                    );
+                } else if !super::is_process_elevated() {
                     tracing::debug!(
                         "SendInput blocked by UIPI (run Host as Administrator to control elevated windows)"
                     );

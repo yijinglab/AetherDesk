@@ -890,6 +890,12 @@ pub struct ScreenEncoder {
     last_d3d11_surface: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
     #[cfg(target_os = "windows")]
     nvenc_direct_bgra_failed: bool,
+    /// True per-frame GPU encode latency (CSC + HW submit/harvest, strictly excluding one-time
+    /// driver open/reopen or Lock Screen pause stalls) for Windows telemetry & FPS governor.
+    #[cfg(target_os = "windows")]
+    last_hw_encode_us: u32,
+    #[cfg(target_os = "windows")]
+    pending_hw_submits: std::collections::VecDeque<std::time::Instant>,
     /// Cooldown deadline before retrying hardware encoding after transient failures (never locks
     /// the session permanently onto CPU OpenH264).
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -981,6 +987,10 @@ impl ScreenEncoder {
             last_d3d11_surface: None,
             #[cfg(target_os = "windows")]
             nvenc_direct_bgra_failed: false,
+            #[cfg(target_os = "windows")]
+            last_hw_encode_us: 0,
+            #[cfg(target_os = "windows")]
+            pending_hw_submits: std::collections::VecDeque::with_capacity(4),
             #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             hw_retry_after: None,
             #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -1270,8 +1280,16 @@ impl ScreenEncoder {
     }
 
     /// Returns the most recent hardware encoder wall-clock GPU completion latency in microseconds
-    /// when async pipelining makes the submit duration shorter than actual GPU encode time.
+    /// (excluding one-time driver open/teardown and long Lock Screen / monitor-off stalls).
     pub fn last_hw_gpu_encode_us(&self) -> Option<u32> {
+        #[cfg(target_os = "windows")]
+        {
+            if self.last_hw_encode_us > 0 {
+                Some(self.last_hw_encode_us)
+            } else {
+                None
+            }
+        }
         #[cfg(target_os = "macos")]
         {
             let us = self
@@ -1281,7 +1299,7 @@ impl ScreenEncoder {
                 .unwrap_or(0);
             if us > 0 { Some(us) } else { None }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             None
         }
@@ -1400,6 +1418,8 @@ impl ScreenEncoder {
                 self.hw_yuv444_active = false;
                 self.gpu_csc = None;
                 self.last_d3d11_surface = None;
+                self.last_hw_encode_us = 0;
+                self.pending_hw_submits.clear();
             }
         }
         self.target_bitrate_kbps = target_bitrate_kbps.clamp(500, 1_000_000);
@@ -1526,6 +1546,8 @@ impl ScreenEncoder {
             self.nvenc_direct_bgra_failed = false;
             self.hw_mft_recoveries = 0;
             self.consecutive_empty_hw_submits = 0;
+            self.last_hw_encode_us = 0;
+            self.pending_hw_submits.clear();
             self.force_next_idr = true;
             self.discard_until_idr = true;
             self.idr_submitted_since_drop = false;
@@ -2053,6 +2075,8 @@ impl ScreenEncoder {
             return true;
         }
         self.hw = None;
+        self.last_hw_encode_us = 0;
+        self.pending_hw_submits.clear();
         // In CPU NV12 MFT mode (Intel iGPU path), default to battle-tested H.264 QSV MFT
         // to avoid Intel H.265 MFT chroma bugs (opt in via `AETHER_ALLOW_INTEL_HEVC=1`).
         let allow_cpu_hevc = std::env::var("AETHER_ALLOW_INTEL_HEVC")
@@ -2255,14 +2279,20 @@ impl ScreenEncoder {
                         input.context.Flush();
                     }
                 }
+                let t_hw = std::time::Instant::now();
                 let force_idr = std::mem::take(&mut self.force_next_idr);
                 let bgra_res = match self.hw.as_mut() {
                     Some(hw) => hw.encode_dxgi_surface(&input.texture, force_idr),
                     None => Ok(None),
                 };
+                let hw_us = t_hw.elapsed().as_micros();
                 match bgra_res {
                     Ok(Some((bitstream, is_keyframe))) => {
                         self.note_hw_output_emitted();
+                        let _ = self.pending_hw_submits.pop_front();
+                        if hw_us <= 500_000 {
+                            self.last_hw_encode_us = (hw_us as u32).max(1);
+                        }
                         self.idr_submitted_since_drop |= force_idr;
                         self.last_d3d11_surface = Some(input.texture.clone());
                         if let Some(pkt) =
@@ -2273,6 +2303,12 @@ impl ScreenEncoder {
                         return self.poll_pending_encoded();
                     }
                     Ok(None) => {
+                        if self.has_pending_hw_output() {
+                            if self.pending_hw_submits.len() >= 4 {
+                                self.pending_hw_submits.pop_front();
+                            }
+                            self.pending_hw_submits.push_back(t_hw);
+                        }
                         self.last_d3d11_surface = Some(input.texture.clone());
                         self.force_next_idr |= force_idr;
                         return Ok(None);
@@ -2320,6 +2356,11 @@ impl ScreenEncoder {
                     match enc_res {
                         Ok(Some((bitstream, is_keyframe))) => {
                             self.note_hw_output_emitted();
+                            let _ = self.pending_hw_submits.pop_front();
+                            let total_gpu_us = csc_us.saturating_add(hw_us);
+                            if total_gpu_us <= 500_000 {
+                                self.last_hw_encode_us = (total_gpu_us as u32).max(1);
+                            }
                             self.idr_submitted_since_drop |= force_idr;
                             self.last_d3d11_surface = Some(nv12_tex.clone());
                             let (out_w, out_h) = self.h264_dims;
@@ -2331,6 +2372,12 @@ impl ScreenEncoder {
                             return self.poll_pending_encoded();
                         }
                         Ok(None) => {
+                            if self.has_pending_hw_output() {
+                                if self.pending_hw_submits.len() >= 4 {
+                                    self.pending_hw_submits.pop_front();
+                                }
+                                self.pending_hw_submits.push_back(t_csc);
+                            }
                             if let Ok(Some(polled)) = self.poll_pending_encoded() {
                                 self.note_hw_output_emitted();
                                 self.last_d3d11_surface = Some(nv12_tex.clone());
@@ -2355,6 +2402,8 @@ impl ScreenEncoder {
                                 );
                                 self.consecutive_empty_hw_submits = 0;
                                 self.hw = None;
+                                self.last_hw_encode_us = 0;
+                                self.pending_hw_submits.clear();
                                 self.last_d3d11_surface = None;
                                 self.force_next_idr = true;
                                 if self.active_codec == VideoCodec::Hevc {
@@ -2381,6 +2430,8 @@ impl ScreenEncoder {
                             let was_amf = self.hw.as_ref().is_some_and(HwEncoder::is_amf);
                             let was_vpl = self.hw.as_ref().is_some_and(HwEncoder::is_vpl);
                             self.hw = None;
+                            self.last_hw_encode_us = 0;
+                            self.pending_hw_submits.clear();
                             self.last_d3d11_surface = None;
                             self.force_next_idr = true;
                             if was_nvenc && self.hw_mft_recoveries >= 2 {
@@ -2434,6 +2485,8 @@ impl ScreenEncoder {
                     );
                     self.gpu_csc = None;
                     self.hw = None;
+                    self.last_hw_encode_us = 0;
+                    self.pending_hw_submits.clear();
                     self.last_d3d11_surface = None;
                     self.gpu_csc_failed = true;
                     self.hw_retry_after =
@@ -2472,6 +2525,7 @@ impl ScreenEncoder {
         {
             let (hw_w, hw_h) = fit_within(width, height, self.max_output.0, self.max_output.1);
             if self.ensure_hardware_cpu(hw_w, hw_h) && self.hw.is_some() {
+                let t_cpu_hw = std::time::Instant::now();
                 let (ew, eh) = (hw_w as usize, hw_h as usize);
                 self.i420_y.resize(ew * eh, 0);
                 self.i420_u.resize((ew / 2) * (eh / 2), 0);
@@ -2491,8 +2545,13 @@ impl ScreenEncoder {
                     Some(hw) => hw.encode_nv12(&self.nv12, force_idr),
                     None => Ok(None),
                 };
+                let cpu_hw_us = t_cpu_hw.elapsed().as_micros();
                 match result {
                     Ok(Some((bitstream, is_keyframe))) => {
+                        let _ = self.pending_hw_submits.pop_front();
+                        if cpu_hw_us <= 500_000 {
+                            self.last_hw_encode_us = (cpu_hw_us as u32).max(1);
+                        }
                         self.idr_submitted_since_drop |= force_idr;
                         if let Some(pkt) =
                             self.filter_hw_output(bitstream, is_keyframe, hw_w, hw_h, false)
@@ -2502,6 +2561,12 @@ impl ScreenEncoder {
                         return self.poll_pending_encoded();
                     }
                     Ok(None) => {
+                        if self.has_pending_hw_output() {
+                            if self.pending_hw_submits.len() >= 4 {
+                                self.pending_hw_submits.pop_front();
+                            }
+                            self.pending_hw_submits.push_back(t_cpu_hw);
+                        }
                         self.force_next_idr |= force_idr;
                         return Ok(None);
                     }
@@ -2510,6 +2575,8 @@ impl ScreenEncoder {
                             "hardware H.264 encoder failed ({err}); falling back to OpenH264 1080p"
                         );
                         self.hw = None;
+                        self.last_hw_encode_us = 0;
+                        self.pending_hw_submits.clear();
                         self.hw_retry_after =
                             Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
                         force_idr = true;
@@ -3102,6 +3169,12 @@ impl ScreenEncoder {
                         // Crucial fix: reset `consecutive_empty_hw_submits = 0` whenever async
                         // 4K frames finish on the loop-top poll in `presenter.rs`!
                         self.note_hw_output_emitted();
+                        if let Some(submitted_at) = self.pending_hw_submits.pop_front() {
+                            let gpu_us = submitted_at.elapsed().as_micros();
+                            if gpu_us <= 500_000 {
+                                self.last_hw_encode_us = (gpu_us as u32).max(1);
+                            }
+                        }
                         if let Some(pkt) =
                             self.filter_hw_output(bitstream, is_keyframe, w, h, bt709)
                         {
