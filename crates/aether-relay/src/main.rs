@@ -59,6 +59,10 @@ struct Args {
     /// Optional Linux network interface for Aya eBPF/XDP zero-copy forwarding ("eth0", "auto", or omit to disable)
     #[arg(long, env = "AETHER_RELAY_XDP_IFACE")]
     xdp_iface: Option<String>,
+
+    /// Optional TCP/TLS-443 passthrough tunnel bind address (e.g. 0.0.0.0:443 or 0.0.0.0:3479)
+    #[arg(long, env = "AETHER_RELAY_TCP_TUNNEL_BIND")]
+    tcp_tunnel_bind: Option<SocketAddr>,
 }
 
 async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
@@ -107,6 +111,7 @@ async fn main() -> anyhow::Result<()> {
         udp_session_mbps: args.udp_session_mbps,
         udp_control_token: args.udp_control_token,
         xdp_iface: args.xdp_iface,
+        tcp_tunnel_bind: args.tcp_tunnel_bind,
     };
 
     let server = RelayServer::spawn(cfg.clone()).await?;
@@ -131,6 +136,13 @@ async fn main() -> anyhow::Result<()> {
             server.udp_relay_workers(),
             cfg.udp_sock_buf_mb,
             cfg.udp_session_mbps,
+        );
+    }
+
+    if let Some(tun_addr) = server.tcp_tunnel_addr() {
+        tracing::info!(
+            "AetherDesk strict-firewall TCP-443 passthrough tunnel listening on tcp://{}",
+            tun_addr,
         );
     }
 

@@ -527,12 +527,148 @@ pub fn generate_pba_birthday_ports(base_port: u16, limit: usize) -> Vec<u16> {
 // Zero-Dependency Gateway Port Mapper: NAT-PMP (RFC 6886), PCP (RFC 6887), UPnP IGD
 // ---------------------------------------------------------------------------
 
-static MAPPED_PORTS_CACHE: OnceLock<Mutex<HashMap<(Ipv4Addr, u16), (SocketAddr, Instant)>>> =
-    OnceLock::new();
-const PORT_MAP_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+/// Gateway port-mapping protocol that established an active UDP lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewayProtocol {
+    NatPmp,
+    Pcp,
+    UpnpIgd,
+}
 
-fn port_map_cache() -> &'static Mutex<HashMap<(Ipv4Addr, u16), (SocketAddr, Instant)>> {
+impl GatewayProtocol {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NatPmp => "NAT-PMP",
+            Self::Pcp => "PCP",
+            Self::UpnpIgd => "UPnP-IGD",
+        }
+    }
+}
+
+/// Active router UDP port-mapping lease with protocol metadata enabling zero-rediscovery renewal
+/// at 75% TTL and clean shutdown unmapping (`DeletePortMapping` / `lifetime = 0`).
+#[derive(Debug, Clone)]
+pub struct GatewayPortLease {
+    pub protocol: GatewayProtocol,
+    pub local_v4: Ipv4Addr,
+    pub local_port: u16,
+    pub external_addr: SocketAddr,
+    pub lease_secs: u32,
+    pub mapped_at: Instant,
+    gateway_sock: Option<SocketAddr>,
+    pcp_nonce: Option<[u8; 12]>,
+    upnp_ctrl: Option<(Ipv4Addr, u16, String, String)>,
+}
+
+impl GatewayPortLease {
+    /// Returns how long to wait before proactively renewing this router mapping (75% of TTL).
+    pub fn renewal_interval(&self) -> Duration {
+        lease_renewal_interval(self.lease_secs)
+    }
+
+    /// Concise human-readable diagnostic summary.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} {}:{} -> {} (TTL {}s, age {}s)",
+            self.protocol.label(),
+            self.local_v4,
+            self.local_port,
+            self.external_addr,
+            self.lease_secs,
+            self.mapped_at.elapsed().as_secs()
+        )
+    }
+}
+
+/// Computes proactive gateway lease renewal cadence (75% of lease TTL, bounded to `60s..=3600s`).
+pub const fn lease_renewal_interval(lease_secs: u32) -> Duration {
+    let renew = ((lease_secs as u64) * 3) / 4;
+    let clamped = if renew < 60 {
+        60
+    } else if renew > 3600 {
+        3600
+    } else {
+        renew
+    };
+    Duration::from_secs(clamped)
+}
+
+/// Builds a 12-byte RFC 6886 NAT-PMP UDP mapping packet (`lease_secs = 0` deletes the mapping).
+pub fn build_nat_pmp_map_packet(local_port: u16, ext_port: u16, lease_secs: u32) -> [u8; 12] {
+    let mut req = [0u8; 12];
+    req[0] = 0;
+    req[1] = 1; // MAP UDP
+    req[4..6].copy_from_slice(&local_port.to_be_bytes());
+    req[6..8].copy_from_slice(&ext_port.to_be_bytes());
+    req[8..12].copy_from_slice(&lease_secs.to_be_bytes());
+    req
+}
+
+/// Builds a 60-byte RFC 6887 PCP v2 UDP `MAP` packet (`lease_secs = 0` deletes the mapping).
+pub fn build_pcp_map_packet(
+    local_v4: Ipv4Addr,
+    local_port: u16,
+    ext_port: u16,
+    lease_secs: u32,
+    nonce: [u8; 12],
+) -> [u8; 60] {
+    let mut req = [0u8; 60];
+    req[0] = 2; // PCP v2
+    req[1] = 1; // Opcode MAP
+    req[4..8].copy_from_slice(&lease_secs.to_be_bytes());
+    req[18] = 0xFF;
+    req[19] = 0xFF;
+    req[20..24].copy_from_slice(&local_v4.octets());
+    req[24..36].copy_from_slice(&nonce);
+    req[36] = 17; // Protocol = UDP
+    req[40..42].copy_from_slice(&local_port.to_be_bytes());
+    req[42..44].copy_from_slice(&ext_port.to_be_bytes());
+    req[54] = 0xFF;
+    req[55] = 0xFF;
+    req
+}
+
+/// Builds an HTTP/1.1 SOAP `DeletePortMapping` request for UPnP IGD teardown cleanup.
+pub fn build_upnp_delete_port_mapping_request(
+    ctrl_ip: Ipv4Addr,
+    ctrl_port: u16,
+    ctrl_path: &str,
+    service_type: &str,
+    ext_port: u16,
+) -> String {
+    let body = format!(
+        "<?xml version=\"1.0\"?>\
+         <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
+         <s:Body><u:DeletePortMapping xmlns:u=\"{service_type}\">\
+         <NewRemoteHost></NewRemoteHost>\
+         <NewExternalPort>{ext_port}</NewExternalPort>\
+         <NewProtocol>UDP</NewProtocol>\
+         </u:DeletePortMapping></s:Body></s:Envelope>"
+    );
+    format!(
+        "POST {ctrl_path} HTTP/1.1\r\nHost: {ctrl_ip}:{ctrl_port}\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"{service_type}#DeletePortMapping\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+static MAPPED_PORTS_CACHE: OnceLock<Mutex<HashMap<(Ipv4Addr, u16), GatewayPortLease>>> =
+    OnceLock::new();
+
+fn port_map_cache() -> &'static Mutex<HashMap<(Ipv4Addr, u16), GatewayPortLease>> {
     MAPPED_PORTS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns a concise diagnostic summary of all currently active gateway UDP port mappings.
+pub fn active_gateway_mapping_summary() -> String {
+    let guard = port_map_cache().lock();
+    if guard.is_empty() {
+        return "none (no active UPnP/PCP/NAT-PMP lease)".to_string();
+    }
+    guard
+        .values()
+        .map(GatewayPortLease::summary)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn candidate_gateways(local_v4: Ipv4Addr) -> Vec<Ipv4Addr> {
@@ -553,24 +689,45 @@ fn candidate_gateways(local_v4: Ipv4Addr) -> Vec<Ipv4Addr> {
     gws
 }
 
-/// Attempts to open a UDP port mapping on the local LAN gateway via NAT-PMP (RFC 6886),
-/// PCP (RFC 6887), and UPnP IGD (SSDP + SOAP `AddPortMapping`) concurrently within `budget`.
+/// Attempts to open (or proactively renew) a UDP port mapping on the local LAN gateway via
+/// NAT-PMP (RFC 6886), PCP (RFC 6887), and UPnP IGD (SSDP + SOAP `AddPortMapping`) concurrently.
 ///
 /// Returns `Some(public_wan_addr)` ONLY when the router returns a genuinely publicly routable
-/// IPv4 address (filtering out double-NAT private/CGNAT external IPs). Results are cached for 15 min.
+/// IPv4 address (filtering out double-NAT private/CGNAT external IPs). Active leases are cached
+/// and automatically renewed at 75% TTL, and cleanly unmapped on [`release_all_gateway_leases`].
 pub async fn try_map_gateway_udp_port(
     local_v4: Ipv4Addr,
     local_port: u16,
     lease_secs: u32,
     budget: Duration,
 ) -> Option<SocketAddr> {
+    try_acquire_gateway_udp_lease(local_v4, local_port, lease_secs, budget)
+        .await
+        .map(|l| l.external_addr)
+}
+
+/// Acquires (or renews at 75% TTL) a tracked [`GatewayPortLease`] across NAT-PMP, PCP, and UPnP IGD.
+pub async fn try_acquire_gateway_udp_lease(
+    local_v4: Ipv4Addr,
+    local_port: u16,
+    lease_secs: u32,
+    budget: Duration,
+) -> Option<GatewayPortLease> {
     if !is_private_rfc1918_v4(local_v4) || local_port == 0 {
         return None;
     }
 
-    if let Some((cached, at)) = port_map_cache().lock().get(&(local_v4, local_port)).copied() {
-        if at.elapsed() < PORT_MAP_CACHE_TTL {
-            return Some(cached);
+    let existing = port_map_cache().lock().get(&(local_v4, local_port)).cloned();
+    if let Some(mut lease) = existing {
+        if lease.mapped_at.elapsed() < lease.renewal_interval() {
+            return Some(lease);
+        }
+        // Proactively renew directly against the winning gateway/protocol before expiry!
+        if renew_gateway_udp_lease(&mut lease, budget).await {
+            port_map_cache()
+                .lock()
+                .insert((local_v4, local_port), lease.clone());
+            return Some(lease);
         }
     }
 
@@ -579,25 +736,27 @@ pub async fn try_map_gateway_udp_port(
 
     for gw in gws {
         let gw_sock = SocketAddr::V4(SocketAddrV4::new(gw, 5351));
-        set.spawn(async move { try_nat_pmp_on_gateway(gw_sock, local_port, lease_secs, budget).await });
         set.spawn(async move {
-            try_pcp_on_gateway(gw_sock, local_v4, local_port, lease_secs, budget).await
+            try_nat_pmp_lease_on_gateway(gw_sock, local_v4, local_port, lease_secs, budget).await
+        });
+        set.spawn(async move {
+            try_pcp_lease_on_gateway(gw_sock, local_v4, local_port, lease_secs, budget).await
         });
     }
-    set.spawn(async move { try_upnp_igd_map(local_v4, local_port, lease_secs, budget).await });
+    set.spawn(async move { try_upnp_igd_lease(local_v4, local_port, lease_secs, budget).await });
 
     let deadline = tokio::time::Instant::now() + budget;
-    let mut winner: Option<SocketAddr> = None;
+    let mut winner: Option<GatewayPortLease> = None;
     while winner.is_none() {
         let now = tokio::time::Instant::now();
         if now >= deadline {
             break;
         }
         match tokio::time::timeout_at(deadline, set.join_next()).await {
-            Ok(Some(Ok(Some(mapped)))) => {
-                if let SocketAddr::V4(v4) = mapped {
+            Ok(Some(Ok(Some(lease)))) => {
+                if let SocketAddr::V4(v4) = lease.external_addr {
                     if is_public_routable_v4(*v4.ip()) && v4.port() >= 1024 {
-                        winner = Some(mapped);
+                        winner = Some(lease);
                     }
                 }
             }
@@ -607,15 +766,182 @@ pub async fn try_map_gateway_udp_port(
     }
     set.abort_all();
 
-    if let Some(mapped) = winner {
+    if let Some(ref lease) = winner {
         tracing::info!(
-            "Gateway UDP port mapping active: {local_v4}:{local_port} -> {mapped} (lease={lease_secs}s)"
+            "Gateway UDP port mapping active ({}): {}:{} -> {} (lease={}s, next_renew={}s)",
+            lease.protocol.label(),
+            local_v4,
+            local_port,
+            lease.external_addr,
+            lease.lease_secs,
+            lease.renewal_interval().as_secs()
         );
         port_map_cache()
             .lock()
-            .insert((local_v4, local_port), (mapped, Instant::now()));
+            .insert((local_v4, local_port), lease.clone());
     }
     winner
+}
+
+/// Proactively renews an existing [`GatewayPortLease`] directly against its winning gateway.
+pub async fn renew_gateway_udp_lease(lease: &mut GatewayPortLease, budget: Duration) -> bool {
+    match lease.protocol {
+        GatewayProtocol::NatPmp => {
+            let Some(gw) = lease.gateway_sock else {
+                return false;
+            };
+            if let Some(renewed) = try_nat_pmp_lease_on_gateway(
+                gw,
+                lease.local_v4,
+                lease.local_port,
+                lease.lease_secs,
+                budget,
+            )
+            .await
+            {
+                *lease = renewed;
+                return true;
+            }
+            false
+        }
+        GatewayProtocol::Pcp => {
+            let Some(gw) = lease.gateway_sock else {
+                return false;
+            };
+            let nonce = lease.pcp_nonce.unwrap_or_else(|| {
+                let mut n = [0u8; 12];
+                OsRng.fill_bytes(&mut n);
+                n
+            });
+            if let Some(renewed) = try_pcp_lease_with_nonce(
+                gw,
+                lease.local_v4,
+                lease.local_port,
+                lease.external_addr.port(),
+                lease.lease_secs,
+                nonce,
+                budget,
+            )
+            .await
+            {
+                *lease = renewed;
+                return true;
+            }
+            false
+        }
+        GatewayProtocol::UpnpIgd => {
+            let Some((ctrl_ip, ctrl_port, ref ctrl_path, ref service_type)) = lease.upnp_ctrl else {
+                return false;
+            };
+            let deadline = tokio::time::Instant::now() + budget;
+            let map_body = format!(
+                "<?xml version=\"1.0\"?>\
+                 <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
+                 <s:Body><u:AddPortMapping xmlns:u=\"{service_type}\">\
+                 <NewRemoteHost></NewRemoteHost>\
+                 <NewExternalPort>{}</NewExternalPort>\
+                 <NewProtocol>UDP</NewProtocol>\
+                 <NewInternalPort>{}</NewInternalPort>\
+                 <NewInternalClient>{}</NewInternalClient>\
+                 <NewEnabled>1</NewEnabled>\
+                 <NewPortMappingDescription>AetherDesk</NewPortMappingDescription>\
+                 <NewLeaseDuration>{}</NewLeaseDuration>\
+                 </u:AddPortMapping></s:Body></s:Envelope>",
+                lease.external_addr.port(),
+                lease.local_port,
+                lease.local_v4,
+                lease.lease_secs
+            );
+            let map_req = format!(
+                "POST {ctrl_path} HTTP/1.1\r\nHost: {ctrl_ip}:{ctrl_port}\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"{service_type}#AddPortMapping\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{map_body}",
+                map_body.len()
+            );
+            if let Some(resp) = upnp_http_exchange(ctrl_ip, ctrl_port, &map_req, deadline).await {
+                if resp.lines().next().unwrap_or_default().contains(" 200") {
+                    lease.mapped_at = Instant::now();
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Cleanly deletes an active UDP port mapping from the router (`DeletePortMapping` SOAP / `lifetime = 0`).
+pub async fn unmap_gateway_udp_lease(lease: &GatewayPortLease, budget: Duration) -> bool {
+    port_map_cache()
+        .lock()
+        .remove(&(lease.local_v4, lease.local_port));
+    match lease.protocol {
+        GatewayProtocol::NatPmp => {
+            let Some(gw) = lease.gateway_sock else {
+                return false;
+            };
+            let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+                return false;
+            };
+            let pkt = build_nat_pmp_map_packet(lease.local_port, 0, 0);
+            if sock.send_to(&pkt, gw).await.is_err() {
+                return false;
+            }
+            let mut buf = [0u8; 32];
+            matches!(
+                tokio::time::timeout(budget, sock.recv_from(&mut buf)).await,
+                Ok(Ok((n, _))) if n >= 16 && buf[0] == 0 && buf[1] == 129
+            )
+        }
+        GatewayProtocol::Pcp => {
+            let Some(gw) = lease.gateway_sock else {
+                return false;
+            };
+            let Some(nonce) = lease.pcp_nonce else {
+                return false;
+            };
+            let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+                return false;
+            };
+            let pkt = build_pcp_map_packet(lease.local_v4, lease.local_port, 0, 0, nonce);
+            if sock.send_to(&pkt, gw).await.is_err() {
+                return false;
+            }
+            let mut resp = [0u8; 64];
+            matches!(
+                tokio::time::timeout(budget, sock.recv_from(&mut resp)).await,
+                Ok(Ok((n, _))) if n >= 60 && resp[0] == 2 && resp[1] == 0x81 && resp[3] == 0
+            )
+        }
+        GatewayProtocol::UpnpIgd => {
+            let Some((ctrl_ip, ctrl_port, ref ctrl_path, ref service_type)) = lease.upnp_ctrl else {
+                return false;
+            };
+            let deadline = tokio::time::Instant::now() + budget;
+            let req = build_upnp_delete_port_mapping_request(
+                ctrl_ip,
+                ctrl_port,
+                ctrl_path,
+                service_type,
+                lease.external_addr.port(),
+            );
+            upnp_http_exchange(ctrl_ip, ctrl_port, &req, deadline)
+                .await
+                .is_some_and(|r| r.lines().next().unwrap_or_default().contains(" 200"))
+        }
+    }
+}
+
+/// Gracefully removes all active router UDP port mappings during node shutdown.
+pub async fn release_all_gateway_leases(budget: Duration) -> usize {
+    let leases: Vec<GatewayPortLease> = {
+        let mut guard = port_map_cache().lock();
+        guard.drain().map(|(_, v)| v).collect()
+    };
+    let mut released = 0usize;
+    for lease in leases {
+        if unmap_gateway_udp_lease(&lease, budget).await {
+            released += 1;
+        }
+    }
+    released
 }
 
 /// RFC 6886 NAT-PMP external IP query + UDP port map request (`gateway:5351/udp`).
@@ -625,6 +951,18 @@ pub async fn try_nat_pmp_on_gateway(
     lease_secs: u32,
     timeout: Duration,
 ) -> Option<SocketAddr> {
+    try_nat_pmp_lease_on_gateway(gateway, Ipv4Addr::UNSPECIFIED, local_port, lease_secs, timeout)
+        .await
+        .map(|l| l.external_addr)
+}
+
+async fn try_nat_pmp_lease_on_gateway(
+    gateway: SocketAddr,
+    local_v4: Ipv4Addr,
+    local_port: u16,
+    lease_secs: u32,
+    timeout: Duration,
+) -> Option<GatewayPortLease> {
     let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
     let deadline = tokio::time::Instant::now() + timeout;
 
@@ -641,12 +979,7 @@ pub async fn try_nat_pmp_on_gateway(
     let ext_ip = Ipv4Addr::new(buf[8], buf[9], buf[10], buf[11]);
 
     // 2. UDP Mapping Request (12 bytes: ver=0, op=1, res=0, int_port, ext_port, lifetime)
-    let mut req = [0u8; 12];
-    req[0] = 0;
-    req[1] = 1; // MAP UDP
-    req[4..6].copy_from_slice(&local_port.to_be_bytes());
-    req[6..8].copy_from_slice(&local_port.to_be_bytes());
-    req[8..12].copy_from_slice(&lease_secs.to_be_bytes());
+    let req = build_nat_pmp_map_packet(local_port, local_port, lease_secs);
     let _ = sock.send_to(&req, gateway).await.ok()?;
 
     let (n2, _) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf))
@@ -660,7 +993,18 @@ pub async fn try_nat_pmp_on_gateway(
     if ext_port == 0 {
         return None;
     }
-    Some(SocketAddr::V4(SocketAddrV4::new(ext_ip, ext_port)))
+    let granted_lease = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]).max(60);
+    Some(GatewayPortLease {
+        protocol: GatewayProtocol::NatPmp,
+        local_v4,
+        local_port,
+        external_addr: SocketAddr::V4(SocketAddrV4::new(ext_ip, ext_port)),
+        lease_secs: granted_lease,
+        mapped_at: Instant::now(),
+        gateway_sock: Some(gateway),
+        pcp_nonce: None,
+        upnp_ctrl: None,
+    })
 }
 
 /// RFC 6887 Port Control Protocol (PCP v2) `MAP` request for UDP (`gateway:5351/udp`).
@@ -671,25 +1015,35 @@ pub async fn try_pcp_on_gateway(
     lease_secs: u32,
     timeout: Duration,
 ) -> Option<SocketAddr> {
-    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
-    let mut req = [0u8; 60];
-    req[0] = 2; // PCP v2
-    req[1] = 1; // Opcode MAP
-    req[4..8].copy_from_slice(&lease_secs.to_be_bytes());
-    // Client IP as IPv4-mapped IPv6 (`::ffff:a.b.c.d`)
-    req[18] = 0xFF;
-    req[19] = 0xFF;
-    req[20..24].copy_from_slice(&local_v4.octets());
-    // 96-bit mapping nonce
+    try_pcp_lease_on_gateway(gateway, local_v4, local_port, lease_secs, timeout)
+        .await
+        .map(|l| l.external_addr)
+}
+
+async fn try_pcp_lease_on_gateway(
+    gateway: SocketAddr,
+    local_v4: Ipv4Addr,
+    local_port: u16,
+    lease_secs: u32,
+    timeout: Duration,
+) -> Option<GatewayPortLease> {
     let mut nonce = [0u8; 12];
     OsRng.fill_bytes(&mut nonce);
-    req[24..36].copy_from_slice(&nonce);
-    req[36] = 17; // Protocol = UDP
-    req[40..42].copy_from_slice(&local_port.to_be_bytes());
-    req[42..44].copy_from_slice(&local_port.to_be_bytes());
-    // Suggested external IP `::ffff:0.0.0.0` (let gateway assign)
-    req[54] = 0xFF;
-    req[55] = 0xFF;
+    try_pcp_lease_with_nonce(gateway, local_v4, local_port, local_port, lease_secs, nonce, timeout)
+        .await
+}
+
+async fn try_pcp_lease_with_nonce(
+    gateway: SocketAddr,
+    local_v4: Ipv4Addr,
+    local_port: u16,
+    suggested_ext_port: u16,
+    lease_secs: u32,
+    nonce: [u8; 12],
+    timeout: Duration,
+) -> Option<GatewayPortLease> {
+    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    let req = build_pcp_map_packet(local_v4, local_port, suggested_ext_port, lease_secs, nonce);
 
     let _ = sock.send_to(&req, gateway).await.ok()?;
     let mut resp = [0u8; 128];
@@ -710,10 +1064,21 @@ pub async fn try_pcp_on_gateway(
     if ext_port == 0 {
         return None;
     }
+    let granted_lease = u32::from_be_bytes([resp[4], resp[5], resp[6], resp[7]]).max(60);
     // Check IPv4-mapped IPv6 `::ffff:a.b.c.d` at bytes 44..60
     if resp[44..54].iter().all(|&b| b == 0) && resp[54] == 0xFF && resp[55] == 0xFF {
         let ext_ip = Ipv4Addr::new(resp[56], resp[57], resp[58], resp[59]);
-        return Some(SocketAddr::V4(SocketAddrV4::new(ext_ip, ext_port)));
+        return Some(GatewayPortLease {
+            protocol: GatewayProtocol::Pcp,
+            local_v4,
+            local_port,
+            external_addr: SocketAddr::V4(SocketAddrV4::new(ext_ip, ext_port)),
+            lease_secs: granted_lease,
+            mapped_at: Instant::now(),
+            gateway_sock: Some(gateway),
+            pcp_nonce: Some(nonce),
+            upnp_ctrl: None,
+        });
     }
     None
 }
@@ -769,12 +1134,12 @@ async fn upnp_http_exchange(
 }
 
 /// Zero-dependency UPnP IGD SSDP `M-SEARCH` + HTTP SOAP `AddPortMapping` & `GetExternalIPAddress`.
-async fn try_upnp_igd_map(
+async fn try_upnp_igd_lease(
     local_v4: Ipv4Addr,
     local_port: u16,
     lease_secs: u32,
     budget: Duration,
-) -> Option<SocketAddr> {
+) -> Option<GatewayPortLease> {
     let deadline = tokio::time::Instant::now() + budget;
     let ssdp_dst: SocketAddr = "239.255.255.250:1900".parse().ok()?;
     let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(local_v4, 0)))
@@ -892,7 +1257,17 @@ async fn try_upnp_igd_map(
     let ext_resp = upnp_http_exchange(ctrl_ip, ctrl_port, &ext_req, deadline).await?;
     let ext_ip_str = extract_xml_tag(&ext_resp, "NewExternalIPAddress")?;
     let ext_ip: Ipv4Addr = ext_ip_str.parse().ok()?;
-    Some(SocketAddr::V4(SocketAddrV4::new(ext_ip, local_port)))
+    Some(GatewayPortLease {
+        protocol: GatewayProtocol::UpnpIgd,
+        local_v4,
+        local_port,
+        external_addr: SocketAddr::V4(SocketAddrV4::new(ext_ip, local_port)),
+        lease_secs: lease_secs.max(60),
+        mapped_at: Instant::now(),
+        gateway_sock: None,
+        pcp_nonce: None,
+        upnp_ctrl: Some((ctrl_ip, ctrl_port, ctrl_path, service_type.to_string())),
+    })
 }
 
 #[cfg(test)]
@@ -1078,6 +1453,72 @@ mod tests {
         .await
         .expect("PCP map");
         assert_eq!(pcp_mapped, "42.48.43.55:55111".parse::<SocketAddr>().unwrap());
+        pcp_srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gateway_lease_renewal_and_unmap_cleanup_lifecycle() {
+        assert_eq!(lease_renewal_interval(1800), Duration::from_secs(1350));
+        assert_eq!(lease_renewal_interval(30), Duration::from_secs(60));
+        assert_eq!(lease_renewal_interval(86400), Duration::from_secs(3600));
+
+        let del_req = build_upnp_delete_port_mapping_request(
+            Ipv4Addr::new(192, 168, 1, 1),
+            5000,
+            "/ctl/IPConn",
+            "urn:schemas-upnp-org:service:WANIPConnection:1",
+            45678,
+        );
+        assert!(del_req.contains("SOAPAction: \"urn:schemas-upnp-org:service:WANIPConnection:1#DeletePortMapping\""));
+        assert!(del_req.contains("<NewExternalPort>45678</NewExternalPort>"));
+        assert!(del_req.contains("<NewProtocol>UDP</NewProtocol>"));
+
+        // Mock PCP gateway: acquire -> renew (same nonce!) -> unmap (lifetime = 0)
+        let pcp_gw = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let pcp_addr = pcp_gw.local_addr().unwrap();
+        let pcp_srv = tokio::spawn(async move {
+            let mut buf = [0u8; 128];
+            let mut expected_nonce = [0u8; 12];
+            for step in 0..3 {
+                let (n, src) = pcp_gw.recv_from(&mut buf).await.unwrap();
+                assert_eq!(n, 60);
+                let life = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                if step == 0 {
+                    expected_nonce.copy_from_slice(&buf[24..36]);
+                    assert_eq!(life, 1800);
+                } else if step == 1 {
+                    assert_eq!(&buf[24..36], &expected_nonce);
+                    assert_eq!(life, 1800);
+                } else {
+                    assert_eq!(&buf[24..36], &expected_nonce);
+                    assert_eq!(life, 0); // explicit delete!
+                }
+                let mut resp = [0u8; 60];
+                resp[0] = 2;
+                resp[1] = 0x81;
+                resp[3] = 0;
+                resp[4..8].copy_from_slice(&life.to_be_bytes());
+                resp[24..36].copy_from_slice(&buf[24..36]);
+                resp[42..44].copy_from_slice(&55112u16.to_be_bytes());
+                resp[54] = 0xFF;
+                resp[55] = 0xFF;
+                resp[56..60].copy_from_slice(&[42, 48, 43, 55]);
+                let _ = pcp_gw.send_to(&resp, src).await;
+            }
+        });
+
+        let mut lease = try_pcp_lease_on_gateway(
+            pcp_addr,
+            Ipv4Addr::new(192, 168, 1, 20),
+            54322,
+            1800,
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("acquire PCP lease");
+        assert_eq!(lease.protocol, GatewayProtocol::Pcp);
+        assert!(renew_gateway_udp_lease(&mut lease, Duration::from_secs(1)).await);
+        assert!(unmap_gateway_udp_lease(&lease, Duration::from_secs(1)).await);
         pcp_srv.await.unwrap();
     }
 }

@@ -2,6 +2,7 @@
 
 mod diagnostics;
 mod presenter;
+mod presenter_helpers;
 mod privacy_shield;
 mod service_tray;
 mod updater;

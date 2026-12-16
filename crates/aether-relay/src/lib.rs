@@ -1,5 +1,6 @@
 pub mod qad;
 pub mod socket;
+pub mod tcp_tunnel;
 pub mod udp_relay;
 pub mod xdp_loader;
 pub mod ws;
@@ -81,6 +82,9 @@ pub struct RelayServerConfig {
     pub udp_control_token: Option<String>,
     /// Optional network interface name (`"eth0"`, `"auto"`, or `None` to disable) for Aya XDP acceleration.
     pub xdp_iface: Option<String>,
+    /// Optional TCP/TLS-443 passthrough tunnel bind address (`0.0.0.0:443` / `:3479`) for strict
+    /// UDP-blocking corporate firewalls; shares the live `UdpRelayTable` session registry.
+    pub tcp_tunnel_bind: Option<SocketAddr>,
 }
 
 impl Default for RelayServerConfig {
@@ -99,6 +103,7 @@ impl Default for RelayServerConfig {
             udp_session_mbps: udp_relay::DEFAULT_SESSION_RATE_MBPS,
             udp_control_token: None,
             xdp_iface: None,
+            tcp_tunnel_bind: None,
         }
     }
 }
@@ -309,6 +314,7 @@ pub struct RelayServer {
     accept_task: Option<tokio::task::JoinHandle<()>>,
     qad: Option<qad::QadServer>,
     udp_relay: Option<udp_relay::UdpRelayServer>,
+    tcp_tunnel: Option<tcp_tunnel::TcpTunnelServer>,
 }
 
 impl RelayServer {
@@ -379,6 +385,32 @@ impl RelayServer {
             _ => None,
         };
 
+        let udp_relay_table = udp_relay
+            .as_ref()
+            .map(|u| Arc::clone(u.table()))
+            .or_else(|| {
+                config.tcp_tunnel_bind.map(|_| {
+                    Arc::new(udp_relay::UdpRelayTable::new(
+                        config.udp_session_mbps,
+                        udp_relay::DEFAULT_SESSION_TTL,
+                    ))
+                })
+            });
+
+        let tcp_tunnel = match (config.tcp_tunnel_bind, udp_relay_table.as_ref()) {
+            (Some(bind_addr), Some(table)) => Some(
+                tcp_tunnel::TcpTunnelServer::spawn(
+                    bind_addr,
+                    Arc::clone(table),
+                    config.tcp_notsent_lowat,
+                    config.socket_buf_kb,
+                )
+                .await
+                .with_context(|| format!("failed to bind TCP-443 tunnel on {bind_addr}"))?,
+            ),
+            _ => None,
+        };
+
         let shared = ServerShared {
             config,
             registry: Arc::new(ClientRegistry::default()),
@@ -390,7 +422,7 @@ impl RelayServer {
             qad_cert_blake3: qad.as_ref().map(|q| q.cert_blake3_hex().to_string()),
             udp_relay_port: udp_relay.as_ref().map(|u| u.local_addr().port()),
             udp_relay_workers: udp_relay.as_ref().map_or(0, udp_relay::UdpRelayServer::worker_count),
-            udp_relay_table: udp_relay.as_ref().map(|u| Arc::clone(u.table())),
+            udp_relay_table,
             xdp,
         };
 
@@ -405,7 +437,14 @@ impl RelayServer {
             accept_task: Some(accept_task),
             qad,
             udp_relay,
+            tcp_tunnel,
         })
+    }
+
+    pub fn tcp_tunnel_addr(&self) -> Option<SocketAddr> {
+        self.tcp_tunnel
+            .as_ref()
+            .map(tcp_tunnel::TcpTunnelServer::local_addr)
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -447,6 +486,9 @@ impl RelayServer {
         self.shared.shutdown.store(true, Ordering::Release);
         self.shared.shutdown_notify.notify_waiters();
         self.shared.registry.shutdown_all();
+        if let Some(tun) = self.tcp_tunnel.take() {
+            tun.shutdown().await;
+        }
         if let Some(udp) = self.udp_relay.take() {
             udp.shutdown();
         }

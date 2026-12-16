@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    core::{Interface, PWSTR, VARIANT},
+    core::{Interface, GUID, PWSTR, VARIANT},
     Win32::{
         Foundation::{BOOL, HANDLE},
         Graphics::{
@@ -1241,7 +1241,7 @@ impl Drop for MfH264Decoder {
                     self.manager_dev_handle,
                     self.multithread.as_ref(),
                 );
-                self.staging_nv12 = None;
+                self.staging_ring = [None, None, None];
                 if let Some(ref ctx) = self.d3d_context {
                     ctx.Flush();
                 }

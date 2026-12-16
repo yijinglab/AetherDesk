@@ -627,6 +627,68 @@ impl UdpRelayTable {
         self.purge_expired_ids().len()
     }
 
+    /// Authenticates and rate-limits a TCP/TLS-443 tunnel packet against the live session table.
+    ///
+    /// Returns `Some((send_session_id, peer_recv_session_id))` when the 24-byte header passes
+    /// session lookup, TTL expiry, SipHash-2-4 MAC verification, 2048-packet anti-replay window,
+    /// and per-session token-bucket rate limiting.
+    #[inline]
+    pub fn authenticate_tunnel_packet(&self, packet: &[u8]) -> Option<(u64, u64)> {
+        if packet.len() < UDP_RELAY_HEADER_LEN {
+            self.stats.packets_dropped_auth.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let session_id = u64::from_be_bytes(packet[0..8].try_into().ok()?);
+        let seq = u64::from_be_bytes(packet[8..16].try_into().ok()?);
+        let wire_mac = u64::from_be_bytes(packet[16..24].try_into().ok()?);
+        let payload = &packet[UDP_RELAY_HEADER_LEN..];
+
+        let entry = match self.routes.get(&session_id) {
+            Some(e) => e,
+            None => {
+                self.stats.packets_dropped_auth.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        };
+        let half = entry.value();
+        let now_ms = self.now_ms();
+        if half.expires_at_ms.load(Ordering::Relaxed) <= now_ms {
+            self.stats.packets_dropped_auth.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+
+        let expected_mac = compute_packet_mac(&half.secret, session_id, seq, payload);
+        if wire_mac != expected_mac {
+            self.stats.packets_dropped_auth.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+
+        if !half.replay.check_and_record(seq) {
+            self.stats.packets_dropped_replay.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+
+        if !half.self_confirmed.load(Ordering::Relaxed) {
+            half.self_confirmed.store(true, Ordering::Release);
+        }
+        let ttl_ms = self.default_ttl.as_millis() as u64;
+        let cur_exp = half.expires_at_ms.load(Ordering::Relaxed);
+        if cur_exp.saturating_sub(now_ms) < ttl_ms / 2 {
+            half.expires_at_ms
+                .store(now_ms.saturating_add(ttl_ms), Ordering::Relaxed);
+        }
+
+        let pkt_bytes = packet.len() as u64;
+        if !half.bucket.allow(pkt_bytes, now_ms) {
+            self.stats
+                .packets_dropped_ratelimit
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+
+        Some((session_id, half.peer_session_id))
+    }
+
     /// Zero-allocation hot-path packet validator and route resolver.
     ///
     /// Returns `Some(dst_addr)` if the packet passed:

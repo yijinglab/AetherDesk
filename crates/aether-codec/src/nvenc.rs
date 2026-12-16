@@ -1142,18 +1142,14 @@ impl NvencEncoder {
         if !force_keyframe && self.pending_intra_refresh_frames > 0 {
             let cnt = self.pending_intra_refresh_frames;
             self.pending_intra_refresh_frames = 0;
-            unsafe {
-                match self.codec {
-                    VideoCodec::H264 => {
-                        pic.codec_pic_params.h264_pic_params.force_intra_refresh_with_frame_cnt =
-                            cnt;
-                    }
-                    VideoCodec::Hevc => {
-                        pic.codec_pic_params.hevc_pic_params.force_intra_refresh_with_frame_cnt =
-                            cnt;
-                    }
-                    VideoCodec::Av1 => {}
+            match self.codec {
+                VideoCodec::H264 => {
+                    pic.codec_pic_params.h264_pic_params.force_intra_refresh_with_frame_cnt = cnt;
                 }
+                VideoCodec::Hevc => {
+                    pic.codec_pic_params.hevc_pic_params.force_intra_refresh_with_frame_cnt = cnt;
+                }
+                VideoCodec::Av1 => {}
             }
         } else if force_keyframe {
             self.pending_intra_refresh_frames = 0;

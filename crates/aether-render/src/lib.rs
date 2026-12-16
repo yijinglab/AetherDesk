@@ -1,5 +1,6 @@
 pub mod gpu_zero_copy;
 pub mod overlay;
+pub mod overlay_types;
 pub mod terminal_extras;
 pub mod terminal_fonts;
 pub mod terminal_win;

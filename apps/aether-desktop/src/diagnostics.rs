@@ -399,6 +399,10 @@ pub fn export_diagnostic_bundle(extra_context: Option<&str>) -> Result<PathBuf, 
             d.refresh_hz
         ));
     }
+    summary.push_str(&format!(
+        "Gateway Port Mapping: {}\n",
+        aether_net::nat_traversal::active_gateway_mapping_summary()
+    ));
     summary.push_str("\n=== Live Telemetry Snapshot ===\n");
     summary.push_str(&format!(
         "Host Encoder: {} ({:.1} ms, {} FPS, path={})\n",
