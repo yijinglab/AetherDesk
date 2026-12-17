@@ -1598,6 +1598,29 @@ impl TerminalCanvasRenderer {
         self.apply_font_prefs(next);
     }
 
+    /// Shrinks the full-window CPU RGBA pixel buffer and GPU canvas texture back to 1x1 when the
+    /// terminal is hidden or minimized while keeping the lightweight VT100 terminal state intact.
+    pub fn release_canvas_buffers(&mut self, device: &wgpu::Device) {
+        if self.tex_w > 1 || self.tex_h > 1 {
+            let (tex, bg) = Self::create_texture(
+                device,
+                &self.bind_group_layout,
+                &self.sampler,
+                1,
+                1,
+            );
+            self.tex = tex;
+            self.bind_group = bg;
+            self.tex_w = 1;
+            self.tex_h = 1;
+        }
+        if self.pixels.len() > 4 || self.pixels.capacity() > 4096 {
+            self.pixels = vec![0u8; 4];
+            self.pixels.shrink_to_fit();
+        }
+        self.last_rendered_terminal_id = None;
+    }
+
     fn create_texture(
         device: &wgpu::Device,
         bgl: &wgpu::BindGroupLayout,

@@ -398,7 +398,7 @@ impl MfH264Decoder {
                 d3d_context,
                 multithread,
                 dxgi_manager,
-                staging_ring: Vec::with_capacity(6),
+                staging_ring: Vec::with_capacity(3),
                 is_hw_dxva,
                 name,
                 provides_samples: false,
@@ -813,9 +813,9 @@ impl MfH264Decoder {
             *sw == desc.Width && *sh == desc.Height && std::sync::Arc::strong_count(t) == 1
         });
         if chosen_idx.is_none() {
-            if self.staging_ring.len() >= 6 {
+            if self.staging_ring.len() >= 3 {
                 tracing::debug!(
-                    "DXVA NV12 staging ring saturated (6 in-flight frames); falling back to Lock2D"
+                    "DXVA NV12 staging ring saturated (3 in-flight frames); falling back to Lock2D"
                 );
                 return None;
             }

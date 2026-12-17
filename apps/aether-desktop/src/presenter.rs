@@ -812,6 +812,10 @@ pub async fn serve_authenticated_peer(
     let local_ips_ctrl = local_iface_ips.clone();
     let audio_stream_muted = Arc::new(AtomicBool::new(false));
     let audio_muted_ctrl = audio_stream_muted.clone();
+    let video_stream_paused = Arc::new(AtomicBool::new(false));
+    let video_paused_ctrl = video_stream_paused.clone();
+    let video_paused_cap = video_stream_paused.clone();
+    let video_paused_enc = video_stream_paused;
     let mut ctrl_rx = session.ctrl_rx;
     let unexpected_transport_drop = Arc::new(AtomicBool::new(false));
     let unexpected_drop_ctrl = unexpected_transport_drop.clone();
@@ -1540,6 +1544,18 @@ pub async fn serve_authenticated_peer(
                 ControlMessage::SetViewOnlyMode { enabled } => {
                     view_only_ctrl.store(enabled, Ordering::Release);
                     tracing::info!("viewer updated view-only mode: enabled={enabled}");
+                }
+                ControlMessage::SetVideoPaused { paused } => {
+                    let prev = video_paused_ctrl.swap(paused, Ordering::AcqRel);
+                    if prev != paused {
+                        tracing::info!("viewer updated video stream pause: paused={paused}");
+                        if !paused {
+                            let mut g = cfg_ctrl.lock();
+                            g.force_keyframe = true;
+                            g.last_ack_at = Instant::now();
+                        }
+                        wake_ctrl.notify();
+                    }
                 }
                 ControlMessage::Disconnect { .. } => break,
                 _ => {}
@@ -2848,6 +2864,13 @@ pub async fn serve_authenticated_peer(
                 }
             }
 
+            // Pause desktop capture while the Viewer is minimized, on an inactive background tab,
+            // or covered by a full-window embedded terminal so Host GPU & bandwidth drop to 0%.
+            if video_paused_cap.load(Ordering::Acquire) {
+                wake_cap.wait_timeout(Duration::from_millis(80));
+                continue;
+            }
+
             // Coalesce intermediate 120Hz/240Hz DWM window-drag frames in DXGI hardware while the
             // encoder is still consuming the previous frame (<8 ms old): prevents `CopyResource` +
             // overflow `CreateTexture2D` calls from contending with `VideoProcessorBlt` / `oneVPL`
@@ -3758,6 +3781,7 @@ pub async fn serve_authenticated_peer(
             let mut last_hw_fps_step_at = Instant::now();
             let mut held_async_encoded: Option<aether_codec::EncodedVideoFrame> = None;
             let mut last_encoded_epoch: u32 = 1;
+            let mut was_video_paused = false;
             #[cfg(target_os = "windows")]
             let mut checked_yuv444_dev_gen: u64 = 0;
             #[cfg(target_os = "windows")]
@@ -3848,6 +3872,32 @@ pub async fn serve_authenticated_peer(
             };
 
             while !stop_enc.load(Ordering::Relaxed) && conn_enc.close_reason().is_none() {
+                if video_paused_enc.load(Ordering::Acquire) {
+                    was_video_paused = true;
+                    held_async_encoded = None;
+                    pending_capture_ts.clear();
+                    maybe_send_telemetry(
+                        &mut last_telemetry_at,
+                        &mut encoded_count,
+                        encode_latency_ewma_us,
+                        pacer_drop_count.load(Ordering::Relaxed),
+                        backlog_events,
+                        host_pipeline_ewma_us,
+                        &reported_backend,
+                    );
+                    std::thread::sleep(Duration::from_millis(40));
+                    next_due = Instant::now();
+                    last_frame_sent = Instant::now();
+                    continue;
+                }
+                if was_video_paused {
+                    was_video_paused = false;
+                    let mut g = shared_cfg.lock();
+                    g.force_keyframe = true;
+                    g.last_ack_at = Instant::now();
+                    next_due = Instant::now();
+                    last_frame_sent = Instant::now();
+                }
                 if pacer_dropped.swap(false, Ordering::Acquire) {
                     held_async_encoded = None;
                     pending_capture_ts.clear();

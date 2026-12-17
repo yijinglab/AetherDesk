@@ -1470,7 +1470,9 @@ impl AmfDecoder {
             AMFVariantStruct::from_bool(false),
         );
         let _ = try_set_prop(decoder, "QueryTimeout", AMFVariantStruct::from_i64(2));
-        let _ = try_set_prop(decoder, "SurfacePoolSize", AMFVariantStruct::from_i64(32));
+        // Low-latency 0-B-frame remote desktop (`ReorderMode = 2`) needs <= 8 DPB + output frames;
+        // 10 surfaces gives safe headroom while saving ~69% VRAM/WDDM commit vs the old 32-surface pool.
+        let _ = try_set_prop(decoder, "SurfacePoolSize", AMFVariantStruct::from_i64(10));
         Ok(decoder)
     }
 

@@ -236,8 +236,8 @@ mod win_text {
             if self.dib != 0 && self.dib_w >= need_w && self.dib_h >= need_h {
                 return true;
             }
-            let alloc_w = need_w.max(self.dib_w).max(1024).next_power_of_two().min(8192);
-            let alloc_h = need_h.max(self.dib_h).max(128).next_power_of_two().min(512);
+            let alloc_w = need_w.max(self.dib_w).max(512).next_power_of_two().min(2048);
+            let alloc_h = need_h.max(self.dib_h).max(64).next_power_of_two().min(128);
             let bmi = BitmapInfoHeader {
                 bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
                 bi_width: alloc_w as i32,
@@ -279,13 +279,18 @@ mod win_text {
         ) -> &GlyphRun {
             let key = (text.to_string(), px_height.max(10), weight, mono);
             if !self.cache.contains_key(&key) {
-                if self.cache.len() >= 512 {
+                if self.cache.len() >= 192 {
                     self.cache.clear();
                 }
                 let run = self.rasterize_uncached(text, key.1, weight, mono);
                 self.cache.insert(key.clone(), run);
             }
             self.cache.get(&key).expect("cached glyph run")
+        }
+
+        pub fn clear_cache(&mut self) {
+            self.cache.clear();
+            self.cache.shrink_to_fit();
         }
 
         #[inline(never)]
@@ -584,6 +589,8 @@ mod fallback_text {
             }
             rasterize_ascii_fallback(text, px_height)
         }
+
+        pub fn clear_cache(&mut self) {}
     }
 
     fn rasterize_truetype(
@@ -865,6 +872,34 @@ use win_text::TextEngine;
 #[cfg(not(target_os = "windows"))]
 use fallback_text::TextEngine;
 
+/// Returns `true` when any UI element may render below the docked top bar (popovers, file
+/// transfer drawer, disconnect confirmation modal, reconnect banner, action toast, or the
+/// draggable fullscreen capsule). When `false`, the overlay only allocates & uploads a thin top
+/// strip (~0.6 MB at 4K instead of 33.2 MB CPU + 33.2 MB GPU + 2.1 MB backdrop).
+pub fn overlay_needs_full_canvas(state: &OverlayState) -> bool {
+    state.is_fullscreen
+        || state.open_popover.is_some()
+        || state.show_files
+        || state.confirm_disconnect_open
+        || state.reconnect_banner.is_some()
+        || state
+            .status_details
+            .active_note
+            .as_deref()
+            .is_some_and(|n| !n.is_empty())
+}
+
+/// Computes the overlay texture height in physical pixels: full surface height when modals/popovers
+/// are active, or a compact top-bar strip (with a 4px shadow margin) in steady docked viewing.
+pub fn overlay_target_height_px(surf_h: u32, ui_scale: f32, full_canvas: bool) -> u32 {
+    let h = surf_h.max(1);
+    if full_canvas {
+        h
+    } else {
+        (top_bar_height_px(ui_scale) + sc(4, ui_scale)).min(h).max(1)
+    }
+}
+
 pub struct OverlayRenderer {
     surface_format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
@@ -1120,14 +1155,27 @@ impl OverlayRenderer {
         let h = surf_h.max(1);
         let clamped_s = ui_scale.clamp(1.0, 2.25);
         let scale_q = (clamped_s * 100.0).round() as u32;
-        if self.tex_w != w || self.tex_h != h {
-            let bw = (w / 4).max(1);
-            let bh = (h / 4).max(1);
+        let full_canvas = overlay_needs_full_canvas(state);
+        let target_h = overlay_target_height_px(h, clamped_s, full_canvas);
+        let (target_bw, target_bh) = if full_canvas {
+            ((w / 4).max(1), (h / 4).max(1))
+        } else {
+            (4, 4)
+        };
+        if self.tex_w != w
+            || self.tex_h != target_h
+            || self.backdrop_w != target_bw
+            || self.backdrop_h != target_bh
+        {
             self.tex_w = w;
-            self.tex_h = h;
-            self.backdrop_w = bw;
-            self.backdrop_h = bh;
-            self.pixels.resize((w * h * 4) as usize, 0);
+            self.tex_h = target_h;
+            self.backdrop_w = target_bw;
+            self.backdrop_h = target_bh;
+            let need_bytes = (w * target_h * 4) as usize;
+            self.pixels.resize(need_bytes, 0);
+            if self.pixels.capacity() > need_bytes.saturating_mul(2).max(262_144) {
+                self.pixels.shrink_to_fit();
+            }
             let (t, bdt, bdv, bg) = Self::alloc_textures(
                 device,
                 self.surface_format,
@@ -1136,9 +1184,9 @@ impl OverlayRenderer {
                 &self.backdrop_sampler,
                 &self.glass_uniform_buf,
                 w,
-                h,
-                bw,
-                bh,
+                target_h,
+                target_bw,
+                target_bh,
             );
             self.texture = t;
             self.backdrop_texture = bdt;
@@ -1146,16 +1194,17 @@ impl OverlayRenderer {
             self.bind_group = bg;
             state.dirty = true;
         }
-        if state.dirty || state.tex_w != w || state.tex_h != h || state.ui_scale_q != scale_q {
+        if state.dirty || state.tex_w != w || state.tex_h != target_h || state.ui_scale_q != scale_q
+        {
             state.tex_w = w;
-            state.tex_h = h;
+            state.tex_h = target_h;
             state.ui_scale_q = scale_q;
             state.dirty = false;
             rasterize_scene(
                 &mut self.pixels,
                 &mut self.text_engine,
                 w,
-                h,
+                target_h,
                 clamped_s,
                 state,
             );
@@ -1170,11 +1219,11 @@ impl OverlayRenderer {
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(w * 4),
-                    rows_per_image: Some(h),
+                    rows_per_image: Some(target_h),
                 },
                 wgpu::Extent3d {
                     width: w,
-                    height: h,
+                    height: target_h,
                     depth_or_array_layers: 1,
                 },
             );
@@ -1205,8 +1254,43 @@ impl OverlayRenderer {
         }
     }
 
-    pub fn draw<'a>(&'a self, rpass: &mut wgpu::RenderPass<'a>) {
+    /// Shrinks CPU pixel canvas, GPU overlay/backdrop textures, and cached glyph runs while the
+    /// viewport window is minimized so memory returns to the OS immediately.
+    pub fn shrink_for_minimize(&mut self, device: &wgpu::Device) {
+        self.text_engine.clear_cache();
+        if self.tex_w <= 16 && self.tex_h <= 16 && self.backdrop_w <= 4 && self.backdrop_h <= 4 {
+            return;
+        }
+        self.tex_w = 16;
+        self.tex_h = 16;
+        self.backdrop_w = 4;
+        self.backdrop_h = 4;
+        self.pixels = vec![0u8; 16 * 16 * 4];
+        self.pixels.shrink_to_fit();
+        let (t, bdt, bdv, bg) = Self::alloc_textures(
+            device,
+            self.surface_format,
+            &self.bind_group_layout,
+            &self.sampler,
+            &self.backdrop_sampler,
+            &self.glass_uniform_buf,
+            16,
+            16,
+            4,
+            4,
+        );
+        self.texture = t;
+        self.backdrop_texture = bdt;
+        self.backdrop_view = bdv;
+        self.bind_group = bg;
+    }
+
+    pub fn draw<'a>(&'a self, rpass: &mut wgpu::RenderPass<'a>, surf_w: u32, surf_h: u32) {
         let _ = &self.backdrop_texture;
+        let draw_w = self.tex_w.min(surf_w).max(1);
+        let draw_h = self.tex_h.min(surf_h).max(1);
+        rpass.set_viewport(0.0, 0.0, draw_w as f32, draw_h as f32, 0.0, 1.0);
+        rpass.set_scissor_rect(0, 0, draw_w, draw_h);
         rpass.set_pipeline(&self.pipeline);
         rpass.set_bind_group(0, &self.bind_group, &[]);
         rpass.draw(0..3, 0..1);
@@ -8233,5 +8317,43 @@ mod tests {
         assert!(find_target_center(&st, |a| matches!(a, OverlayClick::TogglePrivacyScreen)).is_some());
         assert!(find_target_center(&st, |a| matches!(a, OverlayClick::ToggleBlockLocalInput)).is_some());
         assert!(find_target_center(&st, |a| matches!(a, OverlayClick::ExportDiagnostics)).is_some());
+    }
+
+    #[test]
+    fn overlay_strip_mode_minimizes_canvas_height_when_idle_and_expands_on_modals() {
+        let mut st = OverlayState::default();
+        assert!(!overlay_needs_full_canvas(&st));
+        let strip_h = overlay_target_height_px(2160, 1.0, false);
+        assert_eq!(strip_h, 44);
+        // Strip mode saves >97% of a 4K full-window overlay buffer.
+        assert!(strip_h * 40 < 2160);
+
+        // Any popup/drawer/modal/toast/banner/fullscreen switches seamlessly to full canvas.
+        st.open_popover = Some(OverlayPopover::Control);
+        assert!(overlay_needs_full_canvas(&st));
+        assert_eq!(overlay_target_height_px(2160, 1.0, true), 2160);
+        st.open_popover = None;
+
+        st.show_files = true;
+        assert!(overlay_needs_full_canvas(&st));
+        st.show_files = false;
+
+        st.is_fullscreen = true;
+        assert!(overlay_needs_full_canvas(&st));
+        st.is_fullscreen = false;
+
+        st.status_details.active_note = Some("已连接".into());
+        assert!(overlay_needs_full_canvas(&st));
+        st.status_details.active_note = None;
+
+        st.reconnect_banner = Some("重连中...".into());
+        assert!(overlay_needs_full_canvas(&st));
+        st.reconnect_banner = None;
+
+        st.confirm_disconnect_open = true;
+        assert!(overlay_needs_full_canvas(&st));
+        st.confirm_disconnect_open = false;
+
+        assert!(!overlay_needs_full_canvas(&st));
     }
 }

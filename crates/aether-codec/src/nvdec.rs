@@ -124,9 +124,14 @@ unsafe extern "system" fn on_video_sequence(
         state.decoder = std::ptr::null_mut();
     }
 
-    let num_surfaces = req_surfaces.max(10).min(20);
-    let max_w = coded_w.max(4096);
-    let max_h = coded_h.max(4096);
+    let num_surfaces = req_surfaces.max(8).min(14);
+    let (max_w, max_h) = if coded_w <= 1920 && coded_h <= 1088 {
+        (1920, 1088)
+    } else if coded_w <= 2560 && coded_h <= 1440 {
+        (2560, 1440)
+    } else {
+        (coded_w.max(3840), coded_h.max(2160))
+    };
     let out_fmt = if chroma_fmt == CUDA_VIDEO_CHROMA_444 {
         CUDA_VIDEO_SURFACE_YUV444
     } else {

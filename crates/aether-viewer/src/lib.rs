@@ -18,7 +18,7 @@ use aether_proto::{
     CAP_AUDIO_STREAM, CAP_AV1_CODEC, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC,
     CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_DRAG_DROP_FILES,
     CAP_FILE_RESUME, CAP_FILE_TRANSFER, CAP_INTRA_REFRESH, CAP_P2P_UDP_PUNCH, CAP_PRIVACY_SCREEN,
-    CAP_REMOTE_TERMINAL, CAP_VIEW_ONLY_CONTROL,
+    CAP_REMOTE_TERMINAL, CAP_VIDEO_PAUSE, CAP_VIEW_ONLY_CONTROL,
     CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FLAG_SYNTHETIC,
 };
 use aether_render::{
@@ -635,7 +635,8 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         | CAP_VIEW_ONLY_CONTROL
         | CAP_FILE_RESUME
         | CAP_INTRA_REFRESH
-        | CAP_AV1_CODEC;
+        | CAP_AV1_CODEC
+        | CAP_VIDEO_PAUSE;
     if local_hw_yuv444 {
         requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
     }
@@ -1687,6 +1688,9 @@ impl MultiSessionHub {
         };
         for (q, tx) in targets {
             q.set_minimized(is_min);
+            if is_min {
+                q.clear_cached_buffers();
+            }
             let _ = tx.send(ViewportAction::WindowMinimized(is_min));
         }
     }
@@ -1797,7 +1801,8 @@ impl PreparedSessionDial {
             | CAP_VIEW_ONLY_CONTROL
             | CAP_FILE_RESUME
             | CAP_INTRA_REFRESH
-            | CAP_AV1_CODEC;
+            | CAP_AV1_CODEC
+            | CAP_VIDEO_PAUSE;
         if local_hw_yuv444 {
             requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
         }
@@ -2182,7 +2187,7 @@ pub fn run_multi_viewer_host(
     let (event_loop, proxy) = build_viewport_loop()?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(2)
         .enable_all()
         .build()?;
 
@@ -2528,6 +2533,15 @@ impl BoundedDecodeQueue {
             g.items.pop_front();
         }
         had_overflow || g.items.len() < before
+    }
+
+    /// Drops all queued compressed video packets when pausing decoding (minimized, background tab,
+    /// or covered by terminal) and wakes the decode worker so it can enter paused sleep immediately.
+    fn clear_for_pause(&self) {
+        let mut g = self.0 .0.lock();
+        g.items.clear();
+        g.overflowed = false;
+        self.0 .1.notify_one();
     }
 
     fn take_overflow(&self) -> bool {
@@ -3693,6 +3707,21 @@ async fn handle_viewport_action(
     true
 }
 
+/// After staying paused (minimized, inactive background tab, or covered by embedded terminal)
+/// for this long, the decode worker releases its hardware/software decoder context & DPB surface
+/// pool to return ~100-250 MB of RAM/VRAM to the OS, reopening seamlessly on the next IDR frame.
+const IDLE_DECODER_RELEASE_AFTER: Duration = Duration::from_secs(30);
+
+/// Pure predicate deciding whether a session's remote desktop video stream & decoder should pause.
+#[inline]
+fn should_pause_video_stream(
+    window_minimized: bool,
+    session_active: bool,
+    terminal_overlay_active: bool,
+) -> bool {
+    window_minimized || !session_active || terminal_overlay_active
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_viewport_controls(
     size_rx: &mut UnboundedReceiver<(u32, u32)>,
@@ -3717,6 +3746,7 @@ async fn drive_viewport_controls(
     hud_notify: Arc<Notify>,
     clipboard_ctrl: Option<ClipboardBridge>,
     decode_queue: BoundedDecodeQueue,
+    video_paused: Arc<AtomicBool>,
     need_pli_keyframe: Arc<AtomicBool>,
     ack_notify: Arc<Notify>,
     user_disconnected: Arc<AtomicBool>,
@@ -3726,6 +3756,35 @@ async fn drive_viewport_controls(
 ) {
     let mut last_window: Option<(u32, u32)> = None;
     let mut pending_resize: Option<tokio::time::Instant> = None;
+    let mut window_minimized = false;
+    let mut terminal_overlay_active = false;
+    let mut video_paused_sent = video_paused.load(Ordering::Acquire);
+    if video_paused_sent && (granted_caps & CAP_VIDEO_PAUSE) != 0 {
+        let _ = out.send(ControlMessage::SetVideoPaused { paused: true });
+    }
+
+    let mut sync_video_pause = |win_min: bool, active: bool, term_active: bool| -> bool {
+        let want_paused = should_pause_video_stream(win_min, active, term_active);
+        if want_paused == video_paused_sent {
+            return want_paused;
+        }
+        video_paused_sent = want_paused;
+        video_paused.store(want_paused, Ordering::Release);
+        if want_paused {
+            decode_queue.clear_for_pause();
+            if (granted_caps & CAP_VIDEO_PAUSE) != 0 {
+                let _ = out.send(ControlMessage::SetVideoPaused { paused: true });
+            }
+        } else {
+            let _ = decode_queue.flush_for_restore();
+            if (granted_caps & CAP_VIDEO_PAUSE) != 0 {
+                let _ = out.send(ControlMessage::SetVideoPaused { paused: false });
+            }
+            need_pli_keyframe.store(true, Ordering::Relaxed);
+            ack_notify.notify_one();
+        }
+        want_paused
+    };
 
     let emit_toolbar = || {
         emit_full_toolbar_state(
@@ -3863,13 +3922,17 @@ async fn drive_viewport_controls(
                             cb.recheck_now();
                         }
                     }
+                    let is_now_paused =
+                        sync_video_pause(window_minimized, active, terminal_overlay_active);
                     if active {
                         emit_toolbar();
                         if (granted_caps & CAP_CURSOR_SHAPE_RESYNC) != 0 {
                             let _ = out.send(ControlMessage::RequestCursorShape);
                         }
-                        need_pli_keyframe.store(true, Ordering::Relaxed);
-                        ack_notify.notify_one();
+                        if !is_now_paused {
+                            need_pli_keyframe.store(true, Ordering::Relaxed);
+                            ack_notify.notify_one();
+                        }
                     }
                     continue;
                 }
@@ -3901,10 +3964,25 @@ async fn drive_viewport_controls(
                     continue;
                 }
                 if let ViewportAction::WindowMinimized(is_min) = action {
-                    if !is_min && decode_queue.flush_for_restore() {
+                    window_minimized = is_min;
+                    let is_now_paused = sync_video_pause(
+                        window_minimized,
+                        session_active.load(Ordering::Acquire),
+                        terminal_overlay_active,
+                    );
+                    if !is_min && !is_now_paused && decode_queue.flush_for_restore() {
                         need_pli_keyframe.store(true, Ordering::Relaxed);
                         ack_notify.notify_one();
                     }
+                    continue;
+                }
+                if let ViewportAction::TerminalOverlayActive(active) = action {
+                    terminal_overlay_active = active;
+                    let _ = sync_video_pause(
+                        window_minimized,
+                        session_active.load(Ordering::Acquire),
+                        terminal_overlay_active,
+                    );
                     continue;
                 }
                 if matches!(action, ViewportAction::RequestCursorShapeRefresh) {
@@ -4320,6 +4398,10 @@ async fn run_viewer_streams(
 
     let decode_queue = BoundedDecodeQueue::new();
     let _decode_guard = DecodeQueueGuard(decode_queue.clone());
+    let video_paused = Arc::new(AtomicBool::new(!setup.session_active.load(Ordering::Acquire)));
+    let decode_paused_worker = video_paused.clone();
+    let decode_paused_reasm = video_paused.clone();
+    let video_paused_drv = video_paused.clone();
     let fps_counter = Arc::new(AtomicU32::new(0));
     let highest_acked_seq = Arc::new(AtomicU32::new(0));
     let loss_permille_shared = Arc::new(AtomicU32::new(0));
@@ -4391,6 +4473,8 @@ async fn run_viewer_streams(
         let mut decode_samples = 0u32;
         let mut pending: BTreeMap<u32, (Bytes, Instant)> = BTreeMap::new();
         let mut last_stall_check = Instant::now();
+        let mut paused_since: Option<Instant> = None;
+        let mut idle_decoders_released = false;
 
         let ack_one = ack_seq_decode.clone();
         let fps_one = fps_for_decode.clone();
@@ -4559,10 +4643,39 @@ async fn run_viewer_streams(
         };
 
         loop {
-            let (maybe_item, closed_empty) =
-                decode_queue_worker.pop_wait(Duration::from_millis(10));
+            let is_paused = decode_paused_worker.load(Ordering::Acquire);
+            let wait_dur = if is_paused {
+                Duration::from_millis(80)
+            } else {
+                Duration::from_millis(10)
+            };
+            let (maybe_item, closed_empty) = decode_queue_worker.pop_wait(wait_dur);
             if closed_empty {
                 break;
+            }
+            if decode_paused_worker.load(Ordering::Acquire) {
+                let since = *paused_since.get_or_insert_with(Instant::now);
+                awaiting_recovery_keyframe = true;
+                pending.clear();
+                if let Some((seq, _)) = maybe_item {
+                    ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
+                }
+                if !idle_decoders_released && since.elapsed() >= IDLE_DECODER_RELEASE_AFTER {
+                    decoder.release_idle_decoders();
+                    latest_decode.clear_cached_buffers();
+                    aether_render::trim_process_working_set();
+                    idle_decoders_released = true;
+                    tracing::info!(
+                        "viewer session paused >= {}s; released idle video decoder & trimmed working set",
+                        IDLE_DECODER_RELEASE_AFTER.as_secs()
+                    );
+                }
+                continue;
+            }
+            if paused_since.take().is_some() {
+                idle_decoders_released = false;
+                awaiting_recovery_keyframe = true;
+                pending.clear();
             }
             if decode_queue_worker.take_overflow() {
                 awaiting_recovery_keyframe = true;
@@ -4768,7 +4881,7 @@ async fn run_viewer_streams(
     let qdelay_dgram = queue_delay_shared.clone();
     let proxy_dgram_close = proxy.clone();
     let audio_dgram = audio_handle.clone();
-    let (shard_tx, shard_rx) = std::sync::mpsc::sync_channel::<(Bytes, u32)>(4096);
+    let (shard_tx, shard_rx) = std::sync::mpsc::sync_channel::<(Bytes, u32)>(1024);
     let reasm_stop = Arc::new(AtomicBool::new(false));
     let reasm_stop_worker = reasm_stop.clone();
     let epoch_reasm = epoch;
@@ -4782,11 +4895,12 @@ async fn run_viewer_streams(
         .name("aether-fec-reasm".into())
         .spawn(move || {
             let mut viewer_dump = aether_codec::dump::BitstreamDump::from_env("viewer");
-            let mut reassembler = FrameReassembler::new(24);
+            let mut reassembler = FrameReassembler::new(12);
             let mut last_decay = Instant::now();
             let mut gap_flush_deadline: Option<Instant> = None;
             let mut last_clock_frame_seq: u32 = 0;
             let mut shards_seen_since_decay = false;
+            let mut was_paused_reasm = false;
 
             let compute_nack_grace = || -> (bool, Duration) {
                 let path_stats = aether_net::active_path_stats(&conn_nack);
@@ -4822,6 +4936,22 @@ async fn run_viewer_streams(
             loop {
                 if reasm_stop_worker.load(Ordering::Relaxed) {
                     break;
+                }
+                if decode_paused_reasm.load(Ordering::Acquire) {
+                    if !was_paused_reasm {
+                        was_paused_reasm = true;
+                        reassembler.clear_for_resume();
+                        gap_flush_deadline = None;
+                    }
+                    match shard_rx.recv_timeout(Duration::from_millis(80)) {
+                        Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                if was_paused_reasm {
+                    was_paused_reasm = false;
+                    reassembler.clear_for_resume();
+                    gap_flush_deadline = None;
                 }
                 let wait = match gap_flush_deadline {
                     Some(dl) => dl
@@ -4958,7 +5088,7 @@ async fn run_viewer_streams(
         .expect("spawn aether-fec-reasm thread");
 
     let (udp_fp_tx, mut udp_fp_rx) =
-        tokio::sync::mpsc::channel::<aether_net::IncomingDatagram>(4096);
+        tokio::sync::mpsc::channel::<aether_net::IncomingDatagram>(1024);
     let dgram_task = tokio::spawn(async move {
         let mut last_cursor_seq = 0u32;
         loop {
@@ -5677,6 +5807,7 @@ async fn run_viewer_streams(
         notify_ctrl,
         clipboard.clone(),
         decode_queue.clone(),
+        video_paused_drv,
         need_pli_keyframe.clone(),
         ack_notify.clone(),
         local_user_disconnected.clone(),
@@ -6674,5 +6805,20 @@ mod tests {
             ),
             ReconnectReason::HostUpdating
         );
+    }
+
+    #[test]
+    fn test_should_pause_video_stream_matrix() {
+        // Active visible desktop -> streaming enabled.
+        assert!(!should_pause_video_stream(false, true, false));
+        // Window minimized -> paused regardless of active tab or terminal.
+        assert!(should_pause_video_stream(true, true, false));
+        assert!(should_pause_video_stream(true, false, false));
+        assert!(should_pause_video_stream(true, true, true));
+        // Inactive background session tab -> paused even while window is visible.
+        assert!(should_pause_video_stream(false, false, false));
+        assert!(should_pause_video_stream(false, false, true));
+        // Active session covered by full-window embedded terminal -> desktop video paused.
+        assert!(should_pause_video_stream(false, true, true));
     }
 }

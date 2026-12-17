@@ -501,6 +501,14 @@ impl FrameReassembler {
         out
     }
 
+    /// Drops all partially assembled frame slots when pausing or resuming a video stream so
+    /// stale pre-pause shards never trigger NACK bursts or hold memory while paused.
+    pub fn clear_for_resume(&mut self) {
+        self.slots.clear();
+        self.expected_shards_window = 0;
+        self.missing_shards_window = 0;
+    }
+
     fn reconstruct_frame(seq: u32, slot: &AssemblySlot) -> Result<ReassembledFrame, MediaError> {
         let all_orig_present = slot.originals.iter().all(Option::is_some);
         let mut out = BytesMut::with_capacity(slot.data_shards * slot.shard_size);

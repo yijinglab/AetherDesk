@@ -3879,6 +3879,17 @@ pub struct ScreenDecoder {
     canvas_v: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum ActiveDecoderSlot {
+    None,
+    H264Hw,
+    H264Sw,
+    HevcHw,
+    Av1Hw,
+    Tile444,
+}
+
 impl Default for ScreenDecoder {
     fn default() -> Self {
         Self::new()
@@ -3990,6 +4001,65 @@ impl ScreenDecoder {
         self.awaiting_keyframe
     }
 
+    /// Drops every decoder context other than `keep` so mid-session codec transitions (such as
+    /// initial H.264 -> negotiated HEVC or AV1) immediately free the previous hardware device,
+    /// AMF/NVDEC/DXVA/VideoToolbox/GStreamer context, and DPB surface pool instead of keeping
+    /// multiple GPU decoders resident simultaneously.
+    fn drop_inactive_decoders(&mut self, keep: ActiveDecoderSlot) {
+        if keep != ActiveDecoderSlot::H264Sw {
+            self.h264 = None;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if keep != ActiveDecoderSlot::H264Hw {
+                self.hw = None;
+            }
+            if keep != ActiveDecoderSlot::HevcHw {
+                self.hw_hevc = None;
+            }
+            if keep != ActiveDecoderSlot::Av1Hw {
+                self.hw_av1 = None;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if keep != ActiveDecoderSlot::H264Hw {
+                self.vt_h264 = None;
+            }
+            if keep != ActiveDecoderSlot::HevcHw {
+                self.vt_hevc = None;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if keep != ActiveDecoderSlot::H264Hw {
+                self.gst_h264 = None;
+            }
+            if keep != ActiveDecoderSlot::HevcHw {
+                self.gst_hevc = None;
+            }
+            if keep != ActiveDecoderSlot::Av1Hw {
+                self.gst_av1 = None;
+            }
+        }
+        if keep != ActiveDecoderSlot::Tile444 && !self.canvas_y.is_empty() {
+            self.tile_w = 0;
+            self.tile_h = 0;
+            self.canvas_y = Vec::new();
+            self.canvas_u = Vec::new();
+            self.canvas_v = Vec::new();
+        }
+    }
+
+    /// Releases all active hardware/software decoder contexts & tile canvases while the session
+    /// is paused (e.g., minimized or background tab idle timeout). Does NOT mark any hardware
+    /// decoder as failed so the next IDR keyframe reopens hardware decoding seamlessly.
+    pub fn release_idle_decoders(&mut self) {
+        self.drop_inactive_decoders(ActiveDecoderSlot::None);
+        self.awaiting_keyframe = true;
+        self.active_stream = None;
+    }
+
     pub fn decode_packet(&mut self, packet: &[u8]) -> Result<Option<DecodedYuvPlanes>, CodecError> {
         self.decode_packet_with_recycle(packet, None)
     }
@@ -4046,6 +4116,7 @@ impl ScreenDecoder {
                 #[cfg(target_os = "macos")]
                 let mut recycle_slot = {
                     if !self.force_openh264 && hardware_decoding_allowed() && !self.vt_h264_failed {
+                        self.drop_inactive_decoders(ActiveDecoderSlot::H264Hw);
                         if self.vt_h264.is_none() {
                             match videotoolbox::VtDecoder::new(VideoCodec::H264) {
                                 Ok(d) => {
@@ -4095,6 +4166,7 @@ impl ScreenDecoder {
                 #[cfg(target_os = "linux")]
                 let mut recycle_slot = {
                     if !self.force_openh264 && hardware_decoding_allowed() && !self.gst_h264_failed {
+                        self.drop_inactive_decoders(ActiveDecoderSlot::H264Hw);
                         let needs_reopen = self
                             .gst_h264
                             .as_ref()
@@ -4141,6 +4213,7 @@ impl ScreenDecoder {
                 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
                 let mut recycle_slot = recycle;
 
+                self.drop_inactive_decoders(ActiveDecoderSlot::H264Sw);
                 if self.h264.is_none() {
                     self.h264 = Some(Decoder::new()?);
                     self.backend = "OpenH264 (software)".into();
@@ -4224,6 +4297,7 @@ impl ScreenDecoder {
                 }
                 #[cfg(target_os = "macos")]
                 if !self.force_openh264 && hardware_decoding_allowed() && !self.vt_hevc_failed {
+                    self.drop_inactive_decoders(ActiveDecoderSlot::HevcHw);
                     if self.vt_hevc.is_none() {
                         match videotoolbox::VtDecoder::new(VideoCodec::Hevc) {
                             Ok(d) => {
@@ -4270,6 +4344,7 @@ impl ScreenDecoder {
                 }
                 #[cfg(target_os = "linux")]
                 if !self.force_openh264 && hardware_decoding_allowed() && !self.gst_hevc_failed {
+                    self.drop_inactive_decoders(ActiveDecoderSlot::HevcHw);
                     let needs_reopen = self
                         .gst_hevc
                         .as_ref()
@@ -4350,6 +4425,7 @@ impl ScreenDecoder {
                 }
                 #[cfg(target_os = "linux")]
                 if !self.force_openh264 && hardware_decoding_allowed() && !self.gst_av1_failed {
+                    self.drop_inactive_decoders(ActiveDecoderSlot::Av1Hw);
                     let needs_reopen = self
                         .gst_av1
                         .as_ref()
@@ -4398,6 +4474,7 @@ impl ScreenDecoder {
                 Err(CodecError::CodecDegradeRequired(VideoCodec::Av1, reason))
             }
             CODEC_TAG_TILE_YUV444 => {
+                self.drop_inactive_decoders(ActiveDecoderSlot::Tile444);
                 if width != self.tile_w || height != self.tile_h {
                     if !is_keyframe {
                         self.awaiting_keyframe = true;
@@ -4589,6 +4666,20 @@ impl ScreenDecoder {
         if self.force_openh264 || !hardware_decoding_allowed() {
             return None;
         }
+        let keep_slot = match codec {
+            VideoCodec::H264 => ActiveDecoderSlot::H264Hw,
+            VideoCodec::Hevc => ActiveDecoderSlot::HevcHw,
+            VideoCodec::Av1 => ActiveDecoderSlot::Av1Hw,
+        };
+        let already_failed = match codec {
+            VideoCodec::H264 => self.hw_failed,
+            VideoCodec::Hevc => self.hevc_failed,
+            VideoCodec::Av1 => self.av1_failed,
+        };
+        if already_failed {
+            return None;
+        }
+        self.drop_inactive_decoders(keep_slot);
         let (slot, failed, tracker) = match codec {
             VideoCodec::H264 => (&mut self.hw, &mut self.hw_failed, &mut self.h264_tracker),
             VideoCodec::Hevc => (
@@ -4602,9 +4693,6 @@ impl ScreenDecoder {
                 &mut self.av1_tracker,
             ),
         };
-        if *failed {
-            return None;
-        }
         if slot.is_none() && !is_keyframe {
             self.awaiting_keyframe = true;
             return Some(Err(CodecError::NeedKeyframe));
@@ -5244,5 +5332,33 @@ mod tests {
         assert!(f2.is_keyframe);
         let ptr_after = enc.h264.as_ref().unwrap() as *const Encoder as usize;
         assert_eq!(ptr_before, ptr_after);
+    }
+
+    #[test]
+    fn test_screen_decoder_release_idle_decoders_drops_state_and_reopens_cleanly() {
+        let (w, h) = (640u32, 360u32);
+        let bgra = vec![140u8; (w * h * 4) as usize];
+        let mut enc = ScreenEncoder::new(w, h, false);
+        enc.set_force_openh264(true);
+        let f1 = enc.encode_bgra(w, h, &bgra).unwrap().unwrap();
+        assert!(f1.is_keyframe);
+
+        let mut dec = ScreenDecoder::new();
+        dec.set_force_openh264(true);
+        assert!(dec.decode_packet(&f1.payload).unwrap().is_some());
+        assert!(dec.h264.is_some());
+
+        // Populate tile canvas to verify `release_idle_decoders` frees both decoders and tile RAM.
+        dec.canvas_y = vec![16u8; 4096];
+        dec.canvas_u = vec![128u8; 4096];
+        dec.canvas_v = vec![128u8; 4096];
+        dec.release_idle_decoders();
+        assert!(dec.h264.is_none());
+        assert!(dec.canvas_y.is_empty());
+        assert!(dec.is_awaiting_keyframe());
+
+        // Reopens cleanly on the next IDR keyframe after resume.
+        let p = dec.decode_packet(&f1.payload).unwrap().expect("reopened IDR");
+        assert_eq!((p.width, p.height), (w, h));
     }
 }

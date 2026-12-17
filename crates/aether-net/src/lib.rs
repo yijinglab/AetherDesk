@@ -17,7 +17,7 @@ use aether_proto::{
     AUTH_REJECT_MANUAL_DECLINED, AUTH_REJECT_MANUAL_TIMEOUT, CAP_AUDIO_CONTROL,
     CAP_CLIPBOARD_MEDIA, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE,
     CAP_DRAG_DROP_FILES, CAP_FILE_RESUME, CAP_INTRA_REFRESH, CAP_AV1_CODEC, CAP_MANUAL_APPROVAL_NOTICE, CAP_P2P_UDP_PUNCH,
-    CAP_PRIVACY_SCREEN, CAP_REMOTE_TERMINAL, CAP_TRUSTED_AUTH, CAP_VIEW_ONLY_CONTROL, CAP_VIEWER_HW_YUV444_DEC,
+    CAP_PRIVACY_SCREEN, CAP_REMOTE_TERMINAL, CAP_TRUSTED_AUTH, CAP_VIDEO_PAUSE, CAP_VIEW_ONLY_CONTROL, CAP_VIEWER_HW_YUV444_DEC,
     CAP_YUV444_NEGOTIATION, FILE_CHUNK_BYTES,
     MAX_CLIPBOARD_FILE_BATCH_BYTES, MAX_CLIPBOARD_FILE_BATCH_ITEMS, MAX_CLIPBOARD_IMAGE_PIXELS,
     MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_DROP_FILE_BATCH_ITEMS, MAX_FILE_TRANSFER_BYTES,
@@ -1020,9 +1020,9 @@ fn build_quic_transport_config() -> QuicTransportConfig {
 
     QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(VarInt::from_u32(64))
-        .stream_receive_window(VarInt::from_u32(4 * 1024 * 1024))
-        .receive_window(VarInt::from_u32(16 * 1024 * 1024))
-        .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
+        .stream_receive_window(VarInt::from_u32(1024 * 1024))
+        .receive_window(VarInt::from_u32(4 * 1024 * 1024))
+        .datagram_receive_buffer_size(Some(512 * 1024))
         .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_BYTES)
         .send_window(1_536 * 1024)
         .congestion_controller_factory(Arc::new(AetherRealtimeCcConfig))
@@ -2308,7 +2308,8 @@ impl AetherNode {
                     | CAP_VIEW_ONLY_CONTROL
                     | CAP_FILE_RESUME
                     | CAP_INTRA_REFRESH
-                    | CAP_AV1_CODEC,
+                    | CAP_AV1_CODEC
+                    | CAP_VIDEO_PAUSE,
             },
         )
         .await?;
@@ -2757,7 +2758,8 @@ impl AetherNode {
                         | CAP_VIEW_ONLY_CONTROL
                         | CAP_FILE_RESUME
                         | CAP_INTRA_REFRESH
-                        | CAP_AV1_CODEC);
+                        | CAP_AV1_CODEC
+                        | CAP_VIDEO_PAUSE);
                 if let Err(err) = tokio::time::timeout(
                     HOST_HANDSHAKE_STEP_TIMEOUT,
                     write_control_msg(
@@ -2922,7 +2924,8 @@ impl AetherNode {
                         | CAP_VIEW_ONLY_CONTROL
                         | CAP_FILE_RESUME
                         | CAP_INTRA_REFRESH
-                        | CAP_AV1_CODEC);
+                        | CAP_AV1_CODEC
+                        | CAP_VIDEO_PAUSE);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -3073,7 +3076,8 @@ impl AetherNode {
                     | CAP_VIEW_ONLY_CONTROL
                     | CAP_FILE_RESUME
                     | CAP_INTRA_REFRESH
-                    | CAP_AV1_CODEC);
+                    | CAP_AV1_CODEC
+                    | CAP_VIDEO_PAUSE);
             write_control_msg(
                 &mut ctrl_tx,
                 &ControlMessage::AuthResult {
@@ -7170,6 +7174,7 @@ mod tests {
         .expect("unattended passcode must succeed");
         assert_ne!(vs1.granted_caps & CAP_AV1_CODEC, 0);
         assert_ne!(vs1.granted_caps & CAP_INTRA_REFRESH, 0);
+        assert_ne!(vs1.granted_caps & CAP_VIDEO_PAUSE, 0);
         vs1.conn.close(0u32.into(), b"done1");
         drop(vs1);
 

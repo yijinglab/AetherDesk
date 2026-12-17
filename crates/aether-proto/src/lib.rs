@@ -99,6 +99,9 @@ pub const CAP_INTRA_REFRESH: u32 = 1 << 20;
 pub const CAP_AV1_CODEC: u32 = 1 << 21;
 /// Reserved capability bit for resumable chunked & directory file transfers.
 pub const CAP_FILE_RESUME: u32 = 1 << 22;
+/// Indicates peer support for `ControlMessage::SetVideoPaused` dynamic video pause/resume
+/// while the Viewer is minimized, on an inactive background tab, or occluded by a full-window terminal.
+pub const CAP_VIDEO_PAUSE: u32 = 1 << 23;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
@@ -717,6 +720,12 @@ pub enum ControlMessage {
     /// Sent only when `CAP_AV1_CODEC` is granted; appended last to preserve wire tags.
     ConfigureAv1 {
         enabled: bool,
+    },
+    /// Viewer instructs Host to pause/resume desktop capture & hardware encoding while the Viewer
+    /// window is minimized, switched to a background session tab, or covered by a full-window
+    /// embedded terminal. Sent only when `CAP_VIDEO_PAUSE` is granted; appended last for wire compat.
+    SetVideoPaused {
+        paused: bool,
     },
 }
 
@@ -2283,6 +2292,20 @@ mod tests {
         assert_eq!(decoded.missing_shards.len(), MAX_VIDEO_NACK_SHARDS);
         assert_eq!(decoded.missing_shards[0], 0);
         assert_eq!(decoded.missing_shards[MAX_VIDEO_NACK_SHARDS - 1], (MAX_VIDEO_NACK_SHARDS - 1) as u16);
+    }
+
+    #[test]
+    fn test_set_video_paused_roundtrip_and_cap_bit() {
+        assert_eq!(CAP_VIDEO_PAUSE & CAP_FILE_RESUME, 0);
+        assert_eq!(CAP_VIDEO_PAUSE & CAP_AV1_CODEC, 0);
+        for paused in [true, false] {
+            let msg = ControlMessage::SetVideoPaused { paused };
+            let framed = msg.encode_framed().unwrap();
+            match ControlMessage::decode_payload(&framed[4..]).unwrap() {
+                ControlMessage::SetVideoPaused { paused: got } => assert_eq!(got, paused),
+                other => panic!("unexpected ControlMessage: {other:?}"),
+            }
+        }
     }
 
     #[test]
