@@ -1338,16 +1338,23 @@ impl MultiSessionHub {
             // Stamp the exact owning Host session ID so terminals stay strictly isolated per Host.
             spec.session_id = session_id;
         }
+        if let ViewportEvent::UpdateHostTerminalShells {
+            session_id: ref mut sid,
+            ..
+        } = event
+        {
+            *sid = session_id;
+        }
         if matches!(
             event,
             ViewportEvent::OpenTerminalWindow(_)
                 | ViewportEvent::TerminalOutput { .. }
-                | ViewportEvent::TerminalShellSwitched { .. }
+                | ViewportEvent::UpdateHostTerminalShells { .. }
                 | ViewportEvent::TerminalExited { .. }
                 | ViewportEvent::TerminalError { .. }
                 | ViewportEvent::CloseSessionTerminals { .. }
         ) {
-            // Embedded terminal buffers stay live in the background when switching between Hosts.
+            // Embedded terminal buffers & per-Host shell catalogs stay isolated per Host session.
             let _ = self.proxy.send_event(event);
             return;
         }
@@ -2578,6 +2585,48 @@ struct ViewerStreamConfig {
 
 static NEXT_REMOTE_TERMINAL_ID: AtomicU64 = AtomicU64::new(1);
 
+fn spawn_fetch_host_terminal_shells(conn: QuicConnection, proxy: SessionEventTarget) {
+    tokio::spawn(async move {
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            aether_net::list_remote_terminal_shells(&conn),
+        )
+        .await;
+        match res {
+            Ok(Ok((available_shells, os_name))) => {
+                let _ = proxy.send_event(ViewportEvent::UpdateHostTerminalShells {
+                    session_id: 0,
+                    available_shells,
+                    os_name,
+                    error: None,
+                });
+            }
+            Ok(Err(err)) => {
+                let msg = format!("{err:#}");
+                let explicit_err = if msg.contains("未授权") || msg.contains("拒绝") {
+                    Some(msg)
+                } else {
+                    None
+                };
+                let _ = proxy.send_event(ViewportEvent::UpdateHostTerminalShells {
+                    session_id: 0,
+                    available_shells: Vec::new(),
+                    os_name: String::new(),
+                    error: explicit_err,
+                });
+            }
+            Err(_) => {
+                let _ = proxy.send_event(ViewportEvent::UpdateHostTerminalShells {
+                    session_id: 0,
+                    available_shells: Vec::new(),
+                    os_name: String::new(),
+                    error: None,
+                });
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_remote_terminal_session(
     conn: QuicConnection,
@@ -2640,50 +2689,17 @@ fn spawn_remote_terminal_session(
                             loop {
                                 match out_rx.recv().await {
                                     None | Some(TerminalOutbound::Close) => return,
-                                    Some(TerminalOutbound::OpenNewWindow) => {
+                                    Some(TerminalOutbound::OpenNewWindow { shell, cols, rows }) => {
                                         spawn_remote_terminal_session(
                                             conn.clone(),
                                             proxy.clone(),
                                             peer_label.clone(),
-                                            None,
-                                            initial_cols,
-                                            initial_rows,
+                                            shell,
+                                            cols.max(20),
+                                            rows.max(5),
                                             hud_note.clone(),
                                             hud_notify.clone(),
                                         );
-                                    }
-                                    Some(TerminalOutbound::SwitchShell { shell, cols, rows }) => {
-                                        match aether_net::open_remote_terminal(
-                                            &conn,
-                                            Some(shell),
-                                            cols,
-                                            rows,
-                                        )
-                                        .await
-                                        {
-                                            Ok((new_tx, new_rx, new_info)) => {
-                                                tx = new_tx;
-                                                rx = new_rx;
-                                                let _ = proxy.send_event(
-                                                    ViewportEvent::TerminalShellSwitched {
-                                                        terminal_id,
-                                                        active_shell: new_info.active_shell,
-                                                        available_shells: new_info.available_shells,
-                                                        os_name: new_info.os_name,
-                                                        elevated_tag: new_info.elevated_tag,
-                                                    },
-                                                );
-                                                break;
-                                            }
-                                            Err(err) => {
-                                                let _ = proxy.send_event(
-                                                    ViewportEvent::TerminalError {
-                                                        terminal_id,
-                                                        error: format!("切换 Shell 失败: {err:#}"),
-                                                    },
-                                                );
-                                            }
-                                        }
                                     }
                                     Some(_) => {}
                                 }
@@ -2698,50 +2714,17 @@ fn spawn_remote_terminal_session(
                             loop {
                                 match out_rx.recv().await {
                                     None | Some(TerminalOutbound::Close) => return,
-                                    Some(TerminalOutbound::OpenNewWindow) => {
+                                    Some(TerminalOutbound::OpenNewWindow { shell, cols, rows }) => {
                                         spawn_remote_terminal_session(
                                             conn.clone(),
                                             proxy.clone(),
                                             peer_label.clone(),
-                                            None,
-                                            initial_cols,
-                                            initial_rows,
+                                            shell,
+                                            cols.max(20),
+                                            rows.max(5),
                                             hud_note.clone(),
                                             hud_notify.clone(),
                                         );
-                                    }
-                                    Some(TerminalOutbound::SwitchShell { shell, cols, rows }) => {
-                                        match aether_net::open_remote_terminal(
-                                            &conn,
-                                            Some(shell),
-                                            cols,
-                                            rows,
-                                        )
-                                        .await
-                                        {
-                                            Ok((new_tx, new_rx, new_info)) => {
-                                                tx = new_tx;
-                                                rx = new_rx;
-                                                let _ = proxy.send_event(
-                                                    ViewportEvent::TerminalShellSwitched {
-                                                        terminal_id,
-                                                        active_shell: new_info.active_shell,
-                                                        available_shells: new_info.available_shells,
-                                                        os_name: new_info.os_name,
-                                                        elevated_tag: new_info.elevated_tag,
-                                                    },
-                                                );
-                                                break;
-                                            }
-                                            Err(err) => {
-                                                let _ = proxy.send_event(
-                                                    ViewportEvent::TerminalError {
-                                                        terminal_id,
-                                                        error: format!("切换 Shell 失败: {err:#}"),
-                                                    },
-                                                );
-                                            }
-                                        }
                                     }
                                     Some(_) => {}
                                 }
@@ -2784,48 +2767,17 @@ fn spawn_remote_terminal_session(
                             )
                             .await;
                         }
-                        Some(TerminalOutbound::OpenNewWindow) => {
+                        Some(TerminalOutbound::OpenNewWindow { shell, cols, rows }) => {
                             spawn_remote_terminal_session(
                                 conn.clone(),
                                 proxy.clone(),
                                 peer_label.clone(),
-                                None,
-                                initial_cols,
-                                initial_rows,
+                                shell,
+                                cols.max(20),
+                                rows.max(5),
                                 hud_note.clone(),
                                 hud_notify.clone(),
                             );
-                        }
-                        Some(TerminalOutbound::SwitchShell { shell, cols, rows }) => {
-                            let _ = tx.finish();
-                            match aether_net::open_remote_terminal(
-                                &conn,
-                                Some(shell),
-                                cols,
-                                rows,
-                            )
-                            .await
-                            {
-                                Ok((new_tx, new_rx, new_info)) => {
-                                    tx = new_tx;
-                                    rx = new_rx;
-                                    let _ = proxy.send_event(
-                                        ViewportEvent::TerminalShellSwitched {
-                                            terminal_id,
-                                            active_shell: new_info.active_shell,
-                                            available_shells: new_info.available_shells,
-                                            os_name: new_info.os_name,
-                                            elevated_tag: new_info.elevated_tag,
-                                        },
-                                    );
-                                }
-                                Err(err) => {
-                                    let _ = proxy.send_event(ViewportEvent::TerminalError {
-                                        terminal_id,
-                                        error: format!("切换 Shell 失败: {err:#}"),
-                                    });
-                                }
-                            }
                         }
                     }
                 }
@@ -3399,6 +3351,18 @@ async fn handle_viewport_action(
                     hud_note.clone(),
                     hud_notify.clone(),
                 );
+            }
+        }
+        ViewportAction::ListRemoteTerminalShells => {
+            if (granted_caps & CAP_REMOTE_TERMINAL) == 0 {
+                let _ = proxy.send_event(ViewportEvent::UpdateHostTerminalShells {
+                    session_id: 0,
+                    available_shells: Vec::new(),
+                    os_name: String::new(),
+                    error: Some("被控端版本过旧或未授权远程终端，请升级被控端后重试".into()),
+                });
+            } else {
+                spawn_fetch_host_terminal_shells(conn_files.clone(), proxy.clone());
             }
         }
         ViewportAction::SetVddResolution { width, height } => {
@@ -4013,6 +3977,9 @@ async fn run_viewer_streams(
     let conn_dgram = session.conn.clone();
     let conn_reliable = session.conn.clone();
     let conn_files = session.conn.clone();
+    if (granted_caps & CAP_REMOTE_TERMINAL) != 0 {
+        spawn_fetch_host_terminal_shells(conn_files.clone(), proxy.clone());
+    }
     let conn_ctrl_files = session.conn.clone();
     let conn_decode = session.conn.clone();
     let conn_hud = session.conn.clone();

@@ -125,6 +125,8 @@ pub enum ProtoError {
     Codec(#[from] bincode::Error),
     #[error("invalid short code format")]
     InvalidShortCode,
+    #[error("invalid payload format")]
+    InvalidPayload,
 }
 
 /// Fixed 20-byte big-endian header for video bitstream & Reed-Solomon FEC shards.
@@ -1293,6 +1295,16 @@ pub enum FileTransferFrame {
     DirPullRequest {
         remote_path: String,
     },
+    /// Viewer queries the Host's detected available native shells without spawning a PTY.
+    /// Appended last for wire compatibility; requires `CAP_REMOTE_TERMINAL`.
+    TerminalListShells,
+    /// Host reply to `TerminalListShells` carrying `(shell_id, display_label)` choices and OS name.
+    TerminalShellsResponse {
+        ok: bool,
+        available_shells: Vec<(String, String)>,
+        os_name: String,
+        error: Option<String>,
+    },
 }
 
 /// Low-latency binary messages exchanged over a dedicated QUIC BiStream after
@@ -2409,6 +2421,39 @@ mod tests {
             let wire = msg.encode_framed().unwrap();
             let decoded = TerminalStreamMsg::decode_payload(&wire[4..]).unwrap();
             assert_eq!(decoded, msg);
+        }
+
+        let list_req = FileTransferFrame::TerminalListShells;
+        let framed_req = list_req.encode_framed().unwrap();
+        assert!(matches!(
+            FileTransferFrame::decode_payload(&framed_req[4..]).unwrap(),
+            FileTransferFrame::TerminalListShells
+        ));
+
+        let list_resp = FileTransferFrame::TerminalShellsResponse {
+            ok: true,
+            available_shells: vec![
+                ("pwsh".into(), "PowerShell 7".into()),
+                ("cmd".into(), "CMD".into()),
+                ("wsl".into(), "WSL".into()),
+            ],
+            os_name: "Windows".into(),
+            error: None,
+        };
+        let framed_resp = list_resp.encode_framed().unwrap();
+        match FileTransferFrame::decode_payload(&framed_resp[4..]).unwrap() {
+            FileTransferFrame::TerminalShellsResponse {
+                ok,
+                available_shells,
+                os_name,
+                error,
+            } => {
+                assert!(ok);
+                assert_eq!(available_shells.len(), 3);
+                assert_eq!(os_name, "Windows");
+                assert!(error.is_none());
+            }
+            other => panic!("unexpected frame: {other:?}"),
         }
     }
 

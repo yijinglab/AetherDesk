@@ -146,7 +146,9 @@ pub enum OverlayClick {
     SelectMonitor(u8),
     ToggleVdd,
     RemoveVdd,
-    OpenRemoteTerminal,
+    /// Opens a new remote terminal on the active Host using an explicit `shell_id` (or `None` for
+    /// default auto-detected shell fallback).
+    OpenRemoteTerminal(Option<String>),
     SwitchTerminal(u64),
     CloseTerminal(u64),
     ReturnToDesktop,
@@ -199,6 +201,14 @@ pub struct OverlayState {
     /// `Some(tid)` while the viewport canvas is showing embedded terminal `tid`; `None` on desktop.
     pub active_terminal_id: Option<u64>,
     pub terminal_btn_x: u32,
+    /// Detected native shells `(shell_id, display_label)` supported by the currently active Host.
+    pub terminal_available_shells: Vec<(String, String)>,
+    /// Target OS label reported by the currently active Host (`"Windows"`, `"macOS"`, `"Linux"`).
+    pub terminal_host_os: String,
+    /// True while querying the active Host's supported shells for the first time.
+    pub terminal_shells_loading: bool,
+    /// Optional authorization / query error displayed inside the remote terminal picker.
+    pub terminal_shells_error: Option<String>,
     pub terminal_font_family: String,
     pub terminal_custom_font_label: Option<String>,
     pub terminal_cjk_fallback: String,
@@ -279,6 +289,10 @@ impl Default for OverlayState {
             terminals: Vec::new(),
             active_terminal_id: None,
             terminal_btn_x: 0,
+            terminal_available_shells: Vec::new(),
+            terminal_host_os: String::new(),
+            terminal_shells_loading: false,
+            terminal_shells_error: None,
             terminal_font_family: "Auto".into(),
             terminal_custom_font_label: None,
             terminal_cjk_fallback: "Auto".into(),

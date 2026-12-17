@@ -295,7 +295,8 @@ pub fn encode_compact_ticket(ticket: &CompactTicket) -> String {
     mac_hasher.update(&[TICKET_MAGIC_V1]);
     mac_hasher.update(&salt);
     mac_hasher.update(&ct);
-    let tag = &mac_hasher.finalize().as_bytes()[0..4];
+    let mac = mac_hasher.finalize();
+    let tag = &mac.as_bytes()[0..4];
 
     let mut sealed = Vec::with_capacity(1 + 3 + ct.len() + 4);
     sealed.push(TICKET_MAGIC_V1);
@@ -339,7 +340,8 @@ fn try_decode_v1_compact(token: &str) -> Option<CompactTicket> {
     mac_hasher.update(&[TICKET_MAGIC_V1]);
     mac_hasher.update(salt);
     mac_hasher.update(ct);
-    let expected_tag = &mac_hasher.finalize().as_bytes()[0..4];
+    let expected_mac = mac_hasher.finalize();
+    let expected_tag = &expected_mac.as_bytes()[0..4];
     if wire_tag != expected_tag {
         return None;
     }

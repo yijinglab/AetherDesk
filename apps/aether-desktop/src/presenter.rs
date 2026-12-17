@@ -2036,6 +2036,9 @@ pub async fn serve_authenticated_peer(
                     }) => {
                         serve_host_remote_terminal(tx, rx, shell, cols, rows).await;
                     }
+                    Ok(aether_net::PeerBiStreamDispatch::TerminalListShells { tx }) => {
+                        serve_host_list_terminal_shells(tx).await;
+                    }
                     Ok(aether_net::PeerBiStreamDispatch::Transfer(
                         aether_net::IncomingTransferOutcome::SavedFile(received),
                     )) => {
@@ -5040,6 +5043,31 @@ pub async fn serve_authenticated_peer(
     let clean_user_disconnect =
         !is_update_restart && !unexpected_transport_drop.load(Ordering::Relaxed);
     Ok(clean_user_disconnect)
+}
+
+/// Replies to a lightweight `TerminalListShells` query with this Host's detected native shells
+/// and OS display name without spawning a PTY process.
+async fn serve_host_list_terminal_shells(mut tx: aether_net::QuicSendStream) {
+    let shells = tokio::task::spawn_blocking(aether_terminal::detect_available_shells)
+        .await
+        .unwrap_or_default();
+    #[cfg(target_os = "windows")]
+    let os_name = "Windows".to_string();
+    #[cfg(target_os = "macos")]
+    let os_name = "macOS".to_string();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let os_name = "Linux".to_string();
+    let _ = aether_net::write_file_frame(
+        &mut tx,
+        &FileTransferFrame::TerminalShellsResponse {
+            ok: true,
+            available_shells: shells,
+            os_name,
+            error: None,
+        },
+    )
+    .await;
+    let _ = tx.finish();
 }
 
 /// Serves one interactive remote PTY terminal over a dedicated QUIC BiStream until either the

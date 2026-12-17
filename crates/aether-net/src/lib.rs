@@ -3903,6 +3903,9 @@ pub enum PeerBiStreamDispatch {
         cols: u16,
         rows: u16,
     },
+    TerminalListShells {
+        tx: SendStream,
+    },
 }
 
 /// Metadata returned by the Host after opening an interactive remote PTY terminal stream.
@@ -3995,6 +3998,35 @@ pub async fn open_remote_terminal(
             let _ = tx.finish();
             anyhow::bail!("unexpected response to TerminalOpen: {other:?}");
         }
+    }
+}
+
+/// Queries the connected Host's supported native shells (`(shell_id, display_label)`) and OS name
+/// without spawning a PTY process.
+pub async fn list_remote_terminal_shells(
+    conn: &Connection,
+) -> anyhow::Result<(Vec<(String, String)>, String)> {
+    let (mut tx, mut rx) = conn
+        .open_bi()
+        .await
+        .context("failed to open terminal shell-list BiStream")?;
+    let _ = tx.set_priority(0);
+    write_file_frame(&mut tx, &FileTransferFrame::TerminalListShells).await?;
+    let _ = tx.finish();
+    match read_file_frame(&mut rx).await? {
+        FileTransferFrame::TerminalShellsResponse {
+            ok: true,
+            available_shells,
+            os_name,
+            ..
+        } => Ok((available_shells, os_name)),
+        FileTransferFrame::TerminalShellsResponse {
+            ok: false, error, ..
+        } => anyhow::bail!(
+            "{}",
+            error.unwrap_or_else(|| "被控端拒绝查询可用 Shell 列表".to_string())
+        ),
+        other => anyhow::bail!("unexpected response to TerminalListShells: {other:?}"),
     }
 }
 
@@ -5127,7 +5159,8 @@ pub async fn handle_peer_bistream(
     .await?
     {
         PeerBiStreamDispatch::Transfer(outcome) => Ok(outcome),
-        PeerBiStreamDispatch::Terminal { mut tx, .. } => {
+        PeerBiStreamDispatch::Terminal { mut tx, .. }
+        | PeerBiStreamDispatch::TerminalListShells { mut tx } => {
             let _ = tx.finish();
             anyhow::bail!("unexpected terminal stream on non-terminal endpoint")
         }
@@ -5346,6 +5379,26 @@ pub async fn handle_peer_bistream_or_terminal(
                 cols: cols.clamp(20, 400),
                 rows: rows.clamp(5, 200),
             })
+        }
+        FileTransferFrame::TerminalListShells => {
+            if !allow_terminal {
+                let _ = write_file_frame(
+                    &mut tx,
+                    &FileTransferFrame::TerminalShellsResponse {
+                        ok: false,
+                        available_shells: Vec::new(),
+                        os_name: String::new(),
+                        error: Some("当前会话未授权远程终端权限".into()),
+                    },
+                )
+                .await;
+                let _ = tx.finish();
+                return Ok(PeerBiStreamDispatch::Transfer(
+                    IncomingTransferOutcome::ServedBrowseOrPull,
+                ));
+            }
+            let _ = tx.set_priority(0);
+            Ok(PeerBiStreamDispatch::TerminalListShells { tx })
         }
         _ => anyhow::bail!("unexpected initial frame on dynamic BiStream"),
     }
@@ -6918,6 +6971,229 @@ mod tests {
         viewer.shutdown().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn test_dual_pake_unattended_and_temp_passcode_roundtrip() {
+        let host_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let viewer_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let host = AetherNode::bind_direct_only_for_test(host_id).await.unwrap();
+        let viewer = AetherNode::bind_direct_only_for_test(viewer_id)
+            .await
+            .unwrap();
+        wait_for_bound_addrs(&host).await;
+
+        let ticket = host.export_direct_ticket();
+        assert!(
+            ticket.starts_with("aether://") && ticket.len() <= 96,
+            "expected compact encrypted ticket <= 96 chars, got {} ({ticket})",
+            ticket.len()
+        );
+
+        let temp_pass = Arc::new(RwLock::new("246810".to_string()));
+        let unatt_pass = Arc::new(RwLock::new(Some("My Unattended@2026!".to_string())));
+
+        let host_task = {
+            let host = host.clone();
+            let temp = temp_pass.clone();
+            let unatt = unatt_pass.clone();
+            tokio::spawn(async move {
+                // 1. Unattended password succeeds
+                let s1 = host
+                    .accept_host_session_with_auth(temp.clone(), Some(unatt.clone()), None, 1920, 1080, 1)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let _ = s1.conn.closed().await;
+                // 2. Temporary 6-digit password succeeds on the same DualPake host
+                let s2 = host
+                    .accept_host_session_with_auth(temp.clone(), Some(unatt.clone()), None, 1920, 1080, 1)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let _ = s2.conn.closed().await;
+                // 3. Wrong password is explicitly rejected (never dual pake timeout!)
+                let r3 = host
+                    .accept_host_session_with_auth(temp, Some(unatt), None, 1920, 1080, 1)
+                    .await;
+                assert!(r3.is_err());
+            })
+        };
+
+        let vs1 = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&ticket, "My Unattended@2026!"),
+        )
+        .await
+        .expect("unattended connect timed out")
+        .expect("unattended passcode must succeed");
+        assert_ne!(vs1.granted_caps & CAP_AV1_CODEC, 0);
+        assert_ne!(vs1.granted_caps & CAP_INTRA_REFRESH, 0);
+        vs1.conn.close(0u32.into(), b"done1");
+        drop(vs1);
+
+        let vs2 = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&ticket, "246810"),
+        )
+        .await
+        .expect("temp connect timed out")
+        .expect("temp passcode must succeed on DualPake host");
+        vs2.conn.close(0u32.into(), b"done2");
+        drop(vs2);
+
+        let err3 = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&ticket, "wrong-password"),
+        )
+        .await
+        .expect("wrong passcode timed out")
+        .err()
+        .expect("wrong passcode must be rejected");
+        let msg3 = format!("{err3:#}");
+        assert!(
+            msg3.contains(AUTH_REJECT_INVALID_DUAL_PASSCODE),
+            "expected explicit dual-pake rejection, got: {msg3}"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), host_task)
+            .await
+            .expect("host task timed out")
+            .unwrap();
+        host.shutdown().await;
+        viewer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_pure_lan_ip_direct_connect_roundtrip() {
+        let host_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let viewer_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let host = AetherNode::bind_direct_only_for_test(host_id.clone())
+            .await
+            .unwrap();
+        let viewer = AetherNode::bind_direct_only_for_test(viewer_id)
+            .await
+            .unwrap();
+        wait_for_bound_addrs(&host).await;
+
+        let ep_lan = host.endpoint().clone();
+        let disc_addr = lan_discovery::spawn_host_responder_on_addr(
+            "127.0.0.1:0".parse().unwrap(),
+            host.endpoint().clone(),
+            host_id.short_code().to_string(),
+            hex::encode(host_id.public_bytes()),
+            move || ep_lan.addr().ip_addrs().copied().collect(),
+        )
+        .await
+        .unwrap();
+
+        let temp_pass = Arc::new(RwLock::new("777888".to_string()));
+        let unatt_pass = Arc::new(RwLock::new(Some("LanDirectSecret".to_string())));
+        let host_task = {
+            let host = host.clone();
+            tokio::spawn(async move {
+                let hs = host
+                    .accept_host_session_with_auth(temp_pass, Some(unatt_pass), None, 2560, 1440, 1)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let _ = hs.conn.closed().await;
+            })
+        };
+
+        let target_ip_str = format!("127.0.0.1:{}", disc_addr.port());
+        let vs = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&target_ip_str, "LanDirectSecret"),
+        )
+        .await
+        .expect("pure LAN IP connect timed out")
+        .expect("pure LAN IP connect must succeed with unattended password");
+        assert_eq!((vs.desktop_width, vs.desktop_height), (2560, 1440));
+        vs.conn.close(0u32.into(), b"bye");
+        drop(vs);
+
+        tokio::time::timeout(Duration::from_secs(5), host_task)
+            .await
+            .expect("host task timed out")
+            .unwrap();
+        host.shutdown().await;
+        viewer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_terminal_list_shells_roundtrip() {
+        let host_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let viewer_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let host = AetherNode::bind_direct_only_for_test(host_id).await.unwrap();
+        let viewer = AetherNode::bind_direct_only_for_test(viewer_id)
+            .await
+            .unwrap();
+        wait_for_bound_addrs(&host).await;
+
+        let ticket = host.export_direct_ticket();
+        let pass = Arc::new(RwLock::new("334455".to_string()));
+        let host_task = {
+            let host = host.clone();
+            let pass = pass.clone();
+            tokio::spawn(async move {
+                let hs = host
+                    .accept_host_session_with_auth(pass, None, None, 1920, 1080, 1)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (tx, rx) = hs.conn.accept_bi().await.unwrap();
+                let tmp = std::env::temp_dir();
+                match handle_peer_bistream_or_terminal(
+                    tx, rx, &tmp, &tmp, true, true, true, true,
+                )
+                .await
+                .unwrap()
+                {
+                    PeerBiStreamDispatch::TerminalListShells { mut tx } => {
+                        write_file_frame(
+                            &mut tx,
+                            &FileTransferFrame::TerminalShellsResponse {
+                                ok: true,
+                                available_shells: vec![
+                                    ("zsh".into(), "zsh".into()),
+                                    ("bash".into(), "bash".into()),
+                                ],
+                                os_name: "Linux".into(),
+                                error: None,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                        let _ = tx.finish();
+                    }
+                    _ => panic!("expected PeerBiStreamDispatch::TerminalListShells"),
+                }
+                let _ = hs.conn.closed().await;
+            })
+        };
+
+        let vs = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&ticket, "334455"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (shells, os) = list_remote_terminal_shells(&vs.conn).await.unwrap();
+        assert_eq!(os, "Linux");
+        assert_eq!(
+            shells,
+            vec![
+                ("zsh".to_string(), "zsh".to_string()),
+                ("bash".to_string(), "bash".to_string()),
+            ]
+        );
+        vs.conn.close(0u32.into(), b"done");
+        drop(vs);
+        host_task.await.unwrap();
+        host.shutdown().await;
+        viewer.shutdown().await;
+    }
 }
 
 
@@ -7083,150 +7359,5 @@ mod realtime_cc_tests {
                 other => panic!("unexpected frame: {other:?}"),
             }
         }
-    }
-
-    #[tokio::test]
-    async fn test_dual_pake_unattended_and_temp_passcode_roundtrip() {
-        let host_id = Arc::new(DeviceIdentity::generate_ephemeral());
-        let viewer_id = Arc::new(DeviceIdentity::generate_ephemeral());
-        let host = AetherNode::bind_direct_only_for_test(host_id).await.unwrap();
-        let viewer = AetherNode::bind_direct_only_for_test(viewer_id)
-            .await
-            .unwrap();
-        wait_for_bound_addrs(&host).await;
-
-        let ticket = host.export_direct_ticket();
-        assert!(
-            ticket.starts_with("aether://") && ticket.len() <= 96,
-            "expected compact encrypted ticket <= 96 chars, got {} ({ticket})",
-            ticket.len()
-        );
-
-        let temp_pass = Arc::new(RwLock::new("246810".to_string()));
-        let unatt_pass = Arc::new(RwLock::new(Some("My Unattended@2026!".to_string())));
-
-        let host_task = {
-            let host = host.clone();
-            let temp = temp_pass.clone();
-            let unatt = unatt_pass.clone();
-            tokio::spawn(async move {
-                // 1. Unattended password succeeds
-                let s1 = host
-                    .accept_host_session_with_auth(temp.clone(), Some(unatt.clone()), None, 1920, 1080, 1)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let _ = s1.conn.closed().await;
-                // 2. Temporary 6-digit password succeeds on the same DualPake host
-                let s2 = host
-                    .accept_host_session_with_auth(temp.clone(), Some(unatt.clone()), None, 1920, 1080, 1)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let _ = s2.conn.closed().await;
-                // 3. Wrong password is explicitly rejected (never dual pake timeout!)
-                let r3 = host
-                    .accept_host_session_with_auth(temp, Some(unatt), None, 1920, 1080, 1)
-                    .await;
-                assert!(r3.is_err());
-            })
-        };
-
-        let vs1 = tokio::time::timeout(
-            Duration::from_secs(10),
-            viewer.connect_viewer(&ticket, "My Unattended@2026!"),
-        )
-        .await
-        .expect("unattended connect timed out")
-        .expect("unattended passcode must succeed");
-        assert_ne!(vs1.granted_caps & CAP_AV1_CODEC, 0);
-        assert_ne!(vs1.granted_caps & CAP_INTRA_REFRESH, 0);
-        vs1.conn.close(0u32.into(), b"done1");
-        drop(vs1);
-
-        let vs2 = tokio::time::timeout(
-            Duration::from_secs(10),
-            viewer.connect_viewer(&ticket, "246810"),
-        )
-        .await
-        .expect("temp connect timed out")
-        .expect("temp passcode must succeed on DualPake host");
-        vs2.conn.close(0u32.into(), b"done2");
-        drop(vs2);
-
-        let err3 = tokio::time::timeout(
-            Duration::from_secs(10),
-            viewer.connect_viewer(&ticket, "wrong-password"),
-        )
-        .await
-        .expect("wrong passcode timed out")
-        .err()
-        .expect("wrong passcode must be rejected");
-        let msg3 = format!("{err3:#}");
-        assert!(
-            msg3.contains(AUTH_REJECT_INVALID_DUAL_PASSCODE),
-            "expected explicit dual-pake rejection, got: {msg3}"
-        );
-
-        tokio::time::timeout(Duration::from_secs(5), host_task)
-            .await
-            .expect("host task timed out")
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_pure_lan_ip_direct_connect_roundtrip() {
-        let host_id = Arc::new(DeviceIdentity::generate_ephemeral());
-        let viewer_id = Arc::new(DeviceIdentity::generate_ephemeral());
-        let host = AetherNode::bind_direct_only_for_test(host_id.clone())
-            .await
-            .unwrap();
-        let viewer = AetherNode::bind_direct_only_for_test(viewer_id)
-            .await
-            .unwrap();
-        wait_for_bound_addrs(&host).await;
-
-        let ep_lan = host.endpoint().clone();
-        let disc_addr = lan_discovery::spawn_host_responder_on_addr(
-            "127.0.0.1:0".parse().unwrap(),
-            host.endpoint().clone(),
-            host_id.short_code().to_string(),
-            hex::encode(host_id.public_bytes()),
-            move || ep_lan.addr().ip_addrs().copied().collect(),
-        )
-        .await
-        .unwrap();
-
-        let temp_pass = Arc::new(RwLock::new("777888".to_string()));
-        let unatt_pass = Arc::new(RwLock::new(Some("LanDirectSecret".to_string())));
-        let host_task = {
-            let host = host.clone();
-            tokio::spawn(async move {
-                let hs = host
-                    .accept_host_session_with_auth(temp_pass, Some(unatt_pass), None, 2560, 1440, 1)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let _ = hs.conn.closed().await;
-            })
-        };
-
-        let target_ip_str = format!("127.0.0.1:{}", disc_addr.port());
-        let vs = tokio::time::timeout(
-            Duration::from_secs(10),
-            viewer.connect_viewer(&target_ip_str, "LanDirectSecret"),
-        )
-        .await
-        .expect("pure LAN IP connect timed out")
-        .expect("pure LAN IP connect must succeed with unattended password");
-        assert_eq!((vs.desktop_width, vs.desktop_height), (2560, 1440));
-        vs.conn.close(0u32.into(), b"bye");
-        drop(vs);
-
-        tokio::time::timeout(Duration::from_secs(5), host_task)
-            .await
-            .expect("host task timed out")
-            .unwrap();
-        host.shutdown().await;
     }
 }

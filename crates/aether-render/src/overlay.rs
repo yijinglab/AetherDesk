@@ -2355,8 +2355,8 @@ fn rasterize_scene(
             };
             let (tw, th) = measure_text(te, &term_lbl, f_sm, lbl_wt, false);
             let icon_w = sc(14, s);
-            let drop_w = if term_count > 0 { sc(18, s) } else { 0 };
-            let full_w = sc(8, s) + icon_w + sc(5, s) + tw + if term_count > 0 { sc(4, s) + drop_w } else { sc(9, s) };
+            let drop_w = sc(18, s);
+            let full_w = sc(8, s) + icon_w + sc(5, s) + tw + sc(4, s) + drop_w;
             let compact_w = icon_btn_w;
             let (draw_full, term_w) = if lx + full_w <= left_limit {
                 (true, full_w)
@@ -2406,33 +2406,17 @@ fn rasterize_scene(
                         false,
                         fg,
                     );
-                    if drop_w > 0 {
-                        let chev_x = lx + term_w - drop_w;
-                        let chev_hov = rect_hovered(hover, chev_x, btn_y, drop_w, btn_h);
-                        if chev_hov && in_term {
-                            blend_rounded_rect(
-                                buf,
-                                w,
-                                h,
-                                chev_x,
-                                btn_y + sc(3, s),
-                                drop_w.saturating_sub(sc(3, s)),
-                                btn_h.saturating_sub(sc(6, s)),
-                                sc(5, s),
-                                [255, 255, 255, 36],
-                            );
-                        }
-                        draw_icon_chevron_down(
-                            buf,
-                            w,
-                            h,
-                            chev_x as f32 + drop_w as f32 * 0.45,
-                            btn_y as f32 + btn_h as f32 * 0.5,
-                            s,
-                            term_sw_open,
-                            fg,
-                        );
-                    }
+                    let chev_x = lx + term_w - drop_w;
+                    draw_icon_chevron_down(
+                        buf,
+                        w,
+                        h,
+                        chev_x as f32 + drop_w as f32 * 0.45,
+                        btn_y as f32 + btn_h as f32 * 0.5,
+                        s,
+                        term_sw_open,
+                        fg,
+                    );
                 } else {
                     draw_icon_terminal(
                         buf,
@@ -2444,50 +2428,16 @@ fn rasterize_scene(
                         fg,
                     );
                 }
-                if term_count == 0 {
-                    state.hits.push(HitTarget {
-                        x: lx,
-                        y: btn_y,
-                        w: term_w,
-                        h: btn_h,
-                        action: OverlayClick::OpenRemoteTerminal,
-                    });
-                } else {
-                    let target_tid = state
-                        .active_terminal_id
-                        .or_else(|| state.terminals.last().map(|t| t.terminal_id))
-                        .unwrap_or(0);
-                    let main_action = if in_term {
-                        OverlayClick::TogglePopover(OverlayPopover::TerminalSwitcher)
-                    } else {
-                        OverlayClick::SwitchTerminal(target_tid)
-                    };
-                    if draw_full && drop_w > 0 {
-                        let main_w = term_w.saturating_sub(drop_w);
-                        state.hits.push(HitTarget {
-                            x: lx,
-                            y: btn_y,
-                            w: main_w,
-                            h: btn_h,
-                            action: main_action,
-                        });
-                        state.hits.push(HitTarget {
-                            x: lx + main_w,
-                            y: btn_y,
-                            w: drop_w,
-                            h: btn_h,
-                            action: OverlayClick::TogglePopover(OverlayPopover::TerminalSwitcher),
-                        });
-                    } else {
-                        state.hits.push(HitTarget {
-                            x: lx,
-                            y: btn_y,
-                            w: term_w,
-                            h: btn_h,
-                            action: main_action,
-                        });
-                    }
-                }
+                // Clicking `远程终端` always opens the Host shell-picker & terminal switcher popover
+                // so the user can directly pick any shell supported by the connected Host (or
+                // switch between already-opened terminals on this Host).
+                state.hits.push(HitTarget {
+                    x: lx,
+                    y: btn_y,
+                    w: term_w,
+                    h: btn_h,
+                    action: OverlayClick::TogglePopover(OverlayPopover::TerminalSwitcher),
+                });
             }
         }
 
@@ -3577,34 +3527,82 @@ fn draw_terminal_switcher_popover(
     state: &mut OverlayState,
 ) {
     let terminals = state.terminals.clone();
-    let visible_count = terminals.len().min(8);
+    let visible_terms = terminals.len().min(6);
+    let shells = state.terminal_available_shells.clone();
+    let visible_shells = shells.len().min(8);
     let in_term = state.active_terminal_id.is_some();
+    let is_loading_shells = state.terminal_shells_loading && visible_shells == 0;
+    let shells_error = state.terminal_shells_error.clone();
 
-    let pw = sc(336, s).min(w.saturating_sub(sc(16, s)));
+    let pw = sc(348, s).min(w.saturating_sub(sc(16, s)));
     let pad = sc(14, s);
     let inner_w = pw.saturating_sub(pad * 2);
-    let row_h = sc(44, s);
+    let row_h = sc(42, s);
     let row_gap = sc(5, s);
-    let rows_total_h = if visible_count == 0 {
-        sc(32, s)
-    } else {
-        (visible_count as u32) * row_h + (visible_count.saturating_sub(1) as u32) * row_gap
-    };
-    let action_bar_h = sc(34, s);
+    let action_bar_h = sc(32, s);
+
     let title = "远程终端";
     let (_, title_h) = measure_text(te, title, f_lg, TextWeight::Bold, false);
-    let cnt_lbl = format!("{} 个终端", terminals.len());
-    let (ctw, cth) = measure_text(te, &cnt_lbl, f_sm, TextWeight::Medium, false);
+    let badge_lbl = if !terminals.is_empty() {
+        format!("{} 个终端", terminals.len())
+    } else if !state.terminal_host_os.is_empty() {
+        state.terminal_host_os.clone()
+    } else {
+        "选择 Shell".to_string()
+    };
+    let (ctw, cth) = measure_text(te, &badge_lbl, f_sm, TextWeight::Medium, false);
     let bh = cth + sc(6, s);
-    let host_scope = format!("当前主机: {}", state.peer_label);
+    let host_scope = if !state.terminal_host_os.is_empty() && !terminals.is_empty() {
+        format!("当前主机: {} · {}", state.peer_label, state.terminal_host_os)
+    } else {
+        format!("当前主机: {}", state.peer_label)
+    };
     let (_, sh) = measure_text(te, &host_scope, f_kbd, TextWeight::Regular, false);
-    // Compute exact header + footer heights from live font metrics so Windows GDI / macOS / Linux
-    // never clip the last terminal row in the switcher list!
-    let header_total_h =
-        sc(12, s) + title_h.max(bh) + sc(3, s) + sh + sc(7, s) + 1 + sc(8, s);
-    let footer_total_h = sc(12, s) + action_bar_h + pad;
-    let ph = (header_total_h + rows_total_h + footer_total_h)
-        .min(h.saturating_sub(sc(16, s)).max(sc(160, s)));
+    let header_total_h = sc(12, s) + title_h.max(bh) + sc(3, s) + sh + sc(7, s) + 1 + sc(8, s);
+
+    // Opened terminals section height (only rendered when >= 1 terminal is open on this Host)
+    let terms_section_h = if visible_terms == 0 {
+        0
+    } else {
+        let rows_h = (visible_terms as u32) * row_h
+            + (visible_terms.saturating_sub(1) as u32) * row_gap;
+        rows_h + sc(9, s) + 1 + sc(8, s)
+    };
+
+    // Shell picker section height (always shown so clicking `远程终端` offers supported shells immediately)
+    let shell_cap = if visible_terms == 0 {
+        "选择当前主机支持的 Shell 打开终端"
+    } else {
+        "新建终端 · 选择 Shell 类型"
+    };
+    let (_, cap_h) = measure_text(te, shell_cap, f_kbd, TextWeight::Medium, false);
+    let shell_row_h = sc(36, s);
+    let shell_chip_h = sc(32, s);
+    let shell_gap = sc(5, s);
+    let shells_body_h = if visible_shells > 0 {
+        if visible_terms == 0 {
+            (visible_shells as u32) * shell_row_h
+                + (visible_shells.saturating_sub(1) as u32) * shell_gap
+        } else if visible_shells == 1 {
+            shell_chip_h
+        } else {
+            let grid_rows = (visible_shells as u32).div_ceil(2);
+            grid_rows * shell_chip_h + grid_rows.saturating_sub(1) * sc(6, s)
+        }
+    } else if is_loading_shells || shells_error.is_some() {
+        sc(22, s) + sc(6, s) + action_bar_h
+    } else {
+        action_bar_h
+    };
+    let shells_section_h = cap_h + sc(7, s) + shells_body_h;
+
+    let footer_total_h = if in_term {
+        sc(10, s) + action_bar_h + pad
+    } else {
+        pad
+    };
+    let ph = (header_total_h + terms_section_h + shells_section_h + footer_total_h)
+        .min(h.saturating_sub(sc(16, s)).max(sc(180, s)));
 
     let (px, py) = if state.is_fullscreen {
         let (fx, fy, fw, _) = state.fullscreen_fab_rect;
@@ -3716,7 +3714,7 @@ fn draw_terminal_switcher_popover(
         bx + sc(7, s),
         cy + sc(3, s),
         ctw + 2,
-        &cnt_lbl,
+        &badge_lbl,
         f_sm,
         TextWeight::Medium,
         false,
@@ -3744,25 +3742,12 @@ fn draw_terminal_switcher_popover(
 
     let close_btn_sz = sc(24, s);
     let row_rad = sc(10, s);
-    let list_bottom_limit = py + ph - footer_total_h + sc(4, s);
-    if visible_count == 0 {
-        draw_label(
-            buf,
-            te,
-            w,
-            h,
-            px + pad,
-            cy + sc(6, s),
-            inner_w,
-            "当前主机尚未开启终端会话",
-            f_sm,
-            TextWeight::Regular,
-            false,
-            TEXT_MUTED,
-        );
-    } else {
-        for tab in terminals.iter().take(visible_count) {
-            if cy + row_h > list_bottom_limit {
+    let content_bottom_limit = py + ph - footer_total_h + sc(2, s);
+
+    // 1. Existing opened terminals on this Host (switch / close)
+    if visible_terms > 0 {
+        for tab in terminals.iter().take(visible_terms) {
+            if cy + row_h > content_bottom_limit {
                 break;
             }
             let rx = px + pad;
@@ -3809,7 +3794,7 @@ fn draw_terminal_switcher_popover(
                 w,
                 h,
                 text_x,
-                cy + sc(5, s),
+                cy + sc(4, s),
                 text_max_w,
                 &tab.title,
                 f_md,
@@ -3823,7 +3808,7 @@ fn draw_terminal_switcher_popover(
                 w,
                 h,
                 text_x,
-                cy + sc(7, s) + name_h,
+                cy + sc(6, s) + name_h,
                 rw.saturating_sub(sc(26, s) + right_reserved),
                 &tab.subtitle,
                 f_kbd,
@@ -3838,7 +3823,7 @@ fn draw_terminal_switcher_popover(
                 let pill_w = cw + sc(10, s);
                 let pill_h = ch + sc(4, s);
                 let pill_x = rx + rw - right_reserved - pill_w + sc(2, s);
-                let pill_y = cy + sc(6, s);
+                let pill_y = cy + sc(5, s);
                 blend_rounded_rect(buf, w, h, pill_x, pill_y, pill_w, pill_h, pill_h / 2, ACCENT_INDIGO);
                 draw_label(
                     buf,
@@ -3897,53 +3882,246 @@ fn draw_terminal_switcher_popover(
 
             cy += row_h + row_gap;
         }
+        cy = cy.saturating_sub(row_gap) + sc(9, s);
+        if cy + 1 < content_bottom_limit {
+            blend_rounded_rect(buf, w, h, px + pad, cy, inner_w, 1, 0, HAIRLINE_DIVIDER);
+            cy += 1 + sc(8, s);
+        }
     }
 
-    // Bottom actions: `+ 新建终端` (primary Indigo) + optional `返回远程桌面`
-    let footer_y = py + ph - pad - action_bar_h;
-    let btn_gap = sc(8, s);
-    let btn_rad = sc(9, s);
-    if in_term {
-        let half_w = inner_w.saturating_sub(btn_gap) / 2;
-        let new_x = px + pad;
-        let new_hov = rect_hovered(hover, new_x, footer_y, half_w, action_bar_h);
-        blend_rounded_rect(
-            buf,
-            w,
-            h,
-            new_x,
-            footer_y,
-            half_w,
-            action_bar_h,
-            btn_rad,
-            if new_hov { ACCENT_INDIGO_HOVER } else { ACCENT_INDIGO },
-        );
-        let new_lbl = "+ 新建终端";
-        let (nw, nh) = measure_text(te, new_lbl, f_sm, TextWeight::Semibold, false);
+    // 2. Host-supported Shell picker (direct click opens a terminal of that exact shell type)
+    if cy + cap_h <= content_bottom_limit {
         draw_label(
             buf,
             te,
             w,
             h,
-            new_x + half_w.saturating_sub(nw) / 2,
-            footer_y + action_bar_h.saturating_sub(nh) / 2,
-            nw + 2,
-            new_lbl,
-            f_sm,
-            TextWeight::Semibold,
+            px + pad,
+            cy,
+            inner_w,
+            shell_cap,
+            f_kbd,
+            TextWeight::Medium,
             false,
-            [255, 255, 255, 255],
+            TEXT_MUTED,
         );
-        state.hits.push(HitTarget {
-            x: new_x,
-            y: footer_y,
-            w: half_w,
-            h: action_bar_h,
-            action: OverlayClick::OpenRemoteTerminal,
-        });
+        cy += cap_h + sc(7, s);
+    }
 
-        let back_x = new_x + half_w + btn_gap;
-        let back_w = inner_w.saturating_sub(half_w + btn_gap);
+    let btn_rad = sc(9, s);
+    if visible_shells > 0 {
+        if visible_terms == 0 {
+            let icon_w = sc(14, s);
+            let open_hint = "打开 →";
+            let (ohw, ohh) = measure_text(te, open_hint, f_kbd, TextWeight::Medium, false);
+            for (shell_id, shell_lbl) in shells.iter().take(visible_shells) {
+                if cy + shell_row_h > content_bottom_limit {
+                    break;
+                }
+                let rx = px + pad;
+                let rw = inner_w;
+                let hov = rect_hovered(hover, rx, cy, rw, shell_row_h);
+                let (bg, bd, fg, hint_col) = if hov {
+                    (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER, ACCENT_INDIGO, ACCENT_INDIGO)
+                } else {
+                    ([248, 250, 252, 220], HAIRLINE_SUBTLE, TEXT_PRIMARY, TEXT_MUTED)
+                };
+                if hov {
+                    draw_micro_shadow(buf, w, h, rx, cy, rw, shell_row_h, btn_rad, s);
+                }
+                blend_rounded_rect(buf, w, h, rx, cy, rw, shell_row_h, btn_rad, bg);
+                stroke_rounded_rect(buf, w, h, rx, cy, rw, shell_row_h, btn_rad, bd);
+
+                draw_icon_terminal(
+                    buf,
+                    w,
+                    h,
+                    (rx + sc(10, s)) as f32 + icon_w as f32 * 0.5,
+                    cy as f32 + shell_row_h as f32 * 0.5,
+                    s,
+                    if hov { ACCENT_INDIGO } else { TEXT_SECONDARY },
+                );
+                let lbl_x = rx + sc(10, s) + icon_w + sc(8, s);
+                let lbl_max_w = rw.saturating_sub(sc(28, s) + icon_w + ohw + sc(10, s));
+                let (_, lh) = measure_text(te, shell_lbl, f_md, TextWeight::Semibold, false);
+                draw_label(
+                    buf,
+                    te,
+                    w,
+                    h,
+                    lbl_x,
+                    cy + shell_row_h.saturating_sub(lh) / 2,
+                    lbl_max_w,
+                    shell_lbl,
+                    f_md,
+                    TextWeight::Semibold,
+                    false,
+                    fg,
+                );
+                draw_label(
+                    buf,
+                    te,
+                    w,
+                    h,
+                    rx + rw - sc(10, s) - ohw,
+                    cy + shell_row_h.saturating_sub(ohh) / 2,
+                    ohw + 2,
+                    open_hint,
+                    f_kbd,
+                    TextWeight::Medium,
+                    false,
+                    hint_col,
+                );
+                state.hits.push(HitTarget {
+                    x: rx,
+                    y: cy,
+                    w: rw,
+                    h: shell_row_h,
+                    action: OverlayClick::OpenRemoteTerminal(Some(shell_id.clone())),
+                });
+                cy += shell_row_h + shell_gap;
+            }
+        } else {
+            let col_gap = sc(6, s);
+            let cols = if visible_shells == 1 { 1u32 } else { 2u32 };
+            let chip_w = if cols == 1 {
+                inner_w
+            } else {
+                inner_w.saturating_sub(col_gap) / 2
+            };
+            for (idx, (shell_id, shell_lbl)) in shells.iter().take(visible_shells).enumerate() {
+                let row_i = (idx as u32) / cols;
+                let col_i = (idx as u32) % cols;
+                let chip_y = cy + row_i * (shell_chip_h + col_gap);
+                if chip_y + shell_chip_h > content_bottom_limit {
+                    break;
+                }
+                let chip_x = px + pad + col_i * (chip_w + col_gap);
+                let hov = rect_hovered(hover, chip_x, chip_y, chip_w, shell_chip_h);
+                let (bg, bd, fg) = if hov {
+                    (ACCENT_INDIGO, ACCENT_INDIGO_HOVER, [255, 255, 255, 255])
+                } else {
+                    (ACCENT_INDIGO_SOFT, ACCENT_INDIGO_BORDER, ACCENT_INDIGO)
+                };
+                if hov {
+                    draw_micro_shadow(buf, w, h, chip_x, chip_y, chip_w, shell_chip_h, btn_rad, s);
+                }
+                blend_rounded_rect(buf, w, h, chip_x, chip_y, chip_w, shell_chip_h, btn_rad, bg);
+                stroke_rounded_rect(buf, w, h, chip_x, chip_y, chip_w, shell_chip_h, btn_rad, bd);
+
+                let chip_lbl = format!("+ {shell_lbl}");
+                let (lw, lh) = measure_text(te, &chip_lbl, f_sm, TextWeight::Semibold, false);
+                let text_pad = sc(8, s);
+                let max_lw = chip_w.saturating_sub(text_pad * 2);
+                let text_x = if lw <= max_lw {
+                    chip_x + (chip_w.saturating_sub(lw)) / 2
+                } else {
+                    chip_x + text_pad
+                };
+                draw_label(
+                    buf,
+                    te,
+                    w,
+                    h,
+                    text_x,
+                    chip_y + shell_chip_h.saturating_sub(lh) / 2,
+                    max_lw,
+                    &chip_lbl,
+                    f_sm,
+                    TextWeight::Semibold,
+                    false,
+                    fg,
+                );
+                state.hits.push(HitTarget {
+                    x: chip_x,
+                    y: chip_y,
+                    w: chip_w,
+                    h: shell_chip_h,
+                    action: OverlayClick::OpenRemoteTerminal(Some(shell_id.clone())),
+                });
+            }
+        }
+    } else {
+        if is_loading_shells {
+            draw_label(
+                buf,
+                te,
+                w,
+                h,
+                px + pad,
+                cy,
+                inner_w,
+                "正在获取主机支持的 Shell 列表...",
+                f_sm,
+                TextWeight::Regular,
+                false,
+                TEXT_MUTED,
+            );
+            cy += sc(22, s) + sc(6, s);
+        } else if let Some(ref err) = shells_error {
+            draw_label(
+                buf,
+                te,
+                w,
+                h,
+                px + pad,
+                cy,
+                inner_w,
+                err,
+                f_kbd,
+                TextWeight::Medium,
+                false,
+                [180, 83, 9, 255],
+            );
+            cy += sc(22, s) + sc(6, s);
+        }
+        if cy + action_bar_h <= content_bottom_limit {
+            let new_x = px + pad;
+            let new_hov = rect_hovered(hover, new_x, cy, inner_w, action_bar_h);
+            blend_rounded_rect(
+                buf,
+                w,
+                h,
+                new_x,
+                cy,
+                inner_w,
+                action_bar_h,
+                btn_rad,
+                if new_hov { ACCENT_INDIGO_HOVER } else { ACCENT_INDIGO },
+            );
+            let new_lbl = if is_loading_shells {
+                "+ 使用默认 Shell 打开"
+            } else {
+                "+ 打开默认终端 (自动选择 Shell)"
+            };
+            let (nw, nh) = measure_text(te, new_lbl, f_sm, TextWeight::Semibold, false);
+            draw_label(
+                buf,
+                te,
+                w,
+                h,
+                new_x + inner_w.saturating_sub(nw) / 2,
+                cy + action_bar_h.saturating_sub(nh) / 2,
+                nw + 2,
+                new_lbl,
+                f_sm,
+                TextWeight::Semibold,
+                false,
+                [255, 255, 255, 255],
+            );
+            state.hits.push(HitTarget {
+                x: new_x,
+                y: cy,
+                w: inner_w,
+                h: action_bar_h,
+                action: OverlayClick::OpenRemoteTerminal(None),
+            });
+        }
+    }
+
+    // 3. Footer action when currently viewing an embedded terminal: `返回远程桌面`
+    if in_term {
+        let footer_y = py + ph - pad - action_bar_h;
         draw_ghost_chip(
             buf,
             te,
@@ -3951,9 +4129,9 @@ fn draw_terminal_switcher_popover(
             w,
             h,
             s,
-            back_x,
+            px + pad,
             footer_y,
-            back_w,
+            inner_w,
             action_bar_h,
             "返回远程桌面",
             None,
@@ -3964,43 +4142,6 @@ fn draw_terminal_switcher_popover(
             hover,
             OverlayClick::ReturnToDesktop,
         );
-    } else {
-        let new_x = px + pad;
-        let new_hov = rect_hovered(hover, new_x, footer_y, inner_w, action_bar_h);
-        blend_rounded_rect(
-            buf,
-            w,
-            h,
-            new_x,
-            footer_y,
-            inner_w,
-            action_bar_h,
-            btn_rad,
-            if new_hov { ACCENT_INDIGO_HOVER } else { ACCENT_INDIGO },
-        );
-        let new_lbl = "+ 新建终端";
-        let (nw, nh) = measure_text(te, new_lbl, f_sm, TextWeight::Semibold, false);
-        draw_label(
-            buf,
-            te,
-            w,
-            h,
-            new_x + inner_w.saturating_sub(nw) / 2,
-            footer_y + action_bar_h.saturating_sub(nh) / 2,
-            nw + 2,
-            new_lbl,
-            f_sm,
-            TextWeight::Semibold,
-            false,
-            [255, 255, 255, 255],
-        );
-        state.hits.push(HitTarget {
-            x: new_x,
-            y: footer_y,
-            w: inner_w,
-            h: action_bar_h,
-            action: OverlayClick::OpenRemoteTerminal,
-        });
     }
 }
 
@@ -5182,29 +5323,11 @@ fn draw_control_popover(
             hover,
             OverlayClick::ToggleFiles,
         );
-        let (fs_term_lbl, fs_term_active, fs_term_act) = if state.active_terminal_id.is_some() {
-            if state.terminals.len() > 1 {
-                (
-                    "切终端",
-                    true,
-                    OverlayClick::TogglePopover(OverlayPopover::TerminalSwitcher),
-                )
-            } else {
-                ("回桌面", true, OverlayClick::ReturnToDesktop)
-            }
-        } else if let Some(last) = state.terminals.last() {
-            if state.terminals.len() > 1 {
-                (
-                    "终端",
-                    false,
-                    OverlayClick::TogglePopover(OverlayPopover::TerminalSwitcher),
-                )
-            } else {
-                ("终端", false, OverlayClick::SwitchTerminal(last.terminal_id))
-            }
-        } else {
-            ("终端", false, OverlayClick::OpenRemoteTerminal)
-        };
+        let (fs_term_lbl, fs_term_active, fs_term_act) = (
+            "终端",
+            state.active_terminal_id.is_some(),
+            OverlayClick::TogglePopover(OverlayPopover::TerminalSwitcher),
+        );
         draw_ghost_chip(
             buf,
             te,
@@ -7664,9 +7787,14 @@ mod tests {
         let (vx, vy) = find_target_center(&st, |a| matches!(a, OverlayClick::ToggleVdd)).unwrap();
         assert!(matches!(st.hit_test(vx, vy), Some(OverlayClick::ToggleVdd)));
 
-        let (tx, ty) =
-            find_target_center(&st, |a| matches!(a, OverlayClick::OpenRemoteTerminal)).unwrap();
-        assert!(matches!(st.hit_test(tx, ty), Some(OverlayClick::OpenRemoteTerminal)));
+        let (tx, ty) = find_target_center(&st, |a| {
+            matches!(a, OverlayClick::TogglePopover(OverlayPopover::TerminalSwitcher))
+        })
+        .unwrap();
+        assert!(matches!(
+            st.hit_test(tx, ty),
+            Some(OverlayClick::TogglePopover(OverlayPopover::TerminalSwitcher))
+        ));
         assert!(
             vx < tx,
             "remote terminal button ({tx}) must sit directly to the right of virtual display button ({vx})"
@@ -7993,10 +8121,16 @@ mod tests {
                 },
             ],
             active_terminal_id: Some(10),
+            terminal_host_os: "Windows".into(),
+            terminal_available_shells: vec![
+                ("pwsh".into(), "PowerShell 7".into()),
+                ("cmd".into(), "CMD".into()),
+                ("wsl".into(), "WSL".into()),
+            ],
             ..Default::default()
         };
         rasterize_overlay_for_test(&mut st, 1280, 720);
-        // Clicking the active terminal pill toggles the per-host terminal switcher popover
+        // Clicking the terminal pill always toggles the per-host shell picker & switcher popover
         assert!(find_target_center(&st, |a| {
             matches!(a, OverlayClick::TogglePopover(OverlayPopover::TerminalSwitcher))
         })
@@ -8010,8 +8144,45 @@ mod tests {
         assert!(find_target_center(&st, |a| matches!(a, OverlayClick::CloseTerminal(10))).is_some());
         assert!(find_target_center(&st, |a| matches!(a, OverlayClick::CloseTerminal(11))).is_some());
         assert!(find_target_center(&st, |a| matches!(a, OverlayClick::CloseTerminal(12))).is_some());
-        assert!(find_target_center(&st, |a| matches!(a, OverlayClick::OpenRemoteTerminal)).is_some());
+        assert!(find_target_center(&st, |a| {
+            matches!(a, OverlayClick::OpenRemoteTerminal(Some(s)) if s == "pwsh")
+        })
+        .is_some());
+        assert!(find_target_center(&st, |a| {
+            matches!(a, OverlayClick::OpenRemoteTerminal(Some(s)) if s == "cmd")
+        })
+        .is_some());
+        assert!(find_target_center(&st, |a| {
+            matches!(a, OverlayClick::OpenRemoteTerminal(Some(s)) if s == "wsl")
+        })
+        .is_some());
         assert!(find_target_center(&st, |a| matches!(a, OverlayClick::ReturnToDesktop)).is_some());
+
+        // When no terminals are opened yet, clicking `远程终端` opens the shell picker directly
+        let mut empty_st = OverlayState {
+            peer_label: "ARCH(111-222-333)".into(),
+            open_popover: Some(OverlayPopover::TerminalSwitcher),
+            terminal_host_os: "Linux".into(),
+            terminal_available_shells: vec![
+                ("fish".into(), "fish".into()),
+                ("zsh".into(), "zsh".into()),
+                ("bash".into(), "bash".into()),
+            ],
+            ..Default::default()
+        };
+        rasterize_overlay_for_test(&mut empty_st, 1280, 720);
+        assert!(find_target_center(&empty_st, |a| {
+            matches!(a, OverlayClick::OpenRemoteTerminal(Some(s)) if s == "fish")
+        })
+        .is_some());
+        assert!(find_target_center(&empty_st, |a| {
+            matches!(a, OverlayClick::OpenRemoteTerminal(Some(s)) if s == "zsh")
+        })
+        .is_some());
+        assert!(find_target_center(&empty_st, |a| {
+            matches!(a, OverlayClick::OpenRemoteTerminal(Some(s)) if s == "bash")
+        })
+        .is_some());
     }
 
     #[test]

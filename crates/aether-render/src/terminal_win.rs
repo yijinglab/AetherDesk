@@ -31,8 +31,11 @@ use crate::{
 pub enum TerminalOutbound {
     Data(Vec<u8>),
     Resize { cols: u16, rows: u16 },
-    SwitchShell { shell: String, cols: u16, rows: u16 },
-    OpenNewWindow,
+    OpenNewWindow {
+        shell: Option<String>,
+        cols: u16,
+        rows: u16,
+    },
     Close,
 }
 
@@ -1420,7 +1423,6 @@ mod glyph_backend {
 
 #[derive(Clone)]
 enum HeaderAction {
-    SwitchShell(String),
     ToggleSearch,
     ToggleSnippets,
     RunSnippet(String),
@@ -1430,7 +1432,8 @@ enum HeaderAction {
     ToggleRestyleMode,
     OpenFontSettings,
     ClearScreen,
-    NewTerminal,
+    ToggleNewShellMenu,
+    OpenNewTerminalWithShell(Option<String>),
     CloseTerminal,
     BackToDesktop,
 }
@@ -1833,6 +1836,8 @@ pub(crate) struct EmbeddedTerminal {
     search_active_idx: usize,
     snippets_open: bool,
     snippets: Vec<TerminalSnippet>,
+    new_shell_menu_open: bool,
+    new_btn_rect: Option<(u32, u32, u32, u32)>,
     floating_hits: Vec<HeaderButtonHit>,
     pub dirty: bool,
 }
@@ -1883,6 +1888,8 @@ impl EmbeddedTerminal {
             search_active_idx: 0,
             snippets_open: false,
             snippets: TerminalSnippetStore::load_or_default().snippets,
+            new_shell_menu_open: false,
+            new_btn_rect: None,
             floating_hits: Vec::new(),
             dirty: true,
         }
@@ -2032,34 +2039,20 @@ impl EmbeddedTerminal {
         self.dirty = true;
     }
 
-    pub fn on_shell_switched(
-        &mut self,
-        active_shell: String,
-        available_shells: Vec<(String, String)>,
-        os_name: String,
-        elevated_tag: Option<String>,
-    ) {
-        self.active_shell = active_shell;
-        if !available_shells.is_empty() {
-            self.available_shells = available_shells;
+    /// Resolves the human-readable display label of the currently active shell (read-only badge).
+    fn current_shell_display_label(&self) -> String {
+        if let Some((_, lbl)) = self.available_shells.iter().find(|(id, lbl)| {
+            self.active_shell.eq_ignore_ascii_case(lbl)
+                || self.active_shell.eq_ignore_ascii_case(id)
+        }) {
+            return lbl.clone();
         }
-        self.os_name = os_name;
-        self.elevated_tag = elevated_tag;
-        self.exited_status = None;
-        self.scrollback_offset = 0;
-        self.scrollback_len = 0;
-        self.scrollbar_track = None;
-        self.scrollbar_thumb = None;
-        self.dragging_scrollbar = false;
-        self.sel_anchor = None;
-        self.sel_end = None;
-        self.parser = VtParser::new(self.rows, self.cols, SCROLLBACK_LIMIT);
-        self.dirty = true;
+        self.active_shell.clone()
     }
 
     pub fn on_exited(&mut self, code: i32) {
         let msg = format!(
-            "\r\n\x1b[90m[远程终端会话已结束，退出码: {code} — 点击上方 Shell 标签可重新打开]\x1b[0m\r\n"
+            "\r\n\x1b[90m[远程终端会话已结束，退出码: {code} — 点击右上角「+ 新建」可打开新终端]\x1b[0m\r\n"
         );
         self.parser.process(msg.as_bytes());
         self.refresh_scrollback_len();
@@ -2080,6 +2073,8 @@ impl EmbeddedTerminal {
         self.dragging_scrollbar = false;
         self.scrollbar_hovered = false;
         self.ime_preedit = None;
+        self.snippets_open = false;
+        self.new_shell_menu_open = false;
         self.dirty = true;
     }
 
@@ -2202,17 +2197,10 @@ impl EmbeddedTerminal {
 
     fn handle_header_action(&mut self, action: HeaderAction) -> TerminalUiOutcome {
         match action {
-            HeaderAction::SwitchShell(shell_id) => {
-                let _ = self.tx_to_net.send(TerminalOutbound::SwitchShell {
-                    shell: shell_id,
-                    cols: self.cols,
-                    rows: self.rows,
-                });
-                TerminalUiOutcome::None
-            }
             HeaderAction::ToggleSearch => {
                 self.search_open = !self.search_open;
                 self.snippets_open = false;
+                self.new_shell_menu_open = false;
                 if self.search_open {
                     self.recompute_search_matches(true);
                 } else {
@@ -2235,6 +2223,7 @@ impl EmbeddedTerminal {
                 self.snippets_open = !self.snippets_open;
                 if self.snippets_open {
                     self.search_open = false;
+                    self.new_shell_menu_open = false;
                 }
                 self.dirty = true;
                 TerminalUiOutcome::Redraw
@@ -2254,8 +2243,14 @@ impl EmbeddedTerminal {
                 TerminalUiOutcome::Redraw
             }
             HeaderAction::ToggleRestyleMode => TerminalUiOutcome::ToggleRestyleMode,
-            HeaderAction::OpenFontSettings => TerminalUiOutcome::ToggleFontPopover,
+            HeaderAction::OpenFontSettings => {
+                self.new_shell_menu_open = false;
+                self.snippets_open = false;
+                TerminalUiOutcome::ToggleFontPopover
+            }
             HeaderAction::ClearScreen => {
+                self.new_shell_menu_open = false;
+                self.snippets_open = false;
                 self.snap_to_live_bottom();
                 self.parser.process(b"\x1b[2J\x1b[3J\x1b[H");
                 self.refresh_scrollback_len();
@@ -2263,9 +2258,24 @@ impl EmbeddedTerminal {
                 self.dirty = true;
                 TerminalUiOutcome::Redraw
             }
-            HeaderAction::NewTerminal => {
-                let _ = self.tx_to_net.send(TerminalOutbound::OpenNewWindow);
-                TerminalUiOutcome::None
+            HeaderAction::ToggleNewShellMenu => {
+                self.new_shell_menu_open = !self.new_shell_menu_open;
+                if self.new_shell_menu_open {
+                    self.search_open = false;
+                    self.snippets_open = false;
+                }
+                self.dirty = true;
+                TerminalUiOutcome::Redraw
+            }
+            HeaderAction::OpenNewTerminalWithShell(shell) => {
+                self.new_shell_menu_open = false;
+                self.dirty = true;
+                let _ = self.tx_to_net.send(TerminalOutbound::OpenNewWindow {
+                    shell,
+                    cols: self.cols,
+                    rows: self.rows,
+                });
+                TerminalUiOutcome::Redraw
             }
             HeaderAction::CloseTerminal => {
                 self.close_remote();
@@ -2310,6 +2320,15 @@ impl EmbeddedTerminal {
         event: &KeyEvent,
         mods: ModifiersState,
     ) -> TerminalUiOutcome {
+        if (self.new_shell_menu_open || self.snippets_open)
+            && event.state == ElementState::Pressed
+            && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+        {
+            self.new_shell_menu_open = false;
+            self.snippets_open = false;
+            self.dirty = true;
+            return TerminalUiOutcome::Redraw;
+        }
         if self.search_open && event.state == ElementState::Pressed {
             match &event.logical_key {
                 Key::Named(NamedKey::Escape) => {
@@ -2400,11 +2419,16 @@ impl EmbeddedTerminal {
             TerminalKeyAction::OpenSearch => {
                 self.search_open = true;
                 self.snippets_open = false;
+                self.new_shell_menu_open = false;
                 self.recompute_search_matches(true);
                 self.dirty = true;
             }
             TerminalKeyAction::OpenNewTerminal => {
-                let _ = self.tx_to_net.send(TerminalOutbound::OpenNewWindow);
+                let _ = self.tx_to_net.send(TerminalOutbound::OpenNewWindow {
+                    shell: None,
+                    cols: self.cols,
+                    rows: self.rows,
+                });
             }
             TerminalKeyAction::CloseWindow => {
                 self.close_remote();
@@ -2442,28 +2466,37 @@ impl EmbeddedTerminal {
         }
 
         let in_header = (cy.max(0.0) as u32) < self.header_h;
-        let over_sb = !in_header && self.is_over_scrollbar(cx, cy);
+        let ux = cx.max(0.0) as u32;
+        let uy = cy.max(0.0) as u32;
+        let over_floating = !in_header
+            && (self.new_shell_menu_open || self.snippets_open || self.search_open)
+            && self
+                .floating_hits
+                .iter()
+                .any(|h| ux >= h.x && ux < h.x + h.w && uy >= h.y && uy < h.y + h.h);
+        let over_sb = !in_header && !over_floating && self.is_over_scrollbar(cx, cy);
         if over_sb != self.scrollbar_hovered {
             self.scrollbar_hovered = over_sb;
             self.dirty = true;
         }
         let icon = if in_header {
-            let over_btn = self
-                .find_header_hit(cx.max(0.0) as u32, cy.max(0.0) as u32)
-                .is_some();
+            let over_btn = self.find_header_hit(ux, uy).is_some();
             self.dirty = true;
             if over_btn {
                 CursorIcon::Pointer
             } else {
                 CursorIcon::Default
             }
+        } else if over_floating {
+            self.dirty = true;
+            CursorIcon::Pointer
         } else if over_sb && !self.selecting {
-            if prev_in_header {
+            if prev_in_header || self.new_shell_menu_open || self.snippets_open {
                 self.dirty = true;
             }
             CursorIcon::Default
         } else {
-            if prev_in_header {
+            if prev_in_header || self.new_shell_menu_open || self.snippets_open {
                 self.dirty = true;
             }
             if self.selecting {
@@ -2545,9 +2578,11 @@ impl EmbeddedTerminal {
             {
                 return self.handle_header_action(action);
             }
-            if self.snippets_open {
+            if self.snippets_open || self.new_shell_menu_open {
                 self.snippets_open = false;
+                self.new_shell_menu_open = false;
                 self.dirty = true;
+                return TerminalUiOutcome::Redraw;
             }
         }
 
@@ -2807,10 +2842,16 @@ impl EmbeddedTerminal {
             "原生样式"
         };
         self.floating_hits.clear();
+        self.new_btn_rect = None;
         let right_actions: [(&str, HeaderAction, bool, bool); 8] = [
             ("关闭", HeaderAction::CloseTerminal, true, false),
             ("返回桌面", HeaderAction::BackToDesktop, false, false),
-            ("+ 新建", HeaderAction::NewTerminal, false, false),
+            (
+                "+ 新建 ▾",
+                HeaderAction::ToggleNewShellMenu,
+                false,
+                self.new_shell_menu_open,
+            ),
             ("清屏", HeaderAction::ClearScreen, false, false),
             ("片段", HeaderAction::ToggleSnippets, false, self.snippets_open),
             ("搜索", HeaderAction::ToggleSearch, false, self.search_open),
@@ -2826,6 +2867,9 @@ impl EmbeddedTerminal {
                 break;
             }
             let bx = rx - bw;
+            if matches!(act, HeaderAction::ToggleNewShellMenu) {
+                self.new_btn_rect = Some((bx, pill_y, bw, pill_h));
+            }
             let hov = hover_px
                 .is_some_and(|(hx, hy)| hx >= bx && hx < bx + bw && hy >= pill_y && hy < pill_y + pill_h);
             let bg = if hov {
@@ -2920,47 +2964,25 @@ impl EmbeddedTerminal {
             }
         }
 
-        let shells_snapshot = self.available_shells.clone();
-        for (shell_id, shell_lbl) in shells_snapshot {
-            let is_active = self.active_shell.eq_ignore_ascii_case(&shell_lbl)
-                || self.active_shell.eq_ignore_ascii_case(&shell_id);
-            let sg = atlas.get_ui_label(&shell_lbl, ui_px, is_active).clone();
+        // Top-left displays ONLY the current shell type as a read-only indicator badge
+        // (no in-place shell switching; new terminals with chosen shells are opened via `+ 新建 ▾`
+        // or the top toolbar `远程终端` menu).
+        let current_shell_lbl = self.current_shell_display_label();
+        if !current_shell_lbl.is_empty() {
+            let sg = atlas.get_ui_label(&current_shell_lbl, ui_px, true).clone();
             let sw = sg.w + (16.0 * s).round() as u32;
-            if lx + sw + gap > rx {
-                break;
+            if lx + sw + gap <= rx {
+                fill_rect(pixels, w, h, lx, pill_y, sw, pill_h, [44, 51, 82, 255]);
+                blit_glyph(
+                    pixels,
+                    w,
+                    h,
+                    lx + sw.saturating_sub(sg.w) / 2,
+                    pill_y + pill_h.saturating_sub(sg.h) / 2,
+                    &sg,
+                    [199, 210, 254, 255],
+                );
             }
-            let hov = hover_px
-                .is_some_and(|(hx, hy)| hx >= lx && hx < lx + sw && hy >= pill_y && hy < pill_y + pill_h);
-            let bg = if is_active {
-                PILL_ACTIVE_BG
-            } else if hov {
-                PILL_HOV
-            } else {
-                PILL_BG
-            };
-            let fg = if is_active || hov {
-                [255, 255, 255, 255]
-            } else {
-                PILL_TEXT
-            };
-            fill_rect(pixels, w, h, lx, pill_y, sw, pill_h, bg);
-            blit_glyph(
-                pixels,
-                w,
-                h,
-                lx + sw.saturating_sub(sg.w) / 2,
-                pill_y + pill_h.saturating_sub(sg.h) / 2,
-                &sg,
-                fg,
-            );
-            self.header_hits.push(HeaderButtonHit {
-                x: lx,
-                y: pill_y,
-                w: sw,
-                h: pill_h,
-                action: HeaderAction::SwitchShell(shell_id),
-            });
-            lx += sw + gap;
         }
 
         // 3. Render VT100 cell grid (zero-alloc glyph borrowing + optional Viewer-side theme redraw)
@@ -3370,6 +3392,88 @@ impl EmbeddedTerminal {
                 });
                 ry += row_h;
             }
+        } else if self.new_shell_menu_open {
+            let shell_choices: Vec<(Option<String>, String)> = if self.available_shells.is_empty() {
+                vec![(None, "默认 Shell".to_string())]
+            } else {
+                self.available_shells
+                    .iter()
+                    .map(|(id, lbl)| (Some(id.clone()), lbl.clone()))
+                    .collect()
+            };
+            let row_h = (30.0 * s).round() as u32;
+            let cap_h = (22.0 * s).round() as u32;
+            let pad_p = (8.0 * s).round() as u32;
+            let mut max_lbl_w = (170.0 * s).round() as u32;
+            for (_, lbl) in &shell_choices {
+                let row_txt = format!(">_  {lbl}");
+                let g = atlas.get_ui_label(&row_txt, ui_px, false);
+                max_lbl_w = max_lbl_w.max(g.w + (44.0 * s).round() as u32);
+            }
+            let pop_w = max_lbl_w
+                .clamp((204.0 * s).round() as u32, (288.0 * s).round() as u32)
+                .min(w.saturating_sub(24));
+            let pop_h = pad_p * 2 + cap_h + (4.0 * s).round() as u32 + row_h * (shell_choices.len() as u32);
+            let anchor_right = self
+                .new_btn_rect
+                .map(|(bx, _, bw, _)| bx + bw)
+                .unwrap_or_else(|| w.saturating_sub((20.0 * s).round() as u32));
+            let px = anchor_right
+                .saturating_sub(pop_w)
+                .clamp((10.0 * s).round() as u32, w.saturating_sub(pop_w + (10.0 * s).round() as u32).max(1));
+            let py = self.header_h + (6.0 * s).round() as u32;
+
+            fill_rect(pixels, w, h, px, py, pop_w, pop_h, [22, 26, 40, 252]);
+            fill_rect(pixels, w, h, px, py, pop_w, 1, [99, 102, 241, 185]);
+            fill_rect(pixels, w, h, px, py + pop_h.saturating_sub(1), pop_w, 1, [99, 102, 241, 185]);
+            fill_rect(pixels, w, h, px, py, 1, pop_h, [99, 102, 241, 145]);
+            fill_rect(pixels, w, h, px + pop_w.saturating_sub(1), py, 1, pop_h, [99, 102, 241, 145]);
+
+            let mut ry = py + pad_p;
+            let cap_g = atlas.get_ui_label("新建终端 · 选择 Shell", ui_px, false).clone();
+            blit_glyph_clipped(
+                pixels,
+                w,
+                h,
+                px + pad_p + (6.0 * s).round() as u32,
+                ry + cap_h.saturating_sub(cap_g.h) / 2,
+                pop_w.saturating_sub(pad_p * 2 + 12),
+                &cap_g,
+                PILL_MUTED,
+            );
+            ry += cap_h + (4.0 * s).round() as u32;
+
+            for (shell_opt, shell_lbl) in shell_choices {
+                let row_x = px + pad_p;
+                let row_w = pop_w.saturating_sub(pad_p * 2);
+                let hov = hover_px
+                    .is_some_and(|(hx, hy)| hx >= row_x && hx < row_x + row_w && hy >= ry && hy < ry + row_h);
+                if hov {
+                    fill_rect(pixels, w, h, row_x, ry, row_w, row_h.saturating_sub(2), PILL_ACTIVE_BG);
+                } else {
+                    fill_rect(pixels, w, h, row_x, ry, row_w, row_h.saturating_sub(2), [30, 35, 53, 255]);
+                }
+                let row_txt = format!(">_  {shell_lbl}");
+                let rg = atlas.get_ui_label(&row_txt, ui_px, hov).clone();
+                blit_glyph_clipped(
+                    pixels,
+                    w,
+                    h,
+                    row_x + (8.0 * s).round() as u32,
+                    ry + row_h.saturating_sub(rg.h) / 2,
+                    row_w.saturating_sub((16.0 * s).round() as u32),
+                    &rg,
+                    if hov { [255, 255, 255, 255] } else { PILL_TEXT },
+                );
+                self.floating_hits.push(HeaderButtonHit {
+                    x: row_x,
+                    y: ry,
+                    w: row_w,
+                    h: row_h,
+                    action: HeaderAction::OpenNewTerminalWithShell(shell_opt),
+                });
+                ry += row_h;
+            }
         }
     }
 }
@@ -3534,5 +3638,50 @@ mod tests {
             .map(|(i, c)| (i as u16, c))
             .collect();
         assert_eq!(classify_restyled_row(&err_row), RowSemanticStyle::Error);
+    }
+
+    #[test]
+    fn header_new_shell_menu_and_readonly_shell_label() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut term = EmbeddedTerminal::new(
+            TerminalLaunchSpec {
+                terminal_id: 7,
+                session_id: 1,
+                peer_label: "WIN-HOST".into(),
+                active_shell: "pwsh".into(),
+                available_shells: vec![
+                    ("pwsh".into(), "PowerShell 7".into()),
+                    ("cmd".into(), "CMD".into()),
+                    ("wsl".into(), "WSL".into()),
+                ],
+                os_name: "Windows".into(),
+                elevated_tag: None,
+                initial_cols: 100,
+                initial_rows: 30,
+                tx_to_net: tx,
+            },
+            1,
+        );
+        assert_eq!(term.current_shell_display_label(), "PowerShell 7");
+        assert!(!term.new_shell_menu_open);
+
+        assert_eq!(
+            term.handle_header_action(HeaderAction::ToggleNewShellMenu),
+            TerminalUiOutcome::Redraw
+        );
+        assert!(term.new_shell_menu_open);
+
+        assert_eq!(
+            term.handle_header_action(HeaderAction::OpenNewTerminalWithShell(Some("cmd".into()))),
+            TerminalUiOutcome::Redraw
+        );
+        assert!(!term.new_shell_menu_open);
+        match rx.try_recv().expect("expected OpenNewWindow outbound command") {
+            TerminalOutbound::OpenNewWindow { shell, cols, rows } => {
+                assert_eq!(shell.as_deref(), Some("cmd"));
+                assert_eq!((cols, rows), (100, 30));
+            }
+            other => panic!("unexpected outbound: {other:?}"),
+        }
     }
 }

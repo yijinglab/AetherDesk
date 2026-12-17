@@ -1359,6 +1359,8 @@ pub enum ViewportAction {
         cols: u16,
         rows: u16,
     },
+    /// Queries the currently active Host for its supported native shell choices without spawning a PTY.
+    ListRemoteTerminalShells,
     SetVddResolution {
         width: u32,
         height: u32,
@@ -1479,13 +1481,12 @@ pub enum ViewportEvent {
         terminal_id: u64,
         bytes: Vec<u8>,
     },
-    /// Updates a terminal tab after switching to a different shell on the Host.
-    TerminalShellSwitched {
-        terminal_id: u64,
-        active_shell: String,
+    /// Updates the detected supported shells & OS display name for a specific Host session.
+    UpdateHostTerminalShells {
+        session_id: u64,
         available_shells: Vec<(String, String)>,
         os_name: String,
-        elevated_tag: Option<String>,
+        error: Option<String>,
     },
     /// Notifies a terminal tab that the remote shell process exited.
     TerminalExited {
@@ -1623,8 +1624,18 @@ struct GpuVideoState {
     active_session_id: u64,
     /// Remembers per-Host whether the user was viewing desktop (`None`) or a terminal (`Some(tid)`).
     last_terminal_by_session: HashMap<u64, Option<u64>>,
+    /// Per-Host cached native shell catalog (`(shell_id, label)`, OS name, loaded flag, optional error).
+    host_shells_by_session: HashMap<u64, HostShellCatalog>,
     /// Tracks whether the viewport window currently owns OS keyboard focus (solid vs hollow cursor).
     window_focused: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HostShellCatalog {
+    shells: Vec<(String, String)>,
+    os_name: String,
+    loaded: bool,
+    error: Option<String>,
 }
 
 fn try_create_surface_adapter(
@@ -1941,6 +1952,7 @@ impl GpuVideoState {
             active_terminal_id: None,
             active_session_id: 0,
             last_terminal_by_session: HashMap::new(),
+            host_shells_by_session: HashMap::new(),
             window_focused: true,
         };
         st.sync_terminal_font_overlay();
@@ -1983,6 +1995,27 @@ impl GpuVideoState {
         tabs.sort_by_key(|(idx, _)| *idx);
         self.overlay_state.terminals = tabs.into_iter().map(|(_, info)| info).collect();
         self.overlay_state.active_terminal_id = active_tid;
+
+        if let Some(cat) = self.host_shells_by_session.get(&sid) {
+            self.overlay_state.terminal_available_shells = cat.shells.clone();
+            self.overlay_state.terminal_host_os = cat.os_name.clone();
+            self.overlay_state.terminal_shells_loading = !cat.loaded && cat.shells.is_empty();
+            self.overlay_state.terminal_shells_error = cat.error.clone();
+        } else if let Some(term) = self
+            .terminals
+            .iter()
+            .find(|t| t.session_id == sid && !t.available_shells.is_empty())
+        {
+            self.overlay_state.terminal_available_shells = term.available_shells.clone();
+            self.overlay_state.terminal_host_os = term.os_name.clone();
+            self.overlay_state.terminal_shells_loading = false;
+            self.overlay_state.terminal_shells_error = None;
+        } else {
+            self.overlay_state.terminal_available_shells.clear();
+            self.overlay_state.terminal_host_os.clear();
+            self.overlay_state.terminal_shells_loading = false;
+            self.overlay_state.terminal_shells_error = None;
+        }
         self.overlay_state.dirty = true;
     }
 
@@ -2033,6 +2066,7 @@ impl GpuVideoState {
         }
         self.terminals.retain(|t| t.session_id != session_id);
         self.last_terminal_by_session.remove(&session_id);
+        self.host_shells_by_session.remove(&session_id);
         if self.active_session_id == session_id {
             self.active_terminal_id = None;
             self.sync_terminal_overlay();
@@ -2045,6 +2079,7 @@ impl GpuVideoState {
         }
         self.terminals.clear();
         self.last_terminal_by_session.clear();
+        self.host_shells_by_session.clear();
         self.active_terminal_id = None;
         self.sync_terminal_overlay();
     }
@@ -3078,6 +3113,8 @@ struct ViewportApp {
     pending_toolbar_event: Option<ViewportEvent>,
     /// Buffers any initial `UpdateSessionTabs` event that arrives before `resumed()` builds `gpu`.
     pending_session_tabs_event: Option<ViewportEvent>,
+    /// Buffers early `UpdateHostTerminalShells` events arriving before `resumed()` builds `gpu`.
+    pending_host_shells_events: Vec<ViewportEvent>,
     /// Fractional wheel-delta accumulators (in Win32 `WHEEL_DELTA = 120` units) so high-rate
     /// precision trackpad / smooth-wheel `PixelDelta` events never truncate sub-unit motion.
     wheel_accum_x: f64,
@@ -3841,14 +3878,28 @@ impl ViewportApp {
                 }
             }
             C::TogglePopover(pop) => {
+                let mut should_query_shells = false;
                 if let Some(gpu) = &mut self.gpu {
-                    gpu.overlay_state.open_popover = if gpu.overlay_state.open_popover == Some(pop) {
-                        None
-                    } else {
-                        Some(pop)
-                    };
+                    let opening = gpu.overlay_state.open_popover != Some(pop);
+                    gpu.overlay_state.open_popover = if opening { Some(pop) } else { None };
+                    if opening && pop == overlay::OverlayPopover::TerminalSwitcher {
+                        let sid = gpu.active_session_id;
+                        let need_fetch = match gpu.host_shells_by_session.get(&sid) {
+                            None => true,
+                            Some(cat) => cat.shells.is_empty() && cat.error.is_none(),
+                        };
+                        if need_fetch {
+                            gpu.overlay_state.terminal_shells_loading = true;
+                            should_query_shells = true;
+                        }
+                    }
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
+                }
+                if should_query_shells {
+                    if let Some(tx) = &self.action_tx {
+                        let _ = tx.send(ViewportAction::ListRemoteTerminalShells);
+                    }
                 }
                 self.refresh_cursor_over_ui(event_loop);
             }
@@ -3944,7 +3995,7 @@ impl ViewportApp {
                     let _ = tx.send(ViewportAction::RemoveVirtualDisplay);
                 }
             }
-            C::OpenRemoteTerminal => {
+            C::OpenRemoteTerminal(shell) => {
                 let (cols, rows) = if let Some(gpu) = &mut self.gpu {
                     if gpu.overlay_state.open_popover.is_some() {
                         gpu.overlay_state.open_popover = None;
@@ -3957,11 +4008,7 @@ impl ViewportApp {
                 };
                 self.refresh_cursor_over_ui(event_loop);
                 if let Some(tx) = &self.action_tx {
-                    let _ = tx.send(ViewportAction::OpenRemoteTerminal {
-                        shell: None,
-                        cols,
-                        rows,
-                    });
+                    let _ = tx.send(ViewportAction::OpenRemoteTerminal { shell, cols, rows });
                 }
             }
             C::SwitchTerminal(tid) => {
@@ -3977,13 +4024,7 @@ impl ViewportApp {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.close_terminal(tid);
                     if gpu.overlay_state.terminals.is_empty()
-                        && matches!(
-                            gpu.overlay_state.open_popover,
-                            Some(
-                                overlay::OverlayPopover::TerminalSwitcher
-                                    | overlay::OverlayPopover::TerminalFont
-                            )
-                        )
+                        && gpu.overlay_state.open_popover == Some(overlay::OverlayPopover::TerminalFont)
                     {
                         gpu.overlay_state.open_popover = None;
                     }
@@ -4746,6 +4787,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         if let Some(pending_tabs) = self.pending_session_tabs_event.take() {
                             self.user_event(event_loop, pending_tabs);
                         }
+                        for pending_shells in std::mem::take(&mut self.pending_host_shells_events) {
+                            self.user_event(event_loop, pending_shells);
+                        }
                         self.report_surface_size(size);
                         self.sync_cursor_inside_video(event_loop);
                     }
@@ -5054,6 +5098,17 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     }
                     let sid = spec.session_id;
                     let tid = spec.terminal_id;
+                    if !spec.available_shells.is_empty() {
+                        gpu.host_shells_by_session.insert(
+                            sid,
+                            HostShellCatalog {
+                                shells: spec.available_shells.clone(),
+                                os_name: spec.os_name.clone(),
+                                loaded: true,
+                                error: None,
+                            },
+                        );
+                    }
                     // Reuse the lowest freed slot number (`1, 2, 3, ...`) for this Host so
                     // closing `终端 2` and creating a new terminal gives `终端 2` again.
                     let next_num = (1u32..)
@@ -5115,33 +5170,50 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     }
                 }
             }
-            ViewportEvent::TerminalShellSwitched {
-                terminal_id,
-                active_shell,
+            ViewportEvent::UpdateHostTerminalShells {
+                session_id,
                 available_shells,
                 os_name,
-                elevated_tag,
+                error,
             } => {
                 if let Some(gpu) = &mut self.gpu {
-                    let mut belongs_to_active_host = false;
-                    if let Some(term) = gpu
-                        .terminals
-                        .iter_mut()
-                        .find(|t| t.terminal_id == terminal_id)
-                    {
-                        term.on_shell_switched(active_shell, available_shells, os_name, elevated_tag);
-                        belongs_to_active_host = term.session_id == gpu.active_session_id;
+                    if gpu.active_session_id == 0 && session_id != 0 {
+                        gpu.active_session_id = session_id;
                     }
-                    if belongs_to_active_host {
+                    let should_preserve_existing = available_shells.is_empty()
+                        && error.is_none()
+                        && gpu
+                            .host_shells_by_session
+                            .get(&session_id)
+                            .is_some_and(|c| !c.shells.is_empty());
+                    if !should_preserve_existing {
+                        gpu.host_shells_by_session.insert(
+                            session_id,
+                            HostShellCatalog {
+                                shells: available_shells,
+                                os_name,
+                                loaded: true,
+                                error,
+                            },
+                        );
+                    }
+                    if gpu.active_session_id == session_id {
                         gpu.sync_terminal_overlay();
+                        if gpu.overlay_state.open_popover
+                            == Some(overlay::OverlayPopover::TerminalSwitcher)
+                        {
+                            gpu.render_current();
+                        }
                     }
-                    if gpu.active_terminal_id == Some(terminal_id)
-                        || (belongs_to_active_host
-                            && gpu.overlay_state.open_popover
-                                == Some(overlay::OverlayPopover::TerminalSwitcher))
-                    {
-                        gpu.render_current();
-                    }
+                } else {
+                    self.pending_host_shells_events.push(
+                        ViewportEvent::UpdateHostTerminalShells {
+                            session_id,
+                            available_shells,
+                            os_name,
+                            error,
+                        },
+                    );
                 }
             }
             ViewportEvent::TerminalExited { terminal_id, code } => {
@@ -6556,6 +6628,7 @@ pub fn run_viewport_blocking(
         proxy: sinks.proxy,
         pending_toolbar_event: None,
         pending_session_tabs_event: None,
+        pending_host_shells_events: Vec::new(),
         wheel_accum_x: 0.0,
         wheel_accum_y: 0.0,
         fast_move: sinks.fast_move,
