@@ -5227,7 +5227,8 @@ async fn run_viewer_streams(
                                 }
                             }
                         });
-                        if let Some(prev) = vid_slot.lock().replace(reader) {
+                        let prev_vid = vid_slot.lock().replace(reader);
+                        if let Some(prev) = prev_vid {
                             prev.abort();
                         }
                     }
@@ -5263,7 +5264,8 @@ async fn run_viewer_streams(
                                 }
                             }
                         });
-                        if let Some(prev) = btl_slot.lock().replace(reader) {
+                        let prev_btl = btl_slot.lock().replace(reader);
+                        if let Some(prev) = prev_btl {
                             prev.abort();
                         }
                     }
@@ -5275,10 +5277,12 @@ async fn run_viewer_streams(
         for h in accept_tasks {
             h.abort();
         }
-        if let Some(prev) = active_rel_video.lock().take() {
+        let prev_vid = active_rel_video.lock().take();
+        if let Some(prev) = prev_vid {
             prev.abort();
         }
-        if let Some(prev) = active_btl_reader.lock().take() {
+        let prev_btl = active_btl_reader.lock().take();
+        if let Some(prev) = prev_btl {
             prev.abort();
         }
     });
