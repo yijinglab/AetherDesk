@@ -30,6 +30,42 @@ pub const fn align_gpu_row_bytes(bytes: usize) -> usize {
     (bytes + (GPU_ROW_ALIGNMENT - 1)) & !(GPU_ROW_ALIGNMENT - 1)
 }
 
+/// Validates and clamps `(y_end, uv_end)` strictly inside `mapped_limit` for a mapped NV12 surface.
+///
+/// Crucially, the last row of a planar NV12 surface only guarantees `width` valid bytes (not full
+/// `pitch` bytes), so clamping `y_end` and `uv_end` to `mapped_limit` prevents reading trailing
+/// padding bytes across a 4 KiB virtual memory guard page (`0xC0000005`).
+#[inline]
+pub fn compute_safe_nv12_mapped_ranges(
+    width: usize,
+    height: usize,
+    pitch: usize,
+    uv_base: usize,
+    mapped_limit: usize,
+) -> Option<(usize, usize)> {
+    let ch = height / 2;
+    if width < 2 || height < 2 || ch == 0 || pitch < width {
+        return None;
+    }
+    let y_min = height.checked_sub(1)?.checked_mul(pitch)?.checked_add(width)?;
+    let uv_min = ch.checked_sub(1)?.checked_mul(pitch)?.checked_add(width)?;
+    let uv_min_end = uv_base.checked_add(uv_min)?;
+    if mapped_limit < y_min || mapped_limit < uv_min_end {
+        return None;
+    }
+    let y_end = pitch
+        .checked_mul(height)
+        .map_or(y_min, |full| full.min(mapped_limit));
+    let uv_end = pitch
+        .checked_mul(ch)
+        .and_then(|full| uv_base.checked_add(full))
+        .map_or(uv_min_end, |full_end| full_end.min(mapped_limit));
+    if y_end < y_min || uv_end < uv_min_end {
+        return None;
+    }
+    Some((y_end, uv_end))
+}
+
 /// Borrowed view over a locked hardware NV12 surface (Y plane + interleaved UV plane with
 /// native hardware row strides, zero intermediate CPU copy).
 pub struct LockedNv12View<'a> {
@@ -211,19 +247,91 @@ mod macos_surface {
 
 #[cfg(target_os = "windows")]
 mod windows_surface {
-    use super::LockedNv12View;
+    use super::{compute_safe_nv12_mapped_ranges, LockedNv12View};
+    use std::sync::Arc;
     use windows::{
         core::Interface,
-        Win32::Graphics::Direct3D11::{
-            ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource, ID3D11Texture2D,
-            D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+        Win32::{
+            Foundation::{BOOL, HANDLE},
+            Graphics::Direct3D11::{
+                ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource,
+                ID3D11Texture2D, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+            },
+            Media::MediaFoundation::IMFDXGIDeviceManager,
         },
     };
+
+    /// Reference-counted `IMFDXGIDeviceManager` + opened device `HANDLE` shared between the DXVA
+    /// decoder and any in-flight zero-copy render frames so `LockDevice`/`UnlockDevice` stays valid
+    /// and synchronized across threads and `CloseDeviceHandle` only runs after all frames drop.
+    pub struct SharedDxgiManagerHandle {
+        manager: IMFDXGIDeviceManager,
+        handle: Option<HANDLE>,
+    }
+
+    // SAFETY: `IMFDXGIDeviceManager` is documented by Microsoft as free-threaded for
+    // `LockDevice`/`UnlockDevice`/`CloseDeviceHandle`.
+    unsafe impl Send for SharedDxgiManagerHandle {}
+    unsafe impl Sync for SharedDxgiManagerHandle {}
+
+    impl std::fmt::Debug for SharedDxgiManagerHandle {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("SharedDxgiManagerHandle")
+                .field("has_handle", &self.handle.is_some())
+                .finish()
+        }
+    }
+
+    impl SharedDxgiManagerHandle {
+        pub fn new(manager: IMFDXGIDeviceManager, handle: Option<HANDLE>) -> Self {
+            Self { manager, handle }
+        }
+
+        pub fn lock_device(&self) -> bool {
+            let Some(h) = self.handle else {
+                return false;
+            };
+            unsafe {
+                let mut raw_dev: *mut core::ffi::c_void = std::ptr::null_mut();
+                if self
+                    .manager
+                    .LockDevice(h, &ID3D11Device::IID, &mut raw_dev, BOOL(1))
+                    .is_ok()
+                {
+                    if !raw_dev.is_null() {
+                        drop(ID3D11Device::from_raw(raw_dev));
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+
+        pub fn unlock_device(&self) {
+            if let Some(h) = self.handle {
+                unsafe {
+                    let _ = self.manager.UnlockDevice(h, BOOL(0));
+                }
+            }
+        }
+    }
+
+    impl Drop for SharedDxgiManagerHandle {
+        fn drop(&mut self) {
+            if let Some(h) = self.handle.take() {
+                unsafe {
+                    let _ = self.manager.CloseDeviceHandle(h);
+                }
+            }
+        }
+    }
 
     struct D3d11MapGuard<'a> {
         context: &'a ID3D11DeviceContext,
         resource: ID3D11Resource,
         multithread: Option<&'a ID3D11Multithread>,
+        dxgi_manager: Option<&'a SharedDxgiManagerHandle>,
     }
 
     impl Drop for D3d11MapGuard<'_> {
@@ -234,22 +342,30 @@ mod windows_surface {
                     mt.Leave();
                 }
             }
+            if let Some(mgr) = self.dxgi_manager {
+                mgr.unlock_device();
+            }
         }
     }
 
     /// Direct D3D11 linear staging NV12 surface handed straight from the DXVA hardware decoder
-    /// to `aether-render`, bypassing per-frame CPU `Vec<u8>` buffer copies.
+    /// to `aether-render`, bypassing per-frame CPU `Vec<u8>` buffer copies while holding exclusive
+    /// `Arc<ID3D11Texture2D>` lifetime ownership and full `IMFDXGIDeviceManager` + `ID3D11Multithread`
+    /// synchronization.
     pub struct WinD3d11ZeroCopySurface {
         context: ID3D11DeviceContext,
         multithread: Option<ID3D11Multithread>,
-        texture: ID3D11Texture2D,
+        dxgi_manager: Option<Arc<SharedDxgiManagerHandle>>,
+        texture: Arc<ID3D11Texture2D>,
         width: u32,
         height: u32,
         uv_base: usize,
         min_mapped_bytes: usize,
     }
 
-    // SAFETY: Every `ID3D11DeviceContext::Map`/`Unmap` is serialized under `ID3D11Multithread::Enter`.
+    // SAFETY: Every `ID3D11DeviceContext::Map`/`Unmap` is serialized under outer
+    // `IMFDXGIDeviceManager::LockDevice` + inner `ID3D11Multithread::Enter` (matching decoder lock
+    // order), and the decoder never reuses `texture` while `Arc::strong_count > 1`.
     unsafe impl Send for WinD3d11ZeroCopySurface {}
     unsafe impl Sync for WinD3d11ZeroCopySurface {}
 
@@ -264,10 +380,12 @@ mod windows_surface {
     }
 
     impl WinD3d11ZeroCopySurface {
+        #[allow(clippy::too_many_arguments)]
         pub fn new(
             context: ID3D11DeviceContext,
             multithread: Option<ID3D11Multithread>,
-            texture: ID3D11Texture2D,
+            dxgi_manager: Option<Arc<SharedDxgiManagerHandle>>,
+            texture: Arc<ID3D11Texture2D>,
             width: u32,
             height: u32,
             uv_base: usize,
@@ -276,6 +394,7 @@ mod windows_surface {
             Self {
                 context,
                 multithread,
+                dxgi_manager,
                 texture,
                 width: width & !1,
                 height: height & !1,
@@ -293,7 +412,11 @@ mod windows_surface {
         }
 
         pub fn with_locked_nv12<R>(&self, f: impl FnOnce(LockedNv12View<'_>) -> R) -> Option<R> {
-            let resource: ID3D11Resource = self.texture.cast().ok()?;
+            let resource: ID3D11Resource = self.texture.as_ref().cast().ok()?;
+            let locked_mgr = self
+                .dxgi_manager
+                .as_deref()
+                .filter(|mgr| mgr.lock_device());
             unsafe {
                 if let Some(ref mt) = self.multithread {
                     mt.Enter();
@@ -307,12 +430,16 @@ mod windows_surface {
                     if let Some(ref mt) = self.multithread {
                         mt.Leave();
                     }
+                    if let Some(mgr) = locked_mgr {
+                        mgr.unlock_device();
+                    }
                     return None;
                 }
                 let _guard = D3d11MapGuard {
                     context: &self.context,
                     resource,
                     multithread: self.multithread.as_ref(),
+                    dxgi_manager: locked_mgr,
                 };
                 if mapped.pData.is_null() || mapped.RowPitch == 0 {
                     return None;
@@ -320,24 +447,14 @@ mod windows_surface {
                 let pitch = mapped.RowPitch as usize;
                 let w = self.width as usize;
                 let h = self.height as usize;
-                let ch = h / 2;
-                if pitch < w {
-                    return None;
-                }
-                let y_len = pitch.checked_mul(h)?;
-                let uv_len = pitch.checked_mul(ch)?;
-                let uv_end = self.uv_base.checked_add(uv_len)?;
-                let total = (mapped.DepthPitch as usize)
-                    .max(self.min_mapped_bytes)
-                    .max(uv_end);
-                if total < uv_end || total < y_len {
-                    return None;
-                }
-                let raw = std::slice::from_raw_parts(mapped.pData as *const u8, total);
+                let mapped_limit = (mapped.DepthPitch as usize).max(self.min_mapped_bytes);
+                let (y_end, uv_end) =
+                    compute_safe_nv12_mapped_ranges(w, h, pitch, self.uv_base, mapped_limit)?;
+                let raw = std::slice::from_raw_parts(mapped.pData as *const u8, mapped_limit);
                 Some(f(LockedNv12View {
                     width: self.width,
                     height: self.height,
-                    y_bytes: &raw[..y_len],
+                    y_bytes: &raw[..y_end],
                     y_stride: pitch,
                     uv_bytes: &raw[self.uv_base..uv_end],
                     uv_stride: pitch,
@@ -346,6 +463,9 @@ mod windows_surface {
         }
     }
 }
+
+#[cfg(target_os = "windows")]
+pub use windows_surface::SharedDxgiManagerHandle;
 
 /// Platform-native GPU / DMA zero-copy decoded NV12 surface.
 #[derive(Debug)]
@@ -373,10 +493,12 @@ impl GpuDecodedSurface {
     }
 
     #[cfg(target_os = "windows")]
+    #[allow(clippy::too_many_arguments)]
     pub fn from_win_d3d11_staging(
         context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
         multithread: Option<windows::Win32::Graphics::Direct3D11::ID3D11Multithread>,
-        texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        dxgi_manager: Option<Arc<SharedDxgiManagerHandle>>,
+        texture: Arc<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
         width: u32,
         height: u32,
         uv_base: usize,
@@ -386,6 +508,7 @@ impl GpuDecodedSurface {
             windows_surface::WinD3d11ZeroCopySurface::new(
                 context,
                 multithread,
+                dxgi_manager,
                 texture,
                 width,
                 height,
@@ -505,5 +628,32 @@ mod tests {
         assert!(surf.copy_into_tight_nv12(&mut y_back, &mut uv_back));
         assert_eq!(y_back, y_src);
         assert_eq!(uv_back, uv_src);
+    }
+
+    #[test]
+    fn compute_safe_nv12_mapped_ranges_never_overreads_guard_page() {
+        // 1920x1080 with 2048 pitch; driver DepthPitch ends exactly at last valid UV pixel
+        // (omitting the final 128 bytes of trailing row padding).
+        let (w, h, pitch) = (1920usize, 1080usize, 2048usize);
+        let uv_base = pitch * h;
+        let min_tail_end = uv_base + (h / 2 - 1) * pitch + w;
+        let (y_end, uv_end) =
+            compute_safe_nv12_mapped_ranges(w, h, pitch, uv_base, min_tail_end).unwrap();
+        assert_eq!(y_end, pitch * h);
+        assert_eq!(uv_end, min_tail_end);
+        assert!(uv_end <= min_tail_end);
+
+        // Even 1 byte short of the last valid UV pixel must be rejected safely.
+        assert_eq!(
+            compute_safe_nv12_mapped_ranges(w, h, pitch, uv_base, min_tail_end - 1),
+            None
+        );
+
+        // Full DepthPitch allows full pitch-aligned UV length cleanly.
+        let full_end = uv_base + (h / 2) * pitch;
+        assert_eq!(
+            compute_safe_nv12_mapped_ranges(w, h, pitch, uv_base, full_end),
+            Some((pitch * h, full_end))
+        );
     }
 }

@@ -3229,6 +3229,11 @@ impl ViewerSession {
             .collect()
     }
 
+    /// Clones the underlying QUIC [`Endpoint`] handle so callers can close it cleanly on teardown.
+    pub fn endpoint_handle(&self) -> Endpoint {
+        self._keepalive_endpoint.clone()
+    }
+
     pub async fn send_control(&mut self, msg: &ControlMessage) -> anyhow::Result<()> {
         write_control_msg(&mut self.ctrl_tx, msg).await
     }
@@ -4032,6 +4037,35 @@ pub async fn list_remote_terminal_shells(
 
 static CLIPBOARD_BATCH_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Awaits one async clipboard-transfer step up to `timeout` while polling `active_gen != my_gen`
+/// every 120 ms so a superseded transfer cancels cleanly with `tx.reset(2)` even while waiting on
+/// `open_bi()`, peer `Accept`/`Complete`, or a congested relay write.
+async fn await_clipboard_step<T>(
+    fut: impl std::future::Future<Output = anyhow::Result<T>>,
+    active_gen: &AtomicU64,
+    my_gen: u64,
+    timeout: Duration,
+) -> anyhow::Result<Option<T>> {
+    tokio::pin!(fut);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut poll = tokio::time::interval(Duration::from_millis(120));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    poll.tick().await;
+    loop {
+        tokio::select! {
+            res = &mut fut => return res.map(Some),
+            _ = poll.tick() => {
+                if active_gen.load(Ordering::Relaxed) != my_gen {
+                    return Ok(None);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    anyhow::bail!("clipboard transfer step timed out after {}s", timeout.as_secs());
+                }
+            }
+        }
+    }
+}
+
 /// Sends a lossless PNG clipboard image (`width x height`) to the peer over a dedicated
 /// low-priority (`-10`) QUIC BiStream so bulk image data never blocks video ACKs or input.
 /// Returns `Ok(false)` if superseded mid-flight by a newer local `Ctrl+C` (`active_gen != my_gen`).
@@ -4057,24 +4091,55 @@ pub async fn send_clipboard_image(
     }
     let blake3_hash = *blake3::hash(png_bytes).as_bytes();
 
-    let (mut tx, mut rx) = conn
-        .open_bi()
-        .await
-        .context("failed to open clipboard image stream")?;
+    let Some((mut tx, mut rx)) = await_clipboard_step(
+        async {
+            conn.open_bi()
+                .await
+                .context("failed to open clipboard image stream")
+        },
+        active_gen,
+        my_gen,
+        Duration::from_secs(12),
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
     let _ = tx.set_priority(-10);
 
-    write_file_frame(
-        &mut tx,
-        &FileTransferFrame::ClipboardImageOffer {
-            width,
-            height,
-            png_size: png_bytes.len() as u64,
-            blake3_hash,
-        },
+    if await_clipboard_step(
+        write_file_frame(
+            &mut tx,
+            &FileTransferFrame::ClipboardImageOffer {
+                width,
+                height,
+                png_size: png_bytes.len() as u64,
+                blake3_hash,
+            },
+        ),
+        active_gen,
+        my_gen,
+        Duration::from_secs(12),
     )
-    .await?;
+    .await?
+    .is_none()
+    {
+        let _ = tx.reset(2u32.into());
+        return Ok(false);
+    }
 
-    match read_file_frame(&mut rx).await? {
+    let Some(accept_frame) = await_clipboard_step(
+        read_file_frame(&mut rx),
+        active_gen,
+        my_gen,
+        Duration::from_secs(15),
+    )
+    .await?
+    else {
+        let _ = tx.reset(2u32.into());
+        return Ok(false);
+    };
+    match accept_frame {
         FileTransferFrame::Accept { accepted: true, .. } => {}
         FileTransferFrame::Accept {
             accepted: false,
@@ -4093,17 +4158,37 @@ pub async fn send_clipboard_image(
             let _ = tx.reset(2u32.into());
             return Ok(false);
         }
-        write_file_frame(
-            &mut tx,
-            &FileTransferFrame::Chunk {
-                data: chunk.to_vec(),
-            },
+        if await_clipboard_step(
+            write_file_frame(
+                &mut tx,
+                &FileTransferFrame::Chunk {
+                    data: chunk.to_vec(),
+                },
+            ),
+            active_gen,
+            my_gen,
+            Duration::from_secs(20),
         )
-        .await?;
+        .await?
+        .is_none()
+        {
+            let _ = tx.reset(2u32.into());
+            return Ok(false);
+        }
     }
     let _ = tx.finish();
 
-    match read_file_frame(&mut rx).await? {
+    let Some(complete_frame) = await_clipboard_step(
+        read_file_frame(&mut rx),
+        active_gen,
+        my_gen,
+        Duration::from_secs(15),
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    match complete_frame {
         FileTransferFrame::Complete { ok: true, .. } => Ok(true),
         FileTransferFrame::Complete { error, .. } => anyhow::bail!(
             "peer failed to apply clipboard image: {}",
@@ -4405,22 +4490,53 @@ pub async fn send_clipboard_files(
     let total_bytes = manifest.total_bytes;
     let top_level_count = manifest.top_level_count;
 
-    let (mut tx, mut rx) = conn
-        .open_bi()
-        .await
-        .context("failed to open clipboard files stream")?;
+    let Some((mut tx, mut rx)) = await_clipboard_step(
+        async {
+            conn.open_bi()
+                .await
+                .context("failed to open clipboard files stream")
+        },
+        active_gen,
+        my_gen,
+        Duration::from_secs(12),
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
     let _ = tx.set_priority(-10);
 
-    write_file_frame(
-        &mut tx,
-        &FileTransferFrame::ClipboardFilesOffer {
-            entries: wire_entries,
-            total_bytes,
-        },
+    if await_clipboard_step(
+        write_file_frame(
+            &mut tx,
+            &FileTransferFrame::ClipboardFilesOffer {
+                entries: wire_entries,
+                total_bytes,
+            },
+        ),
+        active_gen,
+        my_gen,
+        Duration::from_secs(12),
     )
-    .await?;
+    .await?
+    .is_none()
+    {
+        let _ = tx.reset(2u32.into());
+        return Ok(None);
+    }
 
-    match read_file_frame(&mut rx).await? {
+    let Some(accept_frame) = await_clipboard_step(
+        read_file_frame(&mut rx),
+        active_gen,
+        my_gen,
+        Duration::from_secs(15),
+    )
+    .await?
+    else {
+        let _ = tx.reset(2u32.into());
+        return Ok(None);
+    };
+    match accept_frame {
         FileTransferFrame::Accept { accepted: true, .. } => {}
         FileTransferFrame::Accept {
             accepted: false,
@@ -4458,13 +4574,23 @@ pub async fn send_clipboard_files(
                 let _ = tx.reset(3u32.into());
                 anyhow::bail!("clipboard file {} shrank during transfer", entry.rel_path);
             }
-            write_file_frame(
-                &mut tx,
-                &FileTransferFrame::Chunk {
-                    data: buf[..n].to_vec(),
-                },
+            if await_clipboard_step(
+                write_file_frame(
+                    &mut tx,
+                    &FileTransferFrame::Chunk {
+                        data: buf[..n].to_vec(),
+                    },
+                ),
+                active_gen,
+                my_gen,
+                Duration::from_secs(20),
             )
-            .await?;
+            .await?
+            .is_none()
+            {
+                let _ = tx.reset(2u32.into());
+                return Ok(None);
+            }
             sent_file += n as u64;
             sent_total += n as u64;
             on_progress(sent_total, total_bytes);
@@ -4472,7 +4598,17 @@ pub async fn send_clipboard_files(
     }
     let _ = tx.finish();
 
-    match read_file_frame(&mut rx).await? {
+    let Some(complete_frame) = await_clipboard_step(
+        read_file_frame(&mut rx),
+        active_gen,
+        my_gen,
+        Duration::from_secs(20),
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    match complete_frame {
         FileTransferFrame::Complete { ok: true, .. } => Ok(Some(top_level_count)),
         FileTransferFrame::Complete { error, .. } => anyhow::bail!(
             "peer failed to stage clipboard files: {}",
@@ -7199,6 +7335,37 @@ mod tests {
         host_task.await.unwrap();
         host.shutdown().await;
         viewer.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_clipboard_step_cancels_on_superseded_gen_and_enforces_timeout() {
+        // 1. Superseded generation cancels a pending step cleanly without waiting for timeout.
+        let gen = Arc::new(AtomicU64::new(1));
+        let gen_bump = gen.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            gen_bump.store(2, Ordering::Relaxed);
+        });
+        let cancelled = await_clipboard_step(
+            std::future::pending::<anyhow::Result<()>>(),
+            &gen,
+            1,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("superseded step must return Ok(None)");
+        assert!(cancelled.is_none());
+
+        // 2. Stalled step hits bounded timeout instead of hanging indefinitely.
+        let gen2 = AtomicU64::new(7);
+        let timed_out = await_clipboard_step(
+            std::future::pending::<anyhow::Result<()>>(),
+            &gen2,
+            7,
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(timed_out.is_err());
     }
 }
 

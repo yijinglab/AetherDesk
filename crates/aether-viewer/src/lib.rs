@@ -3967,6 +3967,7 @@ async fn run_viewer_streams(
 ) -> SessionExitState {
     let epoch = Instant::now();
     let granted_caps = session.granted_caps;
+    let keepalive_ep = session.endpoint_handle();
     let local_iface_ips = session.local_interface_ips();
     let monitor_count = session.monitor_count.max(1);
     let active_monitor = Arc::new(AtomicU8::new(setup.start_monitor));
@@ -5063,6 +5064,8 @@ async fn run_viewer_streams(
     let udp_fp_hud = viewer_udp_fp.clone();
     let last_ctrl_rx_at = Arc::new(Mutex::new(Instant::now()));
     let last_ctrl_rx_fb = last_ctrl_rx_at.clone();
+    let local_watchdog_recovery = Arc::new(AtomicBool::new(false));
+    let watchdog_recovery_fb = local_watchdog_recovery.clone();
     let feedback_task = tokio::spawn(async move {
         let _ = aether_net::write_control_msg_bounded(
             &mut ctrl_tx,
@@ -5349,6 +5352,7 @@ async fn run_viewer_streams(
                     .is_err()
                     {
                         tracing::warn!("viewer control write stalled/failed; closing connection for recovery");
+                        watchdog_recovery_fb.store(true, Ordering::Release);
                         conn_hud.close(2u32.into(), b"ctrl_write_stalled");
                         break;
                     }
@@ -5386,6 +5390,7 @@ async fn run_viewer_streams(
                         .is_err()
                         {
                             tracing::warn!("viewer feedback control write stalled/failed; closing connection for recovery");
+                            watchdog_recovery_fb.store(true, Ordering::Release);
                             conn_hud.close(2u32.into(), b"ctrl_write_stalled");
                             break;
                         }
@@ -5418,6 +5423,7 @@ async fn run_viewer_streams(
                         tracing::warn!(
                             "viewer control channel silent for >=10s (no Pong/HostTelemetry); closing connection for auto-recovery"
                         );
+                        watchdog_recovery_fb.store(true, Ordering::Release);
                         conn_hud.close(2u32.into(), b"control_watchdog_timeout");
                         break;
                     }
@@ -5431,6 +5437,7 @@ async fn run_viewer_streams(
                     .is_err()
                     {
                         tracing::warn!("viewer Ping write stalled/failed; closing connection for recovery");
+                        watchdog_recovery_fb.store(true, Ordering::Release);
                         conn_hud.close(2u32.into(), b"ctrl_ping_stalled");
                         break;
                     }
@@ -5452,6 +5459,7 @@ async fn run_viewer_streams(
                     .is_err()
                     {
                         tracing::warn!("viewer periodic ReceiverFeedback write stalled/failed; closing connection for recovery");
+                        watchdog_recovery_fb.store(true, Ordering::Release);
                         conn_hud.close(2u32.into(), b"ctrl_fb_stalled");
                         break;
                     }
@@ -6238,29 +6246,20 @@ async fn run_viewer_streams(
     }
 
     let user_disc = local_user_disconnected.load(Ordering::Relaxed);
+    let watchdog_recovery = local_watchdog_recovery.load(Ordering::Acquire);
     let (close_summary, close_class) = aether_net::classify_quic_close(&conn_close_watch);
     tracing::info!(
-        "viewer stream loop ended ({exit_branch}): host_reason={:?}, user_disc={user_disc}, quic_close={close_summary} ({close_class:?})",
+        "viewer stream loop ended ({exit_branch}): host_reason={:?}, user_disc={user_disc}, watchdog_recovery={watchdog_recovery}, quic_close={close_summary} ({close_class:?})",
         host_disconnect_reason
     );
 
-    let reconnect_reason = if user_disc {
-        ReconnectReason::None
-    } else if host_disconnect_reason.as_deref() == Some(aether_proto::DISCONNECT_REASON_HOST_UPDATING)
-        || close_class == aether_net::QuicCloseClass::HostUpdatingRestart
-    {
-        ReconnectReason::HostUpdating
-    } else if host_disconnect_reason.as_deref()
-        == Some(aether_proto::DISCONNECT_REASON_TRANSPORT_INTERRUPTED)
-    {
-        ReconnectReason::NetworkInterrupted
-    } else if host_disconnect_reason.is_some()
-        || close_class == aether_net::QuicCloseClass::ExplicitUserDisconnect
-    {
-        ReconnectReason::None
-    } else {
-        ReconnectReason::NetworkInterrupted
-    };
+    let reconnect_reason = classify_viewer_reconnect_reason(
+        user_disc,
+        watchdog_recovery,
+        host_disconnect_reason.as_deref(),
+        &close_summary,
+        close_class,
+    );
 
     let actionable_host_err = if user_disc {
         None
@@ -6339,6 +6338,7 @@ async fn run_viewer_streams(
     if join_res.is_err() {
         tracing::warn!("viewer stream worker join exceeded 3s; detaching stalled worker to avoid reconnect hang");
     }
+    let _ = tokio::time::timeout(Duration::from_millis(600), keepalive_ep.close()).await;
 
     let res_out = *resolution_state.lock();
     let scale_out = *scale_state.lock();
@@ -6351,6 +6351,39 @@ async fn run_viewer_streams(
         audio_muted: muted_out,
         reconnect_reason,
         fatal_host_error: actionable_host_err,
+    }
+}
+
+/// Classifies why the Viewer's active QUIC session ended, ensuring internal watchdog/stall closes
+/// (`LocallyClosed` with `user_disc == false`) ALWAYS trigger seamless auto-reconnection instead
+/// of silently destroying the remote desktop window like a crash.
+fn classify_viewer_reconnect_reason(
+    user_disc: bool,
+    watchdog_recovery: bool,
+    host_disconnect_reason: Option<&str>,
+    close_summary: &str,
+    close_class: aether_net::QuicCloseClass,
+) -> ReconnectReason {
+    if user_disc {
+        ReconnectReason::None
+    } else if watchdog_recovery {
+        ReconnectReason::NetworkInterrupted
+    } else if host_disconnect_reason == Some(aether_proto::DISCONNECT_REASON_HOST_UPDATING)
+        || close_class == aether_net::QuicCloseClass::HostUpdatingRestart
+    {
+        ReconnectReason::HostUpdating
+    } else if host_disconnect_reason == Some(aether_proto::DISCONNECT_REASON_TRANSPORT_INTERRUPTED) {
+        ReconnectReason::NetworkInterrupted
+    } else if host_disconnect_reason.is_some() {
+        ReconnectReason::None
+    } else if close_class == aether_net::QuicCloseClass::ExplicitUserDisconnect {
+        if close_summary.contains("LocallyClosed") {
+            ReconnectReason::NetworkInterrupted
+        } else {
+            ReconnectReason::None
+        }
+    } else {
+        ReconnectReason::NetworkInterrupted
     }
 }
 
@@ -6571,5 +6604,75 @@ mod tests {
         );
         assert_eq!(sw_plan.output, (1920, 1080));
         assert_eq!(sw_plan.max_output, (1920, 1080));
+    }
+
+    #[test]
+    fn watchdog_locally_closed_always_auto_reconnects_instead_of_closing_window() {
+        use aether_net::QuicCloseClass;
+        // Watchdog-triggered local close MUST auto-reconnect even though Quinn reports LocallyClosed.
+        assert_eq!(
+            classify_viewer_reconnect_reason(
+                false,
+                true,
+                None,
+                "LocallyClosed",
+                QuicCloseClass::ExplicitUserDisconnect,
+            ),
+            ReconnectReason::NetworkInterrupted
+        );
+        // Any unexpected LocallyClosed without explicit user disconnect must also auto-reconnect.
+        assert_eq!(
+            classify_viewer_reconnect_reason(
+                false,
+                false,
+                None,
+                "LocallyClosed",
+                QuicCloseClass::ExplicitUserDisconnect,
+            ),
+            ReconnectReason::NetworkInterrupted
+        );
+        // Explicit user disconnect closes cleanly without reconnecting.
+        assert_eq!(
+            classify_viewer_reconnect_reason(
+                true,
+                false,
+                None,
+                "LocallyClosed",
+                QuicCloseClass::ExplicitUserDisconnect,
+            ),
+            ReconnectReason::None
+        );
+        // Explicit remote Host disconnect (ApplicationClosed / ControlMessage::Disconnect) closes cleanly.
+        assert_eq!(
+            classify_viewer_reconnect_reason(
+                false,
+                false,
+                Some("host disconnected"),
+                "ApplicationClosed(1, host disconnected)",
+                QuicCloseClass::ExplicitUserDisconnect,
+            ),
+            ReconnectReason::None
+        );
+        assert_eq!(
+            classify_viewer_reconnect_reason(
+                false,
+                false,
+                None,
+                "ApplicationClosed(1, host disconnected)",
+                QuicCloseClass::ExplicitUserDisconnect,
+            ),
+            ReconnectReason::None
+        );
+        // Host updating restarts keep the window open for update-reconnect.
+        assert_eq!(
+            classify_viewer_reconnect_reason(
+                false,
+                false,
+                Some(aether_proto::DISCONNECT_REASON_HOST_UPDATING),
+                "ApplicationClosed(1, host_updating)",
+                QuicCloseClass::HostUpdatingRestart,
+            ),
+            ReconnectReason::HostUpdating
+        );
     }
 }

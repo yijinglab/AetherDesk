@@ -73,37 +73,25 @@ fn hr_err(context: &str, err: windows::core::Error) -> String {
 /// worker threads on AMD/NVIDIA/Intel) and `ID3D11Multithread::Enter` (inner immediate-context lock),
 /// preventing concurrent `ID3D11DeviceContext` state corruption during dynamic stream resolution changes.
 struct MfD3d11LockGuard<'a> {
-    mgr_unlock: Option<(&'a IMFDXGIDeviceManager, HANDLE)>,
+    dxgi_manager: Option<&'a crate::gpu_surface::SharedDxgiManagerHandle>,
     mt: Option<&'a ID3D11Multithread>,
 }
 
 impl<'a> MfD3d11LockGuard<'a> {
     fn acquire(
-        mgr: Option<&'a IMFDXGIDeviceManager>,
-        dev_handle: Option<HANDLE>,
+        dxgi_manager: Option<&'a crate::gpu_surface::SharedDxgiManagerHandle>,
         mt: Option<&'a ID3D11Multithread>,
     ) -> Self {
-        let mut mgr_unlock = None;
-        if let (Some(manager), Some(h)) = (mgr, dev_handle) {
-            unsafe {
-                let mut raw_dev: *mut core::ffi::c_void = std::ptr::null_mut();
-                if manager
-                    .LockDevice(h, &ID3D11Device::IID, &mut raw_dev, BOOL(1))
-                    .is_ok()
-                {
-                    if !raw_dev.is_null() {
-                        drop(ID3D11Device::from_raw(raw_dev));
-                    }
-                    mgr_unlock = Some((manager, h));
-                }
-            }
-        }
+        let locked_mgr = dxgi_manager.filter(|mgr| mgr.lock_device());
         if let Some(m) = mt {
             unsafe {
                 m.Enter();
             }
         }
-        Self { mgr_unlock, mt }
+        Self {
+            dxgi_manager: locked_mgr,
+            mt,
+        }
     }
 }
 
@@ -114,10 +102,8 @@ impl Drop for MfD3d11LockGuard<'_> {
                 m.Leave();
             }
         }
-        if let Some((manager, h)) = self.mgr_unlock {
-            unsafe {
-                let _ = manager.UnlockDevice(h, BOOL(0));
-            }
+        if let Some(mgr) = self.dxgi_manager {
+            mgr.unlock_device();
         }
     }
 }
@@ -147,10 +133,8 @@ pub struct MfH264Decoder {
     device: Option<ID3D11Device>,
     d3d_context: Option<ID3D11DeviceContext>,
     multithread: Option<ID3D11Multithread>,
-    manager: Option<IMFDXGIDeviceManager>,
-    manager_dev_handle: Option<HANDLE>,
-    staging_ring: [Option<(ID3D11Texture2D, u32, u32)>; 3],
-    staging_cursor: usize,
+    dxgi_manager: Option<std::sync::Arc<crate::gpu_surface::SharedDxgiManagerHandle>>,
+    staging_ring: Vec<(std::sync::Arc<ID3D11Texture2D>, u32, u32)>,
     is_hw_dxva: bool,
     name: String,
     provides_samples: bool,
@@ -341,8 +325,7 @@ impl MfH264Decoder {
             let mut device = None;
             let mut d3d_context = None;
             let mut multithread = None;
-            let mut manager = None;
-            let mut manager_dev_handle = None;
+            let mut dxgi_manager = None;
             if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0 {
                 if let Ok((dev, ctx, mt, mgr, dev_h)) = Self::create_dxva_manager() {
                     if transform
@@ -352,14 +335,15 @@ impl MfH264Decoder {
                         device = Some(dev);
                         d3d_context = Some(ctx);
                         multithread = mt;
-                        manager = Some(mgr);
-                        manager_dev_handle = dev_h;
+                        dxgi_manager = Some(std::sync::Arc::new(
+                            crate::gpu_surface::SharedDxgiManagerHandle::new(mgr, dev_h),
+                        ));
                     } else if let Some(h) = dev_h {
                         let _ = mgr.CloseDeviceHandle(h);
                     }
                 }
             }
-            let is_hw_dxva = manager.is_some();
+            let is_hw_dxva = dxgi_manager.is_some();
             if require_dxva_hw && !is_hw_dxva {
                 if let Some(ref act) = activate {
                     let _ = act.ShutdownObject();
@@ -413,10 +397,8 @@ impl MfH264Decoder {
                 device,
                 d3d_context,
                 multithread,
-                manager,
-                manager_dev_handle,
-                staging_ring: [None, None, None],
-                staging_cursor: 0,
+                dxgi_manager,
+                staging_ring: Vec::with_capacity(6),
                 is_hw_dxva,
                 name,
                 provides_samples: false,
@@ -811,20 +793,31 @@ impl MfH264Decoder {
             )));
         }
 
-        let slot_idx = self.staging_cursor % self.staging_ring.len();
-        self.staging_cursor = self.staging_cursor.wrapping_add(1);
-        let need_staging = !matches!(
-            self.staging_ring[slot_idx],
-            Some((_, sw, sh)) if sw == desc.Width && sh == desc.Height
-        );
         let _lock = MfD3d11LockGuard::acquire(
-            self.manager.as_ref(),
-            self.manager_dev_handle,
+            self.dxgi_manager.as_deref(),
             self.multithread.as_ref(),
         );
-        if need_staging {
-            if self.staging_ring[slot_idx].take().is_some() {
-                ctx.Flush();
+        // Drop any idle mismatched-size staging textures without touching slots still owned by
+        // in-flight zero-copy render frames (`Arc::strong_count > 1`).
+        let before_len = self.staging_ring.len();
+        self.staging_ring.retain(|(t, sw, sh)| {
+            std::sync::Arc::strong_count(t) > 1 || (*sw == desc.Width && *sh == desc.Height)
+        });
+        if self.staging_ring.len() != before_len {
+            ctx.Flush();
+        }
+
+        // Only reuse a staging texture whose `Arc::strong_count == 1` (100% exclusive to decoder)
+        // so `CopyResource` / `Map` can NEVER race with `aether-render` holding a zero-copy frame!
+        let mut chosen_idx = self.staging_ring.iter().position(|(t, sw, sh)| {
+            *sw == desc.Width && *sh == desc.Height && std::sync::Arc::strong_count(t) == 1
+        });
+        if chosen_idx.is_none() {
+            if self.staging_ring.len() >= 6 {
+                tracing::debug!(
+                    "DXVA NV12 staging ring saturated (6 in-flight frames); falling back to Lock2D"
+                );
+                return None;
             }
             // Staging texture MUST match `(desc.Width, desc.Height)` 1:1 on Win11 24H2 `d3d11.dll`
             // so planar `DXGI_FORMAT_NV12` copies never misalign sub-planes or fault inside `d3d11.dll`.
@@ -848,12 +841,16 @@ impl MfH264Decoder {
                 tracing::debug!("DXVA NV12 staging CreateTexture2D failed ({e}); falling back to Lock2D");
                 return None;
             }
-            self.staging_ring[slot_idx] = tex.map(|t| (t, desc.Width, desc.Height));
+            let created = tex?;
+            self.staging_ring
+                .push((std::sync::Arc::new(created), desc.Width, desc.Height));
+            chosen_idx = Some(self.staging_ring.len() - 1);
         }
-        let (staging_tex, st_w, st_h) = self.staging_ring[slot_idx].as_ref()?;
-        let staging_tex_clone = staging_tex.clone();
+        let slot_idx = chosen_idx?;
+        let (staging_tex, st_w, st_h) = &self.staging_ring[slot_idx];
+        let staging_tex_arc = std::sync::Arc::clone(staging_tex);
         let (st_w, st_h) = (*st_w, *st_h);
-        let dst_res: ID3D11Resource = match staging_tex.cast() {
+        let dst_res: ID3D11Resource = match staging_tex.as_ref().cast() {
             Ok(r) => r,
             Err(_) => return None,
         };
@@ -967,7 +964,8 @@ impl MfH264Decoder {
             let surf = crate::gpu_surface::GpuDecodedSurface::from_win_d3d11_staging(
                 ctx.clone(),
                 self.multithread.clone(),
-                staging_tex_clone,
+                self.dxgi_manager.clone(),
+                staging_tex_arc,
                 w as u32,
                 h as u32,
                 uv_base,
@@ -1237,18 +1235,15 @@ impl Drop for MfH264Decoder {
             }
             {
                 let _lock = MfD3d11LockGuard::acquire(
-                    self.manager.as_ref(),
-                    self.manager_dev_handle,
+                    self.dxgi_manager.as_deref(),
                     self.multithread.as_ref(),
                 );
-                self.staging_ring = [None, None, None];
+                self.staging_ring.clear();
                 if let Some(ref ctx) = self.d3d_context {
                     ctx.Flush();
                 }
             }
-            if let (Some(ref mgr), Some(h)) = (&self.manager, self.manager_dev_handle.take()) {
-                let _ = mgr.CloseDeviceHandle(h);
-            }
+            self.dxgi_manager = None;
         }
     }
 }

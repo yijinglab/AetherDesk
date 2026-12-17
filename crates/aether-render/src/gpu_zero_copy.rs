@@ -88,13 +88,20 @@ impl GpuZeroCopyUploader {
         tex_uv: &wgpu::Texture,
         view: LockedNv12View<'_>,
     ) -> bool {
+        let cw = view.width / 2;
+        let ch = view.height / 2;
+        if view.width != tex_y.width()
+            || view.height != tex_y.height()
+            || cw != tex_uv.width()
+            || ch != tex_uv.height()
+        {
+            return false;
+        }
         let Some(y_slice_len) =
             validate_strided_plane_slice(view.y_bytes.len(), view.width, view.height, 1, view.y_stride)
         else {
             return false;
         };
-        let cw = view.width / 2;
-        let ch = view.height / 2;
         let Some(uv_slice_len) =
             validate_strided_plane_slice(view.uv_bytes.len(), cw, ch, 2, view.uv_stride)
         else {
