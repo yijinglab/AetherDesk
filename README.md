@@ -66,7 +66,7 @@
 
 - **Windows（64 位）**：`aether-desktop.exe`（绿色单文件，内置离线 `MttVDD` 驱动与应用内差分热更新）、`aether-cli.exe`
 - **macOS 12.3+**：`AetherDesk-macos-arm64.dmg`（Apple Silicon M 系列）、`AetherDesk-macos-x64.dmg`（Intel Mac）
-- **Linux（64 位）**：`aetherdesk_<ver>_amd64.deb`（Ubuntu / Debian）、`aetherdesk-linux-x86_64.tar.gz`（Arch Linux / Wayland + Niri / 通用 Linux，含 `PKGBUILD` 与 `systemd` 单元）
+- **Linux（64 位）**：`aetherdesk-<ver>-1-x86_64.pkg.tar.zst`（Arch Linux / Manjaro / EndeavourOS 原生 pacman 包，支持 `sudo pacman -U` 一键安装）、`aetherdesk_<ver>_amd64.deb`（Ubuntu / Debian）、`aetherdesk-linux-x86_64.tar.gz`（通用 Linux 便携压缩包，含 `PKGBUILD` 与 `systemd` 单元）
 - **自建服务端**：
   - `aether-signal.exe` / `aether-signal-linux-x64`：9 位短码映射信令服务端
   - `aether-relay.exe` / `aether-relay-linux-x64`：三平面加密盲中继（HTTP/WS + `SO_REUSEPORT` UDP + 可选 `--tcp-tunnel-bind` TCP/TLS-443 隧道）
