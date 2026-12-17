@@ -286,6 +286,14 @@ impl HwDecodeSlotTracker {
         self.empty_keyframes = 0;
     }
 
+    /// Resets backend exclusion & health counters when a healthy decoder is intentionally
+    /// dropped to save memory (mid-session codec switch or idle pause teardown), so the next
+    /// IDR keyframe can reopen the exact same healthy vendor backend (AMF/VPL/NVDEC/DXVA)
+    /// instead of skipping it via a stale `tried_backends_mask` bit.
+    pub fn reset_for_reopen(&mut self) {
+        *self = Self::default();
+    }
+
     /// Records a genuine hardware decode fault (driver error, Studio-Zero green-screen canary, or
     /// 12-packet silent stall). Returns `true` when this codec's hardware tier must be retired.
     pub fn on_hard_fault(&mut self, counts_toward_tier_retire: bool) -> bool {

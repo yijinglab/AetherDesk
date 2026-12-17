@@ -201,7 +201,7 @@ impl HwDecoder {
         if errs.is_empty() {
             Err("all hardware decoder backends exhausted".to_string())
         } else {
-            Err(errs.join("; "))
+            Err(format_hw_decoder_open_errors(&errs))
         }
     }
 
@@ -3890,6 +3890,40 @@ enum ActiveDecoderSlot {
     Tile444,
 }
 
+#[allow(dead_code)]
+fn is_absent_vendor_decoder_err(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("nvcuda.dll")
+        || lower.contains("nvcuvid.dll")
+        || lower.contains("amfrt64.dll")
+        || lower.contains("no amd hardware")
+        || lower.contains("no intel")
+        || lower.contains("libvpl")
+        || lower.contains("libmfx")
+        || lower.contains("no nvidia")
+}
+
+#[allow(dead_code)]
+fn format_hw_decoder_open_errors(errs: &[String]) -> String {
+    if errs.is_empty() {
+        return "all hardware decoder backends exhausted".to_string();
+    }
+    let mut primary = Vec::new();
+    let mut absent = Vec::new();
+    for e in errs {
+        if is_absent_vendor_decoder_err(e) {
+            absent.push(e.as_str());
+        } else {
+            primary.push(e.as_str());
+        }
+    }
+    if !primary.is_empty() {
+        primary.join("; ")
+    } else {
+        absent.join("; ")
+    }
+}
+
 impl Default for ScreenDecoder {
     fn default() -> Self {
         Self::new()
@@ -4011,14 +4045,14 @@ impl ScreenDecoder {
         }
         #[cfg(target_os = "windows")]
         {
-            if keep != ActiveDecoderSlot::H264Hw {
-                self.hw = None;
+            if keep != ActiveDecoderSlot::H264Hw && self.hw.take().is_some() {
+                self.h264_tracker.reset_for_reopen();
             }
-            if keep != ActiveDecoderSlot::HevcHw {
-                self.hw_hevc = None;
+            if keep != ActiveDecoderSlot::HevcHw && self.hw_hevc.take().is_some() {
+                self.hevc_tracker.reset_for_reopen();
             }
-            if keep != ActiveDecoderSlot::Av1Hw {
-                self.hw_av1 = None;
+            if keep != ActiveDecoderSlot::Av1Hw && self.hw_av1.take().is_some() {
+                self.av1_tracker.reset_for_reopen();
             }
         }
         #[cfg(target_os = "macos")]
@@ -4053,9 +4087,22 @@ impl ScreenDecoder {
 
     /// Releases all active hardware/software decoder contexts & tile canvases while the session
     /// is paused (e.g., minimized or background tab idle timeout). Does NOT mark any hardware
-    /// decoder as failed so the next IDR keyframe reopens hardware decoding seamlessly.
+    /// decoder as failed and resets non-failed backend exclusion trackers so the next IDR
+    /// keyframe reopens the same vendor hardware decoder seamlessly (e.g. AMD AMF / Intel VPL).
     pub fn release_idle_decoders(&mut self) {
         self.drop_inactive_decoders(ActiveDecoderSlot::None);
+        #[cfg(target_os = "windows")]
+        {
+            if !self.hw_failed {
+                self.h264_tracker.reset_for_reopen();
+            }
+            if !self.hevc_failed {
+                self.hevc_tracker.reset_for_reopen();
+            }
+            if !self.av1_failed {
+                self.av1_tracker.reset_for_reopen();
+            }
+        }
         self.awaiting_keyframe = true;
         self.active_stream = None;
     }
@@ -5360,5 +5407,27 @@ mod tests {
         // Reopens cleanly on the next IDR keyframe after resume.
         let p = dec.decode_packet(&f1.payload).unwrap().expect("reopened IDR");
         assert_eq!((p.width, p.height), (w, h));
+    }
+
+    #[test]
+    fn test_hw_tracker_reset_for_reopen_clears_vendor_exclusion_and_error_filter() {
+        // Regression proof for v0.2.157: after releasing an idle AMD AMF HEVC decoder,
+        // `tried_backends_mask` MUST be cleared to 0 so AMF is NOT excluded on resume!
+        let mut tracker = HwDecodeSlotTracker::default();
+        let amf_bit: u8 = 1 << 1;
+        tracker.record_backend_opened(amf_bit);
+        assert_eq!(tracker.tried_backends_mask(), amf_bit);
+        tracker.reset_for_reopen();
+        assert_eq!(tracker.tried_backends_mask(), 0);
+
+        // Absent vendor DLLs (e.g. nvcuda.dll on an AMD/Intel PC) must not mask real backend errors.
+        let errs = vec![
+            "NVDEC: LoadLibraryW(nvcuda.dll) failed: 找不到指定模块".to_string(),
+            "MF-DXVA: HEVC hardware MFT unavailable".to_string(),
+        ];
+        assert_eq!(
+            format_hw_decoder_open_errors(&errs),
+            "MF-DXVA: HEVC hardware MFT unavailable"
+        );
     }
 }
