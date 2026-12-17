@@ -2752,11 +2752,11 @@ impl AetherNode {
             };
         let _ = ctrl_tx.set_priority(100);
         let rl_key = conn_rate_limit_key(&conn);
-        if let Err(wait_rem) = self
+        let rate_check = self
             .auth_rate_limiter
             .lock()
-            .check_allowed(&rl_key, Instant::now())
-        {
+            .check_allowed(&rl_key, Instant::now());
+        if let Err(wait_rem) = rate_check {
             send_auth_rejection_and_flush(
                 &conn,
                 &mut ctrl_tx,
