@@ -1922,26 +1922,30 @@ impl AetherNode {
                     && last_gateway_map_at
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(10 * 60))
                 {
-                    let local_lan_v4 = node
-                        .endpoint
-                        .addr()
-                        .ip_addrs()
-                        .copied()
-                        .find_map(|s| match s {
-                            SocketAddr::V4(v4) if is_private_v4(v4.ip()) => Some((*v4.ip(), v4.port())),
-                            _ => None,
-                        });
-                    if let Some((lan_ip, quic_port)) = local_lan_v4 {
+                    let mut quic_port: Option<u16> = None;
+                    let mut lan_ips: Vec<IpAddr> = Vec::new();
+                    for s in node.endpoint.addr().ip_addrs().copied() {
+                        if let SocketAddr::V4(v4) = s {
+                            if is_private_v4(v4.ip()) {
+                                if quic_port.is_none() {
+                                    quic_port = Some(v4.port());
+                                }
+                                lan_ips.push(IpAddr::V4(*v4.ip()));
+                            }
+                        }
+                    }
+                    if let Some(port) = quic_port {
                         last_gateway_map_at = Some(Instant::now());
-                        if let Some(mapped) = nat_traversal::try_map_gateway_udp_port(
-                            lan_ip,
-                            quic_port,
+                        if let Some(lease) = nat_traversal::try_map_gateway_port_best_lan(
+                            nat_traversal::PortProtocol::Udp,
+                            &lan_ips,
+                            port,
                             1800,
                             Duration::from_millis(500),
                         )
                         .await
                         {
-                            *node.mapped_quic_wan.write() = Some(mapped);
+                            *node.mapped_quic_wan.write() = Some(lease.external_addr);
                         }
                     }
                 }
