@@ -102,6 +102,10 @@ pub const CAP_FILE_RESUME: u32 = 1 << 22;
 /// Indicates peer support for `ControlMessage::SetVideoPaused` dynamic video pause/resume
 /// while the Viewer is minimized, on an inactive background tab, or occluded by a full-window terminal.
 pub const CAP_VIDEO_PAUSE: u32 = 1 << 23;
+/// Indicates peer support for Hybrid Build-to-Lossless (Per-Tile 150ms progressive lossless RGB
+/// overlay via Palette+Zstd / QOI+Zstd over a low-priority QUIC UniStream + synchronized frame
+/// tile-invalidation envelope).
+pub const CAP_HYBRID_LOSSLESS_TILES: u32 = 1 << 24;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
@@ -726,6 +730,26 @@ pub enum ControlMessage {
     /// embedded terminal. Sent only when `CAP_VIDEO_PAUSE` is granted; appended last for wire compat.
     SetVideoPaused {
         paused: bool,
+    },
+    /// Host delivers a low-priority batch of per-tile Build-to-Lossless RGB refinements (64x64
+    /// Solid / Palette+Zstd / QOI+Zstd tiles after 150ms per-tile settle) over a dedicated QUIC
+    /// UniStream. Sent only when `CAP_HYBRID_LOSSLESS_TILES` is granted; appended last for wire compat.
+    LosslessTileBatch {
+        /// Monotonic Host invalidation epoch when these tiles were captured.
+        epoch: u32,
+        /// Desktop framebuffer pixel width that tile coordinates belong to.
+        frame_w: u16,
+        /// Desktop framebuffer pixel height that tile coordinates belong to.
+        frame_h: u16,
+        /// Tile grid dimension in pixels (typically `64`).
+        tile_dim: u8,
+        /// Compact binary batch payload decoded by `aether_codec::btl::decode_tile_batch`.
+        payload: Vec<u8>,
+    },
+    /// Viewer toggles Hybrid Build-to-Lossless progressive refinement on/off dynamically.
+    /// Sent only when `CAP_HYBRID_LOSSLESS_TILES` is granted; appended last for wire compat.
+    SetHybridLossless {
+        enabled: bool,
     },
 }
 

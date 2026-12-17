@@ -24,7 +24,7 @@ members = [
 exclude = ["crates/aether-ebpf"]
 
 [workspace.package]
-version = "0.2.159"
+version = "0.3.0-alpha.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/yijinglab/AetherDesk"
@@ -70,6 +70,7 @@ iroh = "1.5"
 reed-solomon-simd = "3.0"
 openh264 = "0.9"
 lz4_flex = "0.11"
+zstd = { version = "0.13", default-features = false }
 rusty-opus = "1.2"
 
 # Native DX12 / Vulkan / GL / WARP GPU Rendering & Windowing

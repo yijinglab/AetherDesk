@@ -76,6 +76,9 @@ pub struct CapturedDesktopFrame {
     /// Fraction (`1..=1000` permille) of the desktop surface modified on this frame (`<= 12`
     /// indicates micro-dirty updates like a blinking terminal cursor or single typed character).
     pub dirty_area_permille: u16,
+    /// Optional OS-reported pixel dirty rectangles (`[x, y, width, height]`) for per-tile
+    /// Build-to-Lossless invalidation. Empty means "unknown / full desktop modified".
+    pub dirty_rects: Vec<[u32; 4]>,
 }
 
 impl CapturedDesktopFrame {

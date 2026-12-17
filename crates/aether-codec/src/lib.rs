@@ -14,6 +14,7 @@ mod mf_h264;
 #[cfg(target_os = "windows")]
 mod mf_h264_dec;
 pub mod av1_obu;
+pub mod btl;
 pub mod color_convert;
 pub mod dump;
 pub mod gpu_surface;
@@ -554,8 +555,10 @@ pub fn is_keyframe_packet(packet: &[u8]) -> bool {
 }
 
 /// Inspects the 1-byte packet tag to identify `H.264`, `HEVC`, or `AV1` (`None` for YUV444 tiles or invalid).
+/// Transparently unwraps an optional `CODEC_TAG_BTL_WRAPPED` (`0x5B`) invalidation envelope.
 pub fn packet_video_codec(packet: &[u8]) -> Option<VideoCodec> {
-    match *packet.first()? {
+    let (_, inner) = btl::unwrap_video_btl_invalidation(packet);
+    match *inner.first()? {
         CODEC_TAG_H264_I420 => Some(VideoCodec::H264),
         CODEC_TAG_HEVC_I420 | CODEC_TAG_HEVC_YUV444 => Some(VideoCodec::Hevc),
         CODEC_TAG_AV1_I420 => Some(VideoCodec::Av1),
@@ -4113,13 +4116,14 @@ impl ScreenDecoder {
 
     pub fn decode_packet_with_recycle(
         &mut self,
-        mut packet: &[u8],
+        packet: &[u8],
         recycle: Option<DecodedYuvPlanes>,
     ) -> Result<Option<DecodedYuvPlanes>, CodecError> {
         const MAX_DECODE_DIM: u32 = 8192;
         const MAX_DECODE_PIXELS: u64 = 8192 * 4320;
         const MAX_TILE_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
+        let (_, mut packet) = btl::unwrap_video_btl_invalidation(packet);
         if packet.len() < CODEC_HEADER_LEN {
             return Err(CodecError::InvalidHeader);
         }

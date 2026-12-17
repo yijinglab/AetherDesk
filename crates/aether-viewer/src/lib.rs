@@ -18,7 +18,7 @@ use aether_proto::{
     CAP_AUDIO_STREAM, CAP_AV1_CODEC, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC,
     CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_DRAG_DROP_FILES,
     CAP_FILE_RESUME, CAP_FILE_TRANSFER, CAP_INTRA_REFRESH, CAP_P2P_UDP_PUNCH, CAP_PRIVACY_SCREEN,
-    CAP_REMOTE_TERMINAL, CAP_VIDEO_PAUSE, CAP_VIEW_ONLY_CONTROL,
+    CAP_REMOTE_TERMINAL, CAP_VIDEO_PAUSE, CAP_HYBRID_LOSSLESS_TILES, CAP_VIEW_ONLY_CONTROL,
     CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FLAG_SYNTHETIC,
 };
 use aether_render::{
@@ -636,7 +636,8 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         | CAP_FILE_RESUME
         | CAP_INTRA_REFRESH
         | CAP_AV1_CODEC
-        | CAP_VIDEO_PAUSE;
+        | CAP_VIDEO_PAUSE
+        | CAP_HYBRID_LOSSLESS_TILES;
     if local_hw_yuv444 {
         requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
     }
@@ -1335,6 +1336,12 @@ impl MultiSessionHub {
             }
             return;
         }
+        if matches!(event, ViewportEvent::ApplyLosslessTileBatch(_)) {
+            if self.active_session_id.load(Ordering::Acquire) == session_id {
+                let _ = self.proxy.send_event(event);
+            }
+            return;
+        }
         if let ViewportEvent::OpenTerminalWindow(ref mut spec) = event {
             // Stamp the exact owning Host session ID so terminals stay strictly isolated per Host.
             spec.session_id = session_id;
@@ -1802,7 +1809,8 @@ impl PreparedSessionDial {
             | CAP_FILE_RESUME
             | CAP_INTRA_REFRESH
             | CAP_AV1_CODEC
-            | CAP_VIDEO_PAUSE;
+            | CAP_VIDEO_PAUSE
+            | CAP_HYBRID_LOSSLESS_TILES;
         if local_hw_yuv444 {
             requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
         }
@@ -4544,10 +4552,15 @@ async fn run_viewer_streams(
                                awaiting_recovery: &mut bool,
                                decode_samples: &mut u32|
               -> bool {
-            let pkt_codec = packet_video_codec(payload);
+            let (btl_inval, inner_payload) =
+                aether_codec::btl::unwrap_video_btl_invalidation(payload);
+            if let Some(inval) = btl_inval {
+                latest_one.record_btl_invalidation(inval);
+            }
+            let pkt_codec = packet_video_codec(inner_payload);
             let recycle = latest_one.take_recycle();
             let decode_start = Instant::now();
-            let res = decoder.decode_packet_with_recycle(payload, recycle);
+            let res = decoder.decode_packet_with_recycle(inner_payload, recycle);
             if let Some(h264_hw_reason) = decoder.take_h264_hw_degrade_reason() {
                 let maybe_tr = neg_one
                     .lock()
@@ -5176,27 +5189,96 @@ async fn run_viewer_streams(
         }
     });
 
-    // 2b. Dedicated reliable video UniStream fallback receiver
+    // 2b. Dedicated reliable UniStream receiver: demultiplexes BOTH reliable video fallback
+    //     (`VideoFrameReliable`) AND low-priority Hybrid Build-to-Lossless progressive tile
+    //     batches (`LosslessTileBatch`) without aborting each other.
     let decode_q_rel = decode_queue.clone();
+    let proxy_btl = setup.proxy.clone();
     let reliable_video_task = tokio::spawn(async move {
-        let mut active_rel_reader: Option<tokio::task::JoinHandle<()>> = None;
+        let active_rel_video: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+        let active_btl_reader: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+        let mut accept_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         while let Ok(mut rel_rx) = conn_reliable.accept_uni().await {
-            if let Some(prev) = active_rel_reader.take() {
-                prev.abort();
-            }
+            accept_tasks.retain(|h| !h.is_finished());
             let q_inner = decode_q_rel.clone();
-            active_rel_reader = Some(tokio::spawn(async move {
-                while let Ok(msg) = aether_net::read_control_msg(&mut rel_rx).await {
-                    if let ControlMessage::VideoFrameReliable {
+            let p_btl = proxy_btl.clone();
+            let vid_slot = active_rel_video.clone();
+            let btl_slot = active_btl_reader.clone();
+            let h = tokio::spawn(async move {
+                let Ok(first_msg) = aether_net::read_control_msg(&mut rel_rx).await else {
+                    return;
+                };
+                match first_msg {
+                    ControlMessage::VideoFrameReliable {
                         frame_seq, payload, ..
-                    } = msg
-                    {
+                    } => {
                         q_inner.push(frame_seq, Bytes::from(payload));
+                        let reader = tokio::spawn(async move {
+                            while let Ok(msg) = aether_net::read_control_msg(&mut rel_rx).await {
+                                if let ControlMessage::VideoFrameReliable {
+                                    frame_seq,
+                                    payload,
+                                    ..
+                                } = msg
+                                {
+                                    q_inner.push(frame_seq, Bytes::from(payload));
+                                }
+                            }
+                        });
+                        if let Some(prev) = vid_slot.lock().replace(reader) {
+                            prev.abort();
+                        }
                     }
+                    ControlMessage::LosslessTileBatch {
+                        epoch,
+                        frame_w,
+                        frame_h,
+                        tile_dim,
+                        payload,
+                    } => {
+                        if let Some(decoded) = aether_codec::btl::decode_tile_batch(
+                            epoch, frame_w, frame_h, tile_dim, &payload,
+                        ) {
+                            let _ = p_btl.send_event(ViewportEvent::ApplyLosslessTileBatch(decoded));
+                        }
+                        let reader = tokio::spawn(async move {
+                            while let Ok(msg) = aether_net::read_control_msg(&mut rel_rx).await {
+                                if let ControlMessage::LosslessTileBatch {
+                                    epoch,
+                                    frame_w,
+                                    frame_h,
+                                    tile_dim,
+                                    payload,
+                                } = msg
+                                {
+                                    if let Some(decoded) = aether_codec::btl::decode_tile_batch(
+                                        epoch, frame_w, frame_h, tile_dim, &payload,
+                                    ) {
+                                        let _ = p_btl.send_event(
+                                            ViewportEvent::ApplyLosslessTileBatch(decoded),
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                        if let Some(prev) = btl_slot.lock().replace(reader) {
+                            prev.abort();
+                        }
+                    }
+                    _ => {}
                 }
-            }));
+            });
+            accept_tasks.push(h);
         }
-        if let Some(prev) = active_rel_reader {
+        for h in accept_tasks {
+            h.abort();
+        }
+        if let Some(prev) = active_rel_video.lock().take() {
+            prev.abort();
+        }
+        if let Some(prev) = active_btl_reader.lock().take() {
             prev.abort();
         }
     });

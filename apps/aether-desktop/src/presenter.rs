@@ -12,8 +12,8 @@ use aether_proto::{
     normalize_cursor_coord, ControlMessage, CursorPosDatagram, FileTransferFrame, InputEvent,
     InputOrderer, ReceiverFeedbackDatagram, SequencedInputFrame, TerminalStreamMsg,
     CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION,
-    CAP_DRAG_DROP_FILES, CAP_FILE_RESUME, CAP_FILE_TRANSFER, CAP_INPUT_CONTROL, CAP_INTRA_REFRESH,
-    CAP_P2P_UDP_PUNCH,
+    CAP_DRAG_DROP_FILES, CAP_FILE_RESUME, CAP_FILE_TRANSFER, CAP_HYBRID_LOSSLESS_TILES,
+    CAP_INPUT_CONTROL, CAP_INTRA_REFRESH, CAP_P2P_UDP_PUNCH,
     CAP_PRIVACY_SCREEN, CAP_REMOTE_TERMINAL, CAP_VIEW_ONLY_CONTROL, CAP_VIEWER_HW_YUV444_DEC,
     CAP_VIRTUAL_DISPLAY, CAP_YUV444_NEGOTIATION, CURSOR_SHAPE_CACHE_CAPACITY,
 };
@@ -849,6 +849,47 @@ pub async fn serve_authenticated_peer(
     let video_paused_ctrl = video_stream_paused.clone();
     let video_paused_cap = video_stream_paused.clone();
     let video_paused_enc = video_stream_paused;
+    let btl_negotiated = (granted_caps & CAP_HYBRID_LOSSLESS_TILES) != 0;
+    let btl_enabled = Arc::new(AtomicBool::new(btl_negotiated));
+    let btl_enabled_ctrl = btl_enabled.clone();
+    let btl_enabled_enc = btl_enabled;
+    // Dedicated low-priority QUIC UniStream writer for Hybrid Build-to-Lossless static 64x64 RGB
+    // tiles (bounded capacity 4 so encoder thread never blocks on QUIC congestion control).
+    let (btl_batch_tx, mut btl_batch_rx) = tokio::sync::mpsc::channel::<ControlMessage>(4);
+    let conn_btl = conn.clone();
+    let stop_btl = stop_flag.clone();
+    let btl_tx_task = tokio::spawn(async move {
+        let mut uni_tx: Option<aether_net::QuicSendStream> = None;
+        while let Some(msg) = btl_batch_rx.recv().await {
+            if stop_btl.load(Ordering::Relaxed) || conn_btl.close_reason().is_some() {
+                break;
+            }
+            let sent = if let Some(tx) = uni_tx.as_mut() {
+                aether_net::write_control_msg_bounded(tx, &msg, Duration::from_millis(1200))
+                    .await
+                    .is_ok()
+            } else {
+                false
+            };
+            if !sent {
+                uni_tx = None;
+                if let Ok(Ok(mut fresh_tx)) =
+                    tokio::time::timeout(Duration::from_millis(1200), conn_btl.open_uni()).await
+                {
+                    if aether_net::write_control_msg_bounded(
+                        &mut fresh_tx,
+                        &msg,
+                        Duration::from_millis(1200),
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        uni_tx = Some(fresh_tx);
+                    }
+                }
+            }
+        }
+    });
     let mut ctrl_rx = session.ctrl_rx;
     let unexpected_transport_drop = Arc::new(AtomicBool::new(false));
     let unexpected_drop_ctrl = unexpected_transport_drop.clone();
@@ -1657,6 +1698,11 @@ pub async fn serve_authenticated_peer(
                         }
                         wake_ctrl.notify();
                     }
+                }
+                ControlMessage::SetHybridLossless { enabled } => {
+                    let allow = enabled && (granted_caps & CAP_HYBRID_LOSSLESS_TILES) != 0;
+                    btl_enabled_ctrl.store(allow, Ordering::Release);
+                    tracing::info!("viewer updated hybrid Build-to-Lossless tiles: enabled={allow}");
                 }
                 ControlMessage::Disconnect { .. } => break,
                 _ => {}
@@ -3953,6 +3999,14 @@ pub async fn serve_authenticated_peer(
             let mut held_async_encoded: Option<aether_codec::EncodedVideoFrame> = None;
             let mut last_encoded_epoch: u32 = 1;
             let mut was_video_paused = false;
+            // Hybrid Build-to-Lossless (Per-Tile 150 ms progressive lossless RGB overlay) state.
+            let mut btl_tracker = aether_codec::btl::BtlTileTracker::default();
+            let mut pending_btl_inval: Option<aether_codec::btl::BtlFrameInvalidation> = None;
+            let mut btl_cached_bgra: Option<(u32, u32, usize, bytes::Bytes)> = None;
+            #[cfg(target_os = "macos")]
+            let mut btl_mac_pending: Option<CapturedDesktopFrame> = None;
+            let mut last_btl_batch_at = Instant::now();
+            let mut last_encoded_dims: (u32, u32) = (0, 0);
             #[cfg(target_os = "windows")]
             let mut checked_yuv444_dev_gen: u64 = 0;
             #[cfg(target_os = "windows")]
@@ -4045,6 +4099,11 @@ pub async fn serve_authenticated_peer(
             while !stop_enc.load(Ordering::Relaxed) && conn_enc.close_reason().is_none() {
                 if video_paused_enc.load(Ordering::Acquire) {
                     was_video_paused = true;
+                    btl_cached_bgra = None;
+                    #[cfg(target_os = "macos")]
+                    {
+                        btl_mac_pending = None;
+                    }
                     held_async_encoded = None;
                     pending_capture_ts.clear();
                     maybe_send_telemetry(
@@ -4498,6 +4557,17 @@ pub async fn serve_authenticated_peer(
                     held_async_encoded = None;
                     pending_capture_ts.clear();
                     last_desktop_frame = None;
+                    btl_cached_bgra = None;
+                    #[cfg(target_os = "macos")]
+                    {
+                        btl_mac_pending = None;
+                    }
+                    btl_tracker.reset(0, 0, Instant::now());
+                    pending_btl_inval = Some(aether_codec::btl::BtlFrameInvalidation {
+                        epoch: btl_tracker.current_epoch(),
+                        invalidate_all: true,
+                        rects: Vec::new(),
+                    });
                     encoder.request_keyframe();
                     shared_cfg.lock().force_keyframe = true;
                 }
@@ -4541,13 +4611,52 @@ pub async fn serve_authenticated_peer(
                         // Static re-encodes use `ScreenEncoder`'s standalone detached buffer.
                         if desktop.mac_pixel_buffer.is_none() {
                             last_desktop_frame = Some(desktop.clone());
+                            btl_mac_pending = None;
+                        } else if btl_enabled_enc.load(Ordering::Relaxed) && !state_snap.yuv444 {
+                            // Hold at most ONE pending ref while idle, released immediately upon
+                            // 150ms readback into `btl_cached_bgra` or on next captured frame.
+                            btl_mac_pending = Some(desktop.clone());
+                        } else {
+                            btl_mac_pending = None;
                         }
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
                         last_desktop_frame = Some(desktop.clone());
                     }
+                    btl_cached_bgra = None;
                     let now = Instant::now();
+                    if btl_enabled_enc.load(Ordering::Relaxed) && !state_snap.yuv444 {
+                        let cpu_bgra = if !desktop.bgra_bytes.is_empty() {
+                            Some((desktop.bgra_bytes.as_ref(), desktop.stride))
+                        } else {
+                            None
+                        };
+                        if let Some(inval) = btl_tracker.on_frame_captured(
+                            desktop.width & !1,
+                            desktop.height & !1,
+                            &desktop.dirty_rects,
+                            cpu_bgra,
+                            now,
+                        ) {
+                            match &mut pending_btl_inval {
+                                None => pending_btl_inval = Some(inval),
+                                Some(cur) => {
+                                    cur.epoch = cur.epoch.max(inval.epoch);
+                                    if cur.invalidate_all || inval.invalidate_all {
+                                        cur.invalidate_all = true;
+                                        cur.rects.clear();
+                                    } else {
+                                        cur.rects.extend(inval.rects);
+                                        if cur.rects.len() > 64 {
+                                            cur.invalidate_all = true;
+                                            cur.rects.clear();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if is_motion_burst_frame(desktop.dirty_area_permille) {
                         if now.saturating_duration_since(last_motion_at) <= Duration::from_millis(150) {
                             motion_burst_frames = motion_burst_frames.saturating_add(1);
@@ -4673,6 +4782,94 @@ pub async fn serve_authenticated_peer(
                         continue;
                     }
                 } else {
+                    // Hybrid Build-to-Lossless idle refinement: once any 64x64 tile has been static
+                    // for >= 150ms (1:1 native resolution, non-congested, not YUV444), lazily read
+                    // desktop BGRA ONCE per settled pause and stream Palette+Zstd / QOI+Zstd tiles
+                    // over the dedicated low-priority QUIC UniStream (~25ms pacing, <=35% ABR cap).
+                    if !epoch_switched
+                        && !state_snap.yuv444
+                        && !backlog_active
+                        && !draining
+                        && btl_enabled_enc.load(Ordering::Relaxed)
+                        && last_encoded_dims.0 >= 2
+                        && last_encoded_dims.1 >= 2
+                        && last_btl_batch_at.elapsed() >= Duration::from_millis(25)
+                        && btl_batch_tx.capacity() > 0
+                    {
+                        let now_btl = Instant::now();
+                        if btl_tracker.has_ready_tiles(now_btl) {
+                            if btl_cached_bgra.is_none() {
+                                #[cfg(target_os = "macos")]
+                                {
+                                    if let Some(mut pending_mac) = btl_mac_pending.take() {
+                                        if (pending_mac.width & !1) == last_encoded_dims.0
+                                            && (pending_mac.height & !1) == last_encoded_dims.1
+                                        {
+                                            if let Ok(bgra) = pending_mac.ensure_bgra_bytes() {
+                                                if !bgra.is_empty() {
+                                                    btl_cached_bgra = Some((
+                                                        pending_mac.width & !1,
+                                                        pending_mac.height & !1,
+                                                        pending_mac.stride,
+                                                        bgra.clone(),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if btl_cached_bgra.is_none() {
+                                    if let Some(ref mut last_df) = last_desktop_frame {
+                                        if (last_df.width & !1) == last_encoded_dims.0
+                                            && (last_df.height & !1) == last_encoded_dims.1
+                                        {
+                                            if let Ok(bgra) = last_df.ensure_bgra_bytes() {
+                                                if !bgra.is_empty() {
+                                                    btl_cached_bgra = Some((
+                                                        last_df.width & !1,
+                                                        last_df.height & !1,
+                                                        last_df.stride,
+                                                        bgra.clone(),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((bw, bh, bstride, ref bgra)) = btl_cached_bgra {
+                                if (bw, bh) == last_encoded_dims {
+                                    let kbps = u64::from(
+                                        state_snap.decision.target_bitrate_kbps.max(1500),
+                                    );
+                                    // Budget 35% of available bitrate across 40 batches/s (25ms).
+                                    let byte_budget = (((kbps * 1000) / 8) * 35 / 100 / 40)
+                                        .clamp(16 * 1024, 96 * 1024)
+                                        as usize;
+                                    if let Some(batch) = btl_tracker.encode_ready_batch(
+                                        bgra.as_ref(),
+                                        bstride,
+                                        now_btl,
+                                        None,
+                                        24,
+                                        byte_budget,
+                                        false,
+                                    ) {
+                                        let _ = btl_batch_tx.try_send(
+                                            ControlMessage::LosslessTileBatch {
+                                                epoch: batch.epoch,
+                                                frame_w: batch.frame_w,
+                                                frame_h: batch.frame_h,
+                                                tile_dim: batch.tile_dim,
+                                                payload: batch.payload,
+                                            },
+                                        );
+                                        last_btl_batch_at = now_btl;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let _ = (total_encoded_frames, &last_frame_sent);
                     maybe_send_telemetry(
                         &mut last_telemetry_at,
@@ -5115,6 +5312,19 @@ pub async fn serve_authenticated_peer(
                     Ordering::Relaxed,
                 );
 
+                let mut encoded = encoded;
+                last_encoded_dims = (encoded.width, encoded.height);
+                if btl_enabled_enc.load(Ordering::Relaxed) && !state_snap.yuv444 {
+                    if let Some(inval) = pending_btl_inval.take() {
+                        encoded.payload = aether_codec::btl::wrap_video_with_btl_invalidation(
+                            encoded.payload,
+                            &inval,
+                        );
+                    }
+                } else {
+                    pending_btl_inval = None;
+                }
+
                 let job = EncodedSendJob {
                     seq,
                     encoded,
@@ -5246,6 +5456,7 @@ pub async fn serve_authenticated_peer(
         });
     }
     privacy_shield.lock().disable_all();
+    btl_tx_task.abort();
     ctrl_reader_task.abort();
     ctrl_task.abort();
     clip_fwd_task.abort();

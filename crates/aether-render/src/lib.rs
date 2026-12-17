@@ -1186,6 +1186,9 @@ struct FrameSlotState {
     /// EWMA of GPU plane upload + draw + `present()` on the UI thread.
     present_ewma_us: u32,
     present_samples: u32,
+    /// Accumulated Hybrid Build-to-Lossless invalidations unioned across coalesced frames so
+    /// dropping an intermediate frame in `LatestFrameQueue` NEVER drops a tile invalidation!
+    pending_btl_inval: Option<aether_codec::btl::BtlFrameInvalidation>,
 }
 
 fn ewma_us(prev: u32, samples: &mut u32, elapsed: Duration) -> u32 {
@@ -1340,6 +1343,41 @@ impl LatestFrameQueue {
         guard.recycle.take()
     }
 
+    /// Merges a synchronized video-frame Build-to-Lossless tile invalidation monotonically into
+    /// the frame slot so frame-coalescing never drops an invalidation rect.
+    pub fn record_btl_invalidation(&self, inval: aether_codec::btl::BtlFrameInvalidation) {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &mut guard.pending_btl_inval {
+            None => guard.pending_btl_inval = Some(inval),
+            Some(cur) => {
+                cur.epoch = cur.epoch.max(inval.epoch);
+                if cur.invalidate_all || inval.invalidate_all {
+                    cur.invalidate_all = true;
+                    cur.rects.clear();
+                } else {
+                    cur.rects.extend(inval.rects);
+                    if cur.rects.len() > 64 {
+                        cur.invalidate_all = true;
+                        cur.rects.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Atomically drains accumulated BTL tile invalidations to apply in the same GPU submit as
+    /// the latest decoded video frame.
+    pub fn take_btl_invalidation(&self) -> Option<aether_codec::btl::BtlFrameInvalidation> {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.pending_btl_inval.take()
+    }
+
     /// Drops both the queued frame and the recycled CPU plane buffer (e.g., on window minimize)
     /// so multi-megabyte 2K/4K YUV allocations return immediately to the OS.
     pub fn clear_cached_buffers(&self) {
@@ -1351,6 +1389,7 @@ impl LatestFrameQueue {
         guard.recycle = None;
         guard.recycle_valid = false;
         guard.latest_pushed_at = None;
+        guard.pending_btl_inval = None;
     }
 }
 
@@ -1441,6 +1480,9 @@ pub struct DroppedFileBatch {
 pub enum ViewportEvent {
     FrameAvailable,
     PresentFrame(DecodedYuvPlanes),
+    /// Applies a decoded batch of Hybrid Build-to-Lossless static 64x64 RGB8888 tiles onto the
+    /// GPU overlay texture + per-tile valid mask (guarded by monotonic per-tile epoch).
+    ApplyLosslessTileBatch(aether_codec::btl::DecodedLosslessTileBatch),
     NativeFilesDropped {
         paths: Vec<PathBuf>,
         client_pos: (f64, f64),
@@ -1601,7 +1643,8 @@ struct PresentUniforms {
     cas_strength: f32,
     /// 1.0 when the picture is magnified through the Catmull-Rom kernel instead of bilinear.
     catmull_upscale: f32,
-    _pad4: f32,
+    /// 1.0 when Hybrid Build-to-Lossless RGB tile overlay has active static tiles.
+    btl_enabled: f32,
 }
 
 /// Where the remote picture is drawn inside the window surface, in whole physical pixels.
@@ -1631,6 +1674,17 @@ struct GpuVideoState {
     tex_y: wgpu::Texture,
     tex_uv_or_u: wgpu::Texture,
     tex_v: wgpu::Texture,
+    /// Lazy-allocated Hybrid Build-to-Lossless RGBA8888 overlay (`1x1` dummy when inactive).
+    tex_btl_rgb: wgpu::Texture,
+    /// Lazy-allocated per-64x64-tile validity mask (`R8Unorm`: `0` = video, `255` = lossless RGB).
+    tex_btl_mask: wgpu::Texture,
+    btl_allocated: bool,
+    btl_has_active_tiles: bool,
+    btl_tiles_x: u32,
+    btl_tiles_y: u32,
+    btl_global_inval_epoch: u32,
+    btl_tile_inval_epoch: Vec<u32>,
+    btl_mask_cpu: Vec<u8>,
     zero_copy_uploader: gpu_zero_copy::GpuZeroCopyUploader,
     bind_group: wgpu::BindGroup,
     bind_group_nearest: wgpu::BindGroup,
@@ -1861,6 +1915,8 @@ impl GpuVideoState {
                     },
                     count: None,
                 },
+                texture_layout_entry(5),
+                texture_layout_entry(6),
             ],
         });
 
@@ -1945,11 +2001,35 @@ impl GpuVideoState {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
+        let tex_btl_rgb =
+            create_plane_2d(&device, 1, 1, wgpu::TextureFormat::Rgba8Unorm, "BTL RGB Dummy");
+        let tex_btl_mask =
+            create_plane_2d(&device, 1, 1, wgpu::TextureFormat::R8Unorm, "BTL Mask Dummy");
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex_btl_mask,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0u8],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(1),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
         let (tex_y, tex_uv_or_u, tex_v, bind_group, bind_group_nearest) = Self::allocate_planes(
             &device,
             &bind_group_layout,
             (&sampler, &sampler_nearest),
             &uniform_buf,
+            (&tex_btl_rgb, &tex_btl_mask),
             vw,
             vh,
             ChromaMode::Nv12,
@@ -1981,6 +2061,15 @@ impl GpuVideoState {
             tex_y,
             tex_uv_or_u,
             tex_v,
+            tex_btl_rgb,
+            tex_btl_mask,
+            btl_allocated: false,
+            btl_has_active_tiles: false,
+            btl_tiles_x: 0,
+            btl_tiles_y: 0,
+            btl_global_inval_epoch: 0,
+            btl_tile_inval_epoch: Vec::new(),
+            btl_mask_cpu: Vec::new(),
             zero_copy_uploader: gpu_zero_copy::GpuZeroCopyUploader::new(),
             bind_group,
             bind_group_nearest,
@@ -2170,12 +2259,13 @@ impl GpuVideoState {
     }
 
     /// Creates the Y + UV/U/V plane textures plus one bind group per sampler `(linear, nearest)`.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn allocate_planes(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         samplers: (&wgpu::Sampler, &wgpu::Sampler),
         uniform_buf: &wgpu::Buffer,
+        btl_textures: (&wgpu::Texture, &wgpu::Texture),
         width: u32,
         height: u32,
         chroma: ChromaMode,
@@ -2218,9 +2308,38 @@ impl GpuVideoState {
             }
         };
 
+        let (bind_group, bind_group_nearest) = Self::build_plane_bind_groups(
+            device,
+            layout,
+            samplers,
+            uniform_buf,
+            &tex_y,
+            &tex_uv_or_u,
+            &tex_v,
+            btl_textures.0,
+            btl_textures.1,
+        );
+
+        (tex_y, tex_uv_or_u, tex_v, bind_group, bind_group_nearest)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_plane_bind_groups(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        samplers: (&wgpu::Sampler, &wgpu::Sampler),
+        uniform_buf: &wgpu::Buffer,
+        tex_y: &wgpu::Texture,
+        tex_uv_or_u: &wgpu::Texture,
+        tex_v: &wgpu::Texture,
+        tex_btl_rgb: &wgpu::Texture,
+        tex_btl_mask: &wgpu::Texture,
+    ) -> (wgpu::BindGroup, wgpu::BindGroup) {
         let view_y = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
         let view_uv = tex_uv_or_u.create_view(&wgpu::TextureViewDescriptor::default());
         let view_v = tex_v.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_btl_rgb = tex_btl_rgb.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_btl_mask = tex_btl_mask.create_view(&wgpu::TextureViewDescriptor::default());
 
         let make_group = |sampler: &wgpu::Sampler, label: &str| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2247,13 +2366,334 @@ impl GpuVideoState {
                         binding: 4,
                         resource: uniform_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(&view_btl_rgb),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(&view_btl_mask),
+                    },
                 ],
             })
         };
         let bind_group = make_group(samplers.0, "YUV Plane BindGroup (linear)");
         let bind_group_nearest = make_group(samplers.1, "YUV Plane BindGroup (nearest)");
+        (bind_group, bind_group_nearest)
+    }
 
-        (tex_y, tex_uv_or_u, tex_v, bind_group, bind_group_nearest)
+    /// Resets the Hybrid Build-to-Lossless overlay state and optionally frees VRAM back to 1x1
+    /// dummy textures (used on monitor/resolution switch or multi-session tab switch).
+    fn reset_btl_overlay(&mut self, shrink_vram: bool) {
+        self.btl_has_active_tiles = false;
+        self.btl_global_inval_epoch = 0;
+        self.btl_tile_inval_epoch.clear();
+        self.btl_mask_cpu.clear();
+        if shrink_vram && self.btl_allocated {
+            self.tex_btl_rgb = create_plane_2d(
+                &self.device,
+                1,
+                1,
+                wgpu::TextureFormat::Rgba8Unorm,
+                "BTL RGB Dummy",
+            );
+            self.tex_btl_mask = create_plane_2d(
+                &self.device,
+                1,
+                1,
+                wgpu::TextureFormat::R8Unorm,
+                "BTL Mask Dummy",
+            );
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.tex_btl_mask,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &[0u8],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(1),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.btl_allocated = false;
+            self.btl_tiles_x = 0;
+            self.btl_tiles_y = 0;
+            let (bg, bg_nearest) = Self::build_plane_bind_groups(
+                &self.device,
+                &self.bind_group_layout,
+                (&self.sampler, &self.sampler_nearest),
+                &self.uniform_buf,
+                &self.tex_y,
+                &self.tex_uv_or_u,
+                &self.tex_v,
+                &self.tex_btl_rgb,
+                &self.tex_btl_mask,
+            );
+            self.bind_group = bg;
+            self.bind_group_nearest = bg_nearest;
+        }
+        self.refresh_uniforms();
+    }
+
+    fn ensure_btl_textures(&mut self) {
+        let tx = self.video_width.div_ceil(aether_codec::btl::BTL_TILE_DIM).max(1);
+        let ty = self.video_height.div_ceil(aether_codec::btl::BTL_TILE_DIM).max(1);
+        if self.btl_allocated && self.btl_tiles_x == tx && self.btl_tiles_y == ty {
+            return;
+        }
+        self.tex_btl_rgb = create_plane_2d(
+            &self.device,
+            self.video_width,
+            self.video_height,
+            wgpu::TextureFormat::Rgba8Unorm,
+            "BTL Lossless RGB Overlay",
+        );
+        self.tex_btl_mask = create_plane_2d(
+            &self.device,
+            tx,
+            ty,
+            wgpu::TextureFormat::R8Unorm,
+            "BTL Tile Mask",
+        );
+        self.btl_tiles_x = tx;
+        self.btl_tiles_y = ty;
+        let total = (tx as usize).saturating_mul(ty as usize);
+        self.btl_mask_cpu = vec![0u8; total];
+        self.btl_tile_inval_epoch = vec![self.btl_global_inval_epoch; total];
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.tex_btl_mask,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &self.btl_mask_cpu,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(tx),
+                rows_per_image: Some(ty),
+            },
+            wgpu::Extent3d {
+                width: tx,
+                height: ty,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.btl_allocated = true;
+        let (bg, bg_nearest) = Self::build_plane_bind_groups(
+            &self.device,
+            &self.bind_group_layout,
+            (&self.sampler, &self.sampler_nearest),
+            &self.uniform_buf,
+            &self.tex_y,
+            &self.tex_uv_or_u,
+            &self.tex_v,
+            &self.tex_btl_rgb,
+            &self.tex_btl_mask,
+        );
+        self.bind_group = bg;
+        self.bind_group_nearest = bg_nearest;
+    }
+
+    fn apply_btl_invalidation(&mut self, inval: &aether_codec::btl::BtlFrameInvalidation) {
+        if inval.invalidate_all {
+            self.btl_global_inval_epoch = self.btl_global_inval_epoch.max(inval.epoch);
+            let was_active = self.btl_has_active_tiles;
+            self.btl_has_active_tiles = false;
+            if self.btl_allocated && !self.btl_mask_cpu.is_empty() {
+                self.btl_mask_cpu.fill(0);
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.tex_btl_mask,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &self.btl_mask_cpu,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(self.btl_tiles_x),
+                        rows_per_image: Some(self.btl_tiles_y),
+                    },
+                    wgpu::Extent3d {
+                        width: self.btl_tiles_x,
+                        height: self.btl_tiles_y,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            if was_active {
+                self.refresh_uniforms();
+            }
+            return;
+        }
+        if !self.btl_allocated || self.btl_tiles_x == 0 || self.btl_tiles_y == 0 {
+            return;
+        }
+        let max_tx = self.btl_tiles_x as usize;
+        let max_ty = self.btl_tiles_y as usize;
+        let mut touched = false;
+        for r in &inval.rects {
+            let tx0 = (usize::from(r.tx)).min(max_tx);
+            let ty0 = (usize::from(r.ty)).min(max_ty);
+            let tw = (usize::from(r.tw)).min(max_tx.saturating_sub(tx0));
+            let th = (usize::from(r.th)).min(max_ty.saturating_sub(ty0));
+            if tw == 0 || th == 0 {
+                continue;
+            }
+            for dy in 0..th {
+                let row = (ty0 + dy) * max_tx;
+                for dx in 0..tw {
+                    let idx = row + tx0 + dx;
+                    if let Some(ep) = self.btl_tile_inval_epoch.get_mut(idx) {
+                        *ep = (*ep).max(inval.epoch);
+                    }
+                    if let Some(m) = self.btl_mask_cpu.get_mut(idx) {
+                        if *m != 0 {
+                            *m = 0;
+                            touched = true;
+                        }
+                    }
+                }
+            }
+            let zeros = vec![0u8; tw * th];
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.tex_btl_mask,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: tx0 as u32,
+                        y: ty0 as u32,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &zeros,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(tw as u32),
+                    rows_per_image: Some(th as u32),
+                },
+                wgpu::Extent3d {
+                    width: tw as u32,
+                    height: th as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        if touched && self.btl_has_active_tiles && self.btl_mask_cpu.iter().all(|&m| m == 0) {
+            self.btl_has_active_tiles = false;
+            self.refresh_uniforms();
+        }
+    }
+
+    fn apply_btl_batch(&mut self, batch: &aether_codec::btl::DecodedLosslessTileBatch) {
+        if !self.has_first_frame
+            || u32::from(batch.frame_w) != self.video_width
+            || u32::from(batch.frame_h) != self.video_height
+            || u32::from(batch.tile_dim) != aether_codec::btl::BTL_TILE_DIM
+        {
+            return;
+        }
+        if batch.epoch < self.btl_global_inval_epoch {
+            return;
+        }
+        self.ensure_btl_textures();
+        let td = aether_codec::btl::BTL_TILE_DIM;
+        let max_tx = self.btl_tiles_x as usize;
+        let max_ty = self.btl_tiles_y as usize;
+        let mut uploaded_any = false;
+
+        for tile in &batch.tiles {
+            let tx = usize::from(tile.tx);
+            let ty = usize::from(tile.ty);
+            if tx >= max_tx || ty >= max_ty || tile.width == 0 || tile.height == 0 {
+                continue;
+            }
+            let idx = ty * max_tx + tx;
+            if self
+                .btl_tile_inval_epoch
+                .get(idx)
+                .is_some_and(|&ep| batch.epoch < ep)
+            {
+                // Stale tile preempted by newer live motion on this exact tile -> reject!
+                continue;
+            }
+            let x0 = (tx as u32) * td;
+            let y0 = (ty as u32) * td;
+            let tw = u32::from(tile.width);
+            let th = u32::from(tile.height);
+            if x0 + tw > self.video_width
+                || y0 + th > self.video_height
+                || tile.rgba.len() != (tw as usize) * (th as usize) * 4
+            {
+                continue;
+            }
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.tex_btl_rgb,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &tile.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(tw * 4),
+                    rows_per_image: Some(th),
+                },
+                wgpu::Extent3d {
+                    width: tw,
+                    height: th,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.tex_btl_mask,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: tx as u32,
+                        y: ty as u32,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &[255u8],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(1),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            if let Some(m) = self.btl_mask_cpu.get_mut(idx) {
+                *m = 255;
+            }
+            uploaded_any = true;
+        }
+
+        if uploaded_any {
+            if !self.btl_has_active_tiles {
+                self.btl_has_active_tiles = true;
+                self.refresh_uniforms();
+            }
+            if self.active_terminal_id.is_none() {
+                self.render_current();
+            }
+        }
     }
 
     fn live_client_size(&self) -> PhysicalSize<u32> {
@@ -2328,7 +2768,7 @@ impl GpuVideoState {
     }
 
     fn refresh_uniforms(&mut self) {
-        let (uniforms, rect) = compute_present_uniforms_for_viewport(
+        let (mut uniforms, rect) = compute_present_uniforms_for_viewport(
             self.surface_config.width,
             self.surface_config.height,
             self.top_bar_px(),
@@ -2343,12 +2783,21 @@ impl GpuVideoState {
             self.pan_x,
             self.pan_y,
         );
+        uniforms.btl_enabled = if self.btl_has_active_tiles && self.btl_allocated {
+            1.0
+        } else {
+            0.0
+        };
         self.use_nearest = rect.integer_scale;
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    fn upload_and_present(&mut self, frame: &DecodedYuvPlanes) {
+    fn upload_and_present(
+        &mut self,
+        frame: &DecodedYuvPlanes,
+        btl_inval: Option<&aether_codec::btl::BtlFrameInvalidation>,
+    ) {
         let max_dim = self.device.limits().max_texture_dimension_2d;
         if frame.width < 2
             || frame.height < 2
@@ -2370,11 +2819,55 @@ impl GpuVideoState {
             self.video_height = frame.height;
             self.chroma = frame.chroma;
             self.bt709 = frame.bt709;
+            // Reset any old BTL lossless overlay textures cleanly on resolution/chroma change.
+            self.btl_has_active_tiles = false;
+            self.btl_global_inval_epoch = 0;
+            self.btl_tile_inval_epoch.clear();
+            self.btl_mask_cpu.clear();
+            if self.btl_allocated {
+                self.tex_btl_rgb = create_plane_2d(
+                    &self.device,
+                    1,
+                    1,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    "BTL RGB Dummy",
+                );
+                self.tex_btl_mask = create_plane_2d(
+                    &self.device,
+                    1,
+                    1,
+                    wgpu::TextureFormat::R8Unorm,
+                    "BTL Mask Dummy",
+                );
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.tex_btl_mask,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &[0u8],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(1),
+                        rows_per_image: Some(1),
+                    },
+                    wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.btl_allocated = false;
+                self.btl_tiles_x = 0;
+                self.btl_tiles_y = 0;
+            }
             let (ty, tuv, tv, bg, bg_nearest) = Self::allocate_planes(
                 &self.device,
                 &self.bind_group_layout,
                 (&self.sampler, &self.sampler_nearest),
                 &self.uniform_buf,
+                (&self.tex_btl_rgb, &self.tex_btl_mask),
                 frame.width,
                 frame.height,
                 frame.chroma,
@@ -2388,6 +2881,11 @@ impl GpuVideoState {
         } else if frame.bt709 != self.bt709 {
             self.bt709 = frame.bt709;
             self.refresh_uniforms();
+        }
+
+        // Synchronously apply any per-tile BTL invalidations BEFORE presenting the new video frame.
+        if let Some(inval) = btl_inval {
+            self.apply_btl_invalidation(inval);
         }
 
         let _used_zero_copy = self.zero_copy_uploader.upload_frame(
@@ -2964,7 +3462,7 @@ fn compute_present_uniforms_for_viewport(
         texels_per_px_y: texels_y,
         cas_strength,
         catmull_upscale,
-        _pad4: 0.0,
+        btl_enabled: 0.0,
     };
     (uniforms, rect)
 }
@@ -3894,9 +4392,13 @@ impl ViewportApp {
             .as_ref()
             .map(|g| g.video_width != planes.width || g.video_height != planes.height)
             .unwrap_or(false);
+        let btl_inval = self
+            .latest_frame
+            .as_ref()
+            .and_then(LatestFrameQueue::take_btl_invalidation);
         let present_start = Instant::now();
         if let Some(gpu) = &mut self.gpu {
-            gpu.upload_and_present(&planes);
+            gpu.upload_and_present(&planes, btl_inval.as_ref());
         }
         if let Some(q) = &self.latest_frame {
             q.record_present(present_start.elapsed());
@@ -4946,6 +5448,13 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             ViewportEvent::PresentFrame(planes) => {
                 self.present_decoded_frame(event_loop, planes);
             }
+            ViewportEvent::ApplyLosslessTileBatch(batch) => {
+                if !self.window_minimized {
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.apply_btl_batch(&batch);
+                    }
+                }
+            }
             ViewportEvent::NativeFilesDropped { paths, client_pos } => {
                 self.forward_dropped_files(
                     paths,
@@ -5630,6 +6139,9 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     .latest_frame
                     .as_ref()
                     .and_then(LatestFrameQueue::take_latest_or_snapshot);
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.reset_btl_overlay(true);
+                }
                 if let Some(planes) = cached_frame {
                     self.present_decoded_frame(event_loop, planes);
                     if let Some(gpu) = &mut self.gpu {

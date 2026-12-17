@@ -2093,6 +2093,7 @@ impl DxgiCapturer {
                     captured_at,
                     timestamp_us,
                     dirty_area_permille: 1000,
+                    dirty_rects: Vec::new(),
                 };
             }
         }
@@ -2106,6 +2107,7 @@ impl DxgiCapturer {
             captured_at,
             timestamp_us,
             dirty_area_permille: 1000,
+            dirty_rects: Vec::new(),
         }
     }
 
@@ -2795,6 +2797,27 @@ impl DxgiCapturer {
             self.canvas_valid = false;
         }
 
+        let dirty_rects: Vec<[u32; 4]> = if use_partial_dirty_copy {
+            let max_w = src_desc.Width;
+            let max_h = src_desc.Height;
+            self.dirty_rects_buf
+                .iter()
+                .filter_map(|r| {
+                    let left = (r.left.max(0) as u32).min(max_w);
+                    let top = (r.top.max(0) as u32).min(max_h);
+                    let right = (r.right.max(0) as u32).min(max_w);
+                    let bottom = (r.bottom.max(0) as u32).min(max_h);
+                    if right > left && bottom > top {
+                        Some([left, top, right - left, bottom - top])
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         if let Some(ring_tex) = self.ensure_gpu_ring_slot(&src_desc) {
             if use_partial_dirty_copy && self.canvas_tex.is_none() {
                 self.canvas_tex = self.create_ring_texture(&src_desc);
@@ -2873,6 +2896,7 @@ impl DxgiCapturer {
                 captured_at,
                 timestamp_us,
                 dirty_area_permille,
+                dirty_rects,
             });
         }
 
@@ -2899,6 +2923,7 @@ impl DxgiCapturer {
             captured_at,
             timestamp_us,
             dirty_area_permille,
+            dirty_rects,
         })
     }
 

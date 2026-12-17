@@ -28,7 +28,8 @@ struct PresentUniforms {
     cas_strength: f32,
     // > 0.5: magnified through a Catmull-Rom bicubic kernel instead of plain bilinear.
     catmull_upscale: f32,
-    _pad4: f32,
+    // > 0.5: Hybrid Build-to-Lossless RGB tile overlay has active refined static tiles.
+    btl_enabled: f32,
 };
 
 @group(0) @binding(0) var tex_y: texture_2d<f32>;
@@ -36,6 +37,8 @@ struct PresentUniforms {
 @group(0) @binding(2) var tex_v: texture_2d<f32>;
 @group(0) @binding(3) var linear_sampler: sampler;
 @group(0) @binding(4) var<uniform> params: PresentUniforms;
+@group(0) @binding(5) var tex_btl_rgb: texture_2d<f32>;
+@group(0) @binding(6) var tex_btl_mask: texture_2d<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vert_idx: u32) -> VertexOutput {
@@ -126,6 +129,20 @@ fn sample_uv_area(uv: vec2<f32>, foot_uv: vec2<f32>, ratio: f32, is_nv12: bool) 
     return sample_uv_raw(uv, is_nv12);
 }
 
+fn sample_btl_rgb_area(uv: vec2<f32>, foot_uv: vec2<f32>, ratio: f32) -> vec3<f32> {
+    if (ratio > 1.05) {
+        let sub = select(clamp((ratio - 1.0) / ratio, 0.0, 0.5), 0.5, ratio >= 2.0);
+        let dx = 0.25 * sub * foot_uv.x;
+        let dy = 0.25 * sub * foot_uv.y;
+        let a = textureSampleLevel(tex_btl_rgb, linear_sampler, uv + vec2<f32>(-dx, -dy), 0.0).rgb;
+        let b = textureSampleLevel(tex_btl_rgb, linear_sampler, uv + vec2<f32>(dx, -dy), 0.0).rgb;
+        let c = textureSampleLevel(tex_btl_rgb, linear_sampler, uv + vec2<f32>(-dx, dy), 0.0).rgb;
+        let d = textureSampleLevel(tex_btl_rgb, linear_sampler, uv + vec2<f32>(dx, dy), 0.0).rgb;
+        return (a + b + c + d) * 0.25;
+    }
+    return textureSampleLevel(tex_btl_rgb, linear_sampler, uv, 0.0).rgb;
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if (in.uv.x < 0.0 || in.uv.x > 1.0 || in.uv.y < 0.0 || in.uv.y > 1.0) {
@@ -135,6 +152,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let tex_size = vec2<f32>(textureDimensions(tex_y));
     let ratio = max(params.texels_per_px_x, params.texels_per_px_y);
     let foot_uv = vec2<f32>(params.texels_per_px_x, params.texels_per_px_y) / tex_size;
+
+    // Hybrid Build-to-Lossless: for every settled 64x64 tile with valid lossless RGB overlay,
+    // sample true bit-exact RGB8888 directly (bypassing 4:2:0 chroma subsampling & DCT artifacts).
+    if (params.btl_enabled > 0.5) {
+        let mask_dims = vec2<f32>(textureDimensions(tex_btl_mask));
+        let tile_coord = vec2<i32>(clamp(
+            floor(in.uv * tex_size / 64.0),
+            vec2<f32>(0.0),
+            max(mask_dims - vec2<f32>(1.0), vec2<f32>(0.0)),
+        ));
+        if (textureLoad(tex_btl_mask, tile_coord, 0).r > 0.5) {
+            return vec4<f32>(sample_btl_rgb_area(in.uv, foot_uv, ratio), 1.0);
+        }
+    }
 
     var y_base = sample_y_area(in.uv, foot_uv, ratio);
     if (params.catmull_upscale > 0.5 && ratio < 0.99) {

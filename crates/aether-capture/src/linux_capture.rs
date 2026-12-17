@@ -1410,6 +1410,7 @@ impl ExtImageCopyCapturer {
                 captured_at: Instant::now(),
                 timestamp_us: self.started_at.elapsed().as_micros() as u64,
                 dirty_area_permille: 1000,
+                dirty_rects: Vec::new(),
             }),
             cursor: None,
         })
@@ -1648,6 +1649,7 @@ impl WlrCapturer {
                 captured_at: Instant::now(),
                 timestamp_us: self.started_at.elapsed().as_micros() as u64,
                 dirty_area_permille: 1000,
+                dirty_rects: Vec::new(),
             }),
             cursor: None,
         })
@@ -2168,6 +2170,7 @@ impl PortalPipewireCapturer {
                         captured_at: Instant::now(),
                         timestamp_us: self.started_at.elapsed().as_micros() as u64,
                         dirty_area_permille: 1000,
+                dirty_rects: Vec::new(),
                     })
                 } else if src_stride >= dst_stride && sz >= src_stride * even_h {
                     let mut tmp = vec![0u8; src_stride * even_h];
@@ -2190,6 +2193,7 @@ impl PortalPipewireCapturer {
                         captured_at: Instant::now(),
                         timestamp_us: self.started_at.elapsed().as_micros() as u64,
                         dirty_area_permille: 1000,
+                dirty_rects: Vec::new(),
                     })
                 } else {
                     None
@@ -2516,6 +2520,7 @@ impl X11Capturer {
                         captured_at: Instant::now(),
                         timestamp_us: self.started_at.elapsed().as_micros() as u64,
                         dirty_area_permille: 1000,
+                dirty_rects: Vec::new(),
                     })
                 } else {
                     None

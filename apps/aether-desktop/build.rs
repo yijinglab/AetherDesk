@@ -12,7 +12,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     println!("cargo:rerun-if-env-changed=GITHUB_REF_NAME");
 
-    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.159".to_string());
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.0-alpha.1".to_string());
     let app_ver = env::var("GITHUB_REF_NAME")
         .ok()
         .filter(|r| {
@@ -119,7 +119,8 @@ fn embed_windows_resources(pkg_ver: &str) {
 
 fn parse_ver_triplet(ver: &str) -> (u16, u16, u16) {
     let trimmed = ver.trim().trim_start_matches('v');
-    let mut parts = trimmed.split('.').map(|s| s.parse::<u16>().unwrap_or(0));
+    let numeric = trimmed.split('-').next().unwrap_or(trimmed);
+    let mut parts = numeric.split('.').map(|s| s.parse::<u16>().unwrap_or(0));
     (
         parts.next().unwrap_or(0),
         parts.next().unwrap_or(0),

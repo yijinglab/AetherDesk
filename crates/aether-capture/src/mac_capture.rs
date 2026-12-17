@@ -156,6 +156,7 @@ extern "C" {
     fn CGImageGetWidth(image: *mut c_void) -> usize;
     fn CGImageGetHeight(image: *mut c_void) -> usize;
     fn CGImageRelease(image: *mut c_void);
+    fn CGRectMakeWithDictionaryRepresentation(dict: CFTypeRef, rect: *mut CGRect) -> bool;
 }
 
 #[link(name = "CoreVideo", kind = "framework")]
@@ -306,6 +307,10 @@ extern "C" {
     fn CMTimeMake(value: i64, timescale: i32) -> CMTime;
     fn CMSampleBufferGetNumSamples(sbuf: CMSampleBufferRef) -> isize;
     fn CMSampleBufferGetImageBuffer(sbuf: CMSampleBufferRef) -> CVPixelBufferRef;
+    fn CMSampleBufferGetSampleAttachmentsArray(
+        sbuf: CMSampleBufferRef,
+        create_if_necessary: u8,
+    ) -> *mut Object;
     fn CMSampleBufferGetFormatDescription(sbuf: CMSampleBufferRef) -> CMFormatDescriptionRef;
     fn CMAudioFormatDescriptionGetStreamBasicDescription(
         desc: CMFormatDescriptionRef,
@@ -386,6 +391,123 @@ fn ensure_screencapturekit_loaded() -> bool {
         );
         !h.is_null() && Class::get("SCShareableContent").is_some()
     })
+}
+
+/// Resolves Apple's `SCStreamFrameInfoDirtyRects` global `NSString*` key dynamically via `dlsym`
+/// so macOS < 12.3 never fails to load while macOS 12.3+ receives exact compositor dirty rectangles.
+unsafe fn sc_frame_info_dirty_rects_key() -> *mut Object {
+    static KEY: OnceLock<usize> = OnceLock::new();
+    let ptr_val = *KEY.get_or_init(|| {
+        let sym = libc::dlsym(
+            libc::RTLD_DEFAULT,
+            b"SCStreamFrameInfoDirtyRects\0".as_ptr() as *const c_char,
+        );
+        if sym.is_null() {
+            0
+        } else {
+            let key_obj = *(sym as *const *mut Object);
+            key_obj as usize
+        }
+    });
+    ptr_val as *mut Object
+}
+
+/// Extracts physical-pixel dirty rectangles from `ScreenCaptureKit`'s `CMSampleBuffer` attachments
+/// (`SCStreamFrameInfoDirtyRects` -> `NSArray<CFDictionaryRef>` via `CGRectMakeWithDictionaryRepresentation`).
+/// Returns `(dirty_area_permille, dirty_rects)` where an empty `dirty_rects` indicates full-frame
+/// update / unavailable metadata.
+unsafe fn extract_sc_dirty_rects(
+    sample_buf: CMSampleBufferRef,
+    frame_w: u32,
+    frame_h: u32,
+) -> (u16, Vec<[u32; 4]>) {
+    let key = sc_frame_info_dirty_rects_key();
+    if key.is_null() || frame_w == 0 || frame_h == 0 {
+        return (1000, Vec::new());
+    }
+    let attachments = CMSampleBufferGetSampleAttachmentsArray(sample_buf, 0);
+    if attachments.is_null() {
+        return (1000, Vec::new());
+    }
+    let att_count: usize = msg_send![attachments, count];
+    if att_count == 0 {
+        return (1000, Vec::new());
+    }
+    let dict: *mut Object = msg_send![attachments, objectAtIndex: 0usize];
+    if dict.is_null() {
+        return (1000, Vec::new());
+    }
+    let rects_arr: *mut Object = msg_send![dict, objectForKey: key];
+    if rects_arr.is_null() {
+        return (1000, Vec::new());
+    }
+    let arr_cls = class!(NSArray);
+    let is_arr: BOOL = msg_send![rects_arr, isKindOfClass: arr_cls];
+    if is_arr != YES {
+        return (1000, Vec::new());
+    }
+    let count: usize = msg_send![rects_arr, count];
+    if count == 0 {
+        return (1000, Vec::new());
+    }
+    let dict_cls = class!(NSDictionary);
+    let max_w = f64::from(frame_w);
+    let max_h = f64::from(frame_h);
+    let total_px = u64::from(frame_w).saturating_mul(u64::from(frame_h)).max(1);
+    let mut changed_px: u64 = 0;
+    let mut out: Vec<[u32; 4]> = Vec::with_capacity(count.min(48));
+
+    for i in 0..count.min(64) {
+        let elem: *mut Object = msg_send![rects_arr, objectAtIndex: i];
+        if elem.is_null() {
+            continue;
+        }
+        let is_dict: BOOL = msg_send![elem, isKindOfClass: dict_cls];
+        if is_dict != YES {
+            continue;
+        }
+        let mut rect = CGRect::default();
+        if !CGRectMakeWithDictionaryRepresentation(elem as CFTypeRef, &mut rect) {
+            continue;
+        }
+        if !rect.origin.x.is_finite()
+            || !rect.origin.y.is_finite()
+            || !rect.size.width.is_finite()
+            || !rect.size.height.is_finite()
+            || rect.size.width <= 0.0
+            || rect.size.height <= 0.0
+        {
+            continue;
+        }
+        let x0 = rect.origin.x.floor().clamp(0.0, max_w) as u32;
+        let y0 = rect.origin.y.floor().clamp(0.0, max_h) as u32;
+        let x1 = (rect.origin.x + rect.size.width)
+            .ceil()
+            .clamp(f64::from(x0), max_w) as u32;
+        let y1 = (rect.origin.y + rect.size.height)
+            .ceil()
+            .clamp(f64::from(y0), max_h) as u32;
+        let rw = x1.saturating_sub(x0);
+        let rh = y1.saturating_sub(y0);
+        if rw > 0 && rh > 0 {
+            changed_px = changed_px.saturating_add(u64::from(rw).saturating_mul(u64::from(rh)));
+            if out.len() < 48 {
+                out.push([x0, y0, rw, rh]);
+            }
+        }
+    }
+
+    if out.is_empty() {
+        return (1000, Vec::new());
+    }
+    let clamped_px = changed_px.min(total_px);
+    let permille = ((clamped_px.saturating_mul(1000) + total_px - 1) / total_px)
+        .clamp(1, 1000) as u16;
+    if count > 48 || permille > 350 {
+        (permille, Vec::new())
+    } else {
+        (permille, out)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -634,6 +756,7 @@ fn capture_display_cg_image(
             captured_at: Instant::now(),
             timestamp_us: 0,
             dirty_area_permille: 1000,
+            dirty_rects: Vec::new(),
         })
     }
 }
@@ -805,6 +928,8 @@ extern "C" fn handle_sc_sample_buffer(
                 bt709
             );
         }
+        let (dirty_area_permille, dirty_rects) =
+            extract_sc_dirty_rects(sample_buf, w as u32, h as u32);
         let mac_pb = MacPixelBuffer {
             raw: retained,
             width: w as u32,
@@ -820,7 +945,8 @@ extern "C" fn handle_sc_sample_buffer(
             mac_pixel_buffer: Some(mac_pb),
             captured_at: Instant::now(),
             timestamp_us: 0,
-            dirty_area_permille: 1000,
+            dirty_area_permille,
+            dirty_rects,
         });
     }
 }
