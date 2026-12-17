@@ -108,9 +108,19 @@ pub fn format_peer_display_label(alias: &str, target: &str) -> String {
     }
 }
 
-/// Canonical deduplication key for a remote target (normalized 9-digit code or lowercase address).
+/// Canonical deduplication key for a remote target (normalized 9-digit code, decoded `aether://`
+/// ticket code, canonical `ip:<addr>`, or lowercase fallback).
 pub fn normalize_target_key(raw: &str) -> String {
     let trimmed = raw.trim();
+    if let Some((ip, _)) = aether_proto::parse_direct_ip_target(trimmed) {
+        return format!("ip:{ip}");
+    }
+    if trimmed.starts_with("aether://") {
+        if let Ok(ticket) = aether_proto::decode_compact_ticket(trimmed) {
+            return normalize_short_code(&ticket.short_code)
+                .unwrap_or_else(|_| ticket.short_code.to_ascii_lowercase());
+        }
+    }
     if let Ok(code) = normalize_short_code(trimmed) {
         code
     } else {
@@ -1045,6 +1055,15 @@ async fn dial_viewer_with_legacy_fallback(
             }
         }
     };
+    let is_transient_handshake_timeout = |msg: &str| {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("dual pake timeout")
+            || lower.contains("pake timeout")
+            || lower.contains("hello timeout")
+            || lower.contains("accept_bi timeout")
+            || lower.contains("challenge timeout")
+            || lower.contains("timed out waiting for host")
+    };
     match dial_once(false).await {
         Ok((s, plan, mon)) => Ok((s, plan, mon, false)),
         Err(err) if format!("{err:#}").contains("TLS identity mismatch") => {
@@ -1053,6 +1072,14 @@ async fn dial_viewer_with_legacy_fallback(
             );
             let (s, plan, mon) = dial_once(true).await?;
             Ok((s, plan, mon, true))
+        }
+        Err(err) if is_transient_handshake_timeout(&format!("{err:#}")) => {
+            tracing::warn!(
+                "transient handshake timeout ({err:#}); retrying connection once automatically"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let (s, plan, mon) = dial_once(false).await?;
+            Ok((s, plan, mon, false))
         }
         Err(err) => Err(err),
     }

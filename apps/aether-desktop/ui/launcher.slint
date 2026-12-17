@@ -1260,7 +1260,7 @@ export component MainWindow inherits Window {
                                         color: root.text-primary;
                                     }
                                     Text {
-                                        text: "输入对方 9 位代码，或粘贴 aether:// 直连票据";
+                                        text: "输入 9 位代码、局域网 IP（如 192.168.1.10）或短链 aether://";
                                         font-size: 11.5px;
                                         color: root.text-muted;
                                     }
@@ -1270,7 +1270,7 @@ export component MainWindow inherits Window {
                                     spacing: 11px;
                                     LineEdit {
                                         height: 40px;
-                                        placeholder-text: "输入设备代码，如 712 904 331";
+                                        placeholder-text: "输入设备代码、局域网 IP 或 aether:// 短链";
                                         text <=> root.remote-target-input;
                                         edited(val) => { root.remote-target-edited(val); }
                                         accepted => {
@@ -2193,7 +2193,7 @@ export component MainWindow inherits Window {
                                         height: 34px;
                                         text: root.direct-ticket;
                                         read-only: true;
-                                        placeholder-text: "Direct P2P Ticket (aether://)";
+                                        placeholder-text: "加密短链直连票据 (aether://)";
                                     }
                                     GhostButton {
                                         height: 34px;

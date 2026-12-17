@@ -1497,8 +1497,6 @@ fn run_headless_service_host() -> anyhow::Result<()> {
             };
             handshakes_in_flight.fetch_add(1, Ordering::AcqRel);
             let hs_guard = HandshakeGuard(handshakes_in_flight.clone());
-            let (dw, dh) = DesktopCapturer::primary_screen_dimensions();
-            let mon_cnt = DesktopCapturer::monitor_count();
             let node_auth = node.clone();
             let pass_auth = active_passcode.clone();
             let unatt_auth = unattended_passcode.clone();
@@ -1512,6 +1510,19 @@ fn run_headless_service_host() -> anyhow::Result<()> {
             let hs_counter_task = handshakes_in_flight.clone();
             tokio::spawn(async move {
                 let _hs_guard = hs_guard;
+                let ((dw, dh), mon_cnt) = tokio::time::timeout(
+                    Duration::from_millis(400),
+                    tokio::task::spawn_blocking(|| {
+                        (
+                            DesktopCapturer::primary_screen_dimensions(),
+                            DesktopCapturer::monitor_count(),
+                        )
+                    }),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(((1920, 1080), 1));
                 let auth_res = node_auth
                     .authenticate_incoming_host_session(
                         incoming,
@@ -2821,7 +2832,7 @@ fn main() -> anyhow::Result<()> {
                         if let Some(w) = ui_weak.upgrade() {
                             w.set_connect_error_title("请输入连接代码".into());
                             w.set_connect_error_detail(
-                                "请先输入对方 9 位设备代码或粘贴 aether:// 直连票据。".into(),
+                                "请先输入对方 9 位设备代码、局域网 IP（如 192.168.1.10）或粘贴 aether:// 短链票据。".into(),
                             );
                             w.set_connect_error_open(true);
                             w.set_status_text("请输入对方设备代码后再连接".into());
@@ -3165,8 +3176,6 @@ fn main() -> anyhow::Result<()> {
                     };
                     handshakes_in_flight.fetch_add(1, Ordering::AcqRel);
                     let hs_guard = GuiHandshakeGuard(handshakes_in_flight.clone());
-                    let (dw, dh) = DesktopCapturer::primary_screen_dimensions();
-                    let mon_cnt = DesktopCapturer::monitor_count();
                     let node_auth = node.clone();
                     let pass_auth = pass_boot.clone();
                     let unatt_auth = unatt_boot.clone();
@@ -3180,6 +3189,19 @@ fn main() -> anyhow::Result<()> {
                     let hs_counter_task = handshakes_in_flight.clone();
                     tokio::spawn(async move {
                         let _hs_guard = hs_guard;
+                        let ((dw, dh), mon_cnt) = tokio::time::timeout(
+                            Duration::from_millis(400),
+                            tokio::task::spawn_blocking(|| {
+                                (
+                                    DesktopCapturer::primary_screen_dimensions(),
+                                    DesktopCapturer::monitor_count(),
+                                )
+                            }),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or(((1920, 1080), 1));
                         let auth_res = node_auth
                             .authenticate_incoming_host_session(
                                 incoming,

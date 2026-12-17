@@ -330,7 +330,23 @@ impl UnattendedPasscodeStore {
             }
         }
         let sealed = seal_secret_bytes_scoped(trimmed.as_bytes(), self.machine_scope)?;
-        std::fs::write(&self.file_path, sealed)?;
+        let tmp_name = format!(
+            "{}.{}.tmp",
+            self.file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unattended_passcode"),
+            std::process::id()
+        );
+        let tmp_path = self.file_path.with_file_name(tmp_name);
+        if std::fs::write(&tmp_path, &sealed).is_ok() {
+            if std::fs::rename(&tmp_path, &self.file_path).is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+                std::fs::write(&self.file_path, &sealed)?;
+            }
+        } else {
+            std::fs::write(&self.file_path, &sealed)?;
+        }
         Ok(())
     }
 
@@ -342,19 +358,24 @@ impl UnattendedPasscodeStore {
     }
 }
 
-/// Normalizes either a 9-digit Luhn short code (e.g. `"712-904-331"`, `"712 904 331"`,
-/// `"712904331@signal"`) or an `aether://<64-hex-pubkey>?...` direct-connect ticket into the
-/// canonical 9-digit peer key so saved credentials unify across both formats.
+/// Normalizes a 9-digit Luhn short code (`"712-904-331"`, `"712904331@signal"`), a compact or
+/// legacy `aether://` direct-connect ticket, or a pure LAN IP (`"192.168.1.50"`) into a canonical
+/// peer key so saved credentials unify across formats.
 pub fn canonical_peer_key(target: &str) -> Option<String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(rest) = trimmed.strip_prefix("aether://") {
-        let host_hex = rest.split(['?', '/', '#']).next()?.trim();
-        let raw = hex::decode(host_hex).ok()?;
-        let pk: [u8; 32] = raw.try_into().ok()?;
-        return Some(derive_short_code_from_pubkey(&pk, 0));
+    if let Some((ip, _port)) = aether_proto::parse_direct_ip_target(trimmed) {
+        return Some(format!("ip:{ip}"));
+    }
+    if trimmed.starts_with("aether://") {
+        if let Ok(ticket) = aether_proto::decode_compact_ticket(trimmed) {
+            return normalize_short_code(&ticket.short_code)
+                .ok()
+                .or_else(|| Some(derive_short_code_from_pubkey(&ticket.pubkey, 0)));
+        }
+        return None;
     }
     let code_part = trimmed.split('@').next().unwrap_or(trimmed);
     normalize_short_code(code_part).ok()
@@ -1663,6 +1684,32 @@ mod tests {
         reloaded.remove_peer(&ticket).unwrap();
         assert_eq!(reloaded.get_passcode(&pretty_code), None);
         assert_eq!(reloaded.last_target(), None);
+
+        // Compact encrypted aether:// ticket must resolve to the exact same canonical peer key,
+        // and pure LAN IP targets must persist cleanly under `ip:<addr>` without mangling.
+        let compact = aether_proto::encode_compact_ticket(&aether_proto::CompactTicket {
+            pubkey: host_id.public_bytes(),
+            short_code: raw_code.clone(),
+            relay_url: Some("http://47.107.85.52:3340/".into()),
+            direct_addrs: vec!["192.168.1.50:54321".parse().unwrap()],
+        });
+        assert!(compact.len() <= 96);
+        assert_eq!(
+            canonical_peer_key(&compact).as_deref(),
+            Some(raw_code.as_str())
+        );
+        assert_eq!(
+            canonical_peer_key("192.168.1.50").as_deref(),
+            Some("ip:192.168.1.50")
+        );
+        reloaded
+            .record_connect_attempt("192.168.1.50", "LanPass!1")
+            .unwrap();
+        assert_eq!(reloaded.last_target().as_deref(), Some("192.168.1.50"));
+        assert_eq!(
+            reloaded.get_passcode("192.168.1.50").as_deref(),
+            Some("LanPass!1")
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

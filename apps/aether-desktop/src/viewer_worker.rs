@@ -326,6 +326,18 @@ fn classify_viewer_error(
             target_label,
             was_empty: passcode_was_empty,
         }
+    } else if err_lower.contains("lan_ip_unreachable") {
+        ViewerProcessEvent::ConnectionFailed {
+            target_label: target_label.clone(),
+            zh_message: format!(
+                "无法通过局域网 IP 连接 {target_label}：目标主机未响应 UDP 3479 探测，请确认对方已运行 AetherDesk、在同一局域网/VPN 内且防火墙已放行 UDP 3479。"
+            ),
+        }
+    } else if err_lower.contains("corrupted aether://") {
+        ViewerProcessEvent::ConnectionFailed {
+            target_label: target_label.clone(),
+            zh_message: "aether:// 短链格式无效或已被截断，请重新复制完整的直连票据。".into(),
+        }
     } else if err_lower.contains("not found")
         || err_txt.contains("404")
         || err_lower.contains("signal resolution failed")
@@ -338,11 +350,11 @@ fn classify_viewer_error(
                 "未找到设备 {target_label} 或对方当前不在线，请检查 9 位设备代码与信令服务配置。"
             ),
         }
-    } else if err_lower.contains("timed out") {
+    } else if err_lower.contains("timed out") || err_lower.contains("timeout") {
         ViewerProcessEvent::ConnectionFailed {
             target_label: target_label.clone(),
             zh_message: format!(
-                "连接设备 {target_label} 超时，请检查双方网络连接或中继服务器端口放行状态。"
+                "连接设备 {target_label} 握手超时，请检查双方网络连接或中继服务器状态后重试。"
             ),
         }
     } else if err_lower.contains("protocol version")

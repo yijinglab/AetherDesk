@@ -75,8 +75,10 @@ use url::Url;
 pub type SharedUdpFastPath = Arc<RwLock<Option<Arc<udp_fastpath::UdpFastPath>>>>;
 
 /// Per-step timeout for incoming Host QUIC + BiStream #0 + PAKE/Ed25519 handshakes (excluding the
-/// interactive 30s manual host approval dialog) so a half-open connection never lingers.
-const HOST_HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(6);
+/// interactive 30s manual host approval dialog) so slow WAN relays or cold host wakes never trip
+/// spurious `dual pake timeout` closes while half-open zombies still reap cleanly.
+const HOST_HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(15);
+const VIEWER_HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Opaque wrapper around an accepted incoming QUIC connection so Host accept loops can spawn
 /// concurrent handshake tasks without head-of-line blocking subsequent reconnect attempts.
@@ -1027,7 +1029,7 @@ fn build_quic_transport_config() -> QuicTransportConfig {
         .initial_rtt(Duration::from_millis(2))
         .ack_frequency_config(Some(ack_freq))
         .keep_alive_interval(Duration::from_secs(2))
-        .max_idle_timeout(Some(VarInt::from_u32(12_000).into()))
+        .max_idle_timeout(Some(VarInt::from_u32(18_000).into()))
         .build()
 }
 
@@ -1495,6 +1497,7 @@ impl AetherNode {
             node.spawn_lease_heartbeat_loop();
             let ep_lan = node.endpoint.clone();
             lan_discovery::spawn_host_responder(
+                node.endpoint.clone(),
                 node.identity.short_code().to_string(),
                 hex::encode(node.identity.public_bytes()),
                 move || filter_advertisable_addrs(ep_lan.addr().ip_addrs().copied()),
@@ -1657,64 +1660,37 @@ impl AetherNode {
         filter_advertisable_addrs(all)
     }
 
-    /// Exports an offline shareable `aether://` connection URI containing public key, relay, and LAN/WAN IPs.
+    /// Exports a compact, BLAKE3-encrypted & tamper-evident `aether://` direct-connect URI
+    /// (~75–95 chars, ~75% shorter than legacy plaintext hex URIs) containing public key, relay, and
+    /// highest-priority LAN/WAN endpoints.
     pub fn export_direct_ticket(&self) -> String {
         let addr = self.endpoint.addr();
-        let id_hex = hex::encode(addr.id.as_bytes());
-        let mut url = Url::parse(&format!("aether://{id_hex}")).expect("valid base URI");
         let clean_addrs = self.collect_advertisable_addrs();
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("code", self.identity.short_code());
-            if let Some(relay) = addr.relay_urls().next() {
-                pairs.append_pair("relay", relay.as_str());
-            }
-            for sock in clean_addrs {
-                pairs.append_pair("addr", &sock.to_string());
-            }
-        }
-        url.into()
+        let ticket = aether_proto::CompactTicket {
+            pubkey: *addr.id.as_bytes(),
+            short_code: self.identity.short_code().to_string(),
+            relay_url: addr.relay_urls().next().map(|u| u.as_str().to_string()),
+            direct_addrs: clean_addrs,
+        };
+        aether_proto::encode_compact_ticket(&ticket)
     }
 
-    /// Parses an `aether://` direct URI into `(EndpointAddr, short_code)`.
+    /// Parses either a compact encrypted `aether://` ticket OR a legacy plaintext hex `aether://`
+    /// URI into `(EndpointAddr, short_code)`.
     pub fn parse_direct_ticket(ticket: &str) -> anyhow::Result<(EndpointAddr, String)> {
-        let parsed = Url::parse(ticket).context("invalid aether:// ticket URI")?;
-        if parsed.scheme() != "aether" {
-            anyhow::bail!("ticket scheme must be aether://");
-        }
-        let host_hex = parsed.host_str().context("missing EndpointId in ticket")?;
-        let pk_bytes: [u8; 32] = hex::decode(host_hex)
-            .context("invalid hex EndpointId")?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("EndpointId must be 32 bytes"))?;
-        let endpoint_id = EndpointId::from_bytes(&pk_bytes)?;
-
+        let decoded = aether_proto::decode_compact_ticket(ticket)
+            .map_err(|_| anyhow::anyhow!("invalid or corrupted aether:// ticket URI"))?;
+        let endpoint_id = EndpointId::from_bytes(&decoded.pubkey)?;
         let mut addr = EndpointAddr::new(endpoint_id);
-        let mut short_code: Option<String> = None;
-
-        for (k, v) in parsed.query_pairs() {
-            match k.as_ref() {
-                "relay" => {
-                    if let Ok(relay_url) = RelayUrl::from_str(&v) {
-                        addr = addr.with_relay_url(relay_url);
-                    }
-                }
-                "addr" => {
-                    if let Ok(sock) = v.parse::<SocketAddr>() {
-                        addr = addr.with_ip_addr(sock);
-                    }
-                }
-                "code" => {
-                    short_code = Some(v.into_owned());
-                }
-                _ => {}
+        if let Some(ref rurl) = decoded.relay_url {
+            if let Ok(relay_url) = RelayUrl::from_str(rurl) {
+                addr = addr.with_relay_url(relay_url);
             }
         }
-
-        let resolved_code = short_code.unwrap_or_else(|| {
-            aether_proto::derive_short_code_from_pubkey(&pk_bytes, 0)
-        });
-        Ok((addr, resolved_code))
+        for sock in decoded.direct_addrs {
+            addr = addr.with_ip_addr(sock);
+        }
+        Ok((addr, decoded.short_code))
     }
 
     fn spawn_lease_heartbeat_loop(&self) {
@@ -2029,7 +2005,7 @@ impl AetherNode {
             .unwrap_or_default()
             .as_secs();
 
-        let (endpoint_addr, short_code, cache_candidate) = if trimmed.starts_with("aether://") {
+        let (endpoint_addr, short_code, cache_candidate, is_direct_ip) = if trimmed.starts_with("aether://") {
             let (mut ep_addr, code) = Self::parse_direct_ticket(trimmed)?;
             // If a Signal Server is configured, merge the Host's latest lease (fresh ephemeral UDP
             // ports + home relay URL) while strictly pinning `ep_addr.id` so reconnecting after a
@@ -2071,7 +2047,51 @@ impl AetherNode {
                 favorite: false,
                 last_status: String::new(),
             });
-            (ep_addr, code, candidate)
+            (ep_addr, code, candidate, false)
+        } else if let Some((target_ip, explicit_port)) = aether_proto::parse_direct_ip_target(trimmed) {
+            let probe_port = explicit_port.unwrap_or(lan_discovery::LAN_DISCOVERY_PORT);
+            let lan_rec = if let Some(rec) =
+                lan_discovery::probe_lan_ip(target_ip, probe_port, Duration::from_millis(1200))
+                    .await
+            {
+                tracing::info!(
+                    "resolved pure LAN IP {target_ip} via UDP {probe_port} -> peer {} ({:?})",
+                    rec.short_code,
+                    rec.direct_addrs
+                );
+                rec
+            } else if let Some(mut cached) = self
+                .peer_store
+                .list()
+                .into_iter()
+                .find(|r| r.direct_addrs.iter().any(|s| s.ip() == target_ip))
+            {
+                tracing::info!(
+                    "UDP {probe_port} probe at {target_ip} had no reply; using cached LAN peer {}",
+                    cached.short_code
+                );
+                if let Some(p) = explicit_port.filter(|&p| p != lan_discovery::LAN_DISCOVERY_PORT) {
+                    let direct = SocketAddr::new(target_ip, p);
+                    if !cached.direct_addrs.contains(&direct) {
+                        cached.direct_addrs.insert(0, direct);
+                    }
+                }
+                cached
+            } else {
+                anyhow::bail!(
+                    "lan_ip_unreachable: no AetherDesk host responded at {target_ip}:{probe_port}"
+                );
+            };
+            let pk_bytes: [u8; 32] = hex::decode(&lan_rec.node_id_hex)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid 32-byte node_id in LAN Announce"))?;
+            let ep_id = EndpointId::from_bytes(&pk_bytes)?;
+            let mut ep_addr = EndpointAddr::new(ep_id);
+            for sock in &lan_rec.direct_addrs {
+                ep_addr = ep_addr.with_ip_addr(*sock);
+            }
+            let code = lan_rec.short_code.clone();
+            (ep_addr, code, Some(lan_rec), true)
         } else {
             let maybe_sig = { self.signal_client.read().clone() };
             let resolved_record = match maybe_sig {
@@ -2145,7 +2165,7 @@ impl AetherNode {
                 ep_addr = ep_addr.with_ip_addr(*sock);
             }
             let code = resolved_record.short_code.clone();
-            (ep_addr, code, None)
+            (ep_addr, code, None, false)
         };
 
         let host_pubkey: [u8; 32] = *endpoint_addr.id.as_bytes();
@@ -2173,8 +2193,17 @@ impl AetherNode {
         }
 
         // Tier 1 (Same-LAN / VPN direct, 150ms) -> Tier 2 (Global IPv6 direct, 300ms).
-        // Both return None instantly when no matching candidates exist.
-        let direct_fast_conn = if force_relay_only {
+        // Pure LAN IP targets dial directly with zero cloud relay wait!
+        let direct_fast_conn = if is_direct_ip {
+            let conn = tokio::time::timeout(
+                Duration::from_secs(6),
+                self.endpoint.connect(endpoint_addr.clone(), AETHER_ALPN),
+            )
+            .await
+            .context("direct LAN IP QUIC connect timed out after 6s")?
+            .context("direct LAN IP QUIC connection failed")?;
+            Some(conn)
+        } else if force_relay_only {
             None
         } else if let Some(conn) = self.try_same_lan_direct(&endpoint_addr).await {
             Some(conn)
@@ -2285,7 +2314,12 @@ impl AetherNode {
         .await?;
 
         // 2. Read Challenge (TrustedAuthChallenge, DualPakeChallenge, or legacy Spake2Challenge)
-        let challenge = read_control_msg(&mut ctrl_rx).await?;
+        let challenge = tokio::time::timeout(
+            VIEWER_HANDSHAKE_STEP_TIMEOUT,
+            read_control_msg(&mut ctrl_rx),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out waiting for host auth challenge"))??;
         let mut trusted_verifier: Option<()> = None;
         let mut legacy_verifier = None;
         let mut dual_verifiers = None;
@@ -2389,11 +2423,23 @@ impl AetherNode {
 
         // 4. Read AuthResult (absorbing optional pre-AuthResult HostNotice frames such as
         //    "waiting_host_manual_approval") & verify host confirmation MAC
-        let mut auth_res = read_control_msg(&mut ctrl_rx).await?;
+        let mut auth_res = tokio::time::timeout(
+            VIEWER_HANDSHAKE_STEP_TIMEOUT,
+            read_control_msg(&mut ctrl_rx),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out waiting for host AuthResult"))??;
         for _ in 0..4 {
             if let ControlMessage::HostNotice { text } = &auth_res {
                 tracing::info!("host auth status: {text}");
-                auth_res = read_control_msg(&mut ctrl_rx).await?;
+                let next_timeout = if text == "waiting_host_manual_approval" {
+                    Duration::from_secs(35)
+                } else {
+                    VIEWER_HANDSHAKE_STEP_TIMEOUT
+                };
+                auth_res = tokio::time::timeout(next_timeout, read_control_msg(&mut ctrl_rx))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("timed out waiting for host AuthResult"))??;
             } else {
                 break;
             }
@@ -3025,7 +3071,9 @@ impl AetherNode {
                     | CAP_REMOTE_TERMINAL
                     | CAP_PRIVACY_SCREEN
                     | CAP_VIEW_ONLY_CONTROL
-                    | CAP_FILE_RESUME);
+                    | CAP_FILE_RESUME
+                    | CAP_INTRA_REFRESH
+                    | CAP_AV1_CODEC);
             write_control_msg(
                 &mut ctrl_tx,
                 &ControlMessage::AuthResult {
@@ -7035,5 +7083,150 @@ mod realtime_cc_tests {
                 other => panic!("unexpected frame: {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_dual_pake_unattended_and_temp_passcode_roundtrip() {
+        let host_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let viewer_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let host = AetherNode::bind_direct_only_for_test(host_id).await.unwrap();
+        let viewer = AetherNode::bind_direct_only_for_test(viewer_id)
+            .await
+            .unwrap();
+        wait_for_bound_addrs(&host).await;
+
+        let ticket = host.export_direct_ticket();
+        assert!(
+            ticket.starts_with("aether://") && ticket.len() <= 96,
+            "expected compact encrypted ticket <= 96 chars, got {} ({ticket})",
+            ticket.len()
+        );
+
+        let temp_pass = Arc::new(RwLock::new("246810".to_string()));
+        let unatt_pass = Arc::new(RwLock::new(Some("My Unattended@2026!".to_string())));
+
+        let host_task = {
+            let host = host.clone();
+            let temp = temp_pass.clone();
+            let unatt = unatt_pass.clone();
+            tokio::spawn(async move {
+                // 1. Unattended password succeeds
+                let s1 = host
+                    .accept_host_session_with_auth(temp.clone(), Some(unatt.clone()), None, 1920, 1080, 1)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let _ = s1.conn.closed().await;
+                // 2. Temporary 6-digit password succeeds on the same DualPake host
+                let s2 = host
+                    .accept_host_session_with_auth(temp.clone(), Some(unatt.clone()), None, 1920, 1080, 1)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let _ = s2.conn.closed().await;
+                // 3. Wrong password is explicitly rejected (never dual pake timeout!)
+                let r3 = host
+                    .accept_host_session_with_auth(temp, Some(unatt), None, 1920, 1080, 1)
+                    .await;
+                assert!(r3.is_err());
+            })
+        };
+
+        let vs1 = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&ticket, "My Unattended@2026!"),
+        )
+        .await
+        .expect("unattended connect timed out")
+        .expect("unattended passcode must succeed");
+        assert_ne!(vs1.granted_caps & CAP_AV1_CODEC, 0);
+        assert_ne!(vs1.granted_caps & CAP_INTRA_REFRESH, 0);
+        vs1.conn.close(0u32.into(), b"done1");
+        drop(vs1);
+
+        let vs2 = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&ticket, "246810"),
+        )
+        .await
+        .expect("temp connect timed out")
+        .expect("temp passcode must succeed on DualPake host");
+        vs2.conn.close(0u32.into(), b"done2");
+        drop(vs2);
+
+        let err3 = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&ticket, "wrong-password"),
+        )
+        .await
+        .expect("wrong passcode timed out")
+        .err()
+        .expect("wrong passcode must be rejected");
+        let msg3 = format!("{err3:#}");
+        assert!(
+            msg3.contains(AUTH_REJECT_INVALID_DUAL_PASSCODE),
+            "expected explicit dual-pake rejection, got: {msg3}"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), host_task)
+            .await
+            .expect("host task timed out")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_pure_lan_ip_direct_connect_roundtrip() {
+        let host_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let viewer_id = Arc::new(DeviceIdentity::generate_ephemeral());
+        let host = AetherNode::bind_direct_only_for_test(host_id.clone())
+            .await
+            .unwrap();
+        let viewer = AetherNode::bind_direct_only_for_test(viewer_id)
+            .await
+            .unwrap();
+        wait_for_bound_addrs(&host).await;
+
+        let ep_lan = host.endpoint().clone();
+        let disc_addr = lan_discovery::spawn_host_responder_on_addr(
+            "127.0.0.1:0".parse().unwrap(),
+            host.endpoint().clone(),
+            host_id.short_code().to_string(),
+            hex::encode(host_id.public_bytes()),
+            move || ep_lan.addr().ip_addrs().copied().collect(),
+        )
+        .await
+        .unwrap();
+
+        let temp_pass = Arc::new(RwLock::new("777888".to_string()));
+        let unatt_pass = Arc::new(RwLock::new(Some("LanDirectSecret".to_string())));
+        let host_task = {
+            let host = host.clone();
+            tokio::spawn(async move {
+                let hs = host
+                    .accept_host_session_with_auth(temp_pass, Some(unatt_pass), None, 2560, 1440, 1)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let _ = hs.conn.closed().await;
+            })
+        };
+
+        let target_ip_str = format!("127.0.0.1:{}", disc_addr.port());
+        let vs = tokio::time::timeout(
+            Duration::from_secs(10),
+            viewer.connect_viewer(&target_ip_str, "LanDirectSecret"),
+        )
+        .await
+        .expect("pure LAN IP connect timed out")
+        .expect("pure LAN IP connect must succeed with unattended password");
+        assert_eq!((vs.desktop_width, vs.desktop_height), (2560, 1440));
+        vs.conn.close(0u32.into(), b"bye");
+        drop(vs);
+
+        tokio::time::timeout(Duration::from_secs(5), host_task)
+            .await
+            .expect("host task timed out")
+            .unwrap();
+        host.shutdown().await;
     }
 }

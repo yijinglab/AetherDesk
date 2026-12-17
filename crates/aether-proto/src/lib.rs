@@ -1,3 +1,8 @@
+pub mod ticket;
+pub use ticket::{
+    decode_compact_ticket, encode_compact_ticket, parse_direct_ip_target, CompactTicket,
+};
+
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -1603,7 +1608,16 @@ pub fn format_short_code_pretty(code: &str) -> String {
 /// into a concise, UI-safe display label (max ~28 chars) so long tickets never overflow window layouts.
 pub fn summarize_target_label(raw: &str) -> String {
     let trimmed = raw.trim();
+    if let Some((ip, port)) = parse_direct_ip_target(trimmed) {
+        return match port {
+            Some(p) => format!("{ip}:{p}"),
+            None => ip.to_string(),
+        };
+    }
     if let Some(rest) = trimmed.strip_prefix("aether://") {
+        if let Ok(ticket) = decode_compact_ticket(trimmed) {
+            return format_short_code_pretty(&ticket.short_code);
+        }
         if let Some((_, query)) = rest.split_once('?') {
             for pair in query.split('&') {
                 if let Some(("code", code_val)) = pair.split_once('=') {
