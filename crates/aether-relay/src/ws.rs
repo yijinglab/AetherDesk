@@ -294,6 +294,17 @@ pub fn parse_ws_header(buf: &[u8]) -> anyhow::Result<Option<WsFrameHeader>> {
     if payload_len > MAX_WS_FRAME_SIZE {
         anyhow::bail!("WebSocket frame payload {payload_len} exceeds max {MAX_WS_FRAME_SIZE}");
     }
+    // RFC 6455 §5.5: control frames (opcode >= 0x8) MUST NOT be fragmented and MUST carry <= 125 bytes.
+    if (opcode & 0x08) != 0 {
+        if !fin {
+            anyhow::bail!("RFC 6455 violation: fragmented control frame (opcode 0x{opcode:x})");
+        }
+        if payload_len > 125 {
+            anyhow::bail!(
+                "RFC 6455 violation: control frame payload {payload_len} exceeds 125 bytes"
+            );
+        }
+    }
 
     let mask_off = 2 + len_bytes;
     let mask = [

@@ -1,21 +1,30 @@
 use aether_proto::{normalize_short_code, SignedNodeLease};
 use anyhow::Context;
 use axum::{
-    extract::{Path as AxumPath, State},
+    extract::{DefaultBodyLimit, Path as AxumPath, State},
     http::StatusCode,
     routing::{get, post},
     Json, Router,
 };
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::{
     path::Path,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const LEASES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("aether_node_leases_v1");
+const MAX_SIGNAL_BODY_BYTES: usize = 8 * 1024;
+const MAX_RESOLVE_RESPONSE_BYTES: usize = 16 * 1024;
+const MAX_LEASE_DIRECT_ADDRS: usize = 16;
+const MAX_RELAY_URL_LEN: usize = 256;
+const MAX_HOT_LEASES: usize = 100_000;
+const LEASE_EVICT_TTL_SECS: u64 = 86_400;
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const RATE_LIMIT_MAX_REQS_PER_MIN: u32 = 60;
+const MAX_RATE_LIMIT_KEYS: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResponse {
@@ -24,8 +33,9 @@ pub struct HealthResponse {
 }
 
 pub struct SignalServerState {
-    db: Option<Database>,
+    db: Option<Arc<Database>>,
     hot_leases: DashMap<String, SignedNodeLease>,
+    rate_limits: DashMap<String, (Instant, u32)>,
     max_clock_skew_secs: u64,
 }
 
@@ -58,8 +68,9 @@ impl SignalServerState {
         }
 
         Ok(Arc::new(Self {
-            db: Some(db),
+            db: Some(Arc::new(db)),
             hot_leases,
+            rate_limits: DashMap::new(),
             max_clock_skew_secs: 180,
         }))
     }
@@ -68,21 +79,51 @@ impl SignalServerState {
         Arc::new(Self {
             db: None,
             hot_leases: DashMap::new(),
+            rate_limits: DashMap::new(),
             max_clock_skew_secs: 180,
         })
     }
 
-    fn persist_lease(&self, lease: &SignedNodeLease) -> anyhow::Result<()> {
-        if let Some(db) = &self.db {
-            let encoded = serde_json::to_vec(lease)?;
+    fn check_rate_limit(&self, key: &str) -> bool {
+        let now = Instant::now();
+        if self.rate_limits.len() >= MAX_RATE_LIMIT_KEYS && !self.rate_limits.contains_key(key) {
+            self.rate_limits
+                .retain(|_, (start, _)| now.saturating_duration_since(*start) < RATE_LIMIT_WINDOW);
+            if self.rate_limits.len() >= MAX_RATE_LIMIT_KEYS {
+                return false;
+            }
+        }
+        let mut entry = self
+            .rate_limits
+            .entry(key.to_string())
+            .or_insert((now, 0));
+        if now.saturating_duration_since(entry.0) >= RATE_LIMIT_WINDOW {
+            *entry = (now, 1);
+            true
+        } else if entry.1 >= RATE_LIMIT_MAX_REQS_PER_MIN {
+            false
+        } else {
+            entry.1 += 1;
+            true
+        }
+    }
+
+    async fn persist_lease_async(&self, lease: SignedNodeLease) -> anyhow::Result<()> {
+        let Some(db) = self.db.as_ref().map(Arc::clone) else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let encoded = serde_json::to_vec(&lease)?;
             let write_txn = db.begin_write()?;
             {
                 let mut table = write_txn.open_table(LEASES_TABLE)?;
                 table.insert(lease.short_code.as_str(), encoded.as_slice())?;
             }
             write_txn.commit()?;
-        }
-        Ok(())
+            Ok(())
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("redb persist task failed: {e}"))?
     }
 }
 
@@ -91,6 +132,7 @@ pub fn build_signal_router(state: Arc<SignalServerState>) -> Router {
         .route("/healthz", get(health_handler))
         .route("/v1/lease", post(upsert_lease_handler))
         .route("/v1/resolve/{short_code}", get(resolve_lease_handler))
+        .layer(DefaultBodyLimit::max(MAX_SIGNAL_BODY_BYTES))
         .with_state(state)
 }
 
@@ -105,6 +147,15 @@ async fn upsert_lease_handler(
     State(state): State<Arc<SignalServerState>>,
     Json(lease): Json<SignedNodeLease>,
 ) -> StatusCode {
+    if lease.direct_addrs.len() > MAX_LEASE_DIRECT_ADDRS
+        || lease
+            .home_relay_url
+            .as_deref()
+            .is_some_and(|u| u.len() > MAX_RELAY_URL_LEN)
+    {
+        return StatusCode::BAD_REQUEST;
+    }
+
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -114,19 +165,41 @@ async fn upsert_lease_handler(
         return StatusCode::UNAUTHORIZED;
     }
 
-    // Enforce cryptographic ownership: an allocated short code cannot be overwritten by a different keypair.
-    if let Some(existing) = state.hot_leases.get(&lease.short_code) {
-        if existing.node_id_hex != lease.node_id_hex {
-            return StatusCode::CONFLICT;
+    if !state.check_rate_limit(&format!("put:{}", lease.short_code)) {
+        return StatusCode::TOO_MANY_REQUESTS;
+    }
+
+    // Evict expired leases before checking global capacity cap.
+    if state.hot_leases.len() >= MAX_HOT_LEASES && !state.hot_leases.contains_key(&lease.short_code) {
+        state
+            .hot_leases
+            .retain(|_, v| now_unix.saturating_sub(v.issued_at_unix) <= LEASE_EVICT_TTL_SECS);
+        if state.hot_leases.len() >= MAX_HOT_LEASES {
+            return StatusCode::SERVICE_UNAVAILABLE;
         }
     }
 
-    if let Err(err) = state.persist_lease(&lease) {
+    // Atomically enforce cryptographic ownership and monotonic timestamps (no TOCTOU/rollback).
+    match state.hot_leases.entry(lease.short_code.clone()) {
+        Entry::Occupied(mut existing) => {
+            if existing.get().node_id_hex != lease.node_id_hex {
+                return StatusCode::CONFLICT;
+            }
+            if lease.issued_at_unix < existing.get().issued_at_unix {
+                return StatusCode::BAD_REQUEST;
+            }
+            existing.insert(lease.clone());
+        }
+        Entry::Vacant(vacant) => {
+            vacant.insert(lease.clone());
+        }
+    }
+
+    if let Err(err) = state.persist_lease_async(lease.clone()).await {
         tracing::error!("failed to persist lease {}: {err:#}", lease.short_code);
         return StatusCode::INTERNAL_SERVER_ERROR;
     }
 
-    state.hot_leases.insert(lease.short_code.clone(), lease);
     StatusCode::OK
 }
 
@@ -137,11 +210,74 @@ async fn resolve_lease_handler(
     let Ok(normalized) = normalize_short_code(&raw_short_code) else {
         return Err(StatusCode::BAD_REQUEST);
     };
+    if !state.check_rate_limit(&format!("get:{normalized}")) {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
     state
         .hot_leases
         .get(&normalized)
         .map(|entry| Json(entry.value().clone()))
         .ok_or(StatusCode::NOT_FOUND)
+}
+
+fn validate_federated_signal_base_url(raw_server: &str, default_base: &str) -> anyhow::Result<String> {
+    let trimmed = raw_server.trim().trim_end_matches('/');
+    let formatted = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed = reqwest::Url::parse(&formatted)
+        .with_context(|| format!("invalid federated signal URL: {raw_server}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!("unsupported signal URL scheme: {}", parsed.scheme());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("signal URL must not contain embedded credentials");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        anyhow::bail!("signal URL must not contain query or fragment");
+    }
+    if parsed.path() != "/" && !parsed.path().is_empty() {
+        anyhow::bail!("federated signal server must be an origin without path");
+    }
+    let same_as_default = reqwest::Url::parse(default_base).ok().is_some_and(|def| {
+        def.scheme() == parsed.scheme()
+            && def.host_str() == parsed.host_str()
+            && def.port_or_known_default() == parsed.port_or_known_default()
+    });
+    if !same_as_default {
+        match parsed.host() {
+            Some(url::Host::Ipv4(ip))
+                if ip.is_loopback()
+                    || ip.is_link_local()
+                    || ip.is_unspecified()
+                    || ip.is_multicast() =>
+            {
+                anyhow::bail!("refused SSRF-sensitive federated signal IPv4 {ip}");
+            }
+            Some(url::Host::Ipv6(ip))
+                if ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || (ip.segments()[0] & 0xffc0) == 0xfe80 =>
+            {
+                anyhow::bail!("refused SSRF-sensitive federated signal IPv6 {ip}");
+            }
+            Some(url::Host::Domain(d)) => {
+                let low = d.trim_end_matches('.').to_ascii_lowercase();
+                if low == "localhost"
+                    || low.ends_with(".localhost")
+                    || low == "metadata.google.internal"
+                {
+                    anyhow::bail!("refused SSRF-sensitive federated signal host {d}");
+                }
+            }
+            None => anyhow::bail!("federated signal URL missing host"),
+            _ => {}
+        }
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 /// Async HTTP client for registering and resolving 9-digit short codes (supports federated `code@server` syntax).
@@ -155,6 +291,7 @@ impl SignalClient {
     pub fn new(default_base_url: impl Into<String>) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(4))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let base = default_base_url
             .into()
@@ -179,28 +316,27 @@ impl SignalClient {
     /// Resolves `382-910-447` against the default signal server, or `382-910-447@http://10.0.0.5:8440` against a federated server.
     pub async fn resolve(&self, query: &str) -> anyhow::Result<SignedNodeLease> {
         let (code_part, base_url) = if let Some((code, custom_server)) = query.split_once('@') {
-            let formatted_server = if custom_server.starts_with("http://")
-                || custom_server.starts_with("https://")
-            {
-                custom_server.trim_end_matches('/').to_string()
-            } else {
-                format!("https://{}", custom_server.trim_end_matches('/'))
-            };
-            (code, formatted_server)
+            let safe_base =
+                validate_federated_signal_base_url(custom_server, &self.default_base_url)?;
+            (code, safe_base)
         } else {
             (query, self.default_base_url.clone())
         };
 
         let normalized = normalize_short_code(code_part)?;
         let url = format!("{base_url}/v1/resolve/{normalized}");
-        let lease: SignedNodeLease = self
-            .http
-            .get(&url)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let mut resp = self.http.get(&url).send().await?.error_for_status()?;
+        let mut body = Vec::with_capacity(512);
+        while let Some(chunk) = resp.chunk().await? {
+            if body.len().saturating_add(chunk.len()) > MAX_RESOLVE_RESPONSE_BYTES {
+                anyhow::bail!(
+                    "signal resolve response exceeded {MAX_RESOLVE_RESPONSE_BYTES} byte safety cap"
+                );
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let lease: SignedNodeLease =
+            serde_json::from_slice(&body).context("invalid JSON lease from signal server")?;
 
         // Verify signature client-side (zero trust in signal server).
         let now_unix = SystemTime::now()
@@ -271,12 +407,51 @@ mod tests {
 
         let hijack_lease = SignedNodeLease::sign_new(
             &attacker_key,
-            code,
+            code.clone(),
             None,
             vec![],
             now,
         )
         .unwrap();
         assert!(client.register_lease(&hijack_lease).await.is_err());
+
+        // Replay rollback: an older timestamp from the SAME legitimate keypair must be rejected!
+        let older_lease = SignedNodeLease::sign_new(
+            &owner_key,
+            code.clone(),
+            None,
+            vec![],
+            now.saturating_sub(10),
+        )
+        .unwrap();
+        assert!(client.register_lease(&older_lease).await.is_err());
+
+        // Oversized direct_addrs (> 16) must be rejected with 400 Bad Request!
+        let bloated_addrs: Vec<std::net::SocketAddr> = (1..=20u16)
+            .map(|p| std::net::SocketAddr::from(([127, 0, 0, 1], 10000 + p)))
+            .collect();
+        let bloated_lease = SignedNodeLease::sign_new(
+            &owner_key,
+            code.clone(),
+            None,
+            bloated_addrs,
+            now + 1,
+        )
+        .unwrap();
+        assert!(client.register_lease(&bloated_lease).await.is_err());
+
+        // Federated SSRF guard rejects cloud metadata / loopback targets on `@server` queries.
+        assert!(
+            validate_federated_signal_base_url("http://169.254.169.254", "https://signal.example.com")
+                .is_err()
+        );
+        assert!(
+            validate_federated_signal_base_url("http://127.0.0.1:8440", "https://signal.example.com")
+                .is_err()
+        );
+        assert!(
+            validate_federated_signal_base_url("https://user:pass@evil.example.com", "https://signal.example.com")
+                .is_err()
+        );
     }
 }

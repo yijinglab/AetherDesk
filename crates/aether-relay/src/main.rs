@@ -52,9 +52,13 @@ struct Args {
     #[arg(long, env = "AETHER_RELAY_UDP_SESSION_MBPS", default_value_t = 120)]
     udp_session_mbps: u64,
 
-    /// Optional Bearer token required for POST/DELETE /udp/session control-plane calls
+    /// Bearer token required for POST/DELETE /udp/session control-plane calls (fail-closed unless --allow-anonymous)
     #[arg(long, env = "AETHER_RELAY_CONTROL_TOKEN")]
     udp_control_token: Option<String>,
+
+    /// Explicitly allow unauthenticated POST/DELETE /udp/session when no control token is configured
+    #[arg(long, env = "AETHER_RELAY_ALLOW_ANONYMOUS", default_value_t = false)]
+    allow_anonymous: bool,
 
     /// Optional Linux network interface for Aya eBPF/XDP zero-copy forwarding ("eth0", "auto", or omit to disable)
     #[arg(long, env = "AETHER_RELAY_XDP_IFACE")]
@@ -110,6 +114,7 @@ async fn main() -> anyhow::Result<()> {
         udp_sock_buf_mb: args.udp_sock_buf_mb,
         udp_session_mbps: args.udp_session_mbps,
         udp_control_token: args.udp_control_token,
+        allow_anonymous_udp_control: args.allow_anonymous,
         xdp_iface: args.xdp_iface,
         tcp_tunnel_bind: args.tcp_tunnel_bind,
     };

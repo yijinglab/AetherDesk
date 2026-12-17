@@ -424,6 +424,18 @@ impl AtomicPeerAddr {
     }
 }
 
+/// Maximum paired UDP relay sessions (strictly bounded to half of kernel XDP `SESSION_MAP` so
+/// each bidirectional pair fits without overflowing the eBPF map).
+pub const MAX_UDP_SESSION_PAIRS: usize = (aether_ebpf_common::XDP_MAX_SESSIONS as usize) / 2;
+/// Maximum unauthenticated RFC 5389 STUN replies/sec across all relay UDP workers.
+const MAX_STUN_REPLIES_PER_SEC: u64 = 500;
+
+#[inline]
+fn constant_time_u64_eq(a: u64, b: u64) -> bool {
+    let diff = std::hint::black_box(a) ^ std::hint::black_box(b);
+    std::hint::black_box(diff) == 0
+}
+
 struct SessionHalf {
     secret: [u8; 16],
     peer_session_id: u64,
@@ -436,8 +448,11 @@ struct SessionHalf {
     /// Shared flag set once BOTH halves have sent at least one authenticated packet.
     self_confirmed: Arc<AtomicBool>,
     peer_confirmed: Arc<AtomicBool>,
-    /// Pre-confirmation anti-amplification byte budget.
-    bytes_received_before_confirm: AtomicU64,
+    /// Bytes received from THIS sender (shared as peer's `peer_rx_bytes`).
+    my_rx_bytes: Arc<AtomicU64>,
+    /// Bytes received from the PEER (used to enforce true 3x anti-amplification before confirm).
+    peer_rx_bytes: Arc<AtomicU64>,
+    /// Pre-confirmation forwarded byte tally toward peer.
     bytes_forwarded_before_confirm: AtomicU64,
     /// Shared expiry timestamp (ms since relay epoch).
     expires_at_ms: Arc<AtomicU64>,
@@ -453,6 +468,8 @@ pub struct UdpRelayTable {
     default_rate_mbps: u64,
     default_ttl: Duration,
     on_expired: parking_lot::Mutex<Option<OnExpiredHook>>,
+    stun_window_sec: AtomicU64,
+    stun_replies_in_sec: AtomicU64,
 }
 
 impl UdpRelayTable {
@@ -464,7 +481,25 @@ impl UdpRelayTable {
             default_rate_mbps,
             default_ttl,
             on_expired: parking_lot::Mutex::new(None),
+            stun_window_sec: AtomicU64::new(0),
+            stun_replies_in_sec: AtomicU64::new(0),
         }
+    }
+
+    /// Global per-second rate limiter on unauthenticated RFC 5389 STUN Binding Responses.
+    #[inline]
+    pub fn allow_stun_reply(&self) -> bool {
+        let now_sec = self.epoch.elapsed().as_secs();
+        let prev = self.stun_window_sec.load(Ordering::Relaxed);
+        if prev != now_sec
+            && self
+                .stun_window_sec
+                .compare_exchange(prev, now_sec, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.stun_replies_in_sec.store(0, Ordering::Relaxed);
+        }
+        self.stun_replies_in_sec.fetch_add(1, Ordering::Relaxed) < MAX_STUN_REPLIES_PER_SEC
     }
 
     /// Registers a callback invoked with expired `session_id`s whenever `purge_expired_ids` reaps them
@@ -482,12 +517,19 @@ impl UdpRelayTable {
         &self.stats
     }
 
-    /// Allocates a new paired bidirectional session with random 64-bit tokens & 128-bit secret.
-    pub fn allocate_session_pair(
+    /// Capacity-checked allocation of a new paired bidirectional session with random 64-bit tokens
+    /// & 128-bit secret. Returns `None` if `MAX_UDP_SESSION_PAIRS` is reached even after reaping.
+    pub fn try_allocate_session_pair(
         &self,
         ttl: Option<Duration>,
         rate_mbps: Option<u64>,
-    ) -> UdpSessionPair {
+    ) -> Option<UdpSessionPair> {
+        if self.routes.len() / 2 >= MAX_UDP_SESSION_PAIRS {
+            let _ = self.purge_expired_ids();
+            if self.routes.len() / 2 >= MAX_UDP_SESSION_PAIRS {
+                return None;
+            }
+        }
         let mut secret = [0u8; 16];
         OsRng.fill_bytes(&mut secret);
         let mut tok_a = OsRng.next_u64();
@@ -501,12 +543,22 @@ impl UdpRelayTable {
         let ttl = ttl.unwrap_or(self.default_ttl);
         let rate = rate_mbps.unwrap_or(self.default_rate_mbps);
         self.register_session_pair(tok_a, tok_b, secret, ttl, rate);
-        UdpSessionPair {
+        Some(UdpSessionPair {
             session_a_to_b: tok_a,
             session_b_to_a: tok_b,
             secret,
             ttl_secs: ttl.as_secs().max(1),
-        }
+        })
+    }
+
+    /// Allocates a new paired bidirectional session with random 64-bit tokens & 128-bit secret.
+    pub fn allocate_session_pair(
+        &self,
+        ttl: Option<Duration>,
+        rate_mbps: Option<u64>,
+    ) -> UdpSessionPair {
+        self.try_allocate_session_pair(ttl, rate_mbps)
+            .expect("UDP relay session table exceeded MAX_UDP_SESSION_PAIRS")
     }
 
     /// Registers a caller-specified bidirectional session pair (also used by tests).
@@ -524,6 +576,8 @@ impl UdpRelayTable {
         let addr_b = Arc::new(AtomicPeerAddr::new());
         let conf_a = Arc::new(AtomicBool::new(false));
         let conf_b = Arc::new(AtomicBool::new(false));
+        let rx_a = Arc::new(AtomicU64::new(0));
+        let rx_b = Arc::new(AtomicU64::new(0));
 
         let half_a = Arc::new(SessionHalf {
             secret,
@@ -534,7 +588,8 @@ impl UdpRelayTable {
             peer_addr: Arc::clone(&addr_b),
             self_confirmed: Arc::clone(&conf_a),
             peer_confirmed: Arc::clone(&conf_b),
-            bytes_received_before_confirm: AtomicU64::new(0),
+            my_rx_bytes: Arc::clone(&rx_a),
+            peer_rx_bytes: Arc::clone(&rx_b),
             bytes_forwarded_before_confirm: AtomicU64::new(0),
             expires_at_ms: Arc::clone(&expires),
         });
@@ -547,7 +602,8 @@ impl UdpRelayTable {
             peer_addr: addr_a,
             self_confirmed: conf_b,
             peer_confirmed: conf_a,
-            bytes_received_before_confirm: AtomicU64::new(0),
+            my_rx_bytes: rx_b,
+            peer_rx_bytes: rx_a,
             bytes_forwarded_before_confirm: AtomicU64::new(0),
             expires_at_ms: expires,
         });
@@ -658,7 +714,7 @@ impl UdpRelayTable {
         }
 
         let expected_mac = compute_packet_mac(&half.secret, session_id, seq, payload);
-        if wire_mac != expected_mac {
+        if !constant_time_u64_eq(wire_mac, expected_mac) {
             self.stats.packets_dropped_auth.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -724,7 +780,7 @@ impl UdpRelayTable {
 
         // 1. Nanosecond SipHash-2-4 verification (silent drop on mismatch).
         let expected_mac = compute_packet_mac(&half.secret, session_id, seq, payload);
-        if wire_mac != expected_mac {
+        if !constant_time_u64_eq(wire_mac, expected_mac) {
             self.stats.packets_dropped_auth.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -750,8 +806,9 @@ impl UdpRelayTable {
                 .store(now_ms.saturating_add(ttl_ms), Ordering::Relaxed);
         }
 
-        // 4. Per-session lock-free token bucket rate limit.
+        // 4. Per-session lock-free token bucket rate limit + peer byte accounting.
         let pkt_bytes = packet.len() as u64;
+        half.my_rx_bytes.fetch_add(pkt_bytes, Ordering::Relaxed);
         if !half.bucket.allow(pkt_bytes, now_ms) {
             self.stats
                 .packets_dropped_ratelimit
@@ -767,17 +824,15 @@ impl UdpRelayTable {
             return None;
         };
 
-        // 6. 3x anti-amplification guard until bidirectional handshake confirmation completes.
+        // 6. True 3x anti-amplification guard: bytes forwarded toward an unconfirmed peer can
+        //    never exceed 3x the bytes actually received FROM that peer.
         if !half.peer_confirmed.load(Ordering::Acquire) {
-            let rx_total = half
-                .bytes_received_before_confirm
-                .fetch_add(pkt_bytes, Ordering::Relaxed)
-                .saturating_add(pkt_bytes);
+            let peer_rx_total = half.peer_rx_bytes.load(Ordering::Relaxed);
             let tx_total = half
                 .bytes_forwarded_before_confirm
                 .fetch_add(pkt_bytes, Ordering::Relaxed)
                 .saturating_add(pkt_bytes);
-            if tx_total > rx_total.saturating_mul(ANTI_AMP_MULTIPLIER) {
+            if tx_total > peer_rx_total.saturating_mul(ANTI_AMP_MULTIPLIER) {
                 self.stats
                     .packets_dropped_ratelimit
                     .fetch_add(1, Ordering::Relaxed);
@@ -1064,23 +1119,25 @@ mod linux_io {
                 let Some(src_addr) = (unsafe { read_sockaddr(&rx_addrs[i]) }) else {
                     continue;
                 };
-                if let Some(stun_len) =
-                    try_encode_stun_binding_response(&mut bufs[i], len, src_addr)
-                {
-                    let dst_len = unsafe { write_sockaddr(src_addr, &mut tx_addrs[tx_count]) };
-                    tx_iovs[tx_count].iov_base = bufs[i].as_mut_ptr().cast();
-                    tx_iovs[tx_count].iov_len = stun_len;
-                    tx_msgs[tx_count].msg_hdr.msg_name =
-                        (&mut tx_addrs[tx_count] as *mut libc::sockaddr_storage).cast();
-                    tx_msgs[tx_count].msg_hdr.msg_namelen = dst_len;
-                    tx_msgs[tx_count].msg_hdr.msg_iov = &mut tx_iovs[tx_count];
-                    tx_msgs[tx_count].msg_hdr.msg_iovlen = 1;
-                    tx_msgs[tx_count].msg_hdr.msg_control = std::ptr::null_mut();
-                    tx_msgs[tx_count].msg_hdr.msg_controllen = 0;
-                    tx_msgs[tx_count].msg_hdr.msg_flags = 0;
-                    tx_msgs[tx_count].msg_len = 0;
-                    tx_count += 1;
-                    continue;
+                if table.allow_stun_reply() {
+                    if let Some(stun_len) =
+                        try_encode_stun_binding_response(&mut bufs[i], len, src_addr)
+                    {
+                        let dst_len = unsafe { write_sockaddr(src_addr, &mut tx_addrs[tx_count]) };
+                        tx_iovs[tx_count].iov_base = bufs[i].as_mut_ptr().cast();
+                        tx_iovs[tx_count].iov_len = stun_len;
+                        tx_msgs[tx_count].msg_hdr.msg_name =
+                            (&mut tx_addrs[tx_count] as *mut libc::sockaddr_storage).cast();
+                        tx_msgs[tx_count].msg_hdr.msg_namelen = dst_len;
+                        tx_msgs[tx_count].msg_hdr.msg_iov = &mut tx_iovs[tx_count];
+                        tx_msgs[tx_count].msg_hdr.msg_iovlen = 1;
+                        tx_msgs[tx_count].msg_hdr.msg_control = std::ptr::null_mut();
+                        tx_msgs[tx_count].msg_hdr.msg_controllen = 0;
+                        tx_msgs[tx_count].msg_hdr.msg_flags = 0;
+                        tx_msgs[tx_count].msg_len = 0;
+                        tx_count += 1;
+                        continue;
+                    }
                 }
                 if let Some(dst_addr) = table.route_packet(&bufs[i][..len], src_addr) {
                     let dst_len = unsafe { write_sockaddr(dst_addr, &mut tx_addrs[tx_count]) };
@@ -1208,11 +1265,13 @@ impl UdpRelayServer {
                         let Ok((len, src_addr)) = sock.recv_from(&mut buf) else {
                             continue;
                         };
-                        if let Some(stun_len) =
-                            try_encode_stun_binding_response(&mut buf, len, src_addr)
-                        {
-                            let _ = sock.send_to(&buf[..stun_len], src_addr);
-                            continue;
+                        if t.allow_stun_reply() {
+                            if let Some(stun_len) =
+                                try_encode_stun_binding_response(&mut buf, len, src_addr)
+                            {
+                                let _ = sock.send_to(&buf[..stun_len], src_addr);
+                                continue;
+                            }
                         }
                         if let Some(dst_addr) = t.route_packet(&buf[..len], src_addr) {
                             let _ = sock.send_to(&buf[..len], dst_addr);

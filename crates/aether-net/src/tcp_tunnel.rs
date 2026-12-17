@@ -7,9 +7,12 @@
 //! traversal), exponential reconnect backoff, and automatic promotion back to UDP/P2P whenever
 //! UDP recovers.
 
-use crate::udp_fastpath::{compute_relay_mac, UDP_RELAY_HEADER_LEN};
+use crate::udp_fastpath::{
+    build_gcm_aad, build_gcm_nonce, compute_relay_mac, derive_directional_ciphers,
+    ClientAntiReplay, MAX_SAFE_SEQ, UDP_RELAY_HEADER_LEN,
+};
 use aes_gcm::{
-    aead::{AeadInPlace, KeyInit},
+    aead::AeadInPlace,
     Aes256Gcm, Nonce, Tag,
 };
 use anyhow::Context;
@@ -30,6 +33,8 @@ use tokio::{
 
 pub const MAX_TCP_TUNNEL_FRAME_LEN: usize = 4096;
 const E2EE_TAG_LEN: usize = 16;
+const TCP_E2EE_DIR_LOW: u8 = 0x11;
+const TCP_E2EE_DIR_HIGH: u8 = 0x12;
 const TUNNEL_KEEPALIVE_MAGIC: &[u8] = b"AETCPKA1";
 
 /// Configuration for connecting an `L6-TcpTunnel` fallback stream.
@@ -99,23 +104,18 @@ pub fn evaluate_tcp_tunnel_fallback(
     }
 }
 
-#[inline(always)]
-fn build_gcm_nonce(session_id: u64, seq: u64) -> [u8; 12] {
-    let mut nonce = [0u8; 12];
-    let sid_fold = (session_id as u32) ^ ((session_id >> 32) as u32);
-    nonce[0..4].copy_from_slice(&sid_fold.to_be_bytes());
-    nonce[4..12].copy_from_slice(&seq.to_be_bytes());
-    nonce
-}
-
-/// Seals `plaintext` with AES-256-GCM + SipHash-2-4 relay header + 2-byte length prefix.
+/// Seals `plaintext` with directional AES-256-GCM + SipHash-2-4 relay header + 2-byte length prefix.
 pub fn encode_encrypted_tunnel_frame(
     cipher: &Aes256Gcm,
+    dir_byte: u8,
     relay_secret: &[u8; 16],
     session_id: u64,
     seq: u64,
     plaintext: &[u8],
 ) -> Option<Bytes> {
+    if seq == 0 || seq >= MAX_SAFE_SEQ {
+        return None;
+    }
     let body_len = UDP_RELAY_HEADER_LEN
         .checked_add(plaintext.len())?
         .checked_add(E2EE_TAG_LEN)?;
@@ -129,9 +129,9 @@ pub fn encode_encrypted_tunnel_frame(
     out.put_u64(0); // MAC placeholder
     let ct_start = out.len();
     out.extend_from_slice(plaintext);
-    let nonce_bytes = build_gcm_nonce(session_id, seq);
+    let nonce_bytes = build_gcm_nonce(dir_byte, seq);
     let nonce = Nonce::from_slice(&nonce_bytes);
-    let aad = session_id.to_be_bytes();
+    let aad = build_gcm_aad(session_id, dir_byte);
     let tag = cipher
         .encrypt_in_place_detached(nonce, &aad, &mut out[ct_start..])
         .ok()?;
@@ -141,9 +141,10 @@ pub fn encode_encrypted_tunnel_frame(
     Some(out.freeze())
 }
 
-/// Verifies SipHash-2-4 MAC and decrypts an AES-256-GCM body (excluding the 2-byte length prefix).
+/// Verifies SipHash-2-4 MAC (constant-time) and decrypts a directional AES-256-GCM body.
 pub fn decode_encrypted_tunnel_body(
     cipher: &Aes256Gcm,
+    dir_byte: u8,
     relay_secret: &[u8; 16],
     expected_session_id: u64,
     body: &mut [u8],
@@ -158,14 +159,15 @@ pub fn decode_encrypted_tunnel_body(
     let seq = u64::from_be_bytes(body[8..16].try_into().ok()?);
     let wire_mac = u64::from_be_bytes(body[16..24].try_into().ok()?);
     let payload = &mut body[UDP_RELAY_HEADER_LEN..];
-    if compute_relay_mac(relay_secret, session_id, seq, payload) != wire_mac {
+    let expected_mac = compute_relay_mac(relay_secret, session_id, seq, payload);
+    if !aether_crypto::constant_time_eq(&wire_mac.to_be_bytes(), &expected_mac.to_be_bytes()) {
         return None;
     }
     let pt_len = payload.len() - E2EE_TAG_LEN;
     let (ct, tag_slice) = payload.split_at_mut(pt_len);
-    let nonce_bytes = build_gcm_nonce(session_id, seq);
+    let nonce_bytes = build_gcm_nonce(dir_byte, seq);
     let nonce = Nonce::from_slice(&nonce_bytes);
-    let aad = session_id.to_be_bytes();
+    let aad = build_gcm_aad(session_id, dir_byte);
     let tag = Tag::from_slice(tag_slice);
     cipher.decrypt_in_place_detached(nonce, &aad, ct, tag).ok()?;
     Some((seq, pt_len))
@@ -176,7 +178,8 @@ pub struct TcpTunnelFastPath {
     server_addr: SocketAddr,
     session_id_send: u64,
     relay_secret: [u8; 16],
-    cipher: Arc<Aes256Gcm>,
+    send_cipher: Arc<Aes256Gcm>,
+    send_dir: u8,
     next_seq: AtomicU64,
     tx_queue: mpsc::Sender<Bytes>,
     rx_queue: tokio::sync::Mutex<mpsc::Receiver<Bytes>>,
@@ -188,16 +191,23 @@ impl TcpTunnelFastPath {
     /// Connects to `cfg.server_addr` with `TCP_NODELAY`, starts background reader/writer tasks,
     /// and transmits an initial authenticated keepalive so the relay immediately registers our route.
     pub async fn connect(cfg: TcpTunnelConfig) -> anyhow::Result<Self> {
+        let (send_cipher_val, send_dir, recv_cipher_val, recv_dir) = derive_directional_ciphers(
+            "aether-tcp-tun-e2ee-v2-low",
+            "aether-tcp-tun-e2ee-v2-high",
+            TCP_E2EE_DIR_LOW,
+            TCP_E2EE_DIR_HIGH,
+            &cfg.e2ee_key,
+            cfg.session_id_send,
+            cfg.session_id_recv,
+        )?;
         let stream = tokio::time::timeout(cfg.connect_timeout, TcpStream::connect(cfg.server_addr))
             .await
             .context("TCP-443 tunnel connect timed out")?
             .with_context(|| format!("failed to connect TCP-443 tunnel {}", cfg.server_addr))?;
         let _ = stream.set_nodelay(true);
 
-        let cipher = Arc::new(
-            Aes256Gcm::new_from_slice(&cfg.e2ee_key)
-                .map_err(|_| anyhow::anyhow!("invalid 32-byte E2EE key"))?,
-        );
+        let send_cipher = Arc::new(send_cipher_val);
+        let recv_cipher = Arc::new(recv_cipher_val);
         let closed = Arc::new(AtomicBool::new(false));
         let (mut rd, mut wr) = stream.into_split();
         let (tx_queue, mut out_rx) = mpsc::channel::<Bytes>(128);
@@ -218,12 +228,13 @@ impl TcpTunnelFastPath {
         });
 
         let closed_rd = Arc::clone(&closed);
-        let cipher_rd = Arc::clone(&cipher);
+        let cipher_rd = Arc::clone(&recv_cipher);
         let secret_rd = cfg.relay_secret;
         let recv_sid = cfg.session_id_recv;
         tokio::spawn(async move {
             let mut len_buf = [0u8; 2];
             let mut body_buf = vec![0u8; MAX_TCP_TUNNEL_FRAME_LEN];
+            let mut anti_replay = ClientAntiReplay::new();
             while !closed_rd.load(Ordering::Acquire) {
                 if rd.read_exact(&mut len_buf).await.is_err() {
                     break;
@@ -237,12 +248,18 @@ impl TcpTunnelFastPath {
                 if rd.read_exact(&mut body_buf[..flen]).await.is_err() {
                     break;
                 }
-                if let Some((_seq, pt_len)) = decode_encrypted_tunnel_body(
+                let candidate_seq = u64::from_be_bytes(body_buf[8..16].try_into().unwrap());
+                if !anti_replay.check(candidate_seq) {
+                    continue;
+                }
+                if let Some((seq, pt_len)) = decode_encrypted_tunnel_body(
                     &cipher_rd,
+                    recv_dir,
                     &secret_rd,
                     recv_sid,
                     &mut body_buf[..flen],
                 ) {
+                    anti_replay.record(seq);
                     let pt = &body_buf[UDP_RELAY_HEADER_LEN..UDP_RELAY_HEADER_LEN + pt_len];
                     if pt == TUNNEL_KEEPALIVE_MAGIC {
                         continue;
@@ -259,7 +276,8 @@ impl TcpTunnelFastPath {
             server_addr: cfg.server_addr,
             session_id_send: cfg.session_id_send,
             relay_secret: cfg.relay_secret,
-            cipher,
+            send_cipher,
+            send_dir,
             next_seq: AtomicU64::new(1),
             tx_queue,
             rx_queue: tokio::sync::Mutex::new(in_rx),
@@ -282,14 +300,15 @@ impl TcpTunnelFastPath {
         self.connected_at.elapsed()
     }
 
-    /// Encrypts `plaintext` with AES-256-GCM + SipHash-2-4 and enqueues it onto the TCP tunnel.
+    /// Encrypts `plaintext` with directional AES-256-GCM + SipHash-2-4 and enqueues it onto the TCP tunnel.
     pub fn send_encrypted(&self, plaintext: &[u8]) -> bool {
         if self.is_closed() {
             return false;
         }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let Some(frame) = encode_encrypted_tunnel_frame(
-            &self.cipher,
+            &self.send_cipher,
+            self.send_dir,
             &self.relay_secret,
             self.session_id_send,
             seq,

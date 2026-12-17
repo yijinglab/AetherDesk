@@ -1163,7 +1163,7 @@ async fn try_upnp_igd_lease(
     let mut location_url: Option<Url> = None;
     let mut buf = [0u8; 2048];
     while tokio::time::Instant::now() < ssdp_deadline {
-        let Ok(Ok((n, _from))) =
+        let Ok(Ok((n, from))) =
             tokio::time::timeout_at(ssdp_deadline, sock.recv_from(&mut buf)).await
         else {
             break;
@@ -1173,10 +1173,13 @@ async fn try_upnp_igd_lease(
             if let Some((k, v)) = line.split_once(':') {
                 if k.trim().eq_ignore_ascii_case("location") {
                     if let Ok(parsed) = Url::parse(v.trim()) {
-                        // Strict SSRF guard: UPnP LOCATION MUST be HTTP on a private RFC1918 LAN IPv4.
+                        // Strict SSRF guard: UPnP LOCATION MUST be HTTP on the EXACT RFC1918 IPv4
+                        // that sent the SSDP reply (prevents LAN third-party SSRF).
                         if parsed.scheme() == "http" {
                             if let Some(url::Host::Ipv4(ip)) = parsed.host() {
-                                if is_private_rfc1918_v4(ip) {
+                                if is_private_rfc1918_v4(ip)
+                                    && IpAddr::V4(ip) == from.ip().to_canonical()
+                                {
                                     location_url = Some(parsed);
                                     break;
                                 }
@@ -1210,7 +1213,7 @@ async fn try_upnp_igd_lease(
     let (service_type, raw_ctrl) = extract_upnp_service_control_url(&desc_resp)?;
     let ctrl_url = loc.join(&raw_ctrl).ok()?;
     let ctrl_ip = match ctrl_url.host()? {
-        url::Host::Ipv4(ip) if is_private_rfc1918_v4(ip) => ip,
+        url::Host::Ipv4(ip) if is_private_rfc1918_v4(ip) && ip == host_ip => ip,
         _ => return None,
     };
     let ctrl_port = ctrl_url.port_or_known_default().unwrap_or(80);

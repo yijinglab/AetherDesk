@@ -214,22 +214,36 @@ fn process_ipv4_udp<const L3_OFF: usize>(data: usize, data_end: usize) -> u32 {
         }
     }
 
-    // 6. Throttled clock sampling: invoke `bpf_ktime_get_ns()` once every 8 packets (`~3.2s`
-    //    even during 0-FPS idle keepalive punches) and slide the 60s TTL whenever <45s remains!
-    if (seq & 7) == 1 {
-        let now_ns = unsafe { bpf_ktime_get_ns() };
-        let exp_ns = unsafe { (*entry_ptr).expires_at_ns };
-        if exp_ns > 0 && exp_ns <= now_ns {
-            unsafe { (*stats_ptr).dropped_expired += 1 };
-            return xdp_action::XDP_DROP;
-        }
-        if exp_ns > 0 && exp_ns.saturating_sub(now_ns) < 45_000_000_000 {
-            unsafe { (*entry_ptr).expires_at_ns = now_ns + XDP_SESSION_TTL_NS };
-        }
+    // 6. Always check expiry on EVERY packet so an attacker sending even `seq` values can never
+    //    bypass TTL expiration. Only throttle the sliding TTL *write* to avoid unnecessary dirtying.
+    let now_ns = unsafe { bpf_ktime_get_ns() };
+    let exp_ns = unsafe { (*entry_ptr).expires_at_ns };
+    if exp_ns > 0 && exp_ns <= now_ns {
+        unsafe { (*stats_ptr).dropped_expired += 1 };
+        return xdp_action::XDP_DROP;
+    }
+    if (seq & 7) == 1 && exp_ns > 0 && exp_ns.saturating_sub(now_ns) < 45_000_000_000 {
+        unsafe { (*entry_ptr).expires_at_ns = now_ns + XDP_SESSION_TTL_NS };
     }
 
-    // 7. Slow path (first packet or NAT drift only): sync our addr into peer's cached dst slot.
+    // 7. Reject bogon / loopback / multicast / self-loop source IPv4 addresses before updating
+    //    NAT peer routes or bouncing XDP_TX (prevents packet-reflection / self-loop abuse).
     let pkt_saddr = unsafe { (*ip).saddr };
+    let pkt_daddr = unsafe { (*ip).daddr };
+    let src_first_octet = (u32::from_be(pkt_saddr) >> 24) as u8;
+    if pkt_saddr == 0
+        || pkt_saddr == u32::MAX
+        || pkt_saddr == pkt_daddr
+        || src_first_octet == 0
+        || src_first_octet == 127
+        || (src_first_octet & 0xF0) == 0xE0
+        || (src_first_octet & 0xF0) == 0xF0
+    {
+        unsafe { (*stats_ptr).dropped_auth += 1 };
+        return xdp_action::XDP_DROP;
+    }
+
+    // 8. Slow path (first packet or NAT drift only): sync our addr into peer's cached dst slot.
     let pkt_sport = unsafe { (*udp).source };
     let mut dst_ip_be = unsafe { (*entry_ptr).dst_ipv4_be };
     let mut dst_port_be = unsafe { (*entry_ptr).dst_port_be };

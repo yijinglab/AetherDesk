@@ -12,7 +12,7 @@ use aether_crypto::{
 use aether_proto::{
     derive_short_code_from_pubkey, normalize_short_code, sanitize_filename,
     sanitize_relative_clipboard_path, AudioDatagram, ClipboardFileEntry, ControlMessage,
-    CursorPosDatagram, FileTransferFrame, InputEvent, RemoteDirEntry, SequencedInputFrame,
+    CursorPosDatagram, FileTransferFrame, InputEvent, SequencedInputFrame,
     SignedNodeLease, AETHER_ALPN, AUTH_REJECT_INVALID_DUAL_PASSCODE, AUTH_REJECT_INVALID_PASSCODE,
     AUTH_REJECT_MANUAL_DECLINED, AUTH_REJECT_MANUAL_TIMEOUT, CAP_AUDIO_CONTROL,
     CAP_CLIPBOARD_MEDIA, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE,
@@ -1248,7 +1248,7 @@ impl ServerCertVerifier for PinnedOrWebPkiVerifier {
         let key = server_name_pin_key(server_name);
         if let Some(expected) = self.pinned.get(&key) {
             let actual = *blake3::hash(end_entity.as_ref()).as_bytes();
-            if actual == expected {
+            if aether_crypto::constant_time_eq(&actual, &expected) {
                 return Ok(ServerCertVerified::assertion());
             }
             return Err(RustlsError::InvalidCertificate(
@@ -1316,7 +1316,30 @@ struct RelayHealthzQad {
     qad_cert_blake3: Option<String>,
 }
 
-async fn resolve_relay_config(url: &RelayUrl, pinned: &PinnedQadCerts) -> RelayConfig {
+fn is_ssrf_sensitive_relay_host(host: &url::Host<&str>) -> bool {
+    match host {
+        url::Host::Ipv4(ip) => {
+            ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast()
+        }
+        url::Host::Ipv6(ip) => {
+            let seg0 = ip.segments()[0];
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+        url::Host::Domain(d) => {
+            let low = d.trim_end_matches('.').to_ascii_lowercase();
+            low == "localhost" || low.ends_with(".localhost") || low == "metadata.google.internal"
+        }
+    }
+}
+
+async fn resolve_relay_config(
+    url: &RelayUrl,
+    pinned: &PinnedQadCerts,
+    allow_http_qad_pin: bool,
+) -> RelayConfig {
     if let Some(prod) = default_prod_relays().into_iter().find(|cfg| cfg.url == *url) {
         return prod;
     }
@@ -1325,6 +1348,12 @@ async fn resolve_relay_config(url: &RelayUrl, pinned: &PinnedQadCerts) -> RelayC
     };
     if parsed.scheme() != "http" {
         return RelayConfig::from(url.clone());
+    }
+    // Security invariant: NEVER probe plaintext HTTP `/healthz` or insert a WebPKI-overriding TLS
+    // cert pin for an untrusted peer-advertised `home_relay_url` from a signal lease or ticket!
+    // Only the user's own explicitly configured self-hosted relay may pin a QAD self-signed cert.
+    if !allow_http_qad_pin {
+        return RelayConfig::new(url.clone(), None);
     }
     let Some(host) = parsed.host() else {
         return RelayConfig::from(url.clone());
@@ -1574,7 +1603,7 @@ impl AetherNode {
                     relay_url,
                     rtt.as_secs_f64() * 1000.0
                 );
-                let cfg = resolve_relay_config(&relay_url, &pinned_qad_certs).await;
+                let cfg = resolve_relay_config(&relay_url, &pinned_qad_certs, true).await;
                 initial_relays.push(relay_url);
                 builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter([cfg])));
             } else {
@@ -1582,7 +1611,7 @@ impl AetherNode {
                     "Tier-4 custom relay {} TCP probe timed out (2s); preserving custom relay in RelayMap",
                     relay_url
                 );
-                let cfg = resolve_relay_config(&relay_url, &pinned_qad_certs).await;
+                let cfg = resolve_relay_config(&relay_url, &pinned_qad_certs, true).await;
                 initial_relays.push(relay_url);
                 if is_viewer {
                     // Never discard an explicitly configured custom relay on a transient spike:
@@ -1742,7 +1771,7 @@ impl AetherNode {
         if let Some(url_str) = trimmed {
             let relay_url = RelayUrl::from_str(url_str)
                 .with_context(|| format!("invalid custom relay URL: {url_str}"))?;
-            let cfg = resolve_relay_config(&relay_url, &self.pinned_qad_certs).await;
+            let cfg = resolve_relay_config(&relay_url, &self.pinned_qad_certs, true).await;
             self.endpoint
                 .insert_relay(relay_url.clone(), Arc::new(cfg))
                 .await;
@@ -2331,8 +2360,16 @@ impl AetherNode {
                 || self.custom_relays.read().iter().any(|u| u == h_url)
                 || default_prod_relays().iter().any(|c| &c.url == h_url);
             if !known {
-                let cfg = resolve_relay_config(h_url, &self.pinned_qad_certs).await;
-                self.endpoint.insert_relay(h_url.clone(), Arc::new(cfg)).await;
+                let is_unsafe_peer_relay = Url::parse(h_url.as_str())
+                    .ok()
+                    .and_then(|u| u.host().map(|h| is_ssrf_sensitive_relay_host(&h)))
+                    .unwrap_or(true);
+                if !is_unsafe_peer_relay {
+                    let cfg = resolve_relay_config(h_url, &self.pinned_qad_certs, false).await;
+                    self.endpoint.insert_relay(h_url.clone(), Arc::new(cfg)).await;
+                } else {
+                    tracing::warn!("ignored SSRF-sensitive peer home_relay_url {h_url}");
+                }
             }
         }
 
@@ -2364,7 +2401,9 @@ impl AetherNode {
                 .clone()
                 .or_else(|| self.custom_relays.read().first().cloned())
                 .context("AETHER_FORCE_RELAY set but neither peer has a relay URL")?;
-            let relay_cfg = resolve_relay_config(&relay_url, &self.pinned_qad_certs).await;
+            let is_configured = self.custom_relays.read().iter().any(|u| u == &relay_url);
+            let relay_cfg =
+                resolve_relay_config(&relay_url, &self.pinned_qad_certs, is_configured).await;
             let relay_ep = if self.use_ephemeral_transport_key {
                 let ephem = DeviceIdentity::generate_ephemeral();
                 bind_relay_only_endpoint(&ephem, relay_cfg, &self.pinned_qad_certs).await?

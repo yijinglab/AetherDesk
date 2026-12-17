@@ -188,6 +188,9 @@ impl Drop for TcpTunnelServer {
     }
 }
 
+/// Maximum concurrent TCP tunnel connections per relay process.
+const MAX_TUNNEL_CONNECTIONS: usize = 2048;
+
 async fn run_tunnel_accept_loop(
     listener: TcpListener,
     hub: Arc<TcpTunnelHub>,
@@ -196,6 +199,7 @@ async fn run_tunnel_accept_loop(
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
 ) {
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_TUNNEL_CONNECTIONS));
     let mut conns = JoinSet::new();
     loop {
         tokio::select! {
@@ -204,11 +208,16 @@ async fn run_tunnel_accept_loop(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _peer)) => {
+                        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         socket::tune_accepted_socket(&stream, tcp_notsent_lowat, socket_buf_kb);
                         let hub_c = Arc::clone(&hub);
                         let sd_c = Arc::clone(&shutdown);
                         let sdn_c = Arc::clone(&shutdown_notify);
                         conns.spawn(async move {
+                            let _permit = permit;
                             handle_tunnel_conn(stream, hub_c, sd_c, sdn_c).await;
                         });
                     }

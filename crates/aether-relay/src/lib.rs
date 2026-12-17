@@ -46,6 +46,9 @@ pub const FRAME_HEALTH: u8 = 0x0B;
 pub const FRAME_STATUS: u8 = 0x0D;
 
 pub const MAX_RELAY_PACKET_SIZE: usize = 64 * 1024;
+const MAX_HANDSHAKE_WS_FRAME_BYTES: usize = 4 * 1024;
+const MAX_RELAY_TCP_CONNECTIONS: usize = 4096;
+const MAX_SENT_TO_PEERS_PER_CLIENT: usize = 256;
 const SLAB_CAPACITY: usize = 256 * 1024;
 const CTRL_QUEUE_DEPTH: usize = 64;
 const MAX_WRITE_BATCH_FRAMES: usize = 16;
@@ -80,6 +83,9 @@ pub struct RelayServerConfig {
     pub udp_sock_buf_mb: usize,
     pub udp_session_mbps: u64,
     pub udp_control_token: Option<String>,
+    /// Explicitly opt in to unauthenticated `POST/DELETE /udp/session` when `udp_control_token`
+    /// is empty/unset (defaults to `false` -> fail-closed 401 on public internet deployments!).
+    pub allow_anonymous_udp_control: bool,
     /// Optional network interface name (`"eth0"`, `"auto"`, or `None` to disable) for Aya XDP acceleration.
     pub xdp_iface: Option<String>,
     /// Optional TCP/TLS-443 passthrough tunnel bind address (`0.0.0.0:443` / `:3479`) for strict
@@ -102,6 +108,7 @@ impl Default for RelayServerConfig {
             udp_sock_buf_mb: 16,
             udp_session_mbps: udp_relay::DEFAULT_SESSION_RATE_MBPS,
             udp_control_token: None,
+            allow_anonymous_udp_control: false,
             xdp_iface: None,
             tcp_tunnel_bind: None,
         }
@@ -216,15 +223,20 @@ impl ClientRegistry {
     }
 
     fn record_sent_to(&self, src_id: [u8; 32], dst_id: [u8; 32]) {
-        self.sent_to.entry(src_id).or_default().insert(dst_id);
+        let mut entry = self.sent_to.entry(src_id).or_default();
+        if entry.len() < MAX_SENT_TO_PEERS_PER_CLIENT {
+            entry.insert(dst_id);
+        }
     }
 
     fn unregister(&self, endpoint_id: [u8; 32], conn_id: u64, stats: &RelayStats) {
         let mut notify_peers: Option<HashSet<[u8; 32]>> = None;
+        let mut removed = false;
 
         self.clients.remove_if_mut(&endpoint_id, |_key, slot| {
             if slot.active.conn_id == conn_id {
                 slot.active.active.store(false, Ordering::Release);
+                removed = true;
                 if let Some((_, peers)) = self.sent_to.remove(&endpoint_id) {
                     notify_peers = Some(peers);
                 }
@@ -234,7 +246,7 @@ impl ClientRegistry {
             }
         });
 
-        if notify_peers.is_some() {
+        if removed {
             stats.active_clients.fetch_sub(1, Ordering::Relaxed);
         }
 
@@ -312,6 +324,7 @@ pub struct RelayServer {
     local_addr: SocketAddr,
     shared: ServerShared,
     accept_task: Option<tokio::task::JoinHandle<()>>,
+    reaper_task: Option<tokio::task::JoinHandle<()>>,
     qad: Option<qad::QadServer>,
     udp_relay: Option<udp_relay::UdpRelayServer>,
     tcp_tunnel: Option<tcp_tunnel::TcpTunnelServer>,
@@ -426,6 +439,33 @@ impl RelayServer {
             xdp,
         };
 
+        // When running TCP-tunnel-only mode without `UdpRelayServer`, still reap expired sessions
+        // periodically so `udp_relay_table` never leaks memory indefinitely.
+        let reaper_task = if udp_relay.is_none() {
+            shared.udp_relay_table.as_ref().map(|tbl| {
+                let tbl_c = Arc::clone(tbl);
+                let sd_c = Arc::clone(&shared.shutdown);
+                let sdn_c = Arc::clone(&shared.shutdown_notify);
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_secs(5));
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = sdn_c.notified() => break,
+                            _ = tick.tick() => {
+                                if sd_c.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let _ = tbl_c.purge_expired();
+                            }
+                        }
+                    }
+                })
+            })
+        } else {
+            None
+        };
+
         let task_shared = shared.clone();
         let accept_task = tokio::spawn(async move {
             run_accept_loop(listener, task_shared).await;
@@ -435,6 +475,7 @@ impl RelayServer {
             local_addr,
             shared,
             accept_task: Some(accept_task),
+            reaper_task,
             qad,
             udp_relay,
             tcp_tunnel,
@@ -495,6 +536,9 @@ impl RelayServer {
         if let Some(qad) = self.qad.take() {
             qad.shutdown().await;
         }
+        if let Some(handle) = self.reaper_task.take() {
+            handle.abort();
+        }
         if let Some(handle) = self.accept_task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         }
@@ -507,13 +551,30 @@ impl Drop for RelayServer {
         self.shared.shutdown.store(true, Ordering::Release);
         self.shared.shutdown_notify.notify_waiters();
         self.shared.registry.shutdown_all();
+        if let Some(handle) = self.reaper_task.take() {
+            handle.abort();
+        }
         if let Some(handle) = self.accept_task.take() {
             handle.abort();
         }
     }
 }
 
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= std::hint::black_box(x) ^ std::hint::black_box(y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
 async fn run_accept_loop(listener: TcpListener, shared: ServerShared) {
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_RELAY_TCP_CONNECTIONS));
     let mut conns = JoinSet::new();
     loop {
         tokio::select! {
@@ -525,6 +586,10 @@ async fn run_accept_loop(listener: TcpListener, shared: ServerShared) {
             res = listener.accept() => {
                 match res {
                     Ok((stream, peer_addr)) => {
+                        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         socket::tune_accepted_socket(
                             &stream,
                             shared.config.tcp_notsent_lowat,
@@ -532,6 +597,7 @@ async fn run_accept_loop(listener: TcpListener, shared: ServerShared) {
                         );
                         let conn_shared = shared.clone();
                         conns.spawn(async move {
+                            let _permit = permit;
                             if let Err(err) = handle_connection(stream, peer_addr, conn_shared).await {
                                 tracing::debug!("relay connection {peer_addr} closed: {err:#}");
                             }
@@ -661,12 +727,12 @@ async fn handle_connection(
         if (head.method == "POST" || head.method == "DELETE")
             && (head.path == "/udp/session" || head.path.starts_with("/udp/session?"))
         {
-            let authorized = match shared.config.udp_control_token.as_deref() {
-                None | Some("") => true,
+            let authorized = match shared.config.udp_control_token.as_deref().map(str::trim) {
+                None | Some("") => shared.config.allow_anonymous_udp_control,
                 Some(expected) => head
                     .header("authorization")
                     .and_then(|v| v.strip_prefix("Bearer "))
-                    .is_some_and(|tok| tok == expected),
+                    .is_some_and(|tok| constant_time_str_eq(tok.trim(), expected)),
             };
             if !authorized {
                 let body = br#"{"error":"unauthorized"}"#;
@@ -723,7 +789,7 @@ async fn handle_connection(
                     &[
                         ("Content-Type", "application/json"),
                         ("Content-Length", &len_str),
-                        ("Connection", if close_after { "close" } else { "keep-alive" }),
+                        ("Connection", "close"),
                     ],
                     body.as_bytes(),
                     true,
@@ -755,14 +821,30 @@ async fn handle_connection(
                     &[
                         ("Content-Type", "application/json"),
                         ("Content-Length", &len_str),
-                        ("Connection", if close_after { "close" } else { "keep-alive" }),
+                        ("Connection", "close"),
                     ],
                     body.as_bytes(),
                     true,
                 )
                 .await?;
             } else {
-                let pair = table.allocate_session_pair(None, None);
+                let Some(pair) = table.try_allocate_session_pair(None, None) else {
+                    let body = br#"{"error":"relay_at_capacity"}"#;
+                    let len_str = body.len().to_string();
+                    ws::write_http_response(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        &[
+                            ("Content-Type", "application/json"),
+                            ("Content-Length", &len_str),
+                            ("Connection", "close"),
+                        ],
+                        body,
+                        true,
+                    )
+                    .await?;
+                    return Ok(());
+                };
                 if let Some(xdp) = shared.xdp.as_ref() {
                     xdp.insert_session_pair(&pair);
                 }
@@ -788,17 +870,16 @@ async fn handle_connection(
                     &[
                         ("Content-Type", "application/json"),
                         ("Content-Length", &len_str),
-                        ("Connection", if close_after { "close" } else { "keep-alive" }),
+                        ("Connection", "close"),
                     ],
                     body.as_bytes(),
                     true,
                 )
                 .await?;
             }
-            if close_after {
-                return Ok(());
-            }
-            continue;
+            // Always close connection after `/udp/session` so an attacker sending a non-zero
+            // HTTP body cannot smuggle a pipelined follow-up request on the same TCP stream.
+            return Ok(());
         }
 
         if is_get || is_head {
@@ -1137,6 +1218,12 @@ async fn read_next_ws_binary_frame(
 ) -> anyhow::Result<BytesMut> {
     loop {
         while let Some(hdr) = ws::parse_ws_header(read_buf)? {
+            if hdr.payload_len > MAX_HANDSHAKE_WS_FRAME_BYTES {
+                anyhow::bail!(
+                    "pre-auth WebSocket frame {} exceeds {MAX_HANDSHAKE_WS_FRAME_BYTES} bytes",
+                    hdr.payload_len
+                );
+            }
             let total_len = hdr.hdr_len + hdr.payload_len;
             if read_buf.len() < total_len {
                 break;
@@ -1162,8 +1249,8 @@ async fn read_next_ws_binary_frame(
                         if hdr.opcode != ws::WS_OP_CONTINUATION {
                             anyhow::bail!("unexpected non-continuation WS opcode while fragmented");
                         }
-                        if acc.len() + payload.len() > MAX_RELAY_PACKET_SIZE {
-                            anyhow::bail!("fragmented handshake frame exceeds max packet size");
+                        if acc.len() + payload.len() > MAX_HANDSHAKE_WS_FRAME_BYTES {
+                            anyhow::bail!("fragmented handshake frame exceeds pre-auth safety cap");
                         }
                         acc.extend_from_slice(payload);
                         if hdr.fin {
@@ -1867,6 +1954,33 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(3), accept_task).await;
         ep_a.close().await;
         ep_b.close().await;
+        srv.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_relay_security_fail_closed_udp_control_and_rfc6455_control_cap() {
+        // 1. RFC 6455 control frame > 125 bytes MUST be rejected by parse_ws_header.
+        let mut oversized_ping = vec![0x89u8, 0x80 | 126, 0x01, 0x00, 0x11, 0x22, 0x33, 0x44];
+        oversized_ping.resize(oversized_ping.len() + 256, 0);
+        assert!(ws::parse_ws_header(&oversized_ping).is_err());
+
+        // 2. Default relay with unset udp_control_token MUST fail closed (401) on POST /udp/session.
+        let srv = RelayServer::spawn(RelayServerConfig {
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            udp_relay_enabled: true,
+            udp_relay_bind: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut sock = TcpStream::connect(srv.local_addr()).await.unwrap();
+        sock.write_all(b"POST /udp/session HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        sock.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 401 Unauthorized"), "got:\n{text}");
         srv.shutdown().await.unwrap();
     }
 }

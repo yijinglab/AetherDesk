@@ -271,6 +271,7 @@ pub async fn serve_authenticated_peer(
     //   relay session state ever expires, and sends `DELETE /udp/session` cleanly on teardown.
     let udp_fp_negotiator = {
         let conn_fp = conn.clone();
+        let configured_relay_url_fp = configured_relay_url.clone();
         let ctrl_tx_fp = ctrl_tx.clone();
         let fp_slot = udp_fastpath.clone();
         let xdp_loss_trip_fp = xdp_severe_loss_trip.clone();
@@ -284,6 +285,29 @@ pub async fn serve_authenticated_peer(
         let handle = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(10)).await;
             let ctrl_token = crate::load_saved_relay_control_token();
+            let env_trusted_relays: Vec<String> = std::env::var("AETHER_RELAY_URLS")
+                .ok()
+                .map(|v| {
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let token_for_relay = |relay_url: &str| -> Option<&str> {
+                let tok = ctrl_token.as_deref().filter(|t| !t.is_empty())?;
+                let matches_cfg = configured_relay_url_fp
+                    .as_deref()
+                    .is_some_and(|cfg| aether_net::udp_fastpath::same_relay_origin(relay_url, cfg));
+                let matches_env = env_trusted_relays
+                    .iter()
+                    .any(|cfg| aether_net::udp_fastpath::same_relay_origin(relay_url, cfg));
+                if matches_cfg || matches_env {
+                    Some(tok)
+                } else {
+                    None
+                }
+            };
             let mut unconfirmed_attempt: u32 = 0;
 
             while !stop_fp_task.load(Ordering::Relaxed) && conn_fp.close_reason().is_none() {
@@ -297,7 +321,7 @@ pub async fn serve_authenticated_peer(
                         let _ = aether_net::udp_fastpath::delete_udp_relay_session(
                             &base,
                             sid,
-                            ctrl_token.as_deref(),
+                            token_for_relay(&base),
                         )
                         .await;
                     }
@@ -306,16 +330,8 @@ pub async fn serve_authenticated_peer(
                 }
 
                 let discovered_relay = aether_net::any_relay_url(&conn_fp)
-                    .or_else(|| configured_relay_url.clone());
-                let mut candidates: Vec<String> = std::env::var("AETHER_RELAY_URLS")
-                    .ok()
-                    .map(|v| {
-                        v.split(',')
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                    .or_else(|| configured_relay_url_fp.clone());
+                let mut candidates = env_trusted_relays.clone();
                 if let Some(ref url) = discovered_relay {
                     if !candidates.iter().any(|u| u == url) {
                         candidates.insert(0, url.clone());
@@ -329,7 +345,7 @@ pub async fn serve_authenticated_peer(
                             .unwrap_or(primary_relay);
                     match aether_net::udp_fastpath::allocate_udp_relay_session(
                         &chosen_relay,
-                        ctrl_token.as_deref(),
+                        token_for_relay(&chosen_relay),
                     )
                     .await
                     {
@@ -392,7 +408,7 @@ pub async fn serve_authenticated_peer(
                             let _ = aether_net::udp_fastpath::delete_udp_relay_session(
                                 &base,
                                 sid,
-                                ctrl_token.as_deref(),
+                                token_for_relay(&base),
                             )
                             .await;
                         }
@@ -422,7 +438,7 @@ pub async fn serve_authenticated_peer(
                         let _ = aether_net::udp_fastpath::delete_udp_relay_session(
                             &base,
                             sid,
-                            ctrl_token.as_deref(),
+                            token_for_relay(&base),
                         )
                         .await;
                     }
@@ -597,7 +613,7 @@ pub async fn serve_authenticated_peer(
                             let renewed = aether_net::udp_fastpath::renew_udp_relay_session(
                                 &alloc.relay_http_base,
                                 alloc.session_a_to_b,
-                                ctrl_token.as_deref(),
+                                token_for_relay(&alloc.relay_http_base),
                             )
                             .await;
                             if !renewed {
@@ -619,7 +635,7 @@ pub async fn serve_authenticated_peer(
                     let _ = aether_net::udp_fastpath::delete_udp_relay_session(
                         &base,
                         sid,
-                        ctrl_token.as_deref(),
+                        token_for_relay(&base),
                     )
                     .await;
                 }
@@ -5060,7 +5076,18 @@ pub async fn serve_authenticated_peer(
     }
     let remaining_udp_alloc = allocated_udp_session.lock().take();
     if let Some((base_url, sid)) = remaining_udp_alloc {
-        let ctrl_tok = crate::load_saved_relay_control_token();
+        let ctrl_tok = crate::load_saved_relay_control_token().filter(|_| {
+            let matches_cfg = configured_relay_url
+                .as_deref()
+                .is_some_and(|cfg| aether_net::udp_fastpath::same_relay_origin(&base_url, cfg));
+            let matches_env = std::env::var("AETHER_RELAY_URLS")
+                .ok()
+                .is_some_and(|v| {
+                    v.split(',')
+                        .any(|cfg| aether_net::udp_fastpath::same_relay_origin(&base_url, cfg))
+                });
+            matches_cfg || matches_env
+        });
         tokio::spawn(async move {
             let _ = aether_net::udp_fastpath::delete_udp_relay_session(
                 &base_url,

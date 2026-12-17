@@ -32,7 +32,7 @@ use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use rand::{rngs::OsRng, RngCore};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -41,8 +41,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UdpSocket},
+    net::UdpSocket,
     sync::{mpsc, Notify},
     task::JoinHandle,
 };
@@ -199,18 +198,61 @@ pub fn compute_relay_mac(secret: &[u8; 16], session_id: u64, seq: u64, payload: 
 // Zero-Trust E2EE (Hardware AES-NI / PCLMULQDQ AES-256-GCM AEAD, single-pass)
 // ---------------------------------------------------------------------------
 
+pub(crate) const E2EE_DIR_LOW: u8 = 0x01;
+pub(crate) const E2EE_DIR_HIGH: u8 = 0x02;
+pub(crate) const MAX_SAFE_SEQ: u64 = (1u64 << 62) - 1;
+
+/// Derives two cryptographically independent AES-256-GCM directional subkeys and disjoint
+/// fixed nonce prefixes from `e2ee_key`, refusing colliding or zero relay session IDs so a
+/// malicious relay can NEVER induce AES-GCM nonce reuse even with colliding 32-bit XOR folds.
+pub(crate) fn derive_directional_ciphers(
+    domain_low: &str,
+    domain_high: &str,
+    dir_low: u8,
+    dir_high: u8,
+    e2ee_key: &[u8; 32],
+    session_id_send: u64,
+    session_id_recv: u64,
+) -> anyhow::Result<(Aes256Gcm, u8, Aes256Gcm, u8)> {
+    if session_id_send == 0 || session_id_recv == 0 || session_id_send == session_id_recv {
+        bail!(
+            "refused unsafe colliding/zero fast-path session IDs (send={session_id_send}, recv={session_id_recv})"
+        );
+    }
+    let key_low = blake3::derive_key(domain_low, e2ee_key);
+    let key_high = blake3::derive_key(domain_high, e2ee_key);
+    let (send_key, send_dir, recv_key, recv_dir) = if session_id_send < session_id_recv {
+        (key_low, dir_low, key_high, dir_high)
+    } else {
+        (key_high, dir_high, key_low, dir_low)
+    };
+    let send_cipher =
+        Aes256Gcm::new_from_slice(&send_key).expect("32-byte key is valid for AES-256-GCM");
+    let recv_cipher =
+        Aes256Gcm::new_from_slice(&recv_key).expect("32-byte key is valid for AES-256-GCM");
+    Ok((send_cipher, send_dir, recv_cipher, recv_dir))
+}
+
 #[inline(always)]
-fn build_gcm_nonce(session_id: u64, seq: u64) -> [u8; 12] {
+pub(crate) fn build_gcm_nonce(dir_byte: u8, seq: u64) -> [u8; 12] {
     let mut nonce = [0u8; 12];
-    let sid_fold = (session_id as u32) ^ ((session_id >> 32) as u32);
-    nonce[0..4].copy_from_slice(&sid_fold.to_be_bytes());
+    nonce[0] = dir_byte;
     nonce[4..12].copy_from_slice(&seq.to_be_bytes());
     nonce
+}
+
+#[inline(always)]
+pub(crate) fn build_gcm_aad(session_id: u64, dir_byte: u8) -> [u8; 9] {
+    let mut aad = [0u8; 9];
+    aad[0..8].copy_from_slice(&session_id.to_be_bytes());
+    aad[8] = dir_byte;
+    aad
 }
 
 #[inline]
 fn e2ee_seal_into(
     cipher: &Aes256Gcm,
+    dir_byte: u8,
     session_id: u64,
     seq: u64,
     plaintext: &[u8],
@@ -221,9 +263,9 @@ fn e2ee_seal_into(
     debug_assert!(out_cipher_and_tag.len() >= total);
     out_cipher_and_tag[..pt_len].copy_from_slice(plaintext);
 
-    let nonce_bytes = build_gcm_nonce(session_id, seq);
+    let nonce_bytes = build_gcm_nonce(dir_byte, seq);
     let nonce = Nonce::from_slice(&nonce_bytes);
-    let aad = session_id.to_be_bytes();
+    let aad = build_gcm_aad(session_id, dir_byte);
     let tag = cipher
         .encrypt_in_place_detached(nonce, &aad, &mut out_cipher_and_tag[..pt_len])
         .expect("AES-256-GCM in-place encrypt failed");
@@ -234,6 +276,7 @@ fn e2ee_seal_into(
 #[inline]
 fn e2ee_open_in_place(
     cipher: &Aes256Gcm,
+    dir_byte: u8,
     session_id: u64,
     seq: u64,
     cipher_and_tag: &mut [u8],
@@ -243,9 +286,9 @@ fn e2ee_open_in_place(
     }
     let pt_len = cipher_and_tag.len() - E2EE_TAG_LEN;
     let (ct, tag_slice) = cipher_and_tag.split_at_mut(pt_len);
-    let nonce_bytes = build_gcm_nonce(session_id, seq);
+    let nonce_bytes = build_gcm_nonce(dir_byte, seq);
     let nonce = Nonce::from_slice(&nonce_bytes);
-    let aad = session_id.to_be_bytes();
+    let aad = build_gcm_aad(session_id, dir_byte);
     let tag = Tag::from_slice(tag_slice);
     cipher.decrypt_in_place_detached(nonce, &aad, ct, tag).ok()?;
     Some(pt_len)
@@ -258,24 +301,46 @@ fn e2ee_open_in_place(
 const CLIENT_REPLAY_WORDS: usize = 32;
 const CLIENT_REPLAY_WINDOW: u64 = (CLIENT_REPLAY_WORDS as u64) * 64;
 
-struct ClientAntiReplay {
+pub(crate) struct ClientAntiReplay {
     max_seq: u64,
     words: [u64; CLIENT_REPLAY_WORDS],
 }
 
 impl ClientAntiReplay {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             max_seq: 0,
             words: [0u64; CLIENT_REPLAY_WORDS],
         }
     }
 
+    /// Read-only replay eligibility check performed BEFORE AES-256-GCM verification.
+    /// Never mutates `max_seq` or `words` so a malicious relay injecting a forged high-`seq`
+    /// packet with a valid SipHash MAC can NEVER poison the anti-replay window!
     #[inline]
-    fn check_and_record(&mut self, raw_seq: u64) -> bool {
+    pub(crate) fn check(&self, raw_seq: u64) -> bool {
         let seq = raw_seq & !DIRECT_SEQ_BIT;
         if seq == 0 {
             return false;
+        }
+        if seq > self.max_seq {
+            return true;
+        }
+        if self.max_seq - seq >= CLIENT_REPLAY_WINDOW {
+            return false;
+        }
+        let word_idx = ((seq >> 6) as usize) % CLIENT_REPLAY_WORDS;
+        let bit = 1u64 << (seq & 63);
+        (self.words[word_idx] & bit) == 0
+    }
+
+    /// Commits `raw_seq` into the sliding anti-replay window STRICTLY AFTER AES-256-GCM AEAD
+    /// authentication has succeeded.
+    #[inline]
+    pub(crate) fn record(&mut self, raw_seq: u64) {
+        let seq = raw_seq & !DIRECT_SEQ_BIT;
+        if seq == 0 {
+            return;
         }
         if seq > self.max_seq {
             let old_blk = self.max_seq >> 6;
@@ -291,18 +356,13 @@ impl ClientAntiReplay {
             self.max_seq = seq;
             let word_idx = ((seq >> 6) as usize) % CLIENT_REPLAY_WORDS;
             self.words[word_idx] |= 1u64 << (seq & 63);
-            return true;
+            return;
         }
         if self.max_seq - seq >= CLIENT_REPLAY_WINDOW {
-            return false;
+            return;
         }
         let word_idx = ((seq >> 6) as usize) % CLIENT_REPLAY_WORDS;
-        let bit = 1u64 << (seq & 63);
-        if (self.words[word_idx] & bit) != 0 {
-            return false;
-        }
-        self.words[word_idx] |= bit;
-        true
+        self.words[word_idx] |= 1u64 << (seq & 63);
     }
 }
 
@@ -438,8 +498,24 @@ fn normalize_sock_addr(addr: SocketAddr) -> SocketAddr {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal HTTP/1.1 Control-Plane Client + Multi-Node Smart RTT Selection
+// Hardened HTTP/HTTPS Control-Plane Client + Multi-Node Smart RTT Selection
 // ---------------------------------------------------------------------------
+
+const MAX_RELAY_HTTP_BODY_BYTES: usize = 64 * 1024;
+
+/// Returns `true` when two relay URLs share the exact same `(scheme, host, effective_port)`
+/// origin. Used to ensure `AETHER_RELAY_CONTROL_TOKEN` is NEVER leaked to third-party relays.
+pub fn same_relay_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (Url::parse(a.trim()), Url::parse(b.trim())) else {
+        return false;
+    };
+    let host_a = ua.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+    let host_b = ub.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+    ua.scheme().eq_ignore_ascii_case(ub.scheme())
+        && host_a.is_some()
+        && host_a == host_b
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
 
 async fn http_request_simple(
     relay_http_url: &str,
@@ -450,40 +526,34 @@ async fn http_request_simple(
 ) -> anyhow::Result<(u16, String)> {
     let parsed = Url::parse(relay_http_url)
         .with_context(|| format!("invalid relay URL: {relay_http_url}"))?;
-    let host = parsed
-        .host_str()
-        .context("relay URL missing host")?
-        .to_string();
-    let port = parsed.port_or_known_default().unwrap_or(3340);
-    let addr = format!("{host}:{port}");
-
-    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(&addr))
-        .await
-        .with_context(|| format!("connect timeout to relay {addr}"))??;
-    let _ = stream.set_nodelay(true);
-
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nContent-Length: 0\r\n"
-    );
-    if let Some(tok) = bearer_token.filter(|t| !t.is_empty()) {
-        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("unsupported relay URL scheme: {}", parsed.scheme());
     }
-    req.push_str("\r\n");
+    let full_url = parsed
+        .join(path)
+        .with_context(|| format!("failed to join relay control path {path}"))?;
 
-    tokio::time::timeout(timeout, stream.write_all(req.as_bytes())).await??;
-    let mut resp_bytes = Vec::with_capacity(512);
-    let _ = tokio::time::timeout(timeout, stream.read_to_end(&mut resp_bytes)).await;
-    let resp = String::from_utf8_lossy(&resp_bytes);
-    let (head, body) = resp
-        .split_once("\r\n\r\n")
-        .unwrap_or((resp.as_ref(), ""));
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    Ok((status, body.to_string()))
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("failed to build relay HTTP client")?;
+    let http_method = reqwest::Method::from_bytes(method.as_bytes())
+        .with_context(|| format!("invalid HTTP method {method}"))?;
+    let mut req = client.request(http_method, full_url);
+    if let Some(tok) = bearer_token.filter(|t| !t.is_empty()) {
+        req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let mut resp = req.send().await?;
+    let status = resp.status().as_u16();
+    let mut body_bytes = Vec::with_capacity(512);
+    while let Some(chunk) = resp.chunk().await? {
+        if body_bytes.len().saturating_add(chunk.len()) > MAX_RELAY_HTTP_BODY_BYTES {
+            bail!("relay HTTP response exceeded {MAX_RELAY_HTTP_BODY_BYTES} byte safety cap");
+        }
+        body_bytes.extend_from_slice(&chunk);
+    }
+    Ok((status, String::from_utf8_lossy(&body_bytes).into_owned()))
 }
 
 /// Probes candidate relay URLs concurrently (3 pings each) and returns the URL with the lowest
@@ -647,7 +717,10 @@ pub struct UdpFastPath {
     session_id_send: u64,
     session_id_recv: u64,
     relay_secret: [u8; 16],
-    e2ee_cipher: Aes256Gcm,
+    e2ee_send_cipher: Aes256Gcm,
+    e2ee_send_dir: u8,
+    e2ee_recv_cipher: Aes256Gcm,
+    e2ee_recv_dir: u8,
     next_relay_seq: AtomicU64,
     next_direct_seq: AtomicU64,
     relay_rx_replay: Mutex<ClientAntiReplay>,
@@ -663,6 +736,8 @@ pub struct UdpFastPath {
     relay_ping_tick: AtomicU64,
     active_direct: RwLock<Option<Arc<DirectRoute>>>,
     repunch_needed: AtomicBool,
+    /// Pending outbound STUN `(tx_id -> expected server addr)` used to reject spoofed STUN packets.
+    pending_stun_tx: Mutex<HashMap<[u8; 12], SocketAddr>>,
     /// STUN observations demultiplexed directly off `v4_socket` / `v6_socket`.
     stun_obs: Mutex<Vec<(IpAddr, SocketAddr)>>,
     stun_notify: Notify,
@@ -738,8 +813,16 @@ impl UdpFastPath {
             Err(_) => (None, None),
         };
 
-        let e2ee_cipher = Aes256Gcm::new_from_slice(&e2ee_key)
-            .expect("32-byte key is valid for AES-256-GCM");
+        let (e2ee_send_cipher, e2ee_send_dir, e2ee_recv_cipher, e2ee_recv_dir) =
+            derive_directional_ciphers(
+                "aether-udp-fp-e2ee-v2-low",
+                "aether-udp-fp-e2ee-v2-high",
+                E2EE_DIR_LOW,
+                E2EE_DIR_HIGH,
+                &e2ee_key,
+                session_id_send,
+                session_id_recv,
+            )?;
         let (aux_tx, aux_rx) = mpsc::channel::<AuxInbound>(2048);
 
         let fp = Arc::new(Self {
@@ -751,7 +834,10 @@ impl UdpFastPath {
             session_id_send,
             session_id_recv,
             relay_secret,
-            e2ee_cipher,
+            e2ee_send_cipher,
+            e2ee_send_dir,
+            e2ee_recv_cipher,
+            e2ee_recv_dir,
             next_relay_seq: AtomicU64::new(1),
             next_direct_seq: AtomicU64::new(1),
             relay_rx_replay: Mutex::new(ClientAntiReplay::new()),
@@ -767,6 +853,7 @@ impl UdpFastPath {
             relay_ping_tick: AtomicU64::new(0),
             active_direct: RwLock::new(None),
             repunch_needed: AtomicBool::new(false),
+            pending_stun_tx: Mutex::new(HashMap::with_capacity(16)),
             stun_obs: Mutex::new(Vec::with_capacity(8)),
             stun_notify: Notify::new(),
             local_nat_profile: RwLock::new((NatMappingKind::Unknown, 0)),
@@ -930,13 +1017,22 @@ impl UdpFastPath {
         if total > 1472 {
             return None;
         }
-        let seq = if is_direct {
-            DIRECT_SEQ_BIT | (self.next_direct_seq.fetch_add(1, Ordering::Relaxed) & !DIRECT_SEQ_BIT)
+        let raw_counter = if is_direct {
+            self.next_direct_seq.fetch_add(1, Ordering::Relaxed)
         } else {
-            self.next_relay_seq.fetch_add(1, Ordering::Relaxed) & !DIRECT_SEQ_BIT
+            self.next_relay_seq.fetch_add(1, Ordering::Relaxed)
+        };
+        if raw_counter == 0 || raw_counter >= MAX_SAFE_SEQ {
+            return None;
+        }
+        let seq = if is_direct {
+            DIRECT_SEQ_BIT | raw_counter
+        } else {
+            raw_counter
         };
         let sealed_len = e2ee_seal_into(
-            &self.e2ee_cipher,
+            &self.e2ee_send_cipher,
+            self.e2ee_send_dir,
             self.session_id_send,
             seq,
             plaintext,
@@ -1192,15 +1288,23 @@ impl UdpFastPath {
     ) -> Option<Bytes> {
         let src_addr = normalize_sock_addr(raw_src);
 
-        // 1. In-band RFC 5389 STUN Binding Response demultiplexing (zero port mismatch!)
+        // 1. In-band RFC 5389 STUN Binding Response demultiplexing (strictly verified against
+        //    pending `(tx_id, server_addr)` pairs so off-path spoofers cannot poison NAT candidates).
         if is_likely_stun_packet(&buf[..len]) {
             if let Some(obs) = try_parse_stun_binding_response(&buf[..len], src_addr) {
-                let mut g = self.stun_obs.lock();
-                if g.len() < 32 {
-                    g.push((obs.server_addr.ip(), obs.mapped_addr));
+                let matched = self
+                    .pending_stun_tx
+                    .lock()
+                    .remove(&obs.tx_id)
+                    .is_some_and(|expected_srv| expected_srv == src_addr);
+                if matched {
+                    let mut g = self.stun_obs.lock();
+                    if g.len() < 32 {
+                        g.push((obs.server_addr.ip(), obs.mapped_addr));
+                    }
+                    drop(g);
+                    self.stun_notify.notify_waiters();
                 }
-                drop(g);
-                self.stun_notify.notify_waiters();
             }
             return None;
         }
@@ -1220,26 +1324,35 @@ impl UdpFastPath {
             seq,
             &buf[UDP_RELAY_HEADER_LEN..len],
         );
-        if wire_mac != expected_mac {
+        if !aether_crypto::constant_time_eq(&wire_mac.to_be_bytes(), &expected_mac.to_be_bytes()) {
             return None;
         }
 
         let is_direct_pkt = (seq & DIRECT_SEQ_BIT) != 0;
-        let replay_ok = if is_direct_pkt {
-            self.direct_rx_replay.lock().check_and_record(seq)
+        // Read-only replay eligibility check BEFORE decrypt; we NEVER mutate anti-replay state
+        // until AES-256-GCM AEAD authentication succeeds!
+        let replay_eligible = if is_direct_pkt {
+            self.direct_rx_replay.lock().check(seq)
         } else {
-            self.relay_rx_replay.lock().check_and_record(seq)
+            self.relay_rx_replay.lock().check(seq)
         };
-        if !replay_ok {
+        if !replay_eligible {
             return None;
         }
 
         let pt_len = e2ee_open_in_place(
-            &self.e2ee_cipher,
+            &self.e2ee_recv_cipher,
+            self.e2ee_recv_dir,
             sid,
             seq,
             &mut buf[UDP_RELAY_HEADER_LEN..len],
         )?;
+        // Commit anti-replay state strictly AFTER AEAD decryption & authentication succeeded.
+        if is_direct_pkt {
+            self.direct_rx_replay.lock().record(seq);
+        } else {
+            self.relay_rx_replay.lock().record(seq);
+        }
         let pt = &buf[UDP_RELAY_HEADER_LEN..UDP_RELAY_HEADER_LEN + pt_len];
         let now_ms = self.epoch.elapsed().as_millis() as u64;
 
@@ -1411,6 +1524,7 @@ impl UdpFastPath {
         is_ack_sync: bool,
     ) -> ControlMessage {
         self.stun_obs.lock().clear();
+        self.pending_stun_tx.lock().clear();
 
         let local_ips = harvest_local_interface_ips(extra_local_ips);
         let primary_private_v4 = local_ips.iter().find_map(|ip| match ip {
@@ -1440,7 +1554,13 @@ impl UdpFastPath {
         let stun_fut = async {
             let v4_targets = resolve_stun_targets(relay_v4, false, Duration::from_millis(120)).await;
             for dst in &v4_targets {
-                let (_, req) = build_stun_binding_request();
+                let (tx_id, req) = build_stun_binding_request();
+                {
+                    let mut map = self.pending_stun_tx.lock();
+                    if map.len() < 32 {
+                        map.insert(tx_id, normalize_sock_addr(*dst));
+                    }
+                }
                 let _ = self.v4_socket.send_to(&req, *dst).await;
             }
             if has_global_v6 {
@@ -1448,7 +1568,13 @@ impl UdpFastPath {
                     let v6_targets =
                         resolve_stun_targets(relay_v6, true, Duration::from_millis(100)).await;
                     for dst in &v6_targets {
-                        let (_, req) = build_stun_binding_request();
+                        let (tx_id, req) = build_stun_binding_request();
+                        {
+                            let mut map = self.pending_stun_tx.lock();
+                            if map.len() < 32 {
+                                map.insert(tx_id, normalize_sock_addr(*dst));
+                            }
+                        }
                         let _ = s6.send_to(&req, *dst).await;
                     }
                 }
@@ -1474,7 +1600,13 @@ impl UdpFastPath {
                 {
                     retransmit_done = true;
                     for dst in v4_targets.iter().take(4) {
-                        let (_, req) = build_stun_binding_request();
+                        let (tx_id, req) = build_stun_binding_request();
+                        {
+                            let mut map = self.pending_stun_tx.lock();
+                            if map.len() < 32 {
+                                map.insert(tx_id, normalize_sock_addr(*dst));
+                            }
+                        }
                         let _ = self.v4_socket.send_to(&req, *dst).await;
                     }
                 }
@@ -1949,10 +2081,19 @@ mod tests {
     #[test]
     fn e2ee_seal_and_open_roundtrip_and_tamper_reject() {
         let key = [0x42u8; 32];
-        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let (send_cipher, send_dir, _, _) = derive_directional_ciphers(
+            "aether-udp-fp-e2ee-v2-low",
+            "aether-udp-fp-e2ee-v2-high",
+            E2EE_DIR_LOW,
+            E2EE_DIR_HIGH,
+            &key,
+            999,
+            1001,
+        )
+        .unwrap();
         let pt = b"4k-hevc-video-shard-payload";
         let mut buf = [0u8; 128];
-        let sealed = e2ee_seal_into(&cipher, 999, 7, pt, &mut buf);
+        let sealed = e2ee_seal_into(&send_cipher, send_dir, 999, 7, pt, &mut buf);
         assert_eq!(sealed, pt.len() + E2EE_TAG_LEN);
         assert_ne!(&buf[..pt.len()], pt);
 
@@ -1960,20 +2101,106 @@ mod tests {
         let mut tampered = buf;
         tampered[3] ^= 0x01;
         assert_eq!(
-            e2ee_open_in_place(&cipher, 999, 7, &mut tampered[..sealed]),
+            e2ee_open_in_place(&send_cipher, send_dir, 999, 7, &mut tampered[..sealed]),
             None
         );
 
         // Wrong session_id AAD -> rejected
         let mut wrong_sid = buf;
         assert_eq!(
-            e2ee_open_in_place(&cipher, 1000, 7, &mut wrong_sid[..sealed]),
+            e2ee_open_in_place(&send_cipher, send_dir, 1000, 7, &mut wrong_sid[..sealed]),
+            None
+        );
+
+        // Wrong direction tag -> rejected
+        let mut wrong_dir = buf;
+        assert_eq!(
+            e2ee_open_in_place(&send_cipher, E2EE_DIR_HIGH, 999, 7, &mut wrong_dir[..sealed]),
             None
         );
 
         // Valid open recovers exact plaintext
-        let opened = e2ee_open_in_place(&cipher, 999, 7, &mut buf[..sealed]).unwrap();
+        let opened = e2ee_open_in_place(&send_cipher, send_dir, 999, 7, &mut buf[..sealed]).unwrap();
         assert_eq!(&buf[..opened], pt);
+    }
+
+    #[tokio::test]
+    async fn counterexample_2_colliding_xor_fold_and_forged_high_seq_cannot_break_e2ee_or_replay() {
+        let key = generate_e2ee_key();
+        let secret = [0x91u8; 16];
+
+        // 1. Colliding identical session IDs (A == B) MUST be rejected outright.
+        assert!(
+            UdpFastPath::bind_optional_relay(None, 0x1234, 0x1234, secret, key)
+                .await
+                .is_err()
+        );
+
+        // 2. Malicious relay crafts distinct session IDs whose 32-bit XOR folds collide identically (both 0!).
+        let sid_a: u64 = 0x0000_0001_0000_0001;
+        let sid_b: u64 = 0x0000_0002_0000_0002;
+        assert_eq!(
+            (sid_a as u32) ^ ((sid_a >> 32) as u32),
+            (sid_b as u32) ^ ((sid_b >> 32) as u32)
+        );
+        let fp_a = UdpFastPath::bind_optional_relay(None, sid_a, sid_b, secret, key)
+            .await
+            .unwrap();
+        let fp_b = UdpFastPath::bind_optional_relay(None, sid_b, sid_a, secret, key)
+            .await
+            .unwrap();
+        // Both directions MUST have disjoint direction tags (and disjoint BLAKE3-derived subkeys).
+        assert_ne!(fp_a.e2ee_send_dir, fp_b.e2ee_send_dir);
+        assert_eq!(fp_a.e2ee_send_dir, fp_b.e2ee_recv_dir);
+        assert_eq!(fp_b.e2ee_send_dir, fp_a.e2ee_recv_dir);
+
+        // 3. Compromised relay holding `relay_secret` injects a forged packet with seq=(1<<62)-1,
+        //    valid SipHash MAC, and bogus ciphertext. Post-AEAD anti-replay MUST NOT advance!
+        let mut forged = [0u8; 64];
+        let poison_seq: u64 = MAX_SAFE_SEQ;
+        forged[0..8].copy_from_slice(&sid_a.to_be_bytes());
+        forged[8..16].copy_from_slice(&poison_seq.to_be_bytes());
+        forged[UDP_RELAY_HEADER_LEN..UDP_RELAY_HEADER_LEN + 24].fill(0xDE);
+        let forged_mac = compute_relay_mac(
+            &secret,
+            sid_a,
+            poison_seq,
+            &forged[UDP_RELAY_HEADER_LEN..UDP_RELAY_HEADER_LEN + 24],
+        );
+        forged[16..24].copy_from_slice(&forged_mac.to_be_bytes());
+        let fake_src: SocketAddr = "198.51.100.10:3478".parse().unwrap();
+        assert!(
+            fp_b.process_incoming_packet(
+                &mut forged,
+                UDP_RELAY_HEADER_LEN + 24,
+                fake_src,
+                &fp_b.v4_socket
+            )
+            .is_none()
+        );
+        // Anti-replay window max_seq MUST still be 0!
+        assert_eq!(fp_b.relay_rx_replay.lock().max_seq, 0);
+
+        // 4. Subsequent genuine packet (seq=1) from fp_a STILL decrypts cleanly!
+        let mut genuine = [0u8; 1500];
+        let g_len = fp_a
+            .seal_packet_into(false, b"genuine-after-poison", &mut genuine)
+            .unwrap();
+        let dec = fp_b
+            .process_incoming_packet(&mut genuine, g_len, fake_src, &fp_b.v4_socket)
+            .expect("genuine packet must survive forged high-seq poison attempt");
+        assert_eq!(&dec[..], b"genuine-after-poison");
+        assert_eq!(fp_b.relay_rx_replay.lock().max_seq, 1);
+
+        // 5. Same-origin check prevents leaking private relay bearer token to third-party relays.
+        assert!(same_relay_origin(
+            "http://47.107.85.52:3340/",
+            "http://47.107.85.52:3340"
+        ));
+        assert!(!same_relay_origin(
+            "http://47.107.85.52:3340/",
+            "https://aps1-1.relay.n0.iroh.link."
+        ));
     }
 
     #[test]
