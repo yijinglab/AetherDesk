@@ -633,8 +633,14 @@ jobs:
           find downloaded-artifacts -type f -exec cp {} release-out/ \;
 
           RELEASE_VERSION="${GITHUB_REF_NAME}"
-          PREV_TAG="$(
-            gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" | python3 -c '
+          PREV_TAG=""
+          # Only query previous formal releases for pure X.Y.Z tags; write the ~1MB GitHub API
+          # JSON to a temp file before parsing so early exit never triggers SIGPIPE (141) under pipefail.
+          if [[ "${RELEASE_VERSION}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            RELEASES_JSON="$(mktemp)"
+            gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" > "${RELEASES_JSON}"
+            PREV_TAG="$(
+              python3 -c '
           import json, re, sys
           cur_tag = sys.argv[1]
           m_cur = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", cur_tag)
@@ -655,8 +661,10 @@ jobs:
           if candidates:
               candidates.sort()
               print(candidates[-1][1])
-          ' "${RELEASE_VERSION}"
-          )"
+          ' "${RELEASE_VERSION}" < "${RELEASES_JSON}"
+            )"
+            rm -f "${RELEASES_JSON}"
+          fi
 
           PREV_ARGS=()
           if [ -n "${PREV_TAG}" ]; then
