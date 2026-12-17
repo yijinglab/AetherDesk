@@ -3631,6 +3631,7 @@ pub async fn read_file_frame(rx: &mut RecvStream) -> anyhow::Result<FileTransfer
 pub struct DualPathInputSender {
     conn: Connection,
     udp_fastpath: SharedUdpFastPath,
+    loss_permille: Arc<AtomicU32>,
     stream_tx: tokio::sync::mpsc::Sender<Bytes>,
     retry_tx: tokio::sync::mpsc::Sender<Bytes>,
     /// Shared with [`FastMoveSender`] so datagrams from the UI thread and from this task draw from
@@ -3769,10 +3770,20 @@ impl DualPathInputSender {
         stream: SendStream,
         udp_fastpath: SharedUdpFastPath,
     ) -> Self {
+        Self::with_udp_fastpath_and_loss(conn, stream, udp_fastpath, Arc::new(AtomicU32::new(0)))
+    }
+
+    pub fn with_udp_fastpath_and_loss(
+        conn: Connection,
+        stream: SendStream,
+        udp_fastpath: SharedUdpFastPath,
+        loss_permille: Arc<AtomicU32>,
+    ) -> Self {
         const STREAM_QUEUE_CAP: usize = 256;
         const STREAM_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
         const STREAM_REOPEN_TIMEOUT: Duration = Duration::from_millis(500);
-        const EDGE_RETRY_DELAY: Duration = Duration::from_millis(12);
+        const EDGE_RETRY_DELAY_1: Duration = Duration::from_millis(10);
+        const EDGE_RETRY_DELAY_2: Duration = Duration::from_millis(16);
 
         let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel::<Bytes>(STREAM_QUEUE_CAP);
         let (retry_tx, mut retry_rx) = tokio::sync::mpsc::channel::<Bytes>(64);
@@ -3833,30 +3844,40 @@ impl DualPathInputSender {
 
         let conn_retry = conn.clone();
         let fp_retry = udp_fastpath.clone();
+        let loss_retry = loss_permille.clone();
         let retry_task = tokio::spawn(async move {
-            let mut pending: VecDeque<(tokio::time::Instant, Bytes)> = VecDeque::with_capacity(16);
+            // Queue holds `(due_time, dgram, extra_retries_remaining)`: under clean/mild loss we
+            // emit 1 spaced retry (+10 ms = 2 copies); under >=12% cross-ISP loss we emit 2 spaced
+            // retries (+10 ms & +26 ms = 3 copies -> 2.7% miss rate at 30% loss, zero HoL wait).
+            let mut pending: VecDeque<(tokio::time::Instant, Bytes, u8)> =
+                VecDeque::with_capacity(32);
             loop {
                 if conn_retry.close_reason().is_some() {
                     break;
                 }
-                if let Some(&(deadline, _)) = pending.front() {
+                if let Some(&(deadline, _, _)) = pending.front() {
                     tokio::select! {
                         maybe_dgram = retry_rx.recv() => {
                             match maybe_dgram {
                                 Some(dgram) => {
-                                    if pending.len() >= 16 {
+                                    if pending.len() >= 32 {
                                         pending.pop_front();
                                     }
-                                    pending.push_back((tokio::time::Instant::now() + EDGE_RETRY_DELAY, dgram));
+                                    let extra = if loss_retry.load(Ordering::Relaxed) >= 120 { 1 } else { 0 };
+                                    pending.push_back((tokio::time::Instant::now() + EDGE_RETRY_DELAY_1, dgram, extra));
                                 }
                                 None => break,
                             }
                         }
                         _ = tokio::time::sleep_until(deadline) => {
-                            while let Some(&(due, _)) = pending.front() {
-                                if due <= tokio::time::Instant::now() {
-                                    if let Some((_, dgram)) = pending.pop_front() {
-                                        send_datagram_prefer_fastpath(&fp_retry, &conn_retry, dgram);
+                            let now = tokio::time::Instant::now();
+                            while let Some(&(due, _, _)) = pending.front() {
+                                if due <= now {
+                                    if let Some((_, dgram, extra)) = pending.pop_front() {
+                                        send_datagram_prefer_fastpath(&fp_retry, &conn_retry, dgram.clone());
+                                        if extra > 0 && pending.len() < 32 {
+                                            pending.push_back((now + EDGE_RETRY_DELAY_2, dgram, extra - 1));
+                                        }
                                     }
                                 } else {
                                     break;
@@ -3867,8 +3888,12 @@ impl DualPathInputSender {
                 } else {
                     match retry_rx.recv().await {
                         Some(dgram) => {
-                            pending
-                                .push_back((tokio::time::Instant::now() + EDGE_RETRY_DELAY, dgram));
+                            let extra = if loss_retry.load(Ordering::Relaxed) >= 120 { 1 } else { 0 };
+                            pending.push_back((
+                                tokio::time::Instant::now() + EDGE_RETRY_DELAY_1,
+                                dgram,
+                                extra,
+                            ));
                         }
                         None => break,
                     }
@@ -3879,6 +3904,7 @@ impl DualPathInputSender {
         Self {
             conn,
             udp_fastpath,
+            loss_permille,
             stream_tx,
             retry_tx,
             next_seq: Arc::new(AtomicU32::new(1)),
@@ -3886,6 +3912,12 @@ impl DualPathInputSender {
             stream_task,
             retry_task,
         }
+    }
+
+    /// Updates the live packet loss rate (`0..=1000` permille) driving discrete click/key redundancy.
+    pub fn set_loss_permille(&self, loss_permille: u16) {
+        self.loss_permille
+            .store(u32::from(loss_permille), Ordering::Relaxed);
     }
 
     /// Creates a handle for UI-thread mouse moves that shares this sender's sequence space.

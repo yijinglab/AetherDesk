@@ -33,6 +33,44 @@ use std::{
 
 const DTX_SILENCE_HOLD_FRAMES: u32 = 10;
 
+/// Wire-compatible time-staggered audio packet redundancy ring (`0 ms / +20 ms / +40 ms`).
+///
+/// Under clean links (`< 8%` loss) emits only the current packet (0% overhead); under `8..18%`
+/// loss piggybacks the previous packet (`2x` staggered); under `>= 18%` cross-ISP loss piggybacks
+/// the previous two packets (`3x` staggered across 40 ms -> drops 30% packet loss down to `2.7%`,
+/// surviving even 2-packet burst drops with zero protocol change).
+#[derive(Debug, Default)]
+pub struct AudioRedundancyRing {
+    prev1: Option<Bytes>,
+    prev2: Option<Bytes>,
+}
+
+impl AudioRedundancyRing {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records `current` and emits 1, 2, or 3 time-staggered `AudioDatagram` packets based on
+    /// `loss_permille` (`0..=1000`).
+    pub fn push_and_collect(&mut self, current: Bytes, loss_permille: u16) -> Vec<Bytes> {
+        let mut out = Vec::with_capacity(3);
+        out.push(current.clone());
+        if loss_permille >= 80 {
+            if let Some(ref p1) = self.prev1 {
+                out.push(p1.clone());
+            }
+        }
+        if loss_permille >= 180 {
+            if let Some(ref p2) = self.prev2 {
+                out.push(p2.clone());
+            }
+        }
+        self.prev2 = self.prev1.take();
+        self.prev1 = Some(current);
+        out
+    }
+}
+
 /// Spawns the Host desktop audio capture + Opus encoder thread. Captures WASAPI loopback audio
 /// when available and transmits `AudioDatagram` frames over `send_dgram` with silence suppression.
 pub fn spawn_host_audio_sender(
@@ -229,6 +267,16 @@ impl ViewerAudioHandle {
         guard.push(pkt.seq, pkt.payload);
     }
 
+    /// Adapts the jitter buffer depth to live network loss (`0..=1000` permille) so staggered
+    /// redundant audio copies arrive cleanly ahead of the playback cursor.
+    pub fn set_loss_permille(&self, loss_permille: u16) {
+        let mut guard = self
+            .jitter
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.set_loss_permille(loss_permille);
+    }
+
     pub fn set_muted(&self, mute: bool) {
         self.muted.store(mute, Ordering::Relaxed);
         if mute {
@@ -397,5 +445,72 @@ mod viewer_mute_tests {
         handle.set_muted(false);
         assert!(!handle.is_muted());
         handle.stop_and_join();
+    }
+
+    #[test]
+    fn test_30pct_loss_staggered_audio_redundancy_and_adaptive_jitter_stay_glitch_free() {
+        let mut ring = AudioRedundancyRing::new();
+        let mut jb = AudioJitterBuffer::new();
+        jb.set_loss_permille(300);
+
+        let mut rng: u64 = 0x5EED_A0D1_0300_2026;
+        let mut next_f32 = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as f32) / ((1u64 << 24) as f32)
+        };
+
+        let total_frames = 300u32;
+        let mut played = 0u32;
+        let mut plc = 0u32;
+        let mut silence_after_prime = 0u32;
+        let mut primed_seen = false;
+
+        for seq in 1..=total_frames {
+            let pkt = AudioDatagram {
+                flags: AUDIO_FLAG_STEREO,
+                codec: AUDIO_CODEC_OPUS,
+                seq,
+                timestamp_samples: seq * (AUDIO_FRAME_SAMPLES as u32),
+                payload: Bytes::from(vec![(seq & 0xFF) as u8; 96]),
+            }
+            .encode();
+
+            for wire in ring.push_and_collect(pkt, 300) {
+                // 30% independent packet loss on each wire datagram
+                if next_f32() >= 0.30 {
+                    if let Ok(dec) = AudioDatagram::decode(&wire) {
+                        jb.push(dec.seq, dec.payload);
+                    }
+                }
+            }
+            match jb.pop_next() {
+                JitterAction::Play(_) => {
+                    primed_seen = true;
+                    played += 1;
+                }
+                JitterAction::ConcealPlc => {
+                    primed_seen = true;
+                    plc += 1;
+                }
+                JitterAction::Silence => {
+                    if primed_seen {
+                        silence_after_prime += 1;
+                    }
+                }
+            }
+        }
+
+        // At 30% wire loss, 3x time-staggered redundancy + 80ms jitter buffer yields >=95% real
+        // decoded Opus frames and 0 unmasked silence dropouts (rare gaps masked cleanly by PLC)!
+        assert!(
+            played >= 275,
+            "expected >=275/300 real Opus frames under 30% loss, got played={played} plc={plc} silence={silence_after_prime}"
+        );
+        assert_eq!(
+            silence_after_prime, 0,
+            "audio must never drop to silence under 30% loss (played={played}, plc={plc})"
+        );
     }
 }

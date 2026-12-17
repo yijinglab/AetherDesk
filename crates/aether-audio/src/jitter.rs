@@ -15,18 +15,60 @@ pub enum JitterAction {
     Silence,
 }
 
-/// Bounded sequence-ordered jitter buffer (~40 ms prefetch, <= 120 ms hard ceiling).
-#[derive(Debug, Default)]
+/// Bounded sequence-ordered adaptive jitter buffer (~40 ms normal prefetch, expanding smoothly to
+/// ~60-80 ms under 15-30% cross-ISP packet loss so time-staggered redundant audio copies arrive
+/// ahead of the playback cursor with zero audible dropouts).
+#[derive(Debug)]
 pub struct AudioJitterBuffer {
     packets: BTreeMap<u32, Bytes>,
     next_play_seq: Option<u32>,
     primed: bool,
     consecutive_plc: u8,
+    prefetch_frames: usize,
+    max_buffered_frames: usize,
+    trim_target_frames: usize,
+    max_plc_frames: u8,
+}
+
+impl Default for AudioJitterBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AudioJitterBuffer {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            packets: BTreeMap::new(),
+            next_play_seq: None,
+            primed: false,
+            consecutive_plc: 0,
+            prefetch_frames: PREFETCH_FRAMES,
+            max_buffered_frames: MAX_BUFFERED_FRAMES,
+            trim_target_frames: TRIM_TARGET_FRAMES,
+            max_plc_frames: MAX_PLC_FRAMES,
+        }
+    }
+
+    /// Dynamically adapts jitter buffer depth to live network packet loss (`0..=1000` permille)
+    /// so staggered 2x/3x redundant audio copies (+20ms / +40ms) arrive before playback.
+    pub fn set_loss_permille(&mut self, loss_permille: u16) {
+        if loss_permille >= 180 {
+            self.prefetch_frames = 4;
+            self.max_buffered_frames = 10;
+            self.trim_target_frames = 5;
+            self.max_plc_frames = 4;
+        } else if loss_permille >= 80 {
+            self.prefetch_frames = 3;
+            self.max_buffered_frames = 8;
+            self.trim_target_frames = 4;
+            self.max_plc_frames = 4;
+        } else {
+            self.prefetch_frames = PREFETCH_FRAMES;
+            self.max_buffered_frames = MAX_BUFFERED_FRAMES;
+            self.trim_target_frames = TRIM_TARGET_FRAMES;
+            self.max_plc_frames = MAX_PLC_FRAMES;
+        }
     }
 
     pub fn clear(&mut self) {
@@ -56,8 +98,8 @@ impl AudioJitterBuffer {
 
         self.packets.insert(seq, payload);
 
-        if self.packets.len() > MAX_BUFFERED_FRAMES {
-            while self.packets.len() > TRIM_TARGET_FRAMES {
+        if self.packets.len() > self.max_buffered_frames {
+            while self.packets.len() > self.trim_target_frames {
                 if let Some((&oldest_seq, _)) = self.packets.iter().next() {
                     self.packets.remove(&oldest_seq);
                 } else {
@@ -72,14 +114,14 @@ impl AudioJitterBuffer {
         if let Some((&head_seq, _)) = self.packets.iter().next() {
             if let Some(next_seq) = self.next_play_seq {
                 if is_seq_older(next_seq, head_seq)
-                    && head_seq.wrapping_sub(next_seq) > MAX_BUFFERED_FRAMES as u32
+                    && head_seq.wrapping_sub(next_seq) > self.max_buffered_frames as u32
                 {
                     self.next_play_seq = Some(head_seq);
                 }
             }
         }
 
-        if self.packets.len() >= PREFETCH_FRAMES {
+        if self.packets.len() >= self.prefetch_frames {
             self.primed = true;
         }
     }
@@ -111,7 +153,7 @@ impl AudioJitterBuffer {
             }
         }
 
-        if self.consecutive_plc < MAX_PLC_FRAMES {
+        if self.consecutive_plc < self.max_plc_frames {
             self.consecutive_plc += 1;
             self.next_play_seq = Some(expected.wrapping_add(1));
             return JitterAction::ConcealPlc;

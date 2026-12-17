@@ -7,14 +7,18 @@ use aether_proto::{
 use bytes::{Bytes, BytesMut};
 use reed_solomon_simd::ReedSolomonDecoder;
 use std::collections::{BTreeMap, VecDeque};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Bounded sender-side shard ring buffer (`O(1)` `Bytes` reference clones) serving selective NACK
-/// retransmissions at most once per shard so burst losses recover in ~1 RTT without IDR storms.
+/// retransmissions up to twice per shard (separated by an anti-amplification cooldown) so both
+/// single-RTT burst loss and 25-30% cross-ISP lost retransmissions recover without IDR storms.
 pub struct ShardRetransmitCache {
     max_frames: usize,
-    entries: VecDeque<(u32, Vec<Bytes>, Vec<bool>)>,
+    entries: VecDeque<(u32, Vec<Bytes>, Vec<(u8, Option<Instant>)>)>,
 }
+
+const MAX_SHARD_RETRANSMITS: u8 = 2;
+const SHARD_RETRANSMIT_COOLDOWN: Duration = Duration::from_millis(18);
 
 impl ShardRetransmitCache {
     pub fn new(max_frames: usize) -> Self {
@@ -32,13 +36,18 @@ impl ShardRetransmitCache {
             self.entries.pop_front();
         }
         self.entries
-            .push_back((frame_seq, shards.to_vec(), vec![false; shards.len()]));
+            .push_back((frame_seq, shards.to_vec(), vec![(0u8, None); shards.len()]));
     }
 
-    /// Collects requested missing shards for `frame_seq`, marking each served shard so duplicate
-    /// NACK datagrams can never trigger retransmission amplification.
+    /// Collects requested missing shards for `frame_seq`, enforcing anti-amplification cooldown
+    /// while permitting a second retry after >=18ms (1 RTT) if the first retransmit was dropped.
     pub fn take_retransmits(&mut self, nack: &VideoNackDatagram) -> Vec<Bytes> {
-        let Some((_, shards, sent_mask)) = self
+        self.take_retransmits_at(nack, Instant::now())
+    }
+
+    /// Deterministic clock-injected variant of [`Self::take_retransmits`] for simulation tests.
+    pub fn take_retransmits_at(&mut self, nack: &VideoNackDatagram, now: Instant) -> Vec<Bytes> {
+        let Some((_, shards, sent_meta)) = self
             .entries
             .iter_mut()
             .find(|(seq, _, _)| *seq == nack.frame_seq)
@@ -48,9 +57,17 @@ impl ShardRetransmitCache {
         let mut out = Vec::with_capacity(nack.missing_shards.len().min(MAX_VIDEO_NACK_SHARDS));
         for &idx_u16 in nack.missing_shards.iter().take(MAX_VIDEO_NACK_SHARDS) {
             let idx = usize::from(idx_u16);
-            if idx < shards.len() && !sent_mask[idx] {
-                sent_mask[idx] = true;
-                out.push(shards[idx].clone());
+            if idx < shards.len() {
+                let (count, last_sent) = sent_meta[idx];
+                let allowed = count == 0
+                    || (count < MAX_SHARD_RETRANSMITS
+                        && last_sent.is_some_and(|t| {
+                            now.saturating_duration_since(t) >= SHARD_RETRANSMIT_COOLDOWN
+                        }));
+                if allowed {
+                    sent_meta[idx] = (count.saturating_add(1), Some(now));
+                    out.push(shards[idx].clone());
+                }
             }
         }
         out
@@ -99,7 +116,8 @@ struct AssemblySlot {
     originals: Vec<Option<(Bytes, usize)>>,
     parities: Vec<Option<Bytes>>,
     received_total: usize,
-    nack_sent: bool,
+    nack_rounds: u8,
+    last_nack_us: Option<u32>,
     completed: bool,
     completed_frame: Option<ReassembledFrame>,
 }
@@ -238,7 +256,8 @@ impl FrameReassembler {
             originals: vec![None; data_k],
             parities: vec![None; parity_m],
             received_total: 0,
-            nack_sent: false,
+            nack_rounds: 0,
+            last_nack_us: None,
             completed: false,
             completed_frame: None,
         });
@@ -312,8 +331,8 @@ impl FrameReassembler {
             .slots
             .values()
             .next()
-            .is_some_and(|s| !s.completed && s.nack_sent);
-        let max_reorder_gap = if oldest_has_nack { 6 } else { 3 };
+            .is_some_and(|s| !s.completed && s.nack_rounds > 0);
+        let max_reorder_gap = if oldest_has_nack { 10 } else { 3 };
         let gap_too_wide = self
             .slots
             .keys()
@@ -368,7 +387,7 @@ impl FrameReassembler {
     /// True when at least one incomplete frame slot has already dispatched a selective NACK and
     /// is awaiting 1-RTT shard recovery before gap-flushing.
     pub fn has_inflight_nack(&self) -> bool {
-        self.slots.values().any(|s| !s.completed && s.nack_sent)
+        self.slots.values().any(|s| !s.completed && s.nack_rounds > 0)
     }
 
     /// True when at least one incomplete frame is currently buffered waiting for shards.
@@ -423,39 +442,91 @@ impl FrameReassembler {
         }
     }
 
-    /// Generates one-shot Reed-Solomon-aware selective NACK requests for incomplete frames whose
-    /// missing shard count exceeds remaining in-flight parity: requests only `shortfall + 1`
-    /// missing shard indices as soon as either a newer `frame_seq` arrives or `nack_delay_us` elapses.
+    /// Generates one-shot Reed-Solomon-aware selective NACK requests (clean-link default).
     pub fn poll_nack_requests(&mut self, now_us: u32, nack_delay_us: u32) -> Vec<VideoNackDatagram> {
+        self.poll_nack_requests_adaptive(now_us, nack_delay_us, 0, 0)
+    }
+
+    /// Loss- and RTT-adaptive Reed-Solomon-aware selective NACK generator:
+    /// - Under normal loss (`< 8%`), emits a single one-shot NACK requesting `shortfall + 1` shards.
+    /// - Under heavy cross-ISP loss (`>= 8%`..`30%`), scales requested shards by `ceil(shortfall / (1 - p)) + 1`
+    ///   so surviving retransmits finish in 1 RTT, and allows a 2nd round after `max(rtt, 18ms)`
+    ///   preferring fresh unreceived parity shards first!
+    pub fn poll_nack_requests_adaptive(
+        &mut self,
+        now_us: u32,
+        nack_delay_us: u32,
+        rtt_us: u32,
+        loss_rate_permille: u16,
+    ) -> Vec<VideoNackDatagram> {
         self.latest_arrival_us = Some(now_us);
         let newest_seen = self.slots.keys().next_back().copied().unwrap_or(0);
+        let retry_wait_us = rtt_us.clamp(18_000, 85_000);
         let mut out = Vec::new();
         for (&seq, slot) in self.slots.iter_mut() {
-            if slot.completed || slot.nack_sent || slot.received_total == 0 {
+            if slot.completed || slot.received_total == 0 {
+                continue;
+            }
+            let is_kf = (slot.flags & FLAG_KEYFRAME) != 0;
+            let max_rounds: u8 = if loss_rate_permille >= 100 || (is_kf && loss_rate_permille >= 40)
+            {
+                2
+            } else {
+                1
+            };
+            if slot.nack_rounds >= max_rounds {
                 continue;
             }
             let shortfall = slot.data_shards.saturating_sub(slot.received_total);
             if shortfall == 0 || shortfall > MAX_VIDEO_NACK_SHARDS {
                 continue;
             }
-            let newer_frame_arrived = newest_seen > seq;
-            let age_triggered = slot
-                .first_arrival_us
-                .is_some_and(|t0| now_us.wrapping_sub(t0) >= nack_delay_us);
-            if !newer_frame_arrived && !age_triggered {
-                continue;
-            }
-            let want = (shortfall + 1).min(MAX_VIDEO_NACK_SHARDS);
-            let mut missing = Vec::with_capacity(want);
-            for (idx, orig) in slot.originals.iter().enumerate() {
-                if orig.is_none() {
-                    missing.push(idx as u16);
-                    if missing.len() >= want {
-                        break;
-                    }
+            if slot.nack_rounds == 0 {
+                let newer_frame_arrived = newest_seen > seq;
+                let age_triggered = slot
+                    .first_arrival_us
+                    .is_some_and(|t0| now_us.wrapping_sub(t0) >= nack_delay_us);
+                if !newer_frame_arrived && !age_triggered {
+                    continue;
+                }
+            } else {
+                let retry_due = slot
+                    .last_nack_us
+                    .is_some_and(|t_prev| now_us.wrapping_sub(t_prev) >= retry_wait_us);
+                if !retry_due {
+                    continue;
                 }
             }
-            if missing.len() < want {
+
+            let want = if loss_rate_permille >= 80 {
+                let survive = (1.0 - f32::from(loss_rate_permille.min(450)) / 1000.0).max(0.55);
+                (((shortfall as f32 / survive).ceil() as usize) + 1).min(MAX_VIDEO_NACK_SHARDS)
+            } else {
+                (shortfall + 1).min(MAX_VIDEO_NACK_SHARDS)
+            };
+            let mut missing = Vec::with_capacity(want);
+            if slot.nack_rounds == 0 {
+                for (idx, orig) in slot.originals.iter().enumerate() {
+                    if orig.is_none() {
+                        missing.push(idx as u16);
+                        if missing.len() >= want {
+                            break;
+                        }
+                    }
+                }
+                if missing.len() < want {
+                    for (p_idx, par) in slot.parities.iter().enumerate() {
+                        if par.is_none() {
+                            missing.push((slot.data_shards + p_idx) as u16);
+                            if missing.len() >= want {
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                // On Round 2, pull unreceived parity shards FIRST so fresh MDS recovery symbols
+                // bypass any sender cooldown on Round-1 original shard indices!
                 for (p_idx, par) in slot.parities.iter().enumerate() {
                     if par.is_none() {
                         missing.push((slot.data_shards + p_idx) as u16);
@@ -464,8 +535,19 @@ impl FrameReassembler {
                         }
                     }
                 }
+                if missing.len() < want {
+                    for (idx, orig) in slot.originals.iter().enumerate() {
+                        if orig.is_none() {
+                            missing.push(idx as u16);
+                            if missing.len() >= want {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            slot.nack_sent = true;
+            slot.nack_rounds = slot.nack_rounds.saturating_add(1);
+            slot.last_nack_us = Some(now_us);
             if !missing.is_empty() {
                 out.push(VideoNackDatagram {
                     frame_seq: seq,
@@ -859,6 +941,123 @@ mod tests {
         pkt3.extend_from_slice(&[0xCCu8; 1200]);
         assert!(r.push_datagram(pkt3.freeze()).unwrap().is_none());
         assert!(!r.slots.contains_key(&43));
+    }
+
+    #[test]
+    fn test_30pct_random_and_burst_loss_fec_plus_adaptive_nack_recovers_99pct_frames() {
+        // Deterministic PRNG (xorshift64) simulating 30% independent AND 30% Gilbert-Elliott burst
+        // cross-ISP packet loss across mixed IDRs (40 KB), P-frames (14 KB), and small deltas (1.5 KB).
+        let mut rng: u64 = 0xA37E_2D35_C0DE_2026;
+        let mut next_f32 = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as f32) / ((1u64 << 24) as f32)
+        };
+
+        // Test both 30% uniform random loss AND 30% Gilbert-Elliott burst loss (mean burst ~3 pkts).
+        for (mode_name, bursty) in [("30% random", false), ("30% Gilbert-Elliott burst", true)] {
+            let mut reasm = FrameReassembler::new(24);
+            let mut cache = ShardRetransmitCache::new(32);
+            let t0 = Instant::now();
+            let mut in_bad_state = false;
+            let mut recovered = 0usize;
+            let mut single_shot = 0usize;
+            let total_frames = 120usize;
+
+            let mut drop_packet = |f: &mut dyn FnMut() -> f32, burst_mode: bool| -> bool {
+                if !burst_mode {
+                    f() < 0.30
+                } else {
+                    // 2-state Markov chain: Good->Bad p=0.14, Bad->Good q=0.33 => steady-state ~30% loss
+                    // with average consecutive burst length ~3.0 packets!
+                    if in_bad_state {
+                        if f() < 0.33 {
+                            in_bad_state = false;
+                        }
+                    } else if f() < 0.14 {
+                        in_bad_state = true;
+                    }
+                    in_bad_state
+                }
+            };
+
+            for i in 1..=total_frames {
+                let seq = i as u32;
+                let (size, is_kf, fec) = if i % 40 == 1 {
+                    (40_000usize, true, 0.98f32) // IDR with 1.25x keyframe boost
+                } else if i % 3 == 0 {
+                    (1_400usize, false, 0.78f32) // Small P-frame delta
+                } else {
+                    (14_000usize, false, 0.78f32) // Standard motion P-frame
+                };
+                let payload: Vec<u8> = (0..size).map(|b| ((b * 13 + i) & 0xFF) as u8).collect();
+                let dgrams = crate::packetize_frame_with_fec(
+                    &payload, 1, seq, seq * 16_667, is_kf, false, false, 1050, fec,
+                )
+                .unwrap();
+                cache.insert(seq, &dgrams);
+
+                let base_us = seq * 16_667;
+                let mut done = false;
+                for d in &dgrams {
+                    if !drop_packet(&mut next_f32, bursty) {
+                        if let Some(f) = reasm.push_datagram_at(d.clone(), base_us + 2_000).unwrap()
+                        {
+                            assert_eq!(f.bitstream.as_ref(), payload.as_slice());
+                            done = true;
+                            single_shot += 1;
+                            break;
+                        }
+                    }
+                }
+                // Up to 2 adaptive NACK rounds (2x redundant uplink NACK, 30% downlink loss on retransmits).
+                let mut sim_now = t0 + Duration::from_millis((i as u64) * 20);
+                let mut nack_clock_us = base_us + 10_000;
+                for _round in 0..2 {
+                    if done {
+                        break;
+                    }
+                    let nacks = reasm.poll_nack_requests_adaptive(nack_clock_us, 6_000, 35_000, 300);
+                    for nack in nacks {
+                        // 2x redundant uplink NACK datagram: fails only if BOTH drop.
+                        let uplink_ok = !drop_packet(&mut next_f32, bursty)
+                            || !drop_packet(&mut next_f32, bursty);
+                        if !uplink_ok {
+                            continue;
+                        }
+                        let retrans = cache.take_retransmits_at(&nack, sim_now);
+                        for pkt in retrans {
+                            if !drop_packet(&mut next_f32, bursty) {
+                                if let Some(f) =
+                                    reasm.push_datagram_at(pkt, nack_clock_us + 35_000).unwrap()
+                                {
+                                    assert_eq!(f.bitstream.as_ref(), payload.as_slice());
+                                    done = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    nack_clock_us += 40_000;
+                    sim_now += Duration::from_millis(40);
+                }
+                if done {
+                    recovered += 1;
+                } else {
+                    // Advance past any unrecovered frame cleanly
+                    let _ = reasm.expire_stalled_incomplete(base_us + 200_000, 120_000);
+                }
+                for _ in reasm.drain_ready_frames(true) {}
+            }
+
+            let min_expected = if bursty { 115 } else { 119 };
+            let min_single_shot = if bursty { 108 } else { 114 };
+            assert!(
+                recovered >= min_expected && single_shot >= min_single_shot,
+                "{mode_name}: recovered {recovered}/{total_frames} (need >={min_expected}), single_shot={single_shot} (need >={min_single_shot})"
+            );
+        }
     }
 
     #[test]

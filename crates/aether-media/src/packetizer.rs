@@ -45,11 +45,25 @@ pub fn packetize_frame_with_fec(
         bitstream.len().div_ceil(shard_size)
     };
 
-    // Reed-Solomon encoder supports up to 2 parity shards minimum when redundancy > 0.
+    // Reed-Solomon SIMD parity calculation with small-frame Binomial variance protection
+    // under extreme cross-ISP packet loss (25-30%): small frames (`K <= 6`) have high tail
+    // variance at negligible byte cost, so padding them prevents micro-stutters.
     let parity_shards = if fec_redundancy_ratio <= 0.001 {
         0
     } else {
-        ((data_shards as f32 * fec_redundancy_ratio).ceil() as usize).clamp(1, 128)
+        let base = ((data_shards as f32 * fec_redundancy_ratio).ceil() as usize).max(1);
+        let boosted = if fec_redundancy_ratio >= 0.35 {
+            match data_shards {
+                1 => base.max(3),
+                2 => base.max(4),
+                3 => base.max(5),
+                4..=6 => base.saturating_add(1),
+                _ => base,
+            }
+        } else {
+            base
+        };
+        boosted.clamp(1, 256)
     };
     let total_shards = data_shards + parity_shards;
 

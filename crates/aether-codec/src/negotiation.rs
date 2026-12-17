@@ -138,7 +138,7 @@ pub enum WeakNetRecoveryAction {
     /// Spread intra macroblocks/CTUs across `wave_frames` consecutive P-frames to heal minor
     /// packet loss without triggering a 10x IDR bitrate spike on Wi-Fi/WAN links.
     IntraRefresh { wave_frames: u16 },
-    /// Decoder has lost reference state or loss is severe (`> 14%`); emit a full IDR keyframe.
+    /// Decoder has lost reference state or loss is extreme (`> 35%`); emit a full IDR keyframe.
     FullIdr,
 }
 
@@ -152,14 +152,20 @@ pub fn decide_weak_net_recovery(
     if decoder_awaiting_keyframe {
         return WeakNetRecoveryAction::FullIdr;
     }
-    if loss_rate_permille > 140 {
+    if loss_rate_permille > 350 {
         return WeakNetRecoveryAction::FullIdr;
     }
     if peer_supports_intra_refresh
-        && (15..=140).contains(&loss_rate_permille)
+        && (15..=350).contains(&loss_rate_permille)
         && frames_since_last_refresh >= 15
     {
-        let wave_frames = if loss_rate_permille >= 60 { 10 } else { 15 };
+        let wave_frames = if loss_rate_permille >= 150 {
+            8
+        } else if loss_rate_permille >= 60 {
+            10
+        } else {
+            15
+        };
         return WeakNetRecoveryAction::IntraRefresh { wave_frames };
     }
     WeakNetRecoveryAction::None
@@ -999,9 +1005,18 @@ mod tests {
             decide_weak_net_recovery(40, false, true, 8),
             WeakNetRecoveryAction::None
         );
-        // Severe loss (>14%) or decoder missing reference -> FullIdr
+        // Cross-ISP high loss (18%-30%) with Intra-Refresh support -> fast 8-frame wave (avoids 10x IDR storms)
         assert_eq!(
             decide_weak_net_recovery(180, false, true, 60),
+            WeakNetRecoveryAction::IntraRefresh { wave_frames: 8 }
+        );
+        assert_eq!(
+            decide_weak_net_recovery(300, false, true, 20),
+            WeakNetRecoveryAction::IntraRefresh { wave_frames: 8 }
+        );
+        // Catastrophic loss (>35%) or decoder missing reference -> FullIdr
+        assert_eq!(
+            decide_weak_net_recovery(380, false, true, 60),
             WeakNetRecoveryAction::FullIdr
         );
         assert_eq!(

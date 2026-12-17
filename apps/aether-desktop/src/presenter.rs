@@ -218,7 +218,7 @@ pub async fn serve_authenticated_peer(
     let p2p_punch_enabled = (granted_caps & CAP_P2P_UDP_PUNCH) != 0 && !relay_forced;
     let ctrl_tx = Arc::new(tokio::sync::Mutex::new(session.ctrl_tx));
     let frame_sent_times = Arc::new(Mutex::new(VecDeque::<(u32, Instant, u32)>::with_capacity(64)));
-    let retransmit_cache = Arc::new(Mutex::new(ShardRetransmitCache::new(16)));
+    let retransmit_cache = Arc::new(Mutex::new(ShardRetransmitCache::new(32)));
     let last_idr_sent_seq = Arc::new(AtomicU32::new(0));
     let last_idr_sent_us = Arc::new(AtomicU64::new(0));
     let idr_clock_epoch = Instant::now();
@@ -226,6 +226,7 @@ pub async fn serve_authenticated_peer(
     let udp_fastpath: Arc<Mutex<Option<Arc<aether_net::udp_fastpath::UdpFastPath>>>> =
         Arc::new(Mutex::new(None));
     let xdp_severe_loss_trip = Arc::new(AtomicBool::new(false));
+    let live_loss_permille = Arc::new(AtomicU32::new(0));
     let allocated_udp_session: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
     let (input_frame_tx, input_frame_rx) =
         std::sync::mpsc::sync_channel::<(SequencedInputFrame, bool)>(512);
@@ -275,6 +276,7 @@ pub async fn serve_authenticated_peer(
         let ctrl_tx_fp = ctrl_tx.clone();
         let fp_slot = udp_fastpath.clone();
         let xdp_loss_trip_fp = xdp_severe_loss_trip.clone();
+        let live_loss_fp = live_loss_permille.clone();
         let alloc_slot = allocated_udp_session.clone();
         let fp_input_tx = input_frame_tx.clone();
         let fp_fb_tx = fb_dgram_tx.clone();
@@ -311,7 +313,13 @@ pub async fn serve_authenticated_peer(
             let mut unconfirmed_attempt: u32 = 0;
 
             while !stop_fp_task.load(Ordering::Relaxed) && conn_fp.close_reason().is_none() {
-                if aether_net::is_fast_direct_path(aether_net::active_path_stats(&conn_fp).as_ref())
+                let fp_path_stats = aether_net::active_path_stats(&conn_fp);
+                let quic_direct_clean = aether_net::is_fast_direct_path(fp_path_stats.as_ref())
+                    && (fp_path_stats
+                        .as_ref()
+                        .is_some_and(|s| matches!(s.mode_label, "LAN" | "VPN-Direct"))
+                        || live_loss_fp.load(Ordering::Relaxed) < 50);
+                if quic_direct_clean
                 {
                     if let Some(old_fp) = fp_slot.lock().take() {
                         old_fp.mark_closed();
@@ -537,18 +545,22 @@ pub async fn serve_authenticated_peer(
                 let mut severe_loss_cooldown = false;
                 while !stop_fp_task.load(Ordering::Relaxed) && conn_fp.close_reason().is_none() {
                     punch_tick.tick().await;
-                    if aether_net::is_fast_direct_path(
-                        aether_net::active_path_stats(&conn_fp).as_ref(),
-                    ) && !fp.is_direct_active()
+                    let cur_path_stats = aether_net::active_path_stats(&conn_fp);
+                    let quic_direct_clean = aether_net::is_fast_direct_path(cur_path_stats.as_ref())
+                        && (cur_path_stats
+                            .as_ref()
+                            .is_some_and(|s| matches!(s.mode_label, "LAN" | "VPN-Direct"))
+                            || live_loss_fp.load(Ordering::Relaxed) < 50);
+                    if quic_direct_clean && !fp.is_direct_active()
                     {
                         tracing::info!(
-                            "low-RTT QUIC P2P direct path promoted; parking Tier-4 XDP UDP fast-path"
+                            "low-RTT clean QUIC P2P direct path promoted; parking Tier-4 XDP UDP fast-path"
                         );
                         break;
                     }
                     if xdp_loss_trip_fp.swap(false, Ordering::AcqRel) && !fp.is_direct_active() {
                         tracing::warn!(
-                            "L4-XDP circuit breaker tripped (>=35% sustained loss); parking on QUIC for 25s before re-probing fresh UDP port"
+                            "L4-XDP circuit breaker tripped (>=55% sustained loss); parking on QUIC for 25s before re-probing fresh UDP port"
                         );
                         fp.park_relay_for(Duration::from_secs(25));
                         need_rebind = true;
@@ -819,6 +831,7 @@ pub async fn serve_authenticated_peer(
     let conn_ctrl = conn.clone();
     let udp_fp_ctrl = udp_fastpath.clone();
     let xdp_loss_trip_ctrl = xdp_severe_loss_trip.clone();
+    let live_loss_ctrl = live_loss_permille.clone();
     let last_idr_seq_ctrl = last_idr_sent_seq.clone();
     let last_idr_us_ctrl = last_idr_sent_us.clone();
     // Set by the encoder when the send path is genuinely congested/saturated so `ctrl_task`
@@ -868,6 +881,7 @@ pub async fn serve_authenticated_peer(
         let mut fb_dgram_open = true;
         let mut xdp_severe_loss_since: Option<Instant> = None;
         let mut xdp_severe_loss_samples: u32 = 0;
+        let mut last_auto_ir_at = Instant::now() - Duration::from_secs(5);
         let mut last_p2p_punch_at: Option<Instant> = None;
         let privacy_op_sem = Arc::new(tokio::sync::Semaphore::new(1));
         let privacy_pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -956,7 +970,23 @@ pub async fn serve_authenticated_peer(
                     // send->ACK RTT when `L4-XDP` carries the video stream (never mask XDP queue
                     // inflation behind an idle `:3340/tcp` QUIC socket!).
                     let path_stats = aether_net::active_path_stats(&conn_ctrl);
-                    let fast_direct = aether_net::is_fast_direct_path(path_stats.as_ref());
+                    live_loss_ctrl.store(u32::from(loss_rate_permille), Ordering::Relaxed);
+                    let fast_direct = aether_net::is_fast_direct_path(path_stats.as_ref())
+                        && (path_stats
+                            .as_ref()
+                            .is_some_and(|s| matches!(s.mode_label, "LAN" | "VPN-Direct"))
+                            || loss_rate_permille < 50);
+                    // Under sustained 10%-35% cross-ISP packet loss, emit periodic gradual
+                    // Intra-Refresh waves (~1.2s cadence) so reference drift heals smoothly
+                    // without 10x IDR bitrate bursts.
+                    if loss_rate_permille >= 100
+                        && loss_rate_permille <= 350
+                        && (granted_caps & CAP_INTRA_REFRESH) != 0
+                        && last_auto_ir_at.elapsed() >= Duration::from_millis(1200)
+                    {
+                        last_auto_ir_at = Instant::now();
+                        cfg_ctrl.lock().pending_intra_refresh.get_or_insert(10);
+                    }
                     let fp_route = udp_fp_ctrl
                         .lock()
                         .as_ref()
@@ -994,15 +1024,15 @@ pub async fn serve_authenticated_peer(
                         measured_rtt_us
                     };
                     let active_tier = NetworkTier::classify(is_direct, mode_label, xdp_active);
-                    // XDP Severe-Loss Circuit Breaker: if raw 3478/udp XDP suffers sustained
-                    // >=35% packet loss for >=2.0s (>=3 feedback samples — exceeding max 35% FEC
-                    // so multi-shard frames cannot complete while tiny keepalives keep `is_ready`
-                    // true), immediately park XDP onto healthy QUIC and force a recovery IDR.
-                    if active_tier == NetworkTier::Tier4XdpRelay && loss_rate_permille >= 350 {
+                    // XDP Dead-Link Circuit Breaker: only trip off zero-HoL UDP fast-path when
+                    // sustained loss exceeds >=55% for >=4.0s (well above our 25-35% cross-ISP
+                    // RS-FEC + multi-round NACK operating envelope) so 25-35% loss NEVER falls
+                    // back onto loss-collapsing TCP/QUIC!
+                    if active_tier == NetworkTier::Tier4XdpRelay && loss_rate_permille >= 550 {
                         let since = *xdp_severe_loss_since.get_or_insert_with(Instant::now);
                         xdp_severe_loss_samples = xdp_severe_loss_samples.saturating_add(1);
-                        if xdp_severe_loss_samples >= 3
-                            && since.elapsed() >= Duration::from_secs(2)
+                        if xdp_severe_loss_samples >= 5
+                            && since.elapsed() >= Duration::from_secs(4)
                         {
                             xdp_severe_loss_since = None;
                             xdp_severe_loss_samples = 0;
@@ -1012,7 +1042,7 @@ pub async fn serve_authenticated_peer(
                             xdp_loss_trip_ctrl.store(true, Ordering::Release);
                             cfg_ctrl.lock().force_keyframe = true;
                         }
-                    } else if !xdp_active || loss_rate_permille < 250 {
+                    } else if !xdp_active || loss_rate_permille < 350 {
                         xdp_severe_loss_since = None;
                         xdp_severe_loss_samples = 0;
                     }
@@ -1688,6 +1718,7 @@ pub async fn serve_authenticated_peer(
     let dgram_fb_tx = fb_dgram_tx;
     let nack_cache_rx = retransmit_cache.clone();
     let udp_fp_nack = udp_fastpath.clone();
+    let live_loss_nack = live_loss_permille.clone();
     let input_dgram_task = tokio::spawn(async move {
         loop {
             match ViewerSession::next_datagram(&conn_urgent).await {
@@ -1702,9 +1733,12 @@ pub async fn serve_authenticated_peer(
                 Ok(IncomingDatagram::VideoNack(nack)) => {
                     let shards = nack_cache_rx.lock().take_retransmits(&nack);
                     if !shards.is_empty() {
-                        let fast_direct_now = aether_net::is_fast_direct_path(
-                            aether_net::active_path_stats(&conn_urgent).as_ref(),
-                        );
+                        let nack_path = aether_net::active_path_stats(&conn_urgent);
+                        let fast_direct_now = aether_net::is_fast_direct_path(nack_path.as_ref())
+                            && (nack_path
+                                .as_ref()
+                                .is_some_and(|s| matches!(s.mode_label, "LAN" | "VPN-Direct"))
+                                || live_loss_nack.load(Ordering::Relaxed) < 50);
                         let fp_opt = if !fast_direct_now {
                             udp_fp_nack
                                 .lock()
@@ -3629,14 +3663,26 @@ pub async fn serve_authenticated_peer(
                     NetworkTier::Tier4XdpRelay | NetworkTier::Tier5PublicRelay
                 );
                 let eff_fec_ratio = if job.encoded.is_keyframe {
-                    job.fec_ratio
-                        .max(if job.low_rtt_direct { 0.25 } else { 0.30 })
+                    // Keyframe super-protection: 1.25x FEC boost (up to 110% parity at 30% loss)
+                    // guarantees first-shot IDR completion and prevents catastrophic PLI storms.
+                    (job.fec_ratio * 1.25).clamp(
+                        if job.low_rtt_direct { 0.25 } else { 0.30 },
+                        1.10,
+                    )
                 } else if job.fast_direct_path && job.path_rtt < Duration::from_millis(5) {
                     job.fec_ratio.min(0.05)
                 } else {
                     job.fec_ratio
                 };
-                let max_dgram = conn_pacer.max_datagram_size().unwrap_or(1200);
+                let high_loss_mode = eff_fec_ratio >= 0.35 && !job.low_rtt_direct;
+                let raw_mtu = conn_pacer.max_datagram_size().unwrap_or(1200);
+                // Under heavy cross-ISP packet loss, cap datagram MTU at 1050 B to avoid PPPoE /
+                // GRE / IPv6 path-MTU fragmentation drops while keeping RS shard counts tight.
+                let max_dgram = if high_loss_mode {
+                    raw_mtu.min(1050)
+                } else {
+                    raw_mtu
+                };
                 if let Some(dump) = host_dump.as_mut() {
                     dump.write_packet(&job.encoded.payload);
                 }
@@ -3691,15 +3737,29 @@ pub async fn serve_authenticated_peer(
                         true
                     };
 
-                    let wan_chunk = ((u64::from(job.target_bitrate_kbps) * 125 / 1_000) / 1_150)
-                        .clamp(2, 12) as usize;
+                    let wan_chunk = if high_loss_mode {
+                        // Micro-burst pacing (2-4 packets/burst) spreads shards smoothly across
+                        // the frame interval so Gilbert-Elliott burst drops & ISP token-bucket
+                        // policers cannot wipe out large consecutive runs of a single frame.
+                        ((u64::from(job.target_bitrate_kbps) * 125 / 1_000) / 1_050)
+                            .clamp(2, 4) as usize
+                    } else {
+                        ((u64::from(job.target_bitrate_kbps) * 125 / 1_000) / 1_150)
+                            .clamp(2, 12) as usize
+                    };
                     let pace_params =
-                        if job.encoded.is_keyframe && !job.low_rtt_direct && datagrams.len() > 16 {
-                            if active_udp_fp.is_some() {
+                        if job.encoded.is_keyframe && !job.low_rtt_direct && datagrams.len() > 8 {
+                            if high_loss_mode {
+                                Some((wan_chunk, Duration::from_millis(75)))
+                            } else if active_udp_fp.is_some() {
                                 Some((wan_chunk.min(12), Duration::from_millis(55)))
                             } else {
                                 Some((wan_chunk.min(8), Duration::from_millis(85)))
                             }
+                        } else if high_loss_mode && datagrams.len() > 6 {
+                            let max_p_pace = (job.min_interval * 7 / 10)
+                                .clamp(Duration::from_millis(5), Duration::from_millis(18));
+                            Some((wan_chunk, max_p_pace))
                         } else if active_udp_fp.is_some()
                             && !job.low_rtt_direct
                             && datagrams.len() > 18
@@ -3835,6 +3895,7 @@ pub async fn serve_authenticated_peer(
     let ctrl_tx_fallback = ctrl_tx.clone();
     let conn_enc = conn.clone();
     let udp_fp_enc = udp_fastpath.clone();
+    let live_loss_enc = live_loss_permille.clone();
     let rt_enc = tokio::runtime::Handle::current();
     let notice_enc = on_notice.clone();
     let hw_yuv444_enc = hw_yuv444_state.clone();
@@ -4170,9 +4231,19 @@ pub async fn serve_authenticated_peer(
                 } else if effective_queue_us > DRAIN_ENTER_US {
                     draining = true;
                 }
+                let loss_pm_enc = live_loss_enc.load(Ordering::Relaxed);
                 let tier_cap = state_snap.active_tier.max_inflight_frames();
-                let bdp_window = ((f32::from(effective_fps.max(24)) * rtt_secs).ceil() as u32 + 2)
-                    .clamp(4, tier_cap);
+                // Under 10%-30% cross-ISP packet loss without queuing bloat, widen ACK credit
+                // headroom by +3 frames so a dropped feedback datagram never stalls 60 FPS capture.
+                let effective_tier_cap = if loss_pm_enc >= 100 && !draining {
+                    tier_cap.saturating_add(3)
+                } else {
+                    tier_cap
+                };
+                let bdp_margin = if loss_pm_enc >= 100 { 3 } else { 2 };
+                let bdp_window = ((f32::from(effective_fps.max(24)) * rtt_secs).ceil() as u32
+                    + bdp_margin)
+                    .clamp(4, effective_tier_cap);
                 let max_in_flight = if draining {
                     // Gradual drain curve: trim credit smoothly instead of slamming 5 -> 1 on a
                     // normal 25-40 ms VBR scroll/drag P-frame (eliminates sawtooth drag stutters).
@@ -4271,10 +4342,14 @@ pub async fn serve_authenticated_peer(
                 }
 
                 let path_stats = aether_net::active_path_stats(&conn_enc);
-                let fast_direct_path = aether_net::is_fast_direct_path(path_stats.as_ref());
                 let is_lan_path = path_stats
                     .as_ref()
                     .is_some_and(|s| s.is_direct && s.mode_label == "LAN");
+                let is_vpn_direct = path_stats
+                    .as_ref()
+                    .is_some_and(|s| s.is_direct && s.mode_label == "VPN-Direct");
+                let fast_direct_path = aether_net::is_fast_direct_path(path_stats.as_ref())
+                    && (is_lan_path || is_vpn_direct || loss_pm_enc < 50);
                 let path_rtt = path_stats.as_ref().map(|s| s.rtt).unwrap_or_default();
                 let udp_fp_route = udp_fp_enc
                     .lock()
@@ -5077,26 +5152,43 @@ pub async fn serve_authenticated_peer(
         let _ = done_tx.send(result);
     });
 
-    // 3c. WASAPI Desktop Loopback Audio -> Opus Datagram sender (zero blocking, DTX silence suppression)
+    // 3c. Desktop Loopback Audio -> Opus Datagram sender with adaptive time-staggered 2x/3x
+    //     redundancy (0ms / +20ms / +40ms) under 8-30% cross-ISP loss across Win/macOS/Linux.
     let audio_handle = if (granted_caps & CAP_AUDIO_STREAM) != 0 {
         let conn_audio = conn.clone();
         let udp_fp_audio = udp_fastpath.clone();
+        let live_loss_audio = live_loss_permille.clone();
+        let red_ring = std::sync::Mutex::new(aether_audio::AudioRedundancyRing::new());
         Some(aether_audio::spawn_host_audio_sender_with_mute(
             stop_flag.clone(),
             audio_stream_muted.clone(),
             move |dgram| {
-            if conn_audio.close_reason().is_some() {
-                return false;
-            }
-            let sent_fp = udp_fp_audio
-                .lock()
-                .as_ref()
-                .is_some_and(|fp| fp.is_ready() && fp.try_send_datagram(&dgram));
-            if !sent_fp {
-                let _ = conn_audio.send_datagram(dgram);
-            }
-            true
-        }))
+                if conn_audio.close_reason().is_some() {
+                    return false;
+                }
+                let loss_pm = live_loss_audio
+                    .load(Ordering::Relaxed)
+                    .min(u32::from(u16::MAX)) as u16;
+                let packets = red_ring
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_and_collect(dgram, loss_pm);
+                let fp_opt = udp_fp_audio
+                    .lock()
+                    .as_ref()
+                    .filter(|fp| fp.is_ready())
+                    .cloned();
+                for pkt in packets {
+                    let sent_fp = fp_opt
+                        .as_ref()
+                        .is_some_and(|fp| fp.try_send_datagram(&pkt));
+                    if !sent_fp {
+                        let _ = conn_audio.send_datagram(pkt);
+                    }
+                }
+                true
+            },
+        ))
     } else {
         None
     };

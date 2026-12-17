@@ -624,16 +624,36 @@ impl AbrController {
             (self.smoothed_qdelay_us.saturating_mul(3).saturating_add(queuing_delay_us)) / 4
         };
         let eff_qdelay_us = queuing_delay_us.max(self.smoothed_qdelay_us);
-        let severe_congestion = backlog
-            || eff_qdelay_us > 25_000
-            || loss_rate_permille >= 20
-            || rtt_inflation_us > 25_000;
+        // Separate true bandwidth/bufferbloat congestion (queue delay, RTT inflation, sender backlog)
+        // from non-congestive cross-ISP random packet loss (25-30% loss with low queuing delay) so
+        // dirty ISP peering does NOT crush bitrate to 1.5 Mbps or FPS to 15 FPS!
+        let queue_severe = backlog || eff_qdelay_us > 25_000 || rtt_inflation_us > 25_000;
+        let queue_moderate = eff_qdelay_us > 10_000 || rtt_inflation_us > 10_000;
+        let severe_congestion = queue_severe || (loss_rate_permille >= 20 && queue_moderate);
         let moderate_congestion =
-            eff_qdelay_us > 10_000 || loss_rate_permille > 10 || rtt_inflation_us > 10_000;
+            queue_moderate || (loss_rate_permille > 10 && eff_qdelay_us > 8_000);
+        let random_link_loss = loss_rate_permille >= 30 && !queue_severe && !queue_moderate;
         let clean_link = !backlog
             && eff_qdelay_us < 8_000
             && loss_rate_permille <= 2
             && rtt_inflation_us < 5_000;
+        let clean_queue_lossy_link =
+            random_link_loss && eff_qdelay_us < 10_000 && rtt_inflation_us < 10_000;
+
+        // Compute dynamic RS-FEC ratio up front so ABR can budget `video * (1 + fec)` cleanly
+        // inside path capacity under 25-30% cross-ISP packet loss without self-inflicted queues.
+        // Uses Binomial / Gilbert-Elliott safety margin: at 25% loss -> ~64% FEC; at 30% -> ~78%.
+        let fec_floor: f32 = if is_direct || severe_congestion { 0.15 } else { 0.08 };
+        let fec_redundancy_ratio = if loss_rate_permille <= 5 {
+            fec_floor
+        } else if loss_rate_permille <= 50 {
+            (loss_ratio * 1.85 + 0.08).clamp(fec_floor.max(0.10), 0.20)
+        } else if loss_rate_permille <= 150 {
+            ((loss_ratio / (1.0 - loss_ratio)) * 1.45 + 0.08).clamp(0.18, 0.38)
+        } else {
+            let eff_p = loss_ratio.min(0.45);
+            ((eff_p / (1.0 - eff_p)) * 1.55 + 0.12).clamp(0.38, 0.95)
+        };
         // Desktop idle-freeze guard: freeze upward probing above the 40 Mbps optimal baseline when
         // the screen is static, while allowing active 2K/4K VBR motion to climb to 80-100 Mbps on LAN/P2P.
         let recovery_floor = if is_fast_udp_tier {
@@ -741,6 +761,26 @@ impl AbrController {
                     self.congested_qp_released = true;
                 }
             }
+        } else if random_link_loss && self.auto_bitrate {
+            // Non-congestive cross-ISP random loss (e.g. 20-30% drop with <10ms queuing delay):
+            // reserve wire headroom for heavy RS-FEC (`video * (1 + fec) <= wire_cap`) while
+            // preserving crisp 8-13 Mbps video and allowing smooth recovery after brief dips.
+            let wire_cap = effective_max_bitrate.min(if is_direct { 24_000 } else { 20_000 });
+            let fec_budget_kbps = ((wire_cap as f32) / (1.0 + fec_redundancy_ratio)) as u32;
+            let loss_target_cap = fec_budget_kbps.clamp(self.min_bitrate_kbps, effective_max_bitrate);
+            if self.current_bitrate_kbps > loss_target_cap && can_backoff {
+                self.current_bitrate_kbps =
+                    ((self.current_bitrate_kbps as f32 * 0.85) as u32).max(loss_target_cap);
+                self.last_backoff_at = Some(now);
+            } else if clean_queue_lossy_link
+                && can_ramp
+                && !idle_frozen
+                && self.current_bitrate_kbps < loss_target_cap
+            {
+                self.current_bitrate_kbps =
+                    ((self.current_bitrate_kbps as f32 * 1.15) as u32 + 300).min(loss_target_cap);
+                self.last_ramp_at = Some(now);
+            }
         } else if clean_link && can_ramp && !idle_frozen {
             // Ramp faster while far below the path ceiling so a fresh session reaches full quality
             // in ~3-4s instead of ~15s, then slow down near the ceiling (and above 15 Mbps on
@@ -772,17 +812,6 @@ impl AbrController {
         if self.current_bitrate_kbps > effective_max_bitrate {
             self.current_bitrate_kbps = effective_max_bitrate;
         }
-
-        // 2. Dynamic FEC redundancy scaling. Direct links get a 15% floor (Wi-Fi bursts and
-        //    1Gbps->Wi-Fi rate steps routinely lose 2-3 adjacent shards), relay 8%.
-        let fec_floor: f32 = if is_direct || severe_congestion { 0.15 } else { 0.08 };
-        let fec_redundancy_ratio = if loss_rate_permille <= 5 {
-            fec_floor
-        } else if loss_rate_permille <= 120 {
-            (loss_ratio * 1.65).clamp(fec_floor.max(0.10), 0.30)
-        } else {
-            0.35
-        };
 
         // 3. Auto or manual frame rate control (Auto always caps at 60 FPS across all tiers)
         let max_fps = if self.auto_fps {
@@ -818,12 +847,10 @@ impl AbrController {
             let path_fps_cap = path_fps_cap.max(self.min_fps);
 
             // RustDesk #16082 multi-confirmation QoS rule: never drop FPS on a single 4K IDR or OS
-            // scheduling spike (`congested_streak == 1`); require confirmed multi-sample congestion
-            // (`backlog || congested_streak >= 3`) on EWMA-smoothed queue delay.
+            // scheduling spike (`congested_streak == 1`) or on non-congestive cross-ISP random loss
+            // with low queuing delay; require confirmed multi-sample queue/RTT congestion.
             let fps_congested = (backlog || self.congested_streak >= 3)
-                && (rtt_inflation_us > 25_000
-                    || loss_rate_permille > 30
-                    || eff_qdelay_us > 25_000);
+                && (rtt_inflation_us > 25_000 || eff_qdelay_us > 25_000);
             if fps_congested {
                 let can_down = self
                     .last_fps_down_at
@@ -832,7 +859,7 @@ impl AbrController {
                     self.current_fps = prev_fps_tier(self.current_fps, self.min_fps);
                     self.last_fps_down_at = Some(now);
                 }
-            } else if clean_link && self.current_fps < path_fps_cap {
+            } else if (clean_link || clean_queue_lossy_link) && self.current_fps < path_fps_cap {
                 let can_up = self
                     .last_fps_up_at
                     .map_or(true, |t| since(t) >= FPS_RAMP_COOLDOWN)
@@ -1700,6 +1727,52 @@ mod tests {
             d.target_bitrate_kbps > 30_000,
             "active 720p/1080p motion on clean P2P stayed stuck at {} kbps",
             d.target_bitrate_kbps
+        );
+    }
+
+    #[test]
+    fn test_30pct_cross_isp_random_loss_keeps_high_fec_smooth_fps_and_crisp_bitrate() {
+        let mut abr = AbrController::new(15_000, 60);
+        abr.set_auto_negotiation(true, true, 15, 60, 2_000, 45_000);
+        abr.set_network_tier(NetworkTier::Tier4XdpRelay);
+        let mut t = Instant::now();
+
+        // Establish 45ms cross-ISP baseline RTT cleanly first.
+        let _ = abr.on_path_sample_at(t, 0, 2_000, 45_000, false);
+
+        // Simulate sustained 25% -> 30% cross-ISP random packet loss with low queuing delay (<6ms).
+        let mut d25 = abr.on_path_sample_at(t, 250, 4_000, 48_000, false);
+        for _ in 0..8 {
+            t += Duration::from_millis(500);
+            d25 = abr.on_path_sample_at(t, 250, 4_000, 48_000, false);
+        }
+        assert!(
+            d25.fec_redundancy_ratio >= 0.60,
+            "25% loss needs >=60% RS-FEC, got {:.2}",
+            d25.fec_redundancy_ratio
+        );
+        assert_eq!(d25.max_fps, 60, "non-congestive 25% loss must keep smooth 60 FPS");
+        assert!(
+            d25.target_bitrate_kbps >= 8_000 && d25.target_bitrate_kbps <= 15_000,
+            "25% loss should hold FEC-budgeted crisp bitrate, got {} kbps",
+            d25.target_bitrate_kbps
+        );
+
+        let mut d30 = d25;
+        for _ in 0..10 {
+            t += Duration::from_millis(500);
+            d30 = abr.on_path_sample_at(t, 300, 5_000, 49_000, false);
+        }
+        assert!(
+            d30.fec_redundancy_ratio >= 0.75,
+            "30% loss needs >=75% RS-FEC to clear binomial variance, got {:.2}",
+            d30.fec_redundancy_ratio
+        );
+        assert_eq!(d30.max_fps, 60, "non-congestive 30% loss must keep smooth 60 FPS");
+        assert!(
+            d30.target_bitrate_kbps >= 7_000 && d30.target_bitrate_kbps <= 13_000,
+            "30% loss should hold FEC-budgeted crisp bitrate instead of 1.5M collapse, got {} kbps",
+            d30.target_bitrate_kbps
         );
     }
 }

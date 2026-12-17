@@ -4429,14 +4429,26 @@ async fn run_viewer_streams(
         qdelay_shared: &AtomicU32,
         request_keyframe: bool,
     ) {
+        let loss_pm = loss_shared.load(Ordering::Relaxed).min(u32::from(u16::MAX)) as u16;
         let dgram = ReceiverFeedbackDatagram {
             highest_frame_seq,
-            loss_rate_permille: loss_shared.load(Ordering::Relaxed).min(u32::from(u16::MAX)) as u16,
+            loss_rate_permille: loss_pm,
             queuing_delay_us: qdelay_shared.load(Ordering::Relaxed),
             request_keyframe,
         }
         .to_bytes();
-        aether_net::send_datagram_prefer_fastpath(udp_fp, conn, dgram);
+        // Redundant 12-byte credit ACK / PLI under 10-30% cross-ISP loss prevents Host ACK-window
+        // starvation (0.3^2 = 9% / 0.3^3 = 2.7% drop at negligible <1 kbps overhead).
+        let copies = if request_keyframe && loss_pm >= 200 {
+            3
+        } else if request_keyframe || loss_pm >= 100 {
+            2
+        } else {
+            1
+        };
+        for _ in 0..copies {
+            aether_net::send_datagram_prefer_fastpath(udp_fp, conn, dgram.clone());
+        }
     }
 
     // 1. Gap-aware H.264 / HEVC / YUV444 decoder thread
@@ -4881,6 +4893,7 @@ async fn run_viewer_streams(
     let qdelay_dgram = queue_delay_shared.clone();
     let proxy_dgram_close = proxy.clone();
     let audio_dgram = audio_handle.clone();
+    let audio_reasm = audio_handle.clone();
     let (shard_tx, shard_rx) = std::sync::mpsc::sync_channel::<(Bytes, u32)>(1024);
     let reasm_stop = Arc::new(AtomicBool::new(false));
     let reasm_stop_worker = reasm_stop.clone();
@@ -4902,7 +4915,7 @@ async fn run_viewer_streams(
             let mut shards_seen_since_decay = false;
             let mut was_paused_reasm = false;
 
-            let compute_nack_grace = || -> (bool, Duration) {
+            let compute_nack_grace = || -> (bool, u32, u16, Duration) {
                 let path_stats = aether_net::active_path_stats(&conn_nack);
                 let is_lan_nack = path_stats
                     .as_ref()
@@ -4914,13 +4927,21 @@ async fn run_viewer_streams(
                 let live_rtt_ms = (rtt_reasm.load(Ordering::Relaxed) / 1_000)
                     .max(path_rtt_ms)
                     .clamp(2, 200);
+                let cur_loss_pm = loss_dgram
+                    .load(Ordering::Relaxed)
+                    .min(u32::from(u16::MAX)) as u16;
                 let grace = if is_lan_nack {
                     Duration::from_millis(10)
+                } else if cur_loss_pm >= 120 {
+                    // Allow up to 2 RTTs + jitter margin under 15-30% cross-ISP loss so Round-2
+                    // NACK completes cleanly instead of prematurely dropping frames & firing PLI.
+                    Duration::from_millis(u64::from(live_rtt_ms) * 2 + 25)
+                        .clamp(Duration::from_millis(30), Duration::from_millis(150))
                 } else {
                     Duration::from_millis(u64::from(live_rtt_ms) * 5 / 4 + 10)
                         .clamp(Duration::from_millis(18), Duration::from_millis(65))
                 };
-                (is_lan_nack, grace)
+                (is_lan_nack, live_rtt_ms, cur_loss_pm, grace)
             };
 
             let mut push_reassembled = |assembled: aether_media::ReassembledFrame| {
@@ -4981,7 +5002,7 @@ async fn run_viewer_streams(
                                 gap_flush_deadline = None;
                             }
                         } else if gap_flush_deadline.is_none() {
-                            let (_, nack_grace) = compute_nack_grace();
+                            let (_, _, _, nack_grace) = compute_nack_grace();
                             gap_flush_deadline = Some(Instant::now() + nack_grace);
                         }
                     }
@@ -4990,23 +5011,30 @@ async fn run_viewer_streams(
                 }
                 if gap_flush_deadline.is_some() {
                     let now_us = epoch_reasm.elapsed().as_micros() as u32;
-                    let (is_lan_nack, nack_grace) = compute_nack_grace();
+                    let (is_lan_nack, live_rtt_ms, cur_loss_pm, nack_grace) = compute_nack_grace();
                     let nack_delay_us = if is_lan_nack { 2_500 } else { 6_000 };
-                    let nacks = reassembler.poll_nack_requests(now_us, nack_delay_us);
+                    let nacks = reassembler.poll_nack_requests_adaptive(
+                        now_us,
+                        nack_delay_us,
+                        live_rtt_ms.saturating_mul(1_000),
+                        cur_loss_pm,
+                    );
                     if !nacks.is_empty() {
                         // Never push an existing older frame's deadline further into the future!
                         if gap_flush_deadline.is_none() {
                             gap_flush_deadline = Some(Instant::now() + nack_grace);
                         }
+                        let nack_copies = if cur_loss_pm >= 100 { 2 } else { 1 };
                         for nack in nacks {
                             let encoded_nack = nack.encode();
-                            let sent_fp = !is_lan_nack
-                                && udp_fp_nack
-                                    .read()
-                                    .as_ref()
-                                    .is_some_and(|fp| fp.is_ready() && fp.try_send_datagram(&encoded_nack));
-                            if !sent_fp {
-                                let _ = conn_nack.send_datagram(encoded_nack);
+                            for _ in 0..nack_copies {
+                                let sent_fp = !is_lan_nack
+                                    && udp_fp_nack.read().as_ref().is_some_and(|fp| {
+                                        fp.is_ready() && fp.try_send_datagram(&encoded_nack)
+                                    });
+                                if !sent_fp {
+                                    let _ = conn_nack.send_datagram(encoded_nack.clone());
+                                }
                             }
                         }
                     }
@@ -5015,7 +5043,7 @@ async fn run_viewer_streams(
                     if Instant::now() >= dl {
                         gap_flush_deadline = None;
                         let now_us = epoch_reasm.elapsed().as_micros() as u32;
-                        let (_, nack_grace) = compute_nack_grace();
+                        let (_, _, cur_loss_pm, nack_grace) = compute_nack_grace();
                         for ready in reassembler.drain_ready_frames(true) {
                             push_reassembled(ready);
                         }
@@ -5023,7 +5051,8 @@ async fn run_viewer_streams(
                         // sending behind `queue_budget`/`max_in_flight`, `drain_ready_frames(true)`
                         // returns empty — evict the stalled slot, release Host ACK credit, and
                         // immediately fire a PLI so 0-FPS scroll deadlocks are impossible!
-                        let max_age_us = (nack_grace.as_micros() as u32).saturating_add(12_000);
+                        let extra_age_us = if cur_loss_pm >= 120 { 40_000 } else { 12_000 };
+                        let max_age_us = (nack_grace.as_micros() as u32).saturating_add(extra_age_us);
                         if let Some(evicted_seq) =
                             reassembler.expire_stalled_incomplete(now_us, max_age_us)
                         {
@@ -5043,14 +5072,15 @@ async fn run_viewer_streams(
                             notify_reasm.notify_one();
                         }
                         if reassembler.has_incomplete_slots() {
-                            let (_, next_grace) = compute_nack_grace();
+                            let (_, _, _, next_grace) = compute_nack_grace();
                             gap_flush_deadline = Some(Instant::now() + next_grace);
                         }
                     }
                 } else if reassembler.has_incomplete_slots() {
                     let now_us = epoch_reasm.elapsed().as_micros() as u32;
-                    let (_, nack_grace) = compute_nack_grace();
-                    let max_age_us = (nack_grace.as_micros() as u32).saturating_add(12_000);
+                    let (_, _, cur_loss_pm, nack_grace) = compute_nack_grace();
+                    let extra_age_us = if cur_loss_pm >= 120 { 40_000 } else { 12_000 };
+                    let max_age_us = (nack_grace.as_micros() as u32).saturating_add(extra_age_us);
                     if let Some(evicted_seq) =
                         reassembler.expire_stalled_incomplete(now_us, max_age_us)
                     {
@@ -5074,6 +5104,9 @@ async fn run_viewer_streams(
                     last_decay = Instant::now();
                     let stats = reassembler.snapshot_and_decay_stats();
                     loss_dgram.store(u32::from(stats.loss_rate_permille), Ordering::Relaxed);
+                    if let Some(ref audio) = audio_reasm {
+                        audio.set_loss_permille(stats.loss_rate_permille);
+                    }
                     if shards_seen_since_decay {
                         shards_seen_since_decay = false;
                         qdelay_dgram.store(stats.estimated_queuing_delay_us, Ordering::Relaxed);
@@ -5215,6 +5248,8 @@ async fn run_viewer_streams(
         let mut relay_explained = false;
         let mut last_rx_mbps = 0.0f64;
         let mut xdp_dead_loss_secs: u32 = 0;
+        let mut last_rx_bytes_watch: u64 = 0;
+        let mut last_video_rx_watch = Instant::now();
 
         let emit_hud = |fps: u32, rx_mbps_cached: &mut f64| {
             let loss_pct = (loss_fb.load(Ordering::Relaxed) as f32) / 10.0;
@@ -5547,11 +5582,27 @@ async fn run_viewer_streams(
                 }
                 _ = ping_hud_interval.tick() => {
                     half_ticks = half_ticks.wrapping_add(1);
-                    if session_started.elapsed() >= Duration::from_secs(10)
-                        && last_ctrl_rx_fb.lock().elapsed() >= Duration::from_secs(10)
+                    let cur_rx_bytes = rx_bytes_fb.load(Ordering::Relaxed);
+                    if cur_rx_bytes != last_rx_bytes_watch {
+                        last_rx_bytes_watch = cur_rx_bytes;
+                        last_video_rx_watch = Instant::now();
+                    }
+                    // Under 15-30% cross-ISP packet loss, QUIC control stream retransmissions can
+                    // briefly stretch past 10s while raw UDP video is flowing smoothly; extend
+                    // control watchdog grace to 20s whenever video bytes are actively arriving.
+                    let video_flowing = last_video_rx_watch.elapsed() < Duration::from_secs(3);
+                    let ctrl_watchdog_limit =
+                        if video_flowing && loss_fb.load(Ordering::Relaxed) >= 150 {
+                            Duration::from_secs(20)
+                        } else {
+                            Duration::from_secs(10)
+                        };
+                    if session_started.elapsed() >= ctrl_watchdog_limit
+                        && last_ctrl_rx_fb.lock().elapsed() >= ctrl_watchdog_limit
                     {
                         tracing::warn!(
-                            "viewer control channel silent for >=10s (no Pong/HostTelemetry); closing connection for auto-recovery"
+                            "viewer control channel silent for >={}s (no Pong/HostTelemetry); closing connection for auto-recovery",
+                            ctrl_watchdog_limit.as_secs()
                         );
                         watchdog_recovery_fb.store(true, Ordering::Release);
                         conn_hud.close(2u32.into(), b"control_watchdog_timeout");
@@ -5650,19 +5701,17 @@ async fn run_viewer_streams(
                         // passing so 4s silence timer never trips), park local UDP relay for 25s
                         // so mouse/input/feedback fail over to healthy QUIC in 0 ms and request IDR!
                         let cur_loss_pm = loss_fb.load(Ordering::Relaxed);
-                        let on_xdp_relay = !aether_net::is_fast_direct_path(
-                            aether_net::active_path_stats(&conn_hud).as_ref(),
-                        ) && udp_fp_hud
+                        let on_xdp_relay = udp_fp_hud
                             .read()
                             .as_ref()
                             .is_some_and(|fp| fp.is_relay_ready() && !fp.is_direct_active());
-                        if on_xdp_relay && last_fps == 0 && cur_loss_pm >= 350 {
+                        if on_xdp_relay && last_fps == 0 && cur_loss_pm >= 500 {
                             xdp_dead_loss_secs = xdp_dead_loss_secs.saturating_add(1);
-                            if xdp_dead_loss_secs >= 2 {
+                            if xdp_dead_loss_secs >= 4 {
                                 xdp_dead_loss_secs = 0;
                                 if let Some(fp) = udp_fp_hud.read().as_ref() {
                                     tracing::warn!(
-                                        "Viewer L4-XDP circuit breaker tripped (0 FPS, {:.1}% loss for >=2s); failing input/feedback over to QUIC for 25s",
+                                        "Viewer L4-XDP circuit breaker tripped (0 FPS, {:.1}% loss for >=4s); failing input/feedback over to QUIC for 25s",
                                         f64::from(cur_loss_pm) / 10.0
                                     );
                                     fp.park_relay_for(Duration::from_secs(25));
@@ -5680,11 +5729,13 @@ async fn run_viewer_streams(
         }
     });
 
-    // 4. Dual-path input sender (routes real-time mouse/key datagrams via 3478/udp XDP when ready)
-    let mut input_sender = DualPathInputSender::with_udp_fastpath(
+    // 4. Dual-path input sender (routes real-time mouse/key datagrams via 3478/udp XDP when ready,
+    //    auto-upgrading discrete clicks/keys to 3x time-staggered datagrams under >=12% loss)
+    let mut input_sender = DualPathInputSender::with_udp_fastpath_and_loss(
         session.conn.clone(),
         session.input_tx,
         viewer_udp_fp.clone(),
+        loss_permille_shared.clone(),
     );
     let conn_input_health = session.conn.clone();
     // Absolute mouse moves bypass this task entirely: the UI thread sends them straight to QUIC
