@@ -5193,7 +5193,7 @@ async fn run_viewer_streams(
     //     (`VideoFrameReliable`) AND low-priority Hybrid Build-to-Lossless progressive tile
     //     batches (`LosslessTileBatch`) without aborting each other.
     let decode_q_rel = decode_queue.clone();
-    let proxy_btl = setup.proxy.clone();
+    let proxy_btl = proxy.clone();
     let reliable_video_task = tokio::spawn(async move {
         let active_rel_video: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
             Arc::new(Mutex::new(None));
