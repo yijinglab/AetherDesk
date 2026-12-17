@@ -297,7 +297,8 @@ jobs:
           exit 0
           EOF
           chmod 755 "$DEB_ROOT/DEBIAN/postinst"
-          dpkg-deb --build --root-owner-group "$DEB_ROOT" "dist-linux/aetherdesk_${DEB_VER}_amd64.deb"
+          # Keep `~` inside DEBIAN/control Version for dpkg ordering, while using URL/manifest-safe `${VER}` (`-`) in the `.deb` filename.
+          dpkg-deb --build --root-owner-group "$DEB_ROOT" "dist-linux/aetherdesk_${VER}_amd64.deb"
 
           # Native Arch Linux pacman package (.pkg.tar.zst)
           ARCH_ROOT="dist-linux/arch_stage"
