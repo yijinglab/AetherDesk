@@ -355,7 +355,7 @@ fn try_decode_v1_compact(token: &str) -> Option<CompactTicket> {
     }
 
     let mut pos = 0usize;
-    let take = |buf: &[u8], pos: &mut usize, n: usize| -> Option<&[u8]> {
+    fn take<'a>(buf: &'a [u8], pos: &mut usize, n: usize) -> Option<&'a [u8]> {
         let end = pos.checked_add(n)?;
         if end > buf.len() {
             return None;
@@ -363,7 +363,7 @@ fn try_decode_v1_compact(token: &str) -> Option<CompactTicket> {
         let slice = &buf[*pos..end];
         *pos = end;
         Some(slice)
-    };
+    }
 
     let ver = take(&plain, &mut pos, 1)?[0];
     if ver != 1 {

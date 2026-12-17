@@ -1652,7 +1652,12 @@ pub fn summarize_target_label(raw: &str) -> String {
 }
 
 /// Strips hyphens/spaces and validates Luhn-9 checksum.
+/// Rejects IP addresses (`192.168.1.51`), ports, URLs, and federated `@` targets so 9-digit LAN
+/// IPv4 addresses can never collide with 9-digit short codes.
 pub fn normalize_short_code(raw: &str) -> Result<String, ProtoError> {
+    if raw.contains('.') || raw.contains(':') || raw.contains('/') || raw.contains('@') {
+        return Err(ProtoError::InvalidShortCode);
+    }
     let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
     if validate_luhn_9digit(&digits) {
         Ok(digits)

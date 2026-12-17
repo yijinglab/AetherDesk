@@ -75,7 +75,7 @@ jobs:
             -p aether-capture \
             -p aether-vdd \
             -p aether-terminal 2>&1 | tee test_headless.log; then
-            ERR_MSG=$(grep -A 14 -E 'failures:|test result: FAILED|panicked at|error\[|error:' test_headless.log | tail -n 140 | sed ':a;N;$!ba;s/\r//g;s/%/%25/g;s/\n/%0A/g')
+            ERR_MSG=$(python3 -c 'import re, sys; raw = re.sub(r"\x1b\[[0-9;]*m", "", open("test_headless.log", errors="replace").read()); lines = raw.splitlines(); hits = [i for i, l in enumerate(lines) if re.search(r"failures:|test result: FAILED|panicked at|error\[|error:", l)]; out = "\n".join(lines[max(0, hits[0]-2):min(len(lines), hits[-1]+15)]) if hits else "\n".join(lines[-80:]); out = "\n".join(out.splitlines()[-120:]); print(out.replace("\r","").replace("%","%25").replace("\n","%0A"), end="")')
             echo "::error title=UnitTestDiagnostic::${ERR_MSG}"
             exit 1
           fi
@@ -215,7 +215,7 @@ jobs:
             -p aether-vdd \
             -p aether-input \
             -p aether-render 2>&1 | tee test_linux_desktop.log; then
-            ERR_MSG=$(grep -A 14 -E 'failures:|test result: FAILED|panicked at|error\[|error:' test_linux_desktop.log | tail -n 140 | python3 -c 'import sys; s=sys.stdin.read().replace("\r","").replace("%","%25").replace("\n","%0A"); print(s, end="")')
+            ERR_MSG=$(python3 -c 'import re, sys; raw = re.sub(r"\x1b\[[0-9;]*m", "", open("test_linux_desktop.log", errors="replace").read()); lines = raw.splitlines(); hits = [i for i, l in enumerate(lines) if re.search(r"failures:|test result: FAILED|panicked at|error\[|error:", l)]; out = "\n".join(lines[max(0, hits[0]-2):min(len(lines), hits[-1]+15)]) if hits else "\n".join(lines[-80:]); out = "\n".join(out.splitlines()[-120:]); print(out.replace("\r","").replace("%","%25").replace("\n","%0A"), end="")')
             echo "::error title=LinuxUnitTestDiagnostic::${ERR_MSG}"
             exit 1
           fi
@@ -343,7 +343,7 @@ jobs:
             -p aether-input \
             -p aether-net \
             -p aether-relay 2>&1 | tee test_macos.log; then
-            ERR_MSG=$(grep -A 14 -E 'failures:|test result: FAILED|panicked at|error\[|error:' test_macos.log | tail -n 140 | python3 -c 'import sys; s=sys.stdin.read().replace("\r","").replace("%","%25").replace("\n","%0A"); print(s, end="")')
+            ERR_MSG=$(python3 -c 'import re, sys; raw = re.sub(r"\x1b\[[0-9;]*m", "", open("test_macos.log", errors="replace").read()); lines = raw.splitlines(); hits = [i for i, l in enumerate(lines) if re.search(r"failures:|test result: FAILED|panicked at|error\[|error:", l)]; out = "\n".join(lines[max(0, hits[0]-2):min(len(lines), hits[-1]+15)]) if hits else "\n".join(lines[-80:]); out = "\n".join(out.splitlines()[-120:]); print(out.replace("\r","").replace("%","%25").replace("\n","%0A"), end="")')
             echo "::error title=MacUnitTestDiagnostic::${ERR_MSG}"
             exit 1
           fi
