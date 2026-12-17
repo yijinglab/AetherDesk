@@ -1682,8 +1682,7 @@ pub fn install_staged_binary_only(
     let mut locked_staged = open_read_locked(staged_path)
         .with_context(|| format!("failed to open staged update {}", staged_path.display()))?;
     let mut staged_bytes = Vec::with_capacity(expected_size as usize);
-    locked_staged
-        .by_ref()
+    std::io::Read::by_ref(&mut locked_staged)
         .take(MAX_VALID_EXE_BYTES + 1)
         .read_to_end(&mut staged_bytes)
         .with_context(|| format!("failed to read staged update {}", staged_path.display()))?;
