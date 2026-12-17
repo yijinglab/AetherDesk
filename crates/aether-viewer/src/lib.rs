@@ -5199,6 +5199,8 @@ async fn run_viewer_streams(
             Arc::new(Mutex::new(None));
         let active_btl_reader: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
             Arc::new(Mutex::new(None));
+        let btl_decoder: Arc<Mutex<aether_codec::btl::BtlBatchDecoder>> =
+            Arc::new(Mutex::new(aether_codec::btl::BtlBatchDecoder::new()));
         let mut accept_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         while let Ok(mut rel_rx) = conn_reliable.accept_uni().await {
             accept_tasks.retain(|h| !h.is_finished());
@@ -5206,6 +5208,7 @@ async fn run_viewer_streams(
             let p_btl = proxy_btl.clone();
             let vid_slot = active_rel_video.clone();
             let btl_slot = active_btl_reader.clone();
+            let dec_btl = btl_decoder.clone();
             let h = tokio::spawn(async move {
                 let Ok(first_msg) = aether_net::read_control_msg(&mut rel_rx).await else {
                     return;
@@ -5239,9 +5242,10 @@ async fn run_viewer_streams(
                         tile_dim,
                         payload,
                     } => {
-                        if let Some(decoded) = aether_codec::btl::decode_tile_batch(
-                            epoch, frame_w, frame_h, tile_dim, &payload,
-                        ) {
+                        let first_decoded = dec_btl
+                            .lock()
+                            .decode_batch(epoch, frame_w, frame_h, tile_dim, &payload);
+                        if let Some(decoded) = first_decoded {
                             let _ = p_btl.send_event(ViewportEvent::ApplyLosslessTileBatch(decoded));
                         }
                         let reader = tokio::spawn(async move {
@@ -5254,9 +5258,10 @@ async fn run_viewer_streams(
                                     payload,
                                 } = msg
                                 {
-                                    if let Some(decoded) = aether_codec::btl::decode_tile_batch(
+                                    let decoded = dec_btl.lock().decode_batch(
                                         epoch, frame_w, frame_h, tile_dim, &payload,
-                                    ) {
+                                    );
+                                    if let Some(decoded) = decoded {
                                         let _ = p_btl.send_event(
                                             ViewportEvent::ApplyLosslessTileBatch(decoded),
                                         );

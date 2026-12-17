@@ -70,34 +70,125 @@ fn sample_y_area(uv: vec2<f32>, foot_uv: vec2<f32>, ratio: f32) -> f32 {
     return textureSampleLevel(tex_y, linear_sampler, uv, 0.0).r;
 }
 
-// Catmull-Rom bicubic luma sample using 9 bilinear taps (the classic "fast bicubic" form).
-// Sharper than bilinear when the picture is magnified; the caller clamps ringing.
-fn sample_y_catmull(uv: vec2<f32>, tex_size: vec2<f32>) -> f32 {
-    let pos = uv * tex_size;
-    let center = floor(pos - vec2<f32>(0.5)) + vec2<f32>(0.5);
-    let f = pos - center;
-    let f2 = f * f;
-    let f3 = f2 * f;
-    let w0 = f2 - 0.5 * (f3 + f);
-    let w1 = 1.5 * f3 - 2.5 * f2 + vec2<f32>(1.0);
-    let w3 = 0.5 * (f3 - f2);
-    let w2 = vec2<f32>(1.0) - w0 - w1 - w3;
-    let w12 = w1 + w2;
-    let t0 = (center - vec2<f32>(1.0)) / tex_size;
-    let t3 = (center + vec2<f32>(2.0)) / tex_size;
-    let t12 = (center + w2 / w12) / tex_size;
+// AMD FidelityFX FSR 1.0 EASU (Edge-Adaptive Spatial Upsampling) helpers.
+// Uses a 12-tap oriented elliptical Lanczos2 kernel on luma with strict [min4, max4] anti-ringing
+// clamping so half-resolution (0.5x / 0.67x) motion frames reconstruct razor-sharp UI borders,
+// diagonal lines, and icons in a single pass with zero extra render targets or thin-line erosion.
+fn fsr_easu_quad(
+    w: f32,
+    l_a: f32,
+    l_b: f32,
+    l_c: f32,
+    l_d: f32,
+    l_e: f32,
+) -> vec3<f32> {
+    let dc = l_d - l_c;
+    let cb = l_c - l_b;
+    let len_x = max(abs(dc), abs(cb));
+    let inv_x = select(0.0, 1.0 / len_x, len_x > 1e-5);
+    let dir_x = l_d - l_b;
+    let lx = clamp(abs(dir_x) * inv_x, 0.0, 1.0);
 
-    var acc: f32 = 0.0;
-    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t0.x, t0.y), 0.0).r * (w0.x * w0.y);
-    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t12.x, t0.y), 0.0).r * (w12.x * w0.y);
-    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t3.x, t0.y), 0.0).r * (w3.x * w0.y);
-    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t0.x, t12.y), 0.0).r * (w0.x * w12.y);
-    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t12.x, t12.y), 0.0).r * (w12.x * w12.y);
-    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t3.x, t12.y), 0.0).r * (w3.x * w12.y);
-    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t0.x, t3.y), 0.0).r * (w0.x * w3.y);
-    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t12.x, t3.y), 0.0).r * (w12.x * w3.y);
-    acc = acc + textureSampleLevel(tex_y, linear_sampler, vec2<f32>(t3.x, t3.y), 0.0).r * (w3.x * w3.y);
-    return clamp(acc, 0.0, 1.0);
+    let ec = l_e - l_c;
+    let ca = l_c - l_a;
+    let len_y = max(abs(ec), abs(ca));
+    let inv_y = select(0.0, 1.0 / len_y, len_y > 1e-5);
+    let dir_y = l_e - l_a;
+    let ly = clamp(abs(dir_y) * inv_y, 0.0, 1.0);
+
+    return vec3<f32>(dir_x * w, dir_y * w, (lx * lx + ly * ly) * w);
+}
+
+fn fsr_easu_tap(
+    off: vec2<f32>,
+    dir: vec2<f32>,
+    len2: vec2<f32>,
+    lob: f32,
+    clp: f32,
+    c: f32,
+) -> vec2<f32> {
+    let v = vec2<f32>(
+        off.x * dir.x + off.y * dir.y,
+        off.x * (-dir.y) + off.y * dir.x,
+    );
+    let vs = v * len2;
+    let d2 = min(dot(vs, vs), clp);
+    let w_b = 0.4 * d2 - 1.0;
+    let w_a = lob * d2 - 1.0;
+    let w = (1.5625 * (w_b * w_b) - 0.5625) * (w_a * w_a);
+    return vec2<f32>(c * w, w);
+}
+
+fn sample_y_texel(fp: vec2<f32>, ox: f32, oy: f32, inv_size: vec2<f32>) -> f32 {
+    return textureSampleLevel(
+        tex_y,
+        linear_sampler,
+        (fp + vec2<f32>(ox + 0.5, oy + 0.5)) * inv_size,
+        0.0,
+    ).r;
+}
+
+fn sample_y_fsr1_easu(uv: vec2<f32>, tex_size: vec2<f32>) -> f32 {
+    let inv_size = vec2<f32>(1.0, 1.0) / tex_size;
+    let pp_full = uv * tex_size - vec2<f32>(0.5, 0.5);
+    let fp = floor(pp_full);
+    let pp = pp_full - fp;
+
+    // 12-tap cross footprint:
+    //       b  c
+    //    e  f  g  h
+    //    i  j  k  l
+    //       n  o
+    let b_s = sample_y_texel(fp, 0.0, -1.0, inv_size);
+    let c_s = sample_y_texel(fp, 1.0, -1.0, inv_size);
+    let e_s = sample_y_texel(fp, -1.0, 0.0, inv_size);
+    let f_s = sample_y_texel(fp, 0.0, 0.0, inv_size);
+    let g_s = sample_y_texel(fp, 1.0, 0.0, inv_size);
+    let h_s = sample_y_texel(fp, 2.0, 0.0, inv_size);
+    let i_s = sample_y_texel(fp, -1.0, 1.0, inv_size);
+    let j_s = sample_y_texel(fp, 0.0, 1.0, inv_size);
+    let k_s = sample_y_texel(fp, 1.0, 1.0, inv_size);
+    let l_s = sample_y_texel(fp, 2.0, 1.0, inv_size);
+    let n_s = sample_y_texel(fp, 0.0, 2.0, inv_size);
+    let o_s = sample_y_texel(fp, 1.0, 2.0, inv_size);
+
+    let q_f = fsr_easu_quad((1.0 - pp.x) * (1.0 - pp.y), b_s, e_s, f_s, g_s, j_s);
+    let q_g = fsr_easu_quad(pp.x * (1.0 - pp.y), c_s, f_s, g_s, h_s, k_s);
+    let q_j = fsr_easu_quad((1.0 - pp.x) * pp.y, f_s, i_s, j_s, k_s, n_s);
+    let q_k = fsr_easu_quad(pp.x * pp.y, g_s, j_s, k_s, l_s, o_s);
+    let q = q_f + q_g + q_j + q_k;
+
+    let dir_raw = q.xy;
+    let dir2 = dot(dir_raw, dir_raw);
+    let dir = select(
+        dir_raw * inverseSqrt(max(dir2, 1e-6)),
+        vec2<f32>(1.0, 0.0),
+        dir2 < 1e-6,
+    );
+    var len = q.z * 0.5;
+    len = len * len;
+    let stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));
+    let len2 = vec2<f32>(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    let lob = 0.5 + (0.21 - 0.5) * len;
+    let clp = 1.0 / lob;
+
+    var acc = vec2<f32>(0.0, 0.0);
+    acc = acc + fsr_easu_tap(vec2<f32>(0.0, -1.0) - pp, dir, len2, lob, clp, b_s);
+    acc = acc + fsr_easu_tap(vec2<f32>(1.0, -1.0) - pp, dir, len2, lob, clp, c_s);
+    acc = acc + fsr_easu_tap(vec2<f32>(-1.0, 0.0) - pp, dir, len2, lob, clp, e_s);
+    acc = acc + fsr_easu_tap(vec2<f32>(0.0, 0.0) - pp, dir, len2, lob, clp, f_s);
+    acc = acc + fsr_easu_tap(vec2<f32>(1.0, 0.0) - pp, dir, len2, lob, clp, g_s);
+    acc = acc + fsr_easu_tap(vec2<f32>(2.0, 0.0) - pp, dir, len2, lob, clp, h_s);
+    acc = acc + fsr_easu_tap(vec2<f32>(-1.0, 1.0) - pp, dir, len2, lob, clp, i_s);
+    acc = acc + fsr_easu_tap(vec2<f32>(0.0, 1.0) - pp, dir, len2, lob, clp, j_s);
+    acc = acc + fsr_easu_tap(vec2<f32>(1.0, 1.0) - pp, dir, len2, lob, clp, k_s);
+    acc = acc + fsr_easu_tap(vec2<f32>(2.0, 1.0) - pp, dir, len2, lob, clp, l_s);
+    acc = acc + fsr_easu_tap(vec2<f32>(0.0, 2.0) - pp, dir, len2, lob, clp, n_s);
+    acc = acc + fsr_easu_tap(vec2<f32>(1.0, 2.0) - pp, dir, len2, lob, clp, o_s);
+
+    let min4 = min(min(f_s, g_s), min(j_s, k_s));
+    let max4 = max(max(f_s, g_s), max(j_s, k_s));
+    return clamp(acc.x / max(acc.y, 1e-5), min4, max4);
 }
 
 // Maps stored luma to 0..1 over the nominal range so the CAS headroom test is not skewed
@@ -168,8 +259,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     var y_base = sample_y_area(in.uv, foot_uv, ratio);
-    if (params.catmull_upscale > 0.5 && ratio < 0.99) {
-        y_base = sample_y_catmull(in.uv, tex_size);
+    let upscaling = params.catmull_upscale > 0.5 && ratio < 0.99;
+    if (upscaling) {
+        y_base = sample_y_fsr1_easu(in.uv, tex_size);
     }
     let chroma = sample_uv_area(in.uv, foot_uv, ratio, params.color_mode >= 3u);
     let u_raw = chroma.x;
@@ -184,10 +276,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         cas_step = max(foot_uv * 0.38, one_texel);
     } else if (ratio <= 1.05 && params.cas_strength > 0.001) {
         cas_amt = clamp(params.cas_strength, 0.0, 1.0);
+        if (upscaling) {
+            cas_step = one_texel * clamp(ratio, 0.5, 1.0);
+        }
     }
     if (cas_amt > 0.001) {
-        // Single-pass 5-tap direct-texel FidelityFX CAS (luma only) with strict zero-overshoot
-        // `[raw_mn, raw_mx]` clamping so text stays crisp without amplifying DCT mosquito halos.
+        // Single-pass 5-tap FidelityFX RCAS/CAS (luma only) with strict zero-overshoot
+        // `[raw_mn, raw_mx]` clamping so text & upscaled motion edges stay crisp without halos.
         let n = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(0.0, -cas_step.y), 0.0).r;
         let s = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(0.0, cas_step.y), 0.0).r;
         let e = textureSampleLevel(tex_y, linear_sampler, in.uv + vec2<f32>(cas_step.x, 0.0), 0.0).r;
@@ -201,13 +296,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let mn = min(min(min(nn, ns), min(ne, nw)), nc);
         let mx = max(max(max(nn, ns), max(ne, nw)), nc);
         let amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-4), 0.0, 1.0));
-        let peak = -1.0 / mix(8.0, 4.8, clamp(cas_amt, 0.0, 1.0));
+        let peak = -1.0 / mix(8.0, 4.4, clamp(cas_amt, 0.0, 1.0));
         let wgt = amp * peak;
         let sharp = (wgt * (n + s + e + w) + y_base) / (1.0 + 4.0 * wgt);
         let raw_mn = min(min(min(n, s), min(e, w)), y_base);
         let raw_mx = max(max(max(n, s), max(e, w)), y_base);
+        let max_delta = select(0.11, 0.15, upscaling);
         y_val = clamp(
-            y_base + clamp(sharp - y_base, -0.11, 0.11),
+            y_base + clamp(sharp - y_base, -max_delta, max_delta),
             raw_mn,
             raw_mx,
         );

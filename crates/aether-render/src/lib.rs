@@ -2073,7 +2073,7 @@ impl GpuVideoState {
             zero_copy_uploader: gpu_zero_copy::GpuZeroCopyUploader::new(),
             bind_group,
             bind_group_nearest,
-            use_nearest: rect.integer_scale,
+            use_nearest: rect.integer_scale && uniforms.catmull_upscale < 0.5,
             video_width: vw,
             video_height: vh,
             chroma: ChromaMode::Nv12,
@@ -2788,7 +2788,7 @@ impl GpuVideoState {
         } else {
             0.0
         };
-        self.use_nearest = rect.integer_scale;
+        self.use_nearest = rect.integer_scale && uniforms.catmull_upscale < 0.5;
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
@@ -3256,19 +3256,22 @@ fn compute_present_rect_with_scale(
 /// Strength of the contrast-adaptive sharpen applied when the picture is shown 1:1 or magnified.
 const CAS_STRENGTH: f32 = 0.40;
 
-/// Returns `(cas_strength, catmull_upscale)` for the shader.
+/// Returns `(cas_strength, fsr1_easu_upscale)` for the shader.
 ///
-/// Downscaling keeps its own area filter plus `PresentRect::sharpen`. Whole-number magnification uses the
-/// nearest sampler and must stay pixel exact, so it gets neither CAS nor the bicubic kernel.
-fn resample_params(rect: &PresentRect, texels_per_px: f32) -> (f32, f32) {
+/// - Downscaling (`texels_per_px > 1.05`): handled by the area filter + `PresentRect::sharpen`.
+/// - Exact `1:1` (`0.99..=1.05`): keeps nearest/pixel-exact sampling + light `CAS_STRENGTH`.
+/// - Magnified (`< 0.99`, including `0.5x` / `0.67x` dynamic motion frames on 2K/4K screens):
+///   engages single-pass **AMD FSR 1.0 EASU** edge-directed upscaling + scale-adaptive RCAS.
+fn resample_params(_rect: &PresentRect, texels_per_px: f32) -> (f32, f32) {
     if texels_per_px > 1.05 {
         return (0.0, 0.0);
     }
     let magnified = texels_per_px < 0.99;
-    if magnified && rect.integer_scale {
-        return (0.0, 0.0);
+    if magnified {
+        let boost = (1.0 - texels_per_px).clamp(0.0, 0.55) * 0.45;
+        return ((CAS_STRENGTH + boost).min(0.66), 1.0);
     }
-    (CAS_STRENGTH, if magnified { 1.0 } else { 0.0 })
+    (CAS_STRENGTH, 0.0)
 }
 
 /// Returns `(matched, exact_integer_upscale)` where `matched` is `true` when `(a_w, a_h)` and
@@ -7389,10 +7392,13 @@ mod tests {
         // 1:1 (also through the nearest sampler): sharpen only.
         assert_eq!(resample_params(&rect(true), 1.0), (CAS_STRENGTH, 0.0));
         assert_eq!(resample_params(&rect(false), 1.05), (CAS_STRENGTH, 0.0));
-        // Fractional magnification: bicubic + sharpen.
-        assert_eq!(resample_params(&rect(false), 0.67), (CAS_STRENGTH, 1.0));
-        // Whole-number magnification stays pixel exact.
-        assert_eq!(resample_params(&rect(true), 0.5), (0.0, 0.0));
+        // Fractional & 2x (0.5) magnification: AMD FSR 1.0 EASU + scale-adaptive RCAS!
+        let (cas_67, up_67) = resample_params(&rect(false), 0.67);
+        assert_eq!(up_67, 1.0);
+        assert!(cas_67 > CAS_STRENGTH && cas_67 <= 0.66);
+        let (cas_50, up_50) = resample_params(&rect(true), 0.5);
+        assert_eq!(up_50, 1.0);
+        assert!(cas_50 > cas_67 && cas_50 <= 0.66);
     }
 
     #[test]
