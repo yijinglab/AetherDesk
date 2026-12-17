@@ -4805,13 +4805,15 @@ pub async fn serve_authenticated_peer(
                                         if (pending_mac.width & !1) == last_encoded_dims.0
                                             && (pending_mac.height & !1) == last_encoded_dims.1
                                         {
-                                            if let Ok(bgra) = pending_mac.ensure_bgra_bytes() {
+                                            if let Ok(bgra) =
+                                                pending_mac.ensure_bgra_bytes().map(|b| b.clone())
+                                            {
                                                 if !bgra.is_empty() {
                                                     btl_cached_bgra = Some((
                                                         pending_mac.width & !1,
                                                         pending_mac.height & !1,
                                                         pending_mac.stride,
-                                                        bgra.clone(),
+                                                        bgra,
                                                     ));
                                                 }
                                             }
@@ -4823,13 +4825,15 @@ pub async fn serve_authenticated_peer(
                                         if (last_df.width & !1) == last_encoded_dims.0
                                             && (last_df.height & !1) == last_encoded_dims.1
                                         {
-                                            if let Ok(bgra) = last_df.ensure_bgra_bytes() {
+                                            if let Ok(bgra) =
+                                                last_df.ensure_bgra_bytes().map(|b| b.clone())
+                                            {
                                                 if !bgra.is_empty() {
                                                     btl_cached_bgra = Some((
                                                         last_df.width & !1,
                                                         last_df.height & !1,
                                                         last_df.stride,
-                                                        bgra.clone(),
+                                                        bgra,
                                                     ));
                                                 }
                                             }
