@@ -208,11 +208,19 @@ fn write_tight_plane(
     bytes_per_texel: u32,
     data: &[u8],
 ) {
-    let expected = (width * height * bytes_per_texel) as usize;
-    if data.len() < expected || width == 0 || height == 0 {
+    if width == 0 || height == 0 || width > tex.width() || height > tex.height() {
         return;
     }
-    write_strided_plane(queue, tex, width, height, width * bytes_per_texel, &data[..expected]);
+    let Some(row_bytes) = width.checked_mul(bytes_per_texel) else {
+        return;
+    };
+    let Some(expected) = (row_bytes as usize).checked_mul(height as usize) else {
+        return;
+    };
+    if data.len() < expected {
+        return;
+    }
+    write_strided_plane(queue, tex, width, height, row_bytes, &data[..expected]);
 }
 
 #[cfg(test)]

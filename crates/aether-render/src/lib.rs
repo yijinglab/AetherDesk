@@ -2349,6 +2349,19 @@ impl GpuVideoState {
     }
 
     fn upload_and_present(&mut self, frame: &DecodedYuvPlanes) {
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        if frame.width < 2
+            || frame.height < 2
+            || frame.width > max_dim
+            || frame.height > max_dim
+        {
+            tracing::warn!(
+                "skipping frame with out-of-range GPU texture dimensions {}x{} (device max={max_dim})",
+                frame.width,
+                frame.height
+            );
+            return;
+        }
         if frame.width != self.video_width
             || frame.height != self.video_height
             || frame.chroma != self.chroma
@@ -3016,8 +3029,11 @@ impl LruCursorShapeCache {
     }
 }
 
+const MAX_REMOTE_CURSOR_DIM: u16 = 256;
+
 fn has_visible_cursor_pixels(rgba: &[u8], width: u16, height: u16) -> bool {
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width > MAX_REMOTE_CURSOR_DIM || height > MAX_REMOTE_CURSOR_DIM
+    {
         return false;
     }
     let expected = usize::from(width)

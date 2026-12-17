@@ -228,9 +228,9 @@ pub async fn serve_authenticated_peer(
     let xdp_severe_loss_trip = Arc::new(AtomicBool::new(false));
     let allocated_udp_session: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
     let (input_frame_tx, input_frame_rx) =
-        std::sync::mpsc::channel::<(SequencedInputFrame, bool)>();
+        std::sync::mpsc::sync_channel::<(SequencedInputFrame, bool)>(512);
     let (fb_dgram_tx, mut fb_dgram_rx) =
-        tokio::sync::mpsc::unbounded_channel::<ReceiverFeedbackDatagram>();
+        tokio::sync::mpsc::channel::<ReceiverFeedbackDatagram>(64);
     let tx_delivery = Arc::new(Mutex::new(DeliveryRate::new(Duration::from_millis(600))));
     let input_enabled = (granted_caps & CAP_INPUT_CONTROL) != 0;
     let view_only_enforced = Arc::new(AtomicBool::new(false));
@@ -475,7 +475,10 @@ pub async fn serve_authenticated_peer(
                         };
                         match aether_net::parse_incoming_datagram(raw) {
                             Ok(IncomingDatagram::UrgentInput(frame)) if input_enabled => {
-                                if rx_input_tx.send((frame, true)).is_err() {
+                                if matches!(
+                                    rx_input_tx.try_send((frame, true)),
+                                    Err(std::sync::mpsc::TrySendError::Disconnected(_))
+                                ) {
                                     break;
                                 }
                             }
@@ -488,7 +491,7 @@ pub async fn serve_authenticated_peer(
                                 }
                             }
                             Ok(IncomingDatagram::ReceiverFeedback(fb)) => {
-                                let _ = rx_fb_tx.send(fb);
+                                let _ = rx_fb_tx.try_send(fb);
                             }
                             _ => {}
                         }
@@ -865,6 +868,9 @@ pub async fn serve_authenticated_peer(
         let mut fb_dgram_open = true;
         let mut xdp_severe_loss_since: Option<Instant> = None;
         let mut xdp_severe_loss_samples: u32 = 0;
+        let mut last_p2p_punch_at: Option<Instant> = None;
+        let privacy_op_sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let privacy_pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         while !stop_ctrl.load(Ordering::Relaxed) {
             let msg = tokio::select! {
                 maybe_res = ctrl_msg_rx.recv() => {
@@ -1487,7 +1493,15 @@ pub async fn serve_authenticated_peer(
                     candidates,
                     is_ack_sync,
                 } => {
-                    if p2p_punch_enabled {
+                    let min_gap = if is_ack_sync {
+                        Duration::from_millis(500)
+                    } else {
+                        Duration::from_secs(2)
+                    };
+                    let rate_ok = last_p2p_punch_at
+                        .is_none_or(|t| t.elapsed() >= min_gap);
+                    if p2p_punch_enabled && rate_ok {
+                        last_p2p_punch_at = Some(Instant::now());
                         if let Some(fp) = udp_fp_ctrl.lock().clone() {
                             let peer_msg = ControlMessage::P2pUdpCandidates {
                                 round,
@@ -1545,9 +1559,21 @@ pub async fn serve_authenticated_peer(
                             )
                             .await;
                         });
-                    } else {
+                    } else if (!enabled && !block_local_input)
+                        || privacy_pending.load(Ordering::Acquire) < 4
+                    {
                         let shield_ref = privacy_ctrl.clone();
+                        let sem_ref = privacy_op_sem.clone();
+                        let pending_ref = privacy_pending.clone();
+                        pending_ref.fetch_add(1, Ordering::AcqRel);
                         tokio::spawn(async move {
+                            let _permit = match sem_ref.acquire_owned().await {
+                                Ok(p) => p,
+                                Err(_) => {
+                                    pending_ref.fetch_sub(1, Ordering::AcqRel);
+                                    return;
+                                }
+                            };
                             let st = tokio::task::spawn_blocking(move || {
                                 shield_ref.lock().apply(enabled, block_local_input)
                             })
@@ -1558,6 +1584,7 @@ pub async fn serve_authenticated_peer(
                                 supported: false,
                                 reason: format!("隐私防窥调度失败: {e}"),
                             });
+                            pending_ref.fetch_sub(1, Ordering::AcqRel);
                             tracing::info!(
                                 "host privacy shield updated: curtain={} lock_input={} supported={} reason={:?}",
                                 st.privacy_screen,
@@ -1636,7 +1663,10 @@ pub async fn serve_authenticated_peer(
                 while !stop_inner.load(Ordering::Relaxed) {
                     match HostSession::recv_sequenced_input(&mut input_rx).await {
                         Ok(frame) => {
-                            if tx_inner.send((frame, false)).is_err() {
+                            if matches!(
+                                tx_inner.try_send((frame, false)),
+                                Err(std::sync::mpsc::TrySendError::Disconnected(_))
+                            ) {
                                 return;
                             }
                         }
@@ -1662,7 +1692,10 @@ pub async fn serve_authenticated_peer(
         loop {
             match ViewerSession::next_datagram(&conn_urgent).await {
                 Ok(IncomingDatagram::UrgentInput(frame)) if input_enabled => {
-                    if urgent_frame_tx.send((frame, true)).is_err() {
+                    if matches!(
+                        urgent_frame_tx.try_send((frame, true)),
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_))
+                    ) {
                         break;
                     }
                 }
@@ -1692,7 +1725,7 @@ pub async fn serve_authenticated_peer(
                     }
                 }
                 Ok(IncomingDatagram::ReceiverFeedback(fb)) => {
-                    let _ = dgram_fb_tx.send(fb);
+                    let _ = dgram_fb_tx.try_send(fb);
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -2069,6 +2102,7 @@ pub async fn serve_authenticated_peer(
     let view_only_files = view_only_enforced.clone();
     let file_accept_task = tokio::spawn(async move {
         let dest_dir = received_files_dir();
+        let terminal_sem = Arc::new(tokio::sync::Semaphore::new(8));
         while let Ok((tx, rx)) = conn_files.accept_bi().await {
             let dir = dest_dir.clone();
             let cache_dir = host_clip_cache.clone();
@@ -2076,6 +2110,7 @@ pub async fn serve_authenticated_peer(
             let cb = clipboard_for_bi.clone();
             let mon = mon_files.clone();
             let rect = rect_files.clone();
+            let term_sem = terminal_sem.clone();
             let view_only_now = view_only_files.load(Ordering::Acquire);
             let interactive_now = input_enabled && !view_only_now;
             let policy = aether_net::PeerStreamPolicy {
@@ -2098,13 +2133,33 @@ pub async fn serve_authenticated_peer(
                 .await
                 {
                     Ok(aether_net::PeerBiStreamDispatch::Terminal {
-                        tx,
+                        mut tx,
                         rx,
                         shell,
                         cols,
                         rows,
                     }) => {
-                        serve_host_remote_terminal(tx, rx, shell, cols, rows).await;
+                        match term_sem.try_acquire_owned() {
+                            Ok(_term_permit) => {
+                                serve_host_remote_terminal(tx, rx, shell, cols, rows).await;
+                            }
+                            Err(_) => {
+                                tracing::warn!("Host rejected remote terminal open: per-session limit (8) reached");
+                                let _ = aether_net::write_file_frame(
+                                    &mut tx,
+                                    &FileTransferFrame::TerminalOpened {
+                                        ok: false,
+                                        active_shell: String::new(),
+                                        available_shells: Vec::new(),
+                                        os_name: String::new(),
+                                        elevated_tag: None,
+                                        error: Some("已达单会话并发远程终端上限 (8)".into()),
+                                    },
+                                )
+                                .await;
+                                let _ = tx.finish();
+                            }
+                        }
                     }
                     Ok(aether_net::PeerBiStreamDispatch::TerminalListShells { tx }) => {
                         serve_host_list_terminal_shells(tx).await;
@@ -5327,23 +5382,49 @@ async fn serve_host_remote_terminal(
         let _ = tx.finish();
     });
 
+    enum PtyWriteCmd {
+        Data(Vec<u8>),
+        Resize { cols: u16, rows: u16 },
+    }
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<PtyWriteCmd>(256);
+    let pty_in = pty.clone();
+    let _writer_thread = std::thread::Builder::new()
+        .name("aether-pty-in".into())
+        .spawn(move || {
+            while let Some(cmd) = in_rx.blocking_recv() {
+                match cmd {
+                    PtyWriteCmd::Data(bytes) => {
+                        if pty_in.lock().write_all(&bytes).is_err() {
+                            break;
+                        }
+                    }
+                    PtyWriteCmd::Resize { cols, rows } => {
+                        let _ = pty_in.lock().resize(cols, rows);
+                    }
+                }
+            }
+        });
+
     while let Ok(Some(msg)) = aether_net::read_terminal_msg(&mut rx).await {
         match msg {
             TerminalStreamMsg::Data(bytes) => {
                 if bytes.is_empty() {
                     continue;
                 }
-                if pty.lock().write_all(&bytes).is_err() {
+                if in_tx.send(PtyWriteCmd::Data(bytes)).await.is_err() {
                     break;
                 }
             }
             TerminalStreamMsg::Resize { cols, rows } => {
-                let _ = pty.lock().resize(cols, rows);
+                if in_tx.send(PtyWriteCmd::Resize { cols, rows }).await.is_err() {
+                    break;
+                }
             }
             TerminalStreamMsg::Exited { .. } => break,
         }
     }
 
+    drop(in_tx);
     out_task.abort();
     // Dropping `pty` closes ConPTY / sends SIGHUP to the shell process group cleanly.
     drop(pty);

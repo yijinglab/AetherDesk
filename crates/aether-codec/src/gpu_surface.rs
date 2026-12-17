@@ -136,6 +136,8 @@ mod macos_surface {
         fn CVPixelBufferLockBaseAddress(pb: CVPixelBufferRef, lock_flags: u64) -> i32;
         fn CVPixelBufferUnlockBaseAddress(pb: CVPixelBufferRef, unlock_flags: u64) -> i32;
         fn CVPixelBufferGetPlaneCount(pb: CVPixelBufferRef) -> usize;
+        fn CVPixelBufferGetWidthOfPlane(pb: CVPixelBufferRef, plane_index: usize) -> usize;
+        fn CVPixelBufferGetHeightOfPlane(pb: CVPixelBufferRef, plane_index: usize) -> usize;
         fn CVPixelBufferGetBaseAddressOfPlane(pb: CVPixelBufferRef, plane_index: usize)
             -> *mut c_void;
         fn CVPixelBufferGetBytesPerRowOfPlane(pb: CVPixelBufferRef, plane_index: usize) -> usize;
@@ -212,10 +214,22 @@ mod macos_surface {
                 let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(self.pb, 1) as *const u8;
                 let y_stride = CVPixelBufferGetBytesPerRowOfPlane(self.pb, 0);
                 let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(self.pb, 1);
+                let y_plane_w = CVPixelBufferGetWidthOfPlane(self.pb, 0);
+                let y_plane_h = CVPixelBufferGetHeightOfPlane(self.pb, 0);
+                let uv_plane_w = CVPixelBufferGetWidthOfPlane(self.pb, 1);
+                let uv_plane_h = CVPixelBufferGetHeightOfPlane(self.pb, 1);
                 let w = self.width as usize;
                 let h = self.height as usize;
                 let ch = h / 2;
-                if y_ptr.is_null() || uv_ptr.is_null() || y_stride < w || uv_stride < w {
+                if y_ptr.is_null()
+                    || uv_ptr.is_null()
+                    || y_stride < w
+                    || uv_stride < w
+                    || y_plane_w < w
+                    || y_plane_h < h
+                    || uv_plane_w < w / 2
+                    || uv_plane_h < ch
+                {
                     return None;
                 }
                 let y_len = y_stride.checked_mul(h)?;
@@ -413,10 +427,17 @@ mod windows_surface {
 
         pub fn with_locked_nv12<R>(&self, f: impl FnOnce(LockedNv12View<'_>) -> R) -> Option<R> {
             let resource: ID3D11Resource = self.texture.as_ref().cast().ok()?;
-            let locked_mgr = self
-                .dxgi_manager
-                .as_deref()
-                .filter(|mgr| mgr.lock_device());
+            // Fail closed when a DXGI device manager is present and LockDevice fails so we never
+            // map an unlocked ID3D11DeviceContext concurrently with async DXVA decoder threads.
+            let locked_mgr = match self.dxgi_manager.as_deref() {
+                Some(mgr) => {
+                    if !mgr.lock_device() {
+                        return None;
+                    }
+                    Some(mgr)
+                }
+                None => None,
+            };
             unsafe {
                 if let Some(ref mt) = self.multithread {
                     mt.Enter();

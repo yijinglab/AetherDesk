@@ -330,7 +330,43 @@ extern "C" {
         relative_priority: i32,
     ) -> *const c_void;
     fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> DispatchQueueRef;
+    fn dispatch_sync_f(
+        queue: DispatchQueueRef,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
     fn dispatch_release(obj: DispatchQueueRef);
+}
+
+extern "C" fn dispatch_clear_delegate_slot(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        unsafe {
+            let delegate = ctx as *mut Object;
+            (*delegate).set_ivar::<*mut c_void>("_slot", ptr::null_mut());
+        }
+    }
+}
+
+extern "C" fn dispatch_barrier_noop(_ctx: *mut c_void) {}
+
+unsafe fn stop_sc_stream_and_wait(stream: *mut Object) {
+    let sync_state = Arc::new((Mutex::new(false), Condvar::new()));
+    let sync_cb = sync_state.clone();
+    let stop_block = ConcreteBlock::new(move |_err: *mut Object| {
+        let (lock, cv) = &*sync_cb;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cv.notify_all();
+        }
+    })
+    .copy();
+    let _: () = msg_send![stream, stopCaptureWithCompletionHandler: &*stop_block];
+    let (lock, cv) = &*sync_state;
+    if let Ok(guard) = lock.lock() {
+        if !*guard {
+            let _ = cv.wait_timeout_while(guard, Duration::from_secs(2), |done| !*done);
+        }
+    }
 }
 
 const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
@@ -988,14 +1024,21 @@ unsafe impl Send for ActiveScStream {}
 impl Drop for ActiveScStream {
     fn drop(&mut self) {
         unsafe {
-            if !self.delegate.is_null() {
-                (*self.delegate).set_ivar::<*mut c_void>("_slot", ptr::null_mut());
-            }
             if !self.stream.is_null() {
-                let stop_block = ConcreteBlock::new(|_err: *mut Object| {}).copy();
-                let _: () = msg_send![self.stream, stopCaptureWithCompletionHandler: &*stop_block];
+                stop_sc_stream_and_wait(self.stream);
                 let _: () = msg_send![self.stream, release];
                 self.stream = ptr::null_mut();
+            }
+            // Drain all queued callbacks on the serial `video_queue` and clear `_slot` on that
+            // exact queue BEFORE releasing `delegate` and `_slot_arc`, eliminating any UAF race.
+            if !self.video_queue.is_null() {
+                dispatch_sync_f(
+                    self.video_queue,
+                    self.delegate as *mut c_void,
+                    dispatch_clear_delegate_slot,
+                );
+            } else if !self.delegate.is_null() {
+                (*self.delegate).set_ivar::<*mut c_void>("_slot", ptr::null_mut());
             }
             if !self.delegate.is_null() {
                 let _: () = msg_send![self.delegate, release];
@@ -1025,10 +1068,12 @@ impl Drop for ActiveScAudioStream {
     fn drop(&mut self) {
         unsafe {
             if !self.stream.is_null() {
-                let stop_block = ConcreteBlock::new(|_err: *mut Object| {}).copy();
-                let _: () = msg_send![self.stream, stopCaptureWithCompletionHandler: &*stop_block];
+                stop_sc_stream_and_wait(self.stream);
                 let _: () = msg_send![self.stream, release];
                 self.stream = ptr::null_mut();
+            }
+            if !self.audio_queue.is_null() {
+                dispatch_sync_f(self.audio_queue, ptr::null_mut(), dispatch_barrier_noop);
             }
             if !self.delegate.is_null() {
                 let _: () = msg_send![self.delegate, release];

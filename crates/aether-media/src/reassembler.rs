@@ -62,6 +62,10 @@ impl ShardRetransmitCache {
 /// (50 ppm of drift is ~1.5 ms over 30 s).
 const DELAY_FLOOR_WINDOW: Duration = Duration::from_secs(30);
 const DELAY_FLOOR_BUCKET: Duration = Duration::from_millis(500);
+/// Hard ceiling on total shards (data + parity) per video frame to bound Reed-Solomon memory/CPU.
+const MAX_FRAME_TOTAL_SHARDS: usize = 2048;
+/// Hard ceiling on total reassembled video frame payload bytes (8 MiB).
+const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ReassembledFrame {
@@ -209,11 +213,19 @@ impl FrameReassembler {
         let data_k = usize::from(hdr.data_shards);
         let total_n = usize::from(hdr.total_shards);
         let idx = usize::from(hdr.shard_index);
-        if data_k == 0 || total_n < data_k || idx >= total_n || payload.is_empty() {
+        if data_k == 0
+            || total_n < data_k
+            || total_n > MAX_FRAME_TOTAL_SHARDS
+            || idx >= total_n
+            || payload.is_empty()
+        {
             return Ok(None);
         }
         let parity_m = total_n - data_k;
         let shard_size = payload.len();
+        if data_k.saturating_mul(shard_size) > MAX_FRAME_BYTES {
+            return Ok(None);
+        }
 
         let slot = self.slots.entry(hdr.frame_seq).or_insert_with(|| AssemblySlot {
             data_shards: data_k,
@@ -234,16 +246,24 @@ impl FrameReassembler {
             slot.first_arrival_us = arrival_now_us;
         }
 
-        if slot.completed || payload.len() != slot.shard_size {
+        // Strictly reject header geometry mismatches against the established slot so a malicious
+        // second datagram with a larger `data_shards` / `shard_index` can never panic OOB.
+        if slot.completed
+            || payload.len() != slot.shard_size
+            || data_k != slot.data_shards
+            || parity_m != slot.parity_shards
+        {
             return Ok(None);
         }
 
-        if (hdr.flags & FLAG_PARITY) != 0 || idx >= data_k {
-            let p_idx = idx.saturating_sub(data_k);
-            if p_idx < slot.parity_shards && slot.parities[p_idx].is_none() {
-                slot.tail_real_len = Some(usize::from(hdr.payload_len).min(shard_size));
-                slot.parities[p_idx] = Some(payload);
-                slot.received_total += 1;
+        if (hdr.flags & FLAG_PARITY) != 0 || idx >= slot.data_shards {
+            let p_idx = idx.saturating_sub(slot.data_shards);
+            if let Some(p_slot) = slot.parities.get_mut(p_idx) {
+                if p_slot.is_none() {
+                    slot.tail_real_len = Some(usize::from(hdr.payload_len).min(shard_size));
+                    *p_slot = Some(payload);
+                    slot.received_total += 1;
+                }
             }
         } else {
             let real_len = usize::from(hdr.payload_len);
@@ -253,12 +273,14 @@ impl FrameReassembler {
                     actual: payload.len(),
                 });
             }
-            if idx + 1 == data_k {
+            if idx + 1 == slot.data_shards {
                 slot.tail_real_len = Some(real_len);
             }
-            if slot.originals[idx].is_none() {
-                slot.originals[idx] = Some((payload, real_len));
-                slot.received_total += 1;
+            if let Some(o_slot) = slot.originals.get_mut(idx) {
+                if o_slot.is_none() {
+                    *o_slot = Some((payload, real_len));
+                    slot.received_total += 1;
+                }
             }
         }
 
@@ -511,7 +533,11 @@ impl FrameReassembler {
 
     fn reconstruct_frame(seq: u32, slot: &AssemblySlot) -> Result<ReassembledFrame, MediaError> {
         let all_orig_present = slot.originals.iter().all(Option::is_some);
-        let mut out = BytesMut::with_capacity(slot.data_shards * slot.shard_size);
+        let cap = slot
+            .data_shards
+            .saturating_mul(slot.shard_size)
+            .min(MAX_FRAME_BYTES);
+        let mut out = BytesMut::with_capacity(cap);
 
         if all_orig_present {
             for orig in slot.originals.iter().flatten() {
@@ -780,6 +806,59 @@ mod tests {
             qdelay_us < 1_000,
             "4K shard serialization spread was misread as network queueing: {qdelay_us} us"
         );
+    }
+
+    #[test]
+    fn counterexample_3a_mismatched_shard_header_cannot_panic_oob() {
+        let mut r = FrameReassembler::new(4);
+        let mut pkt1 = BytesMut::with_capacity(VIDEO_HEADER_LEN + 16);
+        let hdr1 = VideoShardHeader {
+            stream_id: 1,
+            frame_seq: 42,
+            shard_index: 0,
+            data_shards: 2,
+            total_shards: 3,
+            payload_len: 16,
+            flags: FLAG_KEYFRAME,
+            capture_ts_us: 1000,
+        };
+        hdr1.encode(&mut pkt1);
+        pkt1.extend_from_slice(&[0xAAu8; 16]);
+        assert!(r.push_datagram(pkt1.freeze()).unwrap().is_none());
+
+        // Malicious 2nd datagram for the same frame_seq claims data_shards=10, shard_index=5.
+        // Previously this passed `idx < data_k` and panicked indexing `slot.originals[5]` (len 2)!
+        let mut pkt2 = BytesMut::with_capacity(VIDEO_HEADER_LEN + 16);
+        let hdr2 = VideoShardHeader {
+            stream_id: 1,
+            frame_seq: 42,
+            shard_index: 5,
+            data_shards: 10,
+            total_shards: 12,
+            payload_len: 16,
+            flags: FLAG_KEYFRAME,
+            capture_ts_us: 1000,
+        };
+        hdr2.encode(&mut pkt2);
+        pkt2.extend_from_slice(&[0xBBu8; 16]);
+        assert!(r.push_datagram(pkt2.freeze()).unwrap().is_none());
+
+        // Oversized total_shards / frame payload is also rejected without allocation.
+        let mut pkt3 = BytesMut::with_capacity(VIDEO_HEADER_LEN + 1200);
+        let hdr3 = VideoShardHeader {
+            stream_id: 1,
+            frame_seq: 43,
+            shard_index: 0,
+            data_shards: 8000,
+            total_shards: 9000,
+            payload_len: 1200,
+            flags: FLAG_KEYFRAME,
+            capture_ts_us: 2000,
+        };
+        hdr3.encode(&mut pkt3);
+        pkt3.extend_from_slice(&[0xCCu8; 1200]);
+        assert!(r.push_datagram(pkt3.freeze()).unwrap().is_none());
+        assert!(!r.slots.contains_key(&43));
     }
 
     #[test]

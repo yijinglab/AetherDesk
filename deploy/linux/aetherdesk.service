@@ -8,6 +8,8 @@ Type=simple
 ExecStart=/usr/bin/aether-desktop --autostart
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=5
+KillMode=mixed
 
 [Install]
 WantedBy=graphical-session.target

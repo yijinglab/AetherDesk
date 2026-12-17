@@ -211,10 +211,25 @@ pub fn plan_nv12_copy_bounded(
         }
     }
 
-    let uv_base = pitch * rows;
-    let total = uv_base + pitch * (rows / 2);
-    let luma_end = (height - 1) * pitch + width;
-    let chroma_end = uv_base + (height / 2).saturating_sub(1) * pitch + width;
+    let uv_base = pitch
+        .checked_mul(rows)
+        .ok_or_else(|| "NV12 surface geometry overflow (uv_base)".to_string())?;
+    let uv_bytes = pitch
+        .checked_mul(rows / 2)
+        .ok_or_else(|| "NV12 surface geometry overflow (uv_bytes)".to_string())?;
+    let total = uv_base
+        .checked_add(uv_bytes)
+        .ok_or_else(|| "NV12 surface geometry overflow (total)".to_string())?;
+    let luma_end = (height - 1)
+        .checked_mul(pitch)
+        .and_then(|v| v.checked_add(width))
+        .ok_or_else(|| "NV12 surface geometry overflow (luma_end)".to_string())?;
+    let chroma_end = (height / 2)
+        .saturating_sub(1)
+        .checked_mul(pitch)
+        .and_then(|v| uv_base.checked_add(v))
+        .and_then(|v| v.checked_add(width))
+        .ok_or_else(|| "NV12 surface geometry overflow (chroma_end)".to_string())?;
     let read_end = luma_end.max(chroma_end);
     if read_end > total {
         return Err(format!(

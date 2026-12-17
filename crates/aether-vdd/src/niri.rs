@@ -86,7 +86,15 @@ fn persist_active_vdd_state() {
                 card_num,
                 connector,
             } => lines.push(format!("drm:{card_num}:{connector}")),
-            _ => lines.push(format!("name:{name}")),
+            CreatedLinuxVdd::VkmsConfigFs(inst) => lines.push(format!("vkms_cfg:{inst}:{name}")),
+            CreatedLinuxVdd::VkmsModule => lines.push(format!("vkms_mod:{name}")),
+            CreatedLinuxVdd::X11Randr { mode_name } => {
+                lines.push(format!("x11:{name}:{mode_name}"))
+            }
+            CreatedLinuxVdd::NiriNative(_) => lines.push(format!("niri:{name}")),
+            CreatedLinuxVdd::NiriDormantVirtual => lines.push(format!("niri_off:{name}")),
+            CreatedLinuxVdd::Hyprland => lines.push(format!("hypr:{name}")),
+            CreatedLinuxVdd::Sway => lines.push(format!("sway:{name}")),
         }
     }
     let _ = std::fs::write(&path, lines.join("\n") + "\n");
@@ -1256,7 +1264,8 @@ fn try_create_drm_forced_virtual_display(
     }))
 }
 
-/// Cleans up any stale Linux forced DRM connectors recorded by a crashed previous AetherDesk run.
+/// Cleans up any stale Linux virtual displays (forced DRM connectors, VKMS ConfigFS/module,
+/// X11 RandR modes, or compositor virtual outputs) left behind by a crashed previous run.
 pub fn cleanup_stale_drm_forced_connectors() -> bool {
     let path = active_vdd_state_path();
     let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -1275,6 +1284,80 @@ pub fn cleanup_stale_drm_forced_connectors() -> bool {
                         cleaned = true;
                     }
                 }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("vkms_cfg:") {
+            if let Some((inst, dev_name)) = rest.split_once(':') {
+                if is_niri_active() && !dev_name.is_empty() {
+                    let _ = Command::new("niri")
+                        .args(["msg", "output", dev_name, "off"])
+                        .status();
+                }
+                if teardown_vkms_backend(&CreatedLinuxVdd::VkmsConfigFs(inst.to_string())).is_ok()
+                {
+                    tracing::info!("cleaned stale Linux VKMS ConfigFS virtual display {inst}");
+                    cleaned = true;
+                }
+            }
+        } else if let Some(dev_name) = trimmed.strip_prefix("vkms_mod:") {
+            if is_niri_active() && !dev_name.is_empty() {
+                let _ = Command::new("niri")
+                    .args(["msg", "output", dev_name, "off"])
+                    .status();
+            }
+            if teardown_vkms_backend(&CreatedLinuxVdd::VkmsModule).is_ok() {
+                tracing::info!("cleaned stale Linux VKMS module virtual display {dev_name}");
+                cleaned = true;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("x11:") {
+            if let Some((dev_name, mode_name)) = rest.split_once(':') {
+                let _ = Command::new("xrandr")
+                    .args(["--output", dev_name, "--off"])
+                    .status();
+                let _ = Command::new("xrandr")
+                    .args(["--delmode", dev_name, mode_name])
+                    .status();
+                let _ = Command::new("xrandr")
+                    .args(["--rmmode", mode_name])
+                    .status();
+                cleaned = true;
+            }
+        } else if let Some(dev_name) = trimmed.strip_prefix("niri:") {
+            if is_niri_active() {
+                let cli = niri_virtual_cli();
+                if cli != NiriVirtualCli::None {
+                    let mut args = vec!["msg"];
+                    if cli == NiriVirtualCli::ActionSubcommand {
+                        args.push("action");
+                    }
+                    args.extend(["remove-virtual-output", dev_name]);
+                    let _ = Command::new("niri").args(args).status();
+                } else {
+                    let _ = Command::new("niri")
+                        .args(["msg", "output", dev_name, "off"])
+                        .status();
+                }
+                cleaned = true;
+            }
+        } else if let Some(dev_name) = trimmed.strip_prefix("niri_off:") {
+            if is_niri_active() {
+                let _ = Command::new("niri")
+                    .args(["msg", "output", dev_name, "off"])
+                    .status();
+                cleaned = true;
+            }
+        } else if let Some(dev_name) = trimmed.strip_prefix("hypr:") {
+            if is_hyprland_active() {
+                let _ = Command::new("hyprctl")
+                    .args(["output", "remove", dev_name])
+                    .status();
+                cleaned = true;
+            }
+        } else if let Some(dev_name) = trimmed.strip_prefix("sway:") {
+            if is_sway_active() {
+                let _ = Command::new("swaymsg")
+                    .args(["output", dev_name, "unplug"])
+                    .status();
+                cleaned = true;
             }
         }
     }

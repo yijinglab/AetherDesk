@@ -4116,6 +4116,10 @@ impl ScreenDecoder {
         mut packet: &[u8],
         recycle: Option<DecodedYuvPlanes>,
     ) -> Result<Option<DecodedYuvPlanes>, CodecError> {
+        const MAX_DECODE_DIM: u32 = 8192;
+        const MAX_DECODE_PIXELS: u64 = 8192 * 4320;
+        const MAX_TILE_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
         if packet.len() < CODEC_HEADER_LEN {
             return Err(CodecError::InvalidHeader);
         }
@@ -4123,6 +4127,14 @@ impl ScreenDecoder {
         let flags = packet.get_u8();
         let width = packet.get_u32();
         let height = packet.get_u32();
+        if width < 2
+            || height < 2
+            || width > MAX_DECODE_DIM
+            || height > MAX_DECODE_DIM
+            || u64::from(width) * u64::from(height) > MAX_DECODE_PIXELS
+        {
+            return Err(CodecError::InvalidDimensions(width, height));
+        }
         let is_keyframe = (flags & CODEC_FLAG_KEYFRAME) != 0;
         let bt709 = (flags & CODEC_FLAG_BT709) != 0;
 
@@ -4522,12 +4534,14 @@ impl ScreenDecoder {
             }
             CODEC_TAG_TILE_YUV444 => {
                 self.drop_inactive_decoders(ActiveDecoderSlot::Tile444);
+                let len = (width as usize)
+                    .checked_mul(height as usize)
+                    .ok_or(CodecError::InvalidDimensions(width, height))?;
                 if width != self.tile_w || height != self.tile_h {
                     if !is_keyframe {
                         self.awaiting_keyframe = true;
                         return Err(CodecError::NeedKeyframe);
                     }
-                    let len = (width * height) as usize;
                     self.tile_w = width;
                     self.tile_h = height;
                     self.canvas_y = vec![16u8; len];
@@ -4538,12 +4552,29 @@ impl ScreenDecoder {
                 }
                 self.awaiting_keyframe = false;
                 self.active_stream = Some((tag, width, height));
-                let decompressed = lz4_flex::decompress_size_prepended(packet)?;
+                // Never call `decompress_size_prepended` blindly on untrusted input: a 4-byte
+                // prefix of `0xFFFF_FFFF` would attempt a 4 GiB OOM allocation immediately!
+                if packet.len() < 4 {
+                    return Err(CodecError::InvalidHeader);
+                }
+                let uncomp_len =
+                    u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]) as usize;
+                let max_expected = len
+                    .saturating_mul(3)
+                    .saturating_add(64 * 1024)
+                    .min(MAX_TILE_DECOMPRESSED_BYTES);
+                if uncomp_len > max_expected {
+                    return Err(CodecError::InvalidHeader);
+                }
+                let decompressed = lz4_flex::block::decompress(&packet[4..], uncomp_len)?;
                 let mut cur = decompressed.as_slice();
                 if cur.len() < 4 {
                     return Err(CodecError::InvalidHeader);
                 }
                 let count = cur.get_u32() as usize;
+                if count > cur.len() / 4 {
+                    return Err(CodecError::InvalidHeader);
+                }
                 for _ in 0..count {
                     if cur.len() < 4 {
                         return Err(CodecError::InvalidHeader);
@@ -4976,20 +5007,27 @@ fn blit_tile(
     tx: usize,
     ty: usize,
 ) -> Result<(), CodecError> {
-    let x0 = tx * TILE_DIM;
-    let y0 = ty * TILE_DIM;
-    let x1 = (x0 + TILE_DIM).min(width);
-    let y1 = (y0 + TILE_DIM).min(height);
+    let x0 = tx.checked_mul(TILE_DIM).ok_or(CodecError::InvalidHeader)?;
+    let y0 = ty.checked_mul(TILE_DIM).ok_or(CodecError::InvalidHeader)?;
+    let x1 = x0.saturating_add(TILE_DIM).min(width);
+    let y1 = y0.saturating_add(TILE_DIM).min(height);
     if x0 >= x1 || y0 >= y1 {
-        return Ok(());
+        return Err(CodecError::InvalidHeader);
     }
     let copy_len = x1 - x0;
     for r in y0..y1 {
         if src.len() < copy_len {
             return Err(CodecError::InvalidHeader);
         }
-        let s = r * width + x0;
-        canvas[s..s + copy_len].copy_from_slice(&src[..copy_len]);
+        let s = r
+            .checked_mul(width)
+            .and_then(|base| base.checked_add(x0))
+            .ok_or(CodecError::InvalidHeader)?;
+        let e = s.checked_add(copy_len).ok_or(CodecError::InvalidHeader)?;
+        let Some(dst) = canvas.get_mut(s..e) else {
+            return Err(CodecError::InvalidHeader);
+        };
+        dst.copy_from_slice(&src[..copy_len]);
         src.advance(copy_len);
     }
     Ok(())
@@ -5031,6 +5069,53 @@ mod tests {
         let pframe = enc.encode_bgra(w, h, &bgra).unwrap().expect("encoded frame");
         assert!(!pframe.is_keyframe);
         assert!(pframe.payload.len() < 4_096, "P-frame size was {}", pframe.payload.len());
+    }
+
+    #[test]
+    fn counterexample_3b_huge_dims_and_4gib_lz4_bomb_rejected_without_oom() {
+        let mut dec = ScreenDecoder::new();
+
+        // 1. 65536x65536 Tile YUV444 header must be rejected before allocating 12 GiB canvas.
+        let mut huge_hdr = BytesMut::new();
+        huge_hdr.put_u8(CODEC_TAG_TILE_YUV444);
+        huge_hdr.put_u8(CODEC_FLAG_KEYFRAME);
+        huge_hdr.put_u32(65_536);
+        huge_hdr.put_u32(65_536);
+        huge_hdr.extend_from_slice(&[0u8; 16]);
+        assert!(matches!(
+            dec.decode_packet(&huge_hdr),
+            Err(CodecError::InvalidDimensions(65_536, 65_536))
+        ));
+
+        // 2. Valid 64x64 frame with forged 4 GiB LZ4 uncompressed-size prefix must fail cleanly.
+        let mut lz4_bomb = BytesMut::new();
+        lz4_bomb.put_u8(CODEC_TAG_TILE_YUV444);
+        lz4_bomb.put_u8(CODEC_FLAG_KEYFRAME);
+        lz4_bomb.put_u32(64);
+        lz4_bomb.put_u32(64);
+        lz4_bomb.put_u32_le(u32::MAX); // 4 GiB size prefix
+        lz4_bomb.extend_from_slice(&[0u8; 16]);
+        assert!(matches!(
+            dec.decode_packet(&lz4_bomb),
+            Err(CodecError::InvalidHeader)
+        ));
+
+        // 3. Valid compressed tile payload with out-of-bounds tile coordinates `(tx=500, ty=500)`.
+        let mut bad_tile = BytesMut::new();
+        bad_tile.put_u32(1); // count = 1
+        bad_tile.put_u16(500);
+        bad_tile.put_u16(500);
+        let compressed = lz4_flex::compress_prepend_size(&bad_tile);
+        let mut oob_pkt = BytesMut::new();
+        oob_pkt.put_u8(CODEC_TAG_TILE_YUV444);
+        oob_pkt.put_u8(CODEC_FLAG_KEYFRAME);
+        oob_pkt.put_u32(64);
+        oob_pkt.put_u32(64);
+        oob_pkt.extend_from_slice(&compressed);
+        assert!(matches!(
+            dec.decode_packet(&oob_pkt),
+            Err(CodecError::InvalidHeader)
+        ));
     }
 
     #[cfg(target_os = "macos")]

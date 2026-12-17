@@ -78,20 +78,31 @@ struct MfD3d11LockGuard<'a> {
 }
 
 impl<'a> MfD3d11LockGuard<'a> {
-    fn acquire(
+    /// Fail-closed DXGI + D3D11 immediate-context lock acquisition.
+    /// Returns `None` if a `SharedDxgiManagerHandle` is attached and `LockDevice` fails, preventing
+    /// concurrent unlocked `ID3D11DeviceContext` access alongside async DXVA hardware MFT threads.
+    fn try_acquire(
         dxgi_manager: Option<&'a crate::gpu_surface::SharedDxgiManagerHandle>,
         mt: Option<&'a ID3D11Multithread>,
-    ) -> Self {
-        let locked_mgr = dxgi_manager.filter(|mgr| mgr.lock_device());
+    ) -> Option<Self> {
+        let locked_mgr = match dxgi_manager {
+            Some(mgr) => {
+                if !mgr.lock_device() {
+                    return None;
+                }
+                Some(mgr)
+            }
+            None => None,
+        };
         if let Some(m) = mt {
             unsafe {
                 m.Enter();
             }
         }
-        Self {
+        Some(Self {
             dxgi_manager: locked_mgr,
             mt,
-        }
+        })
     }
 }
 
@@ -652,10 +663,21 @@ impl MfH264Decoder {
         let own_sample = if self.provides_samples {
             None
         } else {
+            let nv12_bytes = |w: u32, h: u32| -> Result<u32, String> {
+                let bytes = u64::from(w)
+                    .checked_mul(u64::from(h))
+                    .and_then(|p| p.checked_mul(3))
+                    .map(|p| p / 2)
+                    .ok_or_else(|| format!("MF output buffer size overflow ({w}x{h})"))?;
+                if bytes > 256 * 1024 * 1024 {
+                    return Err(format!("MF output buffer size exceeds 256 MiB ({w}x{h})"));
+                }
+                Ok(bytes as u32)
+            };
             let size = self
                 .output_buffer_size
-                .max(self.coded.0 * self.coded.1 * 3 / 2)
-                .max(width * height * 3 / 2);
+                .max(nv12_bytes(self.coded.0, self.coded.1)?)
+                .max(nv12_bytes(width, height)?);
             let need_alloc = match self.output_sample {
                 Some((_, cap)) => cap < size,
                 None => true,
@@ -793,10 +815,12 @@ impl MfH264Decoder {
             )));
         }
 
-        let _lock = MfD3d11LockGuard::acquire(
+        let Some(_lock) = MfD3d11LockGuard::try_acquire(
             self.dxgi_manager.as_deref(),
             self.multithread.as_ref(),
-        );
+        ) else {
+            return None;
+        };
         // Drop any idle mismatched-size staging textures without touching slots still owned by
         // in-flight zero-copy render frames (`Arc::strong_count > 1`).
         let before_len = self.staging_ring.len();
@@ -1234,7 +1258,7 @@ impl Drop for MfH264Decoder {
                 let _ = act.ShutdownObject();
             }
             {
-                let _lock = MfD3d11LockGuard::acquire(
+                let _lock = MfD3d11LockGuard::try_acquire(
                     self.dxgi_manager.as_deref(),
                     self.multithread.as_ref(),
                 );

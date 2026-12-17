@@ -54,10 +54,97 @@ pub const LLKHF_LOWER_IL_INJECTED_FLAG: u32 = 0x0000_0002;
 pub const LLMHF_INJECTED_FLAG: u32 = 0x0000_0001;
 /// Win32 `LLMHF_LOWER_IL_INJECTED` flag on `MSLLHOOKSTRUCT.flags`.
 pub const LLMHF_LOWER_IL_INJECTED_FLAG: u32 = 0x0000_0002;
+/// Win32 `LLKHF_UP` flag on `KBDLLHOOKSTRUCT.flags` (key release transition).
+pub const LLKHF_UP_FLAG: u32 = 0x0000_0080;
+/// Win32 `WM_KEYDOWN` / `WM_KEYUP` / `WM_SYSKEYDOWN` / `WM_SYSKEYUP`.
+pub const WM_KEYDOWN_MSG: usize = 0x0100;
+pub const WM_KEYUP_MSG: usize = 0x0101;
+pub const WM_SYSKEYDOWN_MSG: usize = 0x0104;
+pub const WM_SYSKEYUP_MSG: usize = 0x0105;
+/// Win32 virtual-key codes for physical modifier tracking inside `WH_KEYBOARD_LL`.
+pub const VK_SHIFT_CODE: u32 = 0x10;
+pub const VK_CONTROL_CODE: u32 = 0x11;
+pub const VK_MENU_CODE: u32 = 0x12;
+pub const VK_LSHIFT_CODE: u32 = 0xA0;
+pub const VK_RSHIFT_CODE: u32 = 0xA1;
+pub const VK_LCONTROL_CODE: u32 = 0xA2;
+pub const VK_RCONTROL_CODE: u32 = 0xA3;
+pub const VK_LMENU_CODE: u32 = 0xA4;
+pub const VK_RMENU_CODE: u32 = 0xA5;
 /// Win32 `VK_END` virtual-key code (emergency local unlock chord: `Ctrl+Alt+Shift+End`).
 pub const VK_END_CODE: u32 = 0x23;
 /// Win32 `VK_DELETE` virtual-key code (`Ctrl+Alt+Del` is always passed through).
 pub const VK_DELETE_CODE: u32 = 0x2E;
+
+const MOD_BIT_LCTRL: u8 = 1 << 0;
+const MOD_BIT_RCTRL: u8 = 1 << 1;
+const MOD_BIT_LALT: u8 = 1 << 2;
+const MOD_BIT_RALT: u8 = 1 << 3;
+const MOD_BIT_LSHIFT: u8 = 1 << 4;
+const MOD_BIT_RSHIFT: u8 = 1 << 5;
+
+/// Updates a lock-free bitmask tracking physical `Ctrl` / `Alt` / `Shift` key state directly from
+/// raw `WH_KEYBOARD_LL` events — never relying on `GetAsyncKeyState`, which stays `0` whenever
+/// the low-level hook itself swallows physical modifier keys!
+pub fn update_physical_modifier_mask(mask: u8, w_param: usize, vk_code: u32, flags: u32) -> u8 {
+    if (flags & (LLKHF_INJECTED_FLAG | LLKHF_LOWER_IL_INJECTED_FLAG)) != 0 {
+        return mask;
+    }
+    let is_up = (flags & LLKHF_UP_FLAG) != 0
+        || w_param == WM_KEYUP_MSG
+        || w_param == WM_SYSKEYUP_MSG;
+    let is_down = !is_up && (w_param == WM_KEYDOWN_MSG || w_param == WM_SYSKEYDOWN_MSG);
+    if !is_up && !is_down {
+        return mask;
+    }
+    let bits = match vk_code {
+        VK_LCONTROL_CODE => MOD_BIT_LCTRL,
+        VK_RCONTROL_CODE => MOD_BIT_RCTRL,
+        VK_CONTROL_CODE => MOD_BIT_LCTRL | MOD_BIT_RCTRL,
+        VK_LMENU_CODE => MOD_BIT_LALT,
+        VK_RMENU_CODE => MOD_BIT_RALT,
+        VK_MENU_CODE => MOD_BIT_LALT | MOD_BIT_RALT,
+        VK_LSHIFT_CODE => MOD_BIT_LSHIFT,
+        VK_RSHIFT_CODE => MOD_BIT_RSHIFT,
+        VK_SHIFT_CODE => MOD_BIT_LSHIFT | MOD_BIT_RSHIFT,
+        _ => return mask,
+    };
+    if is_down {
+        mask | bits
+    } else {
+        mask & !bits
+    }
+}
+
+/// Evaluates a `WH_KEYBOARD_LL` event against tracked physical modifier state, returning
+/// `(next_mask, decision)`.
+pub fn evaluate_keyboard_ll_event(
+    prev_mask: u8,
+    w_param: usize,
+    vk_code: u32,
+    flags: u32,
+) -> (u8, KeyboardHookDecision) {
+    let next_mask = update_physical_modifier_mask(prev_mask, w_param, vk_code, flags);
+    if (flags & (LLKHF_INJECTED_FLAG | LLKHF_LOWER_IL_INJECTED_FLAG)) != 0 {
+        return (next_mask, KeyboardHookDecision::Allow);
+    }
+    let is_up = (flags & LLKHF_UP_FLAG) != 0
+        || w_param == WM_KEYUP_MSG
+        || w_param == WM_SYSKEYUP_MSG;
+    if is_up {
+        // Still allow Ctrl+Alt+Del release transitions if ever delivered.
+        let ctrl = (next_mask & (MOD_BIT_LCTRL | MOD_BIT_RCTRL)) != 0;
+        let alt = (next_mask & (MOD_BIT_LALT | MOD_BIT_RALT)) != 0;
+        if vk_code == VK_DELETE_CODE && ctrl && alt {
+            return (next_mask, KeyboardHookDecision::Allow);
+        }
+        return (next_mask, KeyboardHookDecision::BlockPhysical);
+    }
+    let ctrl = (next_mask & (MOD_BIT_LCTRL | MOD_BIT_RCTRL)) != 0;
+    let alt = (next_mask & (MOD_BIT_LALT | MOD_BIT_RALT)) != 0;
+    let shift = (next_mask & (MOD_BIT_LSHIFT | MOD_BIT_RSHIFT)) != 0;
+    (next_mask, decide_keyboard_ll(vk_code, flags, ctrl, alt, shift))
+}
 
 /// Pure decision logic for `WH_KEYBOARD_LL`:
 /// - Always allows remotely injected keys (`LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED`).
@@ -226,8 +313,12 @@ mod win_impl {
     const WM_ERASEBKGND: u32 = 0x0014;
     const WM_NCHITTEST: u32 = 0x0084;
     const WM_TIMER: u32 = 0x0113;
+    const WM_USER: u32 = 0x0400;
     const WM_APP_APPLY: u32 = 0x8001;
     const WM_APP_SHUTDOWN: u32 = 0x8002;
+    const PM_NOREMOVE: u32 = 0x0000;
+    const UOI_NAME: i32 = 2;
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
 
     const HTTRANSPARENT: isize = -1;
 
@@ -255,10 +346,6 @@ mod win_impl {
     const WH_MOUSE_LL: i32 = 14;
     const HC_ACTION: i32 = 0;
 
-    const VK_SHIFT: i32 = 0x10;
-    const VK_CONTROL: i32 = 0x11;
-    const VK_MENU: i32 = 0x12;
-
     const TRANSPARENT_BK: i32 = 1;
     const DT_CENTER: u32 = 0x0000_0001;
     const DT_VCENTER: u32 = 0x0000_0004;
@@ -267,6 +354,7 @@ mod win_impl {
     const TIMER_REASSERT_ID: usize = 1;
 
     static HOOK_BLOCK_INPUT: AtomicBool = AtomicBool::new(false);
+    static PHYS_MOD_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     static WORKER_THREAD_ID: std::sync::atomic::AtomicU32 =
         std::sync::atomic::AtomicU32::new(0);
 
@@ -390,6 +478,13 @@ mod win_impl {
         fn SetWindowDisplayAffinity(hwnd: isize, affinity: u32) -> i32;
         fn SetLayeredWindowAttributes(hwnd: isize, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
         fn DefWindowProcW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn PeekMessageW(
+            msg: *mut Msg,
+            hwnd: isize,
+            filter_min: u32,
+            filter_max: u32,
+            remove_msg: u32,
+        ) -> i32;
         fn GetMessageW(msg: *mut Msg, hwnd: isize, filter_min: u32, filter_max: u32) -> i32;
         fn TranslateMessage(msg: *const Msg) -> i32;
         fn DispatchMessageW(msg: *const Msg) -> isize;
@@ -417,10 +512,42 @@ mod win_impl {
         ) -> isize;
         fn UnhookWindowsHookEx(hhk: isize) -> i32;
         fn CallNextHookEx(hhk: isize, code: i32, w_param: usize, l_param: isize) -> isize;
-        fn GetAsyncKeyState(vkey: i32) -> i16;
         fn OpenInputDesktop(flags: u32, inherit: i32, access: u32) -> isize;
+        fn GetUserObjectInformationW(
+            hobj: isize,
+            index: i32,
+            info: *mut c_void,
+            length: u32,
+            length_needed: *mut u32,
+        ) -> i32;
         fn SetThreadDesktop(hdesk: isize) -> i32;
         fn CloseDesktop(hdesk: isize) -> i32;
+    }
+
+    fn is_input_desktop_default() -> bool {
+        unsafe {
+            let hdesk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+            if hdesk == 0 {
+                // Access denied / switched to Winlogon secure desktop (e.g. Ctrl+Alt+Del).
+                return false;
+            }
+            let mut buf = [0u16; 64];
+            let mut needed = 0u32;
+            let ok = GetUserObjectInformationW(
+                hdesk,
+                UOI_NAME,
+                buf.as_mut_ptr() as *mut c_void,
+                (buf.len() * std::mem::size_of::<u16>()) as u32,
+                &mut needed,
+            ) != 0;
+            let _ = CloseDesktop(hdesk);
+            if !ok {
+                return false;
+            }
+            let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let name = String::from_utf16_lossy(&buf[..nul]);
+            name.eq_ignore_ascii_case("Default")
+        }
     }
 
     fn utf16_z(s: &str) -> Vec<u16> {
@@ -493,6 +620,18 @@ mod win_impl {
             }
             WM_TIMER => {
                 if w_param == TIMER_REASSERT_ID {
+                    // If the user switched to the secure Winlogon desktop (Ctrl+Alt+Del / Lock),
+                    // auto-teardown curtain & hooks immediately so the physical console is never trapped.
+                    if !is_input_desktop_default() {
+                        HOOK_BLOCK_INPUT.store(false, Ordering::Release);
+                        PHYS_MOD_MASK.store(0, Ordering::Release);
+                        EMERGENCY_UNLOCKED.store(true, Ordering::Release);
+                        let tid = WORKER_THREAD_ID.load(Ordering::Acquire);
+                        if tid != 0 {
+                            PostThreadMessageW(tid, WM_APP_SHUTDOWN, 0, 0);
+                        }
+                        return 0;
+                    }
                     let (vx, vy, vw, vh) = virtual_screen_bounds();
                     if vw > 0 && vh > 0 {
                         SetWindowPos(
@@ -520,13 +659,15 @@ mod win_impl {
     ) -> isize {
         if code == HC_ACTION && HOOK_BLOCK_INPUT.load(Ordering::Acquire) && l_param != 0 {
             let info = &*(l_param as *const KbdLlHookStruct);
-            let ctrl = (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
-            let alt = (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0;
-            let shift = (GetAsyncKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
-            match decide_keyboard_ll(info.vk_code, info.flags, ctrl, alt, shift) {
+            let prev_mask = PHYS_MOD_MASK.load(Ordering::Acquire);
+            let (next_mask, decision) =
+                evaluate_keyboard_ll_event(prev_mask, w_param, info.vk_code, info.flags);
+            PHYS_MOD_MASK.store(next_mask, Ordering::Release);
+            match decision {
                 KeyboardHookDecision::Allow => {}
                 KeyboardHookDecision::EmergencyUnlock => {
                     HOOK_BLOCK_INPUT.store(false, Ordering::Release);
+                    PHYS_MOD_MASK.store(0, Ordering::Release);
                     EMERGENCY_UNLOCKED.store(true, Ordering::Release);
                     let tid = WORKER_THREAD_ID.load(Ordering::Acquire);
                     if tid != 0 {
@@ -588,8 +729,12 @@ mod win_impl {
                     let tid = unsafe { GetCurrentThreadId() };
                     WORKER_THREAD_ID.store(tid, Ordering::Release);
 
-                    // Force thread message queue creation before signaling readiness.
+                    // Force Win32 thread message queue creation BEFORE signaling readiness so the
+                    // caller's first `PostThreadMessageW` can never race and get dropped.
                     let mut dummy_msg = Msg::default();
+                    unsafe {
+                        let _ = PeekMessageW(&mut dummy_msg, 0, WM_USER, WM_USER, PM_NOREMOVE);
+                    }
                     let _ = ready_tx.send(tid);
 
                     let class_name = utf16_z("AetherDeskPrivacyCurtainClass");
@@ -626,6 +771,7 @@ mod win_impl {
                     };
                     let remove_hooks = |kh: &mut isize, mh: &mut isize| {
                         HOOK_BLOCK_INPUT.store(false, Ordering::Release);
+                        PHYS_MOD_MASK.store(0, Ordering::Release);
                         if *kh != 0 {
                             unsafe {
                                 UnhookWindowsHookEx(*kh);
@@ -768,6 +914,7 @@ mod win_impl {
                                             };
                                         }
                                         if kbd_hook != 0 || mouse_hook != 0 {
+                                            PHYS_MOD_MASK.store(0, Ordering::Release);
                                             HOOK_BLOCK_INPUT.store(true, Ordering::Release);
                                         } else {
                                             let err = unsafe { GetLastError() };
@@ -885,10 +1032,19 @@ mod win_impl {
 
         pub fn shutdown(&mut self) {
             HOOK_BLOCK_INPUT.store(false, Ordering::Release);
+            PHYS_MOD_MASK.store(0, Ordering::Release);
             if self.thread_id != 0 {
-                unsafe {
-                    PostThreadMessageW(self.thread_id, WM_APP_SHUTDOWN, 0, 0);
-                    PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+                for _ in 0..5 {
+                    let posted = unsafe {
+                        PostThreadMessageW(self.thread_id, WM_APP_SHUTDOWN, 0, 0) != 0
+                    };
+                    unsafe {
+                        let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+                    }
+                    if posted {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
             }
             self.req_tx = None;
@@ -944,5 +1100,52 @@ mod tests {
         assert!(!should_block_mouse_ll(LLMHF_INJECTED_FLAG));
         assert!(!should_block_mouse_ll(LLMHF_LOWER_IL_INJECTED_FLAG));
         assert!(should_block_mouse_ll(0));
+    }
+
+    #[test]
+    fn counterexample_3c_swallowed_physical_modifiers_still_trigger_emergency_unlock() {
+        // Simulates physical Ctrl + Alt + Shift + End when WH_KEYBOARD_LL swallows every physical
+        // modifier key (so GetAsyncKeyState would return 0!). Internal state tracking must still
+        // recognize Ctrl+Alt+Shift+End and unlock immediately.
+        let mut mask = 0u8;
+
+        let (m, d) = evaluate_keyboard_ll_event(mask, WM_KEYDOWN_MSG, VK_LCONTROL_CODE, 0);
+        mask = m;
+        assert_eq!(d, KeyboardHookDecision::BlockPhysical);
+
+        let (m, d) = evaluate_keyboard_ll_event(mask, WM_SYSKEYDOWN_MSG, VK_LMENU_CODE, 0);
+        mask = m;
+        assert_eq!(d, KeyboardHookDecision::BlockPhysical);
+
+        // Ctrl+Alt+Del must pass through even while Ctrl+Alt were swallowed.
+        let (m, d) = evaluate_keyboard_ll_event(mask, WM_SYSKEYDOWN_MSG, VK_DELETE_CODE, 0);
+        mask = m;
+        assert_eq!(d, KeyboardHookDecision::Allow);
+
+        // Hold Shift, then press End -> MUST trigger EmergencyUnlock!
+        let (m, d) = evaluate_keyboard_ll_event(mask, WM_SYSKEYDOWN_MSG, VK_LSHIFT_CODE, 0);
+        mask = m;
+        assert_eq!(d, KeyboardHookDecision::BlockPhysical);
+
+        let (m, d) = evaluate_keyboard_ll_event(mask, WM_SYSKEYDOWN_MSG, VK_END_CODE, 0);
+        mask = m;
+        assert_eq!(d, KeyboardHookDecision::EmergencyUnlock);
+
+        // Releasing Shift clears its bit so a subsequent End no longer unlocks.
+        let (m, _) =
+            evaluate_keyboard_ll_event(mask, WM_KEYUP_MSG, VK_LSHIFT_CODE, LLKHF_UP_FLAG);
+        mask = m;
+        let (_, d) = evaluate_keyboard_ll_event(mask, WM_SYSKEYDOWN_MSG, VK_END_CODE, 0);
+        assert_eq!(d, KeyboardHookDecision::BlockPhysical);
+
+        // Remote injected modifier release must NOT corrupt physical modifier tracking.
+        let (m2, d2) = evaluate_keyboard_ll_event(
+            mask,
+            WM_KEYUP_MSG,
+            VK_LCONTROL_CODE,
+            LLKHF_INJECTED_FLAG | LLKHF_UP_FLAG,
+        );
+        assert_eq!(m2, mask);
+        assert_eq!(d2, KeyboardHookDecision::Allow);
     }
 }

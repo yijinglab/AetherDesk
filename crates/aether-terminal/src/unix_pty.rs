@@ -300,6 +300,15 @@ impl UnixPty {
             }
             let _ = libc::ioctl(slave_fd, libc::TIOCSWINSZ as _, &ws);
 
+            let max_fd = {
+                let lim = libc::sysconf(libc::_SC_OPEN_MAX);
+                if lim > 0 {
+                    (lim as libc::c_int).clamp(1024, 65_536)
+                } else {
+                    4096
+                }
+            };
+
             let pid = libc::fork();
             if pid < 0 {
                 let err = std::io::Error::last_os_error();
@@ -319,9 +328,16 @@ impl UnixPty {
                 if slave_fd > 2 {
                     libc::close(slave_fd);
                 }
-                // Close any inherited non-stdio file descriptors (sockets, pipes, GPU FDs).
-                for fd in 3..1024 {
-                    libc::close(fd);
+                // Close ALL inherited non-stdio file descriptors (including high-numbered sockets,
+                // pipes, GPU / PipeWire / QUIC FDs above 1024).
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                let closed_via_range = libc::syscall(436 as libc::c_long, 3u32, u32::MAX, 0u32) == 0;
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                let closed_via_range = false;
+                if !closed_via_range {
+                    for fd in 3..max_fd {
+                        libc::close(fd);
+                    }
                 }
                 let _ = libc::chdir(c_home.as_ptr());
                 libc::setenv(c_path_k.as_ptr(), c_path_v.as_ptr(), 1);

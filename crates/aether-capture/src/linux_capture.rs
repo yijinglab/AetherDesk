@@ -353,8 +353,11 @@ fn copy_shm_to_bgra_and_hash(buf: &ShmMemBuf, y_inv: bool) -> Option<(u32, u32, 
         return None;
     }
     let stride = buf.stride as usize;
-    let row_bytes = even_w * 4;
-    if stride < row_bytes || buf.len < stride.saturating_mul(even_h) || buf.ptr.is_null() {
+    let row_bytes = even_w.checked_mul(4)?;
+    // When `y_inv` is set, row 0 reads from `buf.height - 1`, so require full `buf.height * stride`.
+    let required_rows = if y_inv { buf.height as usize } else { even_h };
+    let required_bytes = stride.checked_mul(required_rows)?;
+    if stride < row_bytes || buf.len < required_bytes || buf.ptr.is_null() {
         return None;
     }
 
@@ -1689,6 +1692,7 @@ struct GstPipewireApi {
     gst_buffer_extract: unsafe extern "C" fn(*mut c_void, usize, *mut c_void, usize) -> usize,
     gst_object_unref: unsafe extern "C" fn(*mut c_void),
     gst_mini_object_unref: unsafe extern "C" fn(*mut c_void),
+    g_error_free: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
 unsafe impl Send for GstPipewireApi {}
@@ -1718,11 +1722,29 @@ impl GstPipewireApi {
                     std::mem::transmute(p)
                 }};
             }
+            let g_error_free: Option<unsafe extern "C" fn(*mut c_void)> = {
+                let p = libc::dlsym(gst, b"g_error_free\0".as_ptr() as *const c_char);
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute(p))
+                }
+            };
             let init: unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char, *mut *mut c_void) -> c_int =
                 sym!(gst, "gst_init_check");
             let mut err: *mut c_void = ptr::null_mut();
             if init(ptr::null_mut(), ptr::null_mut(), &mut err) == 0 {
+                if !err.is_null() {
+                    if let Some(free_fn) = g_error_free {
+                        free_fn(err);
+                    }
+                }
                 return None;
+            }
+            if !err.is_null() {
+                if let Some(free_fn) = g_error_free {
+                    free_fn(err);
+                }
             }
             Some(GstPipewireApi {
                 _gst: gst,
@@ -1743,6 +1765,7 @@ impl GstPipewireApi {
                 gst_buffer_extract: sym!(gst, "gst_buffer_extract"),
                 gst_object_unref: sym!(gst, "gst_object_unref"),
                 gst_mini_object_unref: sym!(gst, "gst_mini_object_unref"),
+                g_error_free,
             })
         })
         .as_ref()
@@ -1809,6 +1832,11 @@ impl PortalPipewireCapturer {
             };
             let mut err: *mut c_void = ptr::null_mut();
             let pipeline = (api.gst_parse_launch)(c_desc.as_ptr(), &mut err);
+            if !err.is_null() {
+                if let Some(free_fn) = api.g_error_free {
+                    free_fn(err);
+                }
+            }
             if pipeline.is_null() {
                 last_err = format!("gst_parse_launch failed ({desc})");
                 continue;
@@ -1816,12 +1844,14 @@ impl PortalPipewireCapturer {
             let appsink =
                 (api.gst_bin_get_by_name)(pipeline, b"sink\0".as_ptr() as *const c_char);
             if appsink.is_null() {
+                let _ = (api.gst_element_set_state)(pipeline, 1);
                 (api.gst_object_unref)(pipeline);
                 last_err = "pipewiresrc appsink missing".into();
                 continue;
             }
             let bus = (api.gst_element_get_bus)(pipeline);
             if (api.gst_element_set_state)(pipeline, 4) == 0 {
+                let _ = (api.gst_element_set_state)(pipeline, 1);
                 if !bus.is_null() {
                     (api.gst_object_unref)(bus);
                 }
@@ -2345,6 +2375,21 @@ impl X11Api {
             } else {
                 None
             };
+            // Install a process-wide non-fatal X11 error handler once so transient `BadMatch`
+            // during monitor resize/unplug returns NULL from `XGetImage` instead of aborting!
+            let set_err_ptr = libc::dlsym(x11, b"XSetErrorHandler\0".as_ptr() as *const c_char);
+            if !set_err_ptr.is_null() {
+                type XErrFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+                type SetErrFn = unsafe extern "C" fn(Option<XErrFn>) -> *mut c_void;
+                unsafe extern "C" fn x11_nonfatal_error_handler(
+                    _dpy: *mut c_void,
+                    _ev: *mut c_void,
+                ) -> c_int {
+                    0
+                }
+                let set_err: SetErrFn = std::mem::transmute(set_err_ptr);
+                let _ = set_err(Some(x11_nonfatal_error_handler));
+            }
             Some(X11Api {
                 _x11: x11,
                 _xrr: xrr,
@@ -2441,10 +2486,20 @@ impl X11Capturer {
                 2, // ZPixmap
             );
             let frame = if !img.is_null() {
-                let bpl = (*img).bytes_per_line as usize;
+                let img_w = (*img).width;
+                let img_h = (*img).height;
+                let bpl_raw = (*img).bytes_per_line;
                 let bpp = (*img).bits_per_pixel;
-                let row_bytes = (w as usize) * 4;
-                let out = if bpp == 32 && !(*img).data.is_null() && bpl >= row_bytes {
+                let row_bytes = (w as usize).checked_mul(4);
+                let out = if bpp == 32
+                    && !(*img).data.is_null()
+                    && img_w >= w as c_int
+                    && img_h >= h as c_int
+                    && bpl_raw > 0
+                    && row_bytes.is_some_and(|rb| (bpl_raw as usize) >= rb)
+                {
+                    let bpl = bpl_raw as usize;
+                    let row_bytes = row_bytes.unwrap();
                     let mut bgra = vec![0u8; row_bytes * (h as usize)];
                     for r in 0..(h as usize) {
                         ptr::copy_nonoverlapping(
@@ -2776,6 +2831,7 @@ impl LinuxCapturer {
                 if let Some(fresh) = list_x11_displays() {
                     if !fresh.is_empty() {
                         x11.monitors = fresh;
+                        x11.active_index = x11.active_index.min(x11.monitors.len() - 1);
                     }
                 }
                 if let Some(pos) = x11
@@ -2786,6 +2842,8 @@ impl LinuxCapturer {
                     x11.active_index = pos;
                 } else if x11.monitors.len() >= 2 {
                     x11.active_index = x11.monitors.len() - 1;
+                } else {
+                    x11.active_index = 0;
                 }
                 let info = x11.info();
                 self.cached_name = info.name;

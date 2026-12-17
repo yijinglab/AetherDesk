@@ -1895,4 +1895,90 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn counterexample_1_forged_manifest_and_rollback_rejected_by_elevated_verifier() {
+        use std::collections::BTreeMap;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "aether_ce1_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).expect("create temp test dir");
+        let staged = tmp.join("evil.bin");
+        let manifest_path = tmp.join("release-manifest.json");
+        let sig_path = tmp.join("release-manifest.json.sig");
+        fs::write(&staged, b"not-an-official-binary").unwrap();
+
+        // 1. Rollback / same-version install attempt MUST be rejected immediately.
+        let same_ver = current_version_tag();
+        let rollback_err =
+            install_staged_binary_only(&staged, &manifest_path, &sig_path, &same_ver)
+                .expect_err("same-version elevated swap must be rejected");
+        assert!(
+            rollback_err.to_string().contains("拒绝降级"),
+            "unexpected rollback error: {rollback_err:#}"
+        );
+        let older_err = install_staged_binary_only(&staged, &manifest_path, &sig_path, "v0.1.0")
+            .expect_err("downgrade elevated swap must be rejected");
+        assert!(
+            older_err.to_string().contains("拒绝降级"),
+            "unexpected downgrade error: {older_err:#}"
+        );
+
+        // 2. Attacker-signed Ed25519 manifest for a higher version (`v9.9.9`) with matching
+        //    SHA-256 of attacker's staged binary MUST fail closed against compiled-in official keys.
+        let (attacker_sk, _attacker_pk) = aether_crypto::generate_release_signing_key();
+        let mut assets = BTreeMap::new();
+        assets.insert(
+            GITHUB_RELEASE_ASSET_NAME.to_string(),
+            aether_crypto::ReleaseAssetEntry {
+                size: 2_000_000,
+                sha256: sha256_hex(b"not-an-official-binary"),
+            },
+        );
+        let forged = ReleaseManifest {
+            schema: aether_crypto::RELEASE_MANIFEST_SCHEMA_V1,
+            repo: aether_crypto::OFFICIAL_RELEASE_REPO.to_string(),
+            version: "v9.9.9".to_string(),
+            published_at_unix: 1_750_000_000,
+            key_id: aether_crypto::RELEASE_DEFAULT_KEY_ID.to_string(),
+            assets,
+            deltas: Vec::new(),
+        };
+        let forged_bytes = serde_json::to_vec(&forged).unwrap();
+        let forged_sig = aether_crypto::sign_release_manifest_bytes(
+            &forged_bytes,
+            &attacker_sk,
+            aether_crypto::RELEASE_DEFAULT_KEY_ID,
+        )
+        .unwrap();
+        let forged_sig_bytes = serde_json::to_vec(&forged_sig).unwrap();
+        fs::write(&manifest_path, &forged_bytes).unwrap();
+        fs::write(&sig_path, &forged_sig_bytes).unwrap();
+
+        let forged_err = install_staged_binary_only(&staged, &manifest_path, &sig_path, "v9.9.9")
+            .expect_err("attacker-signed manifest must fail Ed25519 verification");
+        assert!(
+            forged_err.to_string().contains("Ed25519"),
+            "unexpected forged-sig error: {forged_err:#}"
+        );
+
+        // 3. On Unix, symlink passed to `open_read_locked` MUST be rejected via O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            let link_path = tmp.join("evil_symlink.json");
+            std::os::unix::fs::symlink(&manifest_path, &link_path).unwrap();
+            assert!(
+                open_read_locked(&link_path).is_err(),
+                "symlink must be rejected by O_NOFOLLOW"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

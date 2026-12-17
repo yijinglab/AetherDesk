@@ -150,6 +150,8 @@ extern "C" {
     fn CVPixelBufferGetHeight(pb: CVPixelBufferRef) -> usize;
     fn CVPixelBufferGetPixelFormatType(pb: CVPixelBufferRef) -> u32;
     fn CVPixelBufferGetPlaneCount(pb: CVPixelBufferRef) -> usize;
+    fn CVPixelBufferGetWidthOfPlane(pb: CVPixelBufferRef, plane_index: usize) -> usize;
+    fn CVPixelBufferGetHeightOfPlane(pb: CVPixelBufferRef, plane_index: usize) -> usize;
     fn CVPixelBufferGetBaseAddress(pb: CVPixelBufferRef) -> *mut c_void;
     fn CVPixelBufferGetBytesPerRow(pb: CVPixelBufferRef) -> usize;
     fn CVPixelBufferGetBaseAddressOfPlane(pb: CVPixelBufferRef, plane_index: usize) -> *mut c_void;
@@ -205,6 +207,12 @@ extern "C" {
         data_length: usize,
         flags: u32,
         block_buffer_out: *mut CMBlockBufferRef,
+    ) -> OSStatus;
+    fn CMBlockBufferReplaceDataBytes(
+        source_bytes: *const c_void,
+        destination_buffer: CMBlockBufferRef,
+        offset_into_destination: usize,
+        data_length: usize,
     ) -> OSStatus;
     fn CMBlockBufferGetDataLength(the_buffer: CMBlockBufferRef) -> usize;
     fn CMBlockBufferCopyDataBytes(
@@ -279,6 +287,9 @@ extern "C" {
         info_flags_out: *mut u32,
     ) -> OSStatus;
     fn VTDecompressionSessionWaitForAsynchronousFrames(
+        session: VTDecompressionSessionRef,
+    ) -> OSStatus;
+    fn VTDecompressionSessionFinishDelayedFrames(
         session: VTDecompressionSessionRef,
     ) -> OSStatus;
     fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
@@ -575,18 +586,21 @@ struct DecodeCallbackSlot {
 }
 
 unsafe extern "C" fn vt_decode_output_cb(
-    _refcon: *mut c_void,
-    source_frame_ref_con: *mut c_void,
+    decompression_output_ref_con: *mut c_void,
+    _source_frame_ref_con: *mut c_void,
     status: OSStatus,
     _info_flags: u32,
     image_buffer: CVImageBufferRef,
     _pts: CMTime,
     _dur: CMTime,
 ) {
-    if source_frame_ref_con.is_null() {
+    if decompression_output_ref_con.is_null() {
         return;
     }
-    let slot = &mut *(source_frame_ref_con as *mut DecodeCallbackSlot);
+    let slot_lock = &*(decompression_output_ref_con as *const Mutex<DecodeCallbackSlot>);
+    let Ok(mut slot) = slot_lock.lock() else {
+        return;
+    };
     slot.last_status = status;
     if status != 0 || image_buffer.is_null() {
         return;
@@ -635,8 +649,16 @@ unsafe extern "C" fn vt_decode_output_cb(
         let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(pb, 1) as *const u8;
         let y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
         let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-        if !y_ptr.is_null() && !uv_ptr.is_null() && y_stride >= even_w && uv_stride >= even_w {
-            let ch = even_h / 2;
+        let y_ph = CVPixelBufferGetHeightOfPlane(pb, 0);
+        let uv_ph = CVPixelBufferGetHeightOfPlane(pb, 1);
+        let ch = even_h / 2;
+        if !y_ptr.is_null()
+            && !uv_ptr.is_null()
+            && y_stride >= even_w
+            && uv_stride >= even_w
+            && y_ph >= even_h
+            && uv_ph >= ch
+        {
             let mut out = slot.recycle.take().unwrap_or_else(|| DecodedYuvPlanes {
                 width: 0,
                 height: 0,
@@ -689,6 +711,9 @@ pub struct VtDecoder {
     codec: VideoCodec,
     session: VTDecompressionSessionRef,
     fmt_desc: CMVideoFormatDescriptionRef,
+    /// Heap-owned callback state outliving every `VTDecompressionSession` callback (freed in
+    /// `Drop` strictly after `VTDecompressionSessionFinishDelayedFrames` + `Invalidate`).
+    cb_slot: *mut Mutex<DecodeCallbackSlot>,
     using_hw: bool,
     vps: Vec<u8>,
     sps: Vec<u8>,
@@ -729,10 +754,17 @@ impl VtDecoder {
         // Do not reject HEVC early solely because `VTIsHardwareDecodeSupported` transiently
         // returns 0 during Intel dual-GPU switching; `rebuild_format_and_session` probes real HW
         // acceleration and updates `self.using_hw` from the live decompression session.
+        let cb_slot = Box::into_raw(Box::new(Mutex::new(DecodeCallbackSlot {
+            bt709: false,
+            recycle: None,
+            output: None,
+            last_status: 0,
+        })));
         Ok(Self {
             codec,
             session: ptr::null_mut(),
             fmt_desc: ptr::null(),
+            cb_slot,
             using_hw: hw_reported,
             vps: Vec::new(),
             sps: Vec::new(),
@@ -809,6 +841,7 @@ impl VtDecoder {
             }
 
             if !self.session.is_null() {
+                let _ = VTDecompressionSessionFinishDelayedFrames(self.session);
                 VTDecompressionSessionInvalidate(self.session);
                 CFRelease(self.session as CFTypeRef);
                 self.session = ptr::null_mut();
@@ -846,7 +879,7 @@ impl VtDecoder {
             }
             let cb_rec = VTDecompressionOutputCallbackRecord {
                 callback: vt_decode_output_cb,
-                refcon: ptr::null_mut(),
+                refcon: self.cb_slot as *mut c_void,
             };
             let mut new_sess: VTDecompressionSessionRef = ptr::null_mut();
             let sess_st = VTDecompressionSessionCreate(
@@ -978,28 +1011,43 @@ impl VtDecoder {
             return Ok(None);
         }
 
-        let mut slot = DecodeCallbackSlot {
-            bt709,
-            recycle,
-            output: None,
-            last_status: 0,
-        };
-
         unsafe {
+            if let Ok(mut slot) = (*self.cb_slot).lock() {
+                slot.bt709 = bt709;
+                slot.recycle = recycle;
+                slot.output = None;
+                slot.last_status = 0;
+            }
+
+            // Allocate a CoreMedia-owned CMBlockBuffer and copy `self.avcc_buf` into it so
+            // delayed VideoToolbox frames can never read dangling `Vec<u8>` memory after return.
+            const K_CM_BLOCK_BUFFER_ASSURE_MEMORY_NOW_FLAG: u32 = 1 << 0;
             let mut block_buf: CMBlockBufferRef = ptr::null_mut();
             let bb_st = CMBlockBufferCreateWithMemoryBlock(
                 kCFAllocatorDefault,
-                self.avcc_buf.as_mut_ptr() as *mut c_void,
+                ptr::null_mut(),
                 self.avcc_buf.len(),
-                kCFAllocatorNull,
+                kCFAllocatorDefault,
                 ptr::null(),
                 0,
                 self.avcc_buf.len(),
-                0,
+                K_CM_BLOCK_BUFFER_ASSURE_MEMORY_NOW_FLAG,
                 &mut block_buf,
             );
             if bb_st != 0 || block_buf.is_null() {
                 return Err(format!("CMBlockBufferCreate failed (OSStatus={bb_st})"));
+            }
+            let cp_st = CMBlockBufferReplaceDataBytes(
+                self.avcc_buf.as_ptr() as *const c_void,
+                block_buf,
+                0,
+                self.avcc_buf.len(),
+            );
+            if cp_st != 0 {
+                CFRelease(block_buf as CFTypeRef);
+                return Err(format!(
+                    "CMBlockBufferReplaceDataBytes failed (OSStatus={cp_st})"
+                ));
             }
 
             self.frame_idx += 1;
@@ -1036,10 +1084,14 @@ impl VtDecoder {
                 self.session,
                 sbuf,
                 0, // synchronous decode
-                (&mut slot as *mut DecodeCallbackSlot) as *mut c_void,
+                ptr::null_mut(),
                 &mut info_flags,
             );
-            if slot.output.is_none() {
+            let has_output = (*self.cb_slot)
+                .lock()
+                .map(|g| g.output.is_some())
+                .unwrap_or(false);
+            if !has_output {
                 let _ = VTDecompressionSessionWaitForAsynchronousFrames(self.session);
             }
             CFRelease(sbuf as CFTypeRef);
@@ -1049,15 +1101,20 @@ impl VtDecoder {
                     "VTDecompressionSessionDecodeFrame failed (OSStatus={dec_st})"
                 ));
             }
-            if slot.last_status != 0 {
+            let (out, last_status) = match (*self.cb_slot).lock() {
+                Ok(mut slot) => {
+                    slot.recycle = None;
+                    (slot.output.take(), slot.last_status)
+                }
+                Err(_) => (None, 0),
+            };
+            if last_status != 0 {
                 return Err(format!(
-                    "VideoToolbox decode callback error (OSStatus={})",
-                    slot.last_status
+                    "VideoToolbox decode callback error (OSStatus={last_status})"
                 ));
             }
+            Ok(out)
         }
-
-        Ok(slot.output)
     }
 }
 
@@ -1065,6 +1122,7 @@ impl Drop for VtDecoder {
     fn drop(&mut self) {
         unsafe {
             if !self.session.is_null() {
+                let _ = VTDecompressionSessionFinishDelayedFrames(self.session);
                 VTDecompressionSessionInvalidate(self.session);
                 CFRelease(self.session as CFTypeRef);
                 self.session = ptr::null_mut();
@@ -1072,6 +1130,10 @@ impl Drop for VtDecoder {
             if !self.fmt_desc.is_null() {
                 CFRelease(self.fmt_desc);
                 self.fmt_desc = ptr::null();
+            }
+            if !self.cb_slot.is_null() {
+                let _ = Box::from_raw(self.cb_slot);
+                self.cb_slot = ptr::null_mut();
             }
         }
     }
@@ -2025,8 +2087,9 @@ impl Drop for VtEncoder {
     fn drop(&mut self) {
         unsafe {
             if !self.session.is_null() {
-                // `VTCompressionSessionInvalidate` synchronously waits for any active output
-                // callback to finish before returning, guaranteeing `cb_refcon` is safe to drop.
+                // Flush all in-flight asynchronous encode frames and invalidate synchronously
+                // before dropping `cb_refcon`, eliminating callback UAF during encoder teardown.
+                let _ = VTCompressionSessionCompleteFrames(self.session, K_CM_TIME_INVALID);
                 VTCompressionSessionInvalidate(self.session);
                 CFRelease(self.session as CFTypeRef);
                 self.session = ptr::null_mut();
