@@ -363,12 +363,14 @@ unsafe fn stop_sc_stream_and_wait(stream: *mut Object) {
     let _: () = msg_send![stream, stopCaptureWithCompletionHandler: &*stop_block];
     {
         let (lock, cv) = &*sync_state;
-        if let Ok(guard) = lock.lock() {
+        let guard_res = lock.lock();
+        if let Ok(guard) = guard_res {
             if !*guard {
                 let _ = cv.wait_timeout_while(guard, Duration::from_secs(2), |done| !*done);
             }
         }
     }
+    drop(sync_state);
 }
 
 const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
