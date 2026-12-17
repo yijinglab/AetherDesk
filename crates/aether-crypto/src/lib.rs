@@ -658,10 +658,13 @@ impl HostPakeHandshake {
     }
 }
 
-fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
     let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= std::hint::black_box(a[i]) ^ std::hint::black_box(b[i]);
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x) ^ std::hint::black_box(y);
     }
     std::hint::black_box(diff) == 0
 }
