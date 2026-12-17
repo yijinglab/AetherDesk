@@ -1048,13 +1048,61 @@ async fn bind_udp_for_gateway(local_v4: Ipv4Addr, gateway: SocketAddr) -> std::i
     UdpSocket::bind("0.0.0.0:0").await
 }
 
+/// Sets `IP_MULTICAST_IF` on a bound IPv4 UDP socket so Windows/Linux/macOS multi-NIC hosts
+/// transmit SSDP `239.255.255.250:1900` out of the exact `local_v4` physical LAN interface.
+fn set_ipv4_multicast_interface(std_sock: &std::net::UdpSocket, local_v4: Ipv4Addr) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let addr = local_v4.octets();
+        unsafe {
+            let _ = libc::setsockopt(
+                std_sock.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_MULTICAST_IF,
+                addr.as_ptr().cast(),
+                addr.len() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        let addr = local_v4.octets();
+        unsafe {
+            #[link(name = "ws2_32")]
+            extern "system" {
+                fn setsockopt(
+                    s: usize,
+                    level: i32,
+                    optname: i32,
+                    optval: *const u8,
+                    optlen: i32,
+                ) -> i32;
+            }
+            // IPPROTO_IP = 0, IP_MULTICAST_IF = 9 (Winsock2 ws2ipdef.h)
+            let _ = setsockopt(
+                std_sock.as_raw_socket() as usize,
+                0,
+                9,
+                addr.as_ptr(),
+                addr.len() as i32,
+            );
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (std_sock, local_v4);
+    }
+}
+
 /// Binds an SSDP multicast discovery socket explicitly pinned to `local_v4` (`bind` +
 /// `IP_MULTICAST_IF`) so Windows multi-NIC hosts always transmit `239.255.255.250:1900` on the
 /// intended physical LAN interface rather than a virtual switch.
 fn bind_ssdp_udp_for_lan(local_v4: Ipv4Addr) -> std::io::Result<UdpSocket> {
     let std_sock = std::net::UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(local_v4, 0)))?;
     std_sock.set_nonblocking(true)?;
-    let _ = std_sock.set_multicast_if_v4(&local_v4);
+    set_ipv4_multicast_interface(&std_sock, local_v4);
     let _ = std_sock.set_multicast_ttl_v4(2);
     UdpSocket::from_std(std_sock)
 }
