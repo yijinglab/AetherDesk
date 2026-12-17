@@ -84,6 +84,60 @@ mod imp {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetLastError() -> u32;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+        fn SetFileSecurityW(
+            lp_file_name: *const u16,
+            security_information: u32,
+            p_security_descriptor: *mut c_void,
+        ) -> i32;
+    }
+
+    fn harden_windows_dir_sddl(dir: &Path, sddl: &str) -> Result<(), VddError> {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const SDDL_REVISION_1: u32 = 1;
+        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(VddError::PnpControl(format!(
+                    "refusing to stage driver into symlink/reparse directory: {}",
+                    dir.display()
+                )));
+            }
+        }
+        std::fs::create_dir_all(dir)?;
+        let dir_w: Vec<u16> = dir
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let mut sd: *mut c_void = std::ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            ) != 0
+                && !sd.is_null()
+            {
+                let _ = SetFileSecurityW(dir_w.as_ptr(), DACL_SECURITY_INFORMATION, sd);
+                let _ = LocalFree(sd);
+            }
+        }
+        Ok(())
     }
 
     #[link(name = "crypt32")]
@@ -622,7 +676,8 @@ mod imp {
             .join("AetherDesk")
             .join("vdd_staging");
         let _ = std::fs::remove_dir_all(&staging_root);
-        std::fs::create_dir_all(&staging_root)?;
+        // Lock driver staging directory to SYSTEM + Administrators ONLY before extracting ZIP.
+        harden_windows_dir_sddl(&staging_root, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?;
 
         let zip_path = staging_root.join("VirtualDisplayDriver-x64.Driver.Only.zip");
         let extract_dir = staging_root.join("extracted");
@@ -642,7 +697,12 @@ mod imp {
             })?;
 
             let install_dir = PathBuf::from(DEFAULT_INSTALL_DIR);
-            std::fs::create_dir_all(&install_dir)?;
+            // Enforce SY+BA Full / Built-in Users Read+Execute-only before copying INF/CAT/DLL or
+            // trusting catalog certificates into LocalMachine\TrustedPublisher.
+            harden_windows_dir_sddl(
+                &install_dir,
+                "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)",
+            )?;
 
             let inf_dst = install_dir.join("MttVDD.inf");
             let cat_dst = install_dir.join("MttVDD.cat");

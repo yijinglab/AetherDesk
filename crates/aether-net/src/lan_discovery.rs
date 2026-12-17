@@ -9,11 +9,11 @@
 //!    dials directly over Zero-Trust QUIC + SPAKE2+ with zero signal server and zero relay.
 
 use crate::KnownPeerRecord;
-use aether_proto::normalize_short_code;
+use aether_proto::{derive_short_code_from_pubkey, normalize_short_code};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
 
 pub const LAN_DISCOVERY_PORT: u16 = 3479;
@@ -48,6 +48,33 @@ fn is_lan_advertisable(sock: &SocketAddr) -> bool {
     }
 }
 
+fn is_lan_or_private_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat_vpn = o[0] == 100 && (64..=127).contains(&o[1]);
+            v4.is_private() || v4.is_loopback() || v4.is_link_local() || is_cgnat_vpn
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn verify_announced_node_binding(norm_code: &str, node_id_hex: &str) -> bool {
+    if node_id_hex.len() != 64 {
+        return false;
+    }
+    let Ok(bytes) = hex::decode(node_id_hex) else {
+        return false;
+    };
+    let Ok(pk): Result<[u8; 32], _> = bytes.try_into() else {
+        return false;
+    };
+    derive_short_code_from_pubkey(&pk, 0) == norm_code
+}
+
 async fn run_responder_socket<F, S>(
     sock: UdpSocket,
     norm_code: String,
@@ -59,6 +86,9 @@ async fn run_responder_socket<F, S>(
     S: Future<Output = ()> + Send + 'static,
 {
     let mut buf = [0u8; 1024];
+    let mut rate_window_start = Instant::now();
+    let mut replies_in_window: u32 = 0;
+    const MAX_REPLIES_PER_SEC: u32 = 20;
     tokio::pin!(shutdown);
     loop {
         let recv_res = tokio::select! {
@@ -70,6 +100,11 @@ async fn run_responder_socket<F, S>(
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
+        // Never answer LAN discovery probes from public/routable WAN IPs (blocks UDP reflection
+        // amplification and internet-wide device fingerprinting).
+        if !is_lan_or_private_ip(peer.ip()) {
+            continue;
+        }
         let Ok(pkt) = serde_json::from_slice::<LanPacket>(&buf[..n]) else {
             continue;
         };
@@ -83,16 +118,19 @@ async fn run_responder_socket<F, S>(
         if !allowed {
             continue;
         }
+        if rate_window_start.elapsed() >= Duration::from_secs(1) {
+            rate_window_start = Instant::now();
+            replies_in_window = 0;
+        }
+        if replies_in_window >= MAX_REPLIES_PER_SEC {
+            continue;
+        }
         let all_addrs = addrs_fn();
-        let mut lan_addrs: Vec<SocketAddr> = all_addrs
-            .iter()
-            .copied()
+        let lan_addrs: Vec<SocketAddr> = all_addrs
+            .into_iter()
             .filter(is_lan_advertisable)
             .take(8)
             .collect();
-        if lan_addrs.is_empty() {
-            lan_addrs = all_addrs.into_iter().take(8).collect();
-        }
         if lan_addrs.is_empty() {
             continue;
         }
@@ -102,6 +140,7 @@ async fn run_responder_socket<F, S>(
             addrs: lan_addrs,
         };
         if let Ok(payload) = serde_json::to_vec(&reply) {
+            replies_in_window += 1;
             let _ = sock.send_to(&payload, peer).await;
         }
     }
@@ -153,8 +192,7 @@ pub fn spawn_host_responder<F>(
 
     // Best-effort IPv6 unicast direct-IP responder (for `fd00::x` / `::1` pure IPv6 LAN dials)
     tokio::spawn(async move {
-        let Ok(sock) =
-            UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, LAN_DISCOVERY_PORT))).await
+        let Ok(sock) = bind_ipv6_only_udp(SocketAddr::from((Ipv6Addr::UNSPECIFIED, LAN_DISCOVERY_PORT))).await
         else {
             return;
         };
@@ -168,6 +206,57 @@ pub fn spawn_host_responder<F>(
         )
         .await;
     });
+}
+
+async fn bind_ipv6_only_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::FromRawFd;
+        unsafe {
+            let fd = libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let one: libc::c_int = 1;
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_V6ONLY,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            let mut sin6: libc::sockaddr_in6 = std::mem::zeroed();
+            #[cfg(target_os = "macos")]
+            {
+                sin6.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+            }
+            sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sin6.sin6_port = addr.port().to_be();
+            if let IpAddr::V6(v6) = addr.ip() {
+                sin6.sin6_addr.s6_addr = v6.octets();
+            }
+            if libc::bind(
+                fd,
+                (&sin6 as *const libc::sockaddr_in6).cast(),
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+            ) != 0
+            {
+                let err = std::io::Error::last_os_error();
+                libc::close(fd);
+                return Err(err);
+            }
+            let std_sock = std::net::UdpSocket::from_raw_fd(fd);
+            return UdpSocket::from_std(std_sock);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        UdpSocket::bind(addr).await
+    }
 }
 
 /// Spawns a direct LAN responder bound to an explicit `bind_addr` (e.g. `127.0.0.1:0` in tests),
@@ -221,16 +310,24 @@ pub async fn probe_lan_peer(target_short_code: &str, timeout: Duration) -> Optio
         if now >= deadline {
             return None;
         }
-        let Ok(Ok((n, _from))) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
+        let Ok(Ok((n, from))) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
         else {
             return None;
         };
+        if !is_lan_or_private_ip(from.ip()) {
+            continue;
+        }
         if let Ok(LanPacket::Announce { code, node, addrs }) =
             serde_json::from_slice::<LanPacket>(&buf[..n])
         {
+            let safe_addrs: Vec<SocketAddr> = addrs
+                .into_iter()
+                .filter(is_lan_advertisable)
+                .take(8)
+                .collect();
             if normalize_short_code(&code).ok().as_deref() == Some(norm_code.as_str())
-                && node.len() == 64
-                && !addrs.is_empty()
+                && verify_announced_node_binding(&norm_code, &node)
+                && !safe_addrs.is_empty()
             {
                 let now_unix = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -240,7 +337,7 @@ pub async fn probe_lan_peer(target_short_code: &str, timeout: Duration) -> Optio
                     short_code: norm_code,
                     node_id_hex: node,
                     home_relay_url: None,
-                    direct_addrs: addrs,
+                    direct_addrs: safe_addrs,
                     updated_at_unix: now_unix,
                     alias: String::new(),
                     favorite: false,
@@ -282,25 +379,35 @@ pub async fn probe_lan_ip(
         }
         let step_deadline = (now + Duration::from_millis(220)).min(deadline);
         match tokio::time::timeout_at(step_deadline, sock.recv_from(&mut buf)).await {
-            Ok(Ok((n, _from))) => {
+            Ok(Ok((n, from))) => {
+                // Reject off-path UDP spoofers whose source IP does not match the probed target.
+                if from.ip().to_canonical() != target_ip.to_canonical() {
+                    continue;
+                }
                 if let Ok(LanPacket::Announce { code, node, addrs }) =
                     serde_json::from_slice::<LanPacket>(&buf[..n])
                 {
+                    let safe_addrs: Vec<SocketAddr> = addrs
+                        .into_iter()
+                        .filter(is_lan_advertisable)
+                        .take(8)
+                        .collect();
                     if let Ok(norm_code) = normalize_short_code(&code) {
-                        if node.len() == 64 && !addrs.is_empty() {
+                        if verify_announced_node_binding(&norm_code, &node) && !safe_addrs.is_empty()
+                        {
                             // Ensure the exact dialed IP + host's matching-family QUIC port is FIRST
                             // so routed VLANs / VPNs / multi-NIC hosts connect on the exact IP typed.
-                            let inferred_port = addrs
+                            let inferred_port = safe_addrs
                                 .iter()
                                 .find(|a| a.ip().is_ipv4() == target_ip.is_ipv4())
-                                .or_else(|| addrs.first())
+                                .or_else(|| safe_addrs.first())
                                 .map(SocketAddr::port)
                                 .unwrap_or(0);
-                            let mut ordered = Vec::with_capacity(addrs.len() + 1);
+                            let mut ordered = Vec::with_capacity(safe_addrs.len() + 1);
                             if inferred_port != 0 {
                                 ordered.push(SocketAddr::new(target_ip, inferred_port));
                             }
-                            for a in addrs {
+                            for a in safe_addrs {
                                 if !ordered.contains(&a) {
                                     ordered.push(a);
                                 }

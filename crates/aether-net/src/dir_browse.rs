@@ -14,6 +14,18 @@ use std::{
 pub(crate) async fn build_dir_listing_response(requested: Option<&str>) -> FileTransferFrame {
     let req_owned = requested.map(str::to_string);
     tokio::task::spawn_blocking(move || {
+        let _imp = match crate::enter_file_access_context() {
+            Ok(guard) => guard,
+            Err(err) => {
+                return FileTransferFrame::ListDirResponse {
+                    ok: false,
+                    resolved_path: String::new(),
+                    parent_path: None,
+                    entries: Vec::new(),
+                    error: Some(err.to_string()),
+                };
+            }
+        };
         let default_home = || -> PathBuf {
             #[cfg(target_os = "windows")]
             let fallback = PathBuf::from("C:\\");
@@ -203,6 +215,15 @@ pub(crate) async fn build_dir_listing_response(requested: Option<&str>) -> FileT
             Some(p) => PathBuf::from(p),
             None => default_home(),
         };
+        if crate::is_unsafe_unc_or_device_path(&target) {
+            return FileTransferFrame::ListDirResponse {
+                ok: false,
+                resolved_path: String::new(),
+                parent_path: None,
+                entries: Vec::new(),
+                error: Some("UNC or device paths are not permitted".into()),
+            };
+        }
 
         let read_dir = match std::fs::read_dir(&target) {
             Ok(rd) => rd,

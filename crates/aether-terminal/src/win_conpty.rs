@@ -570,6 +570,26 @@ impl WinConPty {
             }
 
             if !spawned {
+                // Fail closed when running as `NT AUTHORITY\SYSTEM` without an interactive console
+                // user token so remote sessions cannot obtain an unsolicited SYSTEM shell (unless
+                // an administrator explicitly opts in via `AETHER_ALLOW_SYSTEM_TERMINAL=1`).
+                let allow_system_fallback = matches!(
+                    std::env::var("AETHER_ALLOW_SYSTEM_TERMINAL")
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "1" | "true" | "yes"
+                );
+                if is_sys && !allow_system_fallback {
+                    DeleteProcThreadAttributeList(attr_buf.as_mut_ptr().cast());
+                    ClosePseudoConsole(hpc);
+                    let _ = CloseHandle(pty_in_wr);
+                    let _ = CloseHandle(pty_out_rd);
+                    anyhow::bail!(
+                        "当前处于无桌面用户登录状态，出于安全策略已拒绝以 SYSTEM 权限启动远程终端（请先解锁登录本机桌面用户）"
+                    );
+                }
                 let cwd_w = std::env::var("USERPROFILE")
                     .ok()
                     .filter(|p| Path::new(p).is_dir())

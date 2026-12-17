@@ -25,5 +25,8 @@ url.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 aether-relay = { path = "../aether-relay" }

@@ -253,8 +253,22 @@ mod tests {
         let resolved = client.resolve(&code).await.unwrap();
         assert_eq!(resolved, lease);
 
-        // Another attacker keypair attempting to overwrite the same short_code must get CONFLICT (false)
+        // Another attacker keypair attempting to pre-squat OR overwrite the victim's derived
+        // short_code must be rejected by SignedNodeLease::verify (401 Unauthorized) before
+        // touching the store.
         let attacker_key = SigningKey::from_bytes(&[99u8; 32]);
+        let victim2_key = SigningKey::from_bytes(&[42u8; 32]);
+        let victim2_code = derive_short_code_from_pubkey(victim2_key.verifying_key().as_bytes(), 0);
+        let presquat_lease = SignedNodeLease::sign_new(
+            &attacker_key,
+            victim2_code,
+            None,
+            vec![],
+            now,
+        )
+        .unwrap();
+        assert!(client.register_lease(&presquat_lease).await.is_err());
+
         let hijack_lease = SignedNodeLease::sign_new(
             &attacker_key,
             code,
@@ -263,6 +277,6 @@ mod tests {
             now,
         )
         .unwrap();
-        assert!(!client.register_lease(&hijack_lease).await.unwrap());
+        assert!(client.register_lease(&hijack_lease).await.is_err());
     }
 }

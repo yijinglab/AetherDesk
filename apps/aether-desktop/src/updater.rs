@@ -89,6 +89,8 @@ pub struct ReleaseUpdateInfo {
     pub expected_sha256: [u8; 32],
     pub release_notes: String,
     pub ed25519_verified: bool,
+    pub manifest_bytes: Vec<u8>,
+    pub manifest_sig_bytes: Vec<u8>,
     pub delta: Option<DeltaUpdatePlan>,
 }
 
@@ -351,6 +353,7 @@ async fn fetch_official_asset_size(
         })
 }
 
+#[allow(dead_code)]
 async fn fetch_official_sha256_and_size(
     client: &reqwest::Client,
     tag: &str,
@@ -381,17 +384,19 @@ async fn fetch_official_sha256_and_size(
     Ok((digest, size))
 }
 
-enum SignedManifestProbe {
-    /// Release contains a valid Ed25519-signed `release-manifest.json` + `.sig`.
-    Verified(ReleaseManifest),
-    /// Official GitHub confirmed 404 Not Found for BOTH manifest and signature (legacy release).
-    AbsentOnLegacyRelease,
+struct VerifiedManifestBundle {
+    manifest: ReleaseManifest,
+    manifest_bytes: Vec<u8>,
+    sig_bytes: Vec<u8>,
 }
 
+/// Fetches and strictly verifies the Ed25519-signed `release-manifest.json` + `.sig` against the
+/// compiled-in official verifying keys (`OFFICIAL_RELEASE_VERIFY_KEYS`). Always fails closed —
+/// never downgrades to unsigned `SHA256SUMS.txt` on missing files or transient HTTP errors.
 async fn fetch_and_verify_signed_manifest(
     client: &reqwest::Client,
     tag: &str,
-) -> anyhow::Result<SignedManifestProbe> {
+) -> anyhow::Result<VerifiedManifestBundle> {
     let manifest_url = canonical_asset_url(tag, RELEASE_MANIFEST_FILENAME);
     let sig_url = canonical_asset_url(tag, RELEASE_MANIFEST_SIG_FILENAME);
 
@@ -400,21 +405,12 @@ async fn fetch_and_verify_signed_manifest(
         client.get(&sig_url).send()
     );
 
-    let mut official_confirmed_signed_present = false;
     match (m_res, s_res) {
         (Ok(m_resp), Ok(s_resp)) => {
             let m_status = m_resp.status();
             let s_status = s_resp.status();
             let m_trusted = is_trusted_github_host(m_resp.url());
             let s_trusted = is_trusted_github_host(s_resp.url());
-
-            if m_trusted
-                && s_trusted
-                && m_status == reqwest::StatusCode::NOT_FOUND
-                && s_status == reqwest::StatusCode::NOT_FOUND
-            {
-                return Ok(SignedManifestProbe::AbsentOnLegacyRelease);
-            }
 
             if m_trusted && s_trusted && m_status.is_success() && s_status.is_success() {
                 let manifest_bytes =
@@ -430,29 +426,26 @@ async fn fetch_and_verify_signed_manifest(
                         .map_err(|e| {
                             anyhow::anyhow!("安全校验拦截：Ed25519 发布签名校验失败 ({e})")
                         })?;
-                return Ok(SignedManifestProbe::Verified(verified));
+                return Ok(VerifiedManifestBundle {
+                    manifest: verified,
+                    manifest_bytes,
+                    sig_bytes,
+                });
             }
 
-            // One file exists while its paired signature/manifest is missing -> block downgrade!
             if (m_trusted && m_status.is_success()) ^ (s_trusted && s_status.is_success()) {
                 anyhow::bail!(
-                    "安全校验拦截：检测到发布清单与 Ed25519 签名文件不完整（manifest={}, sig={}），已拒绝降级校验",
+                    "安全校验拦截：检测到发布清单与 Ed25519 签名文件不完整（manifest={}, sig={}），已拒绝更新",
                     m_status,
                     s_status
                 );
             }
         }
-        (Ok(r), Err(_)) | (Err(_), Ok(r)) => {
-            if is_trusted_github_host(r.url()) && r.status().is_success() {
-                official_confirmed_signed_present = true;
-            }
-        }
-        (Err(_), Err(_)) => {}
+        _ => {}
     }
 
-    // Direct GitHub CDN unreachable/throttled: because Ed25519 signature verification is performed
-    // offline against our pinned public keys (and bound to `tag` + `yijinglab/AetherDesk`),
-    // mirrors can safely transport `release-manifest.json` + `.sig` without any trust in mirrors.
+    // Direct GitHub CDN unreachable/throttled: mirrors can safely transport `release-manifest.json`
+    // + `.sig` ONLY because offline Ed25519 verification is mandatory against pinned public keys.
     let manifest_mirrors = mirror_download_candidates(&manifest_url);
     let sig_mirrors = mirror_download_candidates(&sig_url);
     let mut saw_tampered_mirror = false;
@@ -487,7 +480,11 @@ async fn fetch_and_verify_signed_manifest(
                     verified.version,
                     verified.key_id
                 );
-                return Ok(SignedManifestProbe::Verified(verified));
+                return Ok(VerifiedManifestBundle {
+                    manifest: verified,
+                    manifest_bytes,
+                    sig_bytes,
+                });
             }
             Err(err) => {
                 saw_tampered_mirror = true;
@@ -499,11 +496,9 @@ async fn fetch_and_verify_signed_manifest(
     if saw_tampered_mirror {
         anyhow::bail!("安全校验拦截：镜像返回的发布清单未通过 Ed25519 签名校验");
     }
-    if official_confirmed_signed_present {
-        anyhow::bail!("安全校验拦截：官方已发布签名清单但无法获取完整的 Ed25519 签名，已拒绝降级校验");
-    }
-
-    Ok(SignedManifestProbe::AbsentOnLegacyRelease)
+    anyhow::bail!(
+        "安全校验拦截：无法获取并通过 Ed25519 验证 {tag} 的官方发布签名清单，已拒绝无签名降级更新"
+    )
 }
 
 fn read_current_executable_identity() -> Option<(u64, [u8; 32])> {
@@ -667,62 +662,32 @@ pub async fn check_latest_release() -> anyhow::Result<Option<ReleaseUpdateInfo>>
                         );
                     }
 
-                    let has_manifest_asset = rel.assets.iter().any(|a| {
-                        a.name.eq_ignore_ascii_case(RELEASE_MANIFEST_FILENAME)
-                            || a.name.eq_ignore_ascii_case(RELEASE_MANIFEST_SIG_FILENAME)
-                    });
-
-                    let (expected_size, expected_sha256, ed25519_verified, delta) =
-                        if has_manifest_asset {
-                            let SignedManifestProbe::Verified(manifest) =
-                                fetch_and_verify_signed_manifest(&client, &rel.tag_name).await?
-                            else {
-                                anyhow::bail!(
-                                    "安全校验拦截：发布包含签名清单资产但未能通过 Ed25519 验签"
-                                );
-                            };
-                            let (m_size, m_sha256) = manifest
-                                .find_asset(GITHUB_RELEASE_ASSET_NAME)
-                                .with_context(|| {
-                                    format!(
-                                        "安全校验拦截：签名清单中未包含 {GITHUB_RELEASE_ASSET_NAME}"
-                                    )
-                                })?;
-                            if m_size != asset.size {
-                                anyhow::bail!(
-                                    "安全校验拦截：签名清单大小 ({m_size}) 与 GitHub 资产大小 ({}) 不一致",
-                                    asset.size
-                                );
-                            }
-                            if let Some(api_digest) =
-                                asset.digest.as_deref().and_then(parse_sha256_digest)
-                            {
-                                if !constant_time_eq_32(&api_digest, &m_sha256) {
-                                    anyhow::bail!(
-                                        "安全校验拦截：签名清单 SHA-256 与 GitHub API 摘要不一致"
-                                    );
-                                }
-                            }
-                            let delta = resolve_delta_plan_for_manifest(
-                                &manifest,
-                                &rel.tag_name,
-                                m_size,
+                    let bundle = fetch_and_verify_signed_manifest(&client, &rel.tag_name).await?;
+                    let manifest = &bundle.manifest;
+                    let (expected_size, expected_sha256) = manifest
+                        .find_asset(GITHUB_RELEASE_ASSET_NAME)
+                        .with_context(|| {
+                            format!(
+                                "安全校验拦截：签名清单中未包含 {GITHUB_RELEASE_ASSET_NAME}"
                             )
+                        })?;
+                    if expected_size != asset.size {
+                        anyhow::bail!(
+                            "安全校验拦截：签名清单大小 ({expected_size}) 与 GitHub 资产大小 ({}) 不一致",
+                            asset.size
+                        );
+                    }
+                    if let Some(api_digest) = asset.digest.as_deref().and_then(parse_sha256_digest) {
+                        if !constant_time_eq_32(&api_digest, &expected_sha256) {
+                            anyhow::bail!(
+                                "安全校验拦截：签名清单 SHA-256 与 GitHub API 摘要不一致"
+                            );
+                        }
+                    }
+                    let delta =
+                        resolve_delta_plan_for_manifest(manifest, &rel.tag_name, expected_size)
                             .await;
-                            (m_size, m_sha256, true, delta)
-                        } else {
-                            let digest = match asset
-                                .digest
-                                .as_deref()
-                                .and_then(parse_sha256_digest)
-                            {
-                                Some(d) => d,
-                                None => fetch_official_sha256_and_size(&client, &rel.tag_name)
-                                    .await?
-                                    .0,
-                            };
-                            (asset.size, digest, false, None)
-                        };
+                    let ed25519_verified = true;
 
                     let release_notes = format_update_notes_with_security_badge(
                         summarize_release_notes(rel.body.as_deref()),
@@ -739,6 +704,8 @@ pub async fn check_latest_release() -> anyhow::Result<Option<ReleaseUpdateInfo>>
                         expected_sha256,
                         release_notes,
                         ed25519_verified,
+                        manifest_bytes: bundle.manifest_bytes,
+                        manifest_sig_bytes: bundle.sig_bytes,
                         delta,
                     }));
                 }
@@ -764,29 +731,18 @@ pub async fn check_latest_release() -> anyhow::Result<Option<ReleaseUpdateInfo>>
         return Ok(None);
     }
 
-    let (expected_sha256, expected_size, ed25519_verified, delta) =
-        match fetch_and_verify_signed_manifest(&client, &tag).await? {
-            SignedManifestProbe::Verified(manifest) => {
-                let (m_size, m_sha256) = manifest
-                    .find_asset(GITHUB_RELEASE_ASSET_NAME)
-                    .with_context(|| {
-                        format!(
-                            "安全校验拦截：Ed25519 签名清单中未包含 {GITHUB_RELEASE_ASSET_NAME}"
-                        )
-                    })?;
-                if m_size < MIN_VALID_EXE_BYTES as u64 || m_size > MAX_VALID_EXE_BYTES {
-                    anyhow::bail!(
-                        "安全校验拦截：签名清单安装包大小 {m_size} 字节超出合理范围"
-                    );
-                }
-                let delta = resolve_delta_plan_for_manifest(&manifest, &tag, m_size).await;
-                (m_sha256, m_size, true, delta)
-            }
-            SignedManifestProbe::AbsentOnLegacyRelease => {
-                let (sha, size) = fetch_official_sha256_and_size(&client, &tag).await?;
-                (sha, size, false, None)
-            }
-        };
+    let bundle = fetch_and_verify_signed_manifest(&client, &tag).await?;
+    let (expected_size, expected_sha256) = bundle
+        .manifest
+        .find_asset(GITHUB_RELEASE_ASSET_NAME)
+        .with_context(|| {
+            format!("安全校验拦截：Ed25519 签名清单中未包含 {GITHUB_RELEASE_ASSET_NAME}")
+        })?;
+    if expected_size < MIN_VALID_EXE_BYTES as u64 || expected_size > MAX_VALID_EXE_BYTES {
+        anyhow::bail!("安全校验拦截：签名清单安装包大小 {expected_size} 字节超出合理范围");
+    }
+    let delta = resolve_delta_plan_for_manifest(&bundle.manifest, &tag, expected_size).await;
+    let ed25519_verified = true;
 
     let release_notes = format_update_notes_with_security_badge(
         "包含最新性能优化、安全加固与稳定性修复。".to_string(),
@@ -803,6 +759,8 @@ pub async fn check_latest_release() -> anyhow::Result<Option<ReleaseUpdateInfo>>
         expected_sha256,
         release_notes,
         ed25519_verified,
+        manifest_bytes: bundle.manifest_bytes,
+        manifest_sig_bytes: bundle.sig_bytes,
         delta,
     }))
 }
@@ -816,7 +774,25 @@ fn open_read_locked(path: &Path) -> std::io::Result<fs::File> {
 
 #[cfg(not(target_os = "windows"))]
 fn open_read_locked(path: &Path) -> std::io::Result<fs::File> {
-    fs::File::open(path)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "staged update path is not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::File::open(path)
+    }
 }
 
 /// Returns `true` ONLY when the current process actually holds OS-level root/Administrator
@@ -955,10 +931,10 @@ fn verify_authenticode_if_present(path: &Path, bytes: &[u8]) -> anyhow::Result<(
 
     unsafe {
         let Ok(hmod) = LoadLibraryA(s!("wintrust.dll")) else {
-            return Ok(());
+            anyhow::bail!("安全校验拦截：可执行文件带 Authenticode 签名但无法加载 wintrust.dll");
         };
         let Some(proc) = GetProcAddress(hmod, PCSTR(b"WinVerifyTrust\0".as_ptr())) else {
-            return Ok(());
+            anyhow::bail!("安全校验拦截：无法解析 WinVerifyTrust 入口");
         };
         let win_verify_trust: unsafe extern "system" fn(
             isize,
@@ -1162,8 +1138,9 @@ async fn download_verified_payload(
 #[derive(Debug, Clone)]
 pub struct PendingPrivilegedSwap {
     pub staged_path: PathBuf,
+    pub manifest_path: PathBuf,
+    pub manifest_sig_path: PathBuf,
     pub target_exe: PathBuf,
-    pub expected_sha256: [u8; 32],
     pub target_version: String,
 }
 
@@ -1191,6 +1168,17 @@ pub async fn download_and_apply_update(
     on_progress: impl Fn(i32, String) + Send + Sync + 'static,
     on_before_restart: impl FnOnce(&str) + Send + 'static,
 ) -> anyhow::Result<UpdateApplyOutcome> {
+    if !is_newer_semver(&current_version_tag(), &info.latest_version) {
+        anyhow::bail!(
+            "安全校验拦截：拒绝降级或同版本覆盖更新（{} -> {}）",
+            current_version_tag(),
+            info.latest_version
+        );
+    }
+    if !info.ed25519_verified || info.manifest_bytes.is_empty() || info.manifest_sig_bytes.is_empty()
+    {
+        anyhow::bail!("安全校验拦截：缺少经过 Ed25519 验签的官方发布清单");
+    }
     if !info.download_url.starts_with(CANONICAL_DOWNLOAD_PREFIX)
         || !info.download_url.ends_with(GITHUB_RELEASE_ASSET_NAME)
     {
@@ -1379,15 +1367,24 @@ pub async fn download_and_apply_update(
 
     match direct_write {
         Some(Ok(())) => {
+            let primary_manifest =
+                exe_dir.join(format!("{exe_name}.manifest.{}.{nonce_hex}.json", std::process::id()));
+            let primary_sig =
+                exe_dir.join(format!("{exe_name}.manifest.{}.{nonce_hex}.sig", std::process::id()));
+            let _ = write_exclusive_new(&primary_manifest, &info.manifest_bytes);
+            let _ = write_exclusive_new(&primary_sig, &info.manifest_sig_bytes);
             on_progress(99, "正在保存会话密码并通知对端自动重连...".to_string());
             on_before_restart(&info.latest_version);
             on_progress(100, "更新就绪，正在平滑重启至最新版...".to_string());
             if let Err(err) = apply_staged_binary_and_relaunch(
                 &primary_staged,
-                &info.expected_sha256,
+                &primary_manifest,
+                &primary_sig,
                 &info.latest_version,
             ) {
                 let _ = fs::remove_file(&primary_staged);
+                let _ = fs::remove_file(&primary_manifest);
+                let _ = fs::remove_file(&primary_sig);
                 return Err(err);
             }
             return Ok(UpdateApplyOutcome::Completed);
@@ -1405,46 +1402,65 @@ pub async fn download_and_apply_update(
 
     // Non-elevated GUI under a protected directory (e.g. Windows Program Files / `AetherDeskSvc`,
     // Linux `/usr/bin/aether-desktop`, or root-owned `/Applications`): stage exclusively in user
-    // data dir and hand off SHA-256-pinned atomic swap to elevated helper.
+    // data dir alongside the Ed25519-signed manifest + `.sig` so the elevated helper independently
+    // verifies the signature against compiled-in `OFFICIAL_RELEASE_VERIFY_KEYS` before replacing.
     let fallback_dir = crate::app_data_dir(false).join("update");
     let _ = fs::create_dir_all(&fallback_dir);
     let staged = fallback_dir.join(format!("{exe_name}.new.{}.{nonce_hex}", std::process::id()));
+    let manifest_path =
+        fallback_dir.join(format!("{exe_name}.manifest.{}.{nonce_hex}.json", std::process::id()));
+    let manifest_sig_path =
+        fallback_dir.join(format!("{exe_name}.manifest.{}.{nonce_hex}.sig", std::process::id()));
     write_exclusive_new(&staged, &bytes)
         .with_context(|| format!("failed to write staged binary {}", staged.display()))?;
-    let sha_hex = hex::encode(info.expected_sha256);
+    write_exclusive_new(&manifest_path, &info.manifest_bytes)
+        .with_context(|| format!("failed to write staged manifest {}", manifest_path.display()))?;
+    write_exclusive_new(&manifest_sig_path, &info.manifest_sig_bytes)
+        .with_context(|| format!("failed to write staged manifest sig {}", manifest_sig_path.display()))?;
 
     #[cfg(target_os = "windows")]
     {
         let staged_quoted = format!("\"{}\"", staged.to_string_lossy());
+        let manifest_quoted = format!("\"{}\"", manifest_path.to_string_lossy());
+        let sig_quoted = format!("\"{}\"", manifest_sig_path.to_string_lossy());
         on_progress(99, "正在保存会话密码并请求管理员权限完成替换...".to_string());
         on_before_restart(&info.latest_version);
         crate::service_tray::shutdown_system_tray();
         if relaunch_as_admin_with_args(&[
             "--apply-staged-update",
             &staged_quoted,
-            "--expected-sha256",
-            &sha_hex,
+            "--manifest",
+            &manifest_quoted,
+            "--manifest-sig",
+            &sig_quoted,
             "--target-version",
             &info.latest_version,
         ])? {
             std::process::exit(0);
         }
         let _ = fs::remove_file(&staged);
+        let _ = fs::remove_file(&manifest_path);
+        let _ = fs::remove_file(&manifest_sig_path);
         anyhow::bail!("需要管理员权限才能停止系统服务并替换程序")
     }
 
     #[cfg(unix)]
     {
         use std::process::Stdio;
-        // Fast path: if passwordless/cached `sudo -n` is already active, perform root-only binary
-        // swap immediately and relaunch as the original non-root Wayland/X11/macOS desktop user!
-        let sudo_n_ok = Command::new("sudo")
+        let sudo_bin = if Path::new("/usr/bin/sudo").exists() {
+            "/usr/bin/sudo"
+        } else {
+            "sudo"
+        };
+        let sudo_n_ok = Command::new(sudo_bin)
             .arg("-n")
             .arg(&current_exe)
             .arg("--apply-staged-update-only")
             .arg(&staged)
-            .arg("--expected-sha256")
-            .arg(&sha_hex)
+            .arg("--manifest")
+            .arg(&manifest_path)
+            .arg("--manifest-sig")
+            .arg(&manifest_sig_path)
             .arg("--target-version")
             .arg(&info.latest_version)
             .stdin(Stdio::null())
@@ -1453,6 +1469,9 @@ pub async fn download_and_apply_update(
             .status()
             .is_ok_and(|s| s.success());
         if sudo_n_ok {
+            let _ = fs::remove_file(&staged);
+            let _ = fs::remove_file(&manifest_path);
+            let _ = fs::remove_file(&manifest_sig_path);
             on_progress(99, "正在保存会话密码并通知对端自动重连...".to_string());
             on_before_restart(&info.latest_version);
             on_progress(100, "更新就绪，正在平滑重启至最新版...".to_string());
@@ -1463,16 +1482,19 @@ pub async fn download_and_apply_update(
         on_progress(98, "校验通过，请输入管理员密码以替换程序...".to_string());
         Ok(UpdateApplyOutcome::NeedsAdminPassword(PendingPrivilegedSwap {
             staged_path: staged,
+            manifest_path,
+            manifest_sig_path,
             target_exe: current_exe,
-            expected_sha256: info.expected_sha256,
             target_version: info.latest_version,
         }))
     }
 
     #[cfg(not(any(target_os = "windows", unix)))]
     {
-        let _ = (sha_hex, on_before_restart);
+        let _ = on_before_restart;
         let _ = fs::remove_file(&staged);
+        let _ = fs::remove_file(&manifest_path);
+        let _ = fs::remove_file(&manifest_sig_path);
         anyhow::bail!("当前目录无写入权限，无法自动替换程序")
     }
 }
@@ -1500,17 +1522,28 @@ pub fn apply_privileged_swap_unix(
     #[cfg(unix)]
     {
         use std::process::Stdio;
-        let sha_hex = hex::encode(swap.expected_sha256);
+        let sudo_bin = if Path::new("/usr/bin/sudo").exists() {
+            "/usr/bin/sudo"
+        } else {
+            "sudo"
+        };
+        let pkexec_bin = if Path::new("/usr/bin/pkexec").exists() {
+            "/usr/bin/pkexec"
+        } else {
+            "pkexec"
+        };
         let output = match method {
             UnixElevationMethod::SudoPassword(mut password) => {
-                let mut child = Command::new("sudo")
+                let mut child = Command::new(sudo_bin)
                     .env("LC_ALL", "C")
                     .args(["-S", "-k", "-p", ""])
                     .arg(&swap.target_exe)
                     .arg("--apply-staged-update-only")
                     .arg(&swap.staged_path)
-                    .arg("--expected-sha256")
-                    .arg(&sha_hex)
+                    .arg("--manifest")
+                    .arg(&swap.manifest_path)
+                    .arg("--manifest-sig")
+                    .arg(&swap.manifest_sig_path)
                     .arg("--target-version")
                     .arg(&swap.target_version)
                     .stdin(Stdio::piped())
@@ -1534,12 +1567,14 @@ pub fn apply_privileged_swap_unix(
                     .wait_with_output()
                     .context("等待 sudo 执行更新替换失败")?
             }
-            UnixElevationMethod::Pkexec => Command::new("pkexec")
+            UnixElevationMethod::Pkexec => Command::new(pkexec_bin)
                 .arg(&swap.target_exe)
                 .arg("--apply-staged-update-only")
                 .arg(&swap.staged_path)
-                .arg("--expected-sha256")
-                .arg(&sha_hex)
+                .arg("--manifest")
+                .arg(&swap.manifest_path)
+                .arg("--manifest-sig")
+                .arg(&swap.manifest_sig_path)
                 .arg("--target-version")
                 .arg(&swap.target_version)
                 .stdin(Stdio::null())
@@ -1580,6 +1615,10 @@ pub fn apply_privileged_swap_unix(
             anyhow::bail!("提权替换失败: {stderr}");
         }
 
+        // Clean up user-owned staging files in the original unprivileged user context (never as root).
+        let _ = fs::remove_file(&swap.staged_path);
+        let _ = fs::remove_file(&swap.manifest_path);
+        let _ = fs::remove_file(&swap.manifest_sig_path);
         on_before_restart(&swap.target_version);
         relaunch_updated_binary_as_current_user(&swap.target_exe)?;
         Ok(())
@@ -1592,27 +1631,65 @@ pub fn apply_privileged_swap_unix(
 }
 
 /// TOCTOU-proof atomic binary swap ONLY (without killing the caller or launching a GUI as root).
-/// Used directly by Linux/macOS `sudo` / `pkexec` (`--apply-staged-update-only`) and as the core
-/// step inside `apply_staged_binary_and_relaunch`.
+/// Independently verifies the Ed25519-signed release manifest against compiled-in official keys
+/// AND enforces monotonic semver anti-rollback so the elevated helper never trusts caller hashes.
 pub fn install_staged_binary_only(
     staged_path: &Path,
-    expected_sha256: &[u8; 32],
+    manifest_path: &Path,
+    manifest_sig_path: &Path,
     target_version: &str,
 ) -> anyhow::Result<PathBuf> {
+    if !is_newer_semver(&current_version_tag(), target_version) {
+        anyhow::bail!(
+            "安全校验拦截：提权替换拒绝降级或同版本覆盖（{} -> {}）",
+            current_version_tag(),
+            target_version
+        );
+    }
+    let mut manifest_bytes = Vec::new();
+    open_read_locked(manifest_path)
+        .with_context(|| format!("failed to open staged manifest {}", manifest_path.display()))?
+        .take(MAX_MANIFEST_BYTES as u64 + 1)
+        .read_to_end(&mut manifest_bytes)?;
+    if manifest_bytes.len() > MAX_MANIFEST_BYTES {
+        anyhow::bail!("staged release manifest exceeds size limit");
+    }
+    let mut sig_bytes = Vec::new();
+    open_read_locked(manifest_sig_path)
+        .with_context(|| {
+            format!(
+                "failed to open staged manifest signature {}",
+                manifest_sig_path.display()
+            )
+        })?
+        .take(MAX_SIGNATURE_BYTES as u64 + 1)
+        .read_to_end(&mut sig_bytes)?;
+    if sig_bytes.len() > MAX_SIGNATURE_BYTES {
+        anyhow::bail!("staged release signature exceeds size limit");
+    }
+    let verified_manifest =
+        verify_official_release_manifest(&manifest_bytes, &sig_bytes, Some(target_version))
+            .map_err(|e| anyhow::anyhow!("安全校验拦截：提权助手 Ed25519 验签失败 ({e})"))?;
+    let (expected_size, expected_sha256) = verified_manifest
+        .find_asset(GITHUB_RELEASE_ASSET_NAME)
+        .with_context(|| {
+            format!("安全校验拦截：签名清单中未包含 {GITHUB_RELEASE_ASSET_NAME}")
+        })?;
+    if expected_size < MIN_VALID_EXE_BYTES as u64 || expected_size > MAX_VALID_EXE_BYTES {
+        anyhow::bail!("安全校验拦截：签名清单安装包大小 {expected_size} 超出范围");
+    }
+
     let mut locked_staged = open_read_locked(staged_path)
         .with_context(|| format!("failed to open staged update {}", staged_path.display()))?;
-    let mut staged_bytes = Vec::new();
+    let mut staged_bytes = Vec::with_capacity(expected_size as usize);
     locked_staged
+        .by_ref()
+        .take(MAX_VALID_EXE_BYTES + 1)
         .read_to_end(&mut staged_bytes)
         .with_context(|| format!("failed to read staged update {}", staged_path.display()))?;
 
-    verify_bytes_strictly(
-        &staged_bytes,
-        expected_sha256,
-        staged_bytes.len() as u64,
-        target_version,
-    )
-    .context("staged update strict anti-hijack verification failed")?;
+    verify_bytes_strictly(&staged_bytes, &expected_sha256, expected_size, target_version)
+        .context("staged update strict anti-hijack verification failed")?;
     verify_authenticode_if_present(staged_path, &staged_bytes)?;
 
     let current_exe = std::env::current_exe().context("cannot resolve current_exe")?;
@@ -1670,7 +1747,7 @@ pub fn install_staged_binary_only(
         let mut f = open_read_locked(&current_exe)?;
         let mut installed = Vec::with_capacity(staged_bytes.len());
         f.read_to_end(&mut installed)?;
-        if !constant_time_eq_32(&sha256_digest(&installed), expected_sha256) {
+        if !constant_time_eq_32(&sha256_digest(&installed), &expected_sha256) {
             anyhow::bail!(
                 "post-install SHA-256 mismatch (got {}, expected {})",
                 sha256_hex(&installed),
@@ -1686,9 +1763,14 @@ pub fn install_staged_binary_only(
     }
 
     drop(locked_staged);
-    let _ = fs::remove_file(staged_path);
-    // On Unix, unlinking the old backup while still running is safe and avoids leaving root-owned
-    // `.old` files behind in `/usr/bin`.
+    // On Unix, NEVER unlink user-writable staging paths while running as root (prevents symlink unlink race);
+    // the unprivileged caller removes its own staging files immediately after the helper returns.
+    #[cfg(target_os = "windows")]
+    {
+        let _ = fs::remove_file(staged_path);
+        let _ = fs::remove_file(manifest_path);
+        let _ = fs::remove_file(manifest_sig_path);
+    }
     #[cfg(unix)]
     {
         let _ = fs::remove_file(&backup_old);
@@ -1718,13 +1800,17 @@ pub fn install_staged_binary_only(
 /// TOCTOU-proof atomic swap + clean relaunch (used for direct writable updates and Windows UAC).
 pub fn apply_staged_binary_and_relaunch(
     staged_path: &Path,
-    expected_sha256: &[u8; 32],
+    manifest_path: &Path,
+    manifest_sig_path: &Path,
     target_version: &str,
 ) -> anyhow::Result<()> {
-    // Guarantee ZERO stale `aether-desktop` processes survive across self-update so hooks & services
-    // immediately run on the freshly installed binary.
     crate::service_tray::terminate_all_other_aether_processes();
-    let current_exe = install_staged_binary_only(staged_path, expected_sha256, target_version)?;
+    let current_exe = install_staged_binary_only(
+        staged_path,
+        manifest_path,
+        manifest_sig_path,
+        target_version,
+    )?;
 
     crate::service_tray::shutdown_system_tray();
 

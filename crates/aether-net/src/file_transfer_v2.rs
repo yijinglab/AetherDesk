@@ -13,6 +13,80 @@ use std::path::{Path, PathBuf};
 /// Upper bound on files/directories included in one recursive directory download.
 pub const MAX_DIR_PULL_ITEMS: usize = 2048;
 
+/// Maximum concurrent orphaned `.aetherpart` staging files kept inside one upload folder.
+const MAX_ACTIVE_PART_FILES: usize = 8;
+const STALE_PART_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+fn enforce_part_file_quota(dest_dir: &Path, target_part: &Path) -> anyhow::Result<()> {
+    let Ok(rd) = std::fs::read_dir(dest_dir) else {
+        return Ok(());
+    };
+    let now = std::time::SystemTime::now();
+    let mut active_others = 0usize;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p == target_part {
+            continue;
+        }
+        let is_part = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".aetherpart"));
+        if !is_part {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mt| now.duration_since(mt).ok())
+            .is_some_and(|age| age > STALE_PART_TTL);
+        if stale {
+            let _ = std::fs::remove_file(&p);
+        } else {
+            active_others += 1;
+        }
+    }
+    if active_others >= MAX_ACTIVE_PART_FILES {
+        anyhow::bail!(
+            "too many pending partial uploads ({active_others} >= {MAX_ACTIVE_PART_FILES})"
+        );
+    }
+    Ok(())
+}
+
+fn allocate_unique_subdir(parent: &Path, preferred_name: &str) -> anyhow::Result<PathBuf> {
+    let safe_base = sanitize_filename(preferred_name).unwrap_or_else(|| "remote_folder".into());
+    for idx in 0..10_000u32 {
+        let cand_name = if idx == 0 {
+            safe_base.clone()
+        } else {
+            format!("{safe_base} ({idx})")
+        };
+        let cand = parent.join(&cand_name);
+        match std::fs::create_dir(&cand) {
+            Ok(()) => return Ok(cand),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("unable to allocate unique directory under {}", parent.display())
+}
+
+fn ensure_no_symlink_components(root: &Path, target: &Path) -> anyhow::Result<()> {
+    let Ok(rel) = target.strip_prefix(root) else {
+        anyhow::bail!("target path escaped destination root");
+    };
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if cur.exists() && crate::is_symlink_or_reparse_point(&cur) {
+            anyhow::bail!("refused write through symlinked path {}", cur.display());
+        }
+    }
+    Ok(())
+}
+
 /// Computes the BLAKE3 digest over the first `len` bytes of `path`.
 pub fn compute_prefix_blake3(path: &Path, len: u64) -> std::io::Result<[u8; 32]> {
     use std::io::Read;
@@ -279,6 +353,10 @@ pub async fn serve_resumable_pull(
 ) -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+    if crate::is_unsafe_unc_or_device_path(path) {
+        decline_file(&mut tx, "UNC or device paths are not permitted").await;
+        return Ok(());
+    }
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -288,22 +366,19 @@ pub async fn serve_resumable_pull(
         decline_file(&mut tx, "invalid file path").await;
         return Ok(());
     }
-    let meta = match tokio::fs::metadata(path).await {
-        Ok(m) if m.is_file() => m,
-        _ => {
-            decline_file(&mut tx, "file not found or not a regular file").await;
-            return Ok(());
-        }
-    };
-    let file_size = meta.len();
-    if file_size > MAX_FILE_TRANSFER_BYTES {
-        decline_file(&mut tx, "file exceeds transfer size limit").await;
-        return Ok(());
-    }
 
     let hash_path = path.to_path_buf();
-    let (blake3_hash, accepted_offset) = tokio::task::spawn_blocking(
-        move || -> std::io::Result<([u8; 32], u64)> {
+    let prep = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<(u64, [u8; 32], u64)> {
+            let _imp = crate::enter_file_access_context()?;
+            let meta = std::fs::metadata(&hash_path)?;
+            if !meta.is_file() {
+                anyhow::bail!("file not found or not a regular file");
+            }
+            let file_size = meta.len();
+            if file_size > MAX_FILE_TRANSFER_BYTES {
+                anyhow::bail!("file exceeds transfer size limit");
+            }
             let mut full_hasher = blake3::Hasher::new();
             let mut f = std::fs::File::open(&hash_path)?;
             let mut accepted = 0u64;
@@ -327,10 +402,18 @@ pub async fn serve_resumable_pull(
                 }
             }
             std::io::copy(&mut f, &mut full_hasher)?;
-            Ok((*full_hasher.finalize().as_bytes(), accepted))
+            Ok((file_size, *full_hasher.finalize().as_bytes(), accepted))
         },
     )
-    .await??;
+    .await
+    .map_err(|e| anyhow::anyhow!("resumable pull prep failed: {e}"))?;
+    let (file_size, blake3_hash, accepted_offset) = match prep {
+        Ok(triple) => triple,
+        Err(err) => {
+            decline_file(&mut tx, &err.to_string()).await;
+            return Ok(());
+        }
+    };
 
     write_file_frame(
         &mut tx,
@@ -351,7 +434,7 @@ pub async fn serve_resumable_pull(
         }
     }
 
-    let mut file = tokio::fs::File::open(path).await?;
+    let mut file = crate::open_host_file_for_read(path).await?;
     if accepted_offset > 0 {
         file.seek(std::io::SeekFrom::Start(accepted_offset)).await?;
     }
@@ -569,6 +652,27 @@ pub async fn serve_resumable_upload(
 
     let seed = format!("{}:{file_size}:{}", safe_name, hex::encode(&blake3_hash[..8]));
     let part_path = deterministic_part_path(dest_dir, &safe_name, &seed);
+    {
+        let dd = dest_dir.to_path_buf();
+        let pp = part_path.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || enforce_part_file_quota(&dd, &pp))
+            .await
+            .map_err(|e| anyhow::anyhow!("quota check failed: {e}"))?
+        {
+            let _ = write_file_frame(
+                &mut tx,
+                &FileTransferFrame::UploadResumeAck {
+                    accepted: false,
+                    resume_offset: 0,
+                    prefix_blake3: [0u8; 32],
+                    reason: Some(err.to_string()),
+                },
+            )
+            .await;
+            let _ = tx.finish();
+            return Err(err);
+        }
+    }
     let (existing_len, existing_prefix) = if let Ok(meta) = tokio::fs::metadata(&part_path).await {
         let len = meta.len();
         if len > 0 && len <= file_size {
@@ -750,7 +854,40 @@ pub async fn pull_remote_dir(
         anyhow::bail!("目录文件数量或总大小超出传输上限");
     }
 
+    // Validate EVERY relative path and sum of file sizes BEFORE accepting or creating any path on disk.
+    let mut sanitized_entries: Vec<(String, ClipboardFileEntry)> = Vec::with_capacity(entries.len());
+    let mut sum_bytes = 0u64;
+    for entry in entries {
+        let Some(clean_rel) = sanitize_relative_clipboard_path(&entry.rel_path) else {
+            decline_file(&mut tx, "invalid relative path in directory pull").await;
+            anyhow::bail!("rejected unsafe relative path {:?}", entry.rel_path);
+        };
+        if !entry.is_dir {
+            let Some(next_sum) = sum_bytes.checked_add(entry.file_size) else {
+                decline_file(&mut tx, "directory byte sum overflow").await;
+                anyhow::bail!("directory pull byte sum overflow");
+            };
+            sum_bytes = next_sum;
+        }
+        sanitized_entries.push((clean_rel, entry));
+    }
+    if sum_bytes != total_bytes || sum_bytes > MAX_FILE_TRANSFER_BYTES {
+        decline_file(&mut tx, "directory total_bytes mismatch").await;
+        anyhow::bail!("directory pull total_bytes ({total_bytes}) != entry sum ({sum_bytes})");
+    }
+
     tokio::fs::create_dir_all(local_dest_dir).await?;
+    let preferred_root = sanitized_entries
+        .first()
+        .and_then(|(rel, _)| rel.split('/').next())
+        .unwrap_or("remote_folder")
+        .to_string();
+    let dest_parent = local_dest_dir.to_path_buf();
+    let root_out_dir =
+        tokio::task::spawn_blocking(move || allocate_unique_subdir(&dest_parent, &preferred_root))
+            .await
+            .map_err(|e| anyhow::anyhow!("dir allocate failed: {e}"))??;
+
     write_file_frame(
         &mut tx,
         &FileTransferFrame::Accept {
@@ -761,34 +898,58 @@ pub async fn pull_remote_dir(
     .await?;
     let _ = tx.finish();
 
-    let total_files = entries.iter().filter(|e| !e.is_dir).count();
+    let total_files = sanitized_entries.iter().filter(|(_, e)| !e.is_dir).count();
     let mut done_files = 0usize;
     let mut done_bytes = 0u64;
-    let mut root_out_dir = local_dest_dir.to_path_buf();
 
-    for (idx, entry) in entries.iter().enumerate() {
-        let Some(clean_rel) = sanitize_relative_clipboard_path(&entry.rel_path) else {
-            anyhow::bail!("rejected unsafe relative path {:?}", entry.rel_path);
-        };
-        if idx == 0 {
-            if let Some(first_seg) = clean_rel.split('/').next() {
-                root_out_dir = local_dest_dir.join(first_seg);
+    for (clean_rel, entry) in &sanitized_entries {
+        // Strip the sender's top-level folder prefix and anchor strictly inside our fresh unique `root_out_dir`
+        // so a malicious Host can never overwrite pre-existing files in `local_dest_dir`!
+        let mut target_path = root_out_dir.clone();
+        let mut segs = clean_rel.split('/');
+        let _first_seg = segs.next();
+        let mut pushed_any = false;
+        for seg in segs {
+            target_path.push(seg);
+            pushed_any = true;
+        }
+        if !pushed_any && !entry.is_dir {
+            if let Some(leaf) = clean_rel.split('/').next() {
+                target_path.push(leaf);
             }
         }
-        let target_path = local_dest_dir.join(&clean_rel);
         if entry.is_dir {
-            tokio::fs::create_dir_all(&target_path).await?;
+            let root_chk = root_out_dir.clone();
+            let tp = target_path.clone();
+            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                ensure_no_symlink_components(&root_chk, &tp)?;
+                std::fs::create_dir_all(&tp)?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("subdir create failed: {e}"))??;
             continue;
         }
-        if let Some(parent) = target_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let mut f = tokio::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&target_path)
-            .await?;
+        let root_chk = root_out_dir.clone();
+        let tp = target_path.clone();
+        let std_file = tokio::task::spawn_blocking(move || -> anyhow::Result<std::fs::File> {
+            if let Some(parent) = tp.parent() {
+                ensure_no_symlink_components(&root_chk, parent)?;
+                std::fs::create_dir_all(parent)?;
+                ensure_no_symlink_components(&root_chk, parent)?;
+            }
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            Ok(opts.open(&tp)?)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("file create failed: {e}"))??;
+        let mut f = tokio::fs::File::from_std(std_file);
         let mut hasher = blake3::Hasher::new();
         let mut got = 0u64;
         while got < entry.file_size {
@@ -828,18 +989,22 @@ pub async fn serve_dir_pull(
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncReadExt;
 
-    let meta = match tokio::fs::metadata(remote_dir).await {
-        Ok(m) if m.is_dir() => m,
-        _ => {
-            decline_file(&mut tx, "directory not found").await;
-            return Ok(());
-        }
-    };
-    let _ = meta;
+    if crate::is_unsafe_unc_or_device_path(remote_dir) {
+        decline_file(&mut tx, "UNC or device paths are not permitted").await;
+        return Ok(());
+    }
 
     let dir_owned = remote_dir.to_path_buf();
-    let collected = tokio::task::spawn_blocking(move || collect_directory_entries(&dir_owned))
-        .await?;
+    let collected = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let _imp = crate::enter_file_access_context()?;
+        let meta = std::fs::metadata(&dir_owned)?;
+        if !meta.is_dir() {
+            anyhow::bail!("directory not found");
+        }
+        collect_directory_entries(&dir_owned)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("dir collect task failed: {e}"))?;
     let (items, total_bytes) = match collected {
         Ok(pair) => pair,
         Err(err) => {
@@ -873,7 +1038,7 @@ pub async fn serve_dir_pull(
         if entry.is_dir {
             continue;
         }
-        let mut f = tokio::fs::File::open(&disk_path).await?;
+        let mut f = crate::open_host_file_for_read(&disk_path).await?;
         let mut sent = 0u64;
         while sent < entry.file_size {
             let want = (entry.file_size - sent).min(FILE_CHUNK_BYTES as u64) as usize;

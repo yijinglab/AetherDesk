@@ -1436,11 +1436,11 @@ pub fn sanitize_filename(raw: &str) -> Option<String> {
         .next()
         .unwrap_or("")
         .trim()
-        .trim_matches('.');
+        .trim_matches(['.', ' ']);
     if leaf.is_empty() {
         return None;
     }
-    let cleaned: String = leaf
+    let truncated: String = leaf
         .chars()
         .map(|c| {
             if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()
@@ -1452,16 +1452,23 @@ pub fn sanitize_filename(raw: &str) -> Option<String> {
         })
         .take(180)
         .collect();
+    // Re-strip trailing/leading dots & spaces AFTER truncation so Windows never sees a trailing
+    // dot/space (which Win32 silently strips, causing collision or reserved-name bypasses).
+    let cleaned = truncated.trim_matches(['.', ' ']).to_string();
+    if cleaned.is_empty() {
+        return None;
+    }
     let stem_upper = cleaned
         .split('.')
         .next()
         .unwrap_or("")
+        .trim()
         .to_ascii_uppercase();
     let reserved = matches!(
         stem_upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
-            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            | "COM0" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT0" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
     );
     if reserved {
         Some(format!("file_{cleaned}"))
@@ -1480,11 +1487,18 @@ pub fn sanitize_relative_clipboard_path(raw: &str) -> Option<String> {
     }
     let mut clean_segments = Vec::new();
     for seg in trimmed.split(['/', '\\']) {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.trim_matches(['.', ' ']).is_empty()
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+            || seg.starts_with(' ')
+        {
             return None;
         }
         let clean = sanitize_filename(seg)?;
-        if clean != seg.trim().trim_matches('.') {
+        if clean != seg.trim_matches('.') {
             return None;
         }
         clean_segments.push(clean);
@@ -1567,6 +1581,11 @@ impl SignedNodeLease {
         let Ok(pk_arr): Result<[u8; 32], _> = pk_vec.try_into() else {
             return false;
         };
+        // Cryptographically bind `short_code` to `node_id_hex` so an attacker can never
+        // squat or hijack another device's 9-digit short code even before the victim registers.
+        if self.short_code != derive_short_code_from_pubkey(&pk_arr, 0) {
+            return false;
+        }
         let Ok(sig_vec) = hex::decode(&self.signature_hex) else {
             return false;
         };
@@ -1577,7 +1596,8 @@ impl SignedNodeLease {
             return false;
         };
         let sig = Signature::from_bytes(&sig_arr);
-        vk.verify(&self.canonical_signing_bytes(), &sig).is_ok()
+        vk.verify_strict(&self.canonical_signing_bytes(), &sig)
+            .is_ok()
     }
 }
 
@@ -1753,6 +1773,19 @@ mod tests {
         .unwrap();
         assert!(lease.verify(1_700_000_030, 120));
         assert!(!lease.verify(1_700_000_500, 120));
+
+        // Attacker keypair signing victim's derived short_code must fail verification
+        // even with a mathematically valid Ed25519 signature.
+        let attacker_sk = SigningKey::from_bytes(&[99u8; 32]);
+        let forged_lease = SignedNodeLease::sign_new(
+            &attacker_sk,
+            lease.short_code.clone(),
+            None,
+            vec![],
+            1_700_000_000,
+        )
+        .unwrap();
+        assert!(!forged_lease.verify(1_700_000_000, 120));
     }
 
     fn key(seq: u32, prev: u32, pressed: bool) -> SequencedInputFrame {
@@ -1870,7 +1903,12 @@ mod tests {
             Some("cmd.exe")
         );
         assert_eq!(sanitize_filename("CON.txt").as_deref(), Some("file_CON.txt"));
+        assert_eq!(sanitize_filename("CON .txt").as_deref(), Some("file_CON .txt"));
         assert_eq!(sanitize_filename("..."), None);
+        assert_eq!(sanitize_filename(".. ."), None);
+        let long_trailing = format!("{} .ext", "a".repeat(179));
+        let cleaned_long = sanitize_filename(&long_trailing).unwrap();
+        assert!(!cleaned_long.ends_with(' ') && !cleaned_long.ends_with('.'));
     }
 
     #[test]

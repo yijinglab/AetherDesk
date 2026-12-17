@@ -124,29 +124,31 @@ fn is_process_root() -> bool {
         == Some(0)
 }
 
-/// Resolves the current non-root Linux username reliably even under `systemd --user` where
-/// `$USER` may be unset (`USER` -> `LOGNAME` -> `id -un`).
+/// Resolves the current non-root Linux username authoritatively via `id -un` (never trusting
+/// mutable `$USER` / `$LOGNAME` before OS UID lookup) and rejects sudoers reserved keywords.
 pub fn current_linux_username() -> String {
-    let raw = std::env::var("USER")
+    let raw = Command::new("/usr/bin/id")
+        .arg("-un")
+        .output()
+        .or_else(|_| Command::new("id").arg("-un").output())
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
         .or_else(|| {
-            std::env::var("LOGNAME")
+            std::env::var("USER")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
         })
-        .or_else(|| {
-            Command::new("id")
-                .arg("-un")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
         .unwrap_or_default();
     let trimmed = raw.trim();
-    if trimmed == "root"
+    if trimmed.is_empty()
+        || trimmed == "root"
+        || trimmed.eq_ignore_ascii_case("ALL")
+        || matches!(
+            trimmed,
+            "Defaults" | "User_Alias" | "Runas_Alias" | "Host_Alias" | "Cmnd_Alias"
+        )
         || !trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -215,7 +217,9 @@ pub fn drm_vdd_helper_install_shell_snippet() -> &'static str {
         "case \"$CONN\" in HDMI-A-[0-9]*|DP-[0-9]*|DVI-D-[0-9]*|DVI-I-[0-9]*|VGA-[0-9]*) ;; *) exit 2 ;; esac\n",
         "if [ -n \"$EDID\" ]; then\n",
         "  case \"$EDID\" in /tmp/aetherdesk-edid-*.bin) ;; *) exit 2 ;; esac\n",
-        "  case \"$EDID\" in *..*|*[!A-Za-z0-9_./-]*) exit 2 ;; esac\n",
+        "  EDID_BASE=\"${EDID#/tmp/}\"\n",
+        "  case \"$EDID_BASE\" in */*|*..*|*[!A-Za-z0-9_.-]*) exit 2 ;; esac\n",
+        "  [ ! -L \"$EDID\" ] && [ -f \"$EDID\" ] || exit 2\n",
         "fi\n",
         "STATUS=\"/sys/class/drm/card${CARD}-${CONN}/status\"\n",
         "[ -e \"$STATUS\" ] || exit 3\n",
@@ -225,8 +229,8 @@ pub fn drm_vdd_helper_install_shell_snippet() -> &'static str {
         "EDID_NODE=\"/sys/kernel/debug/dri/${CARD}/${CONN}/edid_override\"\n",
         "TRIG_NODE=\"/sys/kernel/debug/dri/${CARD}/${CONN}/trigger_hotplug\"\n",
         "if [ \"$ACTION\" = \"enable\" ]; then\n",
-        "  if [ -n \"$EDID\" ] && [ -f \"$EDID\" ] && [ -e \"$EDID_NODE\" ]; then\n",
-        "    dd if=\"$EDID\" of=\"$EDID_NODE\" bs=256 count=1 status=none 2>/dev/null || cat \"$EDID\" > \"$EDID_NODE\" 2>/dev/null || true\n",
+        "  if [ -n \"$EDID\" ] && [ ! -L \"$EDID\" ] && [ -f \"$EDID\" ] && [ -e \"$EDID_NODE\" ]; then\n",
+        "    dd if=\"$EDID\" of=\"$EDID_NODE\" bs=256 count=1 iflag=nofollow status=none 2>/dev/null || dd if=\"$EDID\" of=\"$EDID_NODE\" bs=256 count=1 status=none 2>/dev/null || true\n",
         "  fi\n",
         "  printf 'on\\n' > \"$STATUS\"\n",
         "  if [ -e \"$TRIG_NODE\" ]; then\n",
@@ -1032,12 +1036,29 @@ fn invoke_drm_vdd_helper(
 }
 
 fn write_temp_edid_file(connector: &str, mode: VddResolution) -> Result<PathBuf, VddError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     let bytes = crate::edid::build_edid_256(mode);
+    let ts_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let safe_conn: String = connector
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
     let path = PathBuf::from(format!(
-        "/tmp/aetherdesk-edid-{}-{connector}.bin",
+        "/tmp/aetherdesk-edid-{}-{ts_ns}-{safe_conn}.bin",
         std::process::id()
     ));
-    std::fs::write(&path, bytes)
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| VddError::DisplayModeFailed(format!("failed to create temp EDID: {e}")))?;
+    f.write_all(&bytes)
         .map_err(|e| VddError::DisplayModeFailed(format!("failed to write temp EDID: {e}")))?;
     Ok(path)
 }

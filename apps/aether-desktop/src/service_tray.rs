@@ -1246,15 +1246,26 @@ mod win_impl {
         }
     }
 
-    /// Ensures `C:\ProgramData\AetherDesk` exists and grants SYSTEM, Administrators, and
-    /// Authenticated Users read/write/modify inheritance so the interactive GUI and `AetherDeskSvc`
-    /// can share unified machine identity, settings, and atomic IPC files seamlessly.
+    /// Ensures `C:\ProgramData\AetherDesk` exists and grants **ONLY** `SYSTEM` and `Administrators`
+    /// full inherited control (`SY` + `BA`). Standard unprivileged `Authenticated Users` (`AU`) are
+    /// explicitly excluded so local non-admin accounts cannot read/modify `service_host_status.json`,
+    /// `service_host_cmd.json`, `trusted_peers.json`, `unattended_passcode.dpapi`, or driver staging.
     pub fn ensure_shared_programdata_acl(dir: &Path) {
+        apply_protected_sddl(dir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    }
+
+    fn apply_protected_sddl(dir: &Path, sddl: &str) {
         let _ = std::fs::create_dir_all(dir);
+        if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            tracing::error!(
+                "refusing to apply privileged ACL to symlink directory: {}",
+                dir.display()
+            );
+            return;
+        }
         let dir_str = dir.to_string_lossy();
         let dir_w = wide_null(&dir_str);
-        // SY = SYSTEM (Full), BA = Built-in Administrators (Full), AU = Authenticated Users (Modify)
-        let sddl_w = wide_null("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;AU)");
+        let sddl_w = wide_null(sddl);
         unsafe {
             let mut sd: *mut c_void = std::ptr::null_mut();
             if ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -1269,6 +1280,94 @@ mod win_impl {
                 let _ = LocalFree(sd);
             }
         }
+    }
+
+    /// Returns the protected `%ProgramFiles%\AetherDesk\aether-desktop.exe` path used by
+    /// `AetherDeskSvc` (`SYSTEM`) and `AetherDeskVddBootGuard` so user-writable portable folders
+    /// (`Downloads`, `Desktop`, `D:\`) are NEVER registered for `NT AUTHORITY\SYSTEM` execution.
+    pub fn locked_service_binary_path() -> std::path::PathBuf {
+        let base = std::env::var_os("ProgramFiles")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files"));
+        base.join("AetherDesk").join("aether-desktop.exe")
+    }
+
+    fn files_equal_streaming(a: &Path, b: &Path) -> bool {
+        use std::io::Read;
+        let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+            return false;
+        };
+        if ma.len() != mb.len() {
+            return false;
+        }
+        let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+            return false;
+        };
+        let mut ba = [0u8; 65_536];
+        let mut bb = [0u8; 65_536];
+        loop {
+            let (Ok(na), Ok(nb)) = (fa.read(&mut ba), fb.read(&mut bb)) else {
+                return false;
+            };
+            if na != nb {
+                return false;
+            }
+            if na == 0 {
+                return true;
+            }
+            if ba[..na] != bb[..nb] {
+                return false;
+            }
+        }
+    }
+
+    /// Copies the currently running executable into `%ProgramFiles%\AetherDesk\aether-desktop.exe`
+    /// under a protected `SY+BA` Full / `BU` Read+Execute-only DACL so `AetherDeskSvc` and
+    /// `AetherDeskVddBootGuard` never execute from an unprivileged user-writable directory.
+    pub fn provision_locked_service_binary(src_exe: &Path) -> anyhow::Result<std::path::PathBuf> {
+        let dst = locked_service_binary_path();
+        let dir = dst
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("invalid Program Files service path"))?;
+        if std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            anyhow::bail!(
+                "refusing to install service binary into symlink directory {}",
+                dir.display()
+            );
+        }
+        // SY = SYSTEM (Full), BA = Administrators (Full), BU = Built-in Users (Read & Execute only)
+        apply_protected_sddl(
+            dir,
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)",
+        );
+        if std::fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink()) {
+            let _ = std::fs::remove_file(&dst);
+        }
+        let same_path = std::fs::canonicalize(src_exe)
+            .ok()
+            .zip(std::fs::canonicalize(&dst).ok())
+            .is_some_and(|(a, b)| a == b);
+        if !same_path && !files_equal_streaming(src_exe, &dst) {
+            let tmp = dir.join(format!("aether-desktop.svc.{}.tmp", std::process::id()));
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::copy(src_exe, &tmp)?;
+            if let Err(err) = std::fs::rename(&tmp, &dst) {
+                let _ = std::fs::remove_file(&dst);
+                if let Err(err2) = std::fs::rename(&tmp, &dst) {
+                    let _ = std::fs::remove_file(&tmp);
+                    anyhow::bail!(
+                        "failed to stage locked service binary {}: {err}; retry: {err2}",
+                        dst.display()
+                    );
+                }
+            }
+            apply_protected_sddl(
+                &dst,
+                "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)",
+            );
+        }
+        Ok(dst)
     }
 
     /// Enables Windows `SoftwareSASGeneration = 3` policy so `sas.dll!SendSAS(FALSE)` works
@@ -1437,8 +1536,10 @@ mod win_impl {
     pub fn install_and_start_service() -> anyhow::Result<()> {
         ensure_shared_programdata_acl(&shared_programdata_dir());
         ensure_software_sas_policy();
+        stop_service_if_running();
+        let src_exe = std::env::current_exe()?;
+        let exe = provision_locked_service_binary(&src_exe)?;
         unsafe {
-            let exe = std::env::current_exe()?;
             let bin_path = format!("\"{}\" --service", exe.display());
             let bin_w = wide_null(&bin_path);
             let name_w = wide_null(SERVICE_NAME_STR);
@@ -1521,8 +1622,10 @@ mod win_impl {
     pub fn ensure_service_updated_and_running() -> anyhow::Result<()> {
         ensure_shared_programdata_acl(&shared_programdata_dir());
         ensure_software_sas_policy();
+        stop_service_if_running();
+        let src_exe = std::env::current_exe()?;
+        let exe = provision_locked_service_binary(&src_exe)?;
         unsafe {
-            let exe = std::env::current_exe()?;
             let bin_path = format!("\"{}\" --service", exe.display());
             let bin_w = wide_null(&bin_path);
             let name_w = wide_null(SERVICE_NAME_STR);
@@ -1664,13 +1767,18 @@ mod win_impl {
         }
     }
 
-    /// Checks whether the installed `AetherDeskSvc` binary path matches the currently running exe.
+    /// Checks whether the installed `AetherDeskSvc` binary points to the locked `%ProgramFiles%`
+    /// executable AND its image matches the currently running executable.
     pub fn installed_service_exe_matches_current() -> bool {
         const SERVICE_QUERY_CONFIG: u32 = 0x0001;
         let Ok(exe) = std::env::current_exe() else {
             return true;
         };
-        let expected = format!("\"{}\" --service", exe.display()).to_ascii_lowercase();
+        let locked = locked_service_binary_path();
+        if !files_equal_streaming(&exe, &locked) {
+            return false;
+        }
+        let expected = format!("\"{}\" --service", locked.display()).to_ascii_lowercase();
         unsafe {
             let name_w = wide_null(SERVICE_NAME_STR);
             let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
@@ -3234,6 +3342,9 @@ pub(crate) fn is_aether_desktop_image_name(name: &str) -> bool {
         || lower.starts_with("aether-desktop.exe.old")
         || lower.starts_with("aether-desktop.exe.new")
 }
+
+#[cfg(target_os = "windows")]
+pub use win_impl::provision_locked_service_binary;
 
 #[cfg(not(target_os = "windows"))]
 pub use win_impl::platform_service_ui_strings;

@@ -12,9 +12,9 @@ use aether_proto::{
     normalize_cursor_coord, ControlMessage, CursorPosDatagram, FileTransferFrame, InputEvent,
     InputOrderer, ReceiverFeedbackDatagram, SequencedInputFrame, TerminalStreamMsg,
     CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION,
-    CAP_FILE_TRANSFER, CAP_INPUT_CONTROL, CAP_P2P_UDP_PUNCH, CAP_PRIVACY_SCREEN,
-    CAP_REMOTE_TERMINAL, CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION,
-    CURSOR_SHAPE_CACHE_CAPACITY,
+    CAP_DRAG_DROP_FILES, CAP_FILE_RESUME, CAP_FILE_TRANSFER, CAP_INPUT_CONTROL, CAP_P2P_UDP_PUNCH,
+    CAP_PRIVACY_SCREEN, CAP_REMOTE_TERMINAL, CAP_VIEW_ONLY_CONTROL, CAP_VIEWER_HW_YUV444_DEC,
+    CAP_VIRTUAL_DISPLAY, CAP_YUV444_NEGOTIATION, CURSOR_SHAPE_CACHE_CAPACITY,
 };
 use parking_lot::Mutex;
 use std::{
@@ -1364,6 +1364,13 @@ pub async fn serve_authenticated_peer(
                     height,
                     refresh_hz,
                 } => {
+                    if !input_enabled
+                        || view_only_ctrl.load(Ordering::Acquire)
+                        || (granted_caps & CAP_VIRTUAL_DISPLAY) == 0
+                    {
+                        tracing::warn!("rejected SetVirtualDisplayMode: interactive virtual display permission not granted");
+                        continue;
+                    }
                     let (cw, ch) = clamp_to_4k_aspect(width, height);
                     let mode = VddResolution::clamped(cw, ch, u32::from(refresh_hz));
                     tracing::info!(
@@ -1378,6 +1385,13 @@ pub async fn serve_authenticated_peer(
                     height,
                     refresh_hz,
                 } => {
+                    if !input_enabled
+                        || view_only_ctrl.load(Ordering::Acquire)
+                        || (granted_caps & CAP_VIRTUAL_DISPLAY) == 0
+                    {
+                        tracing::warn!("rejected SetVirtualDisplayEnabled: interactive virtual display permission not granted");
+                        continue;
+                    }
                     let (cw, ch) = clamp_to_4k_aspect(width.max(640), height.max(480));
                     let mode = VddResolution::clamped(cw, ch, u32::from(refresh_hz.max(60)));
                     tracing::info!(
@@ -1396,6 +1410,13 @@ pub async fn serve_authenticated_peer(
                     wake_ctrl.notify();
                 }
                 ControlMessage::SetVirtualDisplayDpi { dpi_percent } => {
+                    if !input_enabled
+                        || view_only_ctrl.load(Ordering::Acquire)
+                        || (granted_caps & CAP_VIRTUAL_DISPLAY) == 0
+                    {
+                        tracing::warn!("rejected SetVirtualDisplayDpi: interactive virtual display permission not granted");
+                        continue;
+                    }
                     tracing::info!("viewer requested virtual display DPI {dpi_percent}%");
                     cfg_ctrl.lock().pending_vdd_dpi = Some(dpi_percent);
                     wake_ctrl.notify();
@@ -1407,13 +1428,13 @@ pub async fn serve_authenticated_peer(
                     }
                 }
                 ControlMessage::SendCtrlAltDel => {
-                    if view_only_ctrl.load(Ordering::Acquire) {
+                    if !input_enabled || view_only_ctrl.load(Ordering::Acquire) {
                         let tx_ref = ctrl_tx_pong.clone();
                         tokio::spawn(async move {
                             let _ = aether_net::write_control_msg_locked_bounded(
                                 &tx_ref,
                                 &ControlMessage::HostNotice {
-                                    text: "仅观看模式已开启，已拦截 Ctrl+Alt+Del".to_string(),
+                                    text: "当前为仅观看或未授予输入控制权限，已拦截 Ctrl+Alt+Del".to_string(),
                                 },
                                 Duration::from_millis(1200),
                                 Duration::from_millis(2500),
@@ -1489,7 +1510,9 @@ pub async fn serve_authenticated_peer(
                     enabled,
                     block_local_input,
                 } => {
-                    let privacy_allowed = (granted_caps & CAP_PRIVACY_SCREEN) != 0;
+                    let privacy_allowed = input_enabled
+                        && !view_only_ctrl.load(Ordering::Acquire)
+                        && (granted_caps & CAP_PRIVACY_SCREEN) != 0;
                     let tx_ref = ctrl_tx_pong.clone();
                     if !privacy_allowed {
                         tokio::spawn(async move {
@@ -1542,6 +1565,10 @@ pub async fn serve_authenticated_peer(
                     }
                 }
                 ControlMessage::SetViewOnlyMode { enabled } => {
+                    if (granted_caps & CAP_VIEW_ONLY_CONTROL) == 0 {
+                        tracing::warn!("rejected SetViewOnlyMode: CAP_VIEW_ONLY_CONTROL not granted");
+                        continue;
+                    }
                     view_only_ctrl.store(enabled, Ordering::Release);
                     tracing::info!("viewer updated view-only mode: enabled={enabled}");
                 }
@@ -2020,7 +2047,10 @@ pub async fn serve_authenticated_peer(
     let mon_files = active_monitor.clone();
     let rect_files = active_monitor_rect.clone();
     let files_allowed = (granted_caps & CAP_FILE_TRANSFER) != 0;
-    let terminal_allowed = input_enabled && (granted_caps & CAP_REMOTE_TERMINAL) != 0;
+    let drag_drop_allowed = files_allowed && (granted_caps & CAP_DRAG_DROP_FILES) != 0;
+    let file_resume_allowed = files_allowed && (granted_caps & CAP_FILE_RESUME) != 0;
+    let terminal_cap = input_enabled && (granted_caps & CAP_REMOTE_TERMINAL) != 0;
+    let view_only_files = view_only_enforced.clone();
     let file_accept_task = tokio::spawn(async move {
         let dest_dir = received_files_dir();
         while let Ok((tx, rx)) = conn_files.accept_bi().await {
@@ -2030,16 +2060,24 @@ pub async fn serve_authenticated_peer(
             let cb = clipboard_for_bi.clone();
             let mon = mon_files.clone();
             let rect = rect_files.clone();
+            let view_only_now = view_only_files.load(Ordering::Acquire);
+            let interactive_now = input_enabled && !view_only_now;
+            let policy = aether_net::PeerStreamPolicy {
+                files_allowed,
+                clipboard_allowed: clip_media_allowed,
+                allow_browse_pull: true,
+                allow_terminal: terminal_cap && !view_only_now,
+                drag_drop_allowed,
+                file_resume_allowed,
+                input_enabled: interactive_now,
+            };
             tokio::spawn(async move {
-                match aether_net::handle_peer_bistream_or_terminal(
+                match aether_net::handle_peer_bistream_with_policy(
                     tx,
                     rx,
                     &dir,
                     &cache_dir,
-                    files_allowed,
-                    clip_media_allowed,
-                    true,
-                    terminal_allowed,
+                    policy,
                 )
                 .await
                 {
@@ -2124,7 +2162,7 @@ pub async fn serve_authenticated_peer(
                                 "已接收拖拽文件 ({count} 项) 至 {}",
                                 target_dir.display()
                             ));
-                        } else if input_enabled {
+                        } else if interactive_now {
                             let mon_idx = mon.load(Ordering::Relaxed);
                             let mon_rect = *rect.lock();
                             let target_lbl = tokio::task::spawn_blocking(move || {

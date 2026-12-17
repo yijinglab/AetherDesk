@@ -17,8 +17,9 @@ use aether_proto::{
     AUTH_REJECT_MANUAL_DECLINED, AUTH_REJECT_MANUAL_TIMEOUT, CAP_AUDIO_CONTROL,
     CAP_CLIPBOARD_MEDIA, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE,
     CAP_DRAG_DROP_FILES, CAP_FILE_RESUME, CAP_INTRA_REFRESH, CAP_AV1_CODEC, CAP_MANUAL_APPROVAL_NOTICE, CAP_P2P_UDP_PUNCH,
-    CAP_PRIVACY_SCREEN, CAP_REMOTE_TERMINAL, CAP_TRUSTED_AUTH, CAP_VIDEO_PAUSE, CAP_VIEW_ONLY_CONTROL, CAP_VIEWER_HW_YUV444_DEC,
-    CAP_YUV444_NEGOTIATION, FILE_CHUNK_BYTES,
+    CAP_PRIVACY_SCREEN, CAP_REMOTE_TERMINAL, CAP_TRUSTED_AUTH, CAP_VIDEO_PAUSE,
+    CAP_VIEW_ONLY_CONTROL, CAP_VIEWER_HW_YUV444_DEC, CAP_VIRTUAL_DISPLAY, CAP_YUV444_NEGOTIATION,
+    FILE_CHUNK_BYTES,
     MAX_CLIPBOARD_FILE_BATCH_BYTES, MAX_CLIPBOARD_FILE_BATCH_ITEMS, MAX_CLIPBOARD_IMAGE_PIXELS,
     MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_DROP_FILE_BATCH_ITEMS, MAX_FILE_TRANSFER_BYTES,
     PACKET_TYPE_AUDIO, PACKET_TYPE_CURSOR_POS, PACKET_TYPE_RECEIVER_FEEDBACK,
@@ -507,6 +508,23 @@ impl KnownPeerStore {
     }
 
     pub fn remember(&self, mut record: KnownPeerRecord) {
+        // Never persist a record whose short_code is not cryptographically bound to node_id_hex.
+        let Ok(pk_bytes) = hex::decode(&record.node_id_hex) else {
+            return;
+        };
+        let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
+            return;
+        };
+        let Ok(norm_code) = normalize_short_code(&record.short_code) else {
+            return;
+        };
+        if derive_short_code_from_pubkey(&pk_arr, 0) != norm_code {
+            tracing::warn!(
+                "refused to cache peer record with mismatched short_code/pubkey binding ({norm_code})"
+            );
+            return;
+        }
+        record.short_code = norm_code;
         let mut map = self.load_all();
         if let Some(prev) = map.get(&record.short_code) {
             if record.alias.is_empty() {
@@ -615,6 +633,124 @@ pub fn is_relay_forced_env() -> bool {
     )
 }
 
+/// Pre-authentication brute-force rate limiter & automatic temporary passcode rotation trigger.
+///
+/// Tracks failed PAKE / signature attempts per remote peer key (IP address or remote EndpointId)
+/// with bounded state (`MAX_TRACKED_KEYS`), exponential backoff after 3 failures, 10-minute lockout
+/// after 8 failures, and automatic 6-digit temporary passcode rotation after 5 consecutive failures.
+#[derive(Debug, Default)]
+struct AuthRateLimiter {
+    entries: HashMap<String, AuthRateEntry>,
+    consecutive_global_fails: u32,
+}
+
+#[derive(Debug, Clone)]
+struct AuthRateEntry {
+    failures: u32,
+    blocked_until: Option<Instant>,
+    last_seen: Instant,
+}
+
+impl AuthRateLimiter {
+    const MAX_TRACKED_KEYS: usize = 1024;
+    const BACKOFF_THRESHOLD: u32 = 3;
+    const LOCKOUT_THRESHOLD: u32 = 8;
+    const ROTATE_TEMP_CODE_THRESHOLD: u32 = 5;
+    const LOCKOUT_DURATION: Duration = Duration::from_secs(600);
+    const ENTRY_TTL: Duration = Duration::from_secs(1800);
+
+    fn prune_stale(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, e| now.saturating_duration_since(e.last_seen) < Self::ENTRY_TTL);
+        if self.entries.len() > Self::MAX_TRACKED_KEYS {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_seen)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+    }
+
+    fn check_allowed(&mut self, key: &str, now: Instant) -> Result<(), Duration> {
+        self.prune_stale(now);
+        if let Some(entry) = self.entries.get(key) {
+            if let Some(until) = entry.blocked_until {
+                if now < until {
+                    return Err(until.saturating_duration_since(now));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records an authentication failure. Returns `(peer_failures, should_rotate_temp_passcode)`.
+    fn record_failure(&mut self, key: &str, now: Instant) -> (u32, bool) {
+        self.prune_stale(now);
+        let entry = self
+            .entries
+            .entry(key.to_string())
+            .or_insert_with(|| AuthRateEntry {
+                failures: 0,
+                blocked_until: None,
+                last_seen: now,
+            });
+        entry.failures = entry.failures.saturating_add(1);
+        entry.last_seen = now;
+        if entry.failures >= Self::LOCKOUT_THRESHOLD {
+            entry.blocked_until = Some(now + Self::LOCKOUT_DURATION);
+        } else if entry.failures >= Self::BACKOFF_THRESHOLD {
+            let shift = (entry.failures - Self::BACKOFF_THRESHOLD).min(5);
+            let secs = (1u64 << shift).min(30);
+            entry.blocked_until = Some(now + Duration::from_secs(secs));
+        }
+        self.consecutive_global_fails = self.consecutive_global_fails.saturating_add(1);
+        let should_rotate = self.consecutive_global_fails >= Self::ROTATE_TEMP_CODE_THRESHOLD;
+        if should_rotate {
+            self.consecutive_global_fails = 0;
+        }
+        (entry.failures, should_rotate)
+    }
+
+    fn record_success(&mut self, key: &str) {
+        self.entries.remove(key);
+        self.consecutive_global_fails = 0;
+    }
+}
+
+fn generate_random_6digit_passcode() -> String {
+    use rand::Rng;
+    let code: u32 = rand::rngs::OsRng.gen_range(0..1_000_000);
+    format!("{code:06}")
+}
+
+fn rotate_temp_passcode_if_6digit(active_passcode: &Arc<RwLock<String>>) {
+    let mut guard = active_passcode.write();
+    if guard.len() == 6 && guard.bytes().all(|b| b.is_ascii_digit()) {
+        let mut next = generate_random_6digit_passcode();
+        if next == *guard {
+            next = generate_random_6digit_passcode();
+        }
+        *guard = next;
+        tracing::warn!(
+            "auto-rotated 6-digit temporary passcode after 5 consecutive authentication failures"
+        );
+    }
+}
+
+fn conn_rate_limit_key(conn: &Connection) -> String {
+    if let Some(stats) = active_path_stats(conn) {
+        if stats.is_direct {
+            if let Ok(sock) = stats.peer_addr.parse::<SocketAddr>() {
+                return format!("ip:{}", sock.ip().to_canonical());
+            }
+        }
+    }
+    format!("ep:{}", hex::encode(conn.remote_id().as_bytes()))
+}
+
 /// High-level P2P node managing iroh QUIC endpoint, short-code lease heartbeats, and direct tickets.
 #[derive(Clone)]
 pub struct AetherNode {
@@ -630,6 +766,8 @@ pub struct AetherNode {
     /// True for Viewer nodes using a fresh ephemeral QUIC transport key (eliminating relay
     /// `EndpointId` slot collisions with the local Host service or stale Viewer windows).
     use_ephemeral_transport_key: bool,
+    /// Host-side pre-auth brute-force rate limiter & automatic temporary passcode rotation state.
+    auth_rate_limiter: Arc<parking_lot::Mutex<AuthRateLimiter>>,
 }
 
 /// QUIC datagram send buffer (`1 MiB`). Sized to absorb 4K VBR window-drag and IDR+FEC bursts
@@ -1491,6 +1629,7 @@ impl AetherNode {
             pinned_qad_certs,
             mapped_quic_wan: Arc::new(RwLock::new(None)),
             use_ephemeral_transport_key,
+            auth_rate_limiter: Arc::new(parking_lot::Mutex::new(AuthRateLimiter::default())),
         };
 
         if !is_viewer {
@@ -1529,6 +1668,7 @@ impl AetherNode {
             pinned_qad_certs: PinnedQadCerts::default(),
             mapped_quic_wan: Arc::new(RwLock::new(None)),
             use_ephemeral_transport_key: false,
+            auth_rate_limiter: Arc::new(parking_lot::Mutex::new(AuthRateLimiter::default())),
         })
     }
 
@@ -1557,6 +1697,7 @@ impl AetherNode {
             pinned_qad_certs: PinnedQadCerts::default(),
             mapped_quic_wan: Arc::new(RwLock::new(None)),
             use_ephemeral_transport_key: true,
+            auth_rate_limiter: Arc::new(parking_lot::Mutex::new(AuthRateLimiter::default())),
         })
     }
 
@@ -2094,7 +2235,7 @@ impl AetherNode {
             (ep_addr, code, Some(lan_rec), true)
         } else {
             let maybe_sig = { self.signal_client.read().clone() };
-            let resolved_record = match maybe_sig {
+            let (resolved_record, from_live_discovery) = match maybe_sig {
                 Some(sig_client) => match sig_client.resolve(trimmed).await {
                     Ok(lease) => {
                         let rec = KnownPeerRecord {
@@ -2107,8 +2248,7 @@ impl AetherNode {
                             favorite: false,
                             last_status: String::new(),
                         };
-                        self.peer_store.remember(rec.clone());
-                        rec
+                        (rec, true)
                     }
                     Err(sig_err) => {
                         if let Some(lan_rec) =
@@ -2118,14 +2258,13 @@ impl AetherNode {
                                 "signal server unreachable ({sig_err:#}); discovered peer {} directly on LAN",
                                 lan_rec.short_code
                             );
-                            self.peer_store.remember(lan_rec.clone());
-                            lan_rec
+                            (lan_rec, true)
                         } else if let Some(cached) = self.peer_store.lookup(trimmed) {
                             tracing::warn!(
                                 "signal server unreachable ({sig_err:#}); falling back to cached peer {}",
                                 cached.short_code
                             );
-                            cached
+                            (cached, false)
                         } else {
                             return Err(sig_err).context(
                                 "signal resolution failed and peer not found via LAN discovery or local cache",
@@ -2141,12 +2280,12 @@ impl AetherNode {
                             "discovered peer {} directly via Tier-1 LAN broadcast",
                             lan_rec.short_code
                         );
-                        self.peer_store.remember(lan_rec.clone());
-                        lan_rec
+                        (lan_rec, true)
                     } else {
-                        self.peer_store.lookup(trimmed).context(
+                        let cached = self.peer_store.lookup(trimmed).context(
                             "no signal server configured and short code not found via LAN discovery or local cache",
-                        )?
+                        )?;
+                        (cached, false)
                     }
                 }
             };
@@ -2165,7 +2304,12 @@ impl AetherNode {
                 ep_addr = ep_addr.with_ip_addr(*sock);
             }
             let code = resolved_record.short_code.clone();
-            (ep_addr, code, None, false)
+            let cache_cand = if from_live_discovery {
+                Some(resolved_record)
+            } else {
+                None
+            };
+            (ep_addr, code, cache_cand, false)
         };
 
         let host_pubkey: [u8; 32] = *endpoint_addr.id.as_bytes();
@@ -2285,6 +2429,10 @@ impl AetherNode {
         let (mut ctrl_tx, mut ctrl_rx) = conn.open_bi().await?;
         let _ = ctrl_tx.set_priority(100);
         let normalized_code = normalize_short_code(&short_code)?;
+        let peer_previously_pinned = self
+            .peer_store
+            .lookup(&normalized_code)
+            .is_some_and(|rec| rec.node_id_hex.eq_ignore_ascii_case(&hex::encode(host_pubkey)));
 
         // 1. Send Hello (advertise CAP_TRUSTED_AUTH so M2+ hosts can offer TrustedAuthChallenge or DualPakeChallenge)
         write_control_msg(
@@ -2295,6 +2443,7 @@ impl AetherNode {
                 short_code: normalized_code.clone(),
                 requested_caps: requested_caps
                     | CAP_TRUSTED_AUTH
+                    | CAP_VIRTUAL_DISPLAY
                     | CAP_CODEC_NEGOTIATION
                     | CAP_CLIPBOARD_MEDIA
                     | CAP_CURSOR_SHAPE_RESYNC
@@ -2317,7 +2466,7 @@ impl AetherNode {
         // 2. Read Challenge (TrustedAuthChallenge, DualPakeChallenge, or legacy Spake2Challenge)
         let challenge = tokio::time::timeout(
             VIEWER_HANDSHAKE_STEP_TIMEOUT,
-            read_control_msg(&mut ctrl_rx),
+            read_control_msg_bounded(&mut ctrl_rx, MAX_PREAUTH_FRAME_LEN),
         )
         .await
         .map_err(|_| anyhow::anyhow!("timed out waiting for host auth challenge"))??;
@@ -2332,6 +2481,15 @@ impl AetherNode {
             } => {
                 if host_endpoint_id != host_pubkey {
                     anyhow::bail!("host endpoint_id mismatch in TrustedAuthChallenge");
+                }
+                // Security invariant: if the user explicitly supplied a passcode for an unpinned
+                // host, refuse a passwordless `TrustedAuthChallenge` downgrade (which would let a
+                // LAN/signal MITM accept the connection without proving knowledge of the passcode!).
+                if !passcode.trim().is_empty() && !peer_previously_pinned {
+                    conn.close(2u32.into(), b"unexpected trusted auth downgrade");
+                    anyhow::bail!(
+                        "refused passwordless TrustedAuthChallenge from unpinned host while passcode was supplied"
+                    );
                 }
                 let signature = sign_trusted_auth_challenge(
                     self.identity.signing_key(),
@@ -2426,7 +2584,7 @@ impl AetherNode {
         //    "waiting_host_manual_approval") & verify host confirmation MAC
         let mut auth_res = tokio::time::timeout(
             VIEWER_HANDSHAKE_STEP_TIMEOUT,
-            read_control_msg(&mut ctrl_rx),
+            read_control_msg_bounded(&mut ctrl_rx, MAX_PREAUTH_FRAME_LEN),
         )
         .await
         .map_err(|_| anyhow::anyhow!("timed out waiting for host AuthResult"))??;
@@ -2438,7 +2596,10 @@ impl AetherNode {
                 } else {
                     VIEWER_HANDSHAKE_STEP_TIMEOUT
                 };
-                auth_res = tokio::time::timeout(next_timeout, read_control_msg(&mut ctrl_rx))
+                auth_res = tokio::time::timeout(
+                    next_timeout,
+                    read_control_msg_bounded(&mut ctrl_rx, MAX_PREAUTH_FRAME_LEN),
+                )
                     .await
                     .map_err(|_| anyhow::anyhow!("timed out waiting for host AuthResult"))??;
             } else {
@@ -2590,20 +2751,39 @@ impl AetherNode {
                 }
             };
         let _ = ctrl_tx.set_priority(100);
-        let hello =
-            match tokio::time::timeout(HOST_HANDSHAKE_STEP_TIMEOUT, read_control_msg(&mut ctrl_rx))
-                .await
-            {
-                Ok(Ok(msg)) => msg,
-                Ok(Err(err)) => {
-                    conn.close(2u32.into(), b"hello read error");
-                    return Err(err);
-                }
-                Err(_) => {
-                    conn.close(2u32.into(), b"hello timeout");
-                    anyhow::bail!("timed out waiting for viewer Hello on BiStream #0");
-                }
-            };
+        let rl_key = conn_rate_limit_key(&conn);
+        if let Err(wait_rem) = self
+            .auth_rate_limiter
+            .lock()
+            .check_allowed(&rl_key, Instant::now())
+        {
+            send_auth_rejection_and_flush(
+                &conn,
+                &mut ctrl_tx,
+                &format!(
+                    "too many failed authentication attempts; retry in {}s",
+                    wait_rem.as_secs().max(1)
+                ),
+            )
+            .await;
+            anyhow::bail!("rate-limited incoming auth from {rl_key} ({wait_rem:?} remaining)");
+        }
+        let hello = match tokio::time::timeout(
+            HOST_HANDSHAKE_STEP_TIMEOUT,
+            read_control_msg_bounded(&mut ctrl_rx, MAX_PREAUTH_FRAME_LEN),
+        )
+        .await
+        {
+            Ok(Ok(msg)) => msg,
+            Ok(Err(err)) => {
+                conn.close(2u32.into(), b"hello read error");
+                return Err(err);
+            }
+            Err(_) => {
+                conn.close(2u32.into(), b"hello timeout");
+                anyhow::bail!("timed out waiting for viewer Hello on BiStream #0");
+            }
+        };
 
         let (viewer_endpoint_id, short_code, requested_caps) = match hello {
             ControlMessage::Hello {
@@ -2623,6 +2803,14 @@ impl AetherNode {
                     )
                     .await;
                     anyhow::bail!("viewer protocol version mismatch");
+                }
+                if !short_code.trim().is_empty()
+                    && normalize_short_code(&short_code).ok().as_deref()
+                        != Some(self.identity.short_code())
+                {
+                    send_auth_rejection_and_flush(&conn, &mut ctrl_tx, "target short code mismatch")
+                        .await;
+                    anyhow::bail!("viewer Hello short_code does not match host identity");
                 }
                 (viewer_endpoint_id, short_code, requested_caps)
             }
@@ -2651,6 +2839,7 @@ impl AetherNode {
                     desktop_width,
                     desktop_height,
                     monitor_count,
+                    &rl_key,
                 )
                 .await;
         }
@@ -2676,6 +2865,8 @@ impl AetherNode {
                     desktop_width,
                     desktop_height,
                     monitor_count,
+                    &rl_key,
+                    &active_passcode,
                 )
                 .await;
         }
@@ -2705,20 +2896,22 @@ impl AetherNode {
             return Err(err);
         }
 
-        let resp =
-            match tokio::time::timeout(HOST_HANDSHAKE_STEP_TIMEOUT, read_control_msg(&mut ctrl_rx))
-                .await
-            {
-                Ok(Ok(msg)) => msg,
-                Ok(Err(err)) => {
-                    conn.close(2u32.into(), b"pake read error");
-                    return Err(err);
-                }
-                Err(_) => {
-                    conn.close(2u32.into(), b"pake timeout");
-                    anyhow::bail!("timed out waiting for Spake2Response from viewer");
-                }
-            };
+        let resp = match tokio::time::timeout(
+            HOST_HANDSHAKE_STEP_TIMEOUT,
+            read_control_msg_bounded(&mut ctrl_rx, MAX_PREAUTH_FRAME_LEN),
+        )
+        .await
+        {
+            Ok(Ok(msg)) => msg,
+            Ok(Err(err)) => {
+                conn.close(2u32.into(), b"pake read error");
+                return Err(err);
+            }
+            Err(_) => {
+                conn.close(2u32.into(), b"pake timeout");
+                anyhow::bail!("timed out waiting for Spake2Response from viewer");
+            }
+        };
         let (pake_msg_a, client_confirm_mac) = match resp {
             ControlMessage::Spake2Response {
                 pake_msg_a,
@@ -2732,6 +2925,7 @@ impl AetherNode {
 
         match host_pake.verify_viewer_response(&pake_msg_a, &client_confirm_mac) {
             Ok((server_confirm_mac, _audit_key)) => {
+                self.auth_rate_limiter.lock().record_success(&rl_key);
                 await_manual_host_approval(
                     &conn,
                     &mut ctrl_tx,
@@ -2744,6 +2938,7 @@ impl AetherNode {
                 let granted_caps = requested_caps
                     & (CAP_DEFAULT_INTERACTIVE
                         | CAP_TRUSTED_AUTH
+                        | CAP_VIRTUAL_DISPLAY
                         | CAP_CODEC_NEGOTIATION
                         | CAP_CLIPBOARD_MEDIA
                         | CAP_CURSOR_SHAPE_RESYNC
@@ -2796,6 +2991,13 @@ impl AetherNode {
                 })
             }
             Err(err) => {
+                let (_fails, should_rotate) = self
+                    .auth_rate_limiter
+                    .lock()
+                    .record_failure(&rl_key, Instant::now());
+                if should_rotate {
+                    rotate_temp_passcode_if_6digit(&active_passcode);
+                }
                 send_auth_rejection_and_flush(
                     &conn,
                     &mut ctrl_tx,
@@ -2850,6 +3052,7 @@ impl AetherNode {
         desktop_width: u32,
         desktop_height: u32,
         monitor_count: u8,
+        rl_key: &str,
     ) -> anyhow::Result<HostSession> {
         let nonce = generate_auth_nonce();
         if let Err(err) = tokio::time::timeout(
@@ -2869,20 +3072,22 @@ impl AetherNode {
             conn.close(2u32.into(), b"trusted challenge timeout");
             return Err(err);
         }
-        let resp =
-            match tokio::time::timeout(HOST_HANDSHAKE_STEP_TIMEOUT, read_control_msg(&mut ctrl_rx))
-                .await
-            {
-                Ok(Ok(msg)) => msg,
-                Ok(Err(err)) => {
-                    conn.close(2u32.into(), b"trusted read error");
-                    return Err(err);
-                }
-                Err(_) => {
-                    conn.close(2u32.into(), b"trusted auth timeout");
-                    anyhow::bail!("timed out waiting for TrustedAuthResponse from viewer");
-                }
-            };
+        let resp = match tokio::time::timeout(
+            HOST_HANDSHAKE_STEP_TIMEOUT,
+            read_control_msg_bounded(&mut ctrl_rx, MAX_PREAUTH_FRAME_LEN),
+        )
+        .await
+        {
+            Ok(Ok(msg)) => msg,
+            Ok(Err(err)) => {
+                conn.close(2u32.into(), b"trusted read error");
+                return Err(err);
+            }
+            Err(_) => {
+                conn.close(2u32.into(), b"trusted auth timeout");
+                anyhow::bail!("timed out waiting for TrustedAuthResponse from viewer");
+            }
+        };
         let signature = match resp {
             ControlMessage::TrustedAuthResponse { signature } => signature,
             _ => {
@@ -2898,6 +3103,7 @@ impl AetherNode {
             &signature,
         ) {
             Ok(()) => {
+                self.auth_rate_limiter.lock().record_success(rl_key);
                 await_manual_host_approval(
                     &conn,
                     &mut ctrl_tx,
@@ -2910,6 +3116,7 @@ impl AetherNode {
                 let granted_caps = requested_caps
                     & (CAP_DEFAULT_INTERACTIVE
                         | CAP_TRUSTED_AUTH
+                        | CAP_VIRTUAL_DISPLAY
                         | CAP_CODEC_NEGOTIATION
                         | CAP_CLIPBOARD_MEDIA
                         | CAP_CURSOR_SHAPE_RESYNC
@@ -2952,6 +3159,10 @@ impl AetherNode {
                 })
             }
             Err(err) => {
+                let _ = self
+                    .auth_rate_limiter
+                    .lock()
+                    .record_failure(rl_key, Instant::now());
                 send_auth_rejection_and_flush(
                     &conn,
                     &mut ctrl_tx,
@@ -2978,6 +3189,8 @@ impl AetherNode {
         desktop_width: u32,
         desktop_height: u32,
         monitor_count: u8,
+        rl_key: &str,
+        active_passcode: &Arc<RwLock<String>>,
     ) -> anyhow::Result<HostSession> {
         let temp_pake = HostPakeHandshake::start_challenge(
             temp_pass,
@@ -3009,20 +3222,22 @@ impl AetherNode {
             conn.close(2u32.into(), b"dual pake challenge timeout");
             return Err(err);
         }
-        let resp =
-            match tokio::time::timeout(HOST_HANDSHAKE_STEP_TIMEOUT, read_control_msg(&mut ctrl_rx))
-                .await
-            {
-                Ok(Ok(msg)) => msg,
-                Ok(Err(err)) => {
-                    conn.close(2u32.into(), b"dual pake read error");
-                    return Err(err);
-                }
-                Err(_) => {
-                    conn.close(2u32.into(), b"dual pake timeout");
-                    anyhow::bail!("timed out waiting for DualPakeResponse from viewer");
-                }
-            };
+        let resp = match tokio::time::timeout(
+            HOST_HANDSHAKE_STEP_TIMEOUT,
+            read_control_msg_bounded(&mut ctrl_rx, MAX_PREAUTH_FRAME_LEN),
+        )
+        .await
+        {
+            Ok(Ok(msg)) => msg,
+            Ok(Err(err)) => {
+                conn.close(2u32.into(), b"dual pake read error");
+                return Err(err);
+            }
+            Err(_) => {
+                conn.close(2u32.into(), b"dual pake timeout");
+                anyhow::bail!("timed out waiting for DualPakeResponse from viewer");
+            }
+        };
         let (temp_msg_a, temp_mac, unatt_msg_a, unatt_mac) = match resp {
             ControlMessage::DualPakeResponse {
                 temp_msg_a,
@@ -3050,6 +3265,7 @@ impl AetherNode {
             _ => None,
         };
         if let Some(server_confirm_mac) = server_confirm_mac {
+            self.auth_rate_limiter.lock().record_success(rl_key);
             await_manual_host_approval(
                 &conn,
                 &mut ctrl_tx,
@@ -3062,6 +3278,7 @@ impl AetherNode {
             let granted_caps = requested_caps
                 & (CAP_DEFAULT_INTERACTIVE
                     | CAP_TRUSTED_AUTH
+                    | CAP_VIRTUAL_DISPLAY
                     | CAP_CODEC_NEGOTIATION
                     | CAP_CLIPBOARD_MEDIA
                     | CAP_CURSOR_SHAPE_RESYNC
@@ -3103,6 +3320,13 @@ impl AetherNode {
                 local_endpoint: self.endpoint.clone(),
             })
         } else {
+            let (_fails, should_rotate) = self
+                .auth_rate_limiter
+                .lock()
+                .record_failure(rl_key, Instant::now());
+            if should_rotate {
+                rotate_temp_passcode_if_6digit(active_passcode);
+            }
             send_auth_rejection_and_flush(
                 &conn,
                 &mut ctrl_tx,
@@ -4371,9 +4595,26 @@ fn build_file_batch_manifest_blocking(
 #[cfg(target_os = "windows")]
 mod win_impersonate {
     use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const WIN_LOCAL_SYSTEM_SID: i32 = 22;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
         fn WTSGetActiveConsoleSessionId() -> u32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
     }
@@ -4385,8 +4626,62 @@ mod win_impersonate {
 
     #[link(name = "advapi32")]
     extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_info_class: u32,
+            token_info: *mut c_void,
+            token_info_len: u32,
+            return_len: *mut u32,
+        ) -> i32;
+        fn IsWellKnownSid(p_sid: *mut c_void, well_known_sid_type: i32) -> i32;
         fn ImpersonateLoggedOnUser(h_token: *mut c_void) -> i32;
         fn RevertToSelf() -> i32;
+    }
+
+    pub(crate) fn is_running_as_local_system() -> bool {
+        static IS_SYSTEM: OnceLock<bool> = OnceLock::new();
+        *IS_SYSTEM.get_or_init(|| unsafe {
+            let mut token: *mut c_void = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
+                || token.is_null()
+            {
+                return false;
+            }
+            let mut is_sys = false;
+            let mut need = 0u32;
+            let _ = GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                std::ptr::null_mut(),
+                0,
+                &mut need,
+            );
+            if need > 0 && need < 4096 {
+                let mut buf = vec![0u8; need as usize];
+                if GetTokenInformation(
+                    token,
+                    TOKEN_USER_CLASS,
+                    buf.as_mut_ptr().cast(),
+                    need,
+                    &mut need,
+                ) != 0
+                {
+                    let tu = &*(buf.as_ptr().cast::<TokenUser>());
+                    if !tu.user.sid.is_null()
+                        && IsWellKnownSid(tu.user.sid, WIN_LOCAL_SYSTEM_SID) != 0
+                    {
+                        is_sys = true;
+                    }
+                }
+            }
+            let _ = CloseHandle(token);
+            is_sys
+        })
     }
 
     /// Temporarily impersonates the active console user on the current synchronous OS thread
@@ -4426,6 +4721,86 @@ mod win_impersonate {
             }
         }
     }
+}
+
+/// Rejects Windows UNC network paths (`\\server\share`, `//server/share`), Win32 device namespaces
+/// (`\\.\...`, `\\?\...`), and embedded NUL bytes so a remote peer can never coerce outbound SMB
+/// NTLM authentication or open raw kernel devices.
+pub(crate) fn is_unsafe_unc_or_device_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.contains('\0') {
+        return true;
+    }
+    let trimmed = raw.trim();
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if trimmed.starts_with("\\??\\") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `path` or any existing ancestor component is a symlink / reparse point.
+pub(crate) fn is_symlink_or_reparse_point(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Enters active console-user impersonation on Windows when running as `NT AUTHORITY\SYSTEM`.
+/// Fails CLOSED if running as `SYSTEM` with no logged-in interactive console user so remote file
+/// browsing/transfer never executes with `SYSTEM` filesystem privileges.
+#[cfg(target_os = "windows")]
+pub(crate) fn enter_file_access_context(
+) -> anyhow::Result<Option<win_impersonate::ConsoleUserImpersonationGuard>> {
+    if win_impersonate::is_running_as_local_system() {
+        let guard = win_impersonate::ConsoleUserImpersonationGuard::try_enter().ok_or_else(
+            || {
+                anyhow::anyhow!(
+                    "remote file access is disabled while no interactive user is logged in"
+                )
+            },
+        )?;
+        Ok(Some(guard))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn enter_file_access_context() -> anyhow::Result<Option<()>> {
+    Ok(None)
+}
+
+/// Opens a Host file for reading inside the active console-user security context (never as SYSTEM).
+pub(crate) async fn open_host_file_for_read(path: &Path) -> anyhow::Result<tokio::fs::File> {
+    if is_unsafe_unc_or_device_path(path) {
+        anyhow::bail!("UNC or device paths are not permitted");
+    }
+    let owned = path.to_path_buf();
+    let std_file = tokio::task::spawn_blocking(move || -> anyhow::Result<std::fs::File> {
+        let _imp = enter_file_access_context()?;
+        Ok(std::fs::File::open(&owned)?)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("file open task failed: {e}"))??;
+    Ok(tokio::fs::File::from_std(std_file))
 }
 
 async fn open_clipboard_source_file(path: &Path) -> std::io::Result<tokio::fs::File> {
@@ -5044,7 +5419,9 @@ async fn receive_drop_files_offer(
     mut rx: RecvStream,
     clipboard_cache_dir: &Path,
     files_allowed: bool,
+    drag_drop_allowed: bool,
     allow_browse_pull: bool,
+    input_enabled: bool,
     entries: Vec<ClipboardFileEntry>,
     total_bytes: u64,
     remote_norm_pos: Option<(u16, u16)>,
@@ -5053,7 +5430,7 @@ async fn receive_drop_files_offer(
     use std::collections::{HashMap, HashSet};
     use tokio::io::AsyncWriteExt;
 
-    if !allow_browse_pull || !files_allowed {
+    if !allow_browse_pull || !files_allowed || !drag_drop_allowed {
         decline_file(&mut tx, "drag-and-drop file transfer is not permitted").await;
         anyhow::bail!("declined dropped files: capability not granted");
     }
@@ -5089,12 +5466,49 @@ async fn receive_drop_files_offer(
         anyhow::bail!("dropped batch total_bytes ({total_bytes}) != sum ({sum_bytes})");
     }
 
-    let explicit_dir = target_dir
+    let raw_target_dir = target_dir
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir());
+        .map(PathBuf::from);
+    if let Some(ref td) = raw_target_dir {
+        if is_unsafe_unc_or_device_path(td) {
+            decline_file(&mut tx, "UNC or device target directory is not permitted").await;
+            anyhow::bail!("rejected UNC/device target_dir {:?}", td);
+        }
+        if !input_enabled {
+            decline_file(
+                &mut tx,
+                "explicit target directory write requires interactive input permission",
+            )
+            .await;
+            anyhow::bail!("rejected explicit target_dir write in view-only/non-interactive mode");
+        }
+    }
+    let explicit_dir = if let Some(td) = raw_target_dir {
+        let check_res = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<PathBuf>> {
+            let _imp = enter_file_access_context()?;
+            if is_symlink_or_reparse_point(&td) {
+                anyhow::bail!("target directory cannot be a symlink or reparse point");
+            }
+            if td.is_dir() {
+                Ok(Some(td))
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("target_dir validation failed: {e}"))?;
+        match check_res {
+            Ok(opt) => opt,
+            Err(err) => {
+                decline_file(&mut tx, &err.to_string()).await;
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
 
     let (base_dir, is_staged) = if let Some(ref dir) = explicit_dir {
         (dir.clone(), false)
@@ -5172,17 +5586,47 @@ async fn receive_drop_files_offer(
                 dest_path.push(seg);
             }
             if entry.is_dir {
-                tokio::fs::create_dir_all(&dest_path).await?;
+                let dp = dest_path.clone();
+                let enforce_user = !is_staged;
+                tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                    let _imp = if enforce_user {
+                        enter_file_access_context()?
+                    } else {
+                        None
+                    };
+                    std::fs::create_dir_all(&dp)?;
+                    Ok(())
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("dir create task failed: {e}"))??;
                 continue;
             }
-            if let Some(parent) = dest_path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            let mut out_file = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&dest_path)
-                .await?;
+            let dp = dest_path.clone();
+            let enforce_user = !is_staged;
+            let std_file = tokio::task::spawn_blocking(move || -> anyhow::Result<std::fs::File> {
+                let _imp = if enforce_user {
+                    enter_file_access_context()?
+                } else {
+                    None
+                };
+                if let Some(parent) = dp.parent() {
+                    std::fs::create_dir_all(parent)?;
+                    if is_symlink_or_reparse_point(parent) {
+                        anyhow::bail!("refused write through symlinked parent directory");
+                    }
+                }
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(libc::O_NOFOLLOW);
+                }
+                Ok(opts.open(&dp)?)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("drop file open task failed: {e}"))??;
+            let mut out_file = tokio::fs::File::from_std(std_file);
             let mut hasher = blake3::Hasher::new();
             let mut received = 0u64;
             while received < entry.file_size {
@@ -5307,13 +5751,26 @@ pub async fn handle_peer_bistream(
     }
 }
 
+/// Server-side capability policy enforced on every dynamic peer BiStream (files, drag-drop,
+/// resumable transfers, clipboard media, and remote PTY terminal).
+#[derive(Debug, Clone, Copy)]
+pub struct PeerStreamPolicy {
+    pub files_allowed: bool,
+    pub clipboard_allowed: bool,
+    pub allow_browse_pull: bool,
+    pub allow_terminal: bool,
+    pub drag_drop_allowed: bool,
+    pub file_resume_allowed: bool,
+    pub input_enabled: bool,
+}
+
 /// Host-capable incoming BiStream router supporting file/clipboard transfers AND interactive
 /// remote PTY terminal sessions (`allow_terminal = true` only when `CAP_REMOTE_TERMINAL` and
-/// `CAP_INPUT_CONTROL` are both granted).
+/// `CAP_INPUT_CONTROL` are both granted and view-only mode is off).
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_peer_bistream_or_terminal(
-    mut tx: SendStream,
-    mut rx: RecvStream,
+    tx: SendStream,
+    rx: RecvStream,
     downloads_dir: &Path,
     clipboard_cache_dir: &Path,
     files_allowed: bool,
@@ -5321,13 +5778,39 @@ pub async fn handle_peer_bistream_or_terminal(
     allow_browse_pull: bool,
     allow_terminal: bool,
 ) -> anyhow::Result<PeerBiStreamDispatch> {
+    handle_peer_bistream_with_policy(
+        tx,
+        rx,
+        downloads_dir,
+        clipboard_cache_dir,
+        PeerStreamPolicy {
+            files_allowed,
+            clipboard_allowed,
+            allow_browse_pull,
+            allow_terminal,
+            drag_drop_allowed: files_allowed && allow_browse_pull,
+            file_resume_allowed: files_allowed,
+            input_enabled: allow_terminal || allow_browse_pull,
+        },
+    )
+    .await
+}
+
+/// Policy-enforced dynamic BiStream router checking every fine-grained capability bit server-side.
+pub async fn handle_peer_bistream_with_policy(
+    mut tx: SendStream,
+    mut rx: RecvStream,
+    downloads_dir: &Path,
+    clipboard_cache_dir: &Path,
+    policy: PeerStreamPolicy,
+) -> anyhow::Result<PeerBiStreamDispatch> {
     match read_file_frame(&mut rx).await? {
         FileTransferFrame::Offer {
             file_name,
             file_size,
             blake3_hash,
         } => {
-            if !allow_browse_pull {
+            if !policy.allow_browse_pull {
                 decline_file(&mut tx, "unsolicited file upload to viewer is not supported").await;
                 anyhow::bail!("rejected unsolicited Offer on viewer BiStream");
             }
@@ -5335,7 +5818,7 @@ pub async fn handle_peer_bistream_or_terminal(
                 tx,
                 rx,
                 downloads_dir,
-                files_allowed,
+                policy.files_allowed,
                 file_name,
                 file_size,
                 blake3_hash,
@@ -5346,7 +5829,7 @@ pub async fn handle_peer_bistream_or_terminal(
             ))
         }
         FileTransferFrame::ListDirRequest { path } => {
-            if !allow_browse_pull || !files_allowed {
+            if !policy.allow_browse_pull || !policy.files_allowed {
                 let _ = write_file_frame(
                     &mut tx,
                     &FileTransferFrame::ListDirResponse {
@@ -5371,7 +5854,7 @@ pub async fn handle_peer_bistream_or_terminal(
             ))
         }
         FileTransferFrame::PullRequest { remote_path } => {
-            if !allow_browse_pull || !files_allowed {
+            if !policy.allow_browse_pull || !policy.files_allowed {
                 decline_file(&mut tx, "file pull is not permitted on this endpoint").await;
                 return Ok(PeerBiStreamDispatch::Transfer(
                     IncomingTransferOutcome::ServedBrowseOrPull,
@@ -5387,8 +5870,12 @@ pub async fn handle_peer_bistream_or_terminal(
             resume_offset,
             prefix_blake3,
         } => {
-            if !allow_browse_pull || !files_allowed {
-                decline_file(&mut tx, "file pull is not permitted on this endpoint").await;
+            if !policy.allow_browse_pull || !policy.files_allowed || !policy.file_resume_allowed {
+                decline_file(
+                    &mut tx,
+                    "resumable file pull is not permitted on this endpoint",
+                )
+                .await;
                 return Ok(PeerBiStreamDispatch::Transfer(
                     IncomingTransferOutcome::ServedBrowseOrPull,
                 ));
@@ -5410,7 +5897,7 @@ pub async fn handle_peer_bistream_or_terminal(
             file_size,
             blake3_hash,
         } => {
-            if !allow_browse_pull {
+            if !policy.allow_browse_pull {
                 decline_file(&mut tx, "unsolicited file upload to viewer is not supported").await;
                 anyhow::bail!("rejected unsolicited UploadResumeQuery on viewer BiStream");
             }
@@ -5420,7 +5907,7 @@ pub async fn handle_peer_bistream_or_terminal(
                         tx,
                         rx,
                         downloads_dir,
-                        files_allowed,
+                        policy.files_allowed && policy.file_resume_allowed,
                         file_name,
                         file_size,
                         blake3_hash,
@@ -5430,7 +5917,7 @@ pub async fn handle_peer_bistream_or_terminal(
             ))
         }
         FileTransferFrame::DirPullRequest { remote_path } => {
-            if !allow_browse_pull || !files_allowed {
+            if !policy.allow_browse_pull || !policy.files_allowed || !policy.file_resume_allowed {
                 decline_file(&mut tx, "directory pull is not permitted on this endpoint").await;
                 return Ok(PeerBiStreamDispatch::Transfer(
                     IncomingTransferOutcome::ServedBrowseOrPull,
@@ -5450,7 +5937,7 @@ pub async fn handle_peer_bistream_or_terminal(
             receive_clipboard_image_offer(
                 tx,
                 rx,
-                clipboard_allowed,
+                policy.clipboard_allowed,
                 width,
                 height,
                 png_size,
@@ -5466,8 +5953,8 @@ pub async fn handle_peer_bistream_or_terminal(
                 tx,
                 rx,
                 clipboard_cache_dir,
-                clipboard_allowed,
-                files_allowed,
+                policy.clipboard_allowed,
+                policy.files_allowed,
                 entries,
                 total_bytes,
             )
@@ -5483,8 +5970,10 @@ pub async fn handle_peer_bistream_or_terminal(
                 tx,
                 rx,
                 clipboard_cache_dir,
-                files_allowed,
-                allow_browse_pull,
+                policy.files_allowed,
+                policy.drag_drop_allowed,
+                policy.allow_browse_pull,
+                policy.input_enabled,
                 entries,
                 total_bytes,
                 remote_norm_pos,
@@ -5493,7 +5982,7 @@ pub async fn handle_peer_bistream_or_terminal(
             .await?,
         )),
         FileTransferFrame::TerminalOpen { shell, cols, rows } => {
-            if !allow_terminal {
+            if !policy.allow_terminal {
                 let _ = write_file_frame(
                     &mut tx,
                     &FileTransferFrame::TerminalOpened {
@@ -5521,7 +6010,7 @@ pub async fn handle_peer_bistream_or_terminal(
             })
         }
         FileTransferFrame::TerminalListShells => {
-            if !allow_terminal {
+            if !policy.allow_terminal {
                 let _ = write_file_frame(
                     &mut tx,
                     &FileTransferFrame::TerminalShellsResponse {
@@ -5686,6 +6175,10 @@ async fn stream_requested_file(
 ) -> anyhow::Result<()> {
     use tokio::io::AsyncReadExt;
 
+    if is_unsafe_unc_or_device_path(path) {
+        decline_file(&mut tx, "UNC or device paths are not permitted").await;
+        return Ok(());
+    }
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -5695,26 +6188,31 @@ async fn stream_requested_file(
         decline_file(&mut tx, "invalid file path").await;
         return Ok(());
     }
-    let meta = match tokio::fs::metadata(path).await {
-        Ok(m) if m.is_file() => m,
-        _ => {
-            decline_file(&mut tx, "file not found or not a regular file").await;
-            return Ok(());
-        }
-    };
-    let file_size = meta.len();
-    if file_size > MAX_FILE_TRANSFER_BYTES {
-        decline_file(&mut tx, "file exceeds transfer size limit").await;
-        return Ok(());
-    }
     let hash_path = path.to_path_buf();
-    let blake3_hash = tokio::task::spawn_blocking(move || -> std::io::Result<[u8; 32]> {
+    let prep = tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, [u8; 32])> {
+        let _imp = enter_file_access_context()?;
+        let meta = std::fs::metadata(&hash_path)?;
+        if !meta.is_file() {
+            anyhow::bail!("file not found or not a regular file");
+        }
+        let file_size = meta.len();
+        if file_size > MAX_FILE_TRANSFER_BYTES {
+            anyhow::bail!("file exceeds transfer size limit");
+        }
         let mut hasher = blake3::Hasher::new();
         let mut f = std::fs::File::open(&hash_path)?;
         std::io::copy(&mut f, &mut hasher)?;
-        Ok(*hasher.finalize().as_bytes())
+        Ok((file_size, *hasher.finalize().as_bytes()))
     })
-    .await??;
+    .await
+    .map_err(|e| anyhow::anyhow!("file prep task failed: {e}"))?;
+    let (file_size, blake3_hash) = match prep {
+        Ok(pair) => pair,
+        Err(err) => {
+            decline_file(&mut tx, &err.to_string()).await;
+            return Ok(());
+        }
+    };
 
     write_file_frame(
         &mut tx,
@@ -5734,7 +6232,7 @@ async fn stream_requested_file(
         }
     }
 
-    let mut file = tokio::fs::File::open(path).await?;
+    let mut file = open_host_file_for_read(path).await?;
     let mut buf = vec![0u8; FILE_CHUNK_BYTES];
     let mut sent = 0u64;
     while sent < file_size {
@@ -6024,17 +6522,42 @@ pub async fn write_control_msg_locked_bounded(
     write_control_msg_bounded(&mut guard, msg, write_timeout).await
 }
 
+/// Strict pre-authentication control frame byte ceiling (`4 KiB`): sufficient for `Hello`,
+/// `Spake2*`, `DualPake*`, `TrustedAuth*`, and `AuthResult`, while blocking 1 MiB pre-auth
+/// heap-amplification probes.
+pub const MAX_PREAUTH_FRAME_LEN: usize = 4 * 1024;
+
 pub async fn read_control_msg(rx: &mut RecvStream) -> anyhow::Result<ControlMessage> {
+    read_control_msg_bounded(rx, ControlMessage::MAX_FRAME_LEN).await
+}
+
+/// Reads a length-prefixed [`ControlMessage`] enforcing `max_len` AND growing the receive buffer
+/// incrementally in `<= 16 KiB` chunks so a forged 4-byte length header can never force an
+/// immediate 1 MiB upfront allocation before data actually arrives.
+pub async fn read_control_msg_bounded(
+    rx: &mut RecvStream,
+    max_len: usize,
+) -> anyhow::Result<ControlMessage> {
     let mut len_buf = [0u8; 4];
     rx.read_exact(&mut len_buf)
         .await
         .context("control stream closed")?;
     let frame_len = u32::from_be_bytes(len_buf) as usize;
-    if frame_len > ControlMessage::MAX_FRAME_LEN {
-        anyhow::bail!("control frame length {frame_len} exceeds safety limit");
+    let effective_limit = max_len.min(ControlMessage::MAX_FRAME_LEN);
+    if frame_len > effective_limit {
+        anyhow::bail!(
+            "control frame length {frame_len} exceeds safety limit {effective_limit}"
+        );
     }
-    let mut payload = vec![0u8; frame_len];
-    rx.read_exact(&mut payload).await?;
+    let mut payload = Vec::with_capacity(frame_len.min(16 * 1024));
+    let mut remaining = frame_len;
+    let mut chunk = [0u8; 16 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        rx.read_exact(&mut chunk[..want]).await?;
+        payload.extend_from_slice(&chunk[..want]);
+        remaining -= want;
+    }
     Ok(ControlMessage::decode_payload(&payload)?)
 }
 
@@ -7537,5 +8060,61 @@ mod realtime_cc_tests {
                 other => panic!("unexpected frame: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn auth_rate_limiter_enforces_backoff_lockout_and_temp_passcode_rotation() {
+        let mut rl = AuthRateLimiter::default();
+        let t0 = Instant::now();
+        let key = "ip:203.0.113.7";
+
+        // First 2 failures: no delay, no rotation.
+        for expected in 1..=2 {
+            let (fails, rotate) = rl.record_failure(key, t0);
+            assert_eq!(fails, expected);
+            assert!(!rotate);
+            assert!(rl.check_allowed(key, t0).is_ok());
+        }
+        // 3rd failure triggers exponential backoff.
+        let (fails, rotate) = rl.record_failure(key, t0);
+        assert_eq!(fails, 3);
+        assert!(!rotate);
+        assert!(rl.check_allowed(key, t0).is_err());
+
+        // 4th and 5th failure: 5th triggers automatic 6-digit passcode rotation!
+        let _ = rl.record_failure(key, t0 + Duration::from_secs(10));
+        let (fails5, rotate5) = rl.record_failure(key, t0 + Duration::from_secs(20));
+        assert_eq!(fails5, 5);
+        assert!(rotate5, "5th consecutive failure must rotate temp passcode");
+
+        let pass = Arc::new(RwLock::new("123456".to_string()));
+        rotate_temp_passcode_if_6digit(&pass);
+        assert_eq!(pass.read().len(), 6);
+        assert!(pass.read().bytes().all(|b| b.is_ascii_digit()));
+
+        // 8th failure imposes full 10-minute lockout.
+        let t_lock = t0 + Duration::from_secs(60);
+        for _ in 6..=8 {
+            rl.record_failure(key, t_lock);
+        }
+        let rem = rl
+            .check_allowed(key, t_lock + Duration::from_secs(1))
+            .expect_err("8th failure must lock out peer");
+        assert!(rem >= Duration::from_secs(590));
+
+        // Success clears entry and resets counter.
+        rl.record_success(key);
+        assert!(rl.check_allowed(key, t_lock).is_ok());
+    }
+
+    #[test]
+    fn unc_and_device_paths_are_rejected() {
+        assert!(is_unsafe_unc_or_device_path(Path::new(r"\\attacker\share\file.txt")));
+        assert!(is_unsafe_unc_or_device_path(Path::new("//attacker/share/file.txt")));
+        assert!(is_unsafe_unc_or_device_path(Path::new(r"\\.\PhysicalDrive0")));
+        assert!(is_unsafe_unc_or_device_path(Path::new(r"\\?\C:\Windows\System32")));
+        assert!(is_unsafe_unc_or_device_path(Path::new("foo\0bar")));
+        assert!(!is_unsafe_unc_or_device_path(Path::new(r"C:\Users\alice\Downloads")));
+        assert!(!is_unsafe_unc_or_device_path(Path::new("/home/alice/Downloads")));
     }
 }

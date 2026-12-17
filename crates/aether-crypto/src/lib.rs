@@ -661,9 +661,9 @@ impl HostPakeHandshake {
 fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
-        diff |= a[i] ^ b[i];
+        diff |= std::hint::black_box(a[i]) ^ std::hint::black_box(b[i]);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 #[cfg(target_os = "windows")]
@@ -956,22 +956,40 @@ mod posix_seal {
                         .join(".master_seal.key"),
                 );
             }
+            if let Some(xdg_rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|x| !x.is_empty()) {
+                out.push(
+                    PathBuf::from(xdg_rt)
+                        .join("aetherdesk")
+                        .join(".master_seal.key"),
+                );
+            }
         }
-        let uid = unsafe { libc::geteuid() };
-        out.push(std::env::temp_dir().join(format!("aetherdesk_seal_{uid}.key")));
+        // Never use world-writable `/tmp` for the master seal key (prevents pre-creation hijack).
         out
     }
 
     fn load_or_create_file_key() -> [u8; 32] {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::io::{Read, Write};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
+        let my_uid = unsafe { libc::geteuid() };
         for path in key_file_candidates() {
-            if let Ok(raw) = std::fs::read(&path) {
-                if raw.len() == 32 {
-                    let mut k = [0u8; 32];
-                    k.copy_from_slice(&raw);
-                    return k;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+            {
+                if let Ok(meta) = f.metadata() {
+                    if meta.is_file()
+                        && meta.uid() == my_uid
+                        && (meta.mode() & 0o077) == 0
+                        && meta.len() == 32
+                    {
+                        let mut k = [0u8; 32];
+                        if f.read_exact(&mut k).is_ok() {
+                            return k;
+                        }
+                    }
                 }
             }
         }
@@ -980,14 +998,17 @@ mod posix_seal {
         OsRng.fill(&mut fresh);
         for path in key_file_candidates() {
             if let Some(parent) = path.parent() {
+                if std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
+                    continue;
+                }
                 if std::fs::create_dir_all(parent).is_ok() {
                     let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
                 }
             }
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW)
                 .mode(0o600)
                 .open(&path)
             {

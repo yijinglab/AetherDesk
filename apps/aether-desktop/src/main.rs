@@ -135,54 +135,57 @@ fn saved_peer_auth_path(machine_scope: bool) -> PathBuf {
     app_data_dir(machine_scope).join("peer_credentials.dpapi")
 }
 
-/// Dual-scope DPAPI peer credential store: writes to both user (`%LOCALAPPDATA%`) and machine
-/// (`C:\ProgramData`) scopes and reads primary-first with fallback so elevated and non-elevated
-/// sessions always share saved peer targets and passwords seamlessly.
+/// User-scoped DPAPI peer credential store: writes strictly to per-user `%LOCALAPPDATA%`
+/// (`dwFlags = 0`, user-bound DPAPI) so one local account's saved remote passwords are never
+/// mirrored into `CRYPTPROTECT_LOCAL_MACHINE` (`C:\ProgramData`), while keeping read-only fallback
+/// to legacy machine-scope entries during migration.
 #[derive(Clone)]
 struct DualScopeSavedPeerAuth {
     primary: SavedPeerAuthStore,
-    secondary: SavedPeerAuthStore,
+    legacy_fallback: Option<SavedPeerAuthStore>,
 }
 
 impl DualScopeSavedPeerAuth {
-    fn new(use_machine_primary: bool) -> Self {
+    fn new(use_machine_legacy_fallback: bool) -> Self {
         Self {
-            primary: SavedPeerAuthStore::with_path(
-                saved_peer_auth_path(use_machine_primary),
-                use_machine_primary,
-            ),
-            secondary: SavedPeerAuthStore::with_path(
-                saved_peer_auth_path(!use_machine_primary),
-                !use_machine_primary,
-            ),
+            primary: SavedPeerAuthStore::with_path(saved_peer_auth_path(false), false),
+            legacy_fallback: use_machine_legacy_fallback
+                .then(|| SavedPeerAuthStore::with_path(saved_peer_auth_path(true), true)),
         }
     }
 
     fn last_target(&self) -> Option<String> {
-        self.primary
-            .last_target()
-            .or_else(|| self.secondary.last_target())
+        self.primary.last_target().or_else(|| {
+            self.legacy_fallback
+                .as_ref()
+                .and_then(SavedPeerAuthStore::last_target)
+        })
     }
 
     fn get_passcode(&self, target: &str) -> Option<String> {
-        self.primary
-            .get_passcode(target)
-            .or_else(|| self.secondary.get_passcode(target))
+        self.primary.get_passcode(target).or_else(|| {
+            self.legacy_fallback
+                .as_ref()
+                .and_then(|s| s.get_passcode(target))
+        })
     }
 
     fn record_connect_attempt(&self, target: &str, passcode: &str) {
         let _ = self.primary.record_connect_attempt(target, passcode);
-        let _ = self.secondary.record_connect_attempt(target, passcode);
     }
 
     fn clear_passcode(&self, target: &str) {
         let _ = self.primary.clear_passcode(target);
-        let _ = self.secondary.clear_passcode(target);
+        if let Some(ref fb) = self.legacy_fallback {
+            let _ = fb.clear_passcode(target);
+        }
     }
 
     fn remove_peer(&self, target: &str) {
         let _ = self.primary.remove_peer(target);
-        let _ = self.secondary.remove_peer(target);
+        if let Some(ref fb) = self.legacy_fallback {
+            let _ = fb.remove_peer(target);
+        }
     }
 }
 
@@ -2229,22 +2232,26 @@ fn main() -> anyhow::Result<()> {
             let staged_arg = args
                 .get(pos + 1)
                 .ok_or_else(|| anyhow::anyhow!("missing staged update path"))?;
-            let sha_arg = args
+            let manifest_arg = args
                 .iter()
-                .position(|a| a == "--expected-sha256")
+                .position(|a| a == "--manifest")
                 .and_then(|i| args.get(i + 1))
-                .ok_or_else(|| anyhow::anyhow!("missing --expected-sha256 for staged update"))?;
+                .ok_or_else(|| anyhow::anyhow!("missing --manifest for staged update"))?;
+            let sig_arg = args
+                .iter()
+                .position(|a| a == "--manifest-sig")
+                .and_then(|i| args.get(i + 1))
+                .ok_or_else(|| anyhow::anyhow!("missing --manifest-sig for staged update"))?;
             let ver_arg = args
                 .iter()
                 .position(|a| a == "--target-version")
                 .and_then(|i| args.get(i + 1))
                 .ok_or_else(|| anyhow::anyhow!("missing --target-version for staged update"))?;
-            let expected_sha = aether_crypto::parse_sha256_digest(sha_arg)
-                .ok_or_else(|| anyhow::anyhow!("invalid --expected-sha256 hex digest"))?;
             if swap_only.is_some() {
                 let _ = updater::install_staged_binary_only(
                     Path::new(staged_arg.trim_matches('"')),
-                    &expected_sha,
+                    Path::new(manifest_arg.trim_matches('"')),
+                    Path::new(sig_arg.trim_matches('"')),
                     ver_arg,
                 )?;
                 return Ok(());
@@ -2252,7 +2259,8 @@ fn main() -> anyhow::Result<()> {
             service_tray::wait_for_previous_tray_exit(Duration::from_secs(3));
             return updater::apply_staged_binary_and_relaunch(
                 Path::new(staged_arg.trim_matches('"')),
-                &expected_sha,
+                Path::new(manifest_arg.trim_matches('"')),
+                Path::new(sig_arg.trim_matches('"')),
                 ver_arg,
             );
         }
@@ -2310,7 +2318,8 @@ fn main() -> anyhow::Result<()> {
         #[cfg(target_os = "windows")]
         if is_process_elevated() {
             if let Ok(exe) = std::env::current_exe() {
-                let _ = aether_vdd::installer::ensure_installed_vdd_synced_after_update(&exe);
+                let target_exe = service_tray::provision_locked_service_binary(&exe).unwrap_or(exe);
+                let _ = aether_vdd::installer::ensure_installed_vdd_synced_after_update(&target_exe);
             }
         }
         let _ = aether_vdd::host::capture_and_save_host_display_profile();
