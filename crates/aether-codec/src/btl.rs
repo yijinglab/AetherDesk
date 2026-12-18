@@ -3168,36 +3168,46 @@ mod tests {
         assert_eq!(dec.cached_wavelet_base_count(), 0);
 
         // 2. Direct single-pass fast-link mode (`set_progressive_wavelet(false)` + `prefer_lz4`).
+        // Drains across batches when 64 high-entropy QoiLz4 tiles exceed the 256 KiB per-batch cap.
         let mut fast_tracker = BtlTileTracker::default();
         fast_tracker.set_progressive_wavelet(false);
         assert!(fast_tracker.on_frame_captured(w, h, &[], None, t0).is_none());
-        let b_fast = fast_tracker
-            .encode_ready_batch_with_focus(&bgra, stride, t1, focus, 64, 256 * 1024, true)
-            .expect("direct single-pass 64-tile batch");
-        assert_eq!(b_fast.tile_count, 64);
-        assert_eq!(b_fast.wavelet_base_tiles, 0);
-        assert!(b_fast.qoi_tiles > 0);
         let mut fast_dec = BtlBatchDecoder::new();
-        let dec_fast = fast_dec
-            .decode_batch(
-                b_fast.epoch,
-                b_fast.frame_w,
-                b_fast.frame_h,
-                b_fast.tile_dim,
-                &b_fast.payload,
-            )
-            .expect("decode fast batch");
-        assert_eq!(dec_fast.tiles.len(), 64);
-        for t in &dec_fast.tiles {
-            let exp = make_tile_rgba_expected(
-                &bgra,
-                stride,
-                usize::from(t.tx) * 64,
-                usize::from(t.ty) * 64,
-                64,
-                64,
-            );
-            assert_eq!(t.rgba, exp);
+        let mut fast_total_tiles = 0usize;
+        let mut fast_qoi_tiles = 0usize;
+        let mut fast_batches = 0usize;
+        while let Some(b_fast) =
+            fast_tracker.encode_ready_batch_with_focus(&bgra, stride, t1, focus, 64, 256 * 1024, true)
+        {
+            fast_batches += 1;
+            assert_eq!(b_fast.wavelet_base_tiles, 0);
+            fast_qoi_tiles += b_fast.qoi_tiles;
+            let dec_fast = fast_dec
+                .decode_batch(
+                    b_fast.epoch,
+                    b_fast.frame_w,
+                    b_fast.frame_h,
+                    b_fast.tile_dim,
+                    &b_fast.payload,
+                )
+                .expect("decode fast batch");
+            assert_eq!(dec_fast.tiles.len(), b_fast.tile_count);
+            for t in &dec_fast.tiles {
+                let exp = make_tile_rgba_expected(
+                    &bgra,
+                    stride,
+                    usize::from(t.tx) * 64,
+                    usize::from(t.ty) * 64,
+                    64,
+                    64,
+                );
+                assert_eq!(t.rgba, exp);
+            }
+            fast_total_tiles += dec_fast.tiles.len();
+            assert!(fast_batches <= 4, "64 tiles should drain in <= 4 batches");
         }
+        assert_eq!(fast_total_tiles, 64);
+        assert!(fast_qoi_tiles > 0);
+        assert!(!fast_tracker.has_ready_tiles_with_focus(t1, focus));
     }
 }
