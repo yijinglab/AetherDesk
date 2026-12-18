@@ -854,8 +854,12 @@ pub async fn serve_authenticated_peer(
     let btl_enabled_ctrl = btl_enabled.clone();
     let btl_enabled_enc = btl_enabled;
     // Dedicated low-priority QUIC UniStream writer for Hybrid Build-to-Lossless static 64x64 RGB
-    // tiles (bounded capacity 4 so encoder thread never blocks on QUIC congestion control).
-    let (btl_batch_tx, mut btl_batch_rx) = tokio::sync::mpsc::channel::<ControlMessage>(4);
+    // tiles (bounded capacity 24 for bursty idle full-screen refinement without blocking encode,
+    // plus atomic global-invalidation epoch drop so stale pre-scroll batches never clog the stream).
+    let (btl_batch_tx, mut btl_batch_rx) = tokio::sync::mpsc::channel::<ControlMessage>(24);
+    let btl_global_inval_epoch = Arc::new(AtomicU32::new(0));
+    let btl_global_inval_epoch_tx = btl_global_inval_epoch.clone();
+    let btl_global_inval_epoch_enc = btl_global_inval_epoch;
     let conn_btl = conn.clone();
     let stop_btl = stop_flag.clone();
     let btl_tx_task = tokio::spawn(async move {
@@ -863,6 +867,11 @@ pub async fn serve_authenticated_peer(
         while let Some(msg) = btl_batch_rx.recv().await {
             if stop_btl.load(Ordering::Relaxed) || conn_btl.close_reason().is_some() {
                 break;
+            }
+            if let ControlMessage::LosslessTileBatch { epoch, .. } = &msg {
+                if *epoch < btl_global_inval_epoch_tx.load(Ordering::Acquire) {
+                    continue;
+                }
             }
             let sent = if let Some(tx) = uni_tx.as_mut() {
                 aether_net::write_control_msg_bounded(tx, &msg, Duration::from_millis(1200))
@@ -4033,17 +4042,19 @@ pub async fn serve_authenticated_peer(
             let mut held_async_encoded: Option<aether_codec::EncodedVideoFrame> = None;
             let mut last_encoded_epoch: u32 = 1;
             let mut was_video_paused = false;
-            // Hybrid Build-to-Lossless (Foveated 30ms ROI + 120ms Outer + 2-Stage Wavelet) state.
+            // Hybrid Build-to-Lossless (Foveated 20ms ROI + 55ms Outer + fast 2-Stage Wavelet) state.
             let mut btl_tracker = aether_codec::btl::BtlTileTracker::default();
             let mut pending_btl_inval: Option<aether_codec::btl::BtlFrameInvalidation> = None;
             let mut btl_cached_bgra: Option<(u32, u32, usize, bytes::Bytes)> = None;
             let mut btl_caret_focus_px: Option<(u32, u32)> = None;
             #[cfg(target_os = "macos")]
             let mut btl_mac_pending: Option<CapturedDesktopFrame> = None;
-            let mut last_btl_batch_at = Instant::now();
+            let mut btl_token_bytes: f64 = 128.0 * 1024.0;
+            let mut last_btl_refill_at = Instant::now();
+            let mut btl_burst_continuing = false;
             let mut last_encoded_dims: (u32, u32) = (0, 0);
             // Smart FSR1-paired dynamic motion scaling (`0.5x` / `0.67x` during sustained wide
-            // motion on 2K/4K or constrained links, auto-restoring to `1:1` after 100ms settle).
+            // motion on 2K/4K or constrained links, auto-restoring to `1:1` after 45ms settle).
             let mut motion_scale_active = false;
             let mut motion_scale_entered_at = Instant::now();
             let mut motion_scale_dims: (u32, u32) = (0, 0);
@@ -4593,7 +4604,14 @@ pub async fn serve_authenticated_peer(
                 // Pure event-driven desktop capture wait (OpenUU / CrossDesk / RustDesk pattern):
                 // mouse & keyboard events ride dedicated out-of-band input/cursor channels and must
                 // NEVER synthesize fake 4K video re-encodes when desktop pixels haven't changed.
-                let slot_wait = Duration::from_millis(2);
+                // When an idle BTL burst still has ready tiles & budget, poll non-blockingly (0ms)
+                // so live video frames still preempt immediately while BTL finishes in ~1-3 frames!
+                let slot_wait = if btl_burst_continuing {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(2)
+                };
+                btl_burst_continuing = false;
 
                 let epoch_switched = state_snap.capture_epoch != last_encoded_epoch;
                 if epoch_switched {
@@ -4609,6 +4627,8 @@ pub async fn serve_authenticated_peer(
                         btl_mac_pending = None;
                     }
                     btl_tracker.reset(0, 0, Instant::now());
+                    btl_global_inval_epoch_enc
+                        .store(btl_tracker.current_epoch(), Ordering::Release);
                     pending_btl_inval = Some(aether_codec::btl::BtlFrameInvalidation {
                         epoch: btl_tracker.current_epoch(),
                         invalidate_all: true,
@@ -4643,6 +4663,7 @@ pub async fn serve_authenticated_peer(
                     live_encode_calls = 0;
                 }
                 let mut frame_is_synthetic = false;
+                let mut restored_from_motion_scale = false;
                 let mut frame_captured_at: Option<Instant> = None;
                 let mut pre_encoded = held_async_encoded.take();
                 let drained_async_output = pre_encoded.is_some();
@@ -4716,6 +4737,10 @@ pub async fn serve_authenticated_peer(
                             cpu_bgra,
                             now,
                         ) {
+                            if inval.invalidate_all {
+                                btl_global_inval_epoch_enc
+                                    .store(inval.epoch, Ordering::Release);
+                            }
                             match &mut pending_btl_inval {
                                 None => pending_btl_inval = Some(inval),
                                 Some(cur) => {
@@ -4723,11 +4748,15 @@ pub async fn serve_authenticated_peer(
                                     if cur.invalidate_all || inval.invalidate_all {
                                         cur.invalidate_all = true;
                                         cur.rects.clear();
+                                        btl_global_inval_epoch_enc
+                                            .store(cur.epoch, Ordering::Release);
                                     } else {
                                         cur.rects.extend(inval.rects);
                                         if cur.rects.len() > 64 {
                                             cur.invalidate_all = true;
                                             cur.rects.clear();
+                                            btl_global_inval_epoch_enc
+                                                .store(cur.epoch, Ordering::Release);
                                         }
                                     }
                                 }
@@ -4831,11 +4860,12 @@ pub async fn serve_authenticated_peer(
                     && motion_scale_active
                     && !backlog_active
                     && !draining
-                    && last_motion_at.elapsed() >= Duration::from_millis(100)
+                    && last_motion_at.elapsed() >= Duration::from_millis(45)
                 {
-                    // Motion stopped >=100ms while downscaled (0.5x/0.67x FSR1 motion mode):
-                    // snap straight back to 1:1 native resolution so Viewer exits upscaling and
-                    // Foveated BTL upgrades cursor (30ms) + outer (120ms) to bit-exact lossless!
+                    // Motion stopped >=45ms while downscaled (0.5x/0.67x FSR1 motion mode):
+                    // snap straight back to 1:1 native resolution with sharpness boost, and seed
+                    // BTL `dirty_since` with `last_motion_at` (pixels were already static for 45ms!)
+                    // so fovea refines immediately and outer tiles begin just 10ms later.
                     motion_scale_active = false;
                     motion_scale_dims = (0, 0);
                     had_motion_burst = false;
@@ -4847,8 +4877,11 @@ pub async fn serve_authenticated_peer(
                     #[cfg(not(target_os = "macos"))]
                     let restore_frame = last_desktop_frame.clone();
                     if let Some(cached) = restore_frame {
-                        btl_tracker.reset(cached.width & !1, cached.height & !1, Instant::now());
+                        btl_tracker.reset(cached.width & !1, cached.height & !1, last_motion_at);
+                        btl_global_inval_epoch_enc
+                            .store(btl_tracker.current_epoch(), Ordering::Release);
                         btl_cached_bgra = None;
+                        restored_from_motion_scale = true;
                         frame_is_synthetic = true;
                         Some(cached)
                     } else {
@@ -4896,8 +4929,8 @@ pub async fn serve_authenticated_peer(
                         continue;
                     }
                 } else {
-                    // Hybrid Build-to-Lossless idle refinement (Foveated 400x400 @ 30ms + Outer @
-                    // 120ms + 2-Stage Progressive Reversible Wavelet for >256-color photo canvases).
+                    // Hybrid Build-to-Lossless idle refinement (Foveated 512x512 @ 20ms + Outer @
+                    // 55ms + Token-Bucket Burst Pacing up to 64 tiles/batch, zero 18ms stall).
                     if !epoch_switched
                         && !motion_scale_active
                         && !state_snap.yuv444
@@ -4906,10 +4939,30 @@ pub async fn serve_authenticated_peer(
                         && btl_enabled_enc.load(Ordering::Relaxed)
                         && last_encoded_dims.0 >= 2
                         && last_encoded_dims.1 >= 2
-                        && last_btl_batch_at.elapsed() >= Duration::from_millis(18)
                         && btl_batch_tx.capacity() > 0
                     {
                         let now_btl = Instant::now();
+                        let kbps = u64::from(effective_target_kbps.max(2_000));
+                        let (rate_bps, max_burst_bytes, max_batches_per_tick) = if low_rtt_direct {
+                            // Video is 0 FPS idle on LAN / <8ms direct: burst up to 512 KiB and
+                            // stream at 85% of link headroom so 2K/4K finishes in ~1-3 frames!
+                            let r = ((kbps.max(50_000) * 1000) / 8) * 85 / 100;
+                            (r as f64, (512 * 1024) as f64, 6usize)
+                        } else {
+                            // Video is 0 FPS idle on WAN/XDP/Relay: utilize 75% of live ABR
+                            // bitrate with a ~200ms idle burst allowance (96..=320 KiB).
+                            let r = ((kbps * 1000) / 8) * 75 / 100;
+                            let burst = (r / 5).clamp(96 * 1024, 320 * 1024);
+                            (r as f64, burst as f64, 3usize)
+                        };
+                        let refill_dt = now_btl
+                            .saturating_duration_since(last_btl_refill_at)
+                            .as_secs_f64()
+                            .min(0.5);
+                        btl_token_bytes =
+                            (btl_token_bytes + rate_bps * refill_dt).min(max_burst_bytes);
+                        last_btl_refill_at = now_btl;
+
                         let btl_focus = {
                             let center = if let Some((cx, cy)) = btl_caret_focus_px {
                                 if cx < last_encoded_dims.0 && cy < last_encoded_dims.1 {
@@ -4940,7 +4993,9 @@ pub async fn serve_authenticated_peer(
                                 active_drag: btl_focus_dragging.load(Ordering::Relaxed),
                             }
                         };
-                        if btl_tracker.has_ready_tiles_with_focus(now_btl, btl_focus) {
+                        if btl_token_bytes >= 4096.0
+                            && btl_tracker.has_ready_tiles_with_focus(now_btl, btl_focus)
+                        {
                             if btl_cached_bgra.is_none() {
                                 #[cfg(target_os = "macos")]
                                 {
@@ -4986,32 +5041,59 @@ pub async fn serve_authenticated_peer(
                             }
                             if let Some((bw, bh, bstride, ref bgra)) = btl_cached_bgra {
                                 if (bw, bh) == last_encoded_dims {
-                                    let kbps = u64::from(
-                                        state_snap.decision.target_bitrate_kbps.max(1500),
-                                    );
-                                    // Budget 35% of available bitrate across ~50 batches/s (18-20ms).
-                                    let byte_budget = (((kbps * 1000) / 8) * 35 / 100 / 45)
-                                        .clamp(16 * 1024, 96 * 1024)
-                                        as usize;
-                                    if let Some(batch) = btl_tracker.encode_ready_batch_with_focus(
-                                        bgra.as_ref(),
-                                        bstride,
-                                        now_btl,
-                                        btl_focus,
-                                        28,
-                                        byte_budget,
-                                        false,
-                                    ) {
-                                        let _ = btl_batch_tx.try_send(
-                                            ControlMessage::LosslessTileBatch {
+                                    // On fast links (LAN / >=18 Mbps), deliver 1-pass QoiLz4 +
+                                    // Palette directly with zero intermediate WaveletBase blur;
+                                    // on constrained WAN/Relay links, use fast 2-stage Wavelet.
+                                    let fast_btl_link = low_rtt_direct || kbps >= 18_000;
+                                    btl_tracker.set_progressive_wavelet(!fast_btl_link);
+                                    let tick_start = Instant::now();
+                                    for _ in 0..max_batches_per_tick {
+                                        if btl_batch_tx.capacity() == 0
+                                            || btl_token_bytes < 4096.0
+                                            || frame_slot.is_occupied()
+                                            || tick_start.elapsed() >= Duration::from_millis(5)
+                                        {
+                                            break;
+                                        }
+                                        let batch_byte_cap = (btl_token_bytes as usize)
+                                            .clamp(24 * 1024, 256 * 1024);
+                                        let Some(batch) = btl_tracker
+                                            .encode_ready_batch_with_focus(
+                                                bgra.as_ref(),
+                                                bstride,
+                                                Instant::now(),
+                                                btl_focus,
+                                                aether_codec::btl::BTL_MAX_TILES_PER_BATCH,
+                                                batch_byte_cap,
+                                                fast_btl_link,
+                                            )
+                                        else {
+                                            break;
+                                        };
+                                        let wire_len = batch.payload.len();
+                                        if btl_batch_tx
+                                            .try_send(ControlMessage::LosslessTileBatch {
                                                 epoch: batch.epoch,
                                                 frame_w: batch.frame_w,
                                                 frame_h: batch.frame_h,
                                                 tile_dim: batch.tile_dim,
                                                 payload: batch.payload,
-                                            },
-                                        );
-                                        last_btl_batch_at = now_btl;
+                                            })
+                                            .is_ok()
+                                        {
+                                            btl_token_bytes =
+                                                (btl_token_bytes - (wire_len as f64)).max(0.0);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    if btl_token_bytes >= 4096.0
+                                        && btl_batch_tx.capacity() > 0
+                                        && !frame_slot.is_occupied()
+                                        && btl_tracker
+                                            .has_ready_tiles_with_focus(Instant::now(), btl_focus)
+                                    {
+                                        btl_burst_continuing = true;
                                     }
                                 }
                             }
@@ -5180,6 +5262,8 @@ pub async fn serve_authenticated_peer(
                                     motion_scale_dims = (sw, sh);
                                     btl_cached_bgra = None;
                                     btl_tracker.reset(0, 0, Instant::now());
+                                    btl_global_inval_epoch_enc
+                                        .store(btl_tracker.current_epoch(), Ordering::Release);
                                     pending_btl_inval =
                                         Some(aether_codec::btl::BtlFrameInvalidation {
                                             epoch: btl_tracker.current_epoch(),
@@ -5198,20 +5282,33 @@ pub async fn serve_authenticated_peer(
                                     );
                                 }
                             }
-                        } else if motion_scale_entered_at.elapsed() >= Duration::from_millis(450)
+                        } else if motion_scale_entered_at.elapsed() >= Duration::from_millis(220)
                             && desktop.dirty_area_permille < 200
-                            && last_motion_at.elapsed() >= Duration::from_millis(100)
+                            && last_motion_at.elapsed() >= Duration::from_millis(45)
                         {
                             motion_scale_active = false;
                             motion_scale_dims = (0, 0);
                             btl_cached_bgra = None;
-                            btl_tracker.reset(desktop.width & !1, desktop.height & !1, Instant::now());
+                            btl_tracker.reset(
+                                desktop.width & !1,
+                                desktop.height & !1,
+                                last_motion_at,
+                            );
+                            btl_global_inval_epoch_enc
+                                .store(btl_tracker.current_epoch(), Ordering::Release);
+                            restored_from_motion_scale = true;
                         }
                     } else if motion_scale_active {
                         motion_scale_active = false;
                         motion_scale_dims = (0, 0);
                         btl_cached_bgra = None;
-                        btl_tracker.reset(desktop.width & !1, desktop.height & !1, Instant::now());
+                        btl_tracker.reset(
+                            desktop.width & !1,
+                            desktop.height & !1,
+                            last_motion_at,
+                        );
+                        btl_global_inval_epoch_enc
+                            .store(btl_tracker.current_epoch(), Ordering::Release);
                     }
                     let eff_max_output = if motion_scale_active
                         && motion_scale_dims.0 >= 640
@@ -5222,6 +5319,9 @@ pub async fn serve_authenticated_peer(
                         max_output
                     };
                     encoder.set_max_output(eff_max_output.0, eff_max_output.1);
+                    if restored_from_motion_scale {
+                        encoder.set_sharpness_boost(true);
+                    }
                     applied_max_output = max_output;
 
                     if !encoder.has_pending_hw_output() {
@@ -5341,6 +5441,9 @@ pub async fn serve_authenticated_peer(
                         encoder.encode_bgra(desktop.width, desktop.height, &desktop.bgra_bytes)?;
                     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                     let enc_elapsed_us = enc_start.elapsed().as_micros() as u32;
+                    if restored_from_motion_scale {
+                        encoder.set_sharpness_boost(false);
+                    }
                     if let Some(reject_reason) = encoder.take_yuv444_rejection() {
                         shared_cfg.lock().yuv444 = false;
                         *hw_yuv444_enc.lock() = (false, reject_reason.clone());

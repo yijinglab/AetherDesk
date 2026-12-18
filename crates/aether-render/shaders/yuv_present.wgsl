@@ -119,38 +119,36 @@ fn fsr_easu_tap(
     return vec2<f32>(c * w, w);
 }
 
-fn sample_y_texel(fp: vec2<f32>, ox: f32, oy: f32, inv_size: vec2<f32>) -> f32 {
-    return textureSampleLevel(
-        tex_y,
-        linear_sampler,
-        (fp + vec2<f32>(ox + 0.5, oy + 0.5)) * inv_size,
-        0.0,
-    ).r;
-}
-
 fn sample_y_fsr1_easu(uv: vec2<f32>, tex_size: vec2<f32>) -> f32 {
     let inv_size = vec2<f32>(1.0, 1.0) / tex_size;
     let pp_full = uv * tex_size - vec2<f32>(0.5, 0.5);
     let fp = floor(pp_full);
     let pp = pp_full - fp;
+    let base_uv = (fp + vec2<f32>(0.5, 0.5)) * inv_size;
+    let sx = inv_size.x;
+    let sy = inv_size.y;
+    let sx2 = sx * 2.0;
+    let sy2 = sy * 2.0;
+    let bx = base_uv.x;
+    let by = base_uv.y;
 
-    // 12-tap cross footprint:
+    // 12-tap cross footprint (pre-scaled UV coordinates save 36 ALU ops/pixel at 4K):
     //       b  c
     //    e  f  g  h
     //    i  j  k  l
     //       n  o
-    let b_s = sample_y_texel(fp, 0.0, -1.0, inv_size);
-    let c_s = sample_y_texel(fp, 1.0, -1.0, inv_size);
-    let e_s = sample_y_texel(fp, -1.0, 0.0, inv_size);
-    let f_s = sample_y_texel(fp, 0.0, 0.0, inv_size);
-    let g_s = sample_y_texel(fp, 1.0, 0.0, inv_size);
-    let h_s = sample_y_texel(fp, 2.0, 0.0, inv_size);
-    let i_s = sample_y_texel(fp, -1.0, 1.0, inv_size);
-    let j_s = sample_y_texel(fp, 0.0, 1.0, inv_size);
-    let k_s = sample_y_texel(fp, 1.0, 1.0, inv_size);
-    let l_s = sample_y_texel(fp, 2.0, 1.0, inv_size);
-    let n_s = sample_y_texel(fp, 0.0, 2.0, inv_size);
-    let o_s = sample_y_texel(fp, 1.0, 2.0, inv_size);
+    let b_s = textureSampleLevel(tex_y, linear_sampler, vec2<f32>(bx, by - sy), 0.0).r;
+    let c_s = textureSampleLevel(tex_y, linear_sampler, vec2<f32>(bx + sx, by - sy), 0.0).r;
+    let e_s = textureSampleLevel(tex_y, linear_sampler, vec2<f32>(bx - sx, by), 0.0).r;
+    let f_s = textureSampleLevel(tex_y, linear_sampler, vec2<f32>(bx, by), 0.0).r;
+    let g_s = textureSampleLevel(tex_y, linear_sampler, vec2<f32>(bx + sx, by), 0.0).r;
+    let h_s = textureSampleLevel(tex_y, linear_sampler, vec2<f32>(bx + sx2, by), 0.0).r;
+    let i_s = textureSampleLevel(tex_y, linear_sampler, vec2<f32>(bx - sx, by + sy), 0.0).r;
+    let j_s = textureSampleLevel(tex_y, linear_sampler, vec2<f32>(bx, by + sy), 0.0).r;
+    let k_s = textureSampleLevel(tex_y, linear_sampler, vec2<f32>(bx + sx, by + sy), 0.0).r;
+    let l_s = textureSampleLevel(tex_y, linear_sampler, vec2<f32>(bx + sx2, by + sy), 0.0).r;
+    let n_s = textureSampleLevel(tex_y, linear_sampler, vec2<f32>(bx, by + sy2), 0.0).r;
+    let o_s = textureSampleLevel(tex_y, linear_sampler, vec2<f32>(bx + sx, by + sy2), 0.0).r;
 
     let q_f = fsr_easu_quad((1.0 - pp.x) * (1.0 - pp.y), b_s, e_s, f_s, g_s, j_s);
     let q_g = fsr_easu_quad(pp.x * (1.0 - pp.y), c_s, f_s, g_s, h_s, k_s);
@@ -167,7 +165,7 @@ fn sample_y_fsr1_easu(uv: vec2<f32>, tex_size: vec2<f32>) -> f32 {
     );
     var len = q.z * 0.5;
     len = len * len;
-    let stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));
+    let stretch = 1.0 / max(abs(dir.x), abs(dir.y));
     let len2 = vec2<f32>(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
     let lob = 0.5 + (0.21 - 0.5) * len;
     let clp = 1.0 / lob;
@@ -258,10 +256,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         }
     }
 
-    var y_base = sample_y_area(in.uv, foot_uv, ratio);
     let upscaling = params.catmull_upscale > 0.5 && ratio < 0.99;
+    var y_base: f32;
     if (upscaling) {
         y_base = sample_y_fsr1_easu(in.uv, tex_size);
+    } else {
+        y_base = sample_y_area(in.uv, foot_uv, ratio);
     }
     let chroma = sample_uv_area(in.uv, foot_uv, ratio, params.color_mode >= 3u);
     let u_raw = chroma.x;

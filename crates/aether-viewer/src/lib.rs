@@ -5195,12 +5195,55 @@ async fn run_viewer_streams(
     let decode_q_rel = decode_queue.clone();
     let proxy_btl = proxy.clone();
     let reliable_video_task = tokio::spawn(async move {
+        struct RawBtlBatch {
+            epoch: u32,
+            frame_w: u16,
+            frame_h: u16,
+            tile_dim: u8,
+            payload: Vec<u8>,
+        }
+
         let active_rel_video: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
             Arc::new(Mutex::new(None));
         let active_btl_reader: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
             Arc::new(Mutex::new(None));
-        let btl_decoder: Arc<Mutex<aether_codec::btl::BtlBatchDecoder>> =
-            Arc::new(Mutex::new(aether_codec::btl::BtlBatchDecoder::new()));
+        // Lazily spawned dedicated OS thread owning `BtlBatchDecoder` (zero Tokio reactor blocking,
+        // strict FIFO Wavelet Stage-1 -> Stage-2 ordering, and parallel multi-core tile decoding).
+        let btl_dec_tx_slot: Arc<Mutex<Option<tokio::sync::mpsc::Sender<RawBtlBatch>>>> =
+            Arc::new(Mutex::new(None));
+        fn ensure_btl_decoder_tx(
+            slot: &Arc<Mutex<Option<tokio::sync::mpsc::Sender<RawBtlBatch>>>>,
+            proxy_out: &SessionEventTarget,
+        ) -> tokio::sync::mpsc::Sender<RawBtlBatch> {
+            let mut guard = slot.lock();
+            if let Some(tx) = guard.as_ref() {
+                if !tx.is_closed() {
+                    return tx.clone();
+                }
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<RawBtlBatch>(32);
+            let p_out = proxy_out.clone();
+            let _ = std::thread::Builder::new()
+                .name("aether-btl-dec".to_string())
+                .spawn(move || {
+                    let mut decoder = aether_codec::btl::BtlBatchDecoder::new();
+                    while let Some(raw) = rx.blocking_recv() {
+                        if let Some(decoded) = decoder.decode_batch(
+                            raw.epoch,
+                            raw.frame_w,
+                            raw.frame_h,
+                            raw.tile_dim,
+                            &raw.payload,
+                        ) {
+                            let _ =
+                                p_out.send_event(ViewportEvent::ApplyLosslessTileBatch(decoded));
+                        }
+                    }
+                });
+            *guard = Some(tx.clone());
+            tx
+        }
+
         let mut accept_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         while let Ok(mut rel_rx) = conn_reliable.accept_uni().await {
             accept_tasks.retain(|h| !h.is_finished());
@@ -5208,7 +5251,7 @@ async fn run_viewer_streams(
             let p_btl = proxy_btl.clone();
             let vid_slot = active_rel_video.clone();
             let btl_slot = active_btl_reader.clone();
-            let dec_btl = btl_decoder.clone();
+            let dec_slot = btl_dec_tx_slot.clone();
             let h = tokio::spawn(async move {
                 let Ok(first_msg) = aether_net::read_control_msg(&mut rel_rx).await else {
                     return;
@@ -5242,12 +5285,16 @@ async fn run_viewer_streams(
                         tile_dim,
                         payload,
                     } => {
-                        let first_decoded = dec_btl
-                            .lock()
-                            .decode_batch(epoch, frame_w, frame_h, tile_dim, &payload);
-                        if let Some(decoded) = first_decoded {
-                            let _ = p_btl.send_event(ViewportEvent::ApplyLosslessTileBatch(decoded));
-                        }
+                        let dec_tx = ensure_btl_decoder_tx(&dec_slot, &p_btl);
+                        let _ = dec_tx
+                            .send(RawBtlBatch {
+                                epoch,
+                                frame_w,
+                                frame_h,
+                                tile_dim,
+                                payload,
+                            })
+                            .await;
                         let reader = tokio::spawn(async move {
                             while let Ok(msg) = aether_net::read_control_msg(&mut rel_rx).await {
                                 if let ControlMessage::LosslessTileBatch {
@@ -5258,13 +5305,18 @@ async fn run_viewer_streams(
                                     payload,
                                 } = msg
                                 {
-                                    let decoded = dec_btl.lock().decode_batch(
-                                        epoch, frame_w, frame_h, tile_dim, &payload,
-                                    );
-                                    if let Some(decoded) = decoded {
-                                        let _ = p_btl.send_event(
-                                            ViewportEvent::ApplyLosslessTileBatch(decoded),
-                                        );
+                                    if dec_tx
+                                        .send(RawBtlBatch {
+                                            epoch,
+                                            frame_w,
+                                            frame_h,
+                                            tile_dim,
+                                            payload,
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
                                     }
                                 }
                             }
@@ -5290,6 +5342,7 @@ async fn run_viewer_streams(
         if let Some(prev) = prev_btl {
             prev.abort();
         }
+        let _ = btl_dec_tx_slot.lock().take();
     });
 
     // 3. Fast credit-ACK sender + 500ms RTT probe & 1Hz Direct/Relay HUD telemetry updater

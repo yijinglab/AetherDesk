@@ -17,21 +17,26 @@
 //!   synchronously with the incoming video frame while rejecting any older in-flight QUIC tile batch.
 
 use bytes::{BufMut, Bytes, BytesMut};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Standard BTL tile edge length in pixels (`64x64 = 4,096` pixels = `16 KiB` raw BGRA).
 pub const BTL_TILE_DIM: u32 = 64;
-/// Half-width/height of the cursor/caret foveated ROI (`200px` radius -> `400x400` focus box).
-pub const BTL_FOVEA_RADIUS_PX: u32 = 200;
-/// Ultra-fast settle duration for tiles inside the `400x400` cursor/keyboard focus ROI.
-pub const BTL_FOVEA_SETTLE_DELAY: Duration = Duration::from_millis(30);
+/// Half-width/height of the cursor/caret foveated ROI (`256px` radius -> `512x512` focus box).
+pub const BTL_FOVEA_RADIUS_PX: u32 = 256;
+/// Ultra-fast settle duration for tiles inside the `512x512` cursor/keyboard focus ROI.
+pub const BTL_FOVEA_SETTLE_DELAY: Duration = Duration::from_millis(20);
 /// Outer peripheral per-tile settle duration before lossless refinement triggers.
-pub const BTL_SETTLE_DELAY: Duration = Duration::from_millis(120);
+pub const BTL_SETTLE_DELAY: Duration = Duration::from_millis(55);
 /// Delay between Stage-1 `WaveletBase` (LL preview) and Stage-2 `WaveletDetail` (bit-exact LH/HL/HH).
-pub const BTL_WAVELET_DETAIL_DELAY: Duration = Duration::from_millis(75);
+pub const BTL_WAVELET_DETAIL_DELAY: Duration = Duration::from_millis(16);
+/// Faster Stage-2 follow-up when a previously-outer `WaveletBase` tile enters the cursor fovea.
+const BTL_FOVEA_WAVELET_DETAIL_DELAY: Duration = Duration::from_millis(8);
 /// Maximum cached `WaveletBase` entries in Viewer decoder (4096 tiles = full 4K photo canvas cap).
 const BTL_MAX_WAVELET_CACHE_TILES: usize = 4096;
+/// Maximum pre-encoded Stage-2 `WaveletDetail` entries cached on Host (avoids re-running 2D wavelet + Zstd).
+const BTL_MAX_HOST_DETAIL_CACHE_TILES: usize = 2048;
 /// Outer video packet wrapper tag carrying synchronous per-tile BTL invalidations.
 pub const CODEC_TAG_BTL_WRAPPED: u8 = 0x5B;
 /// Maximum desktop dimension supported by BTL tile grids (matches `ScreenDecoder` 8K safety cap).
@@ -528,20 +533,118 @@ fn inverse_1d_legall53(s: &mut [i16], d: &mut [i16], dst: &mut [i16]) {
     }
 }
 
-struct Wavelet2DSubbands {
-    ll: Vec<i16>,
-    hl: Vec<i16>,
-    lh: Vec<i16>,
-    hh: Vec<i16>,
+struct WaveletScratch {
+    py: [i16; BTL_MAX_TILE_PIXELS],
+    pco: [i16; BTL_MAX_TILE_PIXELS],
+    pcg: [i16; BTL_MAX_TILE_PIXELS],
+    horiz: [i16; BTL_MAX_TILE_PIXELS],
+    ll: [i16; BTL_MAX_TILE_PIXELS],
+    hl: [i16; BTL_MAX_TILE_PIXELS],
+    lh: [i16; BTL_MAX_TILE_PIXELS],
+    hh: [i16; BTL_MAX_TILE_PIXELS],
+    out_y: [i16; BTL_MAX_TILE_PIXELS],
+    out_co: [i16; BTL_MAX_TILE_PIXELS],
+    out_cg: [i16; BTL_MAX_TILE_PIXELS],
+    raw_base: Vec<u8>,
+    raw_detail: Vec<u8>,
 }
 
-fn forward_2d_legall53(plane: &[i16], tw: usize, th: usize) -> Wavelet2DSubbands {
+impl WaveletScratch {
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            py: [0; BTL_MAX_TILE_PIXELS],
+            pco: [0; BTL_MAX_TILE_PIXELS],
+            pcg: [0; BTL_MAX_TILE_PIXELS],
+            horiz: [0; BTL_MAX_TILE_PIXELS],
+            ll: [0; BTL_MAX_TILE_PIXELS],
+            hl: [0; BTL_MAX_TILE_PIXELS],
+            lh: [0; BTL_MAX_TILE_PIXELS],
+            hh: [0; BTL_MAX_TILE_PIXELS],
+            out_y: [0; BTL_MAX_TILE_PIXELS],
+            out_co: [0; BTL_MAX_TILE_PIXELS],
+            out_cg: [0; BTL_MAX_TILE_PIXELS],
+            raw_base: Vec::with_capacity(4096),
+            raw_detail: Vec::with_capacity(12 * 1024),
+        })
+    }
+}
+
+thread_local! {
+    static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
+    static ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { RefCell::new(None) };
+    static WAVELET_SCRATCH: RefCell<Option<Box<WaveletScratch>>> = const { RefCell::new(None) };
+}
+
+fn with_wavelet_scratch<R>(f: impl FnOnce(&mut WaveletScratch) -> R) -> R {
+    WAVELET_SCRATCH.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let scratch = slot.get_or_insert_with(WaveletScratch::new_boxed);
+        f(scratch)
+    })
+}
+
+fn zstd_compress_fast(src: &[u8]) -> Option<Vec<u8>> {
+    ZSTD_COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = zstd::bulk::Compressor::new(1).ok();
+        }
+        slot.as_mut()?.compress(src).ok()
+    })
+}
+
+fn zstd_decompress_bounded(src: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    ZSTD_DECOMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = zstd::bulk::Decompressor::new().ok();
+        }
+        slot.as_mut()?.decompress(src, max_bytes).ok()
+    })
+}
+
+fn compress_tile_bytes(raw: Vec<u8>, prefer_lz4: bool) -> (u8, Vec<u8>) {
+    if prefer_lz4 {
+        let comp = lz4_flex::compress_prepend_size(&raw);
+        if comp.len() < raw.len() {
+            return (BTL_TILE_COMP_LZ4, comp);
+        }
+        return (BTL_TILE_COMP_RAW, raw);
+    }
+    if let Some(comp) = zstd_compress_fast(&raw) {
+        if comp.len() < raw.len() {
+            return (BTL_TILE_COMP_ZSTD, comp);
+        }
+    }
+    (BTL_TILE_COMP_RAW, raw)
+}
+
+fn btl_parallel_workers(item_count: usize, min_items: usize) -> usize {
+    if item_count < min_items {
+        return 1;
+    }
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    avail.clamp(1, 4).min((item_count / 4).max(1))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_2d_legall53_into(
+    plane: &[i16],
+    tw: usize,
+    th: usize,
+    horiz: &mut [i16],
+    ll: &mut [i16],
+    hl: &mut [i16],
+    lh_band: &mut [i16],
+    hh_band: &mut [i16],
+) {
     let lw = tw.div_ceil(2);
     let hw = tw / 2;
     let lh = th.div_ceil(2);
     let hh = th / 2;
 
-    let mut horiz = vec![0i16; tw * th];
     let mut s_buf = [0i16; BTL_TILE_DIM as usize];
     let mut d_buf = [0i16; BTL_TILE_DIM as usize];
     for y in 0..th {
@@ -551,12 +654,7 @@ fn forward_2d_legall53(plane: &[i16], tw: usize, th: usize) -> Wavelet2DSubbands
         horiz[y * tw + lw..(y + 1) * tw].copy_from_slice(&d_buf[..hw]);
     }
 
-    let mut ll = vec![0i16; lw * lh];
-    let mut hl = vec![0i16; hw * lh];
-    let mut lh_band = vec![0i16; lw * hh];
-    let mut hh_band = vec![0i16; hw * hh];
     let mut col_in = [0i16; BTL_TILE_DIM as usize];
-
     for x in 0..tw {
         for y in 0..th {
             col_in[y] = horiz[y * tw + x];
@@ -579,27 +677,21 @@ fn forward_2d_legall53(plane: &[i16], tw: usize, th: usize) -> Wavelet2DSubbands
             }
         }
     }
-
-    Wavelet2DSubbands {
-        ll,
-        hl,
-        lh: lh_band,
-        hh: hh_band,
-    }
 }
 
-fn inverse_2d_legall53(
+fn inverse_2d_legall53_into(
     tw: usize,
     th: usize,
     ll: &[i16],
     details: Option<(&[i16], &[i16], &[i16])>,
-) -> Vec<i16> {
+    horiz: &mut [i16],
+    plane: &mut [i16],
+) {
     let lw = tw.div_ceil(2);
     let hw = tw / 2;
     let lh = th.div_ceil(2);
     let hh = th / 2;
 
-    let mut horiz = vec![0i16; tw * th];
     let mut s_buf = [0i16; BTL_TILE_DIM as usize];
     let mut d_buf = [0i16; BTL_TILE_DIM as usize];
     let mut col_out = [0i16; BTL_TILE_DIM as usize];
@@ -636,7 +728,6 @@ fn inverse_2d_legall53(
         }
     }
 
-    let mut plane = vec![0i16; tw * th];
     for y in 0..th {
         s_buf[..lw].copy_from_slice(&horiz[y * tw..y * tw + lw]);
         d_buf[..hw].copy_from_slice(&horiz[y * tw + lw..(y + 1) * tw]);
@@ -646,6 +737,55 @@ fn inverse_2d_legall53(
             &mut plane[y * tw..(y + 1) * tw],
         );
     }
+}
+
+#[cfg(test)]
+struct Wavelet2DSubbands {
+    ll: Vec<i16>,
+    hl: Vec<i16>,
+    lh: Vec<i16>,
+    hh: Vec<i16>,
+}
+
+#[cfg(test)]
+fn forward_2d_legall53(plane: &[i16], tw: usize, th: usize) -> Wavelet2DSubbands {
+    let lw = tw.div_ceil(2);
+    let hw = tw / 2;
+    let lh = th.div_ceil(2);
+    let hh = th / 2;
+    let mut horiz = vec![0i16; tw * th];
+    let mut ll = vec![0i16; lw * lh];
+    let mut hl = vec![0i16; hw * lh];
+    let mut lh_band = vec![0i16; lw * hh];
+    let mut hh_band = vec![0i16; hw * hh];
+    forward_2d_legall53_into(
+        plane,
+        tw,
+        th,
+        &mut horiz,
+        &mut ll,
+        &mut hl,
+        &mut lh_band,
+        &mut hh_band,
+    );
+    Wavelet2DSubbands {
+        ll,
+        hl,
+        lh: lh_band,
+        hh: hh_band,
+    }
+}
+
+#[cfg(test)]
+fn inverse_2d_legall53(
+    tw: usize,
+    th: usize,
+    ll: &[i16],
+    details: Option<(&[i16], &[i16], &[i16])>,
+) -> Vec<i16> {
+    let mut horiz = vec![0i16; tw * th];
+    let mut plane = vec![0i16; tw * th];
+    inverse_2d_legall53_into(tw, th, ll, details, &mut horiz, &mut plane);
     plane
 }
 
@@ -706,18 +846,43 @@ fn pack_raw_subband(out: &mut Vec<u8>, band: &[i16]) {
     }
 }
 
-fn unpack_raw_subband(src: &[u8], pos: &mut usize, count: usize) -> Option<Vec<i16>> {
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
+fn unpack_raw_subband_into(src: &[u8], pos: &mut usize, dst: &mut [i16]) -> Option<()> {
+    for slot in dst.iter_mut() {
         let val = pop_zigzag_varint(src, pos)?;
         if !(-16384..=16384).contains(&val) {
             return None;
         }
-        out.push(val as i16);
+        *slot = val as i16;
     }
-    Some(out)
+    Some(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn extract_ycocgr_planes_into(
+    bgra: &[u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+    py: &mut [i16],
+    pco: &mut [i16],
+    pcg: &mut [i16],
+) {
+    let mut i = 0usize;
+    for row in 0..th {
+        let off = (y0 + row) * stride + x0 * 4;
+        for px in bgra[off..off + tw * 4].chunks_exact(4) {
+            let (y, co, cg) = rgb_to_ycocgr(px[2], px[1], px[0]);
+            py[i] = y;
+            pco[i] = co;
+            pcg[i] = cg;
+            i += 1;
+        }
+    }
+}
+
+#[cfg(test)]
 fn extract_ycocgr_planes(
     bgra: &[u8],
     stride: usize,
@@ -727,18 +892,10 @@ fn extract_ycocgr_planes(
     th: usize,
 ) -> (Vec<i16>, Vec<i16>, Vec<i16>) {
     let n = tw * th;
-    let mut py = Vec::with_capacity(n);
-    let mut pco = Vec::with_capacity(n);
-    let mut pcg = Vec::with_capacity(n);
-    for row in 0..th {
-        let off = (y0 + row) * stride + x0 * 4;
-        for px in bgra[off..off + tw * 4].chunks_exact(4) {
-            let (y, co, cg) = rgb_to_ycocgr(px[2], px[1], px[0]);
-            py.push(y);
-            pco.push(co);
-            pcg.push(cg);
-        }
-    }
+    let mut py = vec![0i16; n];
+    let mut pco = vec![0i16; n];
+    let mut pcg = vec![0i16; n];
+    extract_ycocgr_planes_into(bgra, stride, x0, y0, tw, th, &mut py, &mut pco, &mut pcg);
     (py, pco, pcg)
 }
 
@@ -754,6 +911,106 @@ fn reconstruct_rgba_from_ycocgr(py: &[i16], pco: &[i16], pcg: &[i16]) -> Vec<u8>
         rgba[o + 3] = 255;
     }
     rgba
+}
+
+/// Computes BOTH Stage-1 (`WaveletBase`) and Stage-2 (`WaveletDetail`) in a SINGLE zero-allocation
+/// forward 2D LeGall 5/3 lifting pass, eliminating redundant Stage-2 wavelet re-computation.
+fn encode_wavelet_pair_tile(
+    bgra: &[u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+    prefer_lz4: bool,
+) -> Option<((u8, Vec<u8>), (u8, Vec<u8>))> {
+    let pixel_count = tw.checked_mul(th)?;
+    if pixel_count == 0 || pixel_count > BTL_MAX_TILE_PIXELS {
+        return None;
+    }
+    let last_row_end = (y0 + th - 1).checked_mul(stride)?.checked_add((x0 + tw) * 4)?;
+    if last_row_end > bgra.len() {
+        return None;
+    }
+
+    let lw = tw.div_ceil(2);
+    let hw = tw / 2;
+    let lh = th.div_ceil(2);
+    let hh = th / 2;
+    let ll_len = lw * lh;
+    let hl_len = hw * lh;
+    let lh_len = lw * hh;
+    let hh_len = hw * hh;
+
+    let (raw_base, raw_detail) = with_wavelet_scratch(|s| {
+        extract_ycocgr_planes_into(
+            bgra,
+            stride,
+            x0,
+            y0,
+            tw,
+            th,
+            &mut s.py[..pixel_count],
+            &mut s.pco[..pixel_count],
+            &mut s.pcg[..pixel_count],
+        );
+        s.raw_base.clear();
+        s.raw_detail.clear();
+
+        // Channel Y (DC init_pred = 128)
+        forward_2d_legall53_into(
+            &s.py[..pixel_count],
+            tw,
+            th,
+            &mut s.horiz[..pixel_count],
+            &mut s.ll[..ll_len],
+            &mut s.hl[..hl_len],
+            &mut s.lh[..lh_len],
+            &mut s.hh[..hh_len],
+        );
+        pack_ll_dpcm(&mut s.raw_base, &s.ll[..ll_len], 128);
+        pack_raw_subband(&mut s.raw_detail, &s.hl[..hl_len]);
+        pack_raw_subband(&mut s.raw_detail, &s.lh[..lh_len]);
+        pack_raw_subband(&mut s.raw_detail, &s.hh[..hh_len]);
+
+        // Channel Co (DC init_pred = 0)
+        forward_2d_legall53_into(
+            &s.pco[..pixel_count],
+            tw,
+            th,
+            &mut s.horiz[..pixel_count],
+            &mut s.ll[..ll_len],
+            &mut s.hl[..hl_len],
+            &mut s.lh[..lh_len],
+            &mut s.hh[..hh_len],
+        );
+        pack_ll_dpcm(&mut s.raw_base, &s.ll[..ll_len], 0);
+        pack_raw_subband(&mut s.raw_detail, &s.hl[..hl_len]);
+        pack_raw_subband(&mut s.raw_detail, &s.lh[..lh_len]);
+        pack_raw_subband(&mut s.raw_detail, &s.hh[..hh_len]);
+
+        // Channel Cg (DC init_pred = 0)
+        forward_2d_legall53_into(
+            &s.pcg[..pixel_count],
+            tw,
+            th,
+            &mut s.horiz[..pixel_count],
+            &mut s.ll[..ll_len],
+            &mut s.hl[..hl_len],
+            &mut s.lh[..lh_len],
+            &mut s.hh[..hh_len],
+        );
+        pack_ll_dpcm(&mut s.raw_base, &s.ll[..ll_len], 0);
+        pack_raw_subband(&mut s.raw_detail, &s.hl[..hl_len]);
+        pack_raw_subband(&mut s.raw_detail, &s.lh[..lh_len]);
+        pack_raw_subband(&mut s.raw_detail, &s.hh[..hh_len]);
+
+        (s.raw_base.clone(), s.raw_detail.clone())
+    });
+
+    let base_out = compress_tile_bytes(raw_base, prefer_lz4);
+    let detail_out = compress_tile_bytes(raw_detail, prefer_lz4);
+    Some((base_out, detail_out))
 }
 
 /// Encodes Stage 1 (`WaveletBase`: LL subband across Y, Co, Cg) for progressive lossless refinement.
@@ -773,22 +1030,50 @@ pub fn encode_wavelet_base_tile(
     if last_row_end > bgra.len() {
         return None;
     }
-    let (py, pco, pcg) = extract_ycocgr_planes(bgra, stride, x0, y0, tw, th);
-    let sy = forward_2d_legall53(&py, tw, th);
-    let sco = forward_2d_legall53(&pco, tw, th);
-    let scg = forward_2d_legall53(&pcg, tw, th);
+    let lw = tw.div_ceil(2);
+    let hw = tw / 2;
+    let lh = th.div_ceil(2);
+    let hh = th / 2;
+    let ll_len = lw * lh;
+    let hl_len = hw * lh;
+    let lh_len = lw * hh;
+    let hh_len = hw * hh;
 
-    let mut raw = Vec::with_capacity(sy.ll.len() * 4);
-    pack_ll_dpcm(&mut raw, &sy.ll, 128);
-    pack_ll_dpcm(&mut raw, &sco.ll, 0);
-    pack_ll_dpcm(&mut raw, &scg.ll, 0);
-
-    if let Ok(comp) = zstd::bulk::compress(&raw, 1) {
-        if comp.len() < raw.len() {
-            return Some((BtlTileCodecMode::WaveletBase, BTL_TILE_COMP_ZSTD, comp));
+    let raw = with_wavelet_scratch(|s| {
+        extract_ycocgr_planes_into(
+            bgra,
+            stride,
+            x0,
+            y0,
+            tw,
+            th,
+            &mut s.py[..pixel_count],
+            &mut s.pco[..pixel_count],
+            &mut s.pcg[..pixel_count],
+        );
+        s.raw_base.clear();
+        for (plane_sel, init_pred) in [(0u8, 128i32), (1u8, 0i32), (2u8, 0i32)] {
+            let plane = match plane_sel {
+                0 => &s.py[..pixel_count],
+                1 => &s.pco[..pixel_count],
+                _ => &s.pcg[..pixel_count],
+            };
+            forward_2d_legall53_into(
+                plane,
+                tw,
+                th,
+                &mut s.horiz[..pixel_count],
+                &mut s.ll[..ll_len],
+                &mut s.hl[..hl_len],
+                &mut s.lh[..lh_len],
+                &mut s.hh[..hh_len],
+            );
+            pack_ll_dpcm(&mut s.raw_base, &s.ll[..ll_len], init_pred);
         }
-    }
-    Some((BtlTileCodecMode::WaveletBase, BTL_TILE_COMP_RAW, raw))
+        s.raw_base.clone()
+    });
+    let (comp, data) = compress_tile_bytes(raw, false);
+    Some((BtlTileCodecMode::WaveletBase, comp, data))
 }
 
 /// Encodes Stage 2 (`WaveletDetail`: HL + LH + HH residuals across Y, Co, Cg) for bit-exact RGB8888.
@@ -808,24 +1093,52 @@ pub fn encode_wavelet_detail_tile(
     if last_row_end > bgra.len() {
         return None;
     }
-    let (py, pco, pcg) = extract_ycocgr_planes(bgra, stride, x0, y0, tw, th);
-    let sy = forward_2d_legall53(&py, tw, th);
-    let sco = forward_2d_legall53(&pco, tw, th);
-    let scg = forward_2d_legall53(&pcg, tw, th);
+    let lw = tw.div_ceil(2);
+    let hw = tw / 2;
+    let lh = th.div_ceil(2);
+    let hh = th / 2;
+    let ll_len = lw * lh;
+    let hl_len = hw * lh;
+    let lh_len = lw * hh;
+    let hh_len = hw * hh;
 
-    let mut raw = Vec::with_capacity(pixel_count * 3);
-    for s in [&sy, &sco, &scg] {
-        pack_raw_subband(&mut raw, &s.hl);
-        pack_raw_subband(&mut raw, &s.lh);
-        pack_raw_subband(&mut raw, &s.hh);
-    }
-
-    if let Ok(comp) = zstd::bulk::compress(&raw, 1) {
-        if comp.len() < raw.len() {
-            return Some((BtlTileCodecMode::WaveletDetail, BTL_TILE_COMP_ZSTD, comp));
+    let raw = with_wavelet_scratch(|s| {
+        extract_ycocgr_planes_into(
+            bgra,
+            stride,
+            x0,
+            y0,
+            tw,
+            th,
+            &mut s.py[..pixel_count],
+            &mut s.pco[..pixel_count],
+            &mut s.pcg[..pixel_count],
+        );
+        s.raw_detail.clear();
+        for plane_sel in 0u8..3u8 {
+            let plane = match plane_sel {
+                0 => &s.py[..pixel_count],
+                1 => &s.pco[..pixel_count],
+                _ => &s.pcg[..pixel_count],
+            };
+            forward_2d_legall53_into(
+                plane,
+                tw,
+                th,
+                &mut s.horiz[..pixel_count],
+                &mut s.ll[..ll_len],
+                &mut s.hl[..hl_len],
+                &mut s.lh[..lh_len],
+                &mut s.hh[..hh_len],
+            );
+            pack_raw_subband(&mut s.raw_detail, &s.hl[..hl_len]);
+            pack_raw_subband(&mut s.raw_detail, &s.lh[..lh_len]);
+            pack_raw_subband(&mut s.raw_detail, &s.hh[..hh_len]);
         }
-    }
-    Some((BtlTileCodecMode::WaveletDetail, BTL_TILE_COMP_RAW, raw))
+        s.raw_detail.clone()
+    });
+    let (comp, data) = compress_tile_bytes(raw, false);
+    Some((BtlTileCodecMode::WaveletDetail, comp, data))
 }
 
 #[derive(Debug, Clone)]
@@ -846,7 +1159,7 @@ fn decompress_btl_tile_stream(comp: u8, payload: &[u8]) -> Option<Vec<u8>> {
             }
             Some(payload.to_vec())
         }
-        BTL_TILE_COMP_ZSTD => zstd::bulk::decompress(payload, BTL_MAX_DECOMPRESSED_TILE_BYTES).ok(),
+        BTL_TILE_COMP_ZSTD => zstd_decompress_bounded(payload, BTL_MAX_DECOMPRESSED_TILE_BYTES),
         BTL_TILE_COMP_LZ4 => {
             if payload.len() < 4 {
                 return None;
@@ -859,6 +1172,220 @@ fn decompress_btl_tile_stream(comp: u8, payload: &[u8]) -> Option<Vec<u8>> {
             lz4_flex::decompress(&payload[4..], declared).ok()
         }
         _ => None,
+    }
+}
+
+struct ParsedDecodeJob<'a> {
+    tx: u16,
+    ty: u16,
+    tw: usize,
+    th: usize,
+    mode: BtlTileCodecMode,
+    comp: u8,
+    tile_data: &'a [u8],
+    cached_base: Option<CachedWaveletBase>,
+}
+
+enum DecodedJobResult {
+    Tile {
+        tile: DecodedLosslessTile,
+        new_cache: Option<CachedWaveletBase>,
+    },
+    /// Valid `WaveletDetail` packet whose Stage-1 base was evicted/stale -> skip cleanly.
+    Skipped,
+    /// Malformed/corrupt tile payload -> reject entire batch.
+    Invalid,
+}
+
+fn execute_decode_job(epoch: u32, job: ParsedDecodeJob<'_>) -> DecodedJobResult {
+    let ParsedDecodeJob {
+        tx,
+        ty,
+        tw,
+        th,
+        mode,
+        comp,
+        tile_data,
+        cached_base,
+    } = job;
+    let pixel_count = tw * th;
+
+    match mode {
+        BtlTileCodecMode::WaveletBase => {
+            let Some(raw) = decompress_btl_tile_stream(comp, tile_data) else {
+                return DecodedJobResult::Invalid;
+            };
+            let lw = tw.div_ceil(2);
+            let lh = th.div_ceil(2);
+            let ll_len = lw * lh;
+            let mut rpos = 0usize;
+            let (Some(ll_y), Some(ll_co), Some(ll_cg)) = (
+                unpack_ll_dpcm(&raw, &mut rpos, ll_len, 128),
+                unpack_ll_dpcm(&raw, &mut rpos, ll_len, 0),
+                unpack_ll_dpcm(&raw, &mut rpos, ll_len, 0),
+            ) else {
+                return DecodedJobResult::Invalid;
+            };
+
+            let rgba = with_wavelet_scratch(|s| {
+                inverse_2d_legall53_into(
+                    tw,
+                    th,
+                    &ll_y,
+                    None,
+                    &mut s.horiz[..pixel_count],
+                    &mut s.out_y[..pixel_count],
+                );
+                inverse_2d_legall53_into(
+                    tw,
+                    th,
+                    &ll_co,
+                    None,
+                    &mut s.horiz[..pixel_count],
+                    &mut s.out_co[..pixel_count],
+                );
+                inverse_2d_legall53_into(
+                    tw,
+                    th,
+                    &ll_cg,
+                    None,
+                    &mut s.horiz[..pixel_count],
+                    &mut s.out_cg[..pixel_count],
+                );
+                reconstruct_rgba_from_ycocgr(
+                    &s.out_y[..pixel_count],
+                    &s.out_co[..pixel_count],
+                    &s.out_cg[..pixel_count],
+                )
+            });
+
+            DecodedJobResult::Tile {
+                tile: DecodedLosslessTile {
+                    tx,
+                    ty,
+                    width: tw as u16,
+                    height: th as u16,
+                    mode,
+                    rgba,
+                },
+                new_cache: Some(CachedWaveletBase {
+                    epoch,
+                    tw: tw as u16,
+                    th: th as u16,
+                    ll_y,
+                    ll_co,
+                    ll_cg,
+                }),
+            }
+        }
+        BtlTileCodecMode::WaveletDetail => {
+            let Some(raw) = decompress_btl_tile_stream(comp, tile_data) else {
+                return DecodedJobResult::Invalid;
+            };
+            let lw = tw.div_ceil(2);
+            let hw = tw / 2;
+            let lh = th.div_ceil(2);
+            let hh = th / 2;
+            let hl_len = hw * lh;
+            let lh_len = lw * hh;
+            let hh_len = hw * hh;
+
+            let Some(cached) = cached_base else {
+                // Validate payload bounds even when cache entry is absent.
+                let mut rpos = 0usize;
+                let total_vals = (hl_len + lh_len + hh_len) * 3;
+                for _ in 0..total_vals {
+                    let Some(v) = pop_zigzag_varint(&raw, &mut rpos) else {
+                        return DecodedJobResult::Invalid;
+                    };
+                    if !(-16384..=16384).contains(&v) {
+                        return DecodedJobResult::Invalid;
+                    }
+                }
+                return DecodedJobResult::Skipped;
+            };
+            if cached.epoch != epoch
+                || usize::from(cached.tw) != tw
+                || usize::from(cached.th) != th
+            {
+                return DecodedJobResult::Skipped;
+            }
+
+            let rgba_opt = with_wavelet_scratch(|s| {
+                let mut rpos = 0usize;
+                // Y
+                unpack_raw_subband_into(&raw, &mut rpos, &mut s.hl[..hl_len])?;
+                unpack_raw_subband_into(&raw, &mut rpos, &mut s.lh[..lh_len])?;
+                unpack_raw_subband_into(&raw, &mut rpos, &mut s.hh[..hh_len])?;
+                inverse_2d_legall53_into(
+                    tw,
+                    th,
+                    &cached.ll_y,
+                    Some((&s.hl[..hl_len], &s.lh[..lh_len], &s.hh[..hh_len])),
+                    &mut s.horiz[..pixel_count],
+                    &mut s.out_y[..pixel_count],
+                );
+                // Co
+                unpack_raw_subband_into(&raw, &mut rpos, &mut s.hl[..hl_len])?;
+                unpack_raw_subband_into(&raw, &mut rpos, &mut s.lh[..lh_len])?;
+                unpack_raw_subband_into(&raw, &mut rpos, &mut s.hh[..hh_len])?;
+                inverse_2d_legall53_into(
+                    tw,
+                    th,
+                    &cached.ll_co,
+                    Some((&s.hl[..hl_len], &s.lh[..lh_len], &s.hh[..hh_len])),
+                    &mut s.horiz[..pixel_count],
+                    &mut s.out_co[..pixel_count],
+                );
+                // Cg
+                unpack_raw_subband_into(&raw, &mut rpos, &mut s.hl[..hl_len])?;
+                unpack_raw_subband_into(&raw, &mut rpos, &mut s.lh[..lh_len])?;
+                unpack_raw_subband_into(&raw, &mut rpos, &mut s.hh[..hh_len])?;
+                inverse_2d_legall53_into(
+                    tw,
+                    th,
+                    &cached.ll_cg,
+                    Some((&s.hl[..hl_len], &s.lh[..lh_len], &s.hh[..hh_len])),
+                    &mut s.horiz[..pixel_count],
+                    &mut s.out_cg[..pixel_count],
+                );
+                Some(reconstruct_rgba_from_ycocgr(
+                    &s.out_y[..pixel_count],
+                    &s.out_co[..pixel_count],
+                    &s.out_cg[..pixel_count],
+                ))
+            });
+            let Some(rgba) = rgba_opt else {
+                return DecodedJobResult::Invalid;
+            };
+            DecodedJobResult::Tile {
+                tile: DecodedLosslessTile {
+                    tx,
+                    ty,
+                    width: tw as u16,
+                    height: th as u16,
+                    mode,
+                    rgba,
+                },
+                new_cache: None,
+            }
+        }
+        _ => {
+            let Some(rgba) = decode_single_tile_to_rgba(mode, comp, tile_data, tw, th) else {
+                return DecodedJobResult::Invalid;
+            };
+            DecodedJobResult::Tile {
+                tile: DecodedLosslessTile {
+                    tx,
+                    ty,
+                    width: tw as u16,
+                    height: th as u16,
+                    mode,
+                    rgba,
+                },
+                new_cache: None,
+            }
+        }
     }
 }
 
@@ -919,8 +1446,9 @@ impl BtlBatchDecoder {
             return None;
         }
 
+        // Phase 1: Validate headers and detach any needed cached Stage-1 LL bases sequentially.
         let mut pos = 6usize;
-        let mut tiles = Vec::with_capacity(count);
+        let mut jobs: Vec<ParsedDecodeJob<'_>> = Vec::with_capacity(count);
         for _ in 0..count {
             if pos + 8 > payload.len() {
                 return None;
@@ -944,117 +1472,78 @@ impl BtlBatchDecoder {
             let tile_data = &payload[pos..pos + data_len];
             pos += data_len;
 
-            match mode {
-                BtlTileCodecMode::WaveletBase => {
-                    let raw = decompress_btl_tile_stream(comp, tile_data)?;
-                    let lw = tw.div_ceil(2);
-                    let lh = th.div_ceil(2);
-                    let ll_len = lw * lh;
-                    let mut rpos = 0usize;
-                    let ll_y = unpack_ll_dpcm(&raw, &mut rpos, ll_len, 128)?;
-                    let ll_co = unpack_ll_dpcm(&raw, &mut rpos, ll_len, 0)?;
-                    let ll_cg = unpack_ll_dpcm(&raw, &mut rpos, ll_len, 0)?;
-
-                    let py = inverse_2d_legall53(tw, th, &ll_y, None);
-                    let pco = inverse_2d_legall53(tw, th, &ll_co, None);
-                    let pcg = inverse_2d_legall53(tw, th, &ll_cg, None);
-                    let rgba = reconstruct_rgba_from_ycocgr(&py, &pco, &pcg);
-
-                    if self.wavelet_ll_cache.len() >= BTL_MAX_WAVELET_CACHE_TILES
-                        && !self.wavelet_ll_cache.contains_key(&(tx, ty))
-                    {
-                        // Bounded cache safety: evict stale entries from older epochs first.
-                        self.wavelet_ll_cache.retain(|_, v| v.epoch >= epoch);
-                        if self.wavelet_ll_cache.len() >= BTL_MAX_WAVELET_CACHE_TILES {
-                            self.wavelet_ll_cache.clear();
-                        }
-                    }
-                    self.wavelet_ll_cache.insert(
-                        (tx, ty),
-                        CachedWaveletBase {
-                            epoch,
-                            tw: tw as u16,
-                            th: th as u16,
-                            ll_y,
-                            ll_co,
-                            ll_cg,
-                        },
-                    );
-                    tiles.push(DecodedLosslessTile {
-                        tx,
-                        ty,
-                        width: tw as u16,
-                        height: th as u16,
-                        mode,
-                        rgba,
-                    });
-                }
-                BtlTileCodecMode::WaveletDetail => {
-                    let raw = decompress_btl_tile_stream(comp, tile_data)?;
-                    let lw = tw.div_ceil(2);
-                    let hw = tw / 2;
-                    let lh = th.div_ceil(2);
-                    let hh = th / 2;
-                    let hl_len = hw * lh;
-                    let lh_len = lw * hh;
-                    let hh_len = hw * hh;
-                    let mut rpos = 0usize;
-                    let y_hl = unpack_raw_subband(&raw, &mut rpos, hl_len)?;
-                    let y_lh = unpack_raw_subband(&raw, &mut rpos, lh_len)?;
-                    let y_hh = unpack_raw_subband(&raw, &mut rpos, hh_len)?;
-                    let co_hl = unpack_raw_subband(&raw, &mut rpos, hl_len)?;
-                    let co_lh = unpack_raw_subband(&raw, &mut rpos, lh_len)?;
-                    let co_hh = unpack_raw_subband(&raw, &mut rpos, hh_len)?;
-                    let cg_hl = unpack_raw_subband(&raw, &mut rpos, hl_len)?;
-                    let cg_lh = unpack_raw_subband(&raw, &mut rpos, lh_len)?;
-                    let cg_hh = unpack_raw_subband(&raw, &mut rpos, hh_len)?;
-
-                    if let Some(cached) = self.wavelet_ll_cache.remove(&(tx, ty)) {
-                        if cached.epoch == epoch
-                            && usize::from(cached.tw) == tw
-                            && usize::from(cached.th) == th
-                        {
-                            let py = inverse_2d_legall53(
-                                tw,
-                                th,
-                                &cached.ll_y,
-                                Some((&y_hl, &y_lh, &y_hh)),
-                            );
-                            let pco = inverse_2d_legall53(
-                                tw,
-                                th,
-                                &cached.ll_co,
-                                Some((&co_hl, &co_lh, &co_hh)),
-                            );
-                            let pcg = inverse_2d_legall53(
-                                tw,
-                                th,
-                                &cached.ll_cg,
-                                Some((&cg_hl, &cg_lh, &cg_hh)),
-                            );
-                            let rgba = reconstruct_rgba_from_ycocgr(&py, &pco, &pcg);
-                            tiles.push(DecodedLosslessTile {
-                                tx,
-                                ty,
-                                width: tw as u16,
-                                height: th as u16,
-                                mode,
-                                rgba,
-                            });
-                        }
-                    }
-                }
+            let cached_base = match mode {
+                BtlTileCodecMode::WaveletDetail => self.wavelet_ll_cache.remove(&(tx, ty)),
+                BtlTileCodecMode::WaveletBase => None,
                 _ => {
                     self.wavelet_ll_cache.remove(&(tx, ty));
-                    let rgba = decode_single_tile_to_rgba(mode, comp, tile_data, tw, th)?;
-                    tiles.push(DecodedLosslessTile {
-                        tx,
-                        ty,
-                        width: tw as u16,
-                        height: th as u16,
-                        mode,
-                        rgba,
+                    None
+                }
+            };
+            jobs.push(ParsedDecodeJob {
+                tx,
+                ty,
+                tw,
+                th,
+                mode,
+                comp,
+                tile_data,
+                cached_base,
+            });
+        }
+
+        // Phase 2: Parallel multi-core decompression + inverse Wavelet / QOI / Palette decode.
+        let workers = btl_parallel_workers(jobs.len(), 8);
+        let results: Vec<DecodedJobResult> = if workers <= 1 {
+            jobs.into_iter()
+                .map(|job| execute_decode_job(epoch, job))
+                .collect()
+        } else {
+            let chunk_size = jobs.len().div_ceil(workers);
+            let mut job_chunks: Vec<Vec<ParsedDecodeJob<'_>>> = Vec::with_capacity(workers);
+            let mut iter = jobs.into_iter();
+            loop {
+                let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                job_chunks.push(chunk);
+            }
+            let mut out_chunks: Vec<Vec<DecodedJobResult>> =
+                (0..job_chunks.len()).map(|_| Vec::new()).collect();
+            std::thread::scope(|scope| {
+                for (chunk, out_slot) in job_chunks.into_iter().zip(out_chunks.iter_mut()) {
+                    scope.spawn(move || {
+                        *out_slot = chunk
+                            .into_iter()
+                            .map(|job| execute_decode_job(epoch, job))
+                            .collect();
                     });
+                }
+            });
+            out_chunks.into_iter().flatten().collect()
+        };
+
+        // Phase 3: Commit decoded tiles and Stage-1 LL cache entries in exact batch order.
+        let mut tiles = Vec::with_capacity(count);
+        for res in results {
+            match res {
+                DecodedJobResult::Invalid => return None,
+                DecodedJobResult::Skipped => {}
+                DecodedJobResult::Tile { tile, new_cache } => {
+                    if let Some(cache_entry) = new_cache {
+                        let key = (tile.tx, tile.ty);
+                        if self.wavelet_ll_cache.len() >= BTL_MAX_WAVELET_CACHE_TILES
+                            && !self.wavelet_ll_cache.contains_key(&key)
+                        {
+                            self.wavelet_ll_cache.retain(|_, v| v.epoch >= epoch);
+                            if self.wavelet_ll_cache.len() >= BTL_MAX_WAVELET_CACHE_TILES {
+                                self.wavelet_ll_cache.clear();
+                            }
+                        }
+                        self.wavelet_ll_cache.insert(key, cache_entry);
+                    }
+                    tiles.push(tile);
                 }
             }
         }
@@ -1077,19 +1566,20 @@ impl BtlBatchDecoder {
 // Per-Tile Classifier + Palette+Zstd / QOI+Zstd Encoder & Decoder
 // ---------------------------------------------------------------------------
 
-/// Encodes one `tw x th` BGRA tile using automatic content classification:
-/// - `1` unique color -> [`BtlTileCodecMode::SolidColor`] (3 B)
-/// - `2..=256` unique colors -> [`BtlTileCodecMode::PaletteZstd`] (bitpacked 1/2/4/8-bit + Zstd-1)
-/// - `>256` unique colors -> [`BtlTileCodecMode::QoiZstd`] (or [`BtlTileCodecMode::QoiLz4`] if `prefer_lz4`)
-pub fn encode_single_bgra_tile(
+/// Classification result for the fast stack-allocated palette scan (avoids double-encoding >256-color tiles).
+enum PaletteClassifyResult {
+    Encoded(BtlTileCodecMode, u8, Vec<u8>),
+    Overflow,
+}
+
+fn classify_and_encode_palette_tile(
     bgra: &[u8],
     stride: usize,
     x0: usize,
     y0: usize,
     tw: usize,
     th: usize,
-    prefer_lz4: bool,
-) -> Option<(BtlTileCodecMode, u8, Vec<u8>)> {
+) -> Option<PaletteClassifyResult> {
     let pixel_count = tw.checked_mul(th)?;
     if pixel_count == 0 || pixel_count > BTL_MAX_TILE_PIXELS {
         return None;
@@ -1100,9 +1590,6 @@ pub fn encode_single_bgra_tile(
     }
 
     // Stack-allocated 512-slot open-addressing hash table (0 heap allocs during classification!).
-    // Slot stores `(rgb24 << 8) | (palette_idx + 1)` with `0` meaning empty.
-    // Note: since `palette_idx + 1` is `1..=256`, we store `idx` in a parallel `[u8; 512]` and
-    // store `rgb24 | 0x0100_0000` as the occupied key!
     let mut keys = [0u32; 512];
     let mut vals = [0u8; 512];
     let mut palette = [0u32; 256];
@@ -1143,89 +1630,133 @@ pub fn encode_single_bgra_tile(
         }
     }
 
+    if overflow {
+        return Some(PaletteClassifyResult::Overflow);
+    }
+
     // Mode 0: Solid color (3 bytes!)
-    if !overflow && pal_len == 1 {
+    if pal_len == 1 {
         let rgb = palette[0];
-        return Some((
+        return Some(PaletteClassifyResult::Encoded(
             BtlTileCodecMode::SolidColor,
             BTL_TILE_COMP_RAW,
-            vec![((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8],
+            vec![
+                ((rgb >> 16) & 0xFF) as u8,
+                ((rgb >> 8) & 0xFF) as u8,
+                (rgb & 0xFF) as u8,
+            ],
         ));
     }
 
-    // Mode 1: Palette (2..=256 colors) + bitpack (1/2/4/8-bit) + Zstd-1
-    if !overflow {
-        let bpp: usize = if pal_len <= 2 {
-            1
-        } else if pal_len <= 4 {
-            2
-        } else if pal_len <= 16 {
-            4
-        } else {
-            8
-        };
-        let packed_len = (pixel_count * bpp).div_ceil(8);
-        let mut raw = Vec::with_capacity(1 + pal_len * 3 + packed_len);
-        raw.push((pal_len - 1) as u8);
-        for &rgb in &palette[..pal_len] {
-            raw.push(((rgb >> 16) & 0xFF) as u8);
-            raw.push(((rgb >> 8) & 0xFF) as u8);
-            raw.push((rgb & 0xFF) as u8);
-        }
-        match bpp {
-            1 => {
-                for chunk in indices[..pixel_count].chunks(8) {
-                    let mut byte = 0u8;
-                    for (bit, &idx) in chunk.iter().enumerate() {
-                        byte |= (idx & 1) << bit;
-                    }
-                    raw.push(byte);
-                }
-            }
-            2 => {
-                for chunk in indices[..pixel_count].chunks(4) {
-                    let mut byte = 0u8;
-                    for (slot_i, &idx) in chunk.iter().enumerate() {
-                        byte |= (idx & 3) << (slot_i * 2);
-                    }
-                    raw.push(byte);
-                }
-            }
-            4 => {
-                for chunk in indices[..pixel_count].chunks(2) {
-                    let lo = chunk[0] & 0x0F;
-                    let hi = chunk.get(1).copied().unwrap_or(0) & 0x0F;
-                    raw.push(lo | (hi << 4));
-                }
-            }
-            _ => {
-                raw.extend_from_slice(&indices[..pixel_count]);
-            }
-        }
-        if let Ok(comp) = zstd::bulk::compress(&raw, 1) {
-            if comp.len() < raw.len() {
-                return Some((BtlTileCodecMode::PaletteZstd, BTL_TILE_COMP_ZSTD, comp));
-            }
-        }
-        return Some((BtlTileCodecMode::PaletteZstd, BTL_TILE_COMP_RAW, raw));
+    // Mode 1: Palette (2..=256 colors) + bitpack (1/2/4/8-bit) + reusable Zstd-1
+    let bpp: usize = if pal_len <= 2 {
+        1
+    } else if pal_len <= 4 {
+        2
+    } else if pal_len <= 16 {
+        4
+    } else {
+        8
+    };
+    let packed_len = (pixel_count * bpp).div_ceil(8);
+    let mut raw = Vec::with_capacity(1 + pal_len * 3 + packed_len);
+    raw.push((pal_len - 1) as u8);
+    for &rgb in &palette[..pal_len] {
+        raw.push(((rgb >> 16) & 0xFF) as u8);
+        raw.push(((rgb >> 8) & 0xFF) as u8);
+        raw.push((rgb & 0xFF) as u8);
     }
+    match bpp {
+        1 => {
+            for chunk in indices[..pixel_count].chunks(8) {
+                let mut byte = 0u8;
+                for (bit, &idx) in chunk.iter().enumerate() {
+                    byte |= (idx & 1) << bit;
+                }
+                raw.push(byte);
+            }
+        }
+        2 => {
+            for chunk in indices[..pixel_count].chunks(4) {
+                let mut byte = 0u8;
+                for (slot_i, &idx) in chunk.iter().enumerate() {
+                    byte |= (idx & 3) << (slot_i * 2);
+                }
+                raw.push(byte);
+            }
+        }
+        4 => {
+            for chunk in indices[..pixel_count].chunks(2) {
+                let lo = chunk[0] & 0x0F;
+                let hi = chunk.get(1).copied().unwrap_or(0) & 0x0F;
+                raw.push(lo | (hi << 4));
+            }
+        }
+        _ => {
+            raw.extend_from_slice(&indices[..pixel_count]);
+        }
+    }
+    if let Some(comp) = zstd_compress_fast(&raw) {
+        if comp.len() < raw.len() {
+            return Some(PaletteClassifyResult::Encoded(
+                BtlTileCodecMode::PaletteZstd,
+                BTL_TILE_COMP_ZSTD,
+                comp,
+            ));
+        }
+    }
+    Some(PaletteClassifyResult::Encoded(
+        BtlTileCodecMode::PaletteZstd,
+        BTL_TILE_COMP_RAW,
+        raw,
+    ))
+}
 
-    // Mode 2 / 3: >256 unique colors -> Pure-Rust QOI + Zstd-1 (or LZ4)
+fn encode_qoi_tile_direct(
+    bgra: &[u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+    prefer_lz4: bool,
+) -> (BtlTileCodecMode, u8, Vec<u8>) {
     let mut qoi = Vec::new();
     encode_qoi_from_bgra_tile(bgra, stride, x0, y0, tw, th, &mut qoi);
     if prefer_lz4 {
         let comp = lz4_flex::compress_prepend_size(&qoi);
         if comp.len() < qoi.len() {
-            return Some((BtlTileCodecMode::QoiLz4, BTL_TILE_COMP_LZ4, comp));
+            return (BtlTileCodecMode::QoiLz4, BTL_TILE_COMP_LZ4, comp);
         }
-        return Some((BtlTileCodecMode::QoiLz4, BTL_TILE_COMP_RAW, qoi));
+        return (BtlTileCodecMode::QoiLz4, BTL_TILE_COMP_RAW, qoi);
     }
-    if let Ok(comp) = zstd::bulk::compress(&qoi, 1) {
+    if let Some(comp) = zstd_compress_fast(&qoi) {
         if comp.len() < qoi.len() {
-            return Some((BtlTileCodecMode::QoiZstd, BTL_TILE_COMP_ZSTD, comp));
+            return (BtlTileCodecMode::QoiZstd, BTL_TILE_COMP_ZSTD, comp);
         }
     }
-    Some((BtlTileCodecMode::QoiZstd, BTL_TILE_COMP_RAW, qoi))
+    (BtlTileCodecMode::QoiZstd, BTL_TILE_COMP_RAW, qoi)
+}
+
+/// Encodes one `tw x th` BGRA tile using automatic content classification:
+/// - `1` unique color -> [`BtlTileCodecMode::SolidColor`] (3 B)
+/// - `2..=256` unique colors -> [`BtlTileCodecMode::PaletteZstd`] (bitpacked 1/2/4/8-bit + Zstd-1)
+/// - `>256` unique colors -> [`BtlTileCodecMode::QoiZstd`] (or [`BtlTileCodecMode::QoiLz4`] if `prefer_lz4`)
+pub fn encode_single_bgra_tile(
+    bgra: &[u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+    prefer_lz4: bool,
+) -> Option<(BtlTileCodecMode, u8, Vec<u8>)> {
+    match classify_and_encode_palette_tile(bgra, stride, x0, y0, tw, th)? {
+        PaletteClassifyResult::Encoded(m, c, d) => Some((m, c, d)),
+        PaletteClassifyResult::Overflow => {
+            Some(encode_qoi_tile_direct(bgra, stride, x0, y0, tw, th, prefer_lz4))
+        }
+    }
 }
 
 /// Decodes one compressed BTL tile payload into tightly packed RGBA8888 (`tw * th * 4` bytes).
@@ -1261,7 +1792,7 @@ pub fn decode_single_tile_to_rgba(
             let raw: &[u8] = match comp {
                 BTL_TILE_COMP_RAW => payload,
                 BTL_TILE_COMP_ZSTD => {
-                    owned = zstd::bulk::decompress(payload, BTL_MAX_DECOMPRESSED_TILE_BYTES).ok()?;
+                    owned = zstd_decompress_bounded(payload, BTL_MAX_DECOMPRESSED_TILE_BYTES)?;
                     &owned
                 }
                 _ => return None,
@@ -1340,7 +1871,7 @@ pub fn decode_single_tile_to_rgba(
             let qoi: &[u8] = match comp {
                 BTL_TILE_COMP_RAW => payload,
                 BTL_TILE_COMP_ZSTD => {
-                    owned = zstd::bulk::decompress(payload, BTL_MAX_DECOMPRESSED_TILE_BYTES).ok()?;
+                    owned = zstd_decompress_bounded(payload, BTL_MAX_DECOMPRESSED_TILE_BYTES)?;
                     &owned
                 }
                 BTL_TILE_COMP_LZ4 => {
@@ -1418,6 +1949,9 @@ pub struct BtlTileTracker {
     tiles_y: usize,
     epoch: u32,
     tiles: Vec<TileTrackEntry>,
+    /// Pre-encoded Stage-2 `WaveletDetail` payloads generated during Stage-1's single forward
+    /// wavelet pass, keyed by `tile_idx` -> `(source_hash, comp, compressed_bytes)`.
+    pending_wavelet_detail: HashMap<usize, (u64, u8, Vec<u8>)>,
     refined_count: usize,
     fovea_settle_delay: Duration,
     settle_delay: Duration,
@@ -1441,6 +1975,7 @@ impl BtlTileTracker {
             tiles_y: 0,
             epoch: 1,
             tiles: Vec::new(),
+            pending_wavelet_detail: HashMap::new(),
             refined_count: 0,
             fovea_settle_delay: settle_delay,
             settle_delay,
@@ -1449,7 +1984,7 @@ impl BtlTileTracker {
         }
     }
 
-    /// Creates a foveated Alpha-2 tracker with separate cursor-ROI (`30ms`) and outer (`120ms`)
+    /// Creates a foveated tracker with separate cursor-ROI (`20ms`) and outer (`55ms`)
     /// settle delays plus 2-stage progressive reversible Wavelet refinement for photo/design tiles.
     pub fn new_foveated(fovea_settle_delay: Duration, outer_settle_delay: Duration) -> Self {
         Self {
@@ -1459,12 +1994,19 @@ impl BtlTileTracker {
             tiles_y: 0,
             epoch: 1,
             tiles: Vec::new(),
+            pending_wavelet_detail: HashMap::new(),
             refined_count: 0,
             fovea_settle_delay,
             settle_delay: outer_settle_delay,
             wavelet_detail_delay: BTL_WAVELET_DETAIL_DELAY,
             progressive_wavelet: true,
         }
+    }
+
+    /// Toggles 2-stage progressive wavelet splitting dynamically (e.g. direct 1-pass `QoiLz4`
+    /// on high-bandwidth LAN/fiber links; 2-stage progressive wavelet on constrained WAN links).
+    pub fn set_progressive_wavelet(&mut self, enabled: bool) {
+        self.progressive_wavelet = enabled;
     }
 
     /// Resets the grid on resolution or monitor switch, bumping `epoch`.
@@ -1475,6 +2017,7 @@ impl BtlTileTracker {
         self.tiles_y = (height as usize).div_ceil(BTL_TILE_DIM as usize);
         self.epoch = self.epoch.wrapping_add(1).max(1);
         self.refined_count = 0;
+        self.pending_wavelet_detail.clear();
         self.tiles.clear();
         self.tiles.resize(
             self.tiles_x.saturating_mul(self.tiles_y),
@@ -1564,10 +2107,14 @@ impl BtlTileTracker {
                 for ty in ty0..=ty1 {
                     let row_base = ty * self.tiles_x;
                     for tx in tx0..=tx1 {
-                        let entry = &mut self.tiles[row_base + tx];
+                        let idx = row_base + tx;
+                        let entry = &mut self.tiles[idx];
                         entry.dirty_since = Some(now);
                         entry.stage_sent_at = None;
                         if entry.stage != TileRefineStage::Unrefined {
+                            if entry.stage == TileRefineStage::WaveletBaseSent {
+                                self.pending_wavelet_detail.remove(&idx);
+                            }
                             entry.stage = TileRefineStage::Unrefined;
                             self.refined_count = self.refined_count.saturating_sub(1);
                             rect_touched_refined = true;
@@ -1621,13 +2168,17 @@ impl BtlTileTracker {
                         let x0 = tx * td;
                         let tw = td.min(fw - x0);
                         let h = hash_bgra_tile(bgra, stride, x0, y0, tw, th);
-                        let entry = &mut self.tiles[row_base + tx];
+                        let idx = row_base + tx;
+                        let entry = &mut self.tiles[idx];
                         let changed = entry.last_hash != Some(h);
                         if changed {
                             entry.last_hash = Some(h);
                             entry.dirty_since = Some(now);
                             entry.stage_sent_at = None;
                             if entry.stage != TileRefineStage::Unrefined {
+                                if entry.stage == TileRefineStage::WaveletBaseSent {
+                                    self.pending_wavelet_detail.remove(&idx);
+                                }
                                 entry.stage = TileRefineStage::Unrefined;
                                 self.refined_count = self.refined_count.saturating_sub(1);
                                 any_refined_invalidated = true;
@@ -1686,6 +2237,7 @@ impl BtlTileTracker {
 
         // Fallback path 3: Full-motion GPU frame without dirty rects (e.g. >25% scroll/video).
         let had_refined = self.refined_count > 0;
+        self.pending_wavelet_detail.clear();
         for entry in &mut self.tiles {
             entry.dirty_since = Some(now);
             entry.stage = TileRefineStage::Unrefined;
@@ -1731,7 +2283,7 @@ impl BtlTileTracker {
                     }
                     TileRefineStage::WaveletBaseSent => {
                         let req = if Self::tile_in_fovea(tx, ty, focus) {
-                            Duration::from_millis(25).min(self.wavelet_detail_delay)
+                            BTL_FOVEA_WAVELET_DETAIL_DELAY.min(self.wavelet_detail_delay)
                         } else {
                             self.wavelet_detail_delay
                         };
@@ -1831,7 +2383,7 @@ impl BtlTileTracker {
                     }
                     TileRefineStage::WaveletBaseSent => {
                         let req = if in_fovea {
-                            Duration::from_millis(25).min(self.wavelet_detail_delay)
+                            BTL_FOVEA_WAVELET_DETAIL_DELAY.min(self.wavelet_detail_delay)
                         } else {
                             self.wavelet_detail_delay
                         };
@@ -1856,104 +2408,252 @@ impl BtlTileTracker {
 
         // Strict priority: Fovea Unrefined -> Outer Unrefined -> Fovea WaveletDetail -> Outer WaveletDetail.
         ready.sort_unstable_by_key(|&(tier, d2, _, _, _, _)| (tier, d2));
+        ready.truncate(tile_cap);
 
-        let mut encoded_entries: Vec<(u16, u16, BtlTileCodecMode, u8, Vec<u8>)> =
-            Vec::with_capacity(tile_cap.min(ready.len()));
-        let mut total_bytes = 6usize;
-        let mut solid_tiles = 0usize;
-        let mut palette_tiles = 0usize;
-        let mut qoi_tiles = 0usize;
-        let mut wavelet_base_tiles = 0usize;
-        let mut wavelet_detail_tiles = 0usize;
+        struct EncodeCandidate {
+            tx: usize,
+            ty: usize,
+            idx: usize,
+            in_fovea: bool,
+            is_detail_pass: bool,
+            prev_hash: Option<u64>,
+            cached_detail: Option<(u64, u8, Vec<u8>)>,
+        }
 
+        struct EncodedCandidateResult {
+            tx: usize,
+            ty: usize,
+            idx: usize,
+            tile_hash: u64,
+            mode: BtlTileCodecMode,
+            comp: u8,
+            bytes: Vec<u8>,
+            next_stage: TileRefineStage,
+            new_cached_detail: Option<(u64, u8, Vec<u8>)>,
+        }
+
+        let mut candidates: Vec<EncodeCandidate> = Vec::with_capacity(ready.len());
+        let mut needs_cpu_encode_count = 0usize;
         for (_, _, tx, ty, in_fovea, is_detail_pass) in ready {
-            if encoded_entries.len() >= tile_cap {
-                break;
+            let idx = ty * self.tiles_x + tx;
+            let cached_detail = if is_detail_pass {
+                self.pending_wavelet_detail.remove(&idx)
+            } else {
+                None
+            };
+            if cached_detail.is_none() {
+                needs_cpu_encode_count += 1;
             }
+            candidates.push(EncodeCandidate {
+                tx,
+                ty,
+                idx,
+                in_fovea,
+                is_detail_pass,
+                prev_hash: self.tiles[idx].last_hash,
+                cached_detail,
+            });
+        }
+
+        let progressive_wavelet = self.progressive_wavelet;
+        let encode_one = |cand: EncodeCandidate| -> Option<EncodedCandidateResult> {
+            let EncodeCandidate {
+                tx,
+                ty,
+                idx,
+                in_fovea,
+                is_detail_pass,
+                prev_hash,
+                cached_detail,
+            } = cand;
             let x0 = tx * td;
             let y0 = ty * td;
             let tw = td.min(fw - x0);
             let th = td.min(fh - y0);
             let tile_hash = hash_bgra_tile(bgra, stride, x0, y0, tw, th);
 
-            let (mode, comp, bytes, next_stage) = if is_detail_pass {
-                // Verify source pixels still match Stage 1 `WaveletBase`; if not, restart cleanly.
-                let same_source = self.tiles[ty * self.tiles_x + tx].last_hash == Some(tile_hash);
-                if same_source {
-                    let Some((m, c, b)) = encode_wavelet_detail_tile(bgra, stride, x0, y0, tw, th)
-                    else {
-                        continue;
-                    };
-                    (m, c, b, TileRefineStage::LosslessDone)
-                } else {
-                    let Some((m, c, b)) =
-                        encode_single_bgra_tile(bgra, stride, x0, y0, tw, th, in_fovea || prefer_lz4)
-                    else {
-                        continue;
-                    };
-                    (m, c, b, TileRefineStage::LosslessDone)
-                }
-            } else {
-                // Stage 1 / single-pass classification: Solid (3B) -> PaletteZstd (<=256 colors) ->
-                // Fovea QoiLz4 OR Outer 2-Stage Progressive WaveletBase (>256 colors).
-                let want_lz4 = in_fovea || prefer_lz4;
-                let Some((m, c, b)) =
-                    encode_single_bgra_tile(bgra, stride, x0, y0, tw, th, want_lz4)
-                else {
-                    continue;
-                };
-                if matches!(m, BtlTileCodecMode::QoiZstd | BtlTileCodecMode::QoiLz4)
-                    && self.progressive_wavelet
-                    && !in_fovea
-                    && tw >= 4
-                    && th >= 4
-                {
-                    if let Some((wm, wc, wb)) =
-                        encode_wavelet_base_tile(bgra, stride, x0, y0, tw, th)
-                    {
-                        if wb.len() * 100 <= b.len() * 65 {
-                            (wm, wc, wb, TileRefineStage::WaveletBaseSent)
-                        } else {
-                            // If QOI already compressed extraordinarily well (e.g. simple gradient),
-                            // deliver 100% lossless in 1 pass instead of wasting a 2nd stage!
-                            (m, c, b, TileRefineStage::LosslessDone)
-                        }
-                    } else {
-                        (m, c, b, TileRefineStage::LosslessDone)
+            if is_detail_pass {
+                if let Some((cached_h, comp, bytes)) = cached_detail {
+                    if cached_h == tile_hash && prev_hash == Some(tile_hash) {
+                        return Some(EncodedCandidateResult {
+                            tx,
+                            ty,
+                            idx,
+                            tile_hash,
+                            mode: BtlTileCodecMode::WaveletDetail,
+                            comp,
+                            bytes,
+                            next_stage: TileRefineStage::LosslessDone,
+                            new_cached_detail: None,
+                        });
                     }
-                } else {
-                    (m, c, b, TileRefineStage::LosslessDone)
                 }
-            };
+                let same_source = prev_hash == Some(tile_hash);
+                let (mode, comp, bytes) = if same_source {
+                    encode_wavelet_detail_tile(bgra, stride, x0, y0, tw, th)?
+                } else {
+                    encode_single_bgra_tile(bgra, stride, x0, y0, tw, th, in_fovea || prefer_lz4)?
+                };
+                return Some(EncodedCandidateResult {
+                    tx,
+                    ty,
+                    idx,
+                    tile_hash,
+                    mode,
+                    comp,
+                    bytes,
+                    next_stage: TileRefineStage::LosslessDone,
+                    new_cached_detail: None,
+                });
+            }
 
-            if bytes.len() > usize::from(u16::MAX) {
-                let entry = &mut self.tiles[ty * self.tiles_x + tx];
+            // Stage 1 / single-pass classification: Solid (3B) -> PaletteZstd (<=256 colors) ->
+            // Fovea/Direct QoiLz4 OR Outer 2-Stage Progressive Wavelet (single wavelet pass
+            // computing BOTH WaveletBase + pre-cached WaveletDetail with zero redundant QOI work).
+            match classify_and_encode_palette_tile(bgra, stride, x0, y0, tw, th)? {
+                PaletteClassifyResult::Encoded(mode, comp, bytes) => Some(EncodedCandidateResult {
+                    tx,
+                    ty,
+                    idx,
+                    tile_hash,
+                    mode,
+                    comp,
+                    bytes,
+                    next_stage: TileRefineStage::LosslessDone,
+                    new_cached_detail: None,
+                }),
+                PaletteClassifyResult::Overflow => {
+                    let want_lz4 = in_fovea || prefer_lz4;
+                    if progressive_wavelet && !in_fovea && tw >= 4 && th >= 4 {
+                        if let Some(((base_comp, base_bytes), (detail_comp, detail_bytes))) =
+                            encode_wavelet_pair_tile(bgra, stride, x0, y0, tw, th, prefer_lz4)
+                        {
+                            let combined = base_bytes.len().saturating_add(detail_bytes.len());
+                            // Only split into 2 stages when WaveletBase genuinely provides a
+                            // compact preview on a dense photo/design tile; simple gradients
+                            // upgrade directly in 1 pass without any intermediate blur->sharp step!
+                            if combined > 2048 && base_bytes.len() * 100 <= combined * 55 {
+                                return Some(EncodedCandidateResult {
+                                    tx,
+                                    ty,
+                                    idx,
+                                    tile_hash,
+                                    mode: BtlTileCodecMode::WaveletBase,
+                                    comp: base_comp,
+                                    bytes: base_bytes,
+                                    next_stage: TileRefineStage::WaveletBaseSent,
+                                    new_cached_detail: Some((tile_hash, detail_comp, detail_bytes)),
+                                });
+                            }
+                        }
+                    }
+                    let (mode, comp, bytes) =
+                        encode_qoi_tile_direct(bgra, stride, x0, y0, tw, th, want_lz4);
+                    Some(EncodedCandidateResult {
+                        tx,
+                        ty,
+                        idx,
+                        tile_hash,
+                        mode,
+                        comp,
+                        bytes,
+                        next_stage: TileRefineStage::LosslessDone,
+                        new_cached_detail: None,
+                    })
+                }
+            }
+        };
+
+        // Run heavy multi-tile compression & wavelet lifting across up to 4 CPU cores.
+        let workers = btl_parallel_workers(needs_cpu_encode_count, 8);
+        let encoded_results: Vec<Option<EncodedCandidateResult>> = if workers <= 1 {
+            candidates.into_iter().map(encode_one).collect()
+        } else {
+            let chunk_size = candidates.len().div_ceil(workers);
+            let mut cand_chunks: Vec<Vec<EncodeCandidate>> = Vec::with_capacity(workers);
+            let mut iter = candidates.into_iter();
+            loop {
+                let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                cand_chunks.push(chunk);
+            }
+            let mut out_chunks: Vec<Vec<Option<EncodedCandidateResult>>> =
+                (0..cand_chunks.len()).map(|_| Vec::new()).collect();
+            let encode_ref = &encode_one;
+            std::thread::scope(|scope| {
+                for (chunk, out_slot) in cand_chunks.into_iter().zip(out_chunks.iter_mut()) {
+                    scope.spawn(move || {
+                        *out_slot = chunk.into_iter().map(encode_ref).collect();
+                    });
+                }
+            });
+            out_chunks.into_iter().flatten().collect()
+        };
+
+        let mut encoded_entries: Vec<(u16, u16, BtlTileCodecMode, u8, Vec<u8>)> =
+            Vec::with_capacity(tile_cap.min(encoded_results.len()));
+        let mut total_bytes = 6usize;
+        let mut solid_tiles = 0usize;
+        let mut palette_tiles = 0usize;
+        let mut qoi_tiles = 0usize;
+        let mut wavelet_base_tiles = 0usize;
+        let mut wavelet_detail_tiles = 0usize;
+        let mut budget_hit = false;
+
+        for res in encoded_results.into_iter().flatten() {
+            if budget_hit || encoded_entries.len() >= tile_cap {
+                // If a Stage-2 WaveletDetail couldn't fit in this batch's wire budget, keep its
+                // pre-encoded payload cached so the very next batch sends it with 0 CPU!
+                if res.mode == BtlTileCodecMode::WaveletDetail
+                    && self.pending_wavelet_detail.len() < BTL_MAX_HOST_DETAIL_CACHE_TILES
+                {
+                    self.pending_wavelet_detail
+                        .insert(res.idx, (res.tile_hash, res.comp, res.bytes));
+                }
+                continue;
+            }
+            if res.bytes.len() > usize::from(u16::MAX) {
+                let entry = &mut self.tiles[res.idx];
                 entry.stage = TileRefineStage::LosslessDone;
                 continue;
             }
-            let entry_wire = 8 + bytes.len();
+            let entry_wire = 8 + res.bytes.len();
             if !encoded_entries.is_empty() && total_bytes + entry_wire > byte_cap {
-                break;
+                budget_hit = true;
+                if res.mode == BtlTileCodecMode::WaveletDetail
+                    && self.pending_wavelet_detail.len() < BTL_MAX_HOST_DETAIL_CACHE_TILES
+                {
+                    self.pending_wavelet_detail
+                        .insert(res.idx, (res.tile_hash, res.comp, res.bytes));
+                }
+                continue;
             }
             total_bytes += entry_wire;
-            match mode {
+            match res.mode {
                 BtlTileCodecMode::SolidColor => solid_tiles += 1,
                 BtlTileCodecMode::PaletteZstd => palette_tiles += 1,
                 BtlTileCodecMode::QoiZstd | BtlTileCodecMode::QoiLz4 => qoi_tiles += 1,
                 BtlTileCodecMode::WaveletBase => wavelet_base_tiles += 1,
                 BtlTileCodecMode::WaveletDetail => wavelet_detail_tiles += 1,
             }
-            encoded_entries.push((tx as u16, ty as u16, mode, comp, bytes));
+            encoded_entries.push((res.tx as u16, res.ty as u16, res.mode, res.comp, res.bytes));
 
-            let entry = &mut self.tiles[ty * self.tiles_x + tx];
+            let entry = &mut self.tiles[res.idx];
             let was_unrefined = entry.stage == TileRefineStage::Unrefined;
-            entry.stage = next_stage;
-            entry.stage_sent_at = if next_stage == TileRefineStage::WaveletBaseSent {
+            entry.stage = res.next_stage;
+            entry.stage_sent_at = if res.next_stage == TileRefineStage::WaveletBaseSent {
                 Some(now)
             } else {
                 None
             };
-            entry.last_hash = Some(tile_hash);
+            entry.last_hash = Some(res.tile_hash);
+            if let Some(detail_cache) = res.new_cached_detail {
+                if self.pending_wavelet_detail.len() < BTL_MAX_HOST_DETAIL_CACHE_TILES {
+                    self.pending_wavelet_detail.insert(res.idx, detail_cache);
+                }
+            }
             if was_unrefined {
                 self.refined_count += 1;
             }
@@ -2359,5 +3059,145 @@ mod tests {
             assert_eq!(t.rgba, exp, "outer tile ({},{}) must be 100% bit-exact after Stage 2", t.tx, t.ty);
         }
         assert_eq!(dec.cached_wavelet_base_count(), 0);
+    }
+
+    #[test]
+    fn test_btl_parallel_64tile_wavelet_precached_and_direct_mode() {
+        // 512x512 = 8x8 = 64 tiles: exercises multi-core parallel encode & decode paths across
+        // mixed Solid, Palette (code), and high-entropy photo tiles.
+        let w = 512u32;
+        let h = 512u32;
+        let stride = (w as usize) * 4;
+        let mut bgra = vec![0u8; stride * (h as usize)];
+        let mut rng: u32 = 0x51A7_900D;
+        for ty in 0..8usize {
+            for tx in 0..8usize {
+                for dy in 0..64usize {
+                    for dx in 0..64usize {
+                        let x = tx * 64 + dx;
+                        let y = ty * 64 + dy;
+                        let o = y * stride + x * 4;
+                        match (tx + ty) % 3 {
+                            0 => {
+                                // Solid background tile
+                                bgra[o] = 0x1E;
+                                bgra[o + 1] = 0x1E;
+                                bgra[o + 2] = 0x1E;
+                                bgra[o + 3] = 255;
+                            }
+                            1 => {
+                                // 4-color code/UI tile
+                                let c = ((dx / 8) + (dy / 8)) & 3;
+                                bgra[o] = (c * 60 + 30) as u8;
+                                bgra[o + 1] = (c * 45 + 50) as u8;
+                                bgra[o + 2] = (c * 50 + 20) as u8;
+                                bgra[o + 3] = 255;
+                            }
+                            _ => {
+                                // Realistic photo/retouching tile (>256 unique colors with 5-bit grain)
+                                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                                let grain = ((rng >> 24) & 0x1F) as u8;
+                                bgra[o] = ((dx * 4) as u8).saturating_add(grain);
+                                bgra[o + 1] = ((dy * 4) as u8).saturating_add(grain >> 1);
+                                bgra[o + 2] =
+                                    (((dx + dy) * 2) as u8).saturating_add((grain * 3) & 0x1F);
+                                bgra[o + 3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1. Progressive 2-stage Wavelet mode with pre-cached Stage-2 detail + parallel decode.
+        let mut tracker = BtlTileTracker::default();
+        let t0 = Instant::now();
+        assert!(tracker.on_frame_captured(w, h, &[], None, t0).is_none());
+        let focus = BtlFocusState::default();
+        let t1 = t0 + BTL_SETTLE_DELAY + Duration::from_millis(5);
+        let b1 = tracker
+            .encode_ready_batch_with_focus(&bgra, stride, t1, focus, 64, 256 * 1024, false)
+            .expect("stage 1 64-tile parallel batch");
+        assert_eq!(b1.tile_count, 64);
+        assert!(b1.solid_tiles > 0 && b1.palette_tiles > 0 && b1.wavelet_base_tiles > 0);
+        assert_eq!(tracker.pending_wavelet_detail.len(), b1.wavelet_base_tiles);
+
+        let mut dec = BtlBatchDecoder::new();
+        let dec1 = dec
+            .decode_batch(b1.epoch, b1.frame_w, b1.frame_h, b1.tile_dim, &b1.payload)
+            .expect("parallel decode stage 1");
+        assert_eq!(dec1.tiles.len(), 64);
+
+        // Mutate one WaveletBase tile in-place before Stage 2 to verify hash-guarded fallback!
+        let mut_tx = dec1
+            .tiles
+            .iter()
+            .find(|t| t.mode == BtlTileCodecMode::WaveletBase)
+            .map(|t| (usize::from(t.tx), usize::from(t.ty)))
+            .expect("at least one wavelet base tile");
+        let mut_off = (mut_tx.1 * 64 + 7) * stride + (mut_tx.0 * 64 + 9) * 4;
+        bgra[mut_off] ^= 0x55;
+        bgra[mut_off + 1] ^= 0xAA;
+
+        let t2 = t1 + BTL_WAVELET_DETAIL_DELAY + Duration::from_millis(2);
+        let b2 = tracker
+            .encode_ready_batch_with_focus(&bgra, stride, t2, focus, 64, 256 * 1024, false)
+            .expect("stage 2 pre-cached detail batch");
+        assert_eq!(b2.tile_count, b1.wavelet_base_tiles);
+        assert!(b2.wavelet_detail_tiles >= b1.wavelet_base_tiles - 1);
+        assert!(tracker.pending_wavelet_detail.is_empty());
+
+        let dec2 = dec
+            .decode_batch(b2.epoch, b2.frame_w, b2.frame_h, b2.tile_dim, &b2.payload)
+            .expect("parallel decode stage 2");
+        for t in &dec2.tiles {
+            let exp = make_tile_rgba_expected(
+                &bgra,
+                stride,
+                usize::from(t.tx) * 64,
+                usize::from(t.ty) * 64,
+                64,
+                64,
+            );
+            assert_eq!(
+                t.rgba, exp,
+                "tile ({},{}) must be 100% bit-exact after Stage 2 (mode={:?})",
+                t.tx, t.ty, t.mode
+            );
+        }
+        assert_eq!(dec.cached_wavelet_base_count(), 0);
+
+        // 2. Direct single-pass fast-link mode (`set_progressive_wavelet(false)` + `prefer_lz4`).
+        let mut fast_tracker = BtlTileTracker::default();
+        fast_tracker.set_progressive_wavelet(false);
+        assert!(fast_tracker.on_frame_captured(w, h, &[], None, t0).is_none());
+        let b_fast = fast_tracker
+            .encode_ready_batch_with_focus(&bgra, stride, t1, focus, 64, 256 * 1024, true)
+            .expect("direct single-pass 64-tile batch");
+        assert_eq!(b_fast.tile_count, 64);
+        assert_eq!(b_fast.wavelet_base_tiles, 0);
+        assert!(b_fast.qoi_tiles > 0);
+        let mut fast_dec = BtlBatchDecoder::new();
+        let dec_fast = fast_dec
+            .decode_batch(
+                b_fast.epoch,
+                b_fast.frame_w,
+                b_fast.frame_h,
+                b_fast.tile_dim,
+                &b_fast.payload,
+            )
+            .expect("decode fast batch");
+        assert_eq!(dec_fast.tiles.len(), 64);
+        for t in &dec_fast.tiles {
+            let exp = make_tile_rgba_expected(
+                &bgra,
+                stride,
+                usize::from(t.tx) * 64,
+                usize::from(t.ty) * 64,
+                64,
+                64,
+            );
+            assert_eq!(t.rgba, exp);
+        }
     }
 }

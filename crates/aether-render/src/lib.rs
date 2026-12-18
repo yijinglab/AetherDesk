@@ -13,7 +13,7 @@ use aether_proto::{InputEvent, MouseButtonKind};
 use anyhow::Context;
 use bytemuck::{Pod, Zeroable};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -1685,6 +1685,9 @@ struct GpuVideoState {
     btl_global_inval_epoch: u32,
     btl_tile_inval_epoch: Vec<u32>,
     btl_mask_cpu: Vec<u8>,
+    /// Buffers BTL batches arriving a few milliseconds ahead of a `0.5x/0.67x -> 1:1` video
+    /// resolution restore so they composite atomically onto the very first native 1:1 frame.
+    btl_pending_batches: VecDeque<aether_codec::btl::DecodedLosslessTileBatch>,
     zero_copy_uploader: gpu_zero_copy::GpuZeroCopyUploader,
     bind_group: wgpu::BindGroup,
     bind_group_nearest: wgpu::BindGroup,
@@ -2070,6 +2073,7 @@ impl GpuVideoState {
             btl_global_inval_epoch: 0,
             btl_tile_inval_epoch: Vec::new(),
             btl_mask_cpu: Vec::new(),
+            btl_pending_batches: VecDeque::new(),
             zero_copy_uploader: gpu_zero_copy::GpuZeroCopyUploader::new(),
             bind_group,
             bind_group_nearest,
@@ -2389,6 +2393,7 @@ impl GpuVideoState {
         self.btl_global_inval_epoch = 0;
         self.btl_tile_inval_epoch.clear();
         self.btl_mask_cpu.clear();
+        self.btl_pending_batches.clear();
         if shrink_vram && self.btl_allocated {
             self.tex_btl_rgb = create_plane_2d(
                 &self.device,
@@ -2595,7 +2600,35 @@ impl GpuVideoState {
         }
     }
 
-    fn apply_btl_batch(&mut self, batch: &aether_codec::btl::DecodedLosslessTileBatch) {
+    fn apply_btl_batch(&mut self, batch: aether_codec::btl::DecodedLosslessTileBatch) {
+        if u32::from(batch.tile_dim) != aether_codec::btl::BTL_TILE_DIM {
+            return;
+        }
+        if batch.epoch < self.btl_global_inval_epoch {
+            return;
+        }
+        if !self.has_first_frame
+            || u32::from(batch.frame_w) != self.video_width
+            || u32::from(batch.frame_h) != self.video_height
+        {
+            // During a `0.5x/0.67x -> 1:1` FSR1 restore, a 1:1 BTL batch on the reliable UniStream
+            // can arrive 2-10ms ahead of the decoded 1:1 video frame. Buffer it briefly instead of
+            // dropping it so the first native 1:1 frame presents with lossless tiles already ready!
+            const MAX_PENDING_BTL_BATCHES: usize = 16;
+            while self.btl_pending_batches.len() >= MAX_PENDING_BTL_BATCHES {
+                self.btl_pending_batches.pop_front();
+            }
+            self.btl_pending_batches.push_back(batch);
+            return;
+        }
+        self.apply_btl_batch_ready(&batch, true);
+    }
+
+    fn apply_btl_batch_ready(
+        &mut self,
+        batch: &aether_codec::btl::DecodedLosslessTileBatch,
+        request_redraw: bool,
+    ) {
         if !self.has_first_frame
             || u32::from(batch.frame_w) != self.video_width
             || u32::from(batch.frame_h) != self.video_height
@@ -2656,29 +2689,6 @@ impl GpuVideoState {
                     depth_or_array_layers: 1,
                 },
             );
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.tex_btl_mask,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: tx as u32,
-                        y: ty as u32,
-                        z: 0,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &[255u8],
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(1),
-                    rows_per_image: Some(1),
-                },
-                wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-            );
             if let Some(m) = self.btl_mask_cpu.get_mut(idx) {
                 *m = 255;
             }
@@ -2686,12 +2696,35 @@ impl GpuVideoState {
         }
 
         if uploaded_any {
+            // Single coalesced upload of the compact R8 tile mask (<=2 KiB at 4K) instead of
+            // issuing up to 64 individual 1x1 GPU texture-copy staging commands per batch!
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.tex_btl_mask,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &self.btl_mask_cpu,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.btl_tiles_x),
+                    rows_per_image: Some(self.btl_tiles_y),
+                },
+                wgpu::Extent3d {
+                    width: self.btl_tiles_x,
+                    height: self.btl_tiles_y,
+                    depth_or_array_layers: 1,
+                },
+            );
             if !self.btl_has_active_tiles {
                 self.btl_has_active_tiles = true;
                 self.refresh_uniforms();
             }
-            if self.active_terminal_id.is_none() {
-                self.render_current();
+            // Coalesce rapid multi-batch BTL bursts arriving within the same event-loop turn into
+            // a single atomic swapchain present instead of stalling on per-batch `render_current()`.
+            if request_redraw && self.active_terminal_id.is_none() {
+                self.window.request_redraw();
             }
         }
     }
@@ -2897,6 +2930,22 @@ impl GpuVideoState {
         );
 
         self.has_first_frame = true;
+        if !self.btl_pending_batches.is_empty() {
+            let mut deferred = VecDeque::new();
+            while let Some(pending) = self.btl_pending_batches.pop_front() {
+                if pending.epoch < self.btl_global_inval_epoch {
+                    continue;
+                }
+                if u32::from(pending.frame_w) == self.video_width
+                    && u32::from(pending.frame_h) == self.video_height
+                {
+                    self.apply_btl_batch_ready(&pending, false);
+                } else {
+                    deferred.push_back(pending);
+                }
+            }
+            self.btl_pending_batches = deferred;
+        }
         if self.active_terminal_id.is_none() {
             self.render_current();
         }
@@ -5454,7 +5503,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             ViewportEvent::ApplyLosslessTileBatch(batch) => {
                 if !self.window_minimized {
                     if let Some(gpu) = &mut self.gpu {
-                        gpu.apply_btl_batch(&batch);
+                        gpu.apply_btl_batch(batch);
                     }
                 }
             }
