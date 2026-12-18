@@ -21,9 +21,10 @@ pub(crate) const IDLE_TAIL_FLUSH_FRAMES: u8 = 0;
 /// Minimum consecutive live frames (<=150 ms apart) to qualify as a real motion burst
 /// (prevents blinking cursors, hover highlights, or short clicks from triggering settle refreshes).
 pub(crate) const MOTION_BURST_MIN_FRAMES: u32 = 2;
-/// Wait time after desktop motion stops before emitting one crisp low-QP settle P-frame
-/// (snaps static 4K text razor-sharp without 300 KB IDR bursts, then idles at 0 fps / 0 kbps).
-pub(crate) const MOTION_BURST_IDLE_REFRESH_DELAY: Duration = Duration::from_millis(135);
+/// Wait time after desktop motion or a window switch stops before emitting one crisp low-QP
+/// settle P-frame (snaps static 2K/4K text razor-sharp across the entire screen in 1 frame
+/// without 300 KB IDR bursts, then idles at 0 fps / 0 kbps).
+pub(crate) const MOTION_BURST_IDLE_REFRESH_DELAY: Duration = Duration::from_millis(65);
 
 /// Sub-15 us condition-variable signal waking the DXGI capture thread immediately upon remote
 /// keyboard, mouse click, scroll, or drag injection instead of waiting for a 4-8 ms idle sleep.

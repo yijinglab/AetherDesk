@@ -369,9 +369,10 @@ impl AmfEncoder {
 
     fn compute_vbv_bits(&self, bitrate_bps: u64, enc_fps: u32) -> u64 {
         if self.qp_cap_released {
-            // Tight 2-frame congestion VBV eliminates 4-6 Mbit overshoot bursts during queue spikes.
+            // Scene-cut-safe congestion VBV: 3 frames with >=1.5 Mbit floor so rapid window
+            // switches never starve VCN/VCE into horizontal QP 48-51 macroblock mosaic bands.
             let per_frame = bitrate_bps / u64::from(enc_fps.max(15));
-            return (per_frame * 2).clamp(512_000, 16_000_000);
+            return (per_frame * 3).clamp(1_500_000, 16_000_000);
         }
         let min_vbv = u64::from(single_frame_vbv_bits(
             bitrate_bps.min(u64::from(u32::MAX)) as u32,
@@ -412,7 +413,7 @@ impl AmfEncoder {
     unsafe fn configure_properties(&mut self, bitrate_kbps: u32, fps: u32) {
         let (capped_kbps, max_peak_bps) = self.clamp_codec_kbps(bitrate_kbps);
         let bitrate_bps = u64::from(capped_kbps) * 1_000;
-        let peak_bps = ((bitrate_bps * 13) / 10)
+        let peak_bps = ((bitrate_bps * 15) / 10)
             .min(max_peak_bps)
             .max(bitrate_bps);
         let enc_fps = self.effective_rc_fps(fps);
@@ -426,8 +427,8 @@ impl AmfEncoder {
         };
         let static_vbv_ref_bps = bitrate_bps.max(static_vbv_floor).min(max_peak_bps);
         let vbv_bits = self.compute_vbv_bits(static_vbv_ref_bps, enc_fps);
-        let init_max_qp_i: i64 = 25;
-        let init_max_qp_p: i64 = 27;
+        let init_max_qp_i: i64 = 24;
+        let init_max_qp_p: i64 = 26;
         self.applied_bitrate_bps = bitrate_bps;
         self.applied_rc_fps = enc_fps;
         self.last_rate_update = Instant::now();
@@ -492,18 +493,26 @@ impl AmfEncoder {
                 // `in_flight > 0`), eliminating busy `QueryTimeout=0` + `thread::sleep(1ms)` lock
                 // contention against AMF's GPU harvest thread.
                 set_prop(self.encoder, "HevcQueryTimeout", AMFVariantStruct::from_i64(1));
-                // Prefer LATENCY_CONSTRAINED_VBR (1), fallback PEAK_CONSTRAINED_VBR (2).
+                // Prefer PEAK_CONSTRAINED_VBR (2) over LATENCY_CONSTRAINED_VBR (1) for HEVC:
+                // LCVBR enforces strict single-frame bit budgets and overrides `HevcMaxQP_P` on
+                // full-screen Alt+Tab scene cuts, producing QP 48-51 horizontal mosaic bands;
+                // PeakConstrainedVBR honors MaxQP cleanly using the VBV scene-cut headroom.
                 if !try_set_prop(
                     self.encoder,
                     "HevcRateControlMethod",
-                    AMFVariantStruct::from_i64(1),
+                    AMFVariantStruct::from_i64(2),
                 ) {
                     let _ = try_set_prop(
                         self.encoder,
                         "HevcRateControlMethod",
-                        AMFVariantStruct::from_i64(2),
+                        AMFVariantStruct::from_i64(1),
                     );
                 }
+                let _ = try_set_prop(
+                    self.encoder,
+                    "HevcEnforceHRD",
+                    AMFVariantStruct::from_bool(false),
+                );
                 let _ = try_set_prop(
                     self.encoder,
                     "HevcRateControlPreAnalysisEnable",
@@ -768,18 +777,20 @@ impl AmfEncoder {
     }
 
     fn apply_qp_caps(&mut self) {
-        let ((max_qp_i, max_qp_p), min_qp_p) = if self.sharpness_boost && !self.qp_cap_released {
+        let ((max_qp_i, max_qp_p), min_qp_p) = if self.sharpness_boost {
+            // Stop-motion crisp settle P-frame always wins over lingering congestion flags so
+            // newly switched windows snap into focus in 1 frame.
             ((19i64, 20i64), 18i64)
         } else if self.qp_cap_released {
-            // Relax QP up to 35/36 under confirmed network congestion so 4K frames obey the
-            // backed-off pipe without severe macroblock blur.
-            ((35i64, 36i64), 20i64)
+            // HP Anyware / Amazon DCV readability floor: cap at 29/31 under congestion so rapid
+            // window switches remain readable without collapsing into macroblock mosaic.
+            ((29i64, 31i64), 20i64)
         } else if self.idr_boost <= 1 {
             // Tier-5 Public Relay (`idr_boost == 1`): keep 4K IDR bursts compact while preserving
-            // crisp 1px text on P-frames at MaxQP 29.
-            ((29i64, 29i64), if self.micro_dirty { 24 } else { 20 })
+            // crisp 1px text on P-frames at MaxQP 27/28.
+            ((27i64, 28i64), if self.micro_dirty { 24 } else { 20 })
         } else {
-            ((25i64, 27i64), if self.micro_dirty { 24 } else { 20 })
+            ((24i64, 26i64), if self.micro_dirty { 24 } else { 20 })
         };
         let _lock = AmfD3d11Lock::acquire(self.multithread.as_ref());
         unsafe {
@@ -868,9 +879,11 @@ impl AmfEncoder {
         self.applied_rc_fps = enc_fps;
         self.last_rate_update = Instant::now();
         let peak_bps = if self.qp_cap_released {
-            bitrate_bps
+            ((bitrate_bps * 12) / 10)
+                .min(max_peak_bps)
+                .max(bitrate_bps)
         } else {
-            ((bitrate_bps * 13) / 10)
+            ((bitrate_bps * 15) / 10)
                 .min(max_peak_bps)
                 .max(bitrate_bps)
         };

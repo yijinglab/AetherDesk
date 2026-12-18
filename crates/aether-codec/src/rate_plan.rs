@@ -128,22 +128,22 @@ pub const MIN_QP: QpLimits = QpLimits {
     inter_p: 21,
     intra: 18,
 };
-/// Normal sharpness floor: QP stays <= 26/28 while the link keeps up (paired with `-2` chroma QP
-/// offset so Cb/Cr stays <= 24/26 for razor-sharp 4K ClearType & colored terminal text).
+/// Normal sharpness floor: QP stays <= 24/26 while the link keeps up (paired with `-2` chroma QP
+/// offset so Cb/Cr stays <= 22/24 for razor-sharp 4K ClearType & colored terminal text).
 pub const MAX_QP: QpLimits = QpLimits {
-    inter_p: 28,
-    intra: 26,
+    inter_p: 26,
+    intra: 24,
 };
-/// Hard weak-network QP ceiling: under confirmed congestion, allow QP up to 34/36 so 2K/4K
-/// window drags and scrolls obey the backed-off bitrate without severe macroblock blur.
+/// Hard weak-network QP ceiling (HP Anyware / Amazon DCV readability floor): even under confirmed
+/// congestion, cap QP at 29/31 so rapid window switches remain legible without macroblock mosaic.
 pub const MAX_QP_RELAXED: QpLimits = QpLimits {
-    inter_p: 36,
-    intra: 34,
+    inter_p: 31,
+    intra: 29,
 };
-/// Stop-motion text sharpening QP ceiling applied to settle P-frames after scrolling stops.
+/// Stop-motion text sharpening QP ceiling applied to settle P-frames after window switches/scrolls.
 pub const MAX_QP_SHARP: QpLimits = QpLimits {
-    inter_p: 20,
-    intra: 19,
+    inter_p: 19,
+    intra: 18,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,9 +183,12 @@ impl RatePlan {
     ) -> Self {
         let rc_fps = u64::from(fps.clamp(15, 60));
         let vbv_bits = if qp_cap_released {
-            // Under congestion/queue spikes, bind VBV tightly to 1.5 average frames (bypassing the
-            // 4.14 Mbit 4K pixel floor) so a sudden scroll burst cannot overshoot the network pipe.
-            ((u64::from(bitrate_bps) / rc_fps) * 3 / 2).clamp(192 * 1024, 16 * 1024 * 1024) as u32
+            // Scene-cut-safe congestion VBV (HP Anyware / Amazon DCV): keep >= 3 frames and a
+            // resolution-scaled scene-cut floor (768 kbit..2.5 Mbit) so Alt+Tab window switches
+            // never starve VBV into QP 48-51 macroblock mosaic while still bounding queue bursts.
+            let scene_cut_floor =
+                (u64::from(width) * u64::from(height) / 4).clamp(768 * 1024, 2_500_000);
+            ((u64::from(bitrate_bps) / rc_fps) * 3).clamp(scene_cut_floor, 6 * 1024 * 1024) as u32
         } else {
             single_frame_vbv_bits(bitrate_bps, fps, width, height)
         };
@@ -204,11 +207,11 @@ impl RatePlan {
                 profile,
                 vbr: true,
                 average_bps: bitrate_bps,
-                // Zero burst overshoot (`1.0x`) while congested; 25% VBR headroom on clean links.
+                // Controlled 1.2x scene-cut burst headroom when congested; 1.5x VBR headroom on clean links.
                 max_bps: if qp_cap_released {
-                    bitrate_bps
+                    (u64::from(bitrate_bps) * 12 / 10).min(u64::from(u32::MAX)) as u32
                 } else {
-                    (u64::from(bitrate_bps) * 5 / 4).min(u64::from(u32::MAX)) as u32
+                    (u64::from(bitrate_bps) * 15 / 10).min(u64::from(u32::MAX)) as u32
                 },
                 vbv_bits,
                 aq_strength: Some(AQ_STRENGTH),
@@ -325,15 +328,15 @@ mod tests {
         let plan = RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, false);
         assert!(plan.vbr);
         assert_eq!(plan.average_bps, 10_000_000);
-        assert_eq!(plan.max_bps, 12_500_000);
+        assert_eq!(plan.max_bps, 15_000_000);
         assert_eq!(plan.aq_strength, Some(AQ_STRENGTH));
         assert_eq!(AQ_STRENGTH, 7);
         assert_eq!(plan.min_qp, Some(MIN_QP));
         assert_eq!(plan.max_qp, Some(MAX_QP));
-        assert_eq!(MAX_QP.inter_p, 28);
-        assert_eq!(MAX_QP.intra, 26);
-        assert_eq!(MAX_QP_SHARP.inter_p, 20);
-        assert_eq!(MAX_QP_SHARP.intra, 19);
+        assert_eq!(MAX_QP.inter_p, 26);
+        assert_eq!(MAX_QP.intra, 24);
+        assert_eq!(MAX_QP_SHARP.inter_p, 19);
+        assert_eq!(MAX_QP_SHARP.intra, 18);
         assert!(plan.vbv_bits >= 4_000_000, "4K VBV floor, got {}", plan.vbv_bits);
     }
 
@@ -342,12 +345,12 @@ mod tests {
         let held = RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, false);
         let released = RatePlan::new(NvencProfile::Quality, 10_000_000, 60, W, H, true);
         assert_eq!(released.max_qp, Some(MAX_QP_RELAXED));
-        assert_eq!(released.max_qp.unwrap().inter_p, 36);
-        assert_eq!(released.max_qp.unwrap().intra, 34);
-        assert_eq!(released.max_bps, released.average_bps);
+        assert_eq!(released.max_qp.unwrap().inter_p, 31);
+        assert_eq!(released.max_qp.unwrap().intra, 29);
+        assert_eq!(released.max_bps, 12_000_000);
         assert!(
-            released.vbv_bits < 1_000_000 && released.vbv_bits < held.vbv_bits,
-            "congested 4K VBV must clamp to ~2 average frames, got {}",
+            released.vbv_bits >= 768 * 1024 && released.vbv_bits < held.vbv_bits,
+            "congested 4K VBV must stay scene-cut safe (>=768 kbit) yet tighter than clean VBV, got {}",
             released.vbv_bits
         );
         assert_eq!(released.min_qp, held.min_qp);

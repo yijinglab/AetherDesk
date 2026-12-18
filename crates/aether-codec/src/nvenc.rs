@@ -831,6 +831,8 @@ impl NvencEncoder {
         );
         if self.sharpness_boost && self.profile == NvencProfile::Quality {
             plan.max_qp = Some(crate::rate_plan::MAX_QP_SHARP);
+            plan.vbv_bits =
+                crate::rate_plan::single_frame_vbv_bits(bitrate_bps, rc_fps, self.width, self.height);
         }
 
         let rc = &self.encode_config.rc_params;

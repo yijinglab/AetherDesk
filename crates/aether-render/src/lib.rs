@@ -1931,6 +1931,12 @@ impl GpuVideoState {
                 },
                 texture_layout_entry(5),
                 texture_layout_entry(6),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
 
@@ -2388,6 +2394,10 @@ impl GpuVideoState {
                     wgpu::BindGroupEntry {
                         binding: 6,
                         resource: wgpu::BindingResource::TextureView(&view_btl_mask),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::Sampler(samplers.0),
                     },
                 ],
             })
@@ -3234,7 +3244,7 @@ fn fit_present_rect(surf_w: u32, surf_h: u32, vid_w: u32, vid_h: u32) -> Present
         w,
         h,
         integer_scale,
-        sharpen: if downscaled { 0.34 } else { 0.0 },
+        sharpen: if downscaled { 0.14 } else { 0.0 },
     }
 }
 
@@ -3318,22 +3328,22 @@ fn compute_present_rect_with_scale(
                 w: sw,
                 h: ch,
                 integer_scale: exact_1x,
-                sharpen: if downscaled { 0.34 } else { 0.0 },
+                sharpen: if downscaled { 0.14 } else { 0.0 },
             }
         }
     }
 }
 
-/// Strength of the contrast-adaptive sharpen applied when the picture is shown 1:1 or magnified.
-/// Calibrated gently (`0.28`) at exact 1:1 so HEVC/AV1 text stays crisp without haloing or
-/// visible contrast jumps at 64x64 BTL lossless tile borders.
-const CAS_STRENGTH: f32 = 0.28;
+/// Strength of contrast-adaptive sharpen applied at exact 1:1 (`0.0` disables artificial
+/// sharpening on native 1:1 ClearType/DirectWrite fonts so DCT ringing is never amplified
+/// and toggling BTL lossless RGB tiles produces zero aliasing or contrast pop).
+const CAS_STRENGTH: f32 = 0.0;
 
 /// Returns `(cas_strength, fsr1_easu_upscale)` for the shader.
 ///
-/// - Downscaling (`texels_per_px > 1.05`): handled by the area filter + `PresentRect::sharpen`.
-/// - Exact `1:1` (`0.99..=1.05`): keeps nearest/pixel-exact sampling + light `CAS_STRENGTH`.
-/// - Magnified (`< 0.99`, including `0.5x` / `0.67x` dynamic motion frames on 2K/4K screens):
+/// - Downscaling (`texels_per_px > 1.05`): handled by the area filter + gentle `PresentRect::sharpen`.
+/// - Exact `1:1` (`0.99..=1.05`): pixel-exact luma + bilinear 4:2:0 chroma with `CAS_STRENGTH = 0.0`.
+/// - Magnified (`< 0.99`, e.g. explicit `Zoom150` or lower-resolution stream upscaling):
 ///   engages single-pass **AMD FSR 1.0 EASU** edge-directed upscaling + scale-adaptive RCAS.
 fn resample_params(_rect: &PresentRect, texels_per_px: f32) -> (f32, f32) {
     if texels_per_px > 1.05 {
@@ -3342,7 +3352,7 @@ fn resample_params(_rect: &PresentRect, texels_per_px: f32) -> (f32, f32) {
     let magnified = texels_per_px < 0.99;
     if magnified {
         let boost = (1.0 - texels_per_px).clamp(0.0, 0.55) * 0.45;
-        return ((CAS_STRENGTH + boost).min(0.66), 1.0);
+        return ((0.20 + boost).min(0.60), 1.0);
     }
     (CAS_STRENGTH, 0.0)
 }
@@ -3475,7 +3485,7 @@ fn compute_present_rect_for_viewport(
                 w: sw,
                 h: sh,
                 integer_scale: exact_integer_upscale,
-                sharpen: if downscaled { 0.32 } else { 0.0 },
+                sharpen: if downscaled { 0.14 } else { 0.0 },
             };
         }
         return fit_present_rect(surf_w, surf_h, vid_w, vid_h);

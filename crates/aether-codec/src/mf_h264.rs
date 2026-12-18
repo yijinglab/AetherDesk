@@ -70,8 +70,8 @@ const OUTPUT_TIMEOUT: Duration = Duration::from_millis(25);
 fn compute_vbv_bytes(width: u32, height: u32, bitrate_bps: u32, fps: u32) -> u32 {
     let rc_fps = u64::from(fps.clamp(15, 60));
     let pixel_floor =
-        (u64::from(width) * u64::from(height) / 5).clamp(256 * 1024, 2 * 1024 * 1024);
-    ((u64::from(bitrate_bps) / 8 / rc_fps) * 2).clamp(pixel_floor, 8 * 1024 * 1024) as u32
+        (u64::from(width) * u64::from(height) / 4).clamp(512 * 1024, 2 * 1024 * 1024);
+    ((u64::from(bitrate_bps) / 8 / rc_fps) * 3).clamp(pixel_floor, 8 * 1024 * 1024) as u32
 }
 
 fn is_intel_d3d11_device(device: &ID3D11Device) -> bool {
@@ -713,7 +713,7 @@ impl MfH264Encoder {
         if codec == VideoCodec::H264 {
             let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
         }
-        let max_qp = if qp_cap_released { 36u32 } else { 28u32 };
+        let max_qp = if qp_cap_released { 31u32 } else { 26u32 };
         let _ = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(max_qp));
         // Balanced quality/speed (40/100) avoids Intel QSV TU7 / extreme fast-mode macroblocking
         // on 2K/4K scrolling text while keeping hardware encode time well within the 60fps budget.
@@ -823,25 +823,25 @@ impl MfH264Encoder {
     /// because runtime VBV changes flush the NVIDIA MFT pipeline.
     pub fn set_idr_boost(&mut self, _factor: u32) {}
 
-    /// Releases (`true`) or restores (`false`) the MaxQP ceiling (`28` <-> `36`).
+    /// Releases (`true`) or restores (`false`) the MaxQP ceiling (`26` <-> `31`).
     pub fn set_qp_cap_released(&mut self, released: bool) {
         if let Some(api) = &self.codec_api {
-            let max_qp = if released { 36u32 } else { 28u32 };
+            let max_qp = if released { 31u32 } else { 26u32 };
             unsafe {
                 let _ = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(max_qp));
             }
         }
     }
 
-    /// Temporarily tightens MaxQP to 21 for stop-motion settle P-frames.
+    /// Temporarily tightens MaxQP to 20 for stop-motion settle P-frames.
     pub fn set_sharpness_boost(&mut self, active: bool, qp_cap_released: bool) {
         if let Some(api) = &self.codec_api {
             let max_qp = if active {
-                21u32
+                20u32
             } else if qp_cap_released {
-                36u32
+                31u32
             } else {
-                28u32
+                26u32
             };
             unsafe {
                 let _ = api.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(max_qp));

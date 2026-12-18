@@ -1028,13 +1028,13 @@ pub async fn serve_authenticated_peer(
                             .as_ref()
                             .is_some_and(|s| matches!(s.mode_label, "LAN" | "VPN-Direct"))
                             || loss_rate_permille < 50);
-                    // Under sustained 10%-35% cross-ISP packet loss, emit periodic gradual
-                    // Intra-Refresh waves (~1.2s cadence) so reference drift heals smoothly
-                    // without 10x IDR bitrate bursts.
-                    if loss_rate_permille >= 100
+                    // Under sustained 15%-35% cross-ISP packet loss, emit periodic gradual
+                    // Intra-Refresh waves (~2.5s cadence) so reference drift heals smoothly
+                    // without 10x IDR bitrate bursts or starving rapid window switches.
+                    if loss_rate_permille >= 150
                         && loss_rate_permille <= 350
                         && (granted_caps & CAP_INTRA_REFRESH) != 0
-                        && last_auto_ir_at.elapsed() >= Duration::from_millis(1200)
+                        && last_auto_ir_at.elapsed() >= Duration::from_millis(2500)
                     {
                         last_auto_ir_at = Instant::now();
                         cfg_ctrl.lock().pending_intra_refresh.get_or_insert(10);
@@ -4222,7 +4222,7 @@ pub async fn serve_authenticated_peer(
                     pending_capture_ts.clear();
                     encoder.on_frame_dropped();
                     sender_backlog.store(true, Ordering::Relaxed);
-                    qp_cap_released_until = Some(Instant::now() + Duration::from_millis(1200));
+                    qp_cap_released_until = Some(Instant::now() + Duration::from_millis(450));
                     if last_pacer_drop_idr_at
                         .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
                     {
@@ -4471,7 +4471,7 @@ pub async fn serve_authenticated_peer(
                     if was_congested_before_stall {
                         sender_backlog.store(true, Ordering::Relaxed);
                         qp_cap_released_until =
-                            Some(Instant::now() + Duration::from_millis(1000));
+                            Some(Instant::now() + Duration::from_millis(450));
                     }
                     backlog_since = None;
                     backlog_clear_since = None;
@@ -4487,7 +4487,7 @@ pub async fn serve_authenticated_peer(
                         if since.elapsed() >= sustained_backlog_thresh {
                             sender_backlog.store(true, Ordering::Relaxed);
                             qp_cap_released_until =
-                                Some(Instant::now() + Duration::from_millis(900));
+                                Some(Instant::now() + Duration::from_millis(350));
                         }
                     }
                     maybe_send_telemetry(
@@ -4605,7 +4605,7 @@ pub async fn serve_authenticated_peer(
                         !udp_fp_ready_now || draining || state_snap.ack_queue_us > 22_000 || pacer_saturated;
                     if path_queue_elevated && since.elapsed() >= sustained_backlog_thresh {
                         sender_backlog.store(true, Ordering::Relaxed);
-                        qp_cap_released_until = Some(Instant::now() + Duration::from_millis(900));
+                        qp_cap_released_until = Some(Instant::now() + Duration::from_millis(350));
                         if !backlog_active {
                             backlog_active = true;
                             backlog_events = backlog_events.saturating_add(1);
@@ -4631,6 +4631,11 @@ pub async fn serve_authenticated_peer(
                     }
                 } else {
                     backlog_clear_since = None;
+                }
+                // Release lingering congestion QP relaxation immediately once the wire queue
+                // actually drains so rapid window switches don't stay degraded for hundreds of ms.
+                if !backlog_active && !draining && in_flight == 0 && effective_queue_us < 12_000 {
+                    qp_cap_released_until = None;
                 }
 
                 // Pipeline up to 2 encoded frames to the dedicated FEC/pacer thread so GPU encode
@@ -4789,7 +4794,12 @@ pub async fn serve_authenticated_peer(
                         } else {
                             motion_burst_frames = 1;
                         }
-                        if motion_burst_frames >= MOTION_BURST_MIN_FRAMES {
+                        // Trigger the 65 ms full-screen crisp settle P-frame on BOTH sustained
+                        // motion (>= 2 frames) AND any single wide scene cut / Alt+Tab switch
+                        // (>= 25% changed desktop area)!
+                        if motion_burst_frames >= MOTION_BURST_MIN_FRAMES
+                            || desktop.dirty_area_permille >= 250
+                        {
                             had_motion_burst = true;
                         }
                         last_motion_at = now;
@@ -4882,9 +4892,9 @@ pub async fn serve_authenticated_peer(
                     && !draining
                     && last_motion_at.elapsed() >= MOTION_BURST_IDLE_REFRESH_DELAY
                 {
-                    // One-shot post-motion crisp settle P-frame after the desktop has been still
-                    // for 350 ms: refines changed CTUs/MBs to MaxQP 24-25 in ~1/10th the bytes of a
-                    // 4K IDR (eliminating 250ms IDR spikes & 60ms Relay pacing stalls), then idles at 0 fps.
+                    // One-shot post-motion / post-window-switch crisp settle P-frame after 65 ms
+                    // idle: refines the entire new scene to MaxQP 19/20 in ~1/10th the bytes of a
+                    // 4K IDR, snapping text razor-sharp across the whole screen before BTL finishes.
                     had_motion_burst = false;
                     motion_burst_frames = 0;
                     encoder.set_micro_dirty(false);
@@ -5024,13 +5034,13 @@ pub async fn serve_authenticated_peer(
                                                 r.max(512 * 1024),
                                             )
                                         } else {
-                                            let r = ((kbps * 1000) / 8) * 35 / 100;
+                                            let r = ((kbps * 1000) / 8) * 45 / 100;
                                             (
-                                                32usize,
-                                                24 * 1024usize,
+                                                48usize,
+                                                36 * 1024usize,
                                                 false,
-                                                Duration::from_millis(16),
-                                                r.max(64 * 1024),
+                                                Duration::from_millis(10),
+                                                r.max(96 * 1024),
                                             )
                                         };
                                     if let Some(batch) = btl_tracker.encode_ready_batch_with_focus(
@@ -5155,9 +5165,10 @@ pub async fn serve_authenticated_peer(
                     if force_kf {
                         encoder.request_keyframe();
                     } else if let Some(wave_frames) = pending_ir {
-                        if !encoder.request_intra_refresh(wave_frames) {
-                            encoder.request_keyframe();
-                        }
+                        // Speculative Intra-Refresh hint on an already-healthy stream must NEVER
+                        // fall back to a destructive full-screen IDR keyframe on Intel VPL / MF
+                        // MFT / macOS (real decoder gaps already set `force_kf = true` via PLI).
+                        let _ = encoder.request_intra_refresh(wave_frames);
                     }
                     let eff_av1 = av1 && !force_openh264 && !yuv444;
                     let eff_hevc = hevc && !force_openh264;

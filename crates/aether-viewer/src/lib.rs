@@ -5719,9 +5719,14 @@ async fn run_viewer_streams(
                             conn_hud.close(2u32.into(), b"ctrl_write_stalled");
                             break;
                         }
+                        // Only request speculative gradual Intra-Refresh on sustained high loss
+                        // (>=12% after RS-FEC/NACK) at a conservative 2.5s cadence. Firing every
+                        // 250ms at 1.5% loss flooded healthy streams with Intra blocks (and
+                        // degraded to 4 full IDRs/sec on encoders without native Intra-Refresh).
                         if !req_kf
+                            && loss_pm >= 120
                             && (granted_caps & CAP_INTRA_REFRESH) != 0
-                            && last_intra_refresh_at.elapsed() >= Duration::from_millis(250)
+                            && last_intra_refresh_at.elapsed() >= Duration::from_millis(2500)
                         {
                             if let WeakNetRecoveryAction::IntraRefresh { wave_frames } =
                                 decide_weak_net_recovery(loss_pm, false, true, 20)

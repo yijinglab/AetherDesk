@@ -965,12 +965,12 @@ impl VplEncoder {
             par.ExtParam = std::ptr::null_mut();
             par.NumExtParam = 0;
             let init_fps = par.u.mfx.FrameInfo.FrameRateExtN.max(15);
-            let peak_kbps = ((clamped_kbps.saturating_mul(13)) / 10)
+            let peak_kbps = ((clamped_kbps.saturating_mul(15)) / 10)
                 .max(clamped_kbps)
                 .min(200_000);
-            let frame_kb = (clamped_kbps / init_fps / 8).max(16);
+            let frame_kb = (clamped_kbps / init_fps / 8).max(24);
             let vbv_kb =
-                (frame_kb.saturating_mul(self.idr_boost.clamp(2, 8) + 4)).clamp(256, 16_000);
+                (frame_kb.saturating_mul(self.idr_boost.clamp(2, 8) + 4)).clamp(512, 16_000);
             fill_rate_control_kbps_fixed_mult(
                 &mut par.u.mfx,
                 clamped_kbps,
@@ -1094,18 +1094,17 @@ impl VplEncoder {
         co2.BRefType = MFX_CODINGOPTION_OFF;
         co2.AdaptiveI = MFX_CODINGOPTION_OFF;
         co2.AdaptiveB = MFX_CODINGOPTION_OFF;
-        // Discrete Intel Arc A/B dGPUs and <=1080p streams use crisp 26/28 MaxQP; single-pipe
-        // Intel UHD/Iris Xe iGPUs at >1920x1200 use 28/30 (avoiding blurry 32/34 text while
-        // staying pure single-pass PAK without re-encode stalls). `MinQPI=19 / MinQPP=21` stops
-        // static VBR from spending near-lossless QP 16 bits on background dither.
-        let (max_qp_i, max_qp_p) = if sharpness_boost && !qp_cap_released {
+        // Discrete Intel Arc A/B dGPUs and <=1080p streams use crisp 24/26 MaxQP; single-pipe
+        // Intel UHD/Iris Xe iGPUs at >1920x1200 use 26/28; congestion ceiling stays <= 29/31 so
+        // rapid window switches never collapse into macroblock mosaic.
+        let (max_qp_i, max_qp_p) = if sharpness_boost {
             (19u8, 20u8)
         } else if qp_cap_released {
-            (35u8, 36u8)
+            (29u8, 31u8)
         } else if is_high_res && !is_arc_dgpu {
-            (28u8, 30u8)
-        } else {
             (26u8, 28u8)
+        } else {
+            (24u8, 26u8)
         };
         co2.MinQPI = 19;
         co2.MaxQPI = max_qp_i;
@@ -1186,13 +1185,13 @@ impl VplEncoder {
             par.NumExtParam = ext_ptrs.len() as u16;
         }
 
-        let peak_kbps = ((target_kbps.saturating_mul(13)) / 10)
+        let peak_kbps = ((target_kbps.saturating_mul(15)) / 10)
             .max(target_kbps)
             .min(200_000);
         // Size VBV in kilobytes (1 KB = 8 kbit) with enough headroom for clean IDR keyframes
-        // while keeping single-frame low-delay pacing tight.
-        let frame_kb = (target_kbps / fps.max(1) / 8).max(16);
-        let vbv_kb = (frame_kb.saturating_mul(idr_boost.clamp(2, 8) + 4)).clamp(128, 16_000);
+        // and Alt+Tab scene cuts while keeping single-frame low-delay pacing tight.
+        let frame_kb = (target_kbps / fps.max(1) / 8).max(24);
+        let vbv_kb = (frame_kb.saturating_mul(idr_boost.clamp(2, 8) + 4)).clamp(512, 16_000);
 
         unsafe {
             let info = &mut par.u.mfx;

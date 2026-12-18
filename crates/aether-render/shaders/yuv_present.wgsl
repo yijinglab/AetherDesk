@@ -39,6 +39,9 @@ struct PresentUniforms {
 @group(0) @binding(4) var<uniform> params: PresentUniforms;
 @group(0) @binding(5) var tex_btl_rgb: texture_2d<f32>;
 @group(0) @binding(6) var tex_btl_mask: texture_2d<f32>;
+// Dedicated bilinear sampler always used for half-resolution 4:2:0 Cb/Cr chroma planes even
+// when 1:1 luma binds `sampler_nearest`, eliminating 2x2 chroma stair-step jaggies on text.
+@group(0) @binding(7) var chroma_sampler: sampler;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vert_idx: u32) -> VertexOutput {
@@ -199,8 +202,8 @@ fn nominal_luma(v: f32) -> f32 {
 }
 
 fn sample_uv_raw(p: vec2<f32>, is_nv12: bool) -> vec2<f32> {
-    let uv_s = textureSampleLevel(tex_u, linear_sampler, p, 0.0);
-    let v_p = textureSampleLevel(tex_v, linear_sampler, p, 0.0).r;
+    let uv_s = textureSampleLevel(tex_u, chroma_sampler, p, 0.0);
+    let v_p = textureSampleLevel(tex_v, chroma_sampler, p, 0.0).r;
     return vec2<f32>(uv_s.r, select(v_p, uv_s.g, is_nv12));
 }
 
@@ -218,15 +221,24 @@ fn sample_uv_area(uv: vec2<f32>, foot_uv: vec2<f32>, ratio: f32, is_nv12: bool) 
     return sample_uv_raw(uv, is_nv12);
 }
 
-fn sample_btl_rgb_area(uv: vec2<f32>, foot_uv: vec2<f32>, ratio: f32) -> vec3<f32> {
+fn sample_btl_rgb_area(
+    uv: vec2<f32>,
+    foot_uv: vec2<f32>,
+    ratio: f32,
+    tile_coord: vec2<i32>,
+    tex_size: vec2<f32>,
+) -> vec3<f32> {
     if (ratio > 1.05) {
         let sub = select(clamp((ratio - 1.0) / ratio, 0.0, 0.5), 0.5, ratio >= 2.0);
         let dx = 0.25 * sub * foot_uv.x;
         let dy = 0.25 * sub * foot_uv.y;
-        let a = textureSampleLevel(tex_btl_rgb, linear_sampler, uv + vec2<f32>(-dx, -dy), 0.0).rgb;
-        let b = textureSampleLevel(tex_btl_rgb, linear_sampler, uv + vec2<f32>(dx, -dy), 0.0).rgb;
-        let c = textureSampleLevel(tex_btl_rgb, linear_sampler, uv + vec2<f32>(-dx, dy), 0.0).rgb;
-        let d = textureSampleLevel(tex_btl_rgb, linear_sampler, uv + vec2<f32>(dx, dy), 0.0).rgb;
+        let tc = vec2<f32>(tile_coord);
+        let tile_min = (tc * 64.0 + vec2<f32>(0.5)) / tex_size;
+        let tile_max = (min((tc + vec2<f32>(1.0)) * 64.0, tex_size) - vec2<f32>(0.5)) / tex_size;
+        let a = textureSampleLevel(tex_btl_rgb, chroma_sampler, clamp(uv + vec2<f32>(-dx, -dy), tile_min, tile_max), 0.0).rgb;
+        let b = textureSampleLevel(tex_btl_rgb, chroma_sampler, clamp(uv + vec2<f32>(dx, -dy), tile_min, tile_max), 0.0).rgb;
+        let c = textureSampleLevel(tex_btl_rgb, chroma_sampler, clamp(uv + vec2<f32>(-dx, dy), tile_min, tile_max), 0.0).rgb;
+        let d = textureSampleLevel(tex_btl_rgb, chroma_sampler, clamp(uv + vec2<f32>(dx, dy), tile_min, tile_max), 0.0).rgb;
         return (a + b + c + d) * 0.25;
     }
     return textureSampleLevel(tex_btl_rgb, linear_sampler, uv, 0.0).rgb;
@@ -252,7 +264,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             max(mask_dims - vec2<f32>(1.0), vec2<f32>(0.0)),
         ));
         if (textureLoad(tex_btl_mask, tile_coord, 0).r > 0.5) {
-            return vec4<f32>(sample_btl_rgb_area(in.uv, foot_uv, ratio), 1.0);
+            return vec4<f32>(sample_btl_rgb_area(in.uv, foot_uv, ratio, tile_coord, tex_size), 1.0);
         }
     }
 
