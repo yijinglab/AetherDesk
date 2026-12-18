@@ -2797,7 +2797,7 @@ impl DxgiCapturer {
             self.canvas_valid = false;
         }
 
-        let dirty_rects: Vec<[u32; 4]> = if use_partial_dirty_copy {
+        let mut dirty_rects: Vec<[u32; 4]> = if use_partial_dirty_copy {
             let max_w = src_desc.Width;
             let max_h = src_desc.Height;
             self.dirty_rects_buf
@@ -2833,6 +2833,9 @@ impl DxgiCapturer {
                         if !self.canvas_valid {
                             self.context.CopyResource(&canvas_res, &src_res);
                             self.canvas_valid = true;
+                            // Full canvas was just refreshed from scratch; force full-frame BTL
+                            // invalidation so no pre-reset tile survives as a ghost overlay.
+                            dirty_rects.clear();
                         } else {
                             let max_w = src_desc.Width;
                             let max_h = src_desc.Height;

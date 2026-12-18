@@ -4556,6 +4556,15 @@ async fn run_viewer_streams(
                 aether_codec::btl::unwrap_video_btl_invalidation(payload);
             if let Some(inval) = btl_inval {
                 latest_one.record_btl_invalidation(inval);
+            } else if is_keyframe {
+                // Defensive IDR sync barrier: even when paired with an older Host that omits an
+                // explicit IDR invalidation envelope, clearing the BTL mask on every keyframe
+                // guarantees packet-loss recovery can never leave frozen tiles over the new scene.
+                latest_one.record_btl_invalidation(aether_codec::btl::BtlFrameInvalidation {
+                    epoch: 0,
+                    invalidate_all: true,
+                    rects: Vec::new(),
+                });
             }
             let pkt_codec = packet_video_codec(inner_payload);
             let recycle = latest_one.take_recycle();
@@ -4713,8 +4722,15 @@ async fn run_viewer_streams(
             }
             if let Some((seq, payload)) = maybe_item {
                 decode_in_thread.fetch_add(1, Ordering::Relaxed);
-                let is_kf = is_keyframe_packet(&payload);
-                let pkt_codec = packet_video_codec(&payload);
+                // Extract any synchronized BTL tile invalidation BEFORE recovery/gap skipping so
+                // skipped P-frames on lossy WAN links never drop their invalidation rects.
+                let (early_btl_inval, inner_payload) =
+                    aether_codec::btl::unwrap_video_btl_invalidation(&payload);
+                if let Some(inval) = early_btl_inval {
+                    latest_decode.record_btl_invalidation(inval);
+                }
+                let is_kf = is_keyframe_packet(inner_payload);
+                let pkt_codec = packet_video_codec(inner_payload);
                 let mut skip_drain = false;
                 if is_kf {
                     if last_decoded_seq != 0 && seq <= last_decoded_seq {
@@ -4722,7 +4738,7 @@ async fn run_viewer_streams(
                     } else if decode_one(
                         &mut decoder,
                         seq,
-                        &payload[..],
+                        inner_payload,
                         true,
                         &mut last_pli_at,
                         &mut awaiting_recovery_keyframe,
@@ -4770,7 +4786,7 @@ async fn run_viewer_streams(
                 } else if decode_one(
                     &mut decoder,
                     seq,
-                    &payload[..],
+                    inner_payload,
                     false,
                     &mut last_pli_at,
                     &mut awaiting_recovery_keyframe,

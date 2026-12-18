@@ -108,8 +108,27 @@ impl LatestFrameSlot {
         }
     }
 
-    pub(crate) fn store(&self, frame: CapturedDesktopFrame) {
-        *self.latest.lock() = Some(frame);
+    pub(crate) fn store(&self, mut frame: CapturedDesktopFrame) {
+        let mut guard = self.latest.lock();
+        // Union dirty regions across coalesced unencoded frames so a trailing small partial
+        // update (e.g. cursor/toolbar blink) NEVER discards an earlier window-open or full-screen
+        // damage region (which previously caused frozen 64x64 BTL ghost tiles!).
+        if let Some(prev) = guard.take() {
+            frame.dirty_area_permille = frame.dirty_area_permille.max(prev.dirty_area_permille);
+            if prev.width != frame.width
+                || prev.height != frame.height
+                || prev.dirty_rects.is_empty()
+                || frame.dirty_rects.is_empty()
+            {
+                frame.dirty_rects.clear();
+            } else {
+                frame.dirty_rects.extend(prev.dirty_rects);
+                if frame.dirty_rects.len() > 48 {
+                    frame.dirty_rects.clear();
+                }
+            }
+        }
+        *guard = Some(frame);
         self.cv.notify_one();
     }
 

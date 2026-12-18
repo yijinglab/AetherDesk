@@ -1358,7 +1358,11 @@ impl LatestFrameQueue {
                     cur.invalidate_all = true;
                     cur.rects.clear();
                 } else {
-                    cur.rects.extend(inval.rects);
+                    for r in inval.rects {
+                        if !cur.rects.contains(&r) {
+                            cur.rects.push(r);
+                        }
+                    }
                     if cur.rects.len() > 64 {
                         cur.invalidate_all = true;
                         cur.rects.clear();
@@ -1389,7 +1393,14 @@ impl LatestFrameQueue {
         guard.recycle = None;
         guard.recycle_valid = false;
         guard.latest_pushed_at = None;
-        guard.pending_btl_inval = None;
+        // Preserve epoch and force a full BTL mask clear on resume so pre-minimize lossless
+        // tiles can never persist over fresh desktop frames after restoring the window.
+        let prev_epoch = guard.pending_btl_inval.as_ref().map_or(0, |i| i.epoch);
+        guard.pending_btl_inval = Some(aether_codec::btl::BtlFrameInvalidation {
+            epoch: prev_epoch,
+            invalidate_all: true,
+            rects: Vec::new(),
+        });
     }
 }
 
@@ -2511,6 +2522,12 @@ impl GpuVideoState {
     fn apply_btl_invalidation(&mut self, inval: &aether_codec::btl::BtlFrameInvalidation) {
         if inval.invalidate_all {
             self.btl_global_inval_epoch = self.btl_global_inval_epoch.max(inval.epoch);
+            if inval.epoch == 0 {
+                self.btl_pending_batches.clear();
+            } else {
+                self.btl_pending_batches
+                    .retain(|b| b.epoch >= self.btl_global_inval_epoch);
+            }
             let was_active = self.btl_has_active_tiles;
             self.btl_has_active_tiles = false;
             if self.btl_allocated && !self.btl_mask_cpu.is_empty() {
@@ -2541,6 +2558,11 @@ impl GpuVideoState {
             return;
         }
         if !self.btl_allocated || self.btl_tiles_x == 0 || self.btl_tiles_y == 0 {
+            // Even before the first BTL tile allocates GPU textures, advance the global epoch and
+            // prune buffered pre-damage batches so late UniStream batches cannot bypass invalidation.
+            self.btl_global_inval_epoch = self.btl_global_inval_epoch.max(inval.epoch);
+            self.btl_pending_batches
+                .retain(|b| b.epoch >= self.btl_global_inval_epoch);
             return;
         }
         let max_tx = self.btl_tiles_x as usize;
@@ -3303,7 +3325,9 @@ fn compute_present_rect_with_scale(
 }
 
 /// Strength of the contrast-adaptive sharpen applied when the picture is shown 1:1 or magnified.
-const CAS_STRENGTH: f32 = 0.40;
+/// Calibrated gently (`0.28`) at exact 1:1 so HEVC/AV1 text stays crisp without haloing or
+/// visible contrast jumps at 64x64 BTL lossless tile borders.
+const CAS_STRENGTH: f32 = 0.28;
 
 /// Returns `(cas_strength, fsr1_easu_upscale)` for the shader.
 ///
@@ -5503,6 +5527,15 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             ViewportEvent::ApplyLosslessTileBatch(batch) => {
                 if !self.window_minimized {
                     if let Some(gpu) = &mut self.gpu {
+                        // Drain any video-frame invalidation queued ahead of this UniStream batch
+                        // so a cross-channel race can never paint a stale tile over fresh motion.
+                        if let Some(inval) = self
+                            .latest_frame
+                            .as_ref()
+                            .and_then(LatestFrameQueue::take_btl_invalidation)
+                        {
+                            gpu.apply_btl_invalidation(&inval);
+                        }
                         gpu.apply_btl_batch(batch);
                     }
                 }
@@ -6420,6 +6453,13 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     if let Some(planes) = newest {
                         self.present_decoded_frame(event_loop, planes);
                     } else if let Some(gpu) = &mut self.gpu {
+                        if let Some(inval) = self
+                            .latest_frame
+                            .as_ref()
+                            .and_then(LatestFrameQueue::take_btl_invalidation)
+                        {
+                            gpu.apply_btl_invalidation(&inval);
+                        }
                         gpu.render_current();
                     }
                 }

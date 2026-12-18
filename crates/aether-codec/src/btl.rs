@@ -25,10 +25,10 @@ use std::time::{Duration, Instant};
 pub const BTL_TILE_DIM: u32 = 64;
 /// Half-width/height of the cursor/caret foveated ROI (`256px` radius -> `512x512` focus box).
 pub const BTL_FOVEA_RADIUS_PX: u32 = 256;
-/// Ultra-fast settle duration for tiles inside the `512x512` cursor/keyboard focus ROI.
-pub const BTL_FOVEA_SETTLE_DELAY: Duration = Duration::from_millis(20);
-/// Outer peripheral per-tile settle duration before lossless refinement triggers.
-pub const BTL_SETTLE_DELAY: Duration = Duration::from_millis(55);
+/// Fast settle duration for tiles inside the `512x512` cursor/keyboard focus ROI.
+pub const BTL_FOVEA_SETTLE_DELAY: Duration = Duration::from_millis(30);
+/// Outer peripheral per-tile settle duration before lossless refinement triggers (avoids mid-scroll churn).
+pub const BTL_SETTLE_DELAY: Duration = Duration::from_millis(80);
 /// Delay between Stage-1 `WaveletBase` (LL preview) and Stage-2 `WaveletDetail` (bit-exact LH/HL/HH).
 pub const BTL_WAVELET_DETAIL_DELAY: Duration = Duration::from_millis(16);
 /// Faster Stage-2 follow-up when a previously-outer `WaveletBase` tile enters the cursor fovea.
@@ -626,7 +626,8 @@ fn btl_parallel_workers(item_count: usize, min_items: usize) -> usize {
     let avail = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    avail.clamp(1, 4).min((item_count / 4).max(1))
+    // Cap to 2 workers so background BTL never saturates all CPU cores and starves DXGI/DWM/QUIC.
+    avail.clamp(1, 2).min((item_count / 6).max(1))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2032,6 +2033,24 @@ impl BtlTileTracker {
 
     pub fn current_epoch(&self) -> u32 {
         self.epoch
+    }
+
+    /// Marks all tiles unrefined and bumps `epoch` (used on IDR keyframe sync barriers so a
+    /// Viewer recovering from packet loss clears its entire BTL mask atomically with the IDR).
+    pub fn invalidate_all_for_keyframe(&mut self, now: Instant) -> BtlFrameInvalidation {
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+        self.refined_count = 0;
+        self.pending_wavelet_detail.clear();
+        for entry in &mut self.tiles {
+            entry.dirty_since = Some(now);
+            entry.stage = TileRefineStage::Unrefined;
+            entry.stage_sent_at = None;
+        }
+        BtlFrameInvalidation {
+            epoch: self.epoch,
+            invalidate_all: true,
+            rects: Vec::new(),
+        }
     }
 
     pub fn refined_coverage_permille(&self) -> u16 {
