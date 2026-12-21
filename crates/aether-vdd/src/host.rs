@@ -94,12 +94,32 @@ pub fn owner_marker_path() -> PathBuf {
     }
 }
 
+/// Returns the current Linux kernel boot UUID (`/proc/sys/kernel/random/boot_id`), which changes
+/// on every OS reboot and reliably distinguishes same-boot crash residue from post-reboot files.
+pub fn current_linux_boot_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 pub fn write_owner_marker() -> std::io::Result<()> {
     let path = owner_marker_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, format!("owner=AetherDesk\npid={}\n", std::process::id()))
+    let mut body = format!("owner=AetherDesk\npid={}\n", std::process::id());
+    if let Some(boot_id) = current_linux_boot_id() {
+        body.push_str(&format!("boot_id={boot_id}\n"));
+    }
+    std::fs::write(path, body)
 }
 
 pub fn owner_marker_present() -> bool {
@@ -112,6 +132,24 @@ pub fn parse_owner_marker_pid(contents: &str) -> Option<u32> {
         let (k, v) = line.trim().split_once('=')?;
         (k.trim() == "pid").then(|| v.trim().parse::<u32>().ok()).flatten()
     })
+}
+
+/// Parses `boot_id=<uuid>` from an existing ownership marker string.
+pub fn parse_owner_marker_boot_id(contents: &str) -> Option<&str> {
+    contents.lines().find_map(|line| {
+        let (k, v) = line.trim().split_once('=')?;
+        let val = v.trim();
+        (k.trim() == "boot_id" && !val.is_empty()).then_some(val)
+    })
+}
+
+/// Returns `true` when `contents` records a `boot_id` that differs from `live_boot_id`, proving
+/// the marker predates the current OS boot even if PIDs happened to wrap/collide after reboot.
+pub fn owner_marker_is_from_previous_boot(contents: &str, live_boot_id: Option<&str>) -> bool {
+    match (parse_owner_marker_boot_id(contents), live_boot_id) {
+        (Some(recorded), Some(live)) if !live.is_empty() => recorded != live,
+        _ => false,
+    }
 }
 
 pub fn read_owner_marker_pid() -> Option<u32> {
@@ -153,18 +191,75 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // `kill(pid, 0)` checks whether `pid` exists without delivering a signal.
+    // `EPERM` means the process exists under another UID, so treat it as alive.
+    let rc = unsafe { libc::kill(raw_pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
 pub fn is_pid_alive(pid: u32) -> bool {
     pid == std::process::id()
 }
 
-/// Returns `true` only when `vdd_owner.txt` exists AND belongs to a terminated process (or has no
-/// valid live PID), so startup self-check never unplugs a live AetherDesk host instance's display.
-pub fn has_stale_owner_marker() -> bool {
-    let path = owner_marker_path();
-    let Ok(raw) = std::fs::read_to_string(path) else {
+/// Returns the wall-clock time of the current Linux boot derived from `/proc/uptime`.
+#[cfg(target_os = "linux")]
+pub fn linux_boot_wall_time() -> Option<std::time::SystemTime> {
+    let raw = std::fs::read_to_string("/proc/uptime").ok()?;
+    let uptime_secs: f64 = raw.split_whitespace().next()?.parse().ok()?;
+    let uptime = std::time::Duration::try_from_secs_f64(uptime_secs).ok()?;
+    std::time::SystemTime::now().checked_sub(uptime)
+}
+
+/// Returns `true` on Linux when `path`'s modification time is earlier than the current OS boot
+/// (with a 2s tolerance for boot-time clock adjustments), catching legacy state files written by
+/// older AetherDesk builds that did not record `boot_id=`.
+#[cfg(target_os = "linux")]
+pub fn file_predates_current_linux_boot(path: &std::path::Path) -> bool {
+    let Some(boot_time) = linux_boot_wall_time() else {
         return false;
     };
+    let Ok(mtime) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+        return false;
+    };
+    mtime
+        .checked_add(std::time::Duration::from_secs(2))
+        .is_some_and(|t| t < boot_time)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn file_predates_current_linux_boot(_path: &std::path::Path) -> bool {
+    false
+}
+
+/// Returns `true` only when `vdd_owner.txt` exists AND belongs to a previous OS boot or a
+/// terminated process (or has no valid live PID), so startup self-check never unplugs a live
+/// AetherDesk host instance's display while never being fooled by post-reboot PID reuse.
+pub fn has_stale_owner_marker() -> bool {
+    let path = owner_marker_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    if owner_marker_is_from_previous_boot(&raw, current_linux_boot_id().as_deref()) {
+        return true;
+    }
+    if parse_owner_marker_boot_id(&raw).is_none() && file_predates_current_linux_boot(&path) {
+        return true;
+    }
     match parse_owner_marker_pid(&raw) {
         Some(pid) => pid != std::process::id() && !is_pid_alive(pid),
         None => true,
@@ -570,6 +665,24 @@ pid=4242
 
         let headless_mtt_only = [e(r"\.\DISPLAY51", MTT, true, true)];
         assert!(!has_active_non_mtt_display(&headless_mtt_only));
+
+        let with_boot = "owner=AetherDesk\npid=1234\nboot_id=11111111-2222-3333-4444-555555555555\n";
+        assert_eq!(
+            parse_owner_marker_boot_id(with_boot),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert!(owner_marker_is_from_previous_boot(
+            with_boot,
+            Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        ));
+        assert!(!owner_marker_is_from_previous_boot(
+            with_boot,
+            Some("11111111-2222-3333-4444-555555555555")
+        ));
+        assert!(!owner_marker_is_from_previous_boot(
+            "owner=AetherDesk\npid=1234\n",
+            Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        ));
     }
 
     #[test]

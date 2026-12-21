@@ -907,6 +907,8 @@ impl Drop for SessionDisplay {
                 if let Some(ref pri) = self.owned_vdd_device {
                     let _ = niri::remove_virtual_output(pri);
                 }
+                std::thread::sleep(Duration::from_millis(120));
+                let _ = niri::ensure_physical_output_awake();
             }
             if restore_count == 0 {
                 host::clear_owner_marker();
@@ -1820,35 +1822,43 @@ impl VddController {
         }
         let stale_owner = host::has_stale_owner_marker();
         #[cfg(target_os = "linux")]
-        if stale_owner {
-            let cleaned = niri::cleanup_stale_drm_forced_connectors();
-            host::clear_owner_marker();
-            return cleaned;
-        }
-        let managed_awake = host::is_managed_by_aether()
-            && !host::owner_marker_present()
-            && pnp::query_vdd_device_state() == VddDeviceState::InstalledEnabled;
-        if !stale_owner && !managed_awake {
-            return false;
-        }
-        let _lock = lifecycle_lock();
-        let residue = !display::list_vdd_displays().is_empty() || managed_awake;
-        if residue {
-            tracing::info!(
-                "cleaning stale/awake AetherDesk MttVDD state (stale_owner={stale_owner}, managed_awake={managed_awake})"
-            );
-            if let Err(err) = self.set_display_count(0) {
-                tracing::warn!("stale virtual display cleanup failed: {err}");
-                let _ = pnp::disable_vdd_device();
+        {
+            if stale_owner || !host::owner_marker_present() {
+                let cleaned = niri::cleanup_stale_drm_forced_connectors();
+                if stale_owner {
+                    host::clear_owner_marker();
+                }
+                return cleaned;
             }
+            false
         }
-        if stale_owner {
-            host::clear_owner_marker();
+        #[cfg(not(target_os = "linux"))]
+        {
+            let managed_awake = host::is_managed_by_aether()
+                && !host::owner_marker_present()
+                && pnp::query_vdd_device_state() == VddDeviceState::InstalledEnabled;
+            if !stale_owner && !managed_awake {
+                return false;
+            }
+            let _lock = lifecycle_lock();
+            let residue = !display::list_vdd_displays().is_empty() || managed_awake;
+            if residue {
+                tracing::info!(
+                    "cleaning stale/awake AetherDesk MttVDD state (stale_owner={stale_owner}, managed_awake={managed_awake})"
+                );
+                if let Err(err) = self.set_display_count(0) {
+                    tracing::warn!("stale virtual display cleanup failed: {err}");
+                    let _ = pnp::disable_vdd_device();
+                }
+            }
+            if stale_owner {
+                host::clear_owner_marker();
+            }
+            if residue {
+                let _ = display::ensure_physical_display_active_and_primary();
+            }
+            residue
         }
-        if residue {
-            let _ = display::ensure_physical_display_active_and_primary();
-        }
-        residue
     }
 
     /// Lightweight idle watchdog called when NO remote session is active in this process:
@@ -1910,7 +1920,31 @@ impl VddController {
     /// managed-driver marker or session ownership marker is present (and `AETHER_VDD_KEEP_RESIDENT`
     /// is not set).
     pub fn force_dormant_for_shutdown_or_boot(&self, is_boot_guard: bool) -> bool {
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            if host::keep_resident_from_env() {
+                return false;
+            }
+            if is_boot_guard {
+                return self.cleanup_stale_owned_display();
+            }
+            let _lock = lifecycle_lock();
+            let mut acted = niri::teardown_all_active_virtual_outputs();
+            let own_or_stale = !host::owner_marker_present()
+                || host::has_stale_owner_marker()
+                || host::read_owner_marker_pid() == Some(std::process::id());
+            if own_or_stale {
+                if niri::cleanup_stale_drm_forced_connectors() {
+                    acted = true;
+                }
+                if host::owner_marker_present() {
+                    host::clear_owner_marker();
+                    acted = true;
+                }
+            }
+            acted
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             let _ = is_boot_guard;
             false

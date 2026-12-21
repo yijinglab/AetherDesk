@@ -54,7 +54,7 @@ fn active_linux_vdds() -> &'static Mutex<HashMap<String, CreatedLinuxVdd>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn active_vdd_state_path() -> PathBuf {
+fn legacy_active_vdd_state_path() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -67,19 +67,70 @@ fn active_vdd_state_path() -> PathBuf {
     base.join("aetherdesk").join("linux_active_vdd.txt")
 }
 
+/// Stores live Linux virtual display state under `$XDG_RUNTIME_DIR` (boot-ephemeral `tmpfs` on
+/// systemd/Arch Linux, wiped automatically on every reboot), falling back to `$XDG_DATA_HOME` with
+/// an explicit `boot_id=` header when `$XDG_RUNTIME_DIR` is unavailable.
+fn active_vdd_state_path() -> PathBuf {
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+    {
+        return runtime_dir.join("aetherdesk").join("linux_active_vdd.txt");
+    }
+    legacy_active_vdd_state_path()
+}
+
+fn parse_state_file_header<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    raw.lines().find_map(|line| {
+        let (k, v) = line.trim().split_once('=')?;
+        let val = v.trim();
+        (k.trim() == key && !val.is_empty()).then_some(val)
+    })
+}
+
+fn state_file_boot_id_mismatches(raw: &str, live_boot_id: Option<&str>) -> bool {
+    match (parse_state_file_header(raw, "boot_id"), live_boot_id) {
+        (Some(recorded), Some(live)) if !live.is_empty() => recorded != live,
+        _ => false,
+    }
+}
+
+fn is_state_file_from_previous_boot(raw: &str, path: &Path) -> bool {
+    if state_file_boot_id_mismatches(raw, crate::host::current_linux_boot_id().as_deref()) {
+        return true;
+    }
+    parse_state_file_header(raw, "boot_id").is_none()
+        && crate::host::file_predates_current_linux_boot(path)
+}
+
+fn is_state_file_owned_by_live_process(raw: &str) -> bool {
+    parse_state_file_header(raw, "pid")
+        .and_then(|v| v.parse::<u32>().ok())
+        .is_some_and(crate::host::is_pid_alive)
+}
+
 fn persist_active_vdd_state() {
     let map = active_linux_vdds()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let path = active_vdd_state_path();
+    let legacy = legacy_active_vdd_state_path();
     if map.is_empty() {
         let _ = std::fs::remove_file(&path);
+        if legacy != path {
+            let _ = std::fs::remove_file(&legacy);
+        }
         return;
     }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut lines = Vec::with_capacity(map.len());
+    let mut lines = Vec::with_capacity(map.len() + 2);
+    if let Some(boot_id) = crate::host::current_linux_boot_id() {
+        lines.push(format!("boot_id={boot_id}"));
+    }
+    lines.push(format!("pid={}", std::process::id()));
     for (name, kind) in map.iter() {
         match kind {
             CreatedLinuxVdd::DrmForcedConnector {
@@ -98,6 +149,9 @@ fn persist_active_vdd_state() {
         }
     }
     let _ = std::fs::write(&path, lines.join("\n") + "\n");
+    if legacy != path {
+        let _ = std::fs::remove_file(&legacy);
+    }
 }
 
 pub fn is_niri_active() -> bool {
@@ -215,6 +269,28 @@ pub fn drm_vdd_helper_install_shell_snippet() -> &'static str {
         "set -eu\n",
         "ACTION=\"${1:-}\"\n",
         "if [ \"$ACTION\" = \"check\" ]; then\n",
+        "  exit 0\n",
+        "fi\n",
+        "if [ \"$ACTION\" = \"vkms-disable\" ]; then\n",
+        "  INST=\"${2:-}\"\n",
+        "  case \"$INST\" in ''|*[!A-Za-z0-9-]*) exit 2 ;; esac\n",
+        "  case \"$INST\" in aether-vdd-*) ;; *) exit 2 ;; esac\n",
+        "  INST_NUM=\"${INST#aether-vdd-}\"\n",
+        "  case \"$INST_NUM\" in ''|*[!0-9]*) exit 2 ;; esac\n",
+        "  DEV=\"/sys/kernel/config/vkms/${INST}\"\n",
+        "  if [ ! -L \"$DEV\" ] && [ -d \"$DEV\" ]; then\n",
+        "    printf '0\\n' > \"$DEV/enabled\" 2>/dev/null || true\n",
+        "    rm -f \"$DEV\"/connectors/*/possible_encoders/* \"$DEV\"/encoders/*/possible_crtcs/* \"$DEV\"/planes/*/possible_crtcs/* 2>/dev/null || true\n",
+        "    rmdir \"$DEV\"/connectors/* 2>/dev/null || true\n",
+        "    rmdir \"$DEV\"/encoders/* 2>/dev/null || true\n",
+        "    rmdir \"$DEV\"/crtcs/* 2>/dev/null || true\n",
+        "    rmdir \"$DEV\"/planes/* 2>/dev/null || true\n",
+        "    rmdir \"$DEV\" 2>/dev/null || true\n",
+        "  fi\n",
+        "  exit 0\n",
+        "fi\n",
+        "if [ \"$ACTION\" = \"vkms-unload\" ]; then\n",
+        "  modprobe -r vkms 2>/dev/null || true\n",
         "  exit 0\n",
         "fi\n",
         "CARD=\"${2:-}\"\n",
@@ -1264,104 +1340,265 @@ fn try_create_drm_forced_virtual_display(
     }))
 }
 
-/// Cleans up any stale Linux virtual displays (forced DRM connectors, VKMS ConfigFS/module,
-/// X11 RandR modes, or compositor virtual outputs) left behind by a crashed previous run.
-pub fn cleanup_stale_drm_forced_connectors() -> bool {
-    let path = active_vdd_state_path();
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+fn is_allowed_vkms_instance_name(inst: &str) -> bool {
+    inst.strip_prefix("aether-vdd-")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_saved_physical_output(connector: &str) -> bool {
+    crate::host::load_saved_host_display_profile()
+        .is_some_and(|p| p.source_device_name.eq_ignore_ascii_case(connector))
+}
+
+fn is_live_niri_output_virtual(device_name: &str) -> bool {
+    if is_virtual_output_name(device_name) {
+        return true;
+    }
+    query_niri_outputs_raw()
+        .into_iter()
+        .find(|o| o.name.eq_ignore_ascii_case(device_name))
+        .is_some_and(|o| is_aether_virtual_model(&o.model))
+}
+
+/// Returns `true` when the compositor's primary hardware GPU is driven by `nvidia` (even when 0
+/// unused disconnected ports exist on that card), so we skip useless cross-GPU `vkms` fallbacks.
+fn is_nvidia_primary_gpu() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
         return false;
     };
-    let mut cleaned = false;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("drm:") {
-            if let Some((card_s, conn)) = rest.split_once(':') {
-                if let Ok(card_num) = card_s.parse::<u32>() {
-                    if invoke_drm_vdd_helper("disable", card_num, conn, None, false).is_ok() {
-                        tracing::info!(
-                            "cleaned stale Linux DRM virtual connector card{card_num}-{conn}"
-                        );
-                        cleaned = true;
-                    }
-                }
+    let saved_phys = crate::host::load_saved_host_display_profile()
+        .map(|p| p.source_device_name)
+        .filter(|s| !s.is_empty());
+
+    let mut cards: Vec<(u32, String)> = Vec::new();
+    let mut connected_cards: Vec<u32> = Vec::new();
+    let mut saved_phys_card: Option<u32> = None;
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix("card") else {
+            continue;
+        };
+        if let Some((card_str, conn)) = rest.split_once('-') {
+            let Ok(card_num) = card_str.parse::<u32>() else {
+                continue;
+            };
+            let driver = read_drm_card_driver(card_num);
+            if driver == "vkms" || driver == "vgem" || driver == "simpledrm" {
+                continue;
             }
-        } else if let Some(rest) = trimmed.strip_prefix("vkms_cfg:") {
-            if let Some((inst, dev_name)) = rest.split_once(':') {
-                if is_niri_active() && !dev_name.is_empty() {
-                    let _ = Command::new("niri")
-                        .args(["msg", "output", dev_name, "off"])
-                        .status();
-                }
-                if teardown_vkms_backend(&CreatedLinuxVdd::VkmsConfigFs(inst.to_string())).is_ok()
-                {
-                    tracing::info!("cleaned stale Linux VKMS ConfigFS virtual display {inst}");
-                    cleaned = true;
-                }
+            if !cards.iter().any(|(c, _)| *c == card_num) {
+                cards.push((card_num, driver.clone()));
             }
-        } else if let Some(dev_name) = trimmed.strip_prefix("vkms_mod:") {
-            if is_niri_active() && !dev_name.is_empty() {
-                let _ = Command::new("niri")
-                    .args(["msg", "output", dev_name, "off"])
-                    .status();
+            let status = std::fs::read_to_string(entry.path().join("status"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if status == "connected" && !connected_cards.contains(&card_num) {
+                connected_cards.push(card_num);
             }
-            if teardown_vkms_backend(&CreatedLinuxVdd::VkmsModule).is_ok() {
-                tracing::info!("cleaned stale Linux VKMS module virtual display {dev_name}");
-                cleaned = true;
+            if saved_phys_card.is_none()
+                && saved_phys
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(conn))
+                && is_hardware_gpu_driver(&driver)
+            {
+                saved_phys_card = Some(card_num);
             }
-        } else if let Some(rest) = trimmed.strip_prefix("x11:") {
-            if let Some((dev_name, mode_name)) = rest.split_once(':') {
-                let _ = Command::new("xrandr")
-                    .args(["--output", dev_name, "--off"])
-                    .status();
-                let _ = Command::new("xrandr")
-                    .args(["--delmode", dev_name, mode_name])
-                    .status();
-                let _ = Command::new("xrandr")
-                    .args(["--rmmode", mode_name])
-                    .status();
-                cleaned = true;
+        } else if let Ok(card_num) = rest.parse::<u32>() {
+            let driver = read_drm_card_driver(card_num);
+            if driver == "vkms" || driver == "vgem" || driver == "simpledrm" {
+                continue;
             }
-        } else if let Some(dev_name) = trimmed.strip_prefix("niri:") {
-            if is_niri_active() {
-                let cli = niri_virtual_cli();
-                if cli != NiriVirtualCli::None {
-                    let mut args = vec!["msg"];
-                    if cli == NiriVirtualCli::ActionSubcommand {
-                        args.push("action");
-                    }
-                    args.extend(["remove-virtual-output", dev_name]);
-                    let _ = Command::new("niri").args(args).status();
-                } else {
-                    let _ = Command::new("niri")
-                        .args(["msg", "output", dev_name, "off"])
-                        .status();
-                }
-                cleaned = true;
-            }
-        } else if let Some(dev_name) = trimmed.strip_prefix("niri_off:") {
-            if is_niri_active() {
-                let _ = Command::new("niri")
-                    .args(["msg", "output", dev_name, "off"])
-                    .status();
-                cleaned = true;
-            }
-        } else if let Some(dev_name) = trimmed.strip_prefix("hypr:") {
-            if is_hyprland_active() {
-                let _ = Command::new("hyprctl")
-                    .args(["output", "remove", dev_name])
-                    .status();
-                cleaned = true;
-            }
-        } else if let Some(dev_name) = trimmed.strip_prefix("sway:") {
-            if is_sway_active() {
-                let _ = Command::new("swaymsg")
-                    .args(["output", dev_name, "unplug"])
-                    .status();
-                cleaned = true;
+            if !cards.iter().any(|(c, _)| *c == card_num) {
+                cards.push((card_num, driver));
             }
         }
     }
-    let _ = std::fs::remove_file(&path);
+
+    cards.sort_by_key(|(c, _)| *c);
+    connected_cards.sort_unstable();
+    connected_cards.dedup();
+
+    if let Some(primary) = connected_cards.first().copied().or(saved_phys_card) {
+        return cards
+            .iter()
+            .find(|(c, _)| *c == primary)
+            .is_some_and(|(_, d)| d == "nvidia");
+    }
+    let hw_cards: Vec<&(u32, String)> = cards
+        .iter()
+        .filter(|(_, d)| is_hardware_gpu_driver(d))
+        .collect();
+    !hw_cards.is_empty() && hw_cards.iter().all(|(_, d)| d == "nvidia")
+}
+
+fn invoke_drm_vdd_helper_vkms(args: &[&str]) -> bool {
+    if !Path::new(DRM_VDD_HELPER_PATH).exists() {
+        return false;
+    }
+    if is_process_root() {
+        return Command::new(DRM_VDD_HELPER_PATH)
+            .args(args)
+            .output()
+            .is_ok_and(|o| o.status.success());
+    }
+    if Command::new("sudo")
+        .arg("-n")
+        .arg(DRM_VDD_HELPER_PATH)
+        .args(args)
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return true;
+    }
+    Command::new("pkexec")
+        .args(["--disable-internal-agent", DRM_VDD_HELPER_PATH])
+        .args(args)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Cleans up any stale Linux virtual displays (forced DRM connectors, VKMS ConfigFS/module,
+/// X11 RandR modes, or compositor virtual outputs) left behind by a crashed previous run in the
+/// SAME OS boot. State files from a previous boot are discarded without touching live DRM or
+/// compositor outputs (kernel DRM/VKMS state is already reset by reboot, and card indices may have
+/// shifted).
+pub fn cleanup_stale_drm_forced_connectors() -> bool {
+    let primary = active_vdd_state_path();
+    let legacy = legacy_active_vdd_state_path();
+    let mut paths = vec![primary];
+    if legacy != paths[0] {
+        paths.push(legacy);
+    }
+
+    let mut cleaned = false;
+    for path in paths {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if is_state_file_from_previous_boot(&raw, &path) {
+            tracing::info!(
+                "discarding pre-boot Linux virtual display state file {} without touching live DRM/compositor outputs",
+                path.display()
+            );
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        if is_state_file_owned_by_live_process(&raw) {
+            tracing::debug!(
+                "skipping Linux virtual display state file {} owned by a live AetherDesk process",
+                path.display()
+            );
+            continue;
+        }
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("boot_id=")
+                || trimmed.starts_with("pid=")
+            {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("drm:") {
+                if let Some((card_s, conn)) = rest.split_once(':') {
+                    if let Ok(card_num) = card_s.parse::<u32>() {
+                        if is_allowed_drm_virtual_connector(conn)
+                            && invoke_drm_vdd_helper("disable", card_num, conn, None, false).is_ok()
+                        {
+                            tracing::info!(
+                                "cleaned stale Linux DRM virtual connector card{card_num}-{conn}"
+                            );
+                            cleaned = true;
+                        }
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("vkms_cfg:") {
+                if let Some((inst, dev_name)) = rest.split_once(':') {
+                    if is_niri_active()
+                        && !dev_name.is_empty()
+                        && is_live_niri_output_virtual(dev_name)
+                    {
+                        let _ = Command::new("niri")
+                            .args(["msg", "output", dev_name, "off"])
+                            .status();
+                    }
+                    if teardown_vkms_backend(&CreatedLinuxVdd::VkmsConfigFs(inst.to_string()))
+                        .is_ok()
+                    {
+                        tracing::info!("cleaned stale Linux VKMS ConfigFS virtual display {inst}");
+                        cleaned = true;
+                    }
+                }
+            } else if let Some(dev_name) = trimmed.strip_prefix("vkms_mod:") {
+                if is_niri_active()
+                    && !dev_name.is_empty()
+                    && is_live_niri_output_virtual(dev_name)
+                {
+                    let _ = Command::new("niri")
+                        .args(["msg", "output", dev_name, "off"])
+                        .status();
+                }
+                if teardown_vkms_backend(&CreatedLinuxVdd::VkmsModule).is_ok() {
+                    tracing::info!("cleaned stale Linux VKMS module virtual display {dev_name}");
+                    cleaned = true;
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("x11:") {
+                if let Some((dev_name, mode_name)) = rest.split_once(':') {
+                    let _ = Command::new("xrandr")
+                        .args(["--output", dev_name, "--off"])
+                        .status();
+                    let _ = Command::new("xrandr")
+                        .args(["--delmode", dev_name, mode_name])
+                        .status();
+                    let _ = Command::new("xrandr")
+                        .args(["--rmmode", mode_name])
+                        .status();
+                    cleaned = true;
+                }
+            } else if let Some(dev_name) = trimmed.strip_prefix("niri:") {
+                if is_niri_active() {
+                    let cli = niri_virtual_cli();
+                    if cli != NiriVirtualCli::None {
+                        let mut args = vec!["msg"];
+                        if cli == NiriVirtualCli::ActionSubcommand {
+                            args.push("action");
+                        }
+                        args.extend(["remove-virtual-output", dev_name]);
+                        let _ = Command::new("niri").args(args).status();
+                        cleaned = true;
+                    } else if is_live_niri_output_virtual(dev_name) {
+                        let _ = Command::new("niri")
+                            .args(["msg", "output", dev_name, "off"])
+                            .status();
+                        cleaned = true;
+                    }
+                }
+            } else if let Some(dev_name) = trimmed.strip_prefix("niri_off:") {
+                if is_niri_active() && is_live_niri_output_virtual(dev_name) {
+                    let _ = Command::new("niri")
+                        .args(["msg", "output", dev_name, "off"])
+                        .status();
+                    cleaned = true;
+                }
+            } else if let Some(dev_name) = trimmed.strip_prefix("hypr:") {
+                if is_hyprland_active() {
+                    let _ = Command::new("hyprctl")
+                        .args(["output", "remove", dev_name])
+                        .status();
+                    cleaned = true;
+                }
+            } else if let Some(dev_name) = trimmed.strip_prefix("sway:") {
+                if is_sway_active() {
+                    let _ = Command::new("swaymsg")
+                        .args(["output", dev_name, "unplug"])
+                        .status();
+                    cleaned = true;
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
     cleaned
 }
 
@@ -1391,9 +1628,14 @@ if [ ! -d /sys/module/vkms ]; then
 fi
 if [ -d /sys/kernel/config/vkms ]; then
   DEV="/sys/kernel/config/vkms/{inst_name}"
-  if [ -d "$DEV" ]; then
-    echo 0 > "$DEV/enabled" 2>/dev/null || true
-    rm -rf "$DEV" 2>/dev/null || true
+  if [ ! -L "$DEV" ] && [ -d "$DEV" ]; then
+    printf '0\n' > "$DEV/enabled" 2>/dev/null || true
+    rm -f "$DEV"/connectors/*/possible_encoders/* "$DEV"/encoders/*/possible_crtcs/* "$DEV"/planes/*/possible_crtcs/* 2>/dev/null || true
+    rmdir "$DEV"/connectors/* 2>/dev/null || true
+    rmdir "$DEV"/encoders/* 2>/dev/null || true
+    rmdir "$DEV"/crtcs/* 2>/dev/null || true
+    rmdir "$DEV"/planes/* 2>/dev/null || true
+    rmdir "$DEV" 2>/dev/null || true
   fi
   mkdir -p "$DEV/planes/plane0" "$DEV/planes/plane1" "$DEV/crtcs/crtc0" "$DEV/encoders/encoder0" "$DEV/connectors/connector0"
   echo 1 > "$DEV/planes/plane0/type"
@@ -1518,27 +1760,47 @@ fi
 fn teardown_vkms_backend(tag: &CreatedLinuxVdd) -> Result<(), String> {
     match tag {
         CreatedLinuxVdd::VkmsConfigFs(inst) => {
+            if !is_allowed_vkms_instance_name(inst) {
+                return Err(format!("invalid VKMS instance name: {inst}"));
+            }
+            let dev_path = format!("/sys/kernel/config/vkms/{inst}");
+            if !Path::new(&dev_path).exists() {
+                return Ok(());
+            }
+            if invoke_drm_vdd_helper_vkms(&["vkms-disable", inst]) && !Path::new(&dev_path).exists()
+            {
+                return Ok(());
+            }
             let script = format!(
                 r#"DEV="/sys/kernel/config/vkms/{inst}"
-if [ -d "$DEV" ]; then
-  echo 0 > "$DEV/enabled" 2>/dev/null || true
+if [ ! -L "$DEV" ] && [ -d "$DEV" ]; then
+  printf '0\n' > "$DEV/enabled" 2>/dev/null || true
   rm -f "$DEV"/connectors/*/possible_encoders/* "$DEV"/encoders/*/possible_crtcs/* "$DEV"/planes/*/possible_crtcs/* 2>/dev/null || true
-  rmdir "$DEV"/connectors/* "$DEV"/encoders/* "$DEV"/crtcs/* "$DEV"/planes/* "$DEV" 2>/dev/null || true
+  rmdir "$DEV"/connectors/* 2>/dev/null || true
+  rmdir "$DEV"/encoders/* 2>/dev/null || true
+  rmdir "$DEV"/crtcs/* 2>/dev/null || true
+  rmdir "$DEV"/planes/* 2>/dev/null || true
+  rmdir "$DEV" 2>/dev/null || true
 fi"#
             );
-            if Path::new(&format!("/sys/kernel/config/vkms/{inst}")).exists() {
-                if Command::new("sh")
-                    .args(["-c", &script])
-                    .status()
-                    .is_ok_and(|s| s.success())
-                {
-                    return Ok(());
-                }
-                let _ = run_privileged_shell(&script, false);
+            if Command::new("sh")
+                .args(["-c", &script])
+                .status()
+                .is_ok_and(|s| s.success())
+                && !Path::new(&dev_path).exists()
+            {
+                return Ok(());
             }
+            let _ = run_privileged_shell(&script, false);
             Ok(())
         }
         CreatedLinuxVdd::VkmsModule => {
+            if !Path::new("/sys/module/vkms").exists() {
+                return Ok(());
+            }
+            if invoke_drm_vdd_helper_vkms(&["vkms-unload"]) {
+                return Ok(());
+            }
             let _ = run_privileged_shell("modprobe -r vkms 2>/dev/null || true", false);
             Ok(())
         }
@@ -1845,12 +2107,9 @@ fn create_virtual_output_with_policy(
                 tracing::warn!(
                     "Linux primary-GPU DRM forced connector virtual display failed ({drm_err}); checking vkms fallback"
                 );
-                // Only fall back to `vkms` if we are NOT blocked solely on missing passwordless
-                // elevation during monitor-off headless mode (or if primary GPU isn't NVIDIA).
-                let is_nvidia_only = find_drm_virtual_candidates(&[])
-                    .first()
-                    .is_some_and(|c| c.driver == "nvidia");
-                if !is_nvidia_only {
+                // Only fall back to `vkms` if the compositor's primary hardware GPU isn't NVIDIA
+                // (NVIDIA + software `vkms` cannot share DMA-bufs across cards and fails modeset).
+                if !is_nvidia_primary_gpu() {
                     if let Ok(vkms_info) =
                         try_create_vkms_virtual_display(mode, &pre_names, has_visible_display)
                     {
@@ -2054,9 +2313,11 @@ pub fn remove_virtual_output(device_name: &str) -> Result<(), VddError> {
             let _ = Command::new("niri").args(args).status();
         }
         Some(CreatedLinuxVdd::NiriDormantVirtual) => {
-            let _ = Command::new("niri")
-                .args(["msg", "output", device_name, "off"])
-                .status();
+            if is_live_niri_output_virtual(device_name) {
+                let _ = Command::new("niri")
+                    .args(["msg", "output", device_name, "off"])
+                    .status();
+            }
         }
         Some(CreatedLinuxVdd::Hyprland) => {
             let _ = Command::new("hyprctl")
@@ -2072,7 +2333,10 @@ pub fn remove_virtual_output(device_name: &str) -> Result<(), VddError> {
             card_num,
             connector,
         }) => {
-            if is_niri_active() {
+            // Never mark the user's saved physical monitor connector `off` in Niri when falling
+            // back to that connector: resetting `edid_override` + `status=detect` lets the real
+            // monitor recover immediately without Niri holding it explicitly disabled.
+            if is_niri_active() && !is_saved_physical_output(&connector) {
                 let _ = Command::new("niri")
                     .args(["msg", "output", &connector, "off"])
                     .status();
@@ -2086,7 +2350,7 @@ pub fn remove_virtual_output(device_name: &str) -> Result<(), VddError> {
             }
         }
         Some(vkms @ (CreatedLinuxVdd::VkmsConfigFs(_) | CreatedLinuxVdd::VkmsModule)) => {
-            if is_niri_active() {
+            if is_niri_active() && is_live_niri_output_virtual(device_name) {
                 let _ = Command::new("niri")
                     .args(["msg", "output", device_name, "off"])
                     .status();
@@ -2115,7 +2379,7 @@ pub fn remove_virtual_output(device_name: &str) -> Result<(), VddError> {
                     }
                     args.extend(["remove-virtual-output", device_name]);
                     let _ = Command::new("niri").args(args).status();
-                } else {
+                } else if is_live_niri_output_virtual(device_name) {
                     let _ = Command::new("niri")
                         .args(["msg", "output", device_name, "off"])
                         .status();
@@ -2132,6 +2396,26 @@ pub fn remove_virtual_output(device_name: &str) -> Result<(), VddError> {
         }
     }
     Ok(())
+}
+
+/// Tears down every Linux virtual display owned by the current process and ensures connected
+/// physical monitors are powered back ON. Invoked on graceful shutdown (`SIGTERM`/`SIGINT`/`SIGHUP`
+/// or normal tray exit) so forced DRM connectors and `vkms` devices never outlive the host.
+pub fn teardown_all_active_virtual_outputs() -> bool {
+    let names: Vec<String> = active_linux_vdds()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    if names.is_empty() {
+        return false;
+    }
+    for name in &names {
+        let _ = remove_virtual_output(name);
+    }
+    let _ = ensure_physical_output_awake();
+    true
 }
 
 /// Ensures any connected real physical monitor on Linux (Wayland/Niri/Hyprland/Sway/X11) is
@@ -2207,5 +2491,41 @@ mod tests {
         )
         .unwrap();
         assert!(active.is_active_wl_output());
+    }
+
+    #[test]
+    fn validates_vkms_instance_names_strictly() {
+        assert!(is_allowed_vkms_instance_name("aether-vdd-1"));
+        assert!(is_allowed_vkms_instance_name("aether-vdd-12"));
+        assert!(!is_allowed_vkms_instance_name("aether-vdd-"));
+        assert!(!is_allowed_vkms_instance_name("aether-vdd-1a"));
+        assert!(!is_allowed_vkms_instance_name("../aether-vdd-1"));
+        assert!(!is_allowed_vkms_instance_name("aether-vdd-1;rm -rf /"));
+        assert!(!is_allowed_vkms_instance_name("other-1"));
+    }
+
+    #[test]
+    fn state_file_boot_id_and_helper_snippet_checks() {
+        let state = "boot_id=11111111-2222-3333-4444-555555555555\npid=4242\ndrm:0:HDMI-A-1\n";
+        assert_eq!(
+            parse_state_file_header(state, "boot_id"),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(parse_state_file_header(state, "pid"), Some("4242"));
+        assert!(!state_file_boot_id_mismatches(
+            state,
+            Some("11111111-2222-3333-4444-555555555555")
+        ));
+        assert!(state_file_boot_id_mismatches(
+            state,
+            Some("99999999-2222-3333-4444-555555555555")
+        ));
+        assert!(!state_file_boot_id_mismatches("drm:0:HDMI-A-1\n", Some("live-boot")));
+
+        let snippet = drm_vdd_helper_install_shell_snippet();
+        assert!(snippet.contains("vkms-disable"));
+        assert!(snippet.contains("vkms-unload"));
+        assert!(snippet.contains("iflag=nofollow"));
+        assert!(snippet.contains("[ ! -L \"$EDID\" ]"));
     }
 }

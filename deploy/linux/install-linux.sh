@@ -45,6 +45,28 @@ ACTION="${1:-}"
 if [ "$ACTION" = "check" ]; then
   exit 0
 fi
+if [ "$ACTION" = "vkms-disable" ]; then
+  INST="${2:-}"
+  case "$INST" in ''|*[!A-Za-z0-9-]*) exit 2 ;; esac
+  case "$INST" in aether-vdd-*) ;; *) exit 2 ;; esac
+  INST_NUM="${INST#aether-vdd-}"
+  case "$INST_NUM" in ''|*[!0-9]*) exit 2 ;; esac
+  DEV="/sys/kernel/config/vkms/${INST}"
+  if [ ! -L "$DEV" ] && [ -d "$DEV" ]; then
+    printf '0\n' > "$DEV/enabled" 2>/dev/null || true
+    rm -f "$DEV"/connectors/*/possible_encoders/* "$DEV"/encoders/*/possible_crtcs/* "$DEV"/planes/*/possible_crtcs/* 2>/dev/null || true
+    rmdir "$DEV"/connectors/* 2>/dev/null || true
+    rmdir "$DEV"/encoders/* 2>/dev/null || true
+    rmdir "$DEV"/crtcs/* 2>/dev/null || true
+    rmdir "$DEV"/planes/* 2>/dev/null || true
+    rmdir "$DEV" 2>/dev/null || true
+  fi
+  exit 0
+fi
+if [ "$ACTION" = "vkms-unload" ]; then
+  modprobe -r vkms 2>/dev/null || true
+  exit 0
+fi
 CARD="${2:-}"
 CONN="${3:-}"
 EDID="${4:-}"
@@ -53,7 +75,9 @@ case "$CONN" in *[!A-Za-z0-9-]*) exit 2 ;; esac
 case "$CONN" in HDMI-A-[0-9]*|DP-[0-9]*|DVI-D-[0-9]*|DVI-I-[0-9]*|VGA-[0-9]*) ;; *) exit 2 ;; esac
 if [ -n "$EDID" ]; then
   case "$EDID" in /tmp/aetherdesk-edid-*.bin) ;; *) exit 2 ;; esac
-  case "$EDID" in *..*|*[!A-Za-z0-9_./-]*) exit 2 ;; esac
+  EDID_BASE="${EDID#/tmp/}"
+  case "$EDID_BASE" in */*|*..*|*[!A-Za-z0-9_.-]*) exit 2 ;; esac
+  [ ! -L "$EDID" ] && [ -f "$EDID" ] || exit 2
 fi
 STATUS="/sys/class/drm/card${CARD}-${CONN}/status"
 [ -e "$STATUS" ] || exit 3
@@ -63,8 +87,8 @@ fi
 EDID_NODE="/sys/kernel/debug/dri/${CARD}/${CONN}/edid_override"
 TRIG_NODE="/sys/kernel/debug/dri/${CARD}/${CONN}/trigger_hotplug"
 if [ "$ACTION" = "enable" ]; then
-  if [ -n "$EDID" ] && [ -f "$EDID" ] && [ -e "$EDID_NODE" ]; then
-    dd if="$EDID" of="$EDID_NODE" bs=256 count=1 status=none 2>/dev/null || cat "$EDID" > "$EDID_NODE" 2>/dev/null || true
+  if [ -n "$EDID" ] && [ ! -L "$EDID" ] && [ -f "$EDID" ] && [ -e "$EDID_NODE" ]; then
+    dd if="$EDID" of="$EDID_NODE" bs=256 count=1 iflag=nofollow status=none 2>/dev/null || dd if="$EDID" of="$EDID_NODE" bs=256 count=1 status=none 2>/dev/null || true
   fi
   printf 'on\n' > "$STATUS"
   if [ -e "$TRIG_NODE" ]; then

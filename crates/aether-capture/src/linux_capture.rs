@@ -101,8 +101,76 @@ pub fn pulse_display_wake() {
     }
 }
 
+fn current_linux_boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_active_vdd_names(raw: &str, live_boot_id: Option<&str>) -> Vec<String> {
+    if let Some(recorded_boot) = raw.lines().find_map(|line| {
+        let (k, v) = line.trim().split_once('=')?;
+        let val = v.trim();
+        (k.trim() == "boot_id" && !val.is_empty()).then_some(val)
+    }) {
+        if let Some(live) = live_boot_id.filter(|s| !s.is_empty()) {
+            if recorded_boot != live {
+                return Vec::new();
+            }
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |name: &str| {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("boot_id=") || t.starts_with("pid=") {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("drm:") {
+            if let Some((_, conn)) = rest.split_once(':') {
+                push_unique(conn);
+            }
+        } else if let Some(rest) = t.strip_prefix("vkms_cfg:") {
+            if let Some((_, name)) = rest.split_once(':') {
+                push_unique(name);
+            }
+        } else if let Some(rest) = t.strip_prefix("x11:") {
+            if let Some((name, _)) = rest.split_once(':') {
+                push_unique(name);
+            }
+        } else if let Some(name) = t
+            .strip_prefix("vkms_mod:")
+            .or_else(|| t.strip_prefix("niri:"))
+            .or_else(|| t.strip_prefix("niri_off:"))
+            .or_else(|| t.strip_prefix("hypr:"))
+            .or_else(|| t.strip_prefix("sway:"))
+            .or_else(|| t.strip_prefix("name:"))
+        {
+            push_unique(name);
+        }
+    }
+    out
+}
+
 fn load_active_vdd_names() -> Vec<String> {
-    let base = std::env::var_os("XDG_DATA_HOME")
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+    {
+        candidates.push(runtime_dir.join("aetherdesk").join("linux_active_vdd.txt"));
+    }
+    let data_base = std::env::var_os("XDG_DATA_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
@@ -111,26 +179,21 @@ fn load_active_vdd_names() -> Vec<String> {
                 .map(|h| PathBuf::from(h).join(".local").join("share"))
         })
         .unwrap_or_else(std::env::temp_dir);
-    let path = base.join("aetherdesk").join("linux_active_vdd.txt");
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for line in raw.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("drm:") {
-            if let Some((_, conn)) = rest.split_once(':') {
-                if !conn.is_empty() {
-                    out.push(conn.to_string());
-                }
-            }
-        } else if let Some(name) = t.strip_prefix("name:") {
-            if !name.is_empty() {
-                out.push(name.to_string());
+    let legacy = data_base.join("aetherdesk").join("linux_active_vdd.txt");
+    if !candidates.contains(&legacy) {
+        candidates.push(legacy);
+    }
+
+    let live_boot = current_linux_boot_id();
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let names = parse_active_vdd_names(&raw, live_boot.as_deref());
+            if !names.is_empty() {
+                return names;
             }
         }
     }
-    out
+    Vec::new()
 }
 
 fn is_virtual_display_name(name: &str, active_vdds: &[String]) -> bool {
@@ -2893,5 +2956,42 @@ impl LinuxCapturer {
             self.cached_dims = (f.width, f.height);
         }
         Ok(tick)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_active_vdd_names;
+
+    #[test]
+    fn parses_all_active_vdd_prefixes_and_rejects_stale_boot_id() {
+        let raw = "\
+boot_id=boot-aaa
+pid=1234
+drm:0:HDMI-A-1
+vkms_cfg:aether-vdd-1:Virtual-1
+vkms_mod:Virtual-2
+x11:HDMI-1:Aether_1920x1080_60
+niri:AetherVDD-1
+niri_off:DP-2
+hypr:AetherVDD-2
+sway:HEADLESS-1
+name:Legacy-1
+";
+        assert_eq!(
+            parse_active_vdd_names(raw, Some("boot-aaa")),
+            vec![
+                "HDMI-A-1",
+                "Virtual-1",
+                "Virtual-2",
+                "HDMI-1",
+                "AetherVDD-1",
+                "DP-2",
+                "AetherVDD-2",
+                "HEADLESS-1",
+                "Legacy-1",
+            ]
+        );
+        assert!(parse_active_vdd_names(raw, Some("boot-bbb")).is_empty());
     }
 }

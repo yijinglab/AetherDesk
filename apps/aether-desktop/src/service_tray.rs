@@ -2826,10 +2826,7 @@ mod win_impl {
         // Bind to `graphical-session.target` with `--autostart` so Arch Linux + `niri-session`
         // (including autologin + instant lockscreen setups), GNOME, and KDE start AetherDesk
         // silently in the system tray right after `WAYLAND_DISPLAY` / `NIRI_SOCKET` are exported.
-        let unit = format!(
-            "[Unit]\nDescription=AetherDesk Remote Desktop Host\nPartOf=graphical-session.target\nAfter=graphical-session.target pipewire.service wireplumber.service\n\n[Service]\nType=simple\nExecStart={} --autostart\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=graphical-session.target\n",
-            exe.display()
-        );
+        let unit = super::format_systemd_user_unit(exe);
         std::fs::write(&unit_path, unit)?;
         let _ = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
@@ -3231,6 +3228,42 @@ mod win_impl {
     pub fn terminate_all_other_aether_processes() {}
 }
 
+/// Formats `~/.config/systemd/user/aetherdesk.service` synchronized with
+/// `deploy/linux/aetherdesk.service`: quotes/escapes `ExecStart` so paths with spaces or special
+/// characters stay valid, and bounds shutdown with `TimeoutStopSec=5` + `KillMode=mixed` so
+/// `SIGTERM` triggers timely Linux virtual-display cleanup without stalling logout/reboot.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn format_systemd_user_unit(exe: &std::path::Path) -> String {
+    let raw = exe.to_string_lossy();
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => escaped.push_str(r"\\"),
+            '"' => escaped.push_str(r#"\""#),
+            '%' => escaped.push_str("%%"),
+            '\n' | '\r' => {}
+            _ => escaped.push(ch),
+        }
+    }
+    format!(
+        "[Unit]\n\
+Description=AetherDesk Remote Desktop Host\n\
+PartOf=graphical-session.target\n\
+After=graphical-session.target pipewire.service wireplumber.service\n\
+\n\
+[Service]\n\
+Type=simple\n\
+ExecStart=\"{escaped}\" --autostart\n\
+Restart=on-failure\n\
+RestartSec=3\n\
+TimeoutStopSec=5\n\
+KillMode=mixed\n\
+\n\
+[Install]\n\
+WantedBy=graphical-session.target\n"
+    )
+}
+
 /// Box-downsamples an RGBA8 image into a square `dst_size x dst_size` network-byte-order ARGB32
 /// (`[A, R, G, B]`) pixmap as required by Linux `org.kde.StatusNotifierItem.IconPixmap`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -3364,7 +3397,7 @@ pub use win_impl::{
 #[cfg(test)]
 mod tests {
     use super::{
-        downsample_rgba_to_argb_be, is_aether_desktop_image_name,
+        downsample_rgba_to_argb_be, format_systemd_user_unit, is_aether_desktop_image_name,
         is_main_launcher_window_candidate, should_block_main_window_msg,
     };
 
@@ -3455,6 +3488,23 @@ mod tests {
         assert!(!should_block_main_window_msg(0x0112, 0xF010));
         assert!(!should_block_main_window_msg(0x0112, 0xF060));
         assert!(!should_block_main_window_msg(0x0112, 0xF120));
+    }
+
+    #[test]
+    fn formats_systemd_user_unit_with_quoted_exec_and_stop_guards() {
+        let std_unit = format_systemd_user_unit(std::path::Path::new("/usr/bin/aether-desktop"));
+        assert!(std_unit.contains("ExecStart=\"/usr/bin/aether-desktop\" --autostart\n"));
+        assert!(std_unit.contains("TimeoutStopSec=5\n"));
+        assert!(std_unit.contains("KillMode=mixed\n"));
+        assert!(std_unit.contains("PartOf=graphical-session.target\n"));
+        assert!(std_unit.contains("WantedBy=graphical-session.target\n"));
+
+        let spaced = format_systemd_user_unit(std::path::Path::new(
+            "/opt/My \"Aether\" 100%/aether-desktop",
+        ));
+        assert!(spaced.contains(
+            "ExecStart=\"/opt/My \\\"Aether\\\" 100%%/aether-desktop\" --autostart\n"
+        ));
     }
 }
 

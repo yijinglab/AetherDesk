@@ -1208,6 +1208,59 @@ fn run_headless_service_host() -> anyhow::Result<()> {
         });
 
         let active_session: Arc<Mutex<Option<ActiveHostSession>>> = Arc::new(Mutex::new(None));
+        #[cfg(unix)]
+        {
+            let sess_sig = active_session.clone();
+            tokio::spawn(async move {
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut sigterm = signal(SignalKind::terminate()).ok();
+                let mut sigint = signal(SignalKind::interrupt()).ok();
+                let mut sighup = signal(SignalKind::hangup()).ok();
+                tokio::select! {
+                    _ = async {
+                        match sigterm.as_mut() {
+                            Some(s) => {
+                                s.recv().await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {}
+                    _ = async {
+                        match sigint.as_mut() {
+                            Some(s) => {
+                                s.recv().await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {}
+                    _ = async {
+                        match sighup.as_mut() {
+                            Some(s) => {
+                                s.recv().await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {}
+                }
+                tracing::info!(
+                    "headless host received termination signal; tearing down virtual displays"
+                );
+                let maybe_sess = sess_sig.lock().clone();
+                if let Some(sess) = maybe_sess {
+                    sess.stop_flag.store(true, Ordering::Relaxed);
+                    let deadline = Instant::now() + Duration::from_millis(2000);
+                    while !sess.finished.load(Ordering::Acquire) && Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+                let _ = tokio::task::spawn_blocking(|| {
+                    let _ =
+                        aether_vdd::VddController::new().force_dormant_for_shutdown_or_boot(false);
+                })
+                .await;
+                std::process::exit(0);
+            });
+        }
         let session_seq = Arc::new(AtomicU64::new(0));
         let svc_approval_seq = Arc::new(AtomicU64::new(
             init_cmd
@@ -3783,6 +3836,61 @@ fn main() -> anyhow::Result<()> {
             });
         });
     }
+    #[cfg(unix)]
+    {
+        let sess_sig = active_session.clone();
+        rt.spawn(async move {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let mut sigint = signal(SignalKind::interrupt()).ok();
+            let mut sighup = signal(SignalKind::hangup()).ok();
+            let sig_name = tokio::select! {
+                _ = async {
+                    match sigterm.as_mut() {
+                        Some(s) => {
+                            s.recv().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => "SIGTERM",
+                _ = async {
+                    match sigint.as_mut() {
+                        Some(s) => {
+                            s.recv().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => "SIGINT",
+                _ = async {
+                    match sighup.as_mut() {
+                        Some(s) => {
+                            s.recv().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => "SIGHUP",
+            };
+            tracing::info!(
+                "received {sig_name}; initiating graceful shutdown & virtual display teardown"
+            );
+            let maybe_sess = sess_sig.lock().clone();
+            if let Some(sess) = maybe_sess {
+                sess.stop_flag.store(true, Ordering::Relaxed);
+            }
+            // Wake Slint's event loop so normal exit cleanup tears down active sessions and
+            // virtual displays cleanly within systemd's `TimeoutStopSec=5`.
+            let quit_ok = slint::quit_event_loop().is_ok();
+            // Safety fallback if the compositor/event loop is already torn down during reboot and
+            // cannot unwind before `SIGKILL`:
+            tokio::time::sleep(Duration::from_millis(if quit_ok { 2500 } else { 300 })).await;
+            let _ = tokio::task::spawn_blocking(|| {
+                let _ = aether_vdd::VddController::new().force_dormant_for_shutdown_or_boot(false);
+                service_tray::shutdown_system_tray();
+            })
+            .await;
+            std::process::exit(0);
+        });
+    }
     slint::run_event_loop_until_quit()?;
     // Normal user close / bottom-right tray Quit:
     // 1. Remove system tray icon immediately.
@@ -3804,6 +3912,10 @@ fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     {
         let _ = aether_vdd::VddController::new().reclaim_idle_managed_vdd();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = aether_vdd::VddController::new().force_dormant_for_shutdown_or_boot(false);
     }
     if let Some(node) = shared_node.write().take() {
         let _ = rt.block_on(tokio::time::timeout(
