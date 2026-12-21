@@ -128,16 +128,18 @@ pub(crate) fn build_file_group_descriptor_w_bytes(entries: &[LazyClipboardFileMe
             fd.nFileSizeHigh = (entry.file_size >> 32) as u32;
             fd.nFileSizeLow = entry.file_size as u32;
         }
+        let mut c_file_name = [0u16; 260];
         let win_rel = entry.rel_path.replace('/', "\\");
         let mut wpos = 0usize;
         for u in win_rel.encode_utf16() {
-            if wpos + 1 >= fd.cFileName.len() {
+            if wpos + 1 >= c_file_name.len() {
                 break;
             }
-            fd.cFileName[wpos] = u;
+            c_file_name[wpos] = u;
             wpos += 1;
         }
-        fd.cFileName[wpos] = 0;
+        c_file_name[wpos] = 0;
+        fd.cFileName = c_file_name;
 
         let off = header_size + idx * desc_size;
         let src = unsafe {
